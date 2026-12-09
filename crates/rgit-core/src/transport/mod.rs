@@ -1,6 +1,8 @@
 //! Smart Git transport. Only approved endpoints reach a client.
 
 mod client;
+mod credential;
+pub use credential::{CREDENTIAL_LIMIT, CredentialOperation, CredentialRunner};
 mod local;
 mod push;
 pub(crate) mod quarantine;
@@ -174,6 +176,35 @@ pub struct Options {
     pub https_roots: Vec<Vec<u8>>,
     pub ssh_credential: Option<SshCredential>,
     pub ssh_runner: Option<Box<dyn SshRunner>>,
+    pub credential_runner: Option<Box<dyn CredentialRunner>>,
+    /// Enables the operator config stack in place of repository-only settings.
+    pub config_overrides: Option<Vec<std::ffi::OsString>>,
+    pub pre_push: Option<Box<dyn PrePush>>,
+    pub skip_pre_push: bool,
+}
+
+pub trait PrePush: Send + Sync {
+    fn run(&self, repo: &Repository, name: &[u8], url: &[u8], input: &[u8]) -> Result<(), Error>;
+}
+
+fn config_stack(
+    repo: Option<&Repository>,
+    options: &Options,
+) -> Result<Option<Vec<crate::store::config_stack::Setting>>, Error> {
+    let Some(overrides) = &options.config_overrides else {
+        return Ok(None);
+    };
+    let dir = options
+        .directory
+        .as_deref()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    Ok(Some(crate::store::config_stack::load(
+        dir,
+        repo.map(|repo| &repo.inner),
+        None,
+        true,
+        overrides,
+    )?))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -260,16 +291,16 @@ pub(crate) fn approve(
     push: bool,
     options: &Options,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
-    let Some(repo) = repo else {
-        check_endpoint(remote, options)?;
-        return Ok((remote.to_vec(), None));
+    let stack = config_stack(repo, options)?;
+    let entries: Vec<_> = match &stack {
+        Some(stack) => stack.iter().map(|setting| &setting.entry).collect(),
+        None => repo.into_iter().flat_map(configuration).collect(),
     };
-
     let mut general = Vec::new();
     let mut pushing = Vec::new();
     let mut url = None;
     let mut push_url = None;
-    for entry in configuration(repo) {
+    for &entry in &entries {
         let value = entry.value.as_deref().unwrap_or_default();
         let name = (entry.section.as_ref(), entry.name.as_slice());
         if name.0 == b"remote" && entry.subsection.as_deref() == Some(remote) {
@@ -291,7 +322,11 @@ pub(crate) fn approve(
             }
         }
     }
-    if push {
+    if push
+        && !options.skip_pre_push
+        && options.pre_push.is_none()
+        && let Some(repo) = repo
+    {
         check_hooks(repo, &[b"pre-push"])?;
     }
     let explicit_push = push && push_url.is_some();
@@ -308,7 +343,51 @@ pub(crate) fn approve(
     }
     let endpoint = rewritten.as_deref().unwrap_or(raw);
     let external_ssh = check_endpoint(endpoint, options)?;
-    check_configuration(repo, external_ssh)?;
+    if let Some(stack) = &stack {
+        let credential = options.credential_runner.is_some()
+            && matches!(
+                policy::scheme(endpoint),
+                Ok(policy::Scheme::Http | policy::Scheme::Https)
+            );
+        let safe = crate::store::config_stack::safe_directories(stack)?;
+        let mut trust = None;
+        for setting in stack {
+            let entry = &setting.entry;
+            let Some(reason) = config_refusal(entry) else {
+                continue;
+            };
+            match reason {
+                Refusal::ConfigInclude => {}
+                Refusal::Hooks => {}
+                Refusal::CredentialHelper if credential => {
+                    if !setting.protected()
+                        && let Some(repo) = repo
+                    {
+                        let trusted = if let Some(trusted) = trust {
+                            trusted
+                        } else {
+                            let trusted = repo.execution_trusted(&safe)?;
+                            trust = Some(trusted);
+                            trusted
+                        };
+                        if !trusted {
+                            return Err(Refusal::UntrustedRepository.into());
+                        }
+                    }
+                }
+                Refusal::CredentialHelper => {}
+                Refusal::ExternalSsh if entry.subsection.is_none() => {}
+                _ if matches!(
+                    setting.scope,
+                    crate::store::config_stack::Scope::System
+                        | crate::store::config_stack::Scope::Global
+                ) => {}
+                _ => return Err(reason.into()),
+            }
+        }
+    } else if let Some(repo) = repo {
+        check_configuration(repo, external_ssh)?;
+    }
     Ok((endpoint.to_vec(), url.or(push_url).map(|_| remote.to_vec())))
 }
 
@@ -323,10 +402,10 @@ fn check_endpoint(url: &[u8], options: &Options) -> Result<bool, Error> {
     {
         return Err(Refusal::ExternalSsh.into());
     }
-    if ["GIT_CONFIG_PARAMETERS", "GIT_SSL_NO_VERIFY"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some())
-        || (!external_ssh && std::env::var_os("GIT_CONFIG_COUNT").is_some())
+    if std::env::var_os("GIT_SSL_NO_VERIFY").is_some()
+        || (options.config_overrides.is_none()
+            && (std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+                || (!external_ssh && std::env::var_os("GIT_CONFIG_COUNT").is_some())))
     {
         return Err(Refusal::NetworkOverride.into());
     }
@@ -341,19 +420,23 @@ fn configuration(repo: &Repository) -> impl Iterator<Item = &crate::store::confi
 
 fn check_configuration(repo: &Repository, external_ssh: bool) -> Result<(), Error> {
     for entry in configuration(repo) {
-        let disabled = entry.value.as_deref().is_some_and(|value| {
-            value.is_empty()
-                || [b"no".as_slice(), b"off", b"false", b"0"]
-                    .iter()
-                    .any(|v| value.eq_ignore_ascii_case(v))
-        });
-        if let Some(reason) = policy::config_refusal(&entry.section, &entry.name, disabled)
+        if let Some(reason) = config_refusal(entry)
             && !(reason == Refusal::ExternalSsh && external_ssh && entry.subsection.is_none())
         {
             return Err(reason.into());
         }
     }
     Ok(())
+}
+
+fn config_refusal(entry: &crate::store::config::Entry) -> Option<Refusal> {
+    let disabled = entry.value.as_deref().is_some_and(|value| {
+        value.is_empty()
+            || [b"no".as_slice(), b"off", b"false", b"0"]
+                .iter()
+                .any(|v| value.eq_ignore_ascii_case(v))
+    });
+    policy::config_refusal(&entry.section, &entry.name, disabled)
 }
 
 fn check_hooks(repo: &Repository, hooks: &[&[u8]]) -> Result<(), Error> {

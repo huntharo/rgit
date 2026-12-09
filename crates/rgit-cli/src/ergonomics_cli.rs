@@ -496,6 +496,12 @@ pub(crate) struct CheckoutArgs {
     paths: Vec<OsString>,
 }
 
+impl CheckoutArgs {
+    pub(crate) fn is_branch_checkout(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
 pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
     use rgit_core::write::{CheckoutStage, LocalRepository, SwitchTarget};
     let local = LocalRepository::discover_ergonomics(directory)?;

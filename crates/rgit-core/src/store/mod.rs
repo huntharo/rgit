@@ -9,6 +9,8 @@
 pub mod attributes;
 pub(crate) mod bitmap;
 pub mod config;
+pub mod config_stack;
+
 pub mod discover;
 pub mod ignore;
 pub mod odb;

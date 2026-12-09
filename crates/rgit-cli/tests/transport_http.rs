@@ -31,6 +31,7 @@ enum Fault {
     Corrupt,
     Pack(Vec<u8>),
     Cancel(Cancellation),
+    BasicAuth(bool),
 }
 
 struct Server {
@@ -129,6 +130,7 @@ fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Re
     let mut protocol = String::new();
     let mut content_type = String::new();
     let mut length = 0;
+    let mut authorized = false;
     loop {
         let mut line = String::new();
         if request.read_line(&mut line)? == 0 {
@@ -142,10 +144,17 @@ fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Re
         };
         match name.to_ascii_lowercase().as_str() {
             "git-protocol" => protocol = value.trim().to_owned(),
+            "authorization" => authorized = value.trim() == "Basic YWxpY2U6c2VjcmV0",
             "content-type" => content_type = value.trim().to_owned(),
             "content-length" => length = value.trim().parse()?,
             _ => {}
         }
+    }
+    if let Fault::BasicAuth(accept) = *fault.lock().unwrap()
+        && (!authorized || !accept)
+    {
+        socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fixture\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
     }
     let mut data = vec![0; length];
     request.read_exact(&mut data)?;
@@ -202,7 +211,7 @@ fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Re
     socket.write_all(headers)?;
     write!(socket, "Content-Length: {}\r\n\r\n", body.len())?;
     match action {
-        Fault::None | Fault::Pack(_) => socket.write_all(&body)?,
+        Fault::None | Fault::Pack(_) | Fault::BasicAuth(_) => socket.write_all(&body)?,
         Fault::Corrupt => {
             let pack = body
                 .windows(4)
@@ -1102,5 +1111,68 @@ fn smart_http_shallow_fetch_interoperates_with_c_git() -> Result {
         git(&local, &["fsck", "--strict"])?;
         server.finish();
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn smart_http_credentials_query_store_and_erase_through_the_cli() -> Result {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    let source = fixture("sha1")?;
+    let root = source.path();
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    let server = Server::new(root)?;
+    let runner = root.join("helper");
+    fs::write(&runner, b"#!/bin/sh\nprintf '%s\\n' \"$1\" >> requests\ncat >> requests\nif [ \"$1\" = get ]; then printf 'password=secret\\n\\n'; fi\n")?;
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755))?;
+    let forbidden = root.join("forbidden");
+    fs::write(&forbidden, b"#!/bin/sh\ntouch forbidden-ran\nexit 1\n")?;
+    fs::set_permissions(&forbidden, fs::Permissions::from_mode(0o755))?;
+    let settings = format!(
+        "[credential]\nhelper = {}\n[credential \"{}\"]\nhelper =\nhelper = {}\nuseHttpPath = true\nusername = alice\n",
+        forbidden.display(),
+        server.url,
+        runner.display()
+    );
+    let global = root.join("credential-config");
+    fs::write(&global, settings)?;
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .args(["-C"])
+            .arg(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .args(["ls-remote", &server.url])
+            .output()
+    };
+    server.fault(Fault::BasicAuth(true));
+    let good = run()?;
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let host = server
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/server.git");
+    let context = format!("protocol=http\nhost={host}\npath=server.git\nusername=alice\n");
+    assert_eq!(
+        fs::read_to_string(root.join("requests"))?,
+        format!("get\n{context}\nstore\n{context}password=secret\n\n")
+    );
+    assert!(!root.join("forbidden-ran").exists());
+
+    server.fault(Fault::BasicAuth(false));
+    fs::remove_file(root.join("requests"))?;
+    let rejected = run()?;
+    assert!(!rejected.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("requests"))?,
+        format!("get\n{context}\nerase\n{context}password=secret\n\n")
+    );
+    server.finish();
     Ok(())
 }

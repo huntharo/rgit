@@ -1,6 +1,54 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-FS-405": {
+      "statement": "Config scopes, precedence and conditional includes agree with C Git across both object formats and ref stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::hierarchy_and_conditions_match_git_across_backends"
+    },
+    "REQ-FS-406": {
+      "statement": "Config include traversal refuses excessive depth, cycles and remote URL definitions that would feed back into hasconfig evaluation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::config_includes_enforce_depth_and_reject_remote_url_feedback"
+    },
+    "REQ-TRANSPORT-405": {
+      "statement": "Executable repository config cannot grant its own safe.directory permission.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::repository_settings_cannot_grant_execution_trust_to_a_git_pointer"
+    },
+    "REQ-TRANSPORT-406": {
+      "statement": "HTTP authentication queries the active credential helper and stores or erases the credential according to the server response.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::smart_http_credentials_query_store_and_erase_through_the_cli"
+    },
+    "REQ-TRANSPORT-407": {
+      "statement": "Credential protocol fields refuse ASCII control bytes, including CR, LF inside a field, and NUL.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/credential.rs::credential_framing_excludes_every_control_byte"
+    },
+    "REQ-WRITE-405": {
+      "statement": "A rejecting client pre-push hook prevents remote ref publication, and --no-verify bypasses that hook.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::pre_push_and_post_checkout_use_native_ref_ids"
+    },
+    "REQ-WRITE-406": {
+      "statement": "Commit hooks can reject a commit or edit its message, and verifiable hooks can be bypassed independently of message preparation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::plugins_aliases_and_commit_hooks_respect_argv_and_verification"
+    },
+    "REQ-WRITE-491": {
+      "statement": "A rejected pre-applypatch hook leaves the patch staged with the original HEAD and a resumable edited message.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::applypatch_hooks_can_edit_and_reject_a_staged_patch"
+    },
     "REQ-WRITE-460": {
       "statement": "A submodule add publishes its metadata and gitlink together in the index and can resume after interruption.",
       "tier": "os_oracle",

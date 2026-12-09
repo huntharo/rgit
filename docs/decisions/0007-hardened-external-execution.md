@@ -1,6 +1,7 @@
-# 0007. External SSH transport and repository ownership
+# 0007. External Git processes and repository ownership
 
 Status: experimental. [PWR-404](https://linear.app/pwrdrvr/issue/PWR-404) extends the SSH execution boundary in [ADR-0006](0006-transport-execution-trust.md).
+[PWR-405](https://linear.app/pwrdrvr/issue/PWR-405) extends the CLI boundary to Git extensions.
 
 ## Execution boundary
 
@@ -47,12 +48,13 @@ and redirections. Relative explicit executable paths are interpreted from
 the caller's current directory. On Windows the launcher requires an
 `.exe` so that batch files cannot introduce an implicit shell.
 
-The SSH adapter reads `core.sshCommand`, `ssh.variant` and
-`safe.directory` directly from the XDG and home Git config files, or from
-`GIT_CONFIG_GLOBAL` when present. Inline protected settings can be supplied
-through `GIT_CONFIG_COUNT` with its numbered keys and values, or a top-level `-c` before the subcommand.
-System config, global includes, `GIT_CONFIG_PARAMETERS` and Git's runtime
-prefix interpolation are outside this SSH configuration surface.
+The CLI loads system, XDG and home config, then the repository and enabled
+worktree configs, followed by command settings. Numbered environment
+entries precede the quoted parameter environment and explicit `-c` values.
+Config includes retain the originating scope. Expansion is bounded to ten
+nested includes and a total work and byte budget. `hasconfig` uses a
+lookahead over remote URLs and rejects URL definitions inside any included
+subtree selected by that condition.
 
 The repository and worktree can supply `core.sshCommand` or `ssh.variant` only if their
 held Git directory and worktree roots belong to the current effective user,
@@ -68,9 +70,44 @@ Protected allowances use the canonical worktree root, or the bare Git
 directory. An empty value clears earlier entries. `~` followed by a slash
 expands from the operator's home. A trailing `/*` permits descendants and
 `*` permits every repository. A repository's own `safe.directory` entries
-grant no execution authority. The ownership gate applies to local SSH
-launcher configuration. Other repository-local execution and network
-overrides remain subject to ADR-0006.
+grant no execution authority. The launcher uses the ownership gate before running repository hooks and
+repository-controlled aliases, SSH settings, or credential helpers. A
+conditional include chosen by repository state cannot provide an ownership
+exception. External filters and fsmonitor execution remain disabled.
+Other network overrides remain subject to ADR-0006.
+
+## Git extensions
+
+The CLI dispatches unknown commands through `[alias]` before looking for
+`rgit-<name>` and then `git-<name>` in the operator's `GIT_EXEC_PATH` and
+`PATH`. Aliases written as argument lists are expanded in-process with a
+cycle and depth limit. An explicit `!` selects a shell for the alias. The
+launcher passes trailing arguments positionally. Plugins get the requested
+Git repository context and exit status is propagated.
+
+The launcher for these extensions is
+`crates/rgit-cli/src/external_git.rs`. A single checked constructor is
+allowlisted by the workspace policy. It rejects the direct C Git executable
+and paths resolving to its program name. Plugins, scripts and wrappers
+explicitly selected by the operator run with the operator's privileges.
+C Git is never used as a runtime fallback.
+
+Core operations receive typed hook calls or credential frames through
+traits. Core owns message-file publication, ref ordering, push update
+framing, and HTTP authentication. A commit hook may edit the message
+before publication. A rejected pre-applypatch leaves a staged patch and the
+original HEAD for mailbox recovery. Post-commit, post-merge, and
+post-rewrite results cannot undo publication. Post-checkout returns its
+status to the caller after the checkout succeeds.
+
+Credential helpers run only after a Smart HTTP 401. The request is sent
+over stdin and the response is bounded to 64 KiB. Helper-produced Basic
+credentials stay on the origin selected by the transport. With plain HTTP
+the server receives those credentials without TLS. The explicit environment
+credential feature continues to require an exact HTTPS origin. Authenticated
+discovery can notify helpers to store credentials, and repeated 401 rejects
+them with erase. Unsupported receiver-side processes are still refused.
+
 
 ## Destination and wire protocol
 

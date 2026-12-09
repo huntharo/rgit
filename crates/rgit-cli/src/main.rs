@@ -20,6 +20,7 @@ use rgit_core::{BStr, GraphLimits, Repository, UntrackedMode};
 mod daily;
 mod diff_cli;
 mod ergonomics_cli;
+mod external_git;
 mod external_ssh;
 mod history_cli;
 mod investigation;
@@ -50,9 +51,9 @@ struct Cli {
     /// Run as if started in this directory (one -C is supported).
     #[arg(short = 'C', default_value = ".", global = true)]
     directory: PathBuf,
-    /// Set a protected SSH configuration value (key=value).
+    /// Set a protected Git configuration value (key=value).
     #[arg(short = 'c', value_name = "KEY=VALUE")]
-    ssh_config: Vec<OsString>,
+    config_overrides: Vec<OsString>,
     #[command(subcommand)]
     command: Command,
 }
@@ -138,6 +139,8 @@ enum Command {
     Rerere(Box<RerereArgs>),
     /// List reachable commits and objects.
     RevList(Box<history_cli::RevList>),
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 #[derive(Args)]
@@ -193,7 +196,7 @@ enum WorkflowCommand {
     Checkout(Box<ergonomics_cli::CheckoutArgs>),
     /// Stage literal paths or directories (experimental; no pathspec magic).
     Add(Box<ergonomics_cli::AddArgs>),
-    /// Record the index as a new commit on HEAD (experimental; no hooks).
+    /// Record the index as a new commit on HEAD (experimental).
     Commit(Box<CommitArgs>),
 }
 
@@ -216,6 +219,8 @@ struct PullArgs {
 #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff"])))]
 struct MergeArgs {
+    #[arg(short = 'n', long)]
+    no_verify: bool,
     #[arg(long, requires = "target")]
     ff_only: bool,
     #[arg(long, requires = "target")]
@@ -288,6 +293,8 @@ struct StatusArgs {
 
 #[derive(Args)]
 struct CommitArgs {
+    #[arg(short = 'n', long)]
+    no_verify: bool,
     #[command(flatten)]
     signing: signing_cli::CommitSigning,
     #[arg(short = 'a', long)]
@@ -373,6 +380,8 @@ struct FetchArgs {
 
 #[derive(Args)]
 struct PushArgs {
+    #[arg(short = 'n', long)]
+    no_verify: bool,
     #[arg(long)]
     force: bool,
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
@@ -443,20 +452,20 @@ impl From<RefFormatArg> for RefFormat {
     }
 }
 
-fn normalize_args() -> Vec<OsString> {
+fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let mut args = Vec::new();
     let mut command = None;
-    let mut directory = false;
+    let mut global_value = false;
     let mut flags = true;
-    for (position, mut arg) in std::env::args_os().enumerate() {
+    for (position, mut arg) in input.into_iter().enumerate() {
         if position == 0 || !flags {
             args.push(arg);
             continue;
         }
-        if directory {
-            directory = false;
-        } else if arg == "-C" {
-            directory = true;
+        if global_value {
+            global_value = false;
+        } else if arg == "-C" || (command.is_none() && arg == "-c") {
+            global_value = true;
         } else if arg == "--" {
             flags = false;
         } else if let Some(text) = arg.to_str() {
@@ -501,13 +510,7 @@ fn normalize_args() -> Vec<OsString> {
 }
 
 fn main() -> ExitCode {
-    let mut matches = Cli::command().get_matches_from(normalize_args());
-    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
-    let result = {
-        let mut out = io::stdout().lock();
-        let mut err = io::stderr().lock();
-        run(cli, &mut out, &mut err)
-    };
+    let result = dispatch();
     match result {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
@@ -522,6 +525,76 @@ fn main() -> ExitCode {
             eprintln!("fatal: {error}");
             ExitCode::from(128)
         }
+    }
+}
+
+fn dispatch() -> Result<u8> {
+    let mut argv = normalize_args(std::env::args_os());
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        let mut matches = Cli::command().get_matches_from(&argv);
+        let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        let Command::External(args) = &cli.command else {
+            return run(cli, &mut io::stdout().lock(), &mut io::stderr().lock());
+        };
+        let (name, rest) = args.split_first().ok_or("missing external command")?;
+        let key = os_bytes(name)?;
+        if !external_git::valid_name(key) {
+            return Err("invalid external Git command name".into());
+        }
+        let directory = dunce::canonicalize(&cli.directory)?;
+        let repo = external_git::discover(&directory)?;
+        let settings = external_git::settings(&directory, repo.as_ref(), &cli.config_overrides)?;
+        if let Some(repo) = &repo {
+            external_git::require_trust(repo, &settings)?;
+        }
+        let alias = settings.iter().rev().find(|setting| {
+            let entry = &setting.entry;
+            entry.section.as_ref() == b"alias"
+                && entry.subsection.is_none()
+                && entry.name.eq_ignore_ascii_case(key)
+        });
+        let Some(alias) = alias else {
+            return external_git::plugin(
+                &directory,
+                repo.as_ref(),
+                name,
+                rest,
+                &cli.config_overrides,
+            );
+        };
+        if visited.len() == 32 || !visited.insert(key.to_ascii_lowercase()) {
+            return Err("Git alias recursion limit or cycle".into());
+        }
+        let alias = alias
+            .entry
+            .value
+            .as_deref()
+            .ok_or("Git alias requires a value")?;
+        if let Some(script) = alias.strip_prefix(b"!") {
+            return external_git::shell_alias(
+                &directory,
+                repo.as_ref(),
+                script,
+                rest,
+                &cli.config_overrides,
+            );
+        }
+        let words = external_git::alias_words(alias)?;
+        if words[0].as_encoded_bytes().starts_with(b"-") {
+            return Err("Git alias may not change global options".into());
+        }
+        argv = vec![
+            OsString::from("rgit"),
+            "-C".into(),
+            directory.into_os_string(),
+        ];
+        for value in cli.config_overrides.drain(..) {
+            argv.extend(["-c".into(), value]);
+        }
+        argv.extend(words);
+        argv.extend(rest.iter().cloned());
+        argv = normalize_args(argv);
     }
 }
 
@@ -577,13 +650,13 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     if let Command::Worktrees(command) = &cli.command {
         return worktree_cli::run(command, &directory, out);
     }
-    if let Some(code) = run_local(&cli.command, &directory, out, err)? {
+    if let Some(code) = run_local(&cli.command, &directory, &cli.config_overrides, out, err)? {
         return Ok(code);
     }
-    if let Some(code) = run_transport(&cli.command, &directory, &cli.ssh_config, out)? {
+    if let Some(code) = run_transport(&cli.command, &directory, &cli.config_overrides, out)? {
         return Ok(code);
     }
-    if let Some(code) = daily::run(&cli.command, &directory, out)? {
+    if let Some(code) = daily::run(&cli.command, &directory, &cli.config_overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -603,7 +676,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = patch_cli::run(&cli.command, &directory, out)? {
+    if let Some(code) = patch_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -637,6 +710,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         return Ok(code);
     }
     match cli.command {
+        Command::External(_) => unreachable!("external command was handled by dispatch"),
         Command::TreePlumbing(_) => unreachable!("tree plumbing command was handled above"),
         Command::Apply(_) | Command::FormatPatch(_) | Command::Am(_) => {
             unreachable!("patch command was handled above")
@@ -689,6 +763,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         }
         Command::Workflow(WorkflowCommand::Merge(args)) => {
             let MergeArgs {
+                no_verify,
                 ff_only,
                 no_ff,
                 messages,
@@ -696,6 +771,13 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                 abort,
                 target,
             } = *args;
+            use rgit_core::write::{Hook, HookCall, HookRunner};
+            let hooks = external_git::Hooks::new(
+                &repo,
+                &directory,
+                &cli.config_overrides,
+                &[Hook::PostMerge],
+            )?;
             let request = integration_request(&repo, &messages)?;
             let result = if let Some(target) = target {
                 let policy = if ff_only {
@@ -712,6 +794,34 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                     skip: false,
                     abort,
                 };
+                if resume && let Some(default_message) = repo.integration_merge_message()? {
+                    let runner = external_git::Hooks::new(
+                        &repo,
+                        &directory,
+                        &cli.config_overrides,
+                        &COMMIT_HOOKS,
+                    )?;
+                    if runner.any() {
+                        let request = CommitRequest {
+                            message: if request.message.is_empty() {
+                                default_message
+                            } else {
+                                request.message
+                            },
+                            ..request
+                        };
+                        repo.commit_with_hooks(
+                            &request,
+                            false,
+                            rgit_core::signing::Signing::Config,
+                            Some(rgit_core::write::CommitHooks {
+                                runner: &runner,
+                                no_verify,
+                            }),
+                        )?;
+                        return Ok(0);
+                    }
+                }
                 repo.recover_history(
                     HistoryKind::Merge,
                     recovery
@@ -720,6 +830,9 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                     &request,
                 )?
             };
+            if !abort && matches!(result, HistoryOutcome::Complete) {
+                let _ = hooks.run(Hook::PostMerge, HookCall::new(&[b"0"]));
+            }
             return print_history(out, result);
         }
         Command::Workflow(WorkflowCommand::CherryPick(args)) => {
@@ -809,6 +922,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {
                 signing,
+                no_verify,
                 all,
                 fixup,
                 squash,
@@ -828,7 +942,9 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs()
                 .try_into()?;
-            let committer = identity(&repo, "COMMITTER", now)?;
+            let settings = external_git::settings(&directory, Some(&repo), &cli.config_overrides)?;
+            let identity = |role| identity_with_stack(&repo, role, now, &settings);
+            let committer = identity("COMMITTER")?;
             // Like C Git's `-m`: paragraphs joined by a blank line, then the
             // default `whitespace` cleanup (stripspace without comments).
             let mut raw = Vec::new();
@@ -853,30 +969,35 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                 return Err("aborting commit due to empty commit message".into());
             }
             let signing = signing.mode()?;
+            let runner =
+                external_git::Hooks::new(&repo, &directory, &cli.config_overrides, &COMMIT_HOOKS)?;
+            let hooks = runner.any().then_some(rgit_core::write::CommitHooks {
+                runner: &runner,
+                no_verify,
+            });
             let (outcome, message) = if amend {
-                repo.amend_with_options_and_signing(
+                repo.amend_with_hooks(
                     &AmendRequest {
                         message: (!messages.is_empty()).then_some(message),
-                        author: reset_author
-                            .then(|| identity(&repo, "AUTHOR", now))
-                            .transpose()?,
+                        author: reset_author.then(|| identity("AUTHOR")).transpose()?,
                         committer,
                     },
                     all,
                     signing,
+                    hooks,
                 )?
             } else {
-                let outcome = repo.commit_with_options_and_signing(
+                repo.commit_with_hooks(
                     &CommitRequest {
-                        message: message.clone(),
-                        author: identity(&repo, "AUTHOR", now)?,
+                        message,
+                        author: identity("AUTHOR")?,
                         committer,
                         allow_empty,
                     },
                     all,
                     signing,
-                )?;
-                (outcome, message)
+                    hooks,
+                )?
             };
             if !quiet {
                 let reference = outcome.reference.as_slice();
@@ -1026,9 +1147,21 @@ fn print_history(out: &mut impl Write, outcome: HistoryOutcome) -> Result<u8> {
     Ok(code)
 }
 
+const COMMIT_HOOKS: [rgit_core::write::Hook; 5] = {
+    use rgit_core::write::Hook;
+    [
+        Hook::PreCommit,
+        Hook::PrepareCommitMsg,
+        Hook::CommitMsg,
+        Hook::PostCommit,
+        Hook::PostRewrite,
+    ]
+};
+
 fn run_local(
     command: &Command,
     directory: &Path,
+    overrides: &[OsString],
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<Option<u8>> {
@@ -1040,7 +1173,10 @@ fn run_local(
             return ergonomics_cli::branch(args, directory, out, err).map(Some);
         }
         Command::Workflow(WorkflowCommand::Checkout(args)) => {
-            return ergonomics_cli::checkout(args, directory).map(Some);
+            let repo = Repository::discover_history(directory)?;
+            let hook = CheckoutHook::new(&repo, directory, overrides)?;
+            ergonomics_cli::checkout(args, directory)?;
+            return hook.finish(&repo, args.is_branch_checkout()).map(Some);
         }
         Command::Switch(args) => {
             let SwitchArgs {
@@ -1060,7 +1196,10 @@ fn run_local(
             } else {
                 SwitchTarget::Existing(target.ok_or("switch requires a branch name")?)
             };
+            let discovered = Repository::discover_history(directory)?;
+            let hook = CheckoutHook::new(&discovered, directory, overrides)?;
             repo.switch(request)?;
+            return hook.finish(&discovered, true).map(Some);
         }
         Command::Reset(args) => {
             let ResetArgs {
@@ -1083,6 +1222,44 @@ fn run_local(
     }
     out.flush()?;
     Ok(Some(0))
+}
+
+struct CheckoutHook {
+    hooks: external_git::Hooks,
+    old: rgit_core::ObjectId,
+}
+
+impl CheckoutHook {
+    fn new(repo: &Repository, directory: &Path, overrides: &[OsString]) -> Result<Self> {
+        Ok(Self {
+            hooks: external_git::Hooks::new(
+                repo,
+                directory,
+                overrides,
+                &[rgit_core::write::Hook::PostCheckout],
+            )?,
+            old: repo.hook_head()?,
+        })
+    }
+
+    fn finish(self, repo: &Repository, branch: bool) -> Result<u8> {
+        use rgit_core::write::{Hook, HookCall, HookRunner};
+        if !self.hooks.enabled(Hook::PostCheckout) {
+            return Ok(0);
+        }
+        let current =
+            Repository::discover_history(repo.work_dir().unwrap_or(repo.git_dir()))?.hook_head()?;
+        let old = self.old.to_string();
+        let new = current.to_string();
+        Ok(self.hooks.run(
+            Hook::PostCheckout,
+            HookCall::new(&[
+                old.as_bytes(),
+                new.as_bytes(),
+                if branch { b"1" } else { b"0" },
+            ]),
+        )?)
+    }
 }
 
 /// The `-C` directory relative to the worktree root, as `/`-separated bytes.
@@ -1149,10 +1326,27 @@ fn repo_relative(prefix: &[u8], path: &BStr) -> Result<Vec<u8>> {
 /// Identity from `GIT_<ROLE>_{NAME,EMAIL,DATE}`, else repository-local
 /// `user.name`/`user.email`; the timestamp defaults to now in UTC.
 fn identity(repo: &Repository, role: &str, now: i64) -> Result<Signature> {
+    identity_with_stack(repo, role, now, &[])
+}
+
+fn identity_with_stack(
+    repo: &Repository,
+    role: &str,
+    now: i64,
+    settings: &[rgit_core::store::config_stack::Setting],
+) -> Result<Signature> {
     let lookup = |field: &str, key: &str| -> Result<Option<Vec<u8>>> {
         match std::env::var_os(format!("GIT_{role}_{field}")) {
             Some(value) => Ok(Some(os_bytes(&value)?.to_vec())),
-            None => Ok(repo.config_bytes(key)),
+            None => Ok(settings
+                .iter()
+                .rev()
+                .find(|setting| {
+                    rgit_core::store::config_stack::matches_key(&setting.entry, key.as_bytes())
+                        .unwrap_or(false)
+                })
+                .map(|setting| setting.entry.value.clone().unwrap_or_default())
+                .or_else(|| repo.config_bytes(key))),
         }
     };
     let name = lookup("NAME", "user.name")?;
@@ -1334,6 +1528,13 @@ fn rename_threshold(spec: &str) -> Result<u8> {
             + u8::from(spec.as_bytes().iter().skip(2).any(|&byte| byte != b'0')));
     }
     Err(invalid().into())
+}
+
+fn write_config_origin(out: &mut impl Write, label: &[u8]) -> Result<()> {
+    let mut quoted = Vec::new();
+    write_entry_path(&mut quoted, label, false, false)?;
+    out.write_all(quoted.strip_suffix(b"\n").unwrap_or(&quoted))?;
+    Ok(())
 }
 
 fn write_entry_path(out: &mut impl Write, path: &[u8], nul: bool, quote_space: bool) -> Result<()> {
@@ -1552,7 +1753,8 @@ fn run_transport(
                 branch,
                 ..
             } = args.as_ref();
-            let request = integration_request(&Repository::discover_integration(dir)?, &[])?;
+            let integration = Repository::discover_integration(dir)?;
+            let request = integration_request(&integration, &[])?;
             let repo = transport::TransportRepository::discover(dir)?;
             let policy = if *ff_only {
                 PullPolicy::FastForwardOnly
@@ -1583,6 +1785,7 @@ fn run_transport(
             let PushArgs {
                 remote,
                 refspecs,
+                no_verify,
                 force,
                 force_with_lease,
                 delete,
@@ -1625,6 +1828,14 @@ fn run_transport(
                     });
                 }
             }
+            let mut options = transport_options(dir, Some(overrides))?;
+            options.skip_pre_push = *no_verify;
+            options.pre_push = (!*no_verify).then(|| {
+                Box::new(external_git::PrePush {
+                    directory: dir.to_owned(),
+                    overrides: overrides.to_vec(),
+                }) as Box<dyn transport::PrePush>
+            });
             let result = transport::push_with(
                 &repo,
                 remote
@@ -1638,7 +1849,7 @@ fn run_transport(
                     tags: *tags,
                     leases: &leases,
                 },
-                &transport_options(dir, Some(overrides))?,
+                &options,
             )?;
             let mut failed = false;
             for (name, status) in result.refs {
@@ -1745,17 +1956,19 @@ fn transport_options(directory: &Path, overrides: Option<&[OsString]>) -> Result
     };
     let ssh_runner = overrides
         .filter(|_| ssh_credential.is_none())
-        .map(|overrides| {
-            Box::new(external_ssh::ExternalSsh {
-                overrides: overrides.to_vec(),
-            }) as Box<dyn transport::SshRunner>
-        });
+        .map(|_| Box::new(external_ssh::ExternalSsh) as Box<dyn transport::SshRunner>);
     Ok(Options {
         directory: Some(directory.to_owned()),
         http_credential,
         http_credential_origin: unicode("RGIT_HTTP_CREDENTIAL_ORIGIN")?,
         ssh_credential,
         ssh_runner,
+        config_overrides: overrides.map(<[OsString]>::to_vec),
+        credential_runner: overrides.map(|_| {
+            Box::new(external_git::CredentialLauncher {
+                directory: directory.to_owned(),
+            }) as Box<dyn transport::CredentialRunner>
+        }),
         ..Options::default()
     })
 }

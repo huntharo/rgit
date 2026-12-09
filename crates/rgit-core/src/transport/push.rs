@@ -102,6 +102,7 @@ pub fn push_with(
         .or_else(|| config(b"remote", None, b"pushdefault"))
         .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"remote")))
         .unwrap_or(b"origin");
+    let remote_name = remote;
     let (url, named) = approve(Some(repo), remote, true, options)?;
     super::quarantine::check_store(repo)?;
     let tracking = named
@@ -114,6 +115,7 @@ pub fn push_with(
     let local = local_refs(repo)?;
     let null = ObjectId::null(repo.object_hash());
     let mut specs = BTreeMap::new();
+    let mut push_sources = BTreeMap::new();
     let mut deletions = BTreeSet::new();
     let db = repo.inner.object_database()?;
     let mut reader = ReadSession::new(&db);
@@ -151,6 +153,15 @@ pub fn push_with(
             }
             id
         };
+        if options.pre_push.is_some() && !spec.source.is_empty() {
+            // Prefer a resolved source ref, but preserve revision expressions.
+            let source = [b"refs/heads/".as_slice(), b"refs/tags/"]
+                .into_iter()
+                .map(|prefix| [prefix, spec.source].concat())
+                .find(|name| local.get(name) == Some(&id))
+                .unwrap_or_else(|| spec.source.to_vec());
+            push_sources.insert(dest.clone(), source);
+        }
         specs.insert(dest, id);
     }
     if push.tags {
@@ -220,6 +231,31 @@ pub fn push_with(
         }
         let (updates, statuses) =
             plan_updates(repo, advertisement, &specs, &leases, push.force, cancel)?;
+        if !options.skip_pre_push
+            && let Some(hook) = options.pre_push.as_deref()
+        {
+            use std::io::Write;
+            let mut payload = Vec::new();
+            for update in &updates {
+                let source = if update.new == null.oid() {
+                    b"(delete)".as_slice()
+                } else {
+                    push_sources
+                        .get(&update.name)
+                        .map_or(update.name.as_slice(), Vec::as_slice)
+                };
+                payload.write_all(source)?;
+                write!(&mut payload, " {} ", ObjectId::from(update.new))?;
+                payload.write_all(&update.name)?;
+                writeln!(&mut payload, " {}", ObjectId::from(update.old))?;
+            }
+            hook.run(
+                repo,
+                named.as_deref().unwrap_or(remote_name),
+                &url,
+                &payload,
+            )?;
+        }
         Ok((
             updates,
             (

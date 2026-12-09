@@ -282,7 +282,7 @@ fn integer(value: &[u8]) -> Option<i64> {
     i64::try_from(signed.checked_mul(multiplier)?).ok()
 }
 
-fn boolean(entry: &Entry) -> Result<bool, Error> {
+pub(crate) fn boolean(entry: &Entry) -> Result<bool, Error> {
     let Some(value) = entry.value.as_deref() else {
         return Ok(true);
     };

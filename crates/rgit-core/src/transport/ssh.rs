@@ -254,7 +254,10 @@ impl<'a> Ssh<'a> {
         }
         let target = SshTarget::parse(url)?;
         let settings = match &options.ssh_runner {
-            Some(runner) => settings(repo, runner.configuration()?)?,
+            Some(runner) => match super::config_stack(repo, options)? {
+                Some(stack) => stack_settings(repo, &stack)?,
+                None => settings(repo, runner.configuration()?)?,
+            },
             None => SshSettings::default(),
         };
         Ok(Self {
@@ -446,6 +449,45 @@ impl Transport for CheckedSocket {
     }
 }
 
+fn stack_settings(
+    repo: Option<&Repository>,
+    stack: &[crate::store::config_stack::Setting],
+) -> Result<SshSettings, Error> {
+    let mut settings = SshSettings::default();
+    let mut trust = None;
+    for setting in stack.iter().rev() {
+        let field = match (
+            setting.entry.section.as_ref(),
+            setting.entry.subsection.as_deref(),
+            setting.entry.name.as_slice(),
+        ) {
+            (b"core", None, b"sshcommand") => &mut settings.command,
+            (b"ssh", None, b"variant") => &mut settings.variant,
+            _ => continue,
+        };
+        if field.is_some() {
+            continue;
+        }
+        if !setting.protected()
+            && let Some(repo) = repo
+        {
+            let trusted = if let Some(trusted) = trust {
+                trusted
+            } else {
+                let trusted =
+                    repo.execution_trusted(&crate::store::config_stack::safe_directories(stack)?)?;
+                trust = Some(trusted);
+                trusted
+            };
+            if !trusted {
+                return Err(Refusal::UntrustedRepository.into());
+            }
+        }
+        *field = Some(setting.entry.value.clone().unwrap_or_default());
+    }
+    Ok(settings)
+}
+
 fn settings(repo: Option<&Repository>, config: SshConfig) -> Result<SshSettings, Error> {
     let mut local = SshSettings::default();
     if let Some(repo) = repo {
@@ -458,7 +500,7 @@ fn settings(repo: Option<&Repository>, config: SshConfig) -> Result<SshSettings,
             *field = Some(entry.value.clone().unwrap_or_default());
         }
         if (local.command.is_some() || local.variant.is_some())
-            && !trusted_repository(repo, &config, owned_by_current_user)?
+            && !trusted_repository(repo, &config.safe_directories, owned_by_current_user)?
         {
             return Err(Refusal::UntrustedRepository.into());
         }
@@ -477,17 +519,33 @@ fn settings(repo: Option<&Repository>, config: SshConfig) -> Result<SshSettings,
     })
 }
 
+impl Repository {
+    /// Apply the SSH ownership boundary to all repository executable settings.
+    pub fn execution_trusted(&self, safe_directories: &[PathBuf]) -> Result<bool, Error> {
+        trusted_repository(self, safe_directories, owned_by_current_user)
+    }
+
+    pub fn config_stack(
+        &self,
+        dir: &std::path::Path,
+        selected: Option<crate::store::config_stack::Scope>,
+        includes: bool,
+        overrides: &[std::ffi::OsString],
+    ) -> Result<Vec<crate::store::config_stack::Setting>, crate::store::Error> {
+        crate::store::config_stack::load(dir, Some(&self.inner), selected, includes, overrides)
+    }
+}
+
 fn trusted_repository(
     repo: &Repository,
-    config: &SshConfig,
+    safe_directories: &[PathBuf],
     owned: impl Fn(&crate::fsx::Anchor) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
     let inner = &repo.inner;
     let root = inner
         .worktree_anchor()
         .unwrap_or_else(|| inner.git_anchor());
-    if config
-        .safe_directories
+    if safe_directories
         .iter()
         .any(|entry| safe_directory(entry, root.display_path()))
     {
@@ -594,16 +652,16 @@ mod tests {
                 .is_some()
         );
         assert_eq!(actual, crate::fsx::current_owner()?);
-        assert!(!trusted_repository(
-            &repo,
-            &SshConfig::default(),
-            foreign_process
-        )?);
+        assert!(!trusted_repository(&repo, &[], foreign_process)?);
         let config = SshConfig {
             safe_directories: vec![root],
             ..SshConfig::default()
         };
-        assert!(trusted_repository(&repo, &config, foreign_process)?);
+        assert!(trusted_repository(
+            &repo,
+            &config.safe_directories,
+            foreign_process
+        )?);
         Ok(())
     }
 }

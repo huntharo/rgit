@@ -62,7 +62,22 @@ impl<'a> Connection<'a> {
                 if authority.as_str().contains('@') || explicit_http_port {
                     return Err(Refusal::InvalidUrl.into());
                 }
-                Ok(Self::Http(Http::new(uri, options, mode)?))
+                let mut http = Http::new(uri.clone(), options, mode)?;
+                if options.credential_runner.is_some()
+                    && options.http_credential.is_none()
+                    && let Some(config) = super::config_stack(repo, options)?
+                    && super::credential::configured(&config)
+                {
+                    if let Some(repo) = repo
+                        && !repo.execution_trusted(
+                            &crate::store::config_stack::safe_directories(&config)?,
+                        )?
+                    {
+                        return Err(Refusal::UntrustedRepository.into());
+                    }
+                    http.helper = super::credential::Exchange::new(&uri, &config)?;
+                }
+                Ok(Self::Http(http))
             }
             Scheme::Ssh => Err(Refusal::InvalidUrl.into()),
         }
@@ -81,6 +96,9 @@ pub(super) struct Http<'a> {
     base: String,
     options: &'a Options,
     authorization: Option<header::HeaderValue>,
+    helper: Option<super::credential::Exchange>,
+    tried_helper: bool,
+    pending_helper: bool,
 }
 
 impl<'a> Http<'a> {
@@ -134,6 +152,9 @@ impl<'a> Http<'a> {
             base: uri.to_string().trim_end_matches('/').to_owned(),
             options,
             authorization,
+            helper: None,
+            tried_helper: false,
+            pending_helper: false,
         })
     }
 
@@ -155,7 +176,8 @@ impl<'a> Http<'a> {
         } else {
             "advertisement"
         };
-        for _ in 0..=4 {
+        let mut redirects = 0;
+        loop {
             self.options.cancellation.check()?;
             let mut headers = header::HeaderMap::new();
             if let Some(auth) = &self.authorization {
@@ -185,7 +207,41 @@ impl<'a> Http<'a> {
                 request.call()?
             };
             let status = response.status().as_u16();
+            if status == 401
+                && let (Some(exchange), Some(runner)) =
+                    (&mut self.helper, self.options.credential_runner.as_deref())
+            {
+                use super::CredentialOperation;
+                if self.tried_helper {
+                    if self.authorization.take().is_some() {
+                        exchange.notify(runner, CredentialOperation::Erase)?;
+                        self.pending_helper = false;
+                    }
+                } else {
+                    self.tried_helper = true;
+                    if let Some(HttpCredential::Basic { username, password }) =
+                        exchange.get(runner)?
+                    {
+                        if username.contains(':') {
+                            return Err(Error::Protocol("invalid Basic username"));
+                        }
+                        self.authorization = Some(
+                            header::HeaderValue::from_str(&format!(
+                                "Basic {}",
+                                STANDARD.encode(format!("{username}:{password}"))
+                            ))
+                            .map_err(|_| Error::Protocol("invalid credential authorization"))?,
+                        );
+                        self.pending_helper = true;
+                        continue;
+                    }
+                }
+            }
             if matches!(status, 301 | 302 | 307 | 308) {
+                if redirects == 4 {
+                    return Err(Error::Protocol("too many Smart Git redirects"));
+                }
+                redirects += 1;
                 let location = response
                     .headers()
                     .get(header::LOCATION)
@@ -235,9 +291,15 @@ impl<'a> Http<'a> {
             {
                 return Err(Error::Protocol("unexpected Smart Git Content-Type"));
             }
+            if self.pending_helper
+                && let (Some(exchange), Some(runner)) =
+                    (&self.helper, self.options.credential_runner.as_deref())
+            {
+                exchange.notify(runner, super::CredentialOperation::Store)?;
+                self.pending_helper = false;
+            }
             return Ok(response.into_body().into_reader());
         }
-        Err(Error::Protocol("too many Smart Git redirects"))
     }
 }
 

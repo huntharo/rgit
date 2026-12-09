@@ -250,6 +250,13 @@ impl ReftableCommit {
     }
 }
 
+use super::hooks::{self, Hook, HookCall, HookRunner};
+
+pub struct CommitHooks<'a> {
+    pub runner: &'a dyn HookRunner,
+    pub no_verify: bool,
+}
+
 use crate::signing::{Signer, Signing};
 
 impl Repository {
@@ -339,9 +346,32 @@ impl Repository {
         all: bool,
         signing: Signing<'_>,
     ) -> Result<CommitOutcome, Error> {
+        self.commit_with_hooks(request, all, signing, None)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub fn commit_with_hooks(
+        &self,
+        request: &CommitRequest,
+        all: bool,
+        signing: Signing<'_>,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let signer = self.commit_signer(signing)?;
-        if !all && let Some(outcome) = self.commit_integration_merge(request, signer.as_ref())? {
-            return Ok(outcome);
+        if !all
+            && hooks.is_none()
+            && let Some(outcome) = self.commit_integration_merge(request, signer.as_ref())?
+        {
+            return Ok((outcome, request.message.clone()));
+        }
+        if !all && hooks.is_some() && self.integration_merge_message()?.is_some() {
+            let mut request = request.clone();
+            request.message =
+                self.commit_hook_message(hooks.as_ref(), &request.message, false, true, None)?;
+            if let Some(outcome) = self.commit_integration_merge(&request, signer.as_ref())? {
+                post_commit(hooks.as_ref());
+                return Ok((outcome, request.message));
+            }
         }
         self.commit_index(
             Some(&request.message),
@@ -353,8 +383,8 @@ impl Repository {
                 all,
             },
             signer.as_ref(),
+            hooks,
         )
-        .map(|(outcome, _)| outcome)
     }
 
     /// Generate the title of a fixup or squash commit before the commit writes.
@@ -410,6 +440,16 @@ impl Repository {
         all: bool,
         signing: Signing<'_>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        self.amend_with_hooks(request, all, signing, None)
+    }
+
+    pub fn amend_with_hooks(
+        &self,
+        request: &AmendRequest,
+        all: bool,
+        signing: Signing<'_>,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let signer = self.commit_signer(signing)?;
         self.commit_index(
             request.message.as_deref(),
@@ -421,6 +461,7 @@ impl Repository {
                 all,
             },
             signer.as_ref(),
+            hooks,
         )
     }
 
@@ -437,6 +478,7 @@ impl Repository {
         committer: &Signature,
         mode: CommitMode,
         signer: Option<&Signer>,
+        hook_options: Option<CommitHooks<'_>>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let CommitMode {
             allow_empty,
@@ -526,6 +568,7 @@ impl Repository {
                 .raw
                 .to_vec(),
         };
+        let reused_message = amend && message.is_none();
         let message = message
             .or_else(|| old.as_ref().map(|commit| commit.message))
             .ok_or_else(|| invalid_input("missing commit message"))?;
@@ -549,6 +592,43 @@ impl Repository {
             .as_ref()
             .map(|worktree| self.prepare_commit_all(&anchors, worktree))
             .transpose()?;
+        let hook_index = if let Some(options) = &hook_options
+            && let Some((staged, worktree)) = staged.as_ref().zip(worktree.as_ref())
+            && ((!options.no_verify && options.runner.enabled(Hook::PreCommit))
+                || options.runner.enabled(Hook::PrepareCommitMsg)
+                || (!options.no_verify && options.runner.enabled(Hook::CommitMsg)))
+        {
+            self.install_commit_all_blobs(&anchors, worktree, staged)?;
+            let name = format!("rgit-hook-index-{}", super::object::unique_suffix());
+            let mut file = super::LockFile::acquire_at(&anchors.git, name.as_bytes())?;
+            let bytes = super::index::encode_index(&staged.state)?;
+            file.write_all(&bytes)?;
+            file.sync_content()?;
+            Some((file, format!("{name}.lock"), bytes))
+        } else {
+            None
+        };
+        let index_path = hook_index
+            .as_ref()
+            .map(|(_, name, _)| self.git_dir().join(name));
+        let message = self.commit_hook_message(
+            hook_options.as_ref(),
+            message,
+            reused_message,
+            false,
+            index_path.as_deref(),
+        )?;
+        if let Some((file, name, bytes)) = &hook_index {
+            file.confirm_ownership()?;
+            if super::branch::read(&anchors.git, name.as_bytes(), bytes.len().saturating_add(1))?
+                .as_ref()
+                != Some(bytes)
+            {
+                return Err(Error::UnsupportedCapability(
+                    "hooks that rewrite the commit -a temporary index",
+                ));
+            }
+        }
         let plan = if let Some(staged) = &staged {
             let objects = staged.blobs.iter().map(|(_, id, _)| *id).collect();
             self.plan_tree_from_entries(&anchors, &staged.state.entries, &objects)?
@@ -572,7 +652,7 @@ impl Repository {
         data.extend_from_slice(b"\ncommitter ");
         data.extend_from_slice(&format_signature(committer));
         data.extend_from_slice(b"\n\n");
-        data.extend_from_slice(message);
+        data.extend_from_slice(&message);
         if let Some(signer) = signer {
             signer.sign_commit(hash, &mut data)?;
         }
@@ -664,6 +744,16 @@ impl Repository {
             index.publish_synced()?;
             super::commit_all::clear(&anchors.git)?;
         }
+        post_commit(hook_options.as_ref());
+        if let Some(options) = hook_options
+            && amend
+            && let Some(parent) = parent
+        {
+            let input = format!("{parent} {id}\n");
+            let mut call = HookCall::new(&[b"amend"]);
+            call.input = input.as_bytes();
+            let _ = hooks::gate(options.runner, Hook::PostRewrite, call);
+        }
         Ok((
             CommitOutcome {
                 id,
@@ -671,8 +761,65 @@ impl Repository {
                 reference,
                 parent: parents.first().copied(),
             },
-            message.to_vec(),
+            message,
         ))
+    }
+
+    fn commit_hook_message(
+        &self,
+        options: Option<&CommitHooks<'_>>,
+        message: &[u8],
+        reused_message: bool,
+        merge: bool,
+        index: Option<&std::path::Path>,
+    ) -> Result<Vec<u8>, Error> {
+        let Some(options) = options else {
+            return Ok(message.to_vec());
+        };
+        let run = |hook, args: &[&[u8]]| {
+            let mut call = HookCall::new(args);
+            call.index = index;
+            call.no_editor = true;
+            hooks::gate(options.runner, hook, call)
+        };
+        if !options.no_verify {
+            run(Hook::PreCommit, &[])?;
+        }
+        let prepare = options.runner.enabled(Hook::PrepareCommitMsg);
+        let verify = !options.no_verify && options.runner.enabled(Hook::CommitMsg);
+        if !prepare && !verify {
+            return Ok(message.to_vec());
+        }
+        let name = b"COMMIT_EDITMSG";
+        let git = self.inner.git_anchor();
+        hooks::write_message(git, name, message)?;
+        let absolute = self.git_dir().join("COMMIT_EDITMSG");
+        let path = if self
+            .work_dir()
+            .is_some_and(|root| self.git_dir() == root.join(".git"))
+        {
+            b".git/COMMIT_EDITMSG".as_slice()
+        } else {
+            absolute.as_os_str().as_encoded_bytes()
+        };
+        if prepare {
+            if reused_message {
+                run(Hook::PrepareCommitMsg, &[path, b"commit", b"HEAD"])?;
+            } else {
+                run(
+                    Hook::PrepareCommitMsg,
+                    &[path, if merge { b"merge" } else { b"message" }],
+                )?;
+            }
+        }
+        if verify {
+            run(Hook::CommitMsg, &[path])?;
+        }
+        let edited = hooks::read_message(git, name)?;
+        if edited.trim_ascii().is_empty() {
+            return Err(invalid_input("empty commit message after hook"));
+        }
+        Ok(edited)
     }
 
     /// Read a parent commit through the anchored object store.
@@ -895,4 +1042,12 @@ fn invalid_input(message: &'static str) -> Error {
         std::io::ErrorKind::InvalidInput,
         message,
     )))
+}
+
+fn post_commit(options: Option<&CommitHooks<'_>>) {
+    if let Some(options) = options {
+        let mut call = HookCall::new(&[]);
+        call.no_editor = true;
+        let _ = hooks::gate(options.runner, Hook::PostCommit, call);
+    }
 }
