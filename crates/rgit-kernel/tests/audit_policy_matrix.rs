@@ -1,0 +1,388 @@
+#![forbid(unsafe_code)]
+
+use rgit_kernel::{
+    KernelError,
+    merge::{Entry, EntryPlan, Stages, resolve_entry},
+    oid::Oid,
+    path::{validate_component, validate_path},
+    refname::validate_refname,
+    transport::{Refusal, Rewrite, Scheme, config_refusal, rewrite, scheme},
+};
+
+#[derive(Clone, Copy, Debug)]
+enum Leaf {
+    Absent,
+    FileA,
+    FileB,
+    Executable,
+    Symlink,
+    Directory,
+}
+
+impl Leaf {
+    const ALL: [Self; 6] = [
+        Self::Absent,
+        Self::FileA,
+        Self::FileB,
+        Self::Executable,
+        Self::Symlink,
+        Self::Directory,
+    ];
+
+    fn entry(self) -> Option<Entry> {
+        let (mode, byte) = match self {
+            Self::Absent => return None,
+            Self::FileA => (0o100644, 1),
+            Self::FileB => (0o100644, 2),
+            Self::Executable => (0o100755, 1),
+            Self::Symlink => (0o120000, 3),
+            Self::Directory => (0o040000, 4),
+        };
+        Some(Entry {
+            mode,
+            oid: Oid::Sha1([byte; 20]),
+        })
+    }
+}
+
+fn regular(entry: Entry) -> bool {
+    matches!(entry.mode, 0o100644 | 0o100755)
+}
+
+/// A deliberately direct state model. Trivial three-way identities are
+/// handled first. A nontrivial content merge is possible only for regular
+/// files whose mode changes do not disagree.
+fn entry_oracle(stages: Stages) -> EntryPlan {
+    if stages.ours == stages.theirs {
+        return EntryPlan::Resolved(stages.ours);
+    }
+    if stages.base == stages.ours {
+        return EntryPlan::Resolved(stages.theirs);
+    }
+    if stages.base == stages.theirs {
+        return EntryPlan::Resolved(stages.ours);
+    }
+    let (Some(ours), Some(theirs)) = (stages.ours, stages.theirs) else {
+        return EntryPlan::Unmerged(stages);
+    };
+    if !regular(ours) || !regular(theirs) || stages.base.is_some_and(|base| !regular(base)) {
+        return EntryPlan::Unmerged(stages);
+    }
+    let mode = match stages.base {
+        _ if ours.mode == theirs.mode => ours.mode,
+        Some(base) if base.mode == ours.mode => theirs.mode,
+        Some(base) if base.mode == theirs.mode => ours.mode,
+        _ => return EntryPlan::Unmerged(stages),
+    };
+    let oid = match stages.base {
+        _ if ours.oid == theirs.oid => ours.oid,
+        Some(base) if base.oid == ours.oid => theirs.oid,
+        Some(base) if base.oid == theirs.oid => ours.oid,
+        _ => return EntryPlan::MergeBlob { mode, stages },
+    };
+    EntryPlan::Resolved(Some(Entry { mode, oid }))
+}
+
+#[test]
+fn every_three_way_entry_combination_matches_the_state_model() {
+    for base in Leaf::ALL {
+        for ours in Leaf::ALL {
+            for theirs in Leaf::ALL {
+                let stages = Stages {
+                    base: base.entry(),
+                    ours: ours.entry(),
+                    theirs: theirs.entry(),
+                };
+                assert_eq!(
+                    resolve_entry(stages),
+                    entry_oracle(stages),
+                    "base={base:?}, ours={ours:?}, theirs={theirs:?}"
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UrlCase {
+    raw: &'static [u8],
+    expected: Result<Scheme, Refusal>,
+}
+
+#[test]
+fn url_schemes_rewrites_and_smuggled_bytes_are_exhaustive() {
+    let cases = [
+        UrlCase {
+            raw: b"http://host/repo",
+            expected: Ok(Scheme::Http),
+        },
+        UrlCase {
+            raw: b"https://host/repo",
+            expected: Ok(Scheme::Https),
+        },
+        UrlCase {
+            raw: b"ssh://host/repo",
+            expected: Ok(Scheme::Ssh),
+        },
+        UrlCase {
+            raw: b"git://host/repo",
+            expected: Err(Refusal::UnsupportedScheme),
+        },
+        UrlCase {
+            raw: b"file:///repo",
+            expected: Err(Refusal::UnsupportedScheme),
+        },
+        UrlCase {
+            raw: b"ext::command",
+            expected: Err(Refusal::RemoteHelper),
+        },
+        UrlCase {
+            raw: b"fd::3",
+            expected: Err(Refusal::RemoteHelper),
+        },
+        UrlCase {
+            raw: b"unknown://host/repo",
+            expected: Err(Refusal::UnsupportedScheme),
+        },
+        UrlCase {
+            raw: b"host:path",
+            expected: Err(Refusal::UnsupportedScheme),
+        },
+        UrlCase {
+            raw: b"https:/host/repo",
+            expected: Err(Refusal::UnsupportedScheme),
+        },
+        UrlCase {
+            raw: b"",
+            expected: Err(Refusal::InvalidUrl),
+        },
+        UrlCase {
+            raw: b"https://host/white space",
+            expected: Err(Refusal::InvalidUrl),
+        },
+        UrlCase {
+            raw: b"https://host/tab\tpath",
+            expected: Err(Refusal::InvalidUrl),
+        },
+        UrlCase {
+            raw: b"https://host/newline\npath",
+            expected: Err(Refusal::InvalidUrl),
+        },
+        UrlCase {
+            raw: b"https://host/back\\slash",
+            expected: Err(Refusal::InvalidUrl),
+        },
+        UrlCase {
+            raw: b"https://host/del\x7fpath",
+            expected: Err(Refusal::InvalidUrl),
+        },
+    ];
+    let replacements: [&[u8]; 5] = [
+        b"https://safe/",
+        b"ssh://safe/",
+        b"ext::blocked/",
+        b"file:///blocked/",
+        b"https://safe/white space/",
+    ];
+
+    for case in cases {
+        assert_eq!(
+            scheme(case.raw),
+            case.expected,
+            "direct URL: {:?}",
+            case.raw
+        );
+        for replacement in replacements {
+            let rules = [
+                Rewrite {
+                    prefix: b"alias:",
+                    replacement: b"https://tie-wins/",
+                },
+                Rewrite {
+                    prefix: b"alias:",
+                    replacement: b"ssh://tie-loses/",
+                },
+                Rewrite {
+                    prefix: b"alias:deep/",
+                    replacement,
+                },
+            ];
+            let Ok(Some(rewritten)) = rewrite(b"alias:deep/repo", &rules) else {
+                panic!("longest prefix rewrite must fit the allocation budget");
+            };
+            let expected = [replacement, b"repo"].concat();
+            assert_eq!(rewritten, expected);
+            assert_eq!(scheme(&rewritten), scheme(&expected));
+        }
+    }
+}
+
+#[test]
+fn forbidden_config_policy_is_a_complete_cartesian_matrix() {
+    let sections: [&[u8]; 13] = [
+        b"include",
+        b"includeif",
+        b"core",
+        b"filter",
+        b"lfs",
+        b"credential",
+        b"gpg",
+        b"commit",
+        b"tag",
+        b"push",
+        b"remote",
+        b"http",
+        b"protocol",
+    ];
+    let names: [&[u8]; 27] = [
+        b"path",
+        b"hookspath",
+        b"fsmonitor",
+        b"sshcommand",
+        b"clean",
+        b"smudge",
+        b"process",
+        b"required",
+        b"helper",
+        b"program",
+        b"defaultkeycommand",
+        b"gpgsign",
+        b"vcs",
+        b"uploadpack",
+        b"receivepack",
+        b"proxy",
+        b"extraheader",
+        b"sslcert",
+        b"sslkey",
+        b"cookiefile",
+        b"sslcainfo",
+        b"sslcapath",
+        b"allow",
+        b"sslverify",
+        b"url",
+        b"fetch",
+        b"benign",
+    ];
+    for section in sections {
+        for name in names {
+            for disabled in [false, true] {
+                let expected = match (section, name, disabled) {
+                    (b"include" | b"includeif", _, _) => Some(Refusal::ConfigInclude),
+                    (b"core", b"hookspath", _) => Some(Refusal::Hooks),
+                    (b"core", b"fsmonitor", false) => Some(Refusal::FsMonitor),
+                    (b"core", b"sshcommand", _) => Some(Refusal::ExternalSsh),
+                    (b"filter", b"clean" | b"smudge" | b"process" | b"required", _) => {
+                        Some(Refusal::Filter)
+                    }
+                    (b"lfs", _, _) => Some(Refusal::Filter),
+                    (b"credential", b"helper", _) => Some(Refusal::CredentialHelper),
+                    (b"gpg", b"program" | b"defaultkeycommand", _) => Some(Refusal::Signing),
+                    (b"commit" | b"tag" | b"push", b"gpgsign", false) => Some(Refusal::Signing),
+                    (b"remote", b"vcs" | b"uploadpack" | b"receivepack", _) => {
+                        Some(Refusal::RemoteHelper)
+                    }
+                    (
+                        b"http",
+                        b"proxy" | b"extraheader" | b"sslcert" | b"sslkey" | b"cookiefile"
+                        | b"sslcainfo" | b"sslcapath",
+                        _,
+                    )
+                    | (b"remote", b"proxy", _)
+                    | (b"protocol", b"allow", _) => Some(Refusal::NetworkOverride),
+                    (b"http", b"sslverify", true) => Some(Refusal::NetworkOverride),
+                    _ => None,
+                };
+                assert_eq!(
+                    config_refusal(section, name, disabled),
+                    expected,
+                    "section={section:?}, name={name:?}, disabled={disabled}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn path_and_refname_boundary_matrix_is_fail_closed() {
+    let rejected_components: [&[u8]; 18] = [
+        b"",
+        b".",
+        b"..",
+        b".git",
+        b".GIT",
+        b"git~1",
+        b"GIT~1",
+        b"name.",
+        b"name ",
+        b"a/b",
+        b"a\\b",
+        b"a:b",
+        b"a\0b",
+        b".g\xe2\x80\x8cit",
+        b".git\xe2\x81\xaa",
+        b"\xef\xbb\xbf.git",
+        b".\xef\xbb\xbfGit",
+        b"git\xe2\x80\x8c~1",
+    ];
+    for component in rejected_components {
+        assert_eq!(
+            validate_component(component),
+            Err(KernelError::InvalidPath),
+            "component={component:?}"
+        );
+    }
+    for component in [
+        b"ordinary".as_slice(),
+        b".gitx",
+        b"git~2",
+        b"control\x01byte",
+        b"non-utf8-\xff",
+    ] {
+        assert_eq!(validate_component(component), Ok(()), "{component:?}");
+    }
+    for path in [b"/a".as_slice(), b"a/", b"a//b", b"a/../b", b"a/.git/b"] {
+        assert_eq!(
+            validate_path(path),
+            Err(KernelError::InvalidPath),
+            "{path:?}"
+        );
+    }
+    assert_eq!(validate_path(b"a/control\x01byte"), Ok(()));
+
+    let invalid_refs: [&[u8]; 20] = [
+        b"main",
+        b"/main",
+        b"refs/",
+        b"refs//main",
+        b"refs/.main",
+        b"refs/main.",
+        b"refs/main.lock",
+        b"refs/a..b",
+        b"refs/a@{b",
+        b"refs/a b",
+        b"refs/a\tb",
+        b"refs/a\nb",
+        b"refs/a\x7fb",
+        b"refs/a~b",
+        b"refs/a^b",
+        b"refs/a:b",
+        b"refs/a?b",
+        b"refs/a*b",
+        b"refs/a[b",
+        b"refs/a\\b",
+    ];
+    for name in invalid_refs {
+        assert_eq!(
+            validate_refname(name),
+            Err(KernelError::InvalidRefName),
+            "ref={name:?}"
+        );
+    }
+    for name in [
+        b"refs/heads/main".as_slice(),
+        b"refs/tags/@",
+        b"refs/heads/non-utf8-\xff",
+    ] {
+        assert_eq!(validate_refname(name), Ok(()), "ref={name:?}");
+    }
+}

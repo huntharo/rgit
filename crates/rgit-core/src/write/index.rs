@@ -214,6 +214,9 @@ impl Repository {
         };
         super::object::check_object_store(&anchors.common)?;
         config.resolve_conflicts = super::merge::can_stage_resolution(self, &anchors.git)?;
+        if self.inner.format().reftable && !config.resolve_conflicts {
+            return Err(Error::UnsupportedCapability("add with reftable"));
+        }
         for _ in 0..2 {
             if let Some(outcome) = self.add_attempt(&anchors, &pathspecs, config)? {
                 return Ok(outcome);

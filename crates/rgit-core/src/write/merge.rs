@@ -1207,6 +1207,8 @@ impl IntegrationPlan {
                 .into_iter()
                 .map(<[u8]>::to_vec)
                 .collect();
+        let path_index: BTreeSet<&[u8]> = paths.iter().map(|path| path.as_slice()).collect();
+        let mut conflict_name_work = 0;
         for path in collisions {
             let leaf = plan
                 .worktree
@@ -1224,9 +1226,8 @@ impl IntegrationPlan {
             let mut sibling = stem.clone();
             let mut count = 0;
             let wt = history.local.workdir()?;
-            while paths.iter().any(|candidate| {
-                candidate.as_slice() == sibling || super::branch::is_parent(&sibling, candidate)
-            }) || plan.worktree.contains_key(&sibling)
+            while path_or_descendant_exists(&path_index, &sibling, &mut conflict_name_work)
+                || plan.worktree.contains_key(&sibling)
                 || wt.lstat(&sibling)?.is_some()
             {
                 count += 1;
@@ -1264,6 +1265,23 @@ impl IntegrationPlan {
         }
         encode_index(hash, &entries)
     }
+}
+
+fn path_or_descendant_exists(paths: &BTreeSet<&[u8]>, candidate: &[u8], work: &mut usize) -> bool {
+    *work = work.saturating_add(1);
+    if paths.contains(candidate) {
+        return true;
+    }
+    let mut prefix = candidate.to_vec();
+    prefix.push(b'/');
+    *work = work.saturating_add(1);
+    paths
+        .range::<[u8], _>((
+            std::ops::Bound::Included(prefix.as_slice()),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|path| path.starts_with(&prefix))
 }
 
 struct ReplayChange {
@@ -1484,4 +1502,32 @@ pub(super) fn can_stage_resolution(repo: &Repository, git: &Anchor) -> Result<bo
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod audit_scaling_tests {
+    use std::collections::BTreeSet;
+
+    use super::path_or_descendant_exists;
+
+    fn work(paths: usize) -> usize {
+        let names = (0..paths)
+            .map(|index| format!("path-{index:06}/child").into_bytes())
+            .collect::<Vec<_>>();
+        let index = names.iter().map(Vec::as_slice).collect::<BTreeSet<_>>();
+        let mut work = 0;
+        assert!(!path_or_descendant_exists(&index, b"unoccupied", &mut work));
+        assert!(path_or_descendant_exists(&index, b"path-000000", &mut work));
+        work
+    }
+
+    #[test]
+    fn conflict_sibling_lookup_has_a_subquadratic_work_budget() {
+        let small = work(10);
+        let large = work(1_000);
+        assert!(
+            large <= small.saturating_mul(20),
+            "100x paths performed {large} probes after {small}"
+        );
+    }
 }

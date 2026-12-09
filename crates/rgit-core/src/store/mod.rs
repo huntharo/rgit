@@ -67,7 +67,7 @@ impl fmt::Display for Error {
             Self::UnsupportedExtension(name) => {
                 write!(
                     f,
-                    "unsupported repository extension {:?}",
+                    "unsupported repository extension {}",
                     name.escape_ascii()
                 )
             }
@@ -83,8 +83,8 @@ impl fmt::Display for Error {
             Self::MissingObject(oid) => {
                 write!(f, "missing object {}", oid.as_bytes().escape_ascii())
             }
-            Self::MissingRef(name) => write!(f, "missing reference {:?}", name.escape_ascii()),
-            Self::InvalidRef(name) => write!(f, "invalid reference {:?}", name.escape_ascii()),
+            Self::MissingRef(name) => write!(f, "missing reference {}", name.escape_ascii()),
+            Self::InvalidRef(name) => write!(f, "invalid reference {}", name.escape_ascii()),
             Self::RefCycle => f.write_str("symbolic reference cycle"),
             Self::DeltaCycle => f.write_str("pack delta cycle"),
             Self::Inflate(err) => write!(f, "invalid zlib stream: {}", err.as_str()),
@@ -152,4 +152,25 @@ fn oid_from_hex(kind: HashKind, hex: &[u8]) -> Result<Oid, Error> {
         return Err(Error::Malformed("object ID for this repository"));
     }
     Ok(oid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn byte_names_render_as_content_instead_of_iterator_debug() {
+        assert_eq!(
+            Error::UnsupportedExtension(b"refstorage".to_vec()).to_string(),
+            "unsupported repository extension refstorage"
+        );
+        assert_eq!(
+            Error::MissingRef(b"refs/heads/non\xffutf8".to_vec()).to_string(),
+            "missing reference refs/heads/non\\xffutf8"
+        );
+        assert_eq!(
+            Error::InvalidRef(b"bad\nref".to_vec()).to_string(),
+            "invalid reference bad\\nref"
+        );
+    }
 }
