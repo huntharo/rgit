@@ -34,6 +34,7 @@ impl Repository {
                 all: true,
                 delete: true,
                 write_midx: true,
+                write_bitmap: false,
             },
             &selected,
             |id| reachable.contains(&id) || expired.contains(&id),

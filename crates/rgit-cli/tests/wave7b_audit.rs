@@ -543,6 +543,9 @@ fn offset_delta_packs_pass_c_git_strict_readers_at_each_scale() -> Result {
             let temp = tempfile::tempdir()?;
             let repo = temp.path().join("sample");
             init(&repo, hash, "files", false)?;
+            // This fixture needs a loose inventory for rgit to repack.
+            git(&repo, &["config", "maintenance.auto", "false"])?;
+            git(&repo, &["config", "gc.auto", "0"])?;
             let mut rng = SplitMix64(913);
             let mut bytes: Vec<_> = (0..512).flat_map(|_| rng.next().to_le_bytes()).collect();
             for version in 0..count {

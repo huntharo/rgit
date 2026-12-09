@@ -344,7 +344,7 @@ impl LocalRepository {
                 .decode(self)?
                 .entries
                 .iter()
-                .any(|entry| entry.stat[6] == 0o160000)
+                .any(|entry| entry.mode == 0o160000)
         {
             return Err(Error::UnsupportedCapability(
                 "moving a worktree with submodules",

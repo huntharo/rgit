@@ -6,14 +6,13 @@ use std::{
     io::{Read, Write},
 };
 
-use crate::inspection::validate_path;
+use crate::inspection::{IndexState, StoredEntry, validate_path};
 
 use rgit_kernel::{
     index::{self, Entry, Version},
     oid::{HashKind, ObjectKind, Oid},
     tree::{self, TreeMode},
 };
-use sha2::{Digest, Sha256};
 
 use crate::{
     Error,
@@ -115,47 +114,59 @@ impl IndexSnapshot {
         self.0.as_deref()
     }
 
-    pub(super) fn decode(&self, repo: &LocalRepository) -> Result<index::Index<'_>, Error> {
-        let hash = repo.hash();
-        let config = repo.store.config();
+    pub(super) fn decode(&self, repo: &LocalRepository) -> Result<IndexState, Error> {
         for (section, key) in [
             (b"core".as_slice(), b"splitindex".as_slice()),
             (b"core", b"sparsecheckout"),
             (b"index", b"sparse"),
-            (b"feature", b"manyfiles"),
         ] {
-            for config in [Some(config), repo.store.worktree_config()]
+            for config in [Some(repo.store.config()), repo.store.worktree_config()]
                 .into_iter()
                 .flatten()
             {
                 if config.boolean(section, key).map_err(boxed)? == Some(true) {
-                    return Err(Error::UnsupportedCapability(
-                        "split, sparse or version 4 index",
-                    ));
-                }
-                if let Some(version) = config.get(b"index", None, b"version")
-                    && !matches!(version.value.as_deref(), Some(b"2" | b"3"))
-                {
-                    return Err(Error::UnsupportedCapability("index version"));
+                    return Err(Error::UnsupportedCapability("split or sparse index"));
                 }
             }
         }
-        let Some(bytes) = &self.0 else {
-            return Ok(index::Index {
-                version: Version::V2,
+        let modified = std::time::UNIX_EPOCH;
+        let hash = repo.hash();
+        let mut index = match self.bytes() {
+            Some(bytes) => crate::inspection::decode_index(bytes, hash, modified)?,
+            None => IndexState {
+                version: 2,
+                hash,
                 entries: Vec::new(),
-                extensions: b"",
-                checksum: Oid::from_bytes(hash, &[0; 32][..hash.byte_len()])?,
-            });
+                modified,
+            },
         };
-        let result = index::decode(bytes, hash)?;
-        let (body, digest) = index::split_checksum(bytes, hash)?;
-        index::verify_checksum(digest, checksum(hash, body)?)?;
-        Ok(result)
+        index.version = repo.index_version(self.bytes())?;
+        Ok(index)
     }
 }
 
-pub(super) fn indexed(entries: &[Entry<'_>]) -> Result<Tree, Error> {
+impl LocalRepository {
+    pub(super) fn index_version(&self, current: Option<&[u8]>) -> Result<u8, Error> {
+        let mut version = None;
+        let mut many_files = None;
+        for config in [self.store.worktree_config(), Some(self.store.config())]
+            .into_iter()
+            .flatten()
+        {
+            if version.is_none() {
+                version = config
+                    .get(b"index", None, b"version")
+                    .map(|entry| entry.value.as_deref().unwrap_or_default());
+            }
+            if many_files.is_none() {
+                many_files = config.boolean(b"feature", b"manyfiles").map_err(boxed)?;
+            }
+        }
+        super::index::index_write_version(version, many_files == Some(true), current)
+    }
+}
+
+pub(super) fn indexed(entries: &[StoredEntry]) -> Result<Tree, Error> {
     let mut map = BTreeMap::new();
     for entry in entries {
         if entry.stage != 0 {
@@ -164,64 +175,62 @@ pub(super) fn indexed(entries: &[Entry<'_>]) -> Result<Tree, Error> {
         if entry.assume_valid
             || entry.skip_worktree
             || entry.intent_to_add
-            || entry.stat[6] == 0o160000
+            || entry.mode == 0o160000
         {
             return Err(Error::UnsupportedCapability("special index entries"));
         }
         map.insert(
             entry.path.to_vec(),
             Leaf {
-                mode: entry.stat[6],
-                oid: entry.oid,
+                mode: entry.mode,
+                oid: entry.id.oid(),
             },
         );
     }
     Ok(map)
 }
 
-fn checksum(hash: HashKind, bytes: &[u8]) -> Result<Oid, Error> {
-    Ok(match hash {
-        HashKind::Sha1 => {
-            let mut digest = sha1dc::Hasher::new();
-            digest.update(bytes);
-            Oid::Sha1(
-                *digest
-                    .finalize()
-                    .map_err(|_| boxed(crate::store::Error::Collision))?
-                    .as_bytes(),
-            )
-        }
-        HashKind::Sha256 => Oid::Sha256(Sha256::digest(bytes).into()),
-    })
-}
-
-pub(super) fn encode_index(hash: HashKind, entries: &[Entry<'_>]) -> Result<Vec<u8>, Error> {
-    let version = if entries
-        .iter()
-        .any(|entry| entry.skip_worktree || entry.intent_to_add)
-    {
-        Version::V3
+pub(super) fn encode_index(
+    hash: HashKind,
+    requested: u8,
+    entries: &[Entry<'_>],
+) -> Result<Vec<u8>, Error> {
+    let mut body = if requested == 4 {
+        crate::inspection::encode_native_index(entries, requested, hash)?
     } else {
-        Version::V2
-    };
-    let mut body = match index::encode_body(entries, version, hash) {
-        Ok(body) => body,
-        #[cfg(unix)]
-        Err(rgit_kernel::KernelError::InvalidPath) => {
-            crate::inspection::encode_native_index(entries, version)?
+        let extended = entries
+            .iter()
+            .any(|entry| entry.skip_worktree || entry.intent_to_add);
+        let version = if requested == 3 || extended {
+            Version::V3
+        } else {
+            Version::V2
+        };
+        match index::encode_body(entries, version, hash) {
+            Ok(body) => body,
+            #[cfg(unix)]
+            Err(rgit_kernel::KernelError::InvalidPath) => crate::inspection::encode_native_index(
+                entries,
+                if version == Version::V3 { 3 } else { 2 },
+                hash,
+            )?,
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
     };
-    body.extend_from_slice(checksum(hash, &body)?.as_bytes());
+    body.extend_from_slice(crate::inspection::hash_bytes(hash, &body)?.as_slice());
     Ok(body)
 }
 
-pub(super) fn tree_index(hash: HashKind, tree: &Tree) -> Result<Vec<u8>, Error> {
+pub(super) fn tree_index(
+    repo: &LocalRepository,
+    current: Option<&[u8]>,
+    tree: &Tree,
+) -> Result<Vec<u8>, Error> {
     let entries = tree
         .iter()
         .map(|(path, leaf)| entry(path, *leaf))
         .collect::<Vec<_>>();
-    encode_index(hash, &entries)
+    encode_index(repo.hash(), repo.index_version(current)?, &entries)
 }
 
 pub(super) fn entry(path: &[u8], leaf: Leaf) -> Entry<'_> {
@@ -661,7 +670,7 @@ impl Checkout {
             require_identity(parent, leaf, expected)?;
             self.confirm_leaf(path, parent, leaf)?;
             let clone_source = clone_from.and_then(|source| clone_candidate(source, path, change));
-            publish_file(parent, leaf, change, expected, clone_source.as_ref())?;
+            publish_file(parent, leaf, change, expected, clone_source.as_ref(), None)?;
             failpoint("checkout.after-leaf")?;
         }
         Ok(())
@@ -878,12 +887,42 @@ fn clone_candidate(source: &Anchor, path: &[u8], change: &Change) -> Option<File
     Some(file)
 }
 
+pub(super) fn replace_regular(
+    wt: &Anchor,
+    path: &[u8],
+    observed: Meta,
+    previous: &[u8],
+    replacement: (Vec<u8>, Oid),
+) -> Result<(), Error> {
+    let Kind::File { executable } = observed.kind else {
+        return Err(WorkflowError::ChangedPath(path.to_vec()).into());
+    };
+    let (parent, leaf) = match path.iter().rposition(|&byte| byte == b'/') {
+        Some(slash) => (wt.sub(&path[..slash])?, &path[slash + 1..]),
+        None => (wt.clone(), path),
+    };
+    let (data, oid) = replacement;
+    let mode = if executable { 0o100755 } else { 0o100644 };
+    publish_file(
+        &parent,
+        leaf,
+        &Change {
+            data,
+            leaf: Leaf { mode, oid },
+        },
+        Some(observed),
+        None,
+        Some(previous),
+    )
+}
+
 fn publish_file(
     parent: &Anchor,
     leaf: &[u8],
     change: &Change,
     expected: Option<Meta>,
     clone_source: Option<&File>,
+    previous: Option<&[u8]>,
 ) -> Result<(), Error> {
     let temp = format!(".rgit-checkout-{}", unique_suffix());
     let temp = temp.as_bytes();
@@ -894,6 +933,12 @@ fn publish_file(
     }
     let result = (|| {
         require_identity(parent, leaf, expected)?;
+        if let Some(previous) = previous {
+            if !file_matches(parent.open_read(leaf)?.0, previous)? {
+                return Err(WorkflowError::ChangedPath(leaf.to_vec()).into());
+            }
+            require_identity(parent, leaf, expected)?;
+        }
         if expected.is_some() {
             parent.replace_worktree(temp, leaf)?;
         } else {

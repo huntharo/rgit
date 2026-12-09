@@ -40,6 +40,7 @@ mod rebase;
 mod refs;
 mod refs_migrate;
 mod remote;
+mod rerere;
 mod reset;
 mod restore;
 mod rm_mv;
@@ -76,6 +77,7 @@ pub use refs::{
     RefPublishedUnsyncedError, RefUpdate, ReflogAppendError,
 };
 pub use remote::RemoteUrls;
+pub use rerere::RerereAction;
 pub use reset::ResetMode;
 pub use stash::SavedStash;
 pub use update_ref::{RefAction, RefEdit};

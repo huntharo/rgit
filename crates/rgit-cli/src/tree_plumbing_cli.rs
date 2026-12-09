@@ -85,6 +85,8 @@ pub struct ReadTreeArgs {
 
 #[derive(Args)]
 pub struct UpdateIndexArgs {
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=4), conflicts_with_all = ["refresh", "index_info"])]
+    index_version: Option<u8>,
     #[arg(long, conflicts_with_all = [
         "index_info", "add", "remove", "force_remove", "cacheinfo", "chmod",
         "skip_worktree", "no_skip_worktree", "assume_unchanged", "no_assume_unchanged", "paths"
@@ -445,6 +447,7 @@ fn update_index(repo: &Repository, directory: &Path, args: &UpdateIndexArgs) -> 
         UpdateIndexOptions {
             add: args.add,
             remove: args.remove,
+            version: args.index_version,
         },
     )?;
     Ok(())

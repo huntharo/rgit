@@ -916,12 +916,6 @@ fn add_refuses_unsupported_index_states() -> Result {
         &["update-index", "--no-assume-unchanged", "tracked.txt"],
     )?;
 
-    git(&root, &["update-index", "--index-version", "4"])?;
-    assert_refused(&root, &[b"new.txt"], |error| {
-        matches!(error, Error::UnsupportedCapability(_))
-    })?;
-    git(&root, &["update-index", "--index-version", "2"])?;
-
     git(&root, &["update-index", "--split-index"])?;
     assert_refused(&root, &[b"new.txt"], |error| {
         matches!(error, Error::UnsupportedCapability(_))

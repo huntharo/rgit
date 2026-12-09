@@ -51,7 +51,7 @@ execution is prohibited.
 | `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
 | `rgit clone [--depth <n>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
 | `rgit fetch [--prune] [--tags] [--depth <n>\|--unshallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
-| `rgit repack [-a] [-d] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
+| `rgit repack [-a] [-d] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
 | `rgit gc` | Consolidate packs, compact a reftable stack and prune redundant loose copies. |
 | `rgit commit-graph write --reachable` | Publish a single commit-graph from HEAD and refs, including annotated tags. |
 | `rgit commit-graph verify` | Check the graph's checksum, layout, generation numbers and commit metadata. |
@@ -250,7 +250,13 @@ metadata and normalized hunk content are retained for inner diffs. Matching
 can differ from C Git's global assignment on dense, ambiguous or heavily
 rewritten series.
 
-Index writes support complete v2 and v3 indexes. They publish through
+Index writes support complete v2, v3 and v4 indexes. Set
+`update-index --index-version 2|3|4` to rewrite the index in one
+transaction. Writers honor `index.version`, keep an existing v4 index when
+the setting is absent, and use v4 for new indexes under `feature.manyFiles`.
+Version 4 uses Git's path-prefix compression, including repeated paths at
+different conflict stages. Readers accept `EOIE` and `IEOT` as optional
+extensions. Writers rebuild both extensions for a nonempty v4 index. They publish through
 `index.lock` after comparing the previously read index. A worktree projection
 verifies the tracked preimage for a merge and preserves unrelated untracked
 files. Reset permits an already materialized target with matching content.
@@ -325,9 +331,10 @@ needs, so a refused `add` or `commit` behind a held lock can leave new complete,
 unreferenced loose objects (existing objects, refs, index and worktree are
 unchanged). This follows the objects-before-names rule.
 
-- Repositories: bare repositories for `add`/`commit`; unsupported extensions (at discovery); index version 4, `index.version` other
-  than 2/3, `feature.manyFiles`, split index, sparse checkout or sparse index;
-  with `core.symlinks=false` (the C Git default on Windows), a path that is or
+- Repositories: bare repositories for `add` or `commit`, unsupported extensions
+  at discovery, `index.version` outside 2 through 4, split index, sparse
+  checkout or sparse index.
+  With `core.symlinks=false` (the C Git default on Windows), a path that is or
   is tracked as a symbolic link; in-progress merge, cherry-pick, revert, rebase or
   sequencer state started by another implementation. See [History
   integration](#history-integration-experimental) for rgit's stopped operations.
@@ -756,6 +763,15 @@ OID and refuses unrelated edits. A rebase that has started moving auxiliary
 refs must finish with `--continue`. Initially empty picks are kept by
 default, and ordinary picks that become empty are dropped.
 
+`rerere [status | diff | remaining | clear | forget <pathspec>... | gc]`
+uses C Git's per-worktree `MERGE_RR` and shared `rr-cache` with the
+repository's object hash. Merge, rebase, cherry-pick and revert record and
+reuse resolutions when `rerere.enabled` is true or the cache already
+exists. Reuse updates regular worktree files and leaves conflict stages for
+the user to stage. `forget` matches literal paths or directories with
+unmerged index entries. Cache expiry uses `gc.rerereResolved` and
+`gc.rerereUnresolved`.
+
 ## Repository maintenance (experimental)
 
 - Native maintenance supports SHA-1 and SHA-256 with files or reftable refs.
@@ -768,8 +784,16 @@ default, and ordinary picks that become empty are dropped.
   existing cruft packs. If an index already exists at `multi-pack-index`,
   repack refreshes it. The object database's existing object, pack-count and
   metadata read limits apply.
+- `repack -b` writes a v1 reachability bitmap for a complete pack. With
+  `--write-midx` or an existing MIDX, it writes a bitmap for the new MIDX.
+  Readers check the source and file checksums and support EWAH, XOR entries,
+  name-hash caches and lookup tables. The writer selects up to 32 commit
+  tips. Object counts use the bitmap when it covers the requested roots.
+  Counts for depth-limited history or roots outside the bitmap use the
+  regular walk. `--no-use-bitmap-index` requests the regular walk explicitly.
 - A synced pack is published before its index. The index and replacement MIDX
-  are visible before retirement starts. Pack, index, MIDX and commit-graph
+  are visible before retirement starts. The bitmap is synced before the MIDX
+  names its checksum. Pack, index, bitmap, MIDX and commit-graph
   publication follow decision 0003. An interrupted process may leave a
   complete pack without an index or a private staging file. These files do
   not become object lookup candidates. A retry can reuse the complete pack
@@ -876,7 +900,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | Command | Supported surface |
 | --- | --- |
 | `describe [<commit-ish>]` | Reachable annotated tags, `--tags` for lightweight tags, `--match`, `--always`, `--exact-match`, `--long`, `--abbrev=<n>`, and `--dirty[=<mark>]` on the current worktree. |
-| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--count`, `--objects`, two-dot and three-dot ranges, and exclusions with `^`. |
+| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--count`, `--objects`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, abbreviated ref names, per-worktree and shared Git directories, worktree prefix, location predicates, and hash/ref formats. |
 | `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
@@ -887,7 +911,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `submodule add [-b <branch>] [--name <name>] [--force] <remote> [<path>]` | Install a module under `.git/modules/`, publish its checkout, and stage the gitlink and `.gitmodules` together in the index. |
 | `submodule update [--init] [--recursive] [--remote] [--force] [--] [<path>...]` | Materialize registered modules at the indexed commit or an advertised origin branch, with detached HEAD. |
 | `submodule deinit [-f\|--force] (--all \| <path>...)` | Clear selected checkouts and remove their local configuration while retaining absorbed repositories. Refuse dirty contents without force. |
-| `sparse-checkout init\|set\|add\|list\|reapply\|disable` | Full v2/v3 index only. Cone directory selection or non-cone pattern matching, worktree projection, and index skip-worktree flags. |
+| `sparse-checkout init\|set\|add\|list\|reapply\|disable` | Full v2, v3 or v4 index. Cone directory selection or non-cone pattern matching, worktree projection, and index skip-worktree flags. |
 
 The commands support SHA-1 and SHA-256. Queries understand files and reftable
 references wherever repository discovery supports those formats. Date-ordered

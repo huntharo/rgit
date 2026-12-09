@@ -164,3 +164,26 @@ clearing only locks owned by the interrupted process.
 | `submodule.deinit-before-config` | Worktree cleared, local configuration still visible |
 | `bundle.before-pack-install` | Bundle pack and index staged in object quarantine |
 | `transport.pack-before-index` | Complete pack durable, pack index still private |
+
+
+## Bitmap and rerere publication
+
+A reachability bitmap is computed from a closed object set and synced in
+its own lockfile. The pack and its index are visible before the bitmap.
+For a MIDX bitmap, the new bitmap is visible before the MIDX referencing
+its checksum. An interruption between those publications can leave an
+unreferenced sidecar. Bitmap lookup requires a matching source checksum.
+
+Rerere syncs preimages and postimages under the shared Git directory and
+publishes each image before changing the worktree's `MERGE_RR`. Rerere
+rechecks the preimage under each publication lock. The tracking lock
+serializes updates to one worktree. In-flight cache writes may leave an
+image that a retry can read.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `maintenance.before-loose-validation` | Loose names have been enumerated and no maintenance files have been written. The scan can refresh a replaced inventory. |
+| `maintenance.before-bitmap` | The pack and index are durable and the bitmap lock contains the complete sidecar. The MIDX and loose inventory are unchanged. |
+| `rerere.before-image` | Complete image in the lockfile. The old cache contents and tracking record are visible. |
+| `rerere.before-worktree` | The cached resolution was found and the original conflict file is visible. |
+| `rerere.before-tracking` | Updated cache images are durable and the old tracking record is visible. |

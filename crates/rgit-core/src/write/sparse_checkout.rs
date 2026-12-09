@@ -3,10 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
-use rgit_kernel::index::{self, Version};
-
 use crate::fsx::Kind;
-use crate::inspection::{hash_bytes, validate_path};
+use crate::inspection::validate_path;
 use crate::store::{config::Config, glob, ignore::trim_line};
 use crate::{Error, Repository};
 
@@ -141,7 +139,7 @@ impl Repository {
 
         let config_bytes = read(config_root, config_name, LIMIT)?;
         let config = Config::parse(config_bytes.clone().unwrap_or_default())?;
-        for key in ["core.splitIndex", "index.sparse", "feature.manyFiles"] {
+        for key in ["core.splitIndex", "index.sparse"] {
             if self.config_bool(key)? == Some(true) {
                 return Err(Error::UnsupportedCapability(
                     "split or sparse-directory index",
@@ -168,11 +166,6 @@ impl Repository {
         let mut match_budget = glob::budget();
         let mut entries = if let Some(bytes) = &index_bytes {
             let index = self.decode_index(bytes, SystemTime::UNIX_EPOCH)?;
-            if index.version > 3 {
-                return Err(Error::UnsupportedCapability(
-                    "sparse checkout index version",
-                ));
-            }
             index.entries
         } else {
             Vec::new()
@@ -271,18 +264,9 @@ impl Repository {
         }
         let index_output = index_changed
             .then(|| {
-                let version = if entries
-                    .iter()
-                    .any(|entry| entry.skip_worktree || entry.intent_to_add)
-                {
-                    Version::V3
-                } else {
-                    Version::V2
-                };
+                let version = self.index_write_version(index_bytes.as_deref())?;
                 let entries: Vec<_> = entries.iter().map(|entry| entry.kernel_entry()).collect();
-                let mut bytes = encode_index(&entries, version, self.object_hash())?;
-                bytes.extend_from_slice(hash_bytes(self.object_hash(), &bytes)?.as_bytes());
-                Ok::<_, Error>(bytes)
+                super::switch::encode_index(self.object_hash(), version, &entries)
             })
             .transpose()?;
 
@@ -390,21 +374,6 @@ impl Repository {
             }
             .into()
         })
-    }
-}
-
-fn encode_index(
-    entries: &[index::Entry<'_>],
-    version: Version,
-    hash: crate::store::HashKind,
-) -> Result<Vec<u8>, Error> {
-    match index::encode_body(entries, version, hash) {
-        Ok(bytes) => Ok(bytes),
-        #[cfg(unix)]
-        Err(rgit_kernel::KernelError::InvalidPath) => {
-            crate::inspection::encode_native_index(entries, version)
-        }
-        Err(error) => Err(error.into()),
     }
 }
 

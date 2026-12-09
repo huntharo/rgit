@@ -43,19 +43,19 @@ impl LocalRepository {
         let snapshot = wt.map(|_| IndexSnapshot::read(&self.git)).transpose()?;
         let checkout = if let Some(snapshot) = &snapshot {
             let target = self.tree(Some(id))?;
-            let bytes = tree_index(self.hash(), &target)?;
+            let bytes = tree_index(self, snapshot.bytes(), &target)?;
             let db = self.store.object_database().map_err(boxed)?;
             let entries = snapshot.decode(self)?.entries;
             let mut source = std::collections::BTreeMap::new();
             for entry in entries {
-                if entry.skip_worktree || entry.assume_valid || entry.stat[6] == 0o160000 {
+                if entry.skip_worktree || entry.assume_valid || entry.mode == 0o160000 {
                     return Err(Error::UnsupportedCapability("special index entries"));
                 }
                 source.insert(
                     entry.path.to_vec(),
                     Leaf {
-                        mode: entry.stat[6],
-                        oid: entry.oid,
+                        mode: entry.mode,
+                        oid: entry.id.oid(),
                     },
                 );
             }

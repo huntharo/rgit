@@ -299,18 +299,6 @@ impl Repository {
         if flag("core.sparseCheckout", false)? || flag("index.sparse", false)? {
             return Err(Error::UnsupportedCapability("sparse checkout"));
         }
-        if flag("feature.manyFiles", false)? {
-            return Err(Error::UnsupportedCapability(
-                "feature.manyFiles (index version 4)",
-            ));
-        }
-        if let Some(version) = self.config_value("index.version")
-            && !matches!(version.trim_ascii(), b"2" | b"3")
-        {
-            return Err(Error::UnsupportedCapability(
-                "index.version other than 2 or 3",
-            ));
-        }
         let is_input = |key: &str| {
             self.config_value(key)
                 .is_some_and(|value| value.eq_ignore_ascii_case(b"input"))
@@ -447,11 +435,7 @@ impl Repository {
         let read = read_index_bytes(anchors.git)?;
         let mut state = self.decode_read_index(read.as_ref())?;
         let snapshot = read.map(|(bytes, _)| bytes);
-        if state.version == 4 {
-            return Err(Error::UnsupportedCapability(
-                "writing a version 4 (path-compressed) index",
-            ));
-        }
+        state.version = self.index_write_version(snapshot.as_deref())?;
         // Like C Git, info/ is read from the common directory only. A
         // symlinked or special info/ is refused rather than read through
         // (or silently treated as absent).
@@ -608,7 +592,11 @@ impl Repository {
                 Change::Remove => None,
             })
             .collect();
-        let changed = !changes.is_empty();
+        let changed = !changes.is_empty()
+            || snapshot.as_deref().is_some_and(|bytes| {
+                let version = bytes.get(7).copied();
+                version != Some(state.version) && (version == Some(4) || state.version != 2)
+            });
         if changed {
             apply_changes(&mut state, &changes, snapshot.is_some());
         }
@@ -664,33 +652,38 @@ fn check_replaceable(
 }
 
 pub(super) fn encode_index(state: &IndexState) -> Result<Vec<u8>, Error> {
-    use rgit_kernel::index;
-
-    let hash = state.hash;
     let entries: Vec<_> = state
         .entries
         .iter()
         .map(StoredEntry::kernel_entry)
         .collect();
-    let version = if entries
-        .iter()
-        .any(|entry| entry.skip_worktree || entry.intent_to_add)
-    {
-        index::Version::V3
-    } else {
-        index::Version::V2
-    };
-    let mut bytes = match index::encode_body(&entries, version, hash) {
-        Ok(bytes) => bytes,
-        #[cfg(unix)]
-        Err(rgit_kernel::KernelError::InvalidPath) => {
-            crate::inspection::encode_native_index(&entries, version)?
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let digest = crate::inspection::hash_bytes(hash, &bytes)?;
-    bytes.extend_from_slice(digest.as_slice());
-    Ok(bytes)
+    super::switch::encode_index(state.hash, state.version, &entries)
+}
+
+pub(super) fn index_write_version(
+    configured: Option<&[u8]>,
+    many_files: bool,
+    current: Option<&[u8]>,
+) -> Result<u8, Error> {
+    Ok(match configured.map(<[u8]>::trim_ascii) {
+        Some(b"2") => 2,
+        Some(b"3") => 3,
+        Some(b"4") => 4,
+        Some(_) => return Err(Error::UnsupportedCapability("index.version")),
+        None if current.is_some_and(|bytes| bytes.starts_with(b"DIRC\0\0\0\x04")) => 4,
+        None if current.is_none() && many_files => 4,
+        None => 2,
+    })
+}
+
+impl Repository {
+    pub(super) fn index_write_version(&self, current: Option<&[u8]>) -> Result<u8, Error> {
+        index_write_version(
+            self.config_value("index.version"),
+            self.config_bool("feature.manyfiles")? == Some(true),
+            current,
+        )
+    }
 }
 
 fn apply_changes(state: &mut IndexState, changes: &BTreeMap<Vec<u8>, Change>, had_index: bool) {

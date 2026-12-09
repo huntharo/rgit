@@ -225,7 +225,10 @@ impl PatchPlan {
             }
             staged.extend(after.iter().map(|(path, leaf)| (path.clone(), *leaf)));
             validate_names(local, staged.keys().map(Vec::as_slice))?;
-            Some((index_bytes, tree_index(hash, &staged)?))
+            {
+                let bytes = tree_index(local, index_bytes.as_deref(), &staged)?;
+                Some((index_bytes, bytes))
+            }
         };
         let (before, after) = if worktree.is_some() {
             (source, after)
@@ -249,7 +252,7 @@ impl PatchPlan {
         after: Tree,
     ) -> Result<Self, Error> {
         let current = read(&local.git, b"index", INDEX_LIMIT)?;
-        let next = tree_index(local.hash(), &after)?;
+        let next = tree_index(local, current.as_deref(), &after)?;
         let plan = Self {
             before,
             staged: after.clone(),
