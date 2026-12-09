@@ -201,16 +201,16 @@ private theorem dagCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_
       Specs.returns (entryProgForBody Captured.program 0) q (Specs.bothTips n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem mergeBinaryCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_1 q) :
+private theorem mergeChoiceCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_1 q) :
     WellFormedV2 (entryProgForBody Captured.program 1) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 1) q (Specs.mergeBinary n) :=
+      Specs.returns (entryProgForBody Captured.program 1) q (Specs.mergeChoice n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem mergeChoiceCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_2 q) :
+private theorem mergeBinaryCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_2 q) :
     WellFormedV2 (entryProgForBody Captured.program 2) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 2) q (Specs.mergeChoice n) :=
+      Specs.returns (entryProgForBody Captured.program 2) q (Specs.mergeBinary n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 private theorem oidCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_3 q) :
@@ -266,11 +266,11 @@ public theorem verify : Expected.claim := by
     | 1, hFound =>
       have hEq : Captured.body_1 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (mergeBinaryCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (mergeChoiceCorrect q hv).1⟩
     | 2, hFound =>
       have hEq : Captured.body_2 = body := Option.some.inj hFound
       subst body
-      exact ⟨hFound, rfl, fun q hv _ => (mergeChoiceCorrect q hv).1⟩
+      exact ⟨hFound, rfl, fun q hv _ => (mergeBinaryCorrect q hv).1⟩
     | 3, hFound =>
       have hEq : Captured.body_3 = body := Option.some.inj hFound
       subst body
@@ -301,8 +301,8 @@ public theorem verify : Expected.claim := by
       exact ⟨hFound, rfl, fun q hv _ => (urlByteCorrect q hv).1⟩
     | _ + 10, hFound => cases hFound
   · exact ⟨⟨0, Captured.body_0, rfl, rfl, fun q h => (dagCorrect q h).2⟩,
-      ⟨1, Captured.body_1, rfl, rfl, fun q h => (mergeBinaryCorrect q h).2⟩,
-      ⟨2, Captured.body_2, rfl, rfl, fun q h => (mergeChoiceCorrect q h).2⟩,
+      ⟨1, Captured.body_1, rfl, rfl, fun q h => (mergeChoiceCorrect q h).2⟩,
+      ⟨2, Captured.body_2, rfl, rfl, fun q h => (mergeBinaryCorrect q h).2⟩,
       ⟨3, Captured.body_3, rfl, rfl, fun q h => (oidCorrect q h).2⟩,
       ⟨4, Captured.body_4, rfl, rfl, fun q h => (pathCorrect q h).2⟩,
       ⟨5, Captured.body_5, rfl, rfl, fun q h => (packetCorrect q h).2⟩,

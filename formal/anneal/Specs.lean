@@ -68,8 +68,8 @@ noncomputable def returnsByteFunction (p : Program) (identity : String) (result 
 noncomputable def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
-    returnsByteFunction p "rust-path-v1::merge::binary_byte" mergeBinary ∧
     returnsByteFunction p "rust-path-v1::merge::select_entry" mergeChoice ∧
+    returnsByteFunction p "rust-path-v1::merge::binary_byte" mergeBinary ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
     returnsByteFunction p "rust-path-v1::path::fold_ascii" lower ∧
     returnsByteFunction p "rust-path-v1::pktline::hex_digit" packetDigit ∧

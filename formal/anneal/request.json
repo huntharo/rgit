@@ -25,8 +25,8 @@
     "kind": "selected_unit",
     "roots": [
       "dag::reached_from_both",
-      "merge::binary_byte",
       "merge::select_entry",
+      "merge::binary_byte",
       "oid::hex_byte",
       "path::fold_ascii",
       "pktline::hex_digit",
