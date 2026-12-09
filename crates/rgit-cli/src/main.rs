@@ -18,6 +18,7 @@ use rgit_core::write::{
 use rgit_core::{BStr, DiffSource, GraphLimits, Repository, UntrackedMode};
 
 mod daily;
+mod ergonomics_cli;
 mod history_cli;
 mod investigation;
 mod maintenance;
@@ -73,8 +74,8 @@ enum Command {
     History(history_cli::HistoryCommand),
     #[command(flatten)]
     Daily(daily::DailyCommand),
-    /// List, create, delete or rename a local branch.
-    Branch(Box<BranchArgs>),
+    /// List, create, delete or rename branches.
+    Branch(Box<ergonomics_cli::BranchArgs>),
     /// Switch branches or check out a commit.
     Switch(Box<SwitchArgs>),
     /// Reset HEAD, optionally replacing the index and working files.
@@ -105,8 +106,8 @@ enum Command {
     Apply(Box<patch_cli::Apply>),
     FormatPatch(Box<patch_cli::FormatPatch>),
     Am(Box<patch_cli::Am>),
-    /// List references and their object IDs, without peeling tags.
-    ShowRef,
+    #[command(flatten)]
+    Listing(ergonomics_cli::ListingCommand),
     /// Inspect staged and unstaged changes without refreshing the index.
     Status(Box<StatusArgs>),
     /// Trace lines to the commits that introduced them.
@@ -129,25 +130,6 @@ enum Command {
     Archive(Box<investigation::ArchiveArgs>),
     /// Show staged or unstaged changes, without invoking external diff drivers.
     Diff(Box<DiffArgs>),
-    /// List index paths and optionally their object IDs, modes and stages.
-    LsFiles {
-        #[arg(short = 's', long)]
-        stage: bool,
-        #[arg(short = 'u', long)]
-        unmerged: bool,
-        #[arg(short = 'z')]
-        nul: bool,
-    },
-    /// Recursively list a tree, without accessing working files.
-    LsTree {
-        #[arg(short = 'r', required = true)]
-        recursive: bool,
-        #[arg(long)]
-        name_only: bool,
-        #[arg(short = 'z')]
-        nul: bool,
-        revision: OsString,
-    },
     /// Find best common ancestors, or test whether one commit is an ancestor.
     MergeBase {
         #[arg(short = 'a', long, conflicts_with = "is_ancestor")]
@@ -191,11 +173,10 @@ enum WorkflowCommand {
         #[command(subcommand)]
         action: RefsCommand,
     },
+    /// Switch branches or restore paths.
+    Checkout(Box<ergonomics_cli::CheckoutArgs>),
     /// Stage literal paths or directories (experimental; no pathspec magic).
-    Add {
-        #[arg(required = true, allow_hyphen_values = false)]
-        paths: Vec<OsString>,
-    },
+    Add(Box<ergonomics_cli::AddArgs>),
     /// Record the index as a new commit on HEAD (experimental; no hooks).
     Commit(Box<CommitArgs>),
 }
@@ -247,19 +228,6 @@ struct InitArgs {
     /// Distinct id: `directory` is the global `-C` argument.
     #[arg(value_name = "DIRECTORY")]
     target: Option<PathBuf>,
-}
-
-#[derive(Args)]
-#[command(group(ArgGroup::new("branch_action").args(["delete", "force_delete", "move_branch"])))]
-struct BranchArgs {
-    #[arg(short = 'd', long)]
-    delete: bool,
-    #[arg(short = 'D')]
-    force_delete: bool,
-    #[arg(short = 'm', long = "move")]
-    move_branch: bool,
-    name: Option<OsString>,
-    start: Option<OsString>,
 }
 
 #[derive(Args)]
@@ -334,6 +302,8 @@ struct DiffArgs {
 
 #[derive(Args)]
 struct CommitArgs {
+    #[arg(short = 'a', long)]
+    all: bool,
     #[arg(long, conflicts_with_all = ["squash", "amend"])]
     fixup: Option<OsString>,
     #[arg(long, conflicts_with = "amend")]
@@ -496,34 +466,52 @@ impl From<RefFormatArg> for RefFormat {
 }
 
 fn normalize_args() -> Vec<OsString> {
-    let mut args = std::env::args_os().collect::<Vec<_>>();
+    let mut args = Vec::new();
     let mut command = None;
     let mut directory = false;
-    for arg in args.iter_mut().skip(1) {
+    let mut flags = true;
+    for (position, mut arg) in std::env::args_os().enumerate() {
+        if position == 0 || !flags {
+            args.push(arg);
+            continue;
+        }
         if directory {
             directory = false;
-            continue;
-        }
-        if *arg == "-C" {
+        } else if arg == "-C" {
             directory = true;
-            continue;
-        }
-        if *arg == "--" {
-            break;
-        }
-        let Some(text) = arg.to_str() else { continue };
-        match command {
-            None if !text.starts_with('-') => command = Some(matches!(text, "diff" | "diff-tree")),
-            Some(true) => {
-                if let Some(value) = text
-                    .strip_prefix("-M")
-                    .filter(|value| !value.is_empty() && !value.starts_with('='))
-                {
-                    *arg = format!("--find-renames={value}").into();
+        } else if arg == "--" {
+            flags = false;
+        } else if let Some(text) = arg.to_str() {
+            match command {
+                None if !text.starts_with('-') => command = Some(text.to_owned()),
+                Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree") => {
+                    if let Some(value) = text
+                        .strip_prefix("-M")
+                        .filter(|value| !value.is_empty() && !value.starts_with('='))
+                    {
+                        arg = format!("--find-renames={value}").into();
+                    }
                 }
+                Some(ref name) if name == "show-ref" => {
+                    if let Some(length) = text.strip_prefix("--hash=") {
+                        args.push("--hash".into());
+                        arg = format!("--abbrev={length}").into();
+                    } else if let Some((flags, length)) = text
+                        .strip_prefix('-')
+                        .and_then(|flags| flags.split_once('s'))
+                        && flags.bytes().all(|flag| matches!(flag, b'd' | b'q'))
+                    {
+                        let length = length.strip_prefix('=').unwrap_or(length);
+                        if !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit()) {
+                            args.push(format!("-{flags}s").into());
+                            arg = format!("--abbrev={length}").into();
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
+        args.push(arg);
     }
     args
 }
@@ -625,18 +613,19 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         out.flush()?;
         return Ok(code);
     }
+    if let Some(code) = ergonomics_cli::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
     let repo = match cli.command {
-        Command::Diff(_)
-        | Command::Status(_)
-        | Command::ShowRef
-        | Command::Workflow(WorkflowCommand::Refs { .. }) => {
+        Command::Diff(_) | Command::Status(_) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
             Repository::discover_history(&directory)?
         }
         Command::Workflow(WorkflowCommand::Merge(_))
         | Command::Workflow(WorkflowCommand::CherryPick(_))
         | Command::Workflow(WorkflowCommand::Revert(_))
         | Command::Workflow(WorkflowCommand::Rebase(_))
-        | Command::Workflow(WorkflowCommand::Add { .. })
+        | Command::Workflow(WorkflowCommand::Add(_))
         | Command::Workflow(WorkflowCommand::Commit(_)) => {
             Repository::discover_integration(&directory)?
         }
@@ -665,7 +654,9 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         | Command::Shortlog(_)
         | Command::Bundle { .. }
         | Command::Archive(_) => unreachable!("investigation command was handled above"),
-        Command::Object(_) => unreachable!("plumbing command was handled above"),
+        Command::Object(_) | Command::Listing(_) => {
+            unreachable!("plumbing command was handled above")
+        }
 
         Command::Repack(_)
         | Command::Gc
@@ -679,6 +670,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         | Command::Workflow(WorkflowCommand::Pull(_))
         | Command::Workflow(WorkflowCommand::Push(_))
         | Command::Branch(_)
+        | Command::Workflow(WorkflowCommand::Checkout(_))
         | Command::Switch(_)
         | Command::Reset(_)
         | Command::Worktree { .. }
@@ -749,7 +741,13 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             };
             return print_history(out, result);
         }
-        Command::Workflow(WorkflowCommand::Add { paths }) => {
+        Command::Workflow(WorkflowCommand::Add(args)) => {
+            let ergonomics_cli::AddArgs {
+                paths,
+                update,
+                all,
+                force,
+            } = *args;
             let prefix = worktree_prefix(&repo, &directory)?;
             let paths = paths
                 .iter()
@@ -782,10 +780,20 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
                 }
             }
             let paths = literal;
-            repo.add(&paths)?;
+            let result =
+                repo.add_with_options(&paths, rgit_core::write::AddOptions { update, all, force });
+            if let Err(rgit_core::Error::Other(error)) = &result
+                && let Some(rgit_core::write::AddRefusal::Ignored(path)) = error.downcast_ref()
+            {
+                eprintln!("The following paths are ignored by one of your .gitignore files:");
+                eprintln!("{}", BStr::new(path));
+                return Ok(1);
+            }
+            result?;
         }
         Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {
+                all,
                 fixup,
                 squash,
                 messages,
@@ -795,6 +803,9 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
                 allow_empty,
                 quiet,
             } = *args;
+            if all && repo.recover_commit_all()? {
+                return Ok(0);
+            }
             // Resolve every input before the library writes anything.
             // One clock reading so a defaulted author and committer agree.
             let now: i64 = std::time::SystemTime::now()
@@ -826,20 +837,26 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
                 return Err("aborting commit due to empty commit message".into());
             }
             let (outcome, message) = if amend {
-                repo.amend(&AmendRequest {
-                    message: (!messages.is_empty()).then_some(message),
-                    author: reset_author
-                        .then(|| identity(&repo, "AUTHOR", now))
-                        .transpose()?,
-                    committer,
-                })?
+                repo.amend_with_options(
+                    &AmendRequest {
+                        message: (!messages.is_empty()).then_some(message),
+                        author: reset_author
+                            .then(|| identity(&repo, "AUTHOR", now))
+                            .transpose()?,
+                        committer,
+                    },
+                    all,
+                )?
             } else {
-                let outcome = repo.commit(&CommitRequest {
-                    message: message.clone(),
-                    author: identity(&repo, "AUTHOR", now)?,
-                    committer,
-                    allow_empty,
-                })?;
+                let outcome = repo.commit_with_options(
+                    &CommitRequest {
+                        message: message.clone(),
+                        author: identity(&repo, "AUTHOR", now)?,
+                        committer,
+                        allow_empty,
+                    },
+                    all,
+                )?;
                 (outcome, message)
             };
             if !quiet {
@@ -861,17 +878,6 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         }
         Command::Metadata(_) | Command::RevList(_) | Command::SparseCheckout { .. } => {
             unreachable!("query command was handled above")
-        }
-        Command::ShowRef => {
-            let references = repo.references()?;
-            if references.is_empty() {
-                return Ok(1);
-            }
-            for reference in references {
-                write!(out, "{} ", reference.id)?;
-                out.write_all(&reference.name)?;
-                writeln!(out)?;
-            }
         }
         Command::Workflow(WorkflowCommand::Refs {
             action:
@@ -977,39 +983,6 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             out.flush()?;
             return Ok(u8::from((quiet || exit_code) && different));
         }
-        Command::LsFiles {
-            stage,
-            unmerged,
-            nul,
-        } => {
-            for entry in repo.index_entries()? {
-                if unmerged && entry.stage == 0 {
-                    continue;
-                }
-                if stage || unmerged {
-                    write!(out, "{:06o} {} {}\t", entry.mode, entry.id, entry.stage)?;
-                }
-                write_entry_path(out, &entry.path, nul, false)?;
-            }
-        }
-        Command::LsTree {
-            revision,
-            name_only,
-            nul,
-            ..
-        } => {
-            for entry in repo.tree_entries(os_bytes(&revision)?)? {
-                if !name_only {
-                    let kind = if entry.mode == 0o160000 {
-                        "commit"
-                    } else {
-                        "blob"
-                    };
-                    write!(out, "{:06o} {} {}\t", entry.mode, kind, entry.id)?;
-                }
-                write_entry_path(out, &entry.path, nul, false)?;
-            }
-        }
         Command::MergeBase {
             all,
             is_ancestor,
@@ -1100,36 +1073,10 @@ fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Resul
     }
     match command {
         Command::Branch(args) => {
-            let BranchArgs {
-                delete,
-                force_delete,
-                move_branch,
-                name,
-                start,
-            } = args.as_ref();
-            let repo = LocalRepository::discover(directory)?;
-            let name = bytes(name)?;
-            let start = bytes(start)?;
-            if *delete || *force_delete {
-                let name = name
-                    .filter(|_| start.is_none())
-                    .ok_or("branch deletion requires one name")?;
-                repo.delete_branch(name, *force_delete)?;
-            } else if *move_branch {
-                match (name, start) {
-                    (Some(old), Some(new)) => repo.rename_branch(Some(old), new)?,
-                    (Some(new), None) => repo.rename_branch(None, new)?,
-                    _ => return Err("branch rename requires a new name".into()),
-                }
-            } else if let Some(name) = name {
-                repo.create_branch(name, start.map_or(b"HEAD".as_slice(), AsRef::as_ref))?;
-            } else {
-                for branch in repo.branches()? {
-                    out.write_all(if branch.current { b"* " } else { b"  " })?;
-                    out.write_all(&branch.name)?;
-                    writeln!(out)?;
-                }
-            }
+            return ergonomics_cli::branch(args, directory, out).map(Some);
+        }
+        Command::Workflow(WorkflowCommand::Checkout(args)) => {
+            return ergonomics_cli::checkout(args, directory).map(Some);
         }
         Command::Switch(args) => {
             let SwitchArgs {
@@ -1137,7 +1084,7 @@ fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Resul
                 detach,
                 target,
             } = args.as_ref();
-            let repo = LocalRepository::discover(directory)?;
+            let repo = LocalRepository::discover_ergonomics(directory)?;
             let target = bytes(target)?.map(AsRef::as_ref);
             let request = if let Some(branch) = bytes(create)? {
                 SwitchTarget::New {
@@ -1995,6 +1942,15 @@ mod tests {
                 &["rgit", "merge-tree", "--write-tree", "left", "right"][..],
                 &["rgit", "range-diff", "old...new"],
                 &["rgit", "write-tree", "--missing-ok"],
+                &["rgit", "show-ref", "-d", "--hash", "--abbrev=9", "main"],
+                &["rgit", "ls-files", "-oi", "--exclude-standard"],
+                &["rgit", "branch", "-avv", "--contains", "HEAD", "topic*"],
+                &["rgit", "branch", "-u", "origin/main"],
+                &["rgit", "ls-tree", "-r", "-t", "-l", "HEAD"],
+                &["rgit", "add", "-u"],
+                &["rgit", "checkout", "-B", "topic", "@{u}"],
+                &["rgit", "checkout", "--ours", "--", "path"],
+                &["rgit", "commit", "-am", "subject"],
                 &["rgit", "read-tree", "-m", "-u", "base", "next"],
                 &["rgit", "update-index", "--add", "--chmod=+x", "path"],
                 &["rgit", "diff-tree", "-r", "--stdin"],

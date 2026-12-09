@@ -1,6 +1,72 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-WRITE-430": {
+      "statement": "Checkout recovery refuses a worktree or index image unrelated to either side of the journal.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Ergonomics.replay_refuses_foreign_image"
+    },
+    "REQ-WRITE-431": {
+      "statement": "Checkout recovery treats a published image as complete without replacing it again.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Ergonomics.replay_accepts_published_image_once"
+    },
+    "REQ-WRITE-432": {
+      "statement": "An unpublished automatic-stage commit cannot publish its index through recovery.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Ergonomics.unpublished_commit_cannot_publish_index"
+    },
+    "REQ-WRITE-433": {
+      "statement": "Native file/directory transitions preserve untracked content in either reference layout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::checkout_file_directory_transitions_keep_untracked_content"
+    },
+    "REQ-WRITE-434": {
+      "statement": "Checkout, automatic staging and branch configuration recover across injected publication interruptions in the four storage layouts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::ergonomic_write_journals_recover_in_all_layouts"
+    },
+    "REQ-WRITE-435": {
+      "statement": "Daily writes agree with C Git using separate repository fixtures in all four storage layouts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::daily_writes_match_git_state_in_all_layouts"
+    },
+    "REQ-IDX-430": {
+      "statement": "Checking out one conflict side preserves all index stages.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::conflict_side_checkout_keeps_every_index_stage"
+    },
+    "REQ-FS-430": {
+      "statement": "Reference, index and tree listings and upstream and checkout aliases agree with C Git in all four storage layouts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::listings_and_revisions_match_in_all_layouts"
+    },
+    "REQ-FS-431": {
+      "statement": "Untracked listing reuses compiled ignore rules and scales with input size in bounded-depth repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/query_list.rs::untracked_listing_reuses_compiled_ignore_rules"
+    },
+    "REQ-DAG-430": {
+      "statement": "Branch ancestry filtering visits each reachable graph node and parent edge a bounded number of times across all candidate branches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/branch_query.rs::branch_ancestry_walks_have_linear_graph_work"
+    },
+    "REQ-APFS-430": {
+      "statement": "Checkout refusal and tracked staging see APFS modifications through live and final-unmapped shared mappings for both hashes and reference layouts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::native_apfs_live_and_final_unmap_ergonomics"
+    },
     "REQ-DAG-410": {
       "statement": "Rejected commits do not consume the skip or output limit.",
       "tier": "lean_spec",

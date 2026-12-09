@@ -103,13 +103,7 @@ fn every_files_ref_only_workflow_refuses_reftable_before_mutation() -> Result {
     git_ok(root.path(), &["add", "a"])?;
     git_ok(root.path(), &["commit", "-q", "-m", "base"])?;
 
-    for args in [
-        &["branch", "blocked"][..],
-        &["switch", "-c", "blocked"],
-        &["reset", "--soft", "HEAD"],
-    ] {
-        assert_backend_refusal(root.path(), args, &["refstorage"])?;
-    }
+    assert_backend_refusal(root.path(), &["reset", "--soft", "HEAD"], &["refstorage"])?;
     git_ok(
         root.path(),
         &["symbolic-ref", "HEAD", "refs/heads/main/nested"],
@@ -126,7 +120,14 @@ fn every_files_ref_only_workflow_refuses_reftable_before_mutation() -> Result {
     )?;
     for args in [
         &["add", "a"][..],
+        &["add", "-u"],
+        &["checkout", "-b", "blocked"],
+        &["checkout", "--", "a"],
+        &["switch", "-c", "blocked"],
+        &["branch", "blocked"],
+        &["branch", "-u", "blocked"],
         &["commit", "--allow-empty", "-m", "blocked"],
+        &["commit", "-a", "--allow-empty", "-m", "blocked"],
         &["stash", "list"],
         &["restore", "a"],
         &["rm", "--cached", "a"],

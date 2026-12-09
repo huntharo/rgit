@@ -24,7 +24,7 @@ const STATE: &[u8] = b"rgit-apply";
 const GUARD: &[u8] = b"rgit-apply-operation";
 const INDEX_LIMIT: usize = 128 * 1024 * 1024;
 const DATA_LIMIT: usize = 128 * 1024 * 1024;
-const JOURNAL_LIMIT: usize = INDEX_LIMIT * 2 + DATA_LIMIT;
+pub(super) const JOURNAL_LIMIT: usize = INDEX_LIMIT * 2 + DATA_LIMIT;
 
 #[derive(Clone, Copy)]
 pub enum ApplyTarget {
@@ -34,9 +34,9 @@ pub enum ApplyTarget {
 }
 
 pub(super) struct PatchPlan {
-    before: Tree,
-    after: Tree,
-    index: Option<(Option<Vec<u8>>, Vec<u8>)>,
+    pub(super) before: Tree,
+    pub(super) after: Tree,
+    pub(super) index: Option<(Option<Vec<u8>>, Vec<u8>)>,
     pub(super) staged: Tree,
     pub(super) blobs: BTreeMap<Oid, Vec<u8>>,
 }
@@ -313,7 +313,7 @@ impl PatchPlan {
         }
         self.check(local)?;
         let publish = || -> Result<(), Error> {
-            let effects = self.effects(local, false)?;
+            let effects = self.effects(local, false, false)?;
             state_lock.write_all(&saved)?;
             state_lock.commit()?;
             super::failpoint("apply.journal-published")?;
@@ -343,10 +343,17 @@ impl PatchPlan {
         clear(local, &saved)
     }
 
+    pub(super) fn replay_checkout(&self, local: &LocalRepository) -> Result<(), Error> {
+        let effects = self.effects(local, true, true)?;
+        effects.worktree()?;
+        effects.index()
+    }
+
     fn effects<'a>(
         &self,
         local: &'a LocalRepository,
         recovery: bool,
+        checkout_recovery: bool,
     ) -> Result<Effects<'a>, Error> {
         let mut index = None;
         let mut write_index = false;
@@ -371,9 +378,19 @@ impl PatchPlan {
             let mut remaining = paths;
             if recovery {
                 for path in remaining.clone() {
-                    let image = read_image(wt, &path, local.hash())?.map(|(leaf, _)| leaf);
+                    let image =
+                        image_at(wt, &path, local.hash(), checkout_recovery)?.map(|(leaf, _)| leaf);
                     if image.as_ref() == self.after.get(&path) {
-                        remaining.remove(&path);
+                        if image.is_some()
+                            || !checkout_recovery
+                            || parents(&path).any(|parent| {
+                                self.after
+                                    .get(parent)
+                                    .is_some_and(|target| source.get(parent) == Some(target))
+                            })
+                        {
+                            remaining.remove(&path);
+                        }
                         if let Some(leaf) = image {
                             source.insert(path, leaf);
                         } else {
@@ -385,7 +402,19 @@ impl PatchPlan {
                 }
             }
             let db = local.store.object_database()?;
-            let plan = Checkout::new(local, Some(wt), &source, &self.after, &remaining, true, &db)?;
+            let plan = if checkout_recovery {
+                Checkout::recover(
+                    local,
+                    wt,
+                    &source,
+                    &self.after,
+                    &self.before,
+                    &remaining,
+                    &db,
+                )?
+            } else {
+                Checkout::new(local, Some(wt), &source, &self.after, &remaining, true, &db)?
+            };
             plan.refuse_untracked_overwrites(&source)?;
             checkout = Some((wt, plan));
         }
@@ -396,7 +425,7 @@ impl PatchPlan {
         })
     }
 
-    fn encode(&self) -> Result<Vec<u8>, Error> {
+    pub(super) fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut out = b"rgit apply 1\n".to_vec();
         for tree in [&self.before, &self.after] {
             put_field(&mut out, &tree.len().to_be_bytes())?;
@@ -417,7 +446,7 @@ impl PatchPlan {
         Ok(out)
     }
 
-    fn decode(data: &[u8], hash: HashKind) -> Result<Self, Error> {
+    pub(super) fn decode(data: &[u8], hash: HashKind) -> Result<Self, Error> {
         let mut data = data
             .strip_prefix(b"rgit apply 1\n")
             .ok_or_else(bad_journal)?;
@@ -496,7 +525,7 @@ pub(super) fn recover(local: &LocalRepository) -> Result<bool, Error> {
         return Ok(false);
     };
     let plan = PatchPlan::decode(&saved, local.hash())?;
-    let effects = plan.effects(local, true)?;
+    let effects = plan.effects(local, true, false)?;
     effects.worktree()?;
     effects.index()?;
     clear(local, &saved)?;
@@ -545,10 +574,24 @@ pub(super) fn read_image(
     path: &[u8],
     hash: HashKind,
 ) -> Result<Option<(Leaf, Vec<u8>)>, Error> {
+    image_at(wt, path, hash, false)
+}
+
+pub(super) fn image_at(
+    wt: &Anchor,
+    path: &[u8],
+    hash: HashKind,
+    checkout_recovery: bool,
+) -> Result<Option<(Leaf, Vec<u8>)>, Error> {
     for parent in parents(path) {
         match wt.lstat(parent)? {
             Some(meta) if meta.kind == Kind::Dir => {}
             None => return Ok(None),
+            Some(meta)
+                if checkout_recovery && matches!(meta.kind, Kind::File { .. } | Kind::Symlink) =>
+            {
+                return Ok(None);
+            }
             Some(_) => return Err(changed(parent)),
         }
     }
@@ -567,6 +610,7 @@ pub(super) fn read_image(
             (if executable { 0o100755 } else { 0o100644 }, bytes)
         }
         Kind::Symlink => (0o120000, wt.read_link(path)?),
+        Kind::Dir if checkout_recovery => return Ok(None),
         Kind::Dir | Kind::Other => return Err(changed(path)),
     };
     let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();

@@ -278,11 +278,12 @@ impl Repository {
             );
         }
         let (untracked, ignored) = untracked_paths(
-            &mut worktree,
             &entries,
             options.untracked,
             options.ignored,
             &walk,
+            worktree.ignorecase,
+            |path, directory| worktree.is_ignored(path, directory),
         )?;
         Ok(StatusReport {
             branch,
@@ -379,29 +380,7 @@ pub(crate) fn upstream(
     let full = if remote == b"." {
         merge.to_vec()
     } else {
-        config
-            .entries()
-            .iter()
-            .filter(|entry| {
-                entry.section.as_ref() == b"remote"
-                    && entry.subsection.as_deref() == Some(remote)
-                    && entry.name == b"fetch"
-            })
-            .filter_map(|entry| entry.value.as_deref())
-            .find_map(|spec| {
-                let spec = spec.strip_prefix(b"+").unwrap_or(spec);
-                let colon = spec.iter().position(|&byte| byte == b':')?;
-                let (source, destination) = (&spec[..colon], &spec[colon + 1..]);
-                if source == merge {
-                    return Some(destination.to_vec());
-                }
-                let star = source.iter().position(|&byte| byte == b'*')?;
-                let captured = merge
-                    .strip_prefix(&source[..star])?
-                    .strip_suffix(&source[star + 1..])?;
-                let star = destination.iter().position(|&byte| byte == b'*')?;
-                Some([&destination[..star], captured, &destination[star + 1..]].concat())
-            })?
+        crate::branch_query::fetch_destination(config, remote, merge)?
     };
     let display = [b"refs/heads/".as_slice(), b"refs/remotes/", b"refs/tags/"]
         .into_iter()
@@ -459,19 +438,19 @@ pub(crate) fn walk_worktree(anchor: &Anchor) -> Result<Vec<WalkEntry>, Error> {
 
 type OtherPaths = (BTreeSet<Vec<u8>>, BTreeSet<Vec<u8>>);
 
-fn untracked_paths(
-    worktree: &mut WorktreeRead<'_>,
+pub(crate) fn untracked_paths(
     entries: &[IndexEntry],
     mode: UntrackedMode,
     include_ignored: bool,
     walk: &[WalkEntry],
+    ignorecase: bool,
+    mut is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
 ) -> Result<OtherPaths, Error> {
     let mut ignored_paths = BTreeSet::new();
     let mut untracked = BTreeSet::new();
     if matches!(mode, UntrackedMode::None) {
         return Ok((untracked, ignored_paths));
     }
-    let ignorecase = worktree.ignorecase;
     let indexed: BTreeSet<_> = entries
         .iter()
         .map(|entry| untracked_key(&entry.path, ignorecase))
@@ -481,7 +460,7 @@ fn untracked_paths(
         let (parent_ignored, mut collapsed, mut ignored_dir) =
             item.parent.map_or((false, None, None), |i| states[i]);
         let is_dir = item.kind == Kind::Dir;
-        let ignored = parent_ignored || worktree.is_ignored(&item.path, is_dir)?;
+        let ignored = parent_ignored || is_ignored(&item.path, is_dir)?;
         let key = untracked_key(&item.path, ignorecase);
         let tracked = indexed.contains(key.as_ref());
         if is_dir
@@ -524,7 +503,7 @@ fn untracked_paths(
     Ok((untracked, ignored_paths))
 }
 
-fn untracked_key(path: &[u8], ignorecase: bool) -> Cow<'_, [u8]> {
+pub(crate) fn untracked_key(path: &[u8], ignorecase: bool) -> Cow<'_, [u8]> {
     if ignorecase {
         Cow::Owned(
             path.iter()

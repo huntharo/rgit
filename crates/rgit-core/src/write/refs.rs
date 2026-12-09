@@ -458,6 +458,9 @@ impl Repository {
         common: &Anchor,
         name: &[u8],
     ) -> Result<Option<ObjectId>, Error> {
+        if self.inner.format().reftable {
+            return Ok(self.inner.exact_ref_id(name)?.map(Into::into));
+        }
         let hash = self.object_hash();
         let mut name = name.to_vec();
         for _ in 0..64 {
