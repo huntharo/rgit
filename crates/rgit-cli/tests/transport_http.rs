@@ -509,7 +509,7 @@ fn execution_capabilities_refuse_before_dial_or_write() -> Result {
     let socket = TcpListener::bind(("127.0.0.1", 0))?;
     socket.set_nonblocking(true)?;
     let url = format!("http://{}/remote.git", socket.local_addr()?);
-    let rejected = rgit(path, &["fetch", &url])?;
+    let rejected = rgit(path, &["-c", "safe.directory=", "fetch", &url])?;
     assert_eq!(rejected.status.code(), Some(128));
     assert!(
         String::from_utf8_lossy(&rejected.stderr).contains("UntrustedRepository"),

@@ -257,7 +257,7 @@ fn config_and_remote_edits_keep_comments_and_match_effective_state() -> Result {
         for args in [
             &["config", "--local", "--get", "other.sub.name.key"][..],
             &["config", "--get-all", "other.sub.name.multi"],
-            &["config", "--list"],
+            &["config", "--local", "--list"],
         ] {
             compare(actual, args)?;
         }
