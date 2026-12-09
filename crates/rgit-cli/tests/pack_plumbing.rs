@@ -384,6 +384,34 @@ fn pack_publication_retries_preserve_foreign_locks_and_exact_object_contents() -
                 .status
                 .success()
             );
+            let mut writer = native(&receiver);
+            writer.env("RGIT_FAILPOINT", "pack-plumbing.before-index:error");
+            let id = rev(&source, "HEAD")?;
+            let args = ["pack-objects", "retry"];
+            assert!(!stream(writer, &args, &id)?.status.success());
+            let named = stream(native(&receiver), &args, &id)?;
+            assert!(named.status.success(), "{named:?}");
+            let index = format!("retry-{}.idx", std::str::from_utf8(&named.stdout)?.trim());
+            git(&receiver, &["verify-pack", &index])?;
+
+            let imported = stream(
+                native(&receiver),
+                &["index-pack", "--stdin"],
+                &output.stdout,
+            )?;
+            assert!(imported.status.success(), "{imported:?}");
+            let interrupted = native(&receiver)
+                .env("RGIT_FAILPOINT", "pack-plumbing.before-midx:error")
+                .args(["multi-pack-index", "write"])
+                .output()?;
+            assert!(!interrupted.status.success());
+            let midx = receiver.join(".git/objects/pack/multi-pack-index");
+            assert!(!midx.exists());
+            ok(&mut native(&receiver), &["multi-pack-index", "write"])?;
+            ok(&mut native(&receiver), &["multi-pack-index", "verify"])?;
+            if !git_reads_midx_v2(&receiver)? {
+                fs::remove_file(midx)?;
+            }
             git(&receiver, &["fsck", "--strict"])?;
         }
     }
@@ -483,6 +511,11 @@ fn native_apfs_pack_and_rebase_live_and_final_unmap() -> Result {
                     .arg("-C")
                     .arg(&root)
                     .args(["rebase", "--root", "--keep-empty", "--update-refs"])
+                    .arg("::command::")
+                    .arg(env!("CARGO_BIN_EXE_rgit"))
+                    .arg("-C")
+                    .arg(&root)
+                    .args(["pack-objects", "export", "--revs", "--all"])
                     .output()?;
                 assert!(output.status.success(), "{output:?}");
                 let log = std::str::from_utf8(&output.stdout)?;
@@ -491,13 +524,23 @@ fn native_apfs_pack_and_rebase_live_and_final_unmap() -> Result {
                     continue;
                 }
                 assert!(
-                    log.contains("STATUS PASS APFS") && log.contains("RESULT 128 "),
+                    log.contains("STATUS PASS APFS")
+                        && log.contains("RESULT 128 ")
+                        && log.contains("RESULT 0 "),
                     "{log}"
                 );
                 assert_eq!(head, rev(&root, "HEAD")?);
                 assert_eq!(head, rev(&root, "stacked")?);
                 assert_eq!(index, fs::read(root.join(".git/index"))?);
                 assert!(!root.join(".git/rgit-integration").exists());
+
+                let named = fs::read_dir(&root)?
+                    .collect::<std::io::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .find(|name| name.starts_with("export-") && name.ends_with(".idx"))
+                    .ok_or("mapped pack export index")?;
+                git(&root, &["verify-pack", &named])?;
 
                 let pack = stream(
                     git_command(&root),
@@ -542,20 +585,7 @@ fn native_apfs_pack_and_rebase_live_and_final_unmap() -> Result {
                 assert!(!root.join("mapped.idx").exists());
                 assert!(!root.join(".git/objects/pack/multi-pack-index").exists());
                 assert_eq!(head, rev(&root, "HEAD")?);
-                // Export sees the committed ODB copy, even while the worktree
-                // path is dirty or has been replaced by a pack.
                 fs::write(&pack_path, &pack.stdout)?;
-                let generated = stream(
-                    native(&root),
-                    &["pack-objects", "export", "--revs", "--all"],
-                    b"",
-                )?;
-                assert!(generated.status.success(), "{generated:?}");
-                let named = format!(
-                    "export-{}.idx",
-                    std::str::from_utf8(&generated.stdout)?.trim()
-                );
-                git(&root, &["verify-pack", &named])?;
                 git(&root, &["fsck", "--strict"])?;
                 eprintln!("PASS native APFS pack plumbing and rebase {hash}/{backend} {phase}");
             }
