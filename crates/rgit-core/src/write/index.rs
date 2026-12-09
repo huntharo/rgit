@@ -687,28 +687,7 @@ impl Repository {
 }
 
 fn apply_changes(state: &mut IndexState, changes: &BTreeMap<Vec<u8>, Change>, had_index: bool) {
-    // Racy-git: entries we keep but did not restage, modified in the same
-    // second as (or after) the old index was written, must not look clean
-    // against the newer index file. Size 0 forces a content comparison.
-    let racy_second =
-        had_index.then(
-            || match state.modified.duration_since(std::time::UNIX_EPOCH) {
-                Ok(duration) => duration.as_secs() as i64,
-                Err(error) => {
-                    -(error.duration().as_secs() as i64)
-                        - i64::from(error.duration().subsec_nanos() != 0)
-                }
-            },
-        );
-    for entry in &mut state.entries {
-        if let Some(second) = racy_second
-            && entry.stage == 0
-            && entry.mode != 0o160000
-            && i64::from(entry.stat.mtime.secs) >= second
-        {
-            entry.stat.size = 0;
-        }
-    }
+    smudge_racy_entries(state, had_index);
     state
         .entries
         .retain(|entry| !changes.contains_key(&entry.path));
@@ -729,6 +708,34 @@ fn apply_changes(state: &mut IndexState, changes: &BTreeMap<Vec<u8>, Change>, ha
     state
         .entries
         .sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+}
+
+pub(super) fn smudge_racy_entries(state: &mut IndexState, had_index: bool) {
+    // Racy-git: entries we keep but did not restage, modified in the same
+    // second as (or after) the old index was written, must not look clean
+    // against the newer index file. Size 0 forces a content comparison.
+    let racy_second =
+        had_index.then(
+            || match state.modified.duration_since(std::time::UNIX_EPOCH) {
+                Ok(duration) => duration.as_secs() as i64,
+                Err(error) => {
+                    -(error.duration().as_secs() as i64)
+                        - i64::from(error.duration().subsec_nanos() != 0)
+                }
+            },
+        );
+    for entry in &mut state.entries {
+        if let Some(second) = racy_second
+            && entry.stage == 0
+            && entry.mode != 0o160000
+            && !entry.assume_valid
+            && !entry.skip_worktree
+            && !entry.intent_to_add
+            && i64::from(entry.stat.mtime.secs) >= second
+        {
+            entry.stat.size = 0;
+        }
+    }
 }
 
 /// With `core.ignorecase`/`core.precomposeUnicode`, refuse a new path whose

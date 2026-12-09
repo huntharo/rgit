@@ -22,7 +22,8 @@ use crate::{
 
 use super::{
     branch::{
-        LocalRepository, WorkflowError, boxed, headers, join, parents, parse_oid, read, read_commit,
+        LocalRepository, WorkflowError, boxed, headers, join, missing, parents, parse_oid, read,
+        read_commit,
     },
     failpoint,
     object::unique_suffix,
@@ -96,22 +97,51 @@ pub(super) use rgit_kernel::merge::Entry as Leaf;
 
 pub(super) type Tree = BTreeMap<Vec<u8>, Leaf>;
 
-pub(super) struct IndexSnapshot(Option<Vec<u8>>);
+pub(super) struct IndexSnapshot {
+    bytes: Option<Vec<u8>>,
+    modified: std::time::SystemTime,
+}
 
 impl IndexSnapshot {
     pub(super) fn read(git: &Anchor) -> Result<Self, Error> {
-        Ok(Self(read(git, b"index", INDEX_LIMIT)?))
+        let (file, meta) = match git.open_read(b"index") {
+            Ok(opened) => opened,
+            Err(error) if missing(&error) => {
+                return Ok(Self {
+                    bytes: None,
+                    modified: std::time::UNIX_EPOCH,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if meta.len > INDEX_LIMIT as u64 {
+            return Err(WorkflowError::Limit("repository metadata").into());
+        }
+        let modified = file.metadata()?.modified()?;
+        let mut bytes = Vec::new();
+        file.take(INDEX_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > INDEX_LIMIT {
+            return Err(WorkflowError::Limit("repository metadata").into());
+        }
+        Ok(Self {
+            bytes: Some(bytes),
+            modified,
+        })
     }
 
     pub(super) fn confirm(&self, git: &Anchor) -> Result<(), Error> {
-        if Self::read(git)?.0 != self.0 {
+        if Self::read(git)?.bytes != self.bytes {
             return Err(WorkflowError::Conflict(b"index".to_vec()).into());
         }
         Ok(())
     }
 
     pub(super) fn bytes(&self) -> Option<&[u8]> {
-        self.0.as_deref()
+        self.bytes.as_deref()
+    }
+
+    pub(super) fn modified(&self) -> std::time::SystemTime {
+        self.modified
     }
 
     pub(super) fn decode(&self, repo: &LocalRepository) -> Result<IndexState, Error> {
@@ -129,7 +159,7 @@ impl IndexSnapshot {
                 }
             }
         }
-        let modified = std::time::UNIX_EPOCH;
+        let modified = self.modified;
         let hash = repo.hash();
         let mut index = match self.bytes() {
             Some(bytes) => crate::inspection::decode_index(bytes, hash, modified)?,

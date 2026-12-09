@@ -254,6 +254,8 @@ Index writes support complete v2, v3 and v4 indexes. Set
 `update-index --index-version 2|3|4` to rewrite the index in one
 transaction. Writers honor `index.version`, keep an existing v4 index when
 the setting is absent, and use v4 for new indexes under `feature.manyFiles`.
+Version-only rewrites smudge retained racily-clean entries so a newer index
+timestamp cannot hide content changed without a metadata transition.
 Version 4 uses Git's path-prefix compression, including repeated paths at
 different conflict stages. Readers accept `EOIE` and `IEOT` as optional
 extensions. Writers rebuild both extensions for a nonempty v4 index. They publish through
