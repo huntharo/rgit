@@ -1499,12 +1499,16 @@ dependencies = [
 name = "rgit-core"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "gix",
  "rgit-fs-win",
  "rgit-kernel",
  "rustix",
+ "sha1dc",
+ "sha2",
  "similar",
  "tempfile",
+ "zlib-rs",
 ]
 
 [[package]]

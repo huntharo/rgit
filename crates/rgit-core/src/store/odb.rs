@@ -1,0 +1,326 @@
+//! Bounded object reads and tag/commit peeling.
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::fsx::{Anchor, Kind};
+
+use super::{
+    Error, HashKind, ObjectKind, Oid, Repository, loose,
+    midx::{Midx, valid_idx},
+    oid_from_hex,
+    pack::{self, Entry, Index, Pack},
+    read_optional,
+};
+
+pub(super) const OBJECT_LIMIT: usize = 64 * 1024 * 1024;
+const PACK_INDEX_LIMIT: usize = 32 * 1024 * 1024;
+const INDEX_BUDGET: usize = 64 * 1024 * 1024;
+const DELTA_BUDGET: usize = 64 * 1024 * 1024;
+const PACK_LIMIT: usize = 96;
+const DELTA_LIMIT: usize = 512;
+const PEEL_LIMIT: usize = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Object {
+    pub kind: ObjectKind,
+    pub data: Vec<u8>,
+}
+
+impl Repository {
+    pub fn object_database(&self) -> Result<ObjectDatabase, Error> {
+        ObjectDatabase::open(self.shared(), self.format().hash)
+    }
+}
+
+/// An anchored view of the local object directory. Loose objects take
+/// precedence. The pack catalog is loaded only when a packed read is needed.
+pub struct ObjectDatabase {
+    objects: Anchor,
+    kind: HashKind,
+}
+
+impl ObjectDatabase {
+    fn open(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
+        let objects = shared.sub(b"objects")?;
+        if objects.lstat(b"info/alternates")?.is_some() {
+            return Err(Error::Unsupported("object alternates"));
+        }
+        Ok(Self { objects, kind })
+    }
+
+    pub fn read(&self, oid: Oid) -> Result<Object, Error> {
+        let mut session = ReadSession::new(self);
+        session.read(oid)
+    }
+
+    /// Peel a tag chain, and a commit to its tree when a tree is requested.
+    pub fn peel(&self, oid: Oid, expected: ObjectKind) -> Result<(Oid, Object), Error> {
+        let mut session = ReadSession::new(self);
+        session.peel(oid, Some(expected))
+    }
+
+    /// Dereference annotated tags, stopping at any non-tag object.
+    pub fn peel_tags(&self, oid: Oid) -> Result<(Oid, Object), Error> {
+        let mut session = ReadSession::new(self);
+        session.peel(oid, None)
+    }
+}
+
+pub(super) struct ReadSession<'a> {
+    db: &'a ObjectDatabase,
+    catalog: Option<Catalog>,
+}
+
+impl<'a> ReadSession<'a> {
+    pub(super) fn new(db: &'a ObjectDatabase) -> Self {
+        Self { db, catalog: None }
+    }
+
+    pub(super) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
+        if oid.kind() != self.db.kind {
+            return Err(Error::Malformed("object ID for this repository"));
+        }
+        if let Some(object) = loose::read(&self.db.objects, oid)? {
+            return Ok(object);
+        }
+        if self.catalog.is_none() {
+            self.catalog = Catalog::open(&self.db.objects, self.db.kind)?;
+        }
+        let Some(catalog) = &mut self.catalog else {
+            return Err(Error::MissingObject(oid));
+        };
+        let (mut slot, mut entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
+        let mut visited = BTreeSet::new();
+        let mut deltas = Vec::new();
+        let mut bytes = 0;
+        let mut object = loop {
+            if !visited.insert((slot, entry.offset)) {
+                return Err(Error::DeltaCycle);
+            }
+            let (kind, data) = catalog.read(slot, entry)?;
+            if let pack::Kind::Object(kind) = kind {
+                let object = Object { kind, data };
+                loose::verify(entry.oid, &object)?;
+                break object;
+            }
+            if deltas.len() == DELTA_LIMIT {
+                return Err(Error::Limit("delta depth"));
+            }
+            bytes += data.len();
+            if bytes > DELTA_BUDGET {
+                return Err(Error::Limit("delta chain instructions"));
+            }
+            deltas.push((entry.oid, data));
+            match kind {
+                pack::Kind::Object(_) => return Err(Error::Malformed("delta kind")),
+                pack::Kind::Offset(offset) => entry = catalog.index(slot)?.at(offset)?,
+                pack::Kind::Reference(base) => {
+                    // A closed pack normally contains its base. Keep this
+                    // lookup pack-local first even if MIDX chose a duplicate.
+                    if let Some(base_entry) = catalog.index(slot)?.find(base)? {
+                        entry = base_entry;
+                    } else if let Some(object) = loose::read(&self.db.objects, base)? {
+                        break object;
+                    } else {
+                        (slot, entry) = catalog.lookup(base)?.ok_or(Error::MissingObject(base))?;
+                    }
+                }
+            }
+        };
+        for (id, delta) in deltas.into_iter().rev() {
+            object.data = pack::apply_delta(&object.data, &delta)?;
+            loose::verify(id, &object)?;
+        }
+        Ok(object)
+    }
+
+    pub(super) fn peel(
+        &mut self,
+        mut oid: Oid,
+        expected: Option<ObjectKind>,
+    ) -> Result<(Oid, Object), Error> {
+        let mut declared = None;
+        let mut visited = BTreeSet::new();
+        for depth in 0..=PEEL_LIMIT {
+            if !visited.insert(oid) {
+                return Err(Error::Malformed("tag or commit peeling cycle"));
+            }
+            let object = self.read(oid)?;
+            if declared.is_some_and(|kind| object.kind != kind) {
+                return Err(Error::Malformed("peeled object kind"));
+            }
+            if expected == Some(object.kind)
+                || (expected.is_none() && object.kind != ObjectKind::Tag)
+            {
+                return Ok((oid, object));
+            }
+            if depth == PEEL_LIMIT {
+                return Err(Error::Limit("object peeling depth"));
+            }
+            let mut lines = object.data.split(|&b| b == b'\n');
+            let first = lines.next().ok_or(Error::Malformed("peeling header"))?;
+            match (object.kind, expected) {
+                (ObjectKind::Commit, Some(ObjectKind::Tree)) => {
+                    let id = first
+                        .strip_prefix(b"tree ")
+                        .ok_or(Error::Malformed("commit tree header"))?;
+                    oid = oid_from_hex(self.db.kind, id)?;
+                    declared = Some(ObjectKind::Tree);
+                }
+                (ObjectKind::Tag, _) => {
+                    let id = first
+                        .strip_prefix(b"object ")
+                        .ok_or(Error::Malformed("tag target header"))?;
+                    oid = oid_from_hex(self.db.kind, id)?;
+                    let kind = match lines.next() {
+                        Some(b"type commit") => ObjectKind::Commit,
+                        Some(b"type tree") => ObjectKind::Tree,
+                        Some(b"type blob") => ObjectKind::Blob,
+                        Some(b"type tag") => ObjectKind::Tag,
+                        _ => return Err(Error::Malformed("tag type header")),
+                    };
+                    if lines
+                        .next()
+                        .and_then(|line| line.strip_prefix(b"tag "))
+                        .is_none_or(<[u8]>::is_empty)
+                    {
+                        return Err(Error::Malformed("tag name header"));
+                    }
+                    declared = Some(kind);
+                }
+                (actual, Some(expected)) => return Err(Error::UnexpectedKind { expected, actual }),
+                _ => return Err(Error::Malformed("peeling kind")),
+            }
+        }
+        Err(Error::Limit("object peeling depth"))
+    }
+}
+
+struct Slot {
+    idx_name: Vec<u8>,
+    index: Option<Index>,
+    pack: Option<Pack>,
+}
+
+struct Catalog {
+    pack_dir: Anchor,
+    hash: HashKind,
+    midx: Option<Midx>,
+    slots: Vec<Slot>,
+    index_budget: usize,
+}
+
+impl Catalog {
+    fn open(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
+        if objects.lstat(b"pack")?.is_none() {
+            return Ok(None);
+        }
+        let pack_dir = objects.sub(b"pack")?;
+        if pack_dir
+            .lstat(b"multi-pack-index.d/multi-pack-index-chain")?
+            .is_some()
+        {
+            return Err(Error::Unsupported("incremental multi-pack-index"));
+        }
+        let midx = read_optional(&pack_dir, b"multi-pack-index", PACK_INDEX_LIMIT)?
+            .map(|bytes| Midx::parse(hash, bytes, PACK_LIMIT))
+            .transpose()?;
+        let mut names = midx
+            .as_ref()
+            .map_or_else(Vec::new, |index| index.names.clone());
+        let mut on_disk = BTreeMap::new();
+        for (name, kind) in pack_dir.read_dir(b"")? {
+            if valid_idx(&name, hash) {
+                if !matches!(kind, Kind::File { .. }) {
+                    return Err(Error::Malformed("non-regular pack index"));
+                }
+                on_disk.insert(name, ());
+                if on_disk.len() > PACK_LIMIT {
+                    return Err(Error::Limit("pack count"));
+                }
+            }
+        }
+        for name in &names {
+            if on_disk.remove(name).is_none() {
+                return Err(Error::Malformed("multi-pack-index pack name"));
+            }
+        }
+        names.extend(on_disk.into_keys());
+        let slots = names
+            .into_iter()
+            .map(|idx_name| Slot {
+                idx_name,
+                index: None,
+                pack: None,
+            })
+            .collect();
+        Ok(Some(Self {
+            pack_dir,
+            hash,
+            midx,
+            slots,
+            index_budget: INDEX_BUDGET,
+        }))
+    }
+
+    fn index(&mut self, slot: usize) -> Result<&Index, Error> {
+        let slot = self
+            .slots
+            .get_mut(slot)
+            .ok_or(Error::Malformed("pack index slot"))?;
+        if slot.index.is_none() {
+            let raw = read_optional(
+                &self.pack_dir,
+                &slot.idx_name,
+                PACK_INDEX_LIMIT.min(self.index_budget),
+            )?
+            .ok_or(Error::Malformed("disappearing pack index"))?;
+            self.index_budget -= raw.len();
+            slot.index = Some(Index::parse(self.hash, raw)?);
+        }
+        slot.index
+            .as_ref()
+            .ok_or(Error::Malformed("pack index slot"))
+    }
+
+    fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, Error> {
+        if let Some((slot, offset)) = self.midx.as_ref().and_then(|midx| midx.find(oid)) {
+            let entry = self.index(slot)?.at(offset)?;
+            if entry.oid != oid {
+                return Err(Error::Malformed(
+                    "multi-pack-index does not match pack index",
+                ));
+            }
+            return Ok(Some((slot, entry)));
+        }
+        for slot in 0..self.slots.len() {
+            if let Some(entry) = self.index(slot)?.find(oid)? {
+                return Ok(Some((slot, entry)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read(&mut self, slot: usize, entry: Entry) -> Result<(pack::Kind, Vec<u8>), Error> {
+        let slot = self
+            .slots
+            .get_mut(slot)
+            .ok_or(Error::Malformed("pack slot"))?;
+        if slot.pack.is_none() {
+            let mut name = slot
+                .idx_name
+                .strip_suffix(b".idx")
+                .ok_or(Error::Malformed("pack index name"))?
+                .to_vec();
+            name.extend_from_slice(b".pack");
+            let index = slot
+                .index
+                .as_ref()
+                .ok_or(Error::Malformed("pack index slot"))?;
+            slot.pack = Some(Pack::open(&self.pack_dir, &name, index)?);
+        }
+        slot.pack
+            .as_mut()
+            .ok_or(Error::Malformed("pack slot"))?
+            .read(entry)
+    }
+}

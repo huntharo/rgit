@@ -1,0 +1,151 @@
+//! Isolated, anchored readers for Git's local files backend.
+//!
+//! Layout, config and object formats follow the public gitrepository-layout,
+//! git-config and gitformat-pack manuals. No runtime executable or ambient
+//! configuration participates in repository reads.
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+pub mod attributes;
+pub mod config;
+pub mod discover;
+pub mod ignore;
+pub mod odb;
+pub mod refs;
+
+mod glob;
+mod loose;
+mod midx;
+mod pack;
+
+use std::{fmt, io::Read, path::PathBuf};
+
+use crate::fsx::Anchor;
+pub use discover::Repository;
+pub use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
+
+const METADATA_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    Filesystem(crate::Error),
+    Io(std::io::Error),
+    Kernel(rgit_kernel::KernelError),
+    NotRepository(PathBuf),
+    UnsupportedFormat(i64),
+    UnsupportedExtension(Vec<u8>),
+    Unsupported(&'static str),
+    Malformed(&'static str),
+    ConfigSyntax(usize),
+    Limit(&'static str),
+    Checksum(&'static str),
+    HashMismatch(Oid),
+    Collision,
+    MissingObject(Oid),
+    MissingRef(Vec<u8>),
+    InvalidRef(Vec<u8>),
+    RefCycle,
+    DeltaCycle,
+    Inflate(zlib_rs::InflateError),
+    UnexpectedKind {
+        expected: ObjectKind,
+        actual: ObjectKind,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Filesystem(err) => err.fmt(f),
+            Self::Io(err) => err.fmt(f),
+            Self::Kernel(err) => write!(f, "invalid Git data: {err:?}"),
+            Self::NotRepository(path) => write!(f, "no repository found from {}", path.display()),
+            Self::UnsupportedFormat(version) => {
+                write!(f, "unsupported repository format {version}")
+            }
+            Self::UnsupportedExtension(name) => {
+                write!(
+                    f,
+                    "unsupported repository extension {:?}",
+                    name.escape_ascii()
+                )
+            }
+            Self::Unsupported(feature) => write!(f, "unsupported repository capability: {feature}"),
+            Self::Malformed(context) => write!(f, "malformed {context}"),
+            Self::ConfigSyntax(line) => write!(f, "invalid config syntax on line {line}"),
+            Self::Limit(resource) => write!(f, "{resource} exceeds the read limit"),
+            Self::Checksum(context) => write!(f, "{context} checksum mismatch"),
+            Self::HashMismatch(oid) => {
+                write!(f, "object does not match {}", oid.as_bytes().escape_ascii())
+            }
+            Self::Collision => f.write_str("SHA-1 collision detected"),
+            Self::MissingObject(oid) => {
+                write!(f, "missing object {}", oid.as_bytes().escape_ascii())
+            }
+            Self::MissingRef(name) => write!(f, "missing reference {:?}", name.escape_ascii()),
+            Self::InvalidRef(name) => write!(f, "invalid reference {:?}", name.escape_ascii()),
+            Self::RefCycle => f.write_str("symbolic reference cycle"),
+            Self::DeltaCycle => f.write_str("pack delta cycle"),
+            Self::Inflate(err) => write!(f, "invalid zlib stream: {}", err.as_str()),
+            Self::UnexpectedKind { expected, actual } => {
+                write!(f, "expected {expected:?}, found {actual:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Filesystem(err) => Some(err),
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::Error> for Error {
+    fn from(err: crate::Error) -> Self {
+        Self::Filesystem(err)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<rgit_kernel::KernelError> for Error {
+    fn from(err: rgit_kernel::KernelError) -> Self {
+        Self::Kernel(err)
+    }
+}
+
+fn read_optional(anchor: &Anchor, path: &[u8], limit: usize) -> Result<Option<Vec<u8>>, Error> {
+    let (file, meta) = match anchor.open_read(path) {
+        Ok(entry) => entry,
+        Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if meta.len > limit as u64 {
+        return Err(Error::Limit("repository file size"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Error::Limit("repository file size"));
+    }
+    Ok(Some(bytes))
+}
+
+fn oid_from_hex(kind: HashKind, hex: &[u8]) -> Result<Oid, Error> {
+    let oid = Oid::from_hex(hex)?;
+    if oid.kind() != kind {
+        return Err(Error::Malformed("object ID for this repository"));
+    }
+    Ok(oid)
+}

@@ -14,6 +14,10 @@ failpoints = []
 gix.workspace = true
 rgit-kernel = { path = "../rgit-kernel" }
 similar.workspace = true
+crc32fast = "=1.5.5"
+sha1dc = "=0.1.5"
+sha2 = { version = "=0.11.1", default-features = false }
+zlib-rs = "=0.6.8"
 
 # Safe atomic no-replace rename and no-follow/non-blocking opens (already in
 # the dependency tree through gix; never used with `unsafe` in this crate).
