@@ -100,6 +100,6 @@ python3 scripts/loc-report.py \
   path rules account for bucket differences from the preliminary Linear
   estimates.
 - For the GPL-2.0 C Git checkout, the reporter uses only
-  `git ls-files`, `git log --numstat`, `git rev-parse`, and
-  `/Users/huntharo/.local/bin/loccount` for metadata. The report contains no
-  source excerpts. Follow [ADR-0005's clean-room policy](decisions/0005-zero-gix-verified-architecture.md#clean-room-policy).
+  `git ls-files`, `git log --numstat`, `git rev-parse`, and `loccount` for
+  metadata. The report contains no source excerpts. Follow
+  [ADR-0005's clean-room policy](decisions/0005-zero-gix-verified-architecture.md#clean-room-policy).

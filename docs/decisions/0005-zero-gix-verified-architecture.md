@@ -64,10 +64,10 @@ Use published interface and format specifications, black-box C Git behavior
 on independent fixtures, and approved benchmark metadata. Contributors and
 agents must never read C Git source files or copy or translate GPL-2.0
 implementation code. Access to `~/github/git` is restricted to `git ls-files`,
-`git log --numstat`, `git rev-parse`, and
-`/Users/huntharo/.local/bin/loccount` for metadata. Run black-box C Git against
-test fixtures outside that checkout. Gitoxide's MIT OR Apache-2.0 metadata
-and architectural concepts may inform independently written designs. Copying
+`git log --numstat`, `git rev-parse`, and `loccount` for metadata. Run
+black-box C Git against test fixtures outside that checkout. Metadata and
+architectural concepts from Gitoxide (MIT OR Apache-2.0) may inform
+independently written designs. Copying
 or translating its code is prohibited. Keep requirement and fixture provenance
 reviewable. Runtime code cannot invoke C Git, shells, hooks or helpers.
 

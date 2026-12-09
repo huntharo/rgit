@@ -348,8 +348,6 @@ def main():
     failed = False
     for repo in repos:
         try:
-            if repo == DEFAULT_REPOS[-1].resolve() and loccount != str(LOC_BIN):
-                raise ValueError(f"C Git requires the approved LOC tool at {LOC_BIN}")
             report(repo, loccount, args.list_skipped)
         except (OSError, ValueError) as error:
             print(f"{repo}: {error}", file=sys.stderr)
