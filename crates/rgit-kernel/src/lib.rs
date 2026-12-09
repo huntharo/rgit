@@ -12,6 +12,7 @@ pub mod dag;
 pub mod index;
 pub mod merge;
 pub mod oid;
+pub mod pack;
 pub mod path;
 pub mod pktline;
 pub mod refname;
@@ -35,6 +36,8 @@ pub enum KernelError {
     InvalidTreeMode,
     InvalidTreeOrder,
     InvalidIndexHeader,
+    InvalidPackVarint,
+    InvalidPackOffset,
     InvalidIndexEntry,
     InvalidIndexOrder,
     InvalidIndexChecksum,

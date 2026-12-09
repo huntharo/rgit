@@ -21,12 +21,21 @@ pub struct RevListOptions {
     pub skip: usize,
     pub reverse: bool,
     pub objects: bool,
+    pub cherry: PatchEquivalence,
 }
 
 impl RevListOptions {
     pub fn has_ref_selectors(&self) -> bool {
         self.all || self.branches || self.tags || self.remotes
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PatchEquivalence {
+    #[default]
+    Ignore,
+    Mark,
+    Omit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -38,6 +47,7 @@ pub enum Side {
 pub struct ListedCommit {
     pub id: ObjectId,
     pub side: Side,
+    pub equivalent: bool,
 }
 
 pub struct ListedObject {
@@ -165,6 +175,7 @@ impl QueryWalk {
                 excluded,
                 &RevListOptions::default(),
                 None,
+                &HashSet::new(),
             )?
             .into_iter()
             .map(|entry| entry.id)
@@ -177,6 +188,7 @@ impl QueryWalk {
         excluded: &HashSet<ObjectId>,
         options: &RevListOptions,
         mut filter: Option<(&mut Filter, bool)>,
+        equivalent: &HashSet<ObjectId>,
     ) -> Result<Vec<ListedCommit>, Error> {
         let mut seen = HashSet::new();
         let mut pending = Pending::new();
@@ -211,11 +223,16 @@ impl QueryWalk {
                     selected = f.matches(&Commit::parse(&data, self.hash)?)?;
                 }
             }
-            if selected {
+            let equivalent = equivalent.contains(&id);
+            if selected && !(equivalent && options.cherry == PatchEquivalence::Omit) {
                 if skip > 0 {
                     skip -= 1;
                 } else {
-                    result.push(ListedCommit { id, side });
+                    result.push(ListedCommit {
+                        id,
+                        side,
+                        equivalent,
+                    });
                     if result.len() == limit {
                         break;
                     }
@@ -449,7 +466,21 @@ impl Repository {
             }
         }
         let excluded = walk.reachable(exclusions)?;
-        let commits = walk.select(&tips, &excluded, options, filter)?;
+        let equivalent = if options.cherry != PatchEquivalence::Ignore
+            && tips.iter().any(|tip| tip.side == Side::Left)
+        {
+            let candidates = walk.select(
+                &tips,
+                &excluded,
+                &RevListOptions::default(),
+                None,
+                &HashSet::new(),
+            )?;
+            crate::cherry::equivalent(self, &mut walk, &candidates)?
+        } else {
+            HashSet::new()
+        };
+        let commits = walk.select(&tips, &excluded, options, filter, &equivalent)?;
         let objects = if options.objects {
             let mut seen = excluded.clone();
             for id in excluded {

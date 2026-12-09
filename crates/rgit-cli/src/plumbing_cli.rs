@@ -87,8 +87,21 @@ pub struct ForEachRef {
 
 #[derive(Args)]
 pub struct CatFile {
-    #[arg(allow_hyphen_values = true)]
-    mode: String,
+    #[arg(short = 't', group = "object_mode")]
+    object_type: bool,
+    #[arg(short = 's', group = "object_mode")]
+    size: bool,
+    #[arg(short = 'p', group = "object_mode")]
+    pretty: bool,
+    #[arg(long, group = "object_mode")]
+    batch: bool,
+    #[arg(long, group = "object_mode")]
+    batch_check: bool,
+    #[arg(long)]
+    batch_all_objects: bool,
+    #[arg(long, requires = "batch_all_objects")]
+    unordered: bool,
+    mode_or_object: Option<OsString>,
     object: Option<OsString>,
 }
 
@@ -251,22 +264,26 @@ fn hash_object(directory: &Path, args: &HashObject, out: &mut impl Write) -> Res
 }
 
 fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<()> {
-    let mode = args.mode.as_str();
-    if matches!(mode, "--batch" | "--batch-check") {
-        if args.object.is_some() {
+    if args.batch_all_objects && !(args.batch || args.batch_check) {
+        return Err("--batch-all-objects requires --batch or --batch-check".into());
+    }
+    if args.batch || args.batch_check {
+        if args.mode_or_object.is_some() || args.object.is_some() {
             return Err("cat-file batch mode takes object names from stdin".into());
         }
         let mut reader = ObjectReader::new(repo)?;
+        if args.batch_all_objects {
+            for id in repo.all_object_ids(args.unordered)? {
+                write_batch_object(&reader.by_id(id)?, args.batch, out)?;
+            }
+            return Ok(());
+        }
         let mut stdin = io::stdin().lock();
         let mut input = Vec::new();
         while stdin.read_until(b'\n', &mut input)? != 0 {
             let name = input.strip_suffix(b"\n").unwrap_or(&input);
             if let Some(object) = reader.get(BStr::new(name))? {
-                writeln!(out, "{} {} {}", object.id, object.kind, object.data.len())?;
-                if mode == "--batch" {
-                    out.write_all(&object.data)?;
-                    out.write_all(b"\n")?;
-                }
+                write_batch_object(&object, args.batch, out)?;
             } else {
                 out.write_all(name)?;
                 out.write_all(b" missing\n")?;
@@ -276,15 +293,21 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
         }
         return Ok(());
     }
-    let revision = os_bytes(
-        args.object
+    let first = os_bytes(
+        args.mode_or_object
             .as_deref()
             .ok_or("cat-file requires an object")?,
     )?;
-    match mode {
-        "-t" => writeln!(out, "{}", repo.object_info(revision)?.kind)?,
-        "-s" => writeln!(out, "{}", repo.object_info(revision)?.size)?,
-        "-p" => {
+    if args.object_type || args.size || args.pretty {
+        if args.object.is_some() {
+            return Err("cat-file takes one object with -t, -s or -p".into());
+        }
+        if args.object_type {
+            writeln!(out, "{}", repo.object_info(first)?.kind)?;
+        } else if args.size {
+            writeln!(out, "{}", repo.object_info(first)?.size)?;
+        } else {
+            let revision = first;
             let id = repo.resolve(revision)?;
             let object = ObjectReader::new(repo)?.by_id(id)?;
             if object.kind == ObjectKind::Tree {
@@ -296,7 +319,26 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
                 out.write_all(&object.data)?;
             }
         }
-        _ => out.write_all(&repo.object_data(revision, parse_kind(mode.as_bytes())?)?)?,
+    } else {
+        let object = os_bytes(
+            args.object
+                .as_deref()
+                .ok_or("cat-file requires a type and object")?,
+        )?;
+        out.write_all(&repo.object_data(object, parse_kind(first.as_ref())?)?)?;
+    }
+    Ok(())
+}
+
+fn write_batch_object(
+    object: &rgit_core::plumbing::Object,
+    contents: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    writeln!(out, "{} {} {}", object.id, object.kind, object.data.len())?;
+    if contents {
+        out.write_all(&object.data)?;
+        out.write_all(b"\n")?;
     }
     Ok(())
 }

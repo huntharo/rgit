@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It proves these thirteen properties for all 256 inputs to each byte function.
+It proves these seventeen properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -11,6 +11,10 @@ Each call returns the specified value with caller memory unchanged.
 | `merge::binary_byte` | NUL is the only byte that marks a blob prefix as binary. |
 | `merge::select_entry` | The three equality bits select ours, theirs, or divergent-entry processing. |
 | `oid::hex_byte` | The byte's base-16 digits select its two lowercase ASCII characters. |
+| `pack::entry_type` | Bits 4–6 give the packed object type. |
+| `pack::size_nibble` | The low four bits give the first packed size digit. |
+| `pack::varint_continues` | The high bit marks another size or offset byte. |
+| `pack::varint_digit` | Each size or OFS_DELTA offset byte contributes its low seven bits. |
 | `pktline::hex_digit` | ASCII hexadecimal digits decode to their numerical value. All other bytes return the invalid sentinel. |
 | `sshsig::version_byte` | Only one is accepted as the last byte of the version field. |
 | `sshsig::padding_bits` | A sextet before one base64 padding character has its two low bits clear. |
@@ -44,8 +48,9 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate changes the extra-parent marker, two-tip bit predicate and the varint digit mask
-in separate temporary copies of the Rust sources. Each runs against the original
-Lean specification and proof and must exit 1 with an untainted Receipt v3 proof
-failure without a resource-limit reason. The Reftable receipt is written next
-to the DAG receipt as `reftable-mutant.json`.
+The mutation gate changes each selected predicate in a separate temporary
+copy. Four pack mutations cover the entry type, initial size, continuation bit
+and offset digit. Every mutant runs against the original Lean specification
+and proof and must exit 1 with an untainted Receipt v3 proof failure without a
+resource-limit reason. The command `python3 formal/anneal/check_mutations.py
+--dry-run` checks root order, proof structure and mutation sites locally.

@@ -190,6 +190,33 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         self.with_catalog(|db, catalog| Self::inventory(db, catalog, verify))
     }
 
+    pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
+        let db = self.db.borrow();
+        let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false)?;
+        Ok(Self::inventory(db, catalog.as_mut(), verify)?)
+    }
+
+    pub(crate) fn packed_ids(&mut self) -> Result<Vec<Oid>, Error> {
+        self.with_catalog(|db, catalog| {
+            let mut ids = BTreeSet::new();
+            if let Some(catalog) = catalog {
+                if let Some(midx) = &catalog.midx {
+                    for id in midx.with_prefix(db.kind, b"", 0) {
+                        ids.insert(id?);
+                    }
+                }
+                for slot in 0..catalog.slots.len() {
+                    if let Some(index) = catalog.index(slot)? {
+                        for row in index.rows() {
+                            ids.insert(row?.0);
+                        }
+                    }
+                }
+            }
+            Ok(ids.into_iter().collect())
+        })
+    }
+
     fn inventory(
         db: &ObjectDatabase,
         catalog: Option<&mut Catalog>,
@@ -436,6 +463,14 @@ struct Catalog {
 
 impl Catalog {
     fn open(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
+        Self::open_with_midx(objects, hash, true)
+    }
+
+    fn open_with_midx(
+        objects: &Anchor,
+        hash: HashKind,
+        use_midx: bool,
+    ) -> Result<Option<Self>, Error> {
         if objects.lstat(b"pack")?.is_none() {
             return Ok(None);
         }
@@ -446,9 +481,13 @@ impl Catalog {
         {
             return Err(Error::Unsupported("incremental multi-pack-index"));
         }
-        let midx = read_optional(&pack_dir, b"multi-pack-index", PACK_INDEX_LIMIT)?
-            .map(|bytes| Midx::parse(hash, bytes, PACK_LIMIT))
-            .transpose()?;
+        let midx = if use_midx {
+            read_optional(&pack_dir, b"multi-pack-index", PACK_INDEX_LIMIT)?
+                .map(|bytes| Midx::parse(hash, bytes, PACK_LIMIT))
+                .transpose()?
+        } else {
+            None
+        };
         let mut names = midx
             .as_ref()
             .map_or_else(Vec::new, |index| index.names.clone());

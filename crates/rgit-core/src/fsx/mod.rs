@@ -79,6 +79,7 @@ pub(crate) enum Kind {
 pub(crate) struct Meta {
     pub(crate) kind: Kind,
     pub(crate) len: u64,
+    pub(crate) disk_bytes: u64,
     pub(crate) id: FileId,
     /// Modification time, `(seconds, nanoseconds)` since the Unix epoch.
     pub(crate) mtime: (i64, u32),
@@ -185,9 +186,9 @@ impl Anchor {
         &self,
         file: &rgit_fs_win::RenameSource,
         to: &[u8],
-        replace: bool,
+        mode: rgit_fs_win::RenameMode,
     ) -> Result<(), Error> {
-        self.inner.rename_lock(file, to, replace)
+        self.inner.rename_lock(file, to, mode)
     }
 
     #[cfg(windows)]

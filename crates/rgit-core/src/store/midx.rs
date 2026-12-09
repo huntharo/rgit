@@ -193,6 +193,14 @@ fn parse_names(
 }
 
 pub(crate) fn encode(hash: HashKind, packs: &PackInventory) -> Result<Vec<u8>, Error> {
+    encode_version(hash, packs, 1)
+}
+
+pub(crate) fn encode_v2(hash: HashKind, packs: &PackInventory) -> Result<Vec<u8>, Error> {
+    encode_version(hash, packs, 2)
+}
+
+fn encode_version(hash: HashKind, packs: &PackInventory, version: u8) -> Result<Vec<u8>, Error> {
     let mut locations = BTreeMap::new();
     let mut names = Vec::new();
     for ((name, rows), slot) in packs.iter().zip(0u32..) {
@@ -238,7 +246,7 @@ pub(crate) fn encode(hash: HashKind, packs: &PackInventory) -> Result<Vec<u8>, E
         b'I',
         b'D',
         b'X',
-        1,
+        version,
         hash_version(hash),
         chunks.len() as u8,
         0,

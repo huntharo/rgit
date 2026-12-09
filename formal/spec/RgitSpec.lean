@@ -17,3 +17,4 @@ import RgitSpec.HistorySearch
 import RgitSpec.Ergonomics
 import RgitSpec.SigningWorktree
 import RgitSpec.InspectionOutput
+import RgitSpec.Pack

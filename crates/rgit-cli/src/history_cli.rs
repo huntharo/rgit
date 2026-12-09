@@ -7,12 +7,12 @@ use std::{
     path::Path,
 };
 
-use clap::{ArgMatches, Args, Subcommand};
+use clap::{Args, Subcommand};
 use rgit_core::{
-    Error, GraphLimits, Repository,
+    Error, Repository,
     history_filter::FilterOptions,
     patch_id::{self, Mode},
-    rev_list::{RevListOptions, Side},
+    rev_list::RevListOptions,
     store::{self, HashKind},
 };
 
@@ -179,7 +179,7 @@ impl WalkArgs {
             max_count: self.max_count,
             skip: self.skip,
             reverse: self.reverse,
-            objects: false,
+            ..RevListOptions::default()
         }
     }
 }
@@ -220,19 +220,14 @@ pub struct CherryArgs {
     limit: Option<OsString>,
 }
 
-pub fn run(
-    command: &Command,
-    rev_list: Option<&ArgMatches>,
-    directory: &Path,
-    out: &mut impl Write,
-) -> Result<Option<u8>> {
+pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
     match command {
         Command::RevList(args) if args.filters.active() => {
-            filtered_rev_list(
-                rev_list.ok_or("missing rev-list arguments")?,
-                &args.filters,
-                directory,
+            query_cli::rev_list(
+                &Repository::discover_queries(directory)?,
                 out,
+                args,
+                Some(&args.filters.options()?),
             )?;
         }
         Command::History(HistoryCommand::PatchId(args)) => {
@@ -298,75 +293,4 @@ pub fn run(
         _ => return Ok(None),
     }
     Ok(Some(0))
-}
-
-fn filtered_rev_list(
-    matches: &ArgMatches,
-    filters: &FilterArgs,
-    directory: &Path,
-    out: &mut impl Write,
-) -> Result<()> {
-    let flag = |id| matches.get_flag(id);
-    let options = RevListOptions {
-        all: flag("all"),
-        branches: flag("branches"),
-        tags: flag("tags"),
-        remotes: flag("remotes"),
-        first_parent: flag("first_parent"),
-        merges: flag("merges"),
-        no_merges: flag("no_merges"),
-        max_count: matches.get_one::<usize>("max_count").copied(),
-        skip: matches
-            .get_one::<usize>("skip")
-            .copied()
-            .unwrap_or_default(),
-        reverse: flag("reverse"),
-        objects: flag("objects"),
-    };
-    let revisions = matches
-        .get_many::<OsString>("revisions")
-        .into_iter()
-        .flatten()
-        .map(|arg| os_bytes(arg))
-        .collect::<Result<Vec<_>>>()?;
-    if revisions.is_empty() && !options.has_ref_selectors() {
-        return Err("rev-list needs at least one revision or ref selector".into());
-    }
-    let (count, marks) = (flag("count"), flag("left_right"));
-    if count && marks && options.objects {
-        return Err("marked counting and --objects cannot be used together".into());
-    }
-    let repo = Repository::discover_queries(directory)?;
-    let result = repo.rev_list_filtered(
-        &revisions,
-        &options,
-        GraphLimits::default(),
-        &filters.options()?,
-    )?;
-    if count {
-        let total = result.commits.len() + result.objects.len();
-        if marks {
-            let left = result
-                .commits
-                .iter()
-                .filter(|row| row.side == Side::Left)
-                .count();
-            writeln!(out, "{left}\t{}", total - left)?;
-        } else {
-            writeln!(out, "{total}")?;
-        }
-        return Ok(());
-    }
-    for row in result.commits {
-        if marks {
-            out.write_all(if row.side == Side::Left { b"<" } else { b">" })?;
-        }
-        writeln!(out, "{}", row.id)?;
-    }
-    for row in result.objects {
-        write!(out, "{} ", row.id)?;
-        out.write_all(row.name.split(|&b| b == b'\n').next().unwrap_or_default())?;
-        writeln!(out)?;
-    }
-    Ok(())
 }

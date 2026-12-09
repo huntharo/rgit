@@ -209,8 +209,7 @@ impl Repository {
             &mut reader,
             header.prerequisites.iter().map(|id| id.oid()).collect(),
         )?;
-        // Verify the same bytes we decode even if another process can write the
-        // source file. The native pack decoder rereads records for their CRCs.
+        // Bound and snapshot the bundle payload before validating its links.
         let mut input = Vec::new();
         file.take(MAX_PACK + 1).read_to_end(&mut input)?;
         let len = input.len() as u64;

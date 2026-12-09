@@ -5,14 +5,15 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{ArgGroup, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use rgit_core::transport::{
     self, CloneOptions, FetchOptions, HttpCredential, Lease, Options, PullPolicy, PushOptions,
     PushRef, PushStatus, SshCredential, TagDifference,
 };
 use rgit_core::write::{
     AmendRequest, CommitRequest, HistoryAction, HistoryKind, HistoryOutcome, InitOptions,
-    LocalRepository, MergePolicy, ObjectFormat, RefFormat, ResetMode, Signature, SwitchTarget,
+    LocalRepository, MergePolicy, ObjectFormat, RebaseOptions, RefFormat, ResetMode, Signature,
+    SwitchTarget,
 };
 use rgit_core::{BStr, GraphLimits, Repository, UntrackedMode};
 
@@ -23,6 +24,7 @@ mod history_cli;
 mod investigation;
 mod log_graph;
 mod maintenance;
+mod pack_plumbing_cli;
 mod patch_cli;
 mod plumbing_cli;
 mod porcelain_v2;
@@ -90,6 +92,8 @@ enum Command {
     },
     #[command(flatten)]
     Object(plumbing_cli::ObjectCommand),
+    #[command(flatten)]
+    PackPlumbing(pack_plumbing_cli::PackPlumbing),
     Apply(Box<patch_cli::Apply>),
     FormatPatch(Box<patch_cli::FormatPatch>),
     Am(Box<patch_cli::Am>),
@@ -282,15 +286,34 @@ struct CommitArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("rebase_action").required(true).args(["upstream", "resume", "skip", "abort"])))]
+#[command(group(ArgGroup::new("rebase_recovery").args(["resume", "skip", "abort"])))]
 struct RebaseArgs {
     #[command(flatten)]
     recovery: RecoveryArgs,
-    #[arg(long, requires = "upstream")]
+    #[arg(long, conflicts_with = "rebase_recovery")]
     onto: Option<OsString>,
-    #[arg(long, requires = "upstream")]
+    #[arg(long, conflicts_with = "rebase_recovery")]
     autosquash: bool,
-    upstream: Option<OsString>,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    root: bool,
+    #[arg(
+        long,
+        overrides_with = "no_keep_empty",
+        conflicts_with = "rebase_recovery"
+    )]
+    keep_empty: bool,
+    #[arg(
+        long,
+        overrides_with = "keep_empty",
+        conflicts_with = "rebase_recovery"
+    )]
+    no_keep_empty: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    update_refs: bool,
+    #[arg(required_unless_present_any = ["root", "resume", "skip", "abort"], conflicts_with = "rebase_recovery", value_name = "UPSTREAM")]
+    upstream_or_branch: Option<OsString>,
+    #[arg(conflicts_with_all = ["root", "rebase_recovery"])]
+    branch: Option<OsString>,
 }
 
 #[derive(Args)]
@@ -454,10 +477,8 @@ fn normalize_args() -> Vec<OsString> {
 
 fn main() -> ExitCode {
     let mut matches = Cli::command().get_matches_from(normalize_args());
-    // The extended rev-list route shares the original arguments and their IDs.
-    let rev_list = matches.subcommand_matches("rev-list").cloned();
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
-    match run(cli, rev_list.as_ref(), &mut io::stdout().lock()) {
+    match run(cli, &mut io::stdout().lock()) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             // Match Unix pipelines without turning an ordinary early reader exit
@@ -474,7 +495,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<u8> {
+fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
     // Canonicalize the explicit start directory, never process-global cwd.
     let directory = dunce::canonicalize(&cli.directory)?;
     if let Command::Workflow(WorkflowCommand::Init(args)) = &cli.command {
@@ -515,7 +536,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         out.flush()?;
         return Ok(0);
     }
-    if let Some(code) = history_cli::run(&cli.command, rev_list, &directory, out)? {
+    if let Some(code) = history_cli::run(&cli.command, &directory, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -545,6 +566,10 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         return Ok(code);
     }
     if let Some(code) = plumbing_cli::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
+    if let Some(code) = pack_plumbing_cli::run(&cli.command, &directory, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -591,7 +616,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         | Command::Shortlog(_)
         | Command::Bundle { .. }
         | Command::Archive(_) => unreachable!("investigation command was handled above"),
-        Command::Object(_) | Command::Listing(_) => {
+        Command::Object(_) | Command::Listing(_) | Command::PackPlumbing(_) => {
             unreachable!("plumbing command was handled above")
         }
 
@@ -656,24 +681,28 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             return run_replay(out, &repo, HistoryKind::Revert, *args);
         }
         Command::Workflow(WorkflowCommand::Rebase(args)) => {
-            let RebaseArgs {
-                recovery,
-                onto,
-                upstream,
-                autosquash,
-            } = *args;
             let request = integration_request(&repo, &[])?;
-            let result = if let Some(action) = recovery.action() {
+            let result = if let Some(action) = args.recovery.action() {
                 repo.recover_history(HistoryKind::Rebase, action, &request)?
             } else {
-                let upstream = upstream.as_deref().ok_or("rebase requires an upstream")?;
-                repo.rebase_linear(
-                    os_bytes(upstream)?,
-                    onto.as_deref()
-                        .map(os_bytes)
-                        .transpose()?
-                        .map(AsRef::as_ref),
-                    autosquash,
+                fn arg(arg: &Option<OsString>) -> Result<Option<&[u8]>> {
+                    Ok(arg.as_deref().map(os_bytes).transpose()?.map(AsRef::as_ref))
+                }
+                let (upstream, branch) = if args.root {
+                    (None, arg(&args.upstream_or_branch)?)
+                } else {
+                    (arg(&args.upstream_or_branch)?, arg(&args.branch)?)
+                };
+                repo.rebase_with_options(
+                    RebaseOptions {
+                        upstream,
+                        branch,
+                        onto: arg(&args.onto)?,
+                        root: args.root,
+                        autosquash: args.autosquash,
+                        keep_empty: !args.no_keep_empty,
+                        update_refs: args.update_refs,
+                    },
                     &request,
                 )?
             };
@@ -1691,6 +1720,19 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "count-objects", "-vH"],
+                &["rgit", "verify-pack", "-v", "pack.idx"],
+                &["rgit", "index-pack", "--stdin", "--strict"],
+                &["rgit", "unpack-objects", "-nq", "--strict"],
+                &["rgit", "pack-objects", "--stdout", "--revs", "--all"],
+                &["rgit", "multi-pack-index", "verify"],
+                &[
+                    "rgit",
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--unordered",
+                    "--batch",
+                ],
                 &["rgit", "verify-commit", "--raw", "-v", "HEAD"],
                 &["rgit", "verify-tag", "v1"],
                 &["rgit", "commit", "-S", "-m", "signed"],

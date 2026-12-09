@@ -60,6 +60,14 @@ def mergeChoice (n : Nat) : Val :=
   byte (if [1, 3, 4, 5, 7].contains (n % 8) then 0
     else if [2, 6].contains (n % 8) then 1 else 2)
 
+def packType (n : Nat) : Val := byte ((n / 16) % 8)
+
+def packSizeNibble (n : Nat) : Val := byte (n % 16)
+
+def packContinues (n : Nat) : Val := .bool (decide (128 ≤ n))
+
+def packDigit (n : Nat) : Val := byte (n % 128)
+
 /-- The call reaches the specified return, and every terminal outcome equals it. -/
 noncomputable def returns (p : Program) (q : Query) (value : Val) : Prop :=
   let outcome := TerminalOut.returned ⟨value, q.callerMem⟩
@@ -81,6 +89,10 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::merge::select_entry" mergeChoice ∧
     returnsByteFunction p "rust-path-v1::merge::binary_byte" mergeBinary ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
+    returnsByteFunction p "rust-path-v1::pack::entry_type" packType ∧
+    returnsByteFunction p "rust-path-v1::pack::size_nibble" packSizeNibble ∧
+    returnsByteFunction p "rust-path-v1::pack::varint_continues" packContinues ∧
+    returnsByteFunction p "rust-path-v1::pack::varint_digit" packDigit ∧
     returnsByteFunction p "rust-path-v1::path::fold_ascii" lower ∧
     returnsByteFunction p "rust-path-v1::pktline::hex_digit" packetDigit ∧
     returnsByteFunction p "rust-path-v1::refname::forbidden_byte" forbidden ∧

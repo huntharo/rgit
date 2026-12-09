@@ -1,6 +1,26 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-OBJ-451": {
+      "statement": "The first pack record byte supplies a three-bit type and a four-bit initial size.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.Pack.header_fields_bounded",
+      "notes": "The Profile v2 request selects pack::entry_type and pack::size_nibble. CI retains and inspects the v3 receipt."
+    },
+    "REQ-OBJ-452": {
+      "statement": "The pack varint continuation flag and OFS_DELTA payload digit are independently decoded from every possible input byte.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.Pack.offset_step_retains_digit",
+      "notes": "The Profile v2 request selects pack::varint_continues and pack::varint_digit. CI retains and inspects the v3 receipt."
+    },
+    "REQ-OBJ-453": {
+      "statement": "An accepted OFS_DELTA distance addresses an earlier offset beyond the pack header.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Pack.delta_base_precedes_record"
+    },
     "REQ-DAG-440": {
       "statement": "Replacing a lane with its parent edges preserves every represented parent.",
       "tier": "lean_spec",
@@ -30,6 +50,30 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/history_diff_ergonomics.rs::octopus_graph_matches_tip_and_retains_all_parent_lanes"
+    },
+    "REQ-OBJ-454": {
+      "statement": "Pack, index, MIDX and object enumeration interoperate across both hash and ref formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pack_plumbing.rs::pack_plumbing_matches_c_git_across_layouts"
+    },
+    "REQ-WRITE-451": {
+      "statement": "A pack publication retry preserves foreign locks and installs exact objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pack_plumbing.rs::pack_publication_retries_preserve_foreign_locks_and_exact_object_contents"
+    },
+    "REQ-WRITE-452": {
+      "statement": "Rebase ref publication detects stale expectations and resumes after an interrupted ref update.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pack_plumbing.rs::interrupted_rebase_ref_publication_resumes_with_cas"
+    },
+    "REQ-APFS-451": {
+      "statement": "Pack plumbing and advanced rebase validate mapped bytes with the mapping live and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pack_plumbing.rs::native_apfs_pack_and_rebase_live_and_final_unmap"
     },
     "REQ-OBJ-440": {
       "statement": "Pretty formats, timezone offsets and object display match C Git across both object formats and reference layouts.",

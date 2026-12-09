@@ -3,16 +3,16 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{BufReader, Read, Seek},
+    io::{self, BufRead, BufReader, Read},
 };
 
 use rgit_kernel::oid::ObjectHeader;
 
 use super::{
     COMPRESSED_LIMIT, Error, HashKind, Kind, Oid, PACK_HEADER, apply_delta, checksum,
-    inflate_stream, read_header, word,
+    inflate_stream, read_header,
 };
-use crate::store::odb::Object;
+use crate::store::{loose::Checksum, odb::Object};
 
 const MAX_OBJECTS: usize = 262_144;
 const MAX_INFLATED: usize = 512 * 1024 * 1024;
@@ -22,12 +22,59 @@ pub(crate) struct IndexedPack {
     pub hash: Oid,
     pub index: Vec<u8>,
     pub objects: BTreeMap<Oid, Object>,
+    pub records: Vec<PackRecord>,
+}
+
+pub(crate) struct PackRecord {
+    pub id: Oid,
+    pub kind: super::ObjectKind,
+    crc: u32,
+    pub offset: u64,
+    pub packed_size: u64,
+    pub size: usize,
+    pub delta: Option<(Oid, u8)>,
 }
 
 struct Record {
     offset: u64,
     crc: u32,
+    packed_size: u64,
+    size: usize,
+    delta: Option<(Oid, u8)>,
     contents: Option<(Kind, Vec<u8>)>,
+}
+
+/// Feed the pack digest and per-record CRC directly from the bytes consumed
+/// by the decoder, including zlib streams that end in the middle of a buffer.
+struct PackInput<R> {
+    reader: BufReader<R>,
+    hash: Checksum,
+    crc: crc32fast::Hasher,
+    position: u64,
+}
+
+impl<R: Read> Read for PackInput<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let size = self.reader.read(out)?;
+        self.hash.update(&out[..size]);
+        self.crc.update(&out[..size]);
+        self.position += size as u64;
+        Ok(size)
+    }
+}
+
+impl<R: Read> BufRead for PackInput<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.reader.fill_buf()
+    }
+
+    fn consume(&mut self, size: usize) {
+        let used = &self.reader.buffer()[..size];
+        self.hash.update(used);
+        self.crc.update(used);
+        self.position += size as u64;
+        self.reader.consume(size);
+    }
 }
 
 pub(crate) fn index_pack(
@@ -42,44 +89,34 @@ pub(crate) fn index_pack(
 /// Index a pack from a stable stream, permitting only caller-authorized
 /// external REF_DELTA bases. A thin result must be thickened before publication.
 pub(crate) fn index_pack_from(
-    input: impl Read + Seek,
+    input: impl Read,
     len: u64,
     hash: HashKind,
     mut check: impl FnMut() -> std::io::Result<()>,
     mut external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
 ) -> Result<IndexedPack, Error> {
-    let mut file = BufReader::new(input);
+    let width = hash.byte_len();
     let end = len
-        .checked_sub(hash.byte_len() as u64)
+        .checked_sub(width as u64)
         .filter(|&len| len >= PACK_HEADER)
         .ok_or(Error::Malformed("pack trailer"))?;
-    let mut header = [0; PACK_HEADER as usize];
-    file.read_exact(&mut header)?;
-    if !header.starts_with(b"PACK") {
-        return Err(Error::Malformed("pack signature"));
-    }
-    if word(&header, 4)? != 2 {
-        return Err(Error::Unsupported("pack format other than v2"));
-    }
-    let count = word(&header, 8)? as usize;
+    let mut file = PackInput {
+        reader: BufReader::new(input.take(end)),
+        hash: Checksum::new(hash),
+        crc: crc32fast::Hasher::new(),
+        position: 0,
+    };
+    let count = super::read_pack_header(&mut file)?;
     if count > MAX_OBJECTS || count as u64 > (end - PACK_HEADER) / 9 {
         return Err(Error::Limit("pack object count"));
     }
-    file.rewind()?;
-    let pack_hash = checksum(hash, (&mut file).take(end))?;
-    let mut trailer = [0; 32];
-    file.read_exact(&mut trailer[..hash.byte_len()])?;
-    if pack_hash.as_bytes() != &trailer[..hash.byte_len()] {
-        return Err(Error::Checksum("received pack"));
-    }
-    file.seek(std::io::SeekFrom::Start(PACK_HEADER))?;
     let mut records = Vec::with_capacity(count);
     let mut stored = 0usize;
     let mut offsets = BTreeMap::new();
-    let mut scratch = [0; 32 * 1024];
     for row in 0..count {
         check()?;
-        let offset = file.stream_position()?;
+        let offset = file.position;
+        file.crc.reset();
         let limit = (end - offset).min(COMPRESSED_LIMIT as u64);
         let mut reader = (&mut file).take(limit);
         let (kind, size) = read_header(&mut reader, offset, hash)?;
@@ -92,24 +129,29 @@ pub(crate) fn index_pack_from(
         }
         stored += size;
         let record_len = limit - reader.limit();
-        file.seek_relative(-(record_len as i64))?;
-        let mut crc = crc32fast::Hasher::new();
-        let mut left = record_len as usize;
-        while left != 0 {
-            let take = left.min(scratch.len());
-            file.read_exact(&mut scratch[..take])?;
-            crc.update(&scratch[..take]);
-            left -= take;
-        }
+        let crc = std::mem::take(&mut file.crc).finalize();
         records.push(Record {
             offset,
-            crc: crc.finalize(),
+            crc,
+            packed_size: record_len,
+            size,
+            delta: None,
             contents: Some((kind, bytes)),
         });
         offsets.insert(offset, row);
     }
-    if file.stream_position()? != end {
+    if file.position != end {
         return Err(Error::Malformed("unconsumed pack bytes"));
+    }
+    let pack_hash = file.hash.finish()?;
+    let mut input = file.reader.into_inner().into_inner();
+    let mut trailer = [0; 32];
+    input.read_exact(&mut trailer[..width])?;
+    if pack_hash.as_bytes() != &trailer[..width] {
+        return Err(Error::Checksum("received pack"));
+    }
+    if input.read(&mut [0])? != 0 {
+        return Err(Error::Malformed("pack grew during read"));
     }
     let mut rows = vec![None; count];
     let mut objects = BTreeMap::<Oid, Object>::new();
@@ -194,6 +236,7 @@ pub(crate) fn index_pack_from(
             .encode()?;
             let oid = checksum(hash, header.as_slice().chain(data.as_slice()))?;
             rows[row] = Some((oid, depth));
+            records[row].delta = base.map(|(id, _)| (id, depth));
             depths.insert(oid, depth);
             if objects.insert(oid, Object { kind, data }).is_some() {
                 return Err(Error::Malformed("duplicate object in pack"));
@@ -208,16 +251,53 @@ pub(crate) fn index_pack_from(
         return Err(Error::Limit("pack delta resolution"));
     }
     let mut entries = BTreeMap::new();
+    let mut stats = Vec::with_capacity(count);
     for (resolved, record) in rows.into_iter().zip(records) {
         let (oid, _) = resolved.ok_or(Error::Malformed("missing indexed object"))?;
         entries.insert(oid, (record.offset, record.crc));
+        stats.push(PackRecord {
+            id: oid,
+            kind: objects[&oid].kind,
+            crc: record.crc,
+            offset: record.offset,
+            packed_size: record.packed_size,
+            size: record.size,
+            delta: record.delta,
+        });
     }
     let index = encode_index(pack_hash, &entries)?;
     Ok(IndexedPack {
         hash: pack_hash,
         index,
         objects,
+        records: stats,
     })
+}
+
+pub(crate) fn verify_pack(
+    file: File,
+    index: Vec<u8>,
+    hash: HashKind,
+) -> Result<Vec<PackRecord>, Error> {
+    let index = super::Index::parse(hash, index)?;
+    let actual = index_pack(file, hash, || Ok(()))?;
+    if actual.hash != index.pack_hash || actual.records.len() != index.offsets.len() {
+        return Err(Error::Checksum("pack index and pack disagree"));
+    }
+    for row in &actual.records {
+        let expected = index.at(row.offset)?;
+        if expected.oid != Some(row.id) || expected.crc != Some(row.crc) {
+            return Err(Error::Checksum("pack index entry"));
+        }
+    }
+    Ok(actual.records)
+}
+
+pub(crate) fn index_ids(hash: HashKind, index: Vec<u8>) -> Result<Vec<Oid>, Error> {
+    super::Index::parse(hash, index)?
+        .rows()
+        .map(|row| row.map(|(id, _)| id))
+        .collect()
 }
 
 pub(crate) fn encode_index(

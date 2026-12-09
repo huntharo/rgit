@@ -120,6 +120,7 @@ fn meta_of(stat: &rustix::fs::Stat) -> Meta {
     Meta {
         kind,
         len: stat.st_size as u64,
+        disk_bytes: (stat.st_blocks as u64).saturating_mul(512),
         id: FileId {
             volume: stat.st_dev as u64,
             index: u128::from(stat.st_ino as u64),

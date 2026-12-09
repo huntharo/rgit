@@ -1,5 +1,7 @@
 //! Linear replay selection and the private, per-worktree integration journal.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rgit_kernel::oid::{HashKind, Oid};
 
 use crate::{Error, fsx::Anchor, store::odb::ObjectDatabase};
@@ -12,6 +14,7 @@ use super::{
 pub(super) const JOURNAL: &[u8] = b"rgit-integration";
 pub(super) const LIMIT: usize = 8 * 1024 * 1024;
 const MAX_COMMITS: usize = 10_000;
+const MAX_REF_UPDATES: usize = 100_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -55,6 +58,12 @@ impl ReplayAction {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RefUpdates {
+    pub(super) names: Vec<Vec<u8>>,
+    pub(super) new: Option<Oid>,
+}
+
 pub(super) struct State {
     pub kind: HistoryKind,
     pub original_head: Head,
@@ -63,6 +72,9 @@ pub(super) struct State {
     pub onto: Option<Oid>,
     pub todo: Vec<Oid>,
     pub actions: Vec<ReplayAction>,
+    pub root_replay: bool,
+    pub keep_empty: bool,
+    pub updates: BTreeMap<Oid, RefUpdates>,
     pub position: usize,
     pub phase: Phase,
     pub fast_forward: bool,
@@ -79,7 +91,10 @@ impl State {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut raw = if self.actions.is_empty() {
+        let advanced = self.root_replay || self.keep_empty || !self.updates.is_empty();
+        let mut raw = if advanced {
+            b"rgit integration 3\n".to_vec()
+        } else if self.actions.is_empty() {
             b"rgit integration 1\n".to_vec()
         } else {
             b"rgit integration 2\n".to_vec()
@@ -116,9 +131,33 @@ impl State {
             raw.extend_from_slice(&id.to_hex()?);
             raw.push(b'\n');
         }
-        if !self.actions.is_empty() {
+        if advanced || !self.actions.is_empty() {
             raw.extend(self.actions.iter().map(|action| action.encode()));
             raw.push(b'\n');
+        }
+        if advanced {
+            let ref_count: usize = self.updates.values().map(|group| group.names.len()).sum();
+            if ref_count > MAX_REF_UPDATES {
+                return Err(WorkflowError::Limit("rebase ref updates").into());
+            }
+            raw.extend_from_slice(
+                format!(
+                    "{} {} {ref_count}\n",
+                    u8::from(self.root_replay),
+                    u8::from(self.keep_empty)
+                )
+                .as_bytes(),
+            );
+            for (&old, group) in &self.updates {
+                for name in &group.names {
+                    raw.extend_from_slice(&old.to_hex()?);
+                    raw.push(b' ');
+                    raw.extend_from_slice(&hex(group.new)?);
+                    raw.push(b' ');
+                    raw.extend_from_slice(name);
+                    raw.push(b'\n');
+                }
+            }
         }
         raw.extend_from_slice(&self.label);
         raw.push(b'\n');
@@ -132,9 +171,10 @@ impl State {
     fn decode(raw: &[u8], hash: HashKind) -> Result<Self, Error> {
         let invalid = || WorkflowError::Malformed("integration journal");
         let mut chunks = raw.split(|&byte| byte == b'\n');
-        let autosquash = match chunks.next() {
-            Some(b"rgit integration 1") => false,
-            Some(b"rgit integration 2") => true,
+        let version = match chunks.next() {
+            Some(b"rgit integration 1") => 1,
+            Some(b"rgit integration 2") => 2,
+            Some(b"rgit integration 3") => 3,
             _ => return Err(invalid().into()),
         };
         let kind = HistoryKind::parse(chunks.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -180,9 +220,12 @@ impl State {
         for _ in 0..count {
             todo.push(parse_oid(hash, chunks.next().ok_or_else(invalid)?)?);
         }
-        let actions = if autosquash {
+        let actions = if version >= 2 {
             let raw = chunks.next().ok_or_else(invalid)?;
-            if kind != HistoryKind::Rebase || raw.len() != count || !raw.starts_with(b"pp") {
+            if kind != HistoryKind::Rebase
+                || (version == 2 || !raw.is_empty())
+                    && (raw.len() != count || !raw.starts_with(b"p"))
+            {
                 return Err(invalid().into());
             }
             raw.iter()
@@ -192,9 +235,81 @@ impl State {
         } else {
             Vec::new()
         };
+        let mut updates = BTreeMap::<Oid, RefUpdates>::new();
+        let (root_replay, keep_empty) = if version == 3 {
+            let mut flags = chunks
+                .next()
+                .ok_or_else(invalid)?
+                .split(|&byte| byte == b' ');
+            let boolean = |value: Option<&[u8]>| match value {
+                Some(b"0") => Ok(false),
+                Some(b"1") => Ok(true),
+                _ => Err(invalid()),
+            };
+            let root = boolean(flags.next())?;
+            let keep = boolean(flags.next())?;
+            let refs = number(flags.next().ok_or_else(invalid)?)?;
+            if refs > MAX_REF_UPDATES || flags.next().is_some() || kind != HistoryKind::Rebase {
+                return Err(invalid().into());
+            }
+            let mut group_end = count;
+            let positions: BTreeMap<_, _> = todo
+                .iter()
+                .copied()
+                .enumerate()
+                .skip(usize::from(!root))
+                .rev()
+                .map(|(index, id)| {
+                    if actions
+                        .get(index + 1)
+                        .copied()
+                        .unwrap_or(ReplayAction::Pick)
+                        == ReplayAction::Pick
+                    {
+                        group_end = index;
+                    }
+                    (id, (index, group_end))
+                })
+                .collect();
+            let mut names = BTreeSet::new();
+            for _ in 0..refs {
+                let mut record = chunks
+                    .next()
+                    .ok_or_else(invalid)?
+                    .splitn(3, |&byte| byte == b' ');
+                let old = parse_oid(hash, record.next().ok_or_else(invalid)?)?;
+                let new = optional_oid(hash, record.next().ok_or_else(invalid)?)?;
+                let name = record.next().ok_or_else(invalid)?;
+                let (index, group_end) = *positions.get(&old).ok_or_else(invalid)?;
+                if !name.starts_with(b"refs/heads/")
+                    || !names.insert(name)
+                    || original_head == Head::Branch(name.to_vec())
+                    || (index == 0 && !root)
+                    || (group_end < position) != new.is_some()
+                {
+                    return Err(invalid().into());
+                }
+                rgit_kernel::refname::validate_refname(name)?;
+                let group = updates.entry(old).or_insert_with(|| RefUpdates {
+                    new,
+                    names: Vec::new(),
+                });
+                if group.new != new {
+                    return Err(invalid().into());
+                }
+                group.names.push(name.to_vec());
+            }
+            (root, keep)
+        } else {
+            (false, false)
+        };
+        if !root_replay && !actions.is_empty() && actions.get(1) != Some(&ReplayAction::Pick) {
+            return Err(invalid().into());
+        }
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
         if (kind == HistoryKind::Rebase) != onto.is_some()
+            || (kind == HistoryKind::Rebase && (count == 0 || Some(todo[0]) != onto))
             || (kind == HistoryKind::Merge && count != 1)
             || (position == count && phase != Phase::Ready)
         {
@@ -208,6 +323,9 @@ impl State {
             onto,
             todo,
             actions,
+            root_replay,
+            keep_empty,
+            updates,
             position,
             phase,
             fast_forward,
@@ -300,6 +418,9 @@ mod tests {
                 fast_forward: false,
                 no_fast_forward: false,
                 actions: Vec::new(),
+                root_replay: false,
+                keep_empty: false,
+                updates: BTreeMap::new(),
                 label: Vec::new(),
                 message: Vec::new(),
             };

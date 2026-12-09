@@ -31,32 +31,46 @@ pub(crate) fn read(objects: &Anchor, oid: Oid) -> Result<Option<Object>, Error> 
     }))
 }
 
+pub(super) enum Checksum {
+    Sha1(Box<sha1dc::Hasher>),
+    Sha256(Sha256),
+}
+
+impl Checksum {
+    pub(super) fn new(kind: HashKind) -> Self {
+        match kind {
+            HashKind::Sha1 => Self::Sha1(Box::new(sha1dc::Hasher::new())),
+            HashKind::Sha256 => Self::Sha256(Sha256::new()),
+        }
+    }
+
+    pub(super) fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Sha1(hash) => hash.update(bytes),
+            Self::Sha256(hash) => hash.update(bytes),
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<Oid, Error> {
+        match self {
+            Self::Sha1(hash) => {
+                let digest = hash.finalize().map_err(|_| Error::Collision)?;
+                Ok(Oid::Sha1(*digest.as_bytes()))
+            }
+            Self::Sha256(hash) => Ok(Oid::Sha256(hash.finalize().into())),
+        }
+    }
+}
+
 pub(crate) fn checksum(kind: HashKind, mut input: impl Read) -> Result<Oid, Error> {
+    let mut hash = Checksum::new(kind);
     let mut buffer = [0; 32 * 1024];
-    match kind {
-        HashKind::Sha1 => {
-            let mut hash = sha1dc::Hasher::new();
-            loop {
-                let count = input.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                hash.update(&buffer[..count]);
-            }
-            let digest = hash.finalize().map_err(|_| Error::Collision)?;
-            Ok(Oid::Sha1(*digest.as_bytes()))
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            return hash.finish();
         }
-        HashKind::Sha256 => {
-            let mut hash = Sha256::new();
-            loop {
-                let count = input.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                hash.update(&buffer[..count]);
-            }
-            Ok(Oid::Sha256(hash.finalize().into()))
-        }
+        hash.update(&buffer[..count]);
     }
 }
 

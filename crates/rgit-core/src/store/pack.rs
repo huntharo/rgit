@@ -13,8 +13,9 @@ use super::{
     odb::OBJECT_LIMIT,
 };
 use crate::fsx::Anchor;
+use rgit_kernel::pack as codec;
 
-pub(super) const PACK_HEADER: u64 = 12;
+pub(super) const PACK_HEADER: u64 = codec::HEADER_LEN;
 pub(super) const LARGE: u32 = 1 << 31;
 const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
@@ -313,15 +314,7 @@ impl Pack {
             .checked_sub(width)
             .filter(|&n| n >= PACK_HEADER)
             .ok_or(Error::Malformed("pack trailer"))?;
-        let mut header = [0; PACK_HEADER as usize];
-        file.read_exact(&mut header)?;
-        if !header.starts_with(b"PACK") {
-            return Err(Error::Malformed("pack signature"));
-        }
-        if word(&header, 4)? != 2 {
-            return Err(Error::Unsupported("pack format other than v2"));
-        }
-        let count = word(&header, 8)? as usize;
+        let count = read_pack_header(&mut file)?;
         if count as u64 > end - PACK_HEADER || (count == 0) != (end == PACK_HEADER) {
             return Err(Error::Malformed("pack count or bounds"));
         }
@@ -395,32 +388,42 @@ impl Pack {
     }
 }
 
+fn read_pack_header(input: &mut impl Read) -> Result<usize, Error> {
+    let mut header = [0; PACK_HEADER as usize];
+    input.read_exact(&mut header)?;
+    if !header.starts_with(b"PACK") {
+        return Err(Error::Malformed("pack signature"));
+    }
+    if word(&header, 4)? != 2 {
+        return Err(Error::Unsupported("pack format other than v2"));
+    }
+    Ok(word(&header, 8)? as usize)
+}
+
 fn read_header(input: &mut impl Read, offset: u64, hash: HashKind) -> Result<(Kind, usize), Error> {
     let first = byte(input)?;
-    let size = integer(input, first & 0x80 != 0, u64::from(first & 15), 4)?;
+    let size = integer(
+        input,
+        codec::varint_continues(first),
+        u64::from(codec::size_nibble(first)),
+        4,
+    )?;
     if size > OBJECT_LIMIT as u64 {
         return Err(Error::Limit("pack entry size"));
     }
-    let kind = match (first >> 4) & 7 {
+    let kind = match codec::entry_type(first) {
         1 => Kind::Object(ObjectKind::Commit),
         2 => Kind::Object(ObjectKind::Tree),
         3 => Kind::Object(ObjectKind::Blob),
         4 => Kind::Object(ObjectKind::Tag),
         6 => {
             let mut next = byte(input)?;
-            let mut distance = u64::from(next & 127);
-            while next & 128 != 0 {
+            let mut distance = u64::from(codec::varint_digit(next));
+            while codec::varint_continues(next) {
                 next = byte(input)?;
-                distance = distance
-                    .checked_add(1)
-                    .and_then(|n| n.checked_mul(128))
-                    .and_then(|n| n.checked_add(u64::from(next & 127)))
-                    .ok_or(Error::Malformed("OFS_DELTA distance"))?;
+                distance = codec::append_offset_digit(distance, next)?;
             }
-            let base = offset
-                .checked_sub(distance)
-                .filter(|&base| distance != 0 && base >= PACK_HEADER)
-                .ok_or(Error::Malformed("OFS_DELTA base offset"))?;
+            let base = codec::delta_base(offset, distance)?;
             Kind::Offset(base)
         }
         7 => {
@@ -454,13 +457,9 @@ fn integer(
 ) -> Result<u64, Error> {
     while more {
         let next = byte(bytes)?;
-        let digit = u64::from(next & 127);
-        if shift >= u64::BITS || digit > u64::MAX >> shift {
-            return Err(Error::Malformed("pack variable-length integer"));
-        }
-        value |= digit << shift;
+        value = codec::append_size_digit(value, next, shift)?;
         shift += 7;
-        more = next & 128 != 0;
+        more = codec::varint_continues(next);
     }
     Ok(value)
 }
