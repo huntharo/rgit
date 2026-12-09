@@ -377,11 +377,14 @@ fn metadata_diagnostics_match_output_and_exit_codes() -> Result {
                 &["check-ignore", "-vn", "../open.tmp", "ok.tmp"],
             )?;
             expect(root, &["check-ignore", "../escape"], 128)?;
+            // Unix accepts arbitrary pathname bytes. Windows lookups use
+            // UTF-16, so use a representable non-ASCII pathname there.
+            #[cfg(unix)]
+            let nul_input = &b"abc\xff.tmp\0open.tmp\0plain\0"[..];
+            #[cfg(not(unix))]
+            let nul_input = "café.tmp\0open.tmp\0plain\0".as_bytes();
             for (args, input) in [
-                (
-                    &["check-ignore", "-vz", "--stdin"][..],
-                    &b"abc\xff.tmp\0open.tmp\0plain\0"[..],
-                ),
+                (&["check-ignore", "-vz", "--stdin"][..], nul_input),
                 (
                     &["check-ignore", "-vn", "--stdin"][..],
                     &b"\"quoted\\040xx.tmp\"\nplain\n"[..],

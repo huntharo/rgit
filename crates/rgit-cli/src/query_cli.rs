@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -12,8 +13,8 @@ use rgit_core::write::RefLog;
 use rgit_core::{BStr, GraphLimits, Repository};
 
 use crate::{
-    Command, Result, identity, os_bytes, repo_relative, worktree_prefix, write_entry_path,
-    write_path,
+    Command, Result, git_path_bytes, identity, os_bytes, repo_relative, worktree_prefix,
+    write_entry_path, write_path,
 };
 
 #[derive(Args)]
@@ -307,7 +308,7 @@ fn rev_parse(
                 } else {
                     common.clone()
                 };
-                out.write_all(os_bytes(relative.as_os_str())?)?;
+                out.write_all(&git_path_bytes(&relative)?)?;
                 writeln!(out)?;
                 false
             }
@@ -514,11 +515,11 @@ fn check_ignore(
                     common.to_path_buf()
                 };
                 full_source = base.join("info/exclude");
-                os_bytes(full_source.as_os_str())?.as_ref()
+                git_path_bytes(&full_source)?
             } else {
-                source
+                Cow::Borrowed(source)
             };
-            field(out, source, separator)?;
+            field(out, &source, separator)?;
             out.write_all(line.as_bytes())?;
             out.write_all(&[separator])?;
             out.write_all(pattern)?;

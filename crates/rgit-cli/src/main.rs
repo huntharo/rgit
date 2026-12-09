@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -1427,15 +1428,24 @@ fn parse_date(date: &str) -> Option<(i64, i32)> {
 
 fn write_path(out: &mut impl Write, path: &Path) -> Result<()> {
     let path = dunce::canonicalize(path)?;
-    #[cfg(windows)]
-    let path = PathBuf::from(
-        path.to_str()
-            .ok_or("path is not valid UTF-8")?
-            .replace('\\', "/"),
-    );
-    out.write_all(os_bytes(path.as_os_str())?)?;
+    out.write_all(&git_path_bytes(&path)?)?;
     writeln!(out)?;
     Ok(())
+}
+
+/// Render an already computed filesystem path using Git's output separators.
+fn git_path_bytes(path: &Path) -> Result<Cow<'_, [u8]>> {
+    let bytes: &[u8] = os_bytes(path.as_os_str())?.as_ref();
+    #[cfg(windows)]
+    if bytes.contains(&b'\\') {
+        return Ok(Cow::Owned(
+            bytes
+                .iter()
+                .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+                .collect(),
+        ));
+    }
+    Ok(Cow::Borrowed(bytes))
 }
 
 fn rename_threshold(spec: &str) -> Result<u8> {
