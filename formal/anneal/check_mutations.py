@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Require Anneal to reject a semantics-breaking DAG reachability mutation."""
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--receipt-out", type=Path, required=True)
+    args = parser.parse_args()
+    receipt_path = args.receipt_out.resolve()
+
+    here = Path(__file__).resolve().parent
+    request = json.loads((here / "request.json").read_text())
+    source = (here / request["compilation"]["source_root"]).resolve()
+    request["proof"]["source_root"] = str(here)
+
+    with tempfile.TemporaryDirectory(prefix="rgit-anneal-mutant-") as temporary:
+        root = Path(temporary)
+        mutant = root / "kernel"
+        for name in request["compilation"]["source_files"]:
+            destination = mutant / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, destination)
+
+        dag = mutant / "src/dag.rs"
+        rust = dag.read_text()
+        original = "mark & 3 == 3"
+        if rust.count(original) != 1:
+            raise SystemExit("Expected one DAG reachability predicate to mutate")
+        dag.write_text(rust.replace(original, "mark & 3 == 2"))
+
+        request["compilation"]["source_root"] = str(mutant)
+        mutated_request = root / "request.json"
+        mutated_request.write_text(json.dumps(request))
+        result = subprocess.run(
+            [
+                "cargo", "anneal", "verify",
+                "--request", str(mutated_request),
+                "--receipt-out", str(receipt_path),
+            ],
+            check=False,
+        )
+        if result.returncode != 1:
+            raise SystemExit(f"Expected verification rejection (exit 1), got {result.returncode}")
+        receipt = json.loads(receipt_path.read_text())
+        if (receipt.get("schema_version") != 3
+                or receipt.get("status") != "proof_failed"
+                or receipt.get("reason")
+                or receipt.get("taint_reasons")):
+            raise SystemExit(f"Mutation did not yield a clean proof rejection: {receipt}")
+    print("Anneal rejected the mutant with an untainted Receipt v3 proof failure.")
+
+
+if __name__ == "__main__":
+    main()
