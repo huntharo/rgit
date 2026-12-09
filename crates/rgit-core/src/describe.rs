@@ -113,22 +113,7 @@ impl Repository {
             None
         } else {
             let mut walk = QueryWalk::new(self, GraphLimits::default())?;
-            let order = walk.ordered(id)?;
-            let mut best = None;
-            let mut best_distance = usize::MAX;
-            // Git's default candidate limit is ten tags encountered in date order.
-            for (candidate, tag) in order
-                .iter()
-                .filter_map(|id| Some((*id, tags.get(id)?)))
-                .take(10)
-            {
-                let distance = order.len() - walk.reachable([candidate])?.len();
-                if distance < best_distance {
-                    best = Some((tag, distance));
-                    best_distance = distance;
-                }
-            }
-            best
+            nearest_tag(&mut walk, id, &tags)?
         };
 
         let mut result = match candidate {
@@ -181,5 +166,115 @@ impl Repository {
                 .any(|row| row.state == crate::submodule::SubmoduleState::Different));
         }
         Ok(false)
+    }
+}
+
+fn nearest_tag<'a>(
+    walk: &mut QueryWalk,
+    id: ObjectId,
+    tags: &'a HashMap<ObjectId, Tag>,
+) -> Result<Option<(&'a Tag, usize)>, Error> {
+    const LIMIT: usize = 10;
+    let order = walk.ordered(id)?;
+    let mut ancestors = HashMap::<ObjectId, u16>::new();
+    let mut candidates = Vec::<(&Tag, usize)>::new();
+    let mut winner = None;
+    // Carry the candidate bits to parents as commits are visited in date
+    // order. With clock skew, a shared parent may have been visited before
+    // its candidate was discovered. That visit contributes to the distance.
+    for id in &order {
+        #[cfg(test)]
+        tests::record_work(1);
+        let mut mask = ancestors.remove(id).unwrap_or_default();
+        if winner.is_none()
+            && let Some(tag) = tags.get(id)
+        {
+            if candidates.len() == LIMIT {
+                // Rank candidates at the cutoff. Further visits finish the
+                // winner's distance without giving it a different rank.
+                winner = candidates
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (_, covered))| std::cmp::Reverse(*covered))
+                    .map(|(index, _)| index);
+            } else {
+                mask |= 1 << candidates.len();
+                candidates.push((tag, 0));
+            }
+        }
+        for (index, (_, covered)) in candidates.iter_mut().enumerate() {
+            #[cfg(test)]
+            tests::record_work(1);
+            *covered += usize::from(mask & (1 << index) != 0);
+        }
+        if mask != 0 {
+            for parent in &walk.node(*id)?.parents {
+                #[cfg(test)]
+                tests::record_work(1);
+                *ancestors.entry(*parent).or_default() |= mask;
+            }
+        }
+    }
+    if let Some(winner) = winner {
+        let (tag, covered) = candidates[winner];
+        return Ok(Some((tag, order.len() - covered)));
+    }
+    Ok(candidates
+        .into_iter()
+        .map(|(tag, covered)| (tag, order.len() - covered))
+        .min_by_key(|(_, distance)| *distance))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rev_list::merge_chain;
+    use std::cell::Cell;
+
+    thread_local! {
+        static WORK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_work(units: usize) {
+        WORK.set(WORK.get() + units);
+    }
+
+    #[test]
+    fn describe_candidate_and_parent_work_is_linear_with_dense_tags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (repo, ids) = merge_chain(root.path(), 1000)?;
+        let mut tags = HashMap::new();
+        let mut previous = None;
+        for (i, id) in ids.into_iter().enumerate() {
+            let size = i + 1;
+            if matches!(size, 10 | 100 | 1000) {
+                let mut walk = QueryWalk::new(&repo, GraphLimits::default())?;
+                WORK.set(0);
+                let (tag, distance) =
+                    nearest_tag(&mut walk, id, &tags)?.ok_or("missing nearest tag")?;
+                assert_eq!(tag.name, format!("tag-{}", size - 1).as_bytes());
+                assert_eq!(distance, 1);
+                assert_eq!(walk.nodes.len(), size);
+                let work = WORK.get();
+                eprintln!("{size} commits used {work} tag-walk operations");
+                assert!(work <= 13 * size, "{size} commits used {work} operations");
+                if let Some(old) = previous {
+                    assert!(
+                        work <= 21 * old,
+                        "10x commits used {old} -> {work} operations"
+                    );
+                }
+                previous = Some(work);
+            }
+            tags.insert(
+                id,
+                Tag {
+                    name: format!("tag-{size}").into_bytes(),
+                    date: None,
+                },
+            );
+        }
+        Ok(())
     }
 }

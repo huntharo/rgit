@@ -145,7 +145,7 @@ impl Stack {
                         &layers.iter().map(|layer| &layer.table).collect::<Vec<_>>(),
                     )?);
                 }
-                Err(error @ Error::MissingTable(_)) => {
+                Err(error) if reload_after(&error) => {
                     let next = read(&dir, LIST)?;
                     if next == list {
                         return Err(error);
@@ -366,12 +366,15 @@ impl Stack {
             {
                 continue;
             }
-            let (mut file, meta) = match dir.open_read(&name) {
+            let (mut file, meta) = match retry_io(|| dir.open_read(&name)) {
                 Err(error) if missing(&error) => continue,
+                #[cfg(windows)]
+                Err(crate::Error::Io(error)) if rgit_fs_win::deletion_deferred(&error) => continue,
                 result => result?,
             };
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)?;
+            drop(file);
             let Ok((header, _, _)) = Sections::decode(&bytes) else {
                 continue;
             };
@@ -379,18 +382,23 @@ impl Stack {
                 let mut input_lock = name.clone();
                 input_lock.extend_from_slice(b".lock");
                 check_lock(&dir, &lock)?;
-                if dir.lstat(&input_lock)?.is_none()
-                    && dir
-                        .lstat(&name)?
-                        .is_some_and(|current| current.id == meta.id)
+                let input = match retry_io(|| dir.lstat(&input_lock)) {
+                    #[cfg(windows)]
+                    Err(crate::Error::Io(error)) if rgit_fs_win::deletion_pending(&error) => {
+                        continue;
+                    }
+                    result => result?,
+                };
+                if input.is_none()
+                    && retry_io(|| dir.lstat(&name))?.is_some_and(|current| current.id == meta.id)
                 {
-                    match dir.unlink(&name) {
+                    match retry_io(|| dir.unlink(&name)) {
                         Ok(()) => removed += 1,
                         Err(error) if missing(&error) => {}
                         // A Git reader may disallow deletion until it closes
                         // the table. Another prune may remove it later.
                         #[cfg(windows)]
-                        Err(crate::Error::Io(error)) if error.raw_os_error() == Some(32) => {}
+                        Err(crate::Error::Io(error)) if rgit_fs_win::deletion_deferred(&error) => {}
                         Err(error) => return Err(error.into()),
                     }
                 }
@@ -403,7 +411,7 @@ impl Stack {
     }
 
     fn lock(&self, dir: &Anchor) -> Result<LockFile<'_>, Error> {
-        let lock = LockFile::acquire_at(&self.git, REL_LIST)?;
+        let lock = retry_io(|| LockFile::acquire_at(&self.git, REL_LIST))?;
         check_lock(dir, &lock)?;
         Ok(lock)
     }
@@ -606,8 +614,32 @@ fn missing(error: &crate::Error) -> bool {
     matches!(error, crate::Error::Io(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
+#[cfg(windows)]
+fn namespace_busy(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Io(error) if rgit_fs_win::namespace_busy(error))
+}
+
+#[cfg(windows)]
+fn retry_io<T>(operation: impl FnMut() -> Result<T, crate::Error>) -> Result<T, crate::Error> {
+    rgit_fs_win::retry_namespace(operation, namespace_busy)
+}
+
+#[cfg(not(windows))]
+fn retry_io<T>(operation: impl FnOnce() -> Result<T, crate::Error>) -> Result<T, crate::Error> {
+    operation()
+}
+
+fn reload_after(error: &Error) -> bool {
+    match error {
+        Error::MissingTable(_) => true,
+        #[cfg(windows)]
+        Error::Filesystem(error) => namespace_busy(error),
+        _ => false,
+    }
+}
+
 fn read(dir: &Anchor, name: &[u8]) -> Result<Vec<u8>, Error> {
-    let (mut file, _) = dir.open_read(name)?;
+    let (mut file, _) = retry_io(|| dir.open_read(name))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -624,7 +656,7 @@ fn check_lock(dir: &Anchor, lock: &LockFile<'_>) -> Result<(), Error> {
 fn lock_layers<'a>(dir: &'a Anchor, layers: &[Layer]) -> Result<Vec<LockFile<'a>>, crate::Error> {
     layers
         .iter()
-        .map(|layer| LockFile::acquire_at(dir, &layer.name))
+        .map(|layer| retry_io(|| LockFile::acquire_at(dir, &layer.name)))
         .collect()
 }
 

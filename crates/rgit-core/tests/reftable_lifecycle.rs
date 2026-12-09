@@ -53,7 +53,7 @@ fn locked(error: &Error) -> bool {
 fn concurrent_compaction_retains_or_supersedes_every_acknowledgment() -> TestResult {
     let root = tempfile::tempdir()?;
     fixture(root.path())?;
-    let barrier = Barrier::new(5);
+    let barrier = Barrier::new(6);
     let acknowledged = std::thread::scope(|scope| {
         let writers: Vec<_> = (0..4)
             .map(|worker| {
@@ -109,7 +109,11 @@ fn concurrent_compaction_retains_or_supersedes_every_acknowledgment() -> TestRes
             barrier.wait();
             for _ in 0..40 {
                 match stack.compact() {
-                    Ok(_) => {}
+                    Ok(_) => match stack.prune() {
+                        Ok(_) => {}
+                        Err(error) if locked(&error) => {}
+                        Err(error) => return Err(error),
+                    },
                     Err(error) if locked(&error) => {}
                     Err(error) => return Err(error),
                 }
@@ -117,7 +121,21 @@ fn concurrent_compaction_retains_or_supersedes_every_acknowledgment() -> TestRes
             }
             Ok(())
         });
+        let reader = scope.spawn(|| -> Result<(), Error> {
+            let stack = Stack::open(root.path(), Hash::Sha1)?;
+            barrier.wait();
+            let mut previous = 0;
+            for _ in 0..80 {
+                if let Some(snapshot) = stack.snapshot()? {
+                    assert!(snapshot.header.max >= previous);
+                    previous = snapshot.header.max;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        });
         compactor.join().map_err(|_| "compactor panicked")??;
+        reader.join().map_err(|_| "reader panicked")??;
         let mut acknowledged = Vec::new();
         for writer in writers {
             acknowledged.extend(writer.join().map_err(|_| "writer panicked")??);
@@ -149,6 +167,50 @@ fn concurrent_compaction_retains_or_supersedes_every_acknowledgment() -> TestRes
     }
     assert!(table.refs.windows(2).all(|pair| pair[0].key < pair[1].key));
     assert_eq!(table.header.max, 80);
+    Ok(())
+}
+
+#[test]
+fn pruning_detaches_obsolete_table_while_reader_retains_original_bytes() -> TestResult {
+    use std::io::Read;
+
+    let root = tempfile::tempdir()?;
+    fixture(root.path())?;
+    let stack = Stack::open(root.path(), Hash::Sha1)?;
+    stack.update(&[change(SHARED, None, direct(1))], &[])?;
+    let dir = root.path().join("reftable");
+    let first = fs::read_to_string(dir.join("tables.list"))?;
+    let old = dir.join(first.trim_end());
+    let bytes = fs::read(&old)?;
+    let mut reader = fs::File::open(&old)?;
+    #[cfg(windows)]
+    let deny_delete = {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .open(&old)?
+    };
+    stack.update(&[change(SHARED, Some(direct(1)), direct(2))], &[])?;
+    stack.compact()?;
+    #[cfg(windows)]
+    {
+        assert_eq!(stack.prune()?, 0);
+        assert!(old.try_exists()?);
+        assert_eq!(
+            value(stack.snapshot()?.as_ref(), SHARED),
+            Some((2, &direct(2)))
+        );
+        drop(deny_delete);
+    }
+    assert_eq!(stack.prune()?, 1);
+    assert!(!old.try_exists()?);
+    let mut observed = Vec::new();
+    reader.read_to_end(&mut observed)?;
+    assert_eq!(observed, bytes);
+    let snapshot = stack.snapshot()?;
+    assert_eq!(value(snapshot.as_ref(), SHARED), Some((2, &direct(2))));
     Ok(())
 }
 

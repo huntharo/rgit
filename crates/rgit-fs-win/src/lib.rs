@@ -13,6 +13,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::*;
@@ -204,24 +205,12 @@ impl Directory {
             0
         };
         let (info, bytes) = NameInformation::new(self, name, flags)?;
-        // SAFETY: The source and destination handles stay alive. The aligned
-        // input has the SDK layout with the counted UTF-16 tail inline.
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                source.0.as_raw_handle(),
-                FileRenameInfoEx,
-                (&raw const info).cast(),
-                bytes,
-            )
-        };
-        match win_result(ok) {
-            // Some Win32 implementations reject RootDirectory on this class.
-            // Issue that same operation to NT, with both handles still held.
-            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
-                set_name(&source.0, &info, bytes, FileRenameInformationEx)
-            }
-            result => result,
+        if replace {
+            // The preceding publisher may still have its deny-delete lock
+            // handle open on the destination after renaming it into place.
+            return retry_namespace(|| rename_entry(source, &info, bytes), namespace_busy);
         }
+        rename_entry(source, &info, bytes)
     }
 
     /// Create a hard link without replacing an existing destination.
@@ -273,6 +262,59 @@ impl Directory {
             }
         }
     }
+}
+
+fn rename_entry(source: &RenameSource, info: &NameInformation, bytes: u32) -> io::Result<()> {
+    // SAFETY: The source and destination handles stay alive. The aligned
+    // input has the SDK layout with the counted UTF-16 tail inline.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            source.0.as_raw_handle(),
+            FileRenameInfoEx,
+            std::ptr::from_ref(info).cast(),
+            bytes,
+        )
+    };
+    match win_result(ok) {
+        // Some Win32 implementations reject RootDirectory on this class.
+        // Issue that same operation to NT, with both handles still held.
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+            set_name(&source.0, info, bytes, FileRenameInformationEx)
+        }
+        result => result,
+    }
+}
+
+/// Windows reports these codes for transient namespace contention. Access
+/// denied can also be a genuine denial and must survive exhausted retries.
+pub fn namespace_busy(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code) if [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_DELETE_PENDING]
+            .contains(&(code as u32))
+    )
+}
+
+/// Unlike access denied, these codes specifically indicate contention.
+pub fn deletion_deferred(error: &io::Error) -> bool {
+    deletion_pending(error) || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+}
+
+pub fn deletion_pending(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_DELETE_PENDING as i32)
+}
+
+pub fn retry_namespace<T, E>(
+    mut operation: impl FnMut() -> Result<T, E>,
+    busy: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    for _ in 0..8 {
+        match operation() {
+            Err(error) if busy(&error) => std::thread::sleep(Duration::from_millis(1)),
+            result => return result,
+        }
+    }
+    operation()
 }
 
 fn set_name(
@@ -422,7 +464,10 @@ fn win_result(ok: i32) -> io::Result<()> {
 }
 
 fn nt_result(status: NTSTATUS) -> io::Result<()> {
-    if status < 0 {
+    if status == STATUS_DELETE_PENDING {
+        // Preserve the specific failure across the NTSTATUS-to-Win32 boundary.
+        Err(io::Error::from_raw_os_error(ERROR_DELETE_PENDING as i32))
+    } else if status < 0 {
         // SAFETY: This conversion takes a scalar NTSTATUS and dereferences no pointers.
         Err(io::Error::from_raw_os_error(
             unsafe { RtlNtStatusToDosError(status) } as i32,
