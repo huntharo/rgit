@@ -188,6 +188,11 @@ impl Anchor {
         self.inner.rename_replace(from, to)
     }
 
+    /// Replace a checked worktree leaf with a complete temporary entry.
+    pub(crate) fn replace_worktree(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        self.inner.rename_replace(from, to)
+    }
+
     /// Hard link `to` to `from`; never replaces an existing `to`.
     pub(crate) fn hard_link(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
         self.inner.hard_link(from, to)
