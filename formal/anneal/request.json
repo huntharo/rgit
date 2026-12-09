@@ -30,8 +30,8 @@
     "roots": [
       "commit_graph::last_edge",
       "dag::reached_from_both",
-      "merge::select_entry",
       "merge::binary_byte",
+      "merge::select_entry",
       "oid::hex_byte",
       "pack::entry_type",
       "pack::size_nibble",
@@ -42,13 +42,13 @@
       "refname::forbidden_byte",
       "reftable::varint_continues",
       "reftable::varint_digit",
-      "sshsig::version_byte",
-      "sshsig::padding_bits",
-      "transport::url_byte_allowed",
-      "ssh_argv::name_byte",
       "ssh_argv::first_byte_allowed",
+      "ssh_argv::name_byte",
       "ssh_argv::path_byte",
-      "ssh_argv::quote_byte"
+      "ssh_argv::quote_byte",
+      "sshsig::padding_bits",
+      "sshsig::version_byte",
+      "transport::url_byte_allowed"
     ]
   },
   "proof": {

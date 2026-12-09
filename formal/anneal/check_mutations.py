@@ -69,6 +69,8 @@ def main():
 
 def check_structure(here, request):
     roots = request["scope"]["roots"]
+    if roots != sorted(roots):
+        raise SystemExit("Anneal assigns body IDs in sorted Rust-path order")
     spec = (here / "Specs.lean").read_text()
     identities = re.findall(r'returnsByteFunction p "rust-path-v1::([^"]+)" (\w+)', spec)
     if [identity for identity, _ in identities] != roots:
