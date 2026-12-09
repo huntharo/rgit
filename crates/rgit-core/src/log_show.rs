@@ -1,16 +1,15 @@
 //! Commit history and object display data. Formatting metadata is a CLI concern.
 
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     BStr, Error, GraphLimits, IndexEntry, ObjectId, ObjectKind, Repository,
     diff::{Version, render_patch},
     fsx::Anchor,
     graph::commit_parents,
+    history_filter::FilterOptions,
     inspection::{InspectionObjects, decode_tree, object_link, store_corrupt},
+    rev_list::RevListOptions,
     store::HashKind,
 };
 
@@ -86,6 +85,16 @@ impl<'a> Commit<'a> {
     }
 }
 
+pub fn commit_subject(message: &[u8]) -> Vec<u8> {
+    message
+        .split(|&byte| byte == b'\n')
+        .skip_while(|line| line.trim_ascii().is_empty())
+        .take_while(|line| !line.trim_ascii().is_empty())
+        .map(<[u8]>::trim_ascii_end)
+        .collect::<Vec<_>>()
+        .join(&b' ')
+}
+
 pub fn split_message(data: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let end = data
         .windows(2)
@@ -99,6 +108,34 @@ pub enum HistoryDiff {
     None,
     Patch,
     Stat,
+    NameOnly,
+    NameStatus,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Decorate {
+    #[default]
+    No,
+    Short,
+    Full,
+}
+
+pub struct HistoryOptions<'a> {
+    pub walk: RevListOptions,
+    pub filters: FilterOptions,
+    pub paths: &'a [Vec<u8>],
+    pub diff: HistoryDiff,
+    pub graph: bool,
+    pub pickaxe: Option<&'a [u8]>,
+    pub follow: bool,
+    pub decorate: Decorate,
+}
+
+pub struct FileChange {
+    pub path: Vec<u8>,
+    pub before: Option<Vec<u8>>,
+    pub status: u8,
+    pub score: u8,
 }
 
 #[derive(Default)]
@@ -119,6 +156,9 @@ pub struct HistoryEntry {
     pub abbreviation: String,
     pub data: Vec<u8>,
     pub display_parents: Vec<ObjectId>,
+    pub decorations: Vec<Vec<u8>>,
+    pub files: Vec<FileChange>,
+    pub name_status: bool,
     pub diff: CommitDiff,
 }
 
@@ -132,12 +172,6 @@ pub enum ShowObject {
         entries: Vec<(Vec<u8>, bool)>,
     },
     Blob(Vec<u8>),
-}
-
-struct Node {
-    data: Vec<u8>,
-    parents: Vec<ObjectId>,
-    time: i64,
 }
 
 impl Repository {
@@ -164,172 +198,22 @@ impl Repository {
         diff: HistoryDiff,
         topo: bool,
     ) -> Result<Vec<HistoryEntry>, Error> {
-        validate_pathspecs(paths)?;
-        let common = self.common_anchor()?;
-        let limits = GraphLimits::default();
-        let shallow = self.history_boundaries(&common, limits)?;
-        let mut objects = InspectionObjects::new(self, &common)?;
-        let rev: &[u8] = revision.as_ref();
-        let (exclude, tip) = if let Some(i) = rev.windows(2).position(|bytes| bytes == b"..") {
-            let default = |part: &[u8]| {
-                if part.is_empty() {
-                    b"HEAD".to_vec()
-                } else {
-                    part.to_vec()
-                }
-            };
-            let (a, b) = (default(&rev[..i]), default(&rev[i + 2..]));
-            (
-                Some(self.commit_id(BStr::new(&a))?),
-                self.commit_id(BStr::new(&b))?,
-            )
-        } else {
-            (None, self.commit_id(revision)?)
-        };
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let mut nodes = HashMap::new();
-        let mut edges = 0usize;
-        let mut bytes = 0usize;
-        let mut pending = vec![tip];
-        pending.extend(exclude);
-        while let Some(id) = pending.pop() {
-            if nodes.contains_key(&id) {
-                continue;
-            }
-            let (kind, data) = objects.read(id)?;
-            if kind != ObjectKind::Commit {
-                return Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Commit,
-                    actual: kind,
-                });
-            }
-            let commit = Commit::parse(&data, self.object_hash())?;
-            let time = commit.committer.seconds;
-            let parents = if shallow.contains(&id) {
-                Vec::new()
-            } else {
-                commit.parents
-            };
-            edges = edges.saturating_add(parents.len());
-            bytes = bytes.saturating_add(data.len());
-            if nodes.len() >= limits.max_commits
-                || edges > limits.max_parent_links
-                || bytes > 512 * 1024 * 1024
-            {
-                return Err(store_corrupt("History query limit exceeded"));
-            }
-            pending.extend(parents.iter().copied());
-            nodes.insert(
-                id,
-                Node {
-                    data,
-                    parents,
-                    time,
+        self.history_filtered(
+            &[revision],
+            &HistoryOptions {
+                walk: RevListOptions {
+                    max_count: Some(limit),
+                    ..RevListOptions::default()
                 },
-            );
-        }
-        let mut excluded = HashSet::new();
-        pending.extend(exclude);
-        while let Some(id) = pending.pop() {
-            if excluded.insert(id) {
-                pending.extend(nodes[&id].parents.iter().copied());
-            }
-        }
-
-        let mut visible = HashMap::new();
-        let mut children = HashMap::<_, usize>::new();
-        pending.push(tip);
-        while let Some(id) = pending.pop() {
-            if excluded.contains(&id) || visible.contains_key(&id) {
-                continue;
-            }
-            let mut parents = nodes[&id].parents.clone();
-            let mut show = true;
-            if !paths.is_empty() {
-                let tree = self.tree_entries_at(&common, id)?;
-                let tree = tree
-                    .iter()
-                    .filter(|entry| matches_paths(paths, &entry.path))
-                    .collect::<Vec<_>>();
-                if parents.is_empty() {
-                    show = !tree.is_empty();
-                }
-                for parent in &parents {
-                    let compare = self.tree_entries_at(&common, *parent)?;
-                    if compare
-                        .iter()
-                        .filter(|entry| matches_paths(paths, &entry.path))
-                        .eq(tree.iter().copied())
-                    {
-                        parents = vec![*parent];
-                        show = false;
-                        break;
-                    }
-                }
-            }
-            parents.retain(|parent| !excluded.contains(parent));
-            for &parent in &parents {
-                *children.entry(parent).or_default() += 1;
-            }
-            pending.extend(parents.iter().copied());
-            visible.insert(id, (parents, show));
-        }
-
-        let mut ready = BinaryHeap::new();
-        let mut topological = Vec::new();
-        let mut queued = HashSet::new();
-        let mut entries = Vec::new();
-        if visible.contains_key(&tip) {
-            if topo {
-                topological.push(tip);
-            } else {
-                ready.push((nodes[&tip].time, Reverse(0), tip));
-            }
-            queued.insert(tip);
-        }
-        let mut traversed = 0;
-        while let Some(id) = if topo {
-            topological.pop()
-        } else {
-            ready.pop().map(|(_, _, id)| id)
-        } {
-            traversed += 1;
-            let (parents, show) = &visible[&id];
-            let node = &nodes[&id];
-            if *show {
-                entries.push(self.history_entry(
-                    &common,
-                    id,
-                    node.data.clone(),
-                    graph_parents(parents, &visible)?,
-                    &node.parents,
-                    paths,
-                    diff,
-                )?);
-                if entries.len() == limit {
-                    return Ok(entries);
-                }
-            }
-            for &parent in parents {
-                let count = children
-                    .get_mut(&parent)
-                    .ok_or_else(|| store_corrupt("Missing commit parent edge"))?;
-                *count -= 1;
-                if (!topo || *count == 0) && queued.insert(parent) {
-                    if topo {
-                        topological.push(parent);
-                    } else {
-                        ready.push((nodes[&parent].time, Reverse(queued.len()), parent));
-                    }
-                }
-            }
-        }
-        if traversed != visible.len() {
-            return Err(store_corrupt("Cyclic commit history"));
-        }
-        Ok(entries)
+                filters: FilterOptions::default(),
+                paths,
+                diff,
+                graph: topo,
+                pickaxe: None,
+                follow: false,
+                decorate: Decorate::No,
+            },
+        )
     }
 
     pub fn show_object(
@@ -412,6 +296,9 @@ impl Repository {
             abbreviation: self.abbreviate(id)?,
             data,
             display_parents,
+            decorations: Vec::new(),
+            files: Vec::new(),
+            name_status: false,
             diff: patch,
         })
     }
@@ -551,32 +438,6 @@ pub(crate) fn file_stat(path: Vec<u8>, old: Option<&Version>, new: Option<&Versi
         }
     }
     stat
-}
-
-fn graph_parents(
-    parents: &[ObjectId],
-    visible: &HashMap<ObjectId, (Vec<ObjectId>, bool)>,
-) -> Result<Vec<ObjectId>, Error> {
-    let mut graph_parents = Vec::new();
-    for &parent in parents {
-        let mut current = parent;
-        for offset in 0..=visible.len() {
-            if offset == visible.len() {
-                return Err(store_corrupt("Cyclic simplified commit history"));
-            }
-            match visible.get(&current) {
-                Some((_, true)) => {
-                    if !graph_parents.contains(&current) {
-                        graph_parents.push(current);
-                    }
-                    break;
-                }
-                Some((parents, false)) if parents.len() == 1 => current = parents[0],
-                _ => break,
-            }
-        }
-    }
-    Ok(graph_parents)
 }
 
 pub(crate) fn validate_pathspecs(paths: &[Vec<u8>]) -> Result<(), Error> {

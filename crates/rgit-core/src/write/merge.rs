@@ -18,7 +18,7 @@ use super::{
     commit::validate_signature,
     failpoint,
     object::{check_object_store, hash_object},
-    rebase::{JOURNAL, LIMIT, Phase, State, linear_commits, single_parent},
+    rebase::{JOURNAL, LIMIT, Phase, ReplayAction, State, linear_commits, single_parent},
     refs::{create_ref_dirs, format_signature},
     switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed, validate_names},
 };
@@ -184,6 +184,16 @@ impl Repository {
         onto: Option<&[u8]>,
         request: &CommitRequest,
     ) -> Result<HistoryOutcome, Error> {
+        self.rebase_linear(upstream, onto, false, request)
+    }
+
+    pub fn rebase_linear(
+        &self,
+        upstream: &[u8],
+        onto: Option<&[u8]>,
+        autosquash: bool,
+        request: &CommitRequest,
+    ) -> Result<HistoryOutcome, Error> {
         let history = History::open(self, request)?;
         let (head, old) = history.start()?;
         let upstream = history.local.resolve_commit(upstream)?;
@@ -192,16 +202,34 @@ impl Repository {
             .transpose()?
             .unwrap_or(upstream);
         let base = history.base(old, upstream)?;
-        if onto == base {
+        if onto == base && !autosquash {
             return Ok(HistoryOutcome::UpToDate);
         }
+        let commits = linear_commits(&history.db, old, Some(base))?;
         let mut todo = vec![onto];
-        todo.extend(linear_commits(&history.db, old, Some(base))?);
+        let mut actions = Vec::new();
+        if autosquash {
+            let plan = autosquash_plan(&history.db, &commits)?;
+            if plan.iter().any(|&(_, action)| action != ReplayAction::Pick) {
+                actions.push(ReplayAction::Pick);
+                for (id, action) in plan {
+                    todo.push(id);
+                    actions.push(action);
+                }
+            } else if onto == base {
+                return Ok(HistoryOutcome::UpToDate);
+            } else {
+                todo.extend(commits);
+            }
+        } else {
+            todo.extend(commits);
+        }
         for &commit in &todo[1..] {
             replay_change(&history.db, HistoryKind::Rebase, commit)?;
         }
         let mut state = State::new(HistoryKind::Rebase, head, old, todo);
         state.onto = Some(onto);
+        state.actions = actions;
         history.begin(&mut state)
     }
 
@@ -300,6 +328,7 @@ impl State {
             current: original,
             onto: None,
             todo,
+            actions: Vec::new(),
             position: 0,
             phase: Phase::Ready,
             fast_forward: false,
@@ -307,6 +336,13 @@ impl State {
             label: Vec::new(),
             message: Vec::new(),
         }
+    }
+
+    fn action(&self, position: usize) -> ReplayAction {
+        self.actions
+            .get(position)
+            .copied()
+            .unwrap_or(ReplayAction::Pick)
     }
 
     fn head(&self) -> Head {
@@ -486,6 +522,9 @@ impl<'a> History<'a> {
                     if head != next || id != Some(result) {
                         self.move_head(&expected, state.current, &next, result, None)?;
                     }
+                    if state.action(state.position) != ReplayAction::Pick {
+                        failpoint("integration.autosquash-after-ref")?;
+                    }
                     failpoint("integration.after-ref")?;
                     self.advance(state, Some(result))?;
                 }
@@ -536,12 +575,8 @@ impl<'a> History<'a> {
                 )
             } else {
                 let change = replay_change(&self.db, state.kind, target)?;
-                (
-                    change.base,
-                    change.theirs,
-                    change.request(self.request),
-                    None,
-                )
+                let (base, theirs) = (change.base, change.theirs);
+                (base, theirs, self.replay_request(state, change)?, None)
             };
             let base = self.local.tree(base)?;
             let theirs = self.local.tree(theirs)?;
@@ -579,6 +614,46 @@ impl<'a> History<'a> {
             request,
             second,
         })
+    }
+
+    fn replay_request(&self, state: &State, change: ReplayChange) -> Result<CommitRequest, Error> {
+        let mut request = change.request(self.request);
+        let action = state.action(state.position);
+        if action != ReplayAction::Pick {
+            let previous = read_commit(&self.db, state.current)?;
+            let message = commit_message(&previous.data);
+            let author = headers(&previous.data, b"author ")
+                .next()
+                .ok_or(WorkflowError::Malformed("autosquash target author"))?;
+            request.author = parse_signature(author)?;
+            request.message = if action == ReplayAction::Fixup {
+                message.to_vec()
+            } else {
+                let additional = request
+                    .message
+                    .split(|&byte| byte == b'\n')
+                    .skip_while(|line| line.trim_ascii().is_empty())
+                    .skip_while(|line| !line.trim_ascii().is_empty())
+                    .skip_while(|line| line.trim_ascii().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(&b'\n');
+                if additional.trim_ascii().is_empty() {
+                    message.to_vec()
+                } else {
+                    [
+                        message.trim_ascii_end(),
+                        b"\n\n",
+                        additional.trim_ascii_end(),
+                        b"\n",
+                    ]
+                    .concat()
+                }
+            };
+            if request.message.len() > LIMIT {
+                return Err(WorkflowError::Limit("autosquash message").into());
+            }
+        }
+        Ok(request)
     }
 
     fn install(&self, state: &mut State, prepared: Prepared, starting: bool) -> Result<(), Error> {
@@ -635,7 +710,10 @@ impl<'a> History<'a> {
             None
         } else if let Some(request) = &request {
             Some(
-                if worktree == tree_id(&self.db, state.current)? && second.is_none() {
+                if worktree == tree_id(&self.db, state.current)?
+                    && second.is_none()
+                    && state.action(state.position) != ReplayAction::Squash
+                {
                     state.current
                 } else {
                     self.write_commit(state, worktree, second, request)?
@@ -676,6 +754,9 @@ impl<'a> History<'a> {
         drop(branch_lock);
         drop(packed_guard);
         drop(head_lock);
+        if !conflict && state.action(state.position) != ReplayAction::Pick {
+            failpoint("integration.autosquash-after-index")?;
+        }
         failpoint(if conflict {
             "integration.stopped"
         } else {
@@ -712,7 +793,10 @@ impl<'a> History<'a> {
         let mut request = if state.kind == HistoryKind::Merge {
             self.request.clone()
         } else {
-            replay_change(&self.db, state.kind, state.todo[state.position])?.request(self.request)
+            self.replay_request(
+                state,
+                replay_change(&self.db, state.kind, state.todo[state.position])?,
+            )?
         };
         if state.kind != HistoryKind::Merge || request.message.is_empty() {
             request.message = read(&self.local.git, MESSAGE, LIMIT)?
@@ -738,6 +822,9 @@ impl<'a> History<'a> {
             result,
             None,
         )?;
+        if state.action(state.position) != ReplayAction::Pick {
+            failpoint("integration.autosquash-after-ref")?;
+        }
         self.advance(state, Some(result))?;
         Ok(outcome)
     }
@@ -759,15 +846,13 @@ impl<'a> History<'a> {
         second: Option<Oid>,
         request: &CommitRequest,
     ) -> Result<CommitOutcome, Error> {
-        self.local.sync_object(state.current)?;
-        let mut data = [
-            b"tree ".as_slice(),
-            &direct(tree)?,
-            b"parent ",
-            &direct(state.current)?,
-        ]
-        .concat();
-        if let Some(id) = second {
+        let parent = if state.action(state.position) == ReplayAction::Pick {
+            Some(state.current)
+        } else {
+            single_parent(&self.db, state.current)?
+        };
+        let mut data = [b"tree ".as_slice(), &direct(tree)?].concat();
+        for id in parent.into_iter().chain(second) {
             self.local.sync_object(id)?;
             data.extend_from_slice(b"parent ");
             data.extend_from_slice(&direct(id)?);
@@ -789,7 +874,7 @@ impl<'a> History<'a> {
             id,
             tree: tree.into(),
             reference,
-            parent: Some(state.current.into()),
+            parent: parent.map(Into::into),
         })
     }
 
@@ -929,7 +1014,8 @@ impl<'a> History<'a> {
             } else {
                 &mut todo
             };
-            output.extend_from_slice(b"pick ");
+            output.extend_from_slice(state.action(position).command());
+            output.push(b' ');
             output.extend_from_slice(&commit.to_hex()?);
             output.push(b' ');
             output.extend_from_slice(&subject(&read_commit(&self.db, commit)?.data));
@@ -1282,6 +1368,68 @@ fn path_or_descendant_exists(paths: &BTreeSet<&[u8]>, candidate: &[u8], work: &m
         ))
         .next()
         .is_some_and(|path| path.starts_with(&prefix))
+}
+
+fn autosquash_plan(
+    db: &ObjectDatabase,
+    commits: &[Oid],
+) -> Result<Vec<(Oid, ReplayAction)>, Error> {
+    let mut by_subject = BTreeMap::<Vec<u8>, usize>::new();
+    let mut by_hash = BTreeMap::<Vec<u8>, usize>::new();
+    let mut groups = Vec::<Vec<(Oid, ReplayAction)>>::new();
+    for &id in commits {
+        let title = crate::log_show::commit_subject(commit_message(&read_commit(db, id)?.data));
+        let mut dest = title.as_slice();
+        let mut action = ReplayAction::Pick;
+        while let Some((prefix, name)) = dest
+            .strip_prefix(b"fixup! ")
+            .map(|name| (ReplayAction::Fixup, name))
+            .or_else(|| {
+                dest.strip_prefix(b"squash! ")
+                    .map(|name| (ReplayAction::Squash, name))
+            })
+        {
+            if action == ReplayAction::Pick {
+                action = prefix;
+            }
+            dest = name.trim_ascii_start();
+        }
+        let mut target = None;
+        if action != ReplayAction::Pick && !dest.is_empty() {
+            target = by_subject
+                .get(dest)
+                .copied()
+                .or_else(|| {
+                    if dest.len() < 4 || !dest.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    let dest = dest.to_ascii_lowercase();
+                    let mut ids = by_hash
+                        .range(dest.clone()..)
+                        .take_while(|(oid, _)| oid.starts_with(&dest));
+                    let (_, index) = ids.next()?;
+                    ids.next().is_none().then_some(*index)
+                })
+                .or_else(|| {
+                    by_subject
+                        .range(dest.to_vec()..)
+                        .take_while(|(title, _)| title.starts_with(dest))
+                        .map(|(_, &index)| index)
+                        .min()
+                });
+        }
+        let group = if let Some(index) = target {
+            groups[index].push((id, action));
+            index
+        } else {
+            let index = groups.len();
+            by_subject.entry(title).or_insert(index);
+            groups.push(vec![(id, ReplayAction::Pick)]);
+            index
+        };
+        by_hash.insert(id.to_hex()?, group);
+    }
+    Ok(groups.into_iter().flatten().collect())
 }
 
 struct ReplayChange {

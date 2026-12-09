@@ -308,6 +308,27 @@ impl Repository {
         .map(|(outcome, _)| outcome)
     }
 
+    /// Generate the title of a fixup or squash commit before the commit writes.
+    pub fn commit_marker_message(
+        &self,
+        target: &crate::BStr,
+        squash: bool,
+        body: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let id = self.commit_id(target)?;
+        let (_, raw) = self
+            .inner
+            .object_database()?
+            .peel(id.oid(), ObjectKind::Commit.kernel())?;
+        let title = crate::log_show::commit_subject(crate::log_show::split_message(&raw.data)?.1);
+        let prefix: &[u8] = if squash { b"squash! " } else { b"fixup! " };
+        Ok(if body.is_empty() {
+            [prefix, &title, b"\n"].concat()
+        } else {
+            [prefix, &title, b"\n\n", body].concat()
+        })
+    }
+
     pub fn amend(&self, request: &AmendRequest) -> Result<(CommitOutcome, Vec<u8>), Error> {
         self.commit_index(
             request.message.as_deref(),

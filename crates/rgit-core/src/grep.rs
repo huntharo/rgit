@@ -149,7 +149,7 @@ impl Repository {
     }
 }
 
-enum Pattern {
+pub(crate) enum Pattern {
     Fixed(Vec<u8>),
     Basic {
         start: bool,
@@ -159,7 +159,7 @@ enum Pattern {
 }
 
 #[derive(Clone)]
-enum Atom {
+pub(crate) enum Atom {
     Any,
     Byte(u8),
     Class(Box<[bool; 256]>),
@@ -180,7 +180,7 @@ fn invalid() -> Error {
 }
 
 impl Pattern {
-    fn compile(raw: &[u8], fixed: bool, fold: bool) -> Result<Self, Error> {
+    pub(crate) fn compile(raw: &[u8], fixed: bool, fold: bool) -> Result<Self, Error> {
         let normalize = |b: u8| if fold { b.to_ascii_lowercase() } else { b };
         if fixed || !raw.iter().any(|byte| b".*^$[\\".contains(byte)) {
             return Ok(Self::Fixed(raw.iter().copied().map(normalize).collect()));
@@ -264,7 +264,7 @@ impl Pattern {
         Ok(Self::Basic { start, end, atoms })
     }
 
-    fn matches(
+    pub(crate) fn matches(
         &self,
         line: &[u8],
         states: &mut Vec<bool>,

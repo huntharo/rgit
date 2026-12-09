@@ -1,6 +1,84 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-DAG-410": {
+      "statement": "Rejected commits do not consume the skip or output limit.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.HistorySearch.rejected_prefix_preserves_page"
+    },
+    "REQ-FS-410": {
+      "statement": "Pickaxe rejects equal before and after occurrence counts.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.HistorySearch.unchanged_count_is_rejected"
+    },
+    "REQ-WRITE-410": {
+      "statement": "A replacement commit already published by autosquash advances the journal without replaying the fold.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.HistorySearch.published_fold_advances_without_republication"
+    },
+    "REQ-WRITE-411": {
+      "statement": "Autosquash recovery refuses a reference unrelated to the pending fold.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.HistorySearch.foreign_ref_cannot_resume_fold"
+    },
+    "REQ-DAG-411": {
+      "statement": "History filters, decorations, rename following and pickaxe agree with C Git on independent fixtures across both object formats and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::filters_and_history_output_match_c_git"
+    },
+    "REQ-OBJ-410": {
+      "statement": "Patch IDs and cherry equivalence agree with C Git across both object formats and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::patch_id_and_cherry_match_c_git"
+    },
+    "REQ-WRITE-412": {
+      "statement": "A process can restart interrupted fold publication and finish with the same commit as an uninterrupted C Git run.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::autosquash_interrupted_publication_restarts_without_repeating_fold"
+    },
+    "REQ-WRITE-413": {
+      "statement": "Conflict stages and continue, skip and abort outcomes agree with C Git during autosquash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::autosquash_continue_skip_and_abort_match_c_git"
+    },
+    "REQ-APFS-410": {
+      "statement": "Autosquash detects dirty tracked data on native APFS with live and finally unmapped shared mappings for both hashes and both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::native_apfs_autosquash_detects_live_and_final_unmapped_changes"
+    },
+    "REQ-FS-411": {
+      "statement": "Pickaxe counts each distinct blob once and skips unchanged subtrees by object ID.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/history_filter.rs::pickaxe_scans_each_blob_once_and_skips_equal_subtrees"
+    },
+    "REQ-OBJ-411": {
+      "statement": "Cherry computes one patch signature per distinct tree pair and reuses the result.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/cherry.rs::cherry_signature_work_scales_with_distinct_tree_pairs"
+    },
+    "REQ-WRITE-414": {
+      "statement": "Autosquash journal decoding validates the leading pick actions, action width, action bytes and interrupted position in both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/rebase.rs::autosquash_journal_validates_version_actions_and_replay_bounds"
+    },
+    "REQ-WRITE-415": {
+      "statement": "Skipping a conflicted autosquash target leaves its subsequent fold in the replay plan, agreeing with C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::skipping_a_conflicted_target_keeps_the_next_fold_in_the_plan"
+    },
     "REQ-REFTABLE-391": {
       "statement": "Reftable reflog edits can use keys from older publications. A partial compaction preserves the newest edit for each key and rejects entries from future publications.",
       "tier": "os_oracle",

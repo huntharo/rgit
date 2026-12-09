@@ -2,6 +2,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+use crate::history_filter::{Filter, FilterOptions};
 use crate::inspection::{InspectionObjects, decode_tree, object_link, store_corrupt};
 use crate::log_show::Commit;
 use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
@@ -20,6 +21,12 @@ pub struct RevListOptions {
     pub skip: usize,
     pub reverse: bool,
     pub objects: bool,
+}
+
+impl RevListOptions {
+    pub fn has_ref_selectors(&self) -> bool {
+        self.all || self.branches || self.tags || self.remotes
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -54,7 +61,7 @@ type Pending = BinaryHeap<(i64, Reverse<usize>, ObjectId, Side)>;
 pub(crate) struct CommitNode {
     pub(crate) parents: Vec<ObjectId>,
     pub(crate) time: i64,
-    tree: ObjectId,
+    pub(crate) tree: ObjectId,
 }
 
 pub(crate) struct QueryWalk {
@@ -134,14 +141,23 @@ impl QueryWalk {
     }
 
     pub(crate) fn ordered(&mut self, root: ObjectId) -> Result<Vec<ObjectId>, Error> {
+        self.ordered_excluding(root, &HashSet::new())
+    }
+
+    pub(crate) fn ordered_excluding(
+        &mut self,
+        root: ObjectId,
+        excluded: &HashSet<ObjectId>,
+    ) -> Result<Vec<ObjectId>, Error> {
         Ok(self
             .select(
                 &[Tip {
                     id: root,
                     side: Side::Right,
                 }],
-                &HashSet::new(),
+                excluded,
                 &RevListOptions::default(),
+                None,
             )?
             .into_iter()
             .map(|entry| entry.id)
@@ -153,6 +169,7 @@ impl QueryWalk {
         tips: &[Tip],
         excluded: &HashSet<ObjectId>,
         options: &RevListOptions,
+        mut filter: Option<(&mut Filter, bool)>,
     ) -> Result<Vec<ListedCommit>, Error> {
         let mut seen = HashSet::new();
         let mut pending = Pending::new();
@@ -173,10 +190,21 @@ impl QueryWalk {
             insert(self, &mut pending, tip.id, tip.side)?;
         }
         let mut skip = options.skip;
-        while let Some((_, _, id, side)) = pending.pop() {
-            let node = self.node(id)?;
-            let merge = node.parents.len() > 1;
-            if (!options.merges || merge) && (!options.no_merges || !merge) {
+        while let Some((time, _, id, side)) = pending.pop() {
+            if filter.as_ref().is_some_and(|(f, _)| f.too_old(time)) {
+                continue;
+            }
+            let mut parents = self.node(id)?.parents.clone();
+            let merge = parents.len() > 1;
+            let mut selected = (!options.merges || merge) && (!options.no_merges || !merge);
+            if selected && let Some((f, needs_commit)) = &mut filter {
+                selected = f.within_upper_bound(time);
+                if selected && *needs_commit {
+                    let (_, data) = self.objects.read(id)?;
+                    selected = f.matches(&Commit::parse(&data, self.hash)?)?;
+                }
+            }
+            if selected {
                 if skip > 0 {
                     skip -= 1;
                 } else {
@@ -186,7 +214,6 @@ impl QueryWalk {
                     }
                 }
             }
-            let mut parents = node.parents.clone();
             if options.first_parent {
                 parents.truncate(1);
             }
@@ -264,11 +291,64 @@ impl QueryWalk {
 }
 
 impl Repository {
+    pub(crate) fn history_refs(
+        &self,
+        options: &RevListOptions,
+    ) -> Result<Vec<(ObjectId, Vec<u8>)>, Error> {
+        let mut refs = Vec::new();
+        if options.all
+            && let Some(head) = self.inner.head_id()?
+        {
+            refs.push((head.into(), Vec::new()));
+        }
+        if options.has_ref_selectors() {
+            let select = |name: &[u8]| {
+                options.all
+                    || options.branches && name.starts_with(b"refs/heads/")
+                    || options.tags && name.starts_with(b"refs/tags/")
+                    || options.remotes && name.starts_with(b"refs/remotes/")
+            };
+            for reference in self.inner.query_refs(select, true)? {
+                let name = reference
+                    .name
+                    .strip_prefix(b"refs/tags/")
+                    .unwrap_or(&reference.name);
+                refs.push((reference.oid.into(), name.to_vec()));
+            }
+        }
+        Ok(refs)
+    }
+
     pub fn rev_list(
         &self,
         revisions: &[&BStr],
         options: &RevListOptions,
         limits: GraphLimits,
+    ) -> Result<RevList, Error> {
+        self.rev_list_impl(revisions, options, limits, None)
+    }
+
+    pub fn rev_list_filtered(
+        &self,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+        limits: GraphLimits,
+        filters: &FilterOptions,
+    ) -> Result<RevList, Error> {
+        self.rev_list_impl(
+            revisions,
+            options,
+            limits,
+            Some((&mut filters.compile()?, filters.requires_commit())),
+        )
+    }
+
+    fn rev_list_impl(
+        &self,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+        limits: GraphLimits,
+        filter: Option<(&mut Filter, bool)>,
     ) -> Result<RevList, Error> {
         let mut walk = QueryWalk::new(self, limits)?;
         let mut tips = Vec::new();
@@ -339,25 +419,8 @@ impl Repository {
                 add(self.resolve(revision)?, name, Side::Right, false)?;
             }
         }
-        if options.all
-            && let Some(head) = self.inner.head_id()?
-        {
-            add(head.into(), b"", Side::Right, false)?;
-        }
-        if options.all || options.branches || options.tags || options.remotes {
-            let select = |name: &[u8]| {
-                options.all
-                    || options.branches && name.starts_with(b"refs/heads/")
-                    || options.tags && name.starts_with(b"refs/tags/")
-                    || options.remotes && name.starts_with(b"refs/remotes/")
-            };
-            for reference in self.inner.query_refs(select, true)? {
-                let name = reference
-                    .name
-                    .strip_prefix(b"refs/tags/")
-                    .unwrap_or(&reference.name);
-                add(reference.oid.into(), name, Side::Right, false)?;
-            }
+        for (id, name) in self.history_refs(options)? {
+            add(id, &name, Side::Right, false)?;
         }
 
         // A symmetric range excludes the shared ancestors of that pair only.
@@ -379,7 +442,7 @@ impl Repository {
             }
         }
         let excluded = walk.reachable(exclusions)?;
-        let commits = walk.select(&tips, &excluded, options)?;
+        let commits = walk.select(&tips, &excluded, options, filter)?;
         let objects = if options.objects {
             let mut seen = excluded.clone();
             for id in excluded {

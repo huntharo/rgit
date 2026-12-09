@@ -5,7 +5,7 @@ use rgit_core::{
     log_show::{Commit, CommitDiff, FileStat, HistoryEntry, Person, ShowObject, split_message},
 };
 
-use crate::{Result, write_entry_path};
+use crate::{Result, write_entry_path, write_quoted_path};
 
 pub enum Format<'a> {
     Oneline { abbreviate: bool },
@@ -74,7 +74,7 @@ pub fn history(
         }
         if !graph {
             metadata(out, entry, format)?;
-            append_diff(out, &entry.diff, format)?;
+            append_diff(out, entry, format)?;
             continue;
         }
         let position = lanes
@@ -99,7 +99,7 @@ pub fn history(
         let expands = entry.display_parents.len() > 1 && lanes.len() > old_width;
         let mut message = Vec::new();
         metadata(&mut message, entry, format)?;
-        append_diff(&mut message, &entry.diff, format)?;
+        append_diff(&mut message, entry, format)?;
         for (line, text) in message.split_inclusive(|&byte| byte == b'\n').enumerate() {
             for slot in 0..width {
                 out.write_all(if line == 0 && slot == position {
@@ -145,7 +145,7 @@ pub fn objects(out: &mut impl Write, objects: &[ShowObject], format: &Format<'_>
         match object {
             ShowObject::Commit(entry) => {
                 metadata(out, entry, format)?;
-                append_diff(out, &entry.diff, format)?;
+                append_diff(out, entry, format)?;
             }
             ShowObject::Blob(bytes) => out.write_all(bytes)?,
             ShowObject::Tree { revision, entries } => {
@@ -206,6 +206,7 @@ fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> 
             } else {
                 write!(out, "{}", entry.id)?;
             }
+            decorate(out, entry, true)?;
             if !subject.is_empty() {
                 out.write_all(b" ")?;
                 out.write_all(&subject)?;
@@ -219,7 +220,9 @@ fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> 
             }
         }
         other => {
-            writeln!(out, "commit {}", entry.id)?;
+            write!(out, "commit {}", entry.id)?;
+            decorate(out, entry, true)?;
+            writeln!(out)?;
             if matches!(other, Format::Raw) {
                 out.write_all(split_message(&entry.data)?.0)?;
             } else {
@@ -260,14 +263,24 @@ fn person(out: &mut impl Write, label: &[u8], person: &Person<'_>) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn subject(message: &[u8]) -> Vec<u8> {
-    message
-        .split(|&byte| byte == b'\n')
-        .skip_while(|line| line.trim_ascii().is_empty())
-        .take_while(|line| !line.trim_ascii().is_empty())
-        .map(<[u8]>::trim_ascii_end)
-        .collect::<Vec<_>>()
-        .join(&b' ')
+pub(crate) use rgit_core::log_show::commit_subject as subject;
+
+fn decorate(out: &mut impl Write, entry: &HistoryEntry, wrapped: bool) -> Result<()> {
+    if !entry.decorations.is_empty() {
+        if wrapped {
+            out.write_all(b" (")?;
+        }
+        for (i, name) in entry.decorations.iter().enumerate() {
+            if i != 0 {
+                out.write_all(b", ")?;
+            }
+            out.write_all(name)?;
+        }
+        if wrapped {
+            out.write_all(b")")?;
+        }
+    }
+    Ok(())
 }
 
 fn template(
@@ -287,6 +300,10 @@ fn template(
             }
             [b'h', ..] => {
                 out.write_all(entry.abbreviation.as_bytes())?;
+                1
+            }
+            [token @ (b'd' | b'D'), ..] => {
+                decorate(out, entry, *token == b'd')?;
                 1
             }
             [b's', ..] => {
@@ -380,11 +397,24 @@ fn civil_date(days: i64) -> (i64, i64, i64) {
     (year + era * 400 + i64::from(month < 3), month, day)
 }
 
-fn append_diff(out: &mut impl Write, changes: &CommitDiff, format: &Format<'_>) -> Result<()> {
+fn append_diff(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
+    let changes = &entry.diff;
     let patch = !changes.patch.is_empty();
     let stat = !changes.stats.is_empty();
-    if (patch || stat) && format.separates() {
+    if (patch || stat || !entry.files.is_empty()) && !matches!(format, Format::Oneline { .. }) {
         out.write_all(b"\n")?;
+    }
+    for change in &entry.files {
+        if entry.name_status {
+            out.write_all(&[change.status])?;
+            if let Some(before) = &change.before {
+                write!(out, "{:03}", change.score)?;
+                out.write_all(b"\t")?;
+                write_quoted_path(out, before, false, false)?;
+            }
+            out.write_all(b"\t")?;
+        }
+        write_entry_path(out, &change.path, false, false)?;
     }
     diff(out, changes)
 }

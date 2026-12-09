@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{ArgGroup, Args, Parser, Subcommand};
+use clap::{ArgGroup, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use rgit_core::transport::{
     self, CloneOptions, FetchOptions, HttpCredential, Lease, Options, PullPolicy, PushOptions,
     PushRef, PushStatus, SshCredential, TagDifference,
@@ -18,6 +18,7 @@ use rgit_core::write::{
 use rgit_core::{BStr, DiffSource, GraphLimits, Repository, UntrackedMode};
 
 mod daily;
+mod history_cli;
 mod investigation;
 mod maintenance;
 mod patch_cli;
@@ -108,14 +109,7 @@ enum Command {
     /// Reverse commits in the order given.
     Revert(ReplayArgs),
     /// Replay a linear range of commits onto another base.
-    #[command(group(ArgGroup::new("rebase_action").required(true).args(["upstream", "resume", "skip", "abort"])))]
-    Rebase {
-        #[command(flatten)]
-        recovery: RecoveryArgs,
-        #[arg(long, requires = "upstream")]
-        onto: Option<OsString>,
-        upstream: Option<OsString>,
-    },
+    Rebase(Box<RebaseArgs>),
     /// Push branch or tag updates.
     Push(PushArgs),
     /// Create an empty repository (experimental; never reinitializes).
@@ -145,22 +139,9 @@ enum Command {
         paths: Vec<OsString>,
     },
     /// Record the index as a new commit on HEAD (experimental; no hooks).
-    Commit {
-        #[arg(short = 'm', long = "message", value_name = "MSG")]
-        messages: Vec<OsString>,
-        #[arg(long)]
-        amend: bool,
-        #[arg(long, requires = "amend")]
-        no_edit: bool,
-        #[arg(long, requires = "amend")]
-        reset_author: bool,
-        #[arg(long)]
-        allow_empty: bool,
-        #[arg(short = 'q', long)]
-        quiet: bool,
-    },
-    /// Walk commit history.
-    Log(daily::Log),
+    Commit(Box<CommitArgs>),
+    #[command(flatten)]
+    History(history_cli::HistoryCommand),
     /// Display a commit, tag, tree or blob.
     Show(daily::Show),
     /// List, create or delete tags.
@@ -351,10 +332,42 @@ enum Command {
         right: OsString,
     },
     /// List reachable commits and objects.
-    RevList(query_cli::RevList),
+    RevList(Box<history_cli::RevList>),
 }
 
-// Keep transport argument construction out of the top-level parser frame.
+// Keep argument construction out of the top-level parser frame.
+#[derive(Args)]
+struct CommitArgs {
+    #[arg(long, conflicts_with_all = ["squash", "amend"])]
+    fixup: Option<OsString>,
+    #[arg(long, conflicts_with = "amend")]
+    squash: Option<OsString>,
+    #[arg(short = 'm', long = "message", value_name = "MSG")]
+    messages: Vec<OsString>,
+    #[arg(long)]
+    amend: bool,
+    #[arg(long, requires = "amend")]
+    no_edit: bool,
+    #[arg(long, requires = "amend")]
+    reset_author: bool,
+    #[arg(long)]
+    allow_empty: bool,
+    #[arg(short = 'q', long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("rebase_action").required(true).args(["upstream", "resume", "skip", "abort"])))]
+struct RebaseArgs {
+    #[command(flatten)]
+    recovery: RecoveryArgs,
+    #[arg(long, requires = "upstream")]
+    onto: Option<OsString>,
+    #[arg(long, requires = "upstream")]
+    autosquash: bool,
+    upstream: Option<OsString>,
+}
+
 #[derive(Args)]
 struct CloneArgs {
     #[arg(long)]
@@ -520,8 +533,11 @@ fn normalize_args() -> Vec<OsString> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse_from(normalize_args());
-    match run(cli, &mut io::stdout().lock()) {
+    let mut matches = Cli::command().get_matches_from(normalize_args());
+    // The extended rev-list route shares the original arguments and their IDs.
+    let rev_list = matches.subcommand_matches("rev-list").cloned();
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+    match run(cli, rev_list.as_ref(), &mut io::stdout().lock()) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             // Match Unix pipelines without turning an ordinary early reader exit
@@ -538,7 +554,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
+fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<u8> {
     // Canonicalize the explicit start directory, never process-global cwd.
     let directory = dunce::canonicalize(&cli.directory)?;
     if let Command::Init {
@@ -579,6 +595,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         out.flush()?;
         return Ok(0);
     }
+    if let Some(code) = history_cli::run(&cli.command, rev_list, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
     if let Some(code) = query_cli::run(&cli.command, &directory, out)? {
         out.flush()?;
         return Ok(code);
@@ -616,9 +636,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         Command::Merge { .. }
         | Command::CherryPick(_)
         | Command::Revert(_)
-        | Command::Rebase { .. }
+        | Command::Rebase(_)
         | Command::Add { .. }
-        | Command::Commit { .. } => Repository::discover_integration(&directory)?,
+        | Command::Commit(_) => Repository::discover_integration(&directory)?,
         _ if maintenance::supported(&cli.command) => rgit_core::maintenance::discover(&directory)?,
         _ => Repository::discover(&directory)?,
     };
@@ -668,7 +688,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         | Command::Switch { .. }
         | Command::Reset { .. }
         | Command::Worktree { .. }
-        | Command::Log(_)
+        | Command::History(_)
         | Command::Show(_)
         | Command::Tag(_)
         | Command::Restore(_)
@@ -717,22 +737,25 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         Command::Revert(args) => {
             return run_replay(out, &repo, HistoryKind::Revert, args);
         }
-        Command::Rebase {
-            recovery,
-            onto,
-            upstream,
-        } => {
+        Command::Rebase(args) => {
+            let RebaseArgs {
+                recovery,
+                onto,
+                upstream,
+                autosquash,
+            } = *args;
             let request = integration_request(&repo, &[])?;
             let result = if let Some(action) = recovery.action() {
                 repo.recover_history(HistoryKind::Rebase, action, &request)?
             } else {
                 let upstream = upstream.as_deref().ok_or("rebase requires an upstream")?;
-                repo.rebase(
+                repo.rebase_linear(
                     os_bytes(upstream)?,
                     onto.as_deref()
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
+                    autosquash,
                     &request,
                 )?
             };
@@ -773,14 +796,17 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
             let paths = literal;
             repo.add(&paths)?;
         }
-        Command::Commit {
-            messages,
-            amend,
-            no_edit,
-            reset_author,
-            allow_empty,
-            quiet,
-        } => {
+        Command::Commit(args) => {
+            let CommitArgs {
+                fixup,
+                squash,
+                messages,
+                amend,
+                no_edit,
+                reset_author,
+                allow_empty,
+                quiet,
+            } = *args;
             // Resolve every input before the library writes anything.
             // One clock reading so a defaulted author and committer agree.
             let now: i64 = std::time::SystemTime::now()
@@ -800,7 +826,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                     raw.push(b'\n');
                 }
             }
-            let message = if messages.is_empty() && !amend {
+            let message = if let Some(target) = fixup.as_deref().or(squash.as_deref()) {
+                repo.commit_marker_message(os_bytes(target)?, squash.is_some(), &stripspace(&raw))?
+            } else if messages.is_empty() && !amend {
                 repo.integration_merge_message()?
                     .ok_or("commit requires -m outside a stopped merge")?
             } else {
@@ -1953,6 +1981,12 @@ mod tests {
                 let push = Cli::try_parse_from(["rgit", "push", "--force-with-lease", "origin"]);
                 assert!(matches!(push.map(|cli| cli.command), Ok(Command::Push(_))));
                 for args in [
+                    &["rgit", "log", "--grep=topic", "--follow", "--", "path"][..],
+                    &["rgit", "rev-list", "--author=Name", "--all"],
+                    &["rgit", "patch-id", "--stable"],
+                    &["rgit", "cherry", "-v", "main"],
+                    &["rgit", "commit", "--fixup=HEAD"],
+                    &["rgit", "rebase", "--autosquash", "base"],
                     &["rgit", "merge-tree", "--write-tree", "left", "right"][..],
                     &["rgit", "range-diff", "old...new"],
                     &["rgit", "write-tree", "--missing-ok"],
