@@ -42,6 +42,15 @@ def packetDigit (n : Nat) : Val :=
 /-- A URL byte is visible ASCII with backslash excluded. -/
 def urlByte (n : Nat) : Val := .bool (decide (32 < n ∧ n < 127 ∧ n ≠ 92))
 
+/-- Only the NUL byte marks a blob's inspected prefix as binary. -/
+def mergeBinary (n : Nat) : Val := .bool (n == 0)
+
+/-- Equal sides or an unchanged incoming side prefer ours. An unchanged
+current side prefers theirs. A zero relation mask requires conflict handling. -/
+def mergeChoice (n : Nat) : Val :=
+  byte (if [1, 3, 4, 5, 7].contains (n % 8) then 0
+    else if [2, 6].contains (n % 8) then 1 else 2)
+
 /-- The call reaches the specified return, and every terminal outcome equals it. -/
 noncomputable def returns (p : Program) (q : Query) (value : Val) : Prop :=
   let outcome := TerminalOut.returned ⟨value, q.callerMem⟩
@@ -59,6 +68,8 @@ noncomputable def returnsByteFunction (p : Program) (identity : String) (result 
 noncomputable def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
+    returnsByteFunction p "rust-path-v1::merge::select_entry" mergeChoice ∧
+    returnsByteFunction p "rust-path-v1::merge::binary_byte" mergeBinary ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
     returnsByteFunction p "rust-path-v1::path::fold_ascii" lower ∧
     returnsByteFunction p "rust-path-v1::pktline::hex_digit" packetDigit ∧

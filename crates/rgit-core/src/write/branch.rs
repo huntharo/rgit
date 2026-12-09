@@ -180,6 +180,18 @@ impl LocalRepository {
     }
 
     pub(super) fn head(&self) -> Result<Head, Error> {
+        if let Some(stack) = self.store.transport_reftable().map_err(boxed)? {
+            return match stack.reference(HEAD).map_err(boxed)? {
+                Some(RefValue::Symbolic(name)) => {
+                    validate_branch_ref(&name)?;
+                    Ok(Head::Branch(name))
+                }
+                Some(RefValue::Direct(id)) => {
+                    Ok(Head::Detached(Oid::from_bytes(self.hash(), &id)?))
+                }
+                _ => Err(WorkflowError::Malformed("reftable HEAD").into()),
+            };
+        }
         Head::read(&self.git, self.hash())
     }
 
@@ -213,6 +225,11 @@ impl LocalRepository {
     }
 
     pub(super) fn preflight(&self) -> Result<(), Error> {
+        if super::merge::integration_in_progress(&self.git, self.hash())? {
+            return Err(Error::UnsupportedCapability(
+                "in-progress history integration",
+            ));
+        }
         for name in [
             b"MERGE_HEAD".as_slice(),
             b"CHERRY_PICK_HEAD",
@@ -280,6 +297,13 @@ impl LocalRepository {
     }
 
     pub(super) fn direct_ref(&self, name: &[u8]) -> Result<Option<Oid>, Error> {
+        if let Some(stack) = self.store.transport_reftable().map_err(boxed)? {
+            return match stack.reference(name).map_err(boxed)? {
+                Some(RefValue::Direct(id)) => Ok(Some(Oid::from_bytes(self.hash(), &id)?)),
+                None => Ok(None),
+                _ => Err(WorkflowError::Malformed("reftable branch").into()),
+            };
+        }
         if let Some(bytes) = read(&self.common, name, REF_LIMIT)? {
             return Ok(Some(parse_oid(self.hash(), bytes.trim_ascii_end())?));
         }
@@ -610,7 +634,7 @@ impl LocalRepository {
         Ok(())
     }
 
-    fn check_full_history(&self) -> Result<(), Error> {
+    pub(super) fn check_full_history(&self) -> Result<(), Error> {
         for path in [b"shallow".as_slice(), b"info/grafts"] {
             if self.common.lstat(path)?.is_some() {
                 return Err(Error::UnsupportedHistory("shallow or grafted history"));

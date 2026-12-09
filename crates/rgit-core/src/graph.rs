@@ -65,6 +65,15 @@ impl Repository {
         Ok(graph.dag()?.reachable_count(graph.roots[0])?)
     }
 
+    pub(crate) fn integration_bases(
+        &self,
+        left: ObjectId,
+        right: ObjectId,
+    ) -> Result<Vec<ObjectId>, Error> {
+        self.commit_graph(&[left, right], GraphLimits::default())?
+            .merge_bases()
+    }
+
     pub(crate) fn commit_id(&self, revision: &BStr) -> Result<ObjectId, Error> {
         let id = self.resolve(revision)?;
         let (oid, _) = self

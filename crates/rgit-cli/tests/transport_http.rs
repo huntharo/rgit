@@ -918,3 +918,116 @@ fn fetch_cas_and_crash_visibility_have_independent_git_observers() -> Result {
     server.finish();
     Ok(())
 }
+
+#[test]
+fn pull_explicit_policies_use_quarantined_smart_http_fetch() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let source = fixture(hash)?;
+        git(source.path(), &["clone", "--bare", ".", "server.git"])?;
+        let server = Server::new(source.path())?;
+        for backend in ["files", "reftable"] {
+            let local = tempfile::tempdir()?;
+            let actual = local.path().join("actual");
+            let oracle = local.path().join("oracle");
+            let mut init = git_command(local.path());
+            init.args([
+                "init",
+                "-b",
+                "main",
+                &format!("--object-format={hash}"),
+                &format!("--ref-format={backend}"),
+                "actual",
+            ]);
+            let output = init.output()?;
+            if !output.status.success() {
+                if std::env::var_os("CI").is_none()
+                    && String::from_utf8_lossy(&output.stderr).contains("unknown option")
+                {
+                    eprintln!("SKIP {hash}/{backend} pull fixture: Git lacks --ref-format");
+                    continue;
+                }
+                return Err(format!("C Git init: {output:?}").into());
+            }
+            for root in [&actual, &oracle] {
+                if root == &oracle {
+                    git(
+                        local.path(),
+                        &[
+                            "init",
+                            "-b",
+                            "main",
+                            &format!("--object-format={hash}"),
+                            "oracle",
+                        ],
+                    )?;
+                }
+                git(root, &["config", "user.name", "Test"])?;
+                git(root, &["config", "user.email", "test@example.invalid"])?;
+                git(root, &["remote", "add", "origin", &server.url])?;
+                git(root, &["fetch", "origin"])?;
+                git(root, &["reset", "--hard", "origin/main"])?;
+            }
+            fs::write(source.path().join("incoming"), backend.as_bytes())?;
+            git(source.path(), &["add", "incoming"])?;
+            git(
+                source.path(),
+                &["commit", "-m", &format!("remote {backend}")],
+            )?;
+            git(source.path(), &["push", "server.git", "main"])?;
+
+            server.fault(Fault::Corrupt);
+            assert!(
+                !rgit(&actual, &["pull", "--ff-only", "origin", "main"])?
+                    .status
+                    .success()
+            );
+            assert_eq!(
+                git(&actual, &["rev-parse", "HEAD"])?.stdout,
+                git(&oracle, &["rev-parse", "HEAD"])?.stdout
+            );
+            assert_eq!(
+                git(&actual, &["rev-parse", "origin/main"])?.stdout,
+                git(&oracle, &["rev-parse", "origin/main"])?.stdout
+            );
+            server.fault(Fault::None);
+            assert_rgit(&actual, &["pull", "--ff-only", "origin", "main"])?;
+            git(&oracle, &["pull", "--ff-only", "origin", "main"])?;
+            assert_eq!(
+                git(&actual, &["rev-parse", "HEAD"])?.stdout,
+                git(&oracle, &["rev-parse", "HEAD"])?.stdout
+            );
+
+            for (path, policy) in [("merge-local", "--no-rebase"), ("rebase-local", "--rebase")] {
+                for worktree in [&actual, &oracle] {
+                    fs::write(worktree.join(path), b"local\n")?;
+                    git(worktree, &["add", path])?;
+                    git(worktree, &["commit", "-m", "local change"])?;
+                }
+                fs::write(source.path().join("incoming"), path.as_bytes())?;
+                git(source.path(), &["commit", "-am", path])?;
+                git(source.path(), &["push", "server.git", "main"])?;
+
+                let old = git(&actual, &["rev-parse", "HEAD"])?.stdout;
+                assert!(
+                    !rgit(&actual, &["pull", "--ff-only", "origin", "main"])?
+                        .status
+                        .success()
+                );
+                assert_eq!(git(&actual, &["rev-parse", "HEAD"])?.stdout, old);
+                assert_rgit(&actual, &["pull", policy, "origin", "main"])?;
+                git(&oracle, &["pull", policy, "origin", "main"])?;
+                assert_eq!(
+                    git(&actual, &["rev-parse", "HEAD^{tree}"])?.stdout,
+                    git(&oracle, &["rev-parse", "HEAD^{tree}"])?.stdout
+                );
+                git(&actual, &["fsck", "--strict"])?;
+                // Exercise a first-parent line for the rebase policy.
+                for worktree in [&actual, &oracle] {
+                    git(worktree, &["reset", "--hard", "origin/main"])?;
+                }
+            }
+        }
+        server.finish();
+    }
+    Ok(())
+}

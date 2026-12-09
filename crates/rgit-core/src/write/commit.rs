@@ -104,7 +104,11 @@ impl Repository {
 
     /// Store planned trees bottom-up; each is synced (an existing loose copy
     /// too) by `write_loose_object`.
-    fn write_planned_trees(&self, common: &Anchor, plan: &TreePlan) -> Result<(), Error> {
+    pub(super) fn write_planned_trees(
+        &self,
+        common: &Anchor,
+        plan: &TreePlan,
+    ) -> Result<(), Error> {
         for (expected, data) in &plan.objects {
             let id = self.write_loose_object_at(common, ObjectKind::Tree, data)?;
             if id != *expected {
@@ -118,6 +122,9 @@ impl Repository {
     /// branch), publishing via compare-and-swap against the HEAD target read
     /// before writing objects.
     pub fn commit(&self, request: &CommitRequest) -> Result<CommitOutcome, Error> {
+        if let Some(outcome) = self.commit_integration_merge(request)? {
+            return Ok(outcome);
+        }
         self.commit_index(
             Some(&request.message),
             Some(&request.author),
@@ -146,6 +153,11 @@ impl Repository {
         allow_empty: bool,
         amend: bool,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        if self.inner.format().reftable {
+            return Err(Error::UnsupportedCapability(
+                "standalone commit with reftable",
+            ));
+        }
         if self.is_bare() {
             return Err(Error::UnsupportedCapability("commit in a bare repository"));
         }
@@ -311,6 +323,11 @@ impl Repository {
     }
 
     fn refuse_in_progress(&self, git: &Anchor) -> Result<(), Error> {
+        if super::merge::integration_in_progress(git, self.object_hash())? {
+            return Err(Error::UnsupportedCapability(
+                "in-progress history integration",
+            ));
+        }
         for (name, what) in IN_PROGRESS {
             if git.lstat(name.as_bytes())?.is_some() {
                 return Err(Error::UnsupportedCapability(what));
@@ -320,7 +337,7 @@ impl Repository {
     }
 
     /// Settings that would make C Git produce a different commit object.
-    fn refuse_unsupported_commit_config(&self) -> Result<(), Error> {
+    pub(super) fn refuse_unsupported_commit_config(&self) -> Result<(), Error> {
         if self.config_bool("commit.gpgSign")?.unwrap_or(false) {
             return Err(Error::UnsupportedCapability(
                 "commit signing (commit.gpgSign)",

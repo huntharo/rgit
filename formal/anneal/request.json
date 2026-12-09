@@ -10,6 +10,7 @@
       "src/lib.rs",
       "src/dag.rs",
       "src/index.rs",
+      "src/merge.rs",
       "src/oid.rs",
       "src/path.rs",
       "src/pktline.rs",
@@ -24,6 +25,8 @@
     "kind": "selected_unit",
     "roots": [
       "dag::reached_from_both",
+      "merge::select_entry",
+      "merge::binary_byte",
       "oid::hex_byte",
       "path::fold_ascii",
       "pktline::hex_digit",

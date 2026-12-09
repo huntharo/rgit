@@ -6,3 +6,4 @@ import RgitSpec.Daily
 import RgitSpec.WriteLifecycle
 import RgitSpec.Reftable
 import RgitSpec.Transport
+import RgitSpec.Merge

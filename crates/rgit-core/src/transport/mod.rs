@@ -5,7 +5,7 @@ mod push;
 mod quarantine;
 pub use push::{PushOutcome, PushRef, PushStatus, push};
 mod transfer;
-pub use transfer::{FetchOutcome, TagDifference, clone, fetch};
+pub use transfer::{FetchOutcome, PullPolicy, TagDifference, clone, fetch, pull};
 mod wire;
 
 use std::{

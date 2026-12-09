@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require Anneal to reject DAG, Reftable and transport mutations with clean v3 proof failures."""
+"""Require Anneal to reject changes to checked kernel predicates with clean v3 proof failures."""
 
 import argparse
 import json
@@ -22,6 +22,10 @@ def main():
          dag_receipt.with_name("pktline-mutant.json")),
         ("src/transport.rs", "(byte != 92)", "(byte != 93)",
          dag_receipt.with_name("url-byte-mutant.json")),
+        ("src/merge.rs", "relations & 2 != 0", "relations & 2 == 0",
+         dag_receipt.with_name("merge-choice-mutant.json")),
+        ("src/merge.rs", "byte == 0", "byte == 1",
+         dag_receipt.with_name("merge-binary-mutant.json")),
     ]:
         check_mutation(source, original, replacement, receipt)
 
