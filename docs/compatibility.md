@@ -36,7 +36,7 @@ execution is prohibited.
 | `rgit -C <directory> merge [--no-ff\|--ff-only] [-m <message>] <revision>` | Integrate one commit. The default fast-forwards when possible and otherwise creates a two-parent merge. |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
-| `rgit -C <directory> rebase [--autosquash] [--onto <target>] <upstream>` | Replay the current branch's linear commits on a new base. Accepts `--continue`, `--skip`, and `--abort`. |
+| `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--update-refs] <upstream> [<branch>]` | Replay the selected branch's linear commits. `--root [<branch>]` includes the root commit. Accepts `--continue`, `--skip`, and `--abort`. |
 | `rgit -C <directory> pull --ff-only\|--no-rebase\|--rebase [<remote-or-url> [<branch>]]` | Fetch the advertised remote branch using the connected transport and integrate its exact fetched commit under the requested policy. |
 | `rgit log [-n <count>] [--oneline\|--format=<format>] [--stat\|--name-only\|--name-status\|-p] [--graph] [<revisions>...] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. See [history search](#history-search-and-patch-equivalence). |
 | `rgit show [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>]` | Display one commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
@@ -710,6 +710,44 @@ An invalid or incomplete fetch leaves no published pack, index or ref.
 Publication makes the pack available through its index before updating refs.
 See [decision 0006](decisions/0006-transport-execution-trust.md) for supported
 redirects, crash visibility, and pack and ref limits.
+
+## Storage and object plumbing (experimental)
+
+| Invocation | Contract |
+| --- | --- |
+| `count-objects [-v] [-H]` | Report loose objects and disk use. Verbose output includes the number of indexed packs and packed objects, combined pack and index size, duplicate loose copies and garbage. |
+| `verify-pack [-v \| -s] <idx-or-pack>...` | Decode pack v2 and verify its trailer, object IDs and each index v2 CRC. Verbose output includes physical record sizes and delta bases. Both report modes include a chain-depth histogram and perform full verification. |
+| `index-pack [--stdin] [-o <idx>] [--strict] [<pack>]` | Validate and index a self-contained pack. Stdin is spooled to private storage. Without an explicit pack path, stdin publishes a content-addressed pack under `objects/pack`. Standalone file indexing defaults to SHA-1. |
+| `unpack-objects [-n] [-q] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. |
+| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--delta-base-offset] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. |
+| `multi-pack-index write\|verify` | Write a standalone MIDX v2 from physical pack indexes or check its mappings against the packs and indexes. Git 2.54 or later can verify the v2 result. |
+| `cat-file (--batch \| --batch-check) --batch-all-objects [--unordered]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
+
+Pack plumbing uses the native SHA-1 and SHA-256 codecs, with bounded pack
+and decompressed payload sizes, object counts, and delta depth.
+`--strict` checks the structure of commits, trees and tags and requires their
+object links to exist and have the declared kinds. Git's optional fsck
+diagnostic severity overrides are outside this command set. Pack and index
+publication uses a synced pack before an index becomes visible. Loose object
+publication is immutable and can be retried with the same stream after an
+interruption. See [Git's pack format](https://git-scm.com/docs/gitformat-pack)
+and [decision 0003](decisions/0003-local-write-lifecycle.md).
+
+`rev-list --objects` lists commits and their reachable objects. `--count`
+includes those objects in the total. For symmetric ranges, `--left-right`
+marks each side, `--cherry-mark` marks or counts patches that appear on both
+sides, and `--cherry-pick` omits both copies. Patch comparison uses the
+same stable patch signatures as `cherry`.
+
+With `rebase --update-refs`, eligible local branches follow rewritten
+commits. Branches checked out in another worktree are skipped. The rebase
+journal retains expected and rewritten OIDs for the final CAS transaction.
+A reftable batch publishes together. Files refs publish individually after
+all locks and expectations are checked. After interruption during final ref
+publication, `--continue` recognizes refs already at their expected rewritten
+OID and refuses unrelated edits. A rebase that has started moving auxiliary
+refs must finish with `--continue`. Initially empty picks are kept by
+default, and ordinary picks that become empty are dropped.
 
 ## Repository maintenance (experimental)
 

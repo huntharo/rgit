@@ -123,6 +123,7 @@ fn meta(file: &File) -> Result<Meta, Error> {
     Ok(Meta {
         kind,
         len: metadata.len(),
+        disk_bytes: metadata.len(),
         id: file_id(file)?,
         mtime: stamp(metadata.modified()),
         ctime: stamp(metadata.created()),

@@ -99,6 +99,15 @@ impl<'a> Quarantine<'a> {
             .create_new(&self.directory.entry(b"pack"), 0o600)?)
     }
 
+    pub(crate) fn open_pack(&self) -> Result<File, Error> {
+        self.directory.confirm()?;
+        Ok(self
+            .directory
+            .parent
+            .open_read(&self.directory.entry(b"pack"))?
+            .0)
+    }
+
     pub(super) fn validate<'r>(
         &self,
         hash: HashKind,
@@ -114,6 +123,7 @@ impl<'a> Quarantine<'a> {
             hash: pack_hash,
             index,
             objects,
+            ..
         } = index_pack(file, hash, || {
             if cancel.is_cancelled() {
                 Err(io::Error::other("Git transport cancelled"))

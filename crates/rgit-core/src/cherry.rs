@@ -9,7 +9,7 @@ use crate::{
     inspection::hash_chunks,
     log_show::{Commit, commit_subject},
     patch_id::{self, Mode},
-    rev_list::QueryWalk,
+    rev_list::{ListedCommit, QueryWalk, Side},
 };
 
 pub struct CherryCommit {
@@ -84,6 +84,31 @@ impl Repository {
         }
         Ok(result)
     }
+}
+
+pub(crate) fn equivalent(
+    repo: &Repository,
+    walk: &mut QueryWalk,
+    commits: &[ListedCommit],
+) -> Result<HashSet<ObjectId>, Error> {
+    let mut signatures = Signatures {
+        trees: TreeChanges::new(repo)?,
+        ids: HashMap::new(),
+        bytes: 0,
+    };
+    let mut ids = [HashSet::new(), HashSet::new()];
+    let mut candidates = Vec::new();
+    for row in commits {
+        if let Some(signature) = signatures.signature(walk, row.id)? {
+            let side = usize::from(row.side == Side::Right);
+            ids[side].insert(signature);
+            candidates.push((row.id, signature, side));
+        }
+    }
+    Ok(candidates
+        .into_iter()
+        .filter_map(|(id, signature, side)| ids[1 - side].contains(&signature).then_some(id))
+        .collect())
 }
 
 struct Signatures {

@@ -61,6 +61,7 @@ fn meta_of(metadata: &fs::Metadata, id: FileId) -> Meta {
         Meta {
             kind: kind_of(metadata),
             len: metadata.len(),
+            disk_bytes: metadata.len(),
             id,
             mtime: (
                 metadata.mtime(),
@@ -87,6 +88,7 @@ fn meta_of(metadata: &fs::Metadata, id: FileId) -> Meta {
         Meta {
             kind: kind_of(metadata),
             len: metadata.len(),
+            disk_bytes: metadata.len(),
             id,
             mtime: stamp(metadata.modified()),
             // Creation time, as the index stat data uses on Windows.

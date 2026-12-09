@@ -1,0 +1,309 @@
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use clap::{Args, Subcommand};
+use rgit_core::{
+    Error, Repository,
+    maintenance::pack_plumbing::{PackOptions, index_pack_file, verify_pack_file},
+    store::{self, HashKind},
+};
+
+use crate::{Command, Result};
+
+#[derive(Subcommand)]
+pub(crate) enum PackPlumbing {
+    CountObjects(Box<CountObjects>),
+    VerifyPack(Box<VerifyPack>),
+    IndexPack(Box<IndexPack>),
+    UnpackObjects(Box<UnpackObjects>),
+    PackObjects(Box<PackObjects>),
+    MultiPackIndex {
+        #[command(subcommand)]
+        action: MultiPackIndex,
+    },
+}
+
+#[derive(Args)]
+pub(crate) struct CountObjects {
+    #[arg(short, long)]
+    verbose: bool,
+    #[arg(short = 'H', long)]
+    human_readable: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct VerifyPack {
+    #[arg(short, long, conflicts_with = "stat_only")]
+    verbose: bool,
+    #[arg(short, long)]
+    stat_only: bool,
+    #[arg(required = true)]
+    packs: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct IndexPack {
+    #[arg(long)]
+    stdin: bool,
+    #[arg(short = 'o')]
+    output: Option<PathBuf>,
+    #[arg(long)]
+    strict: bool,
+    #[arg(required_unless_present = "stdin")]
+    pack: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub(crate) struct UnpackObjects {
+    #[arg(short = 'n')]
+    dry_run: bool,
+    #[arg(short)]
+    quiet: bool,
+    #[arg(long)]
+    strict: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct PackObjects {
+    #[arg(long, conflicts_with = "base")]
+    stdout: bool,
+    #[arg(required_unless_present = "stdout")]
+    base: Option<PathBuf>,
+    #[arg(long)]
+    revs: bool,
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    delta_base_offset: bool,
+    #[arg(short)]
+    quiet: bool,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum MultiPackIndex {
+    Write,
+    Verify,
+}
+
+pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+    let Command::PackPlumbing(command) = command else {
+        return Ok(None);
+    };
+    let repo = match Repository::discover_scripting(directory) {
+        Ok(repo) => Some(repo),
+        Err(Error::Store(error))
+            if matches!(*error, store::Error::NotRepository(_))
+                && (matches!(command, PackPlumbing::VerifyPack(_))
+                    || matches!(command, PackPlumbing::IndexPack(args) if !args.stdin)) =>
+        {
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let repository = || repo.as_ref().ok_or("this command requires a repository");
+    match command {
+        PackPlumbing::CountObjects(args) => count_objects(repository()?, args, out)?,
+        PackPlumbing::VerifyPack(args) => {
+            let hash = repo
+                .as_ref()
+                .map_or(HashKind::Sha1, Repository::object_hash);
+            return verify_pack(hash, args, directory, out).map(Some);
+        }
+        PackPlumbing::IndexPack(args) => {
+            let pack = args.pack.as_ref().map(|path| directory.join(path));
+            let index = args.output.as_ref().map(|path| directory.join(path));
+            if args.stdin {
+                let index = match &pack {
+                    Some(pack) => Some(output_index(pack, index)?),
+                    None => index,
+                };
+                let id = repository()?.index_pack_stream(
+                    io::stdin().lock(),
+                    pack.as_deref(),
+                    index.as_deref(),
+                    args.strict,
+                )?;
+                writeln!(out, "pack\t{id}")?;
+            } else {
+                let pack = pack.ok_or("index-pack needs a pack path")?;
+                let index = output_index(&pack, index)?;
+                writeln!(
+                    out,
+                    "{}",
+                    index_pack_file(repo.as_ref(), &pack, &index, args.strict)?
+                )?;
+            }
+        }
+        PackPlumbing::UnpackObjects(args) => {
+            repository()?.unpack_objects(io::stdin().lock(), args.dry_run, args.strict)?;
+        }
+        PackPlumbing::PackObjects(args) => {
+            let pack = repository()?.pack_objects(
+                io::stdin().lock(),
+                PackOptions {
+                    revisions: args.revs,
+                    all: args.all,
+                    delta_base_offset: args.delta_base_offset,
+                },
+            )?;
+            if let Some(base) = &args.base {
+                pack.publish(&directory.join(base))?;
+                writeln!(out, "{}", pack.id)?;
+            } else {
+                out.write_all(&pack.data)?;
+            }
+        }
+        PackPlumbing::MultiPackIndex { action } => match action {
+            MultiPackIndex::Write => repository()?.write_multi_pack_index()?,
+            MultiPackIndex::Verify => repository()?.verify_multi_pack_index()?,
+        },
+    }
+    Ok(Some(0))
+}
+
+fn output_index(pack: &Path, index: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(index) = index {
+        Ok(index)
+    } else if pack.extension().is_some_and(|ext| ext == "pack") {
+        Ok(pack.with_extension("idx"))
+    } else {
+        Err("pack path requires a .pack extension or an explicit -o path".into())
+    }
+}
+
+fn count_objects(repo: &Repository, args: &CountObjects, out: &mut impl Write) -> Result<()> {
+    let result = repo.count_objects(args.verbose)?;
+    if args.verbose {
+        writeln!(out, "count: {}", result.loose)?;
+        writeln!(
+            out,
+            "size: {}",
+            size(result.loose_bytes, args.human_readable)
+        )?;
+        writeln!(out, "in-pack: {}", result.packed)?;
+        writeln!(out, "packs: {}", result.packs)?;
+        writeln!(
+            out,
+            "size-pack: {}",
+            size(result.pack_bytes, args.human_readable)
+        )?;
+        writeln!(out, "prune-packable: {}", result.prune_packable)?;
+        writeln!(out, "garbage: {}", result.garbage)?;
+        writeln!(
+            out,
+            "size-garbage: {}",
+            size(result.garbage_bytes, args.human_readable)
+        )?;
+        let mut err = io::stderr().lock();
+        for path in result.garbage_paths {
+            err.write_all(b"warning: garbage found: ")?;
+            err.write_all(repo.common_dir().as_os_str().as_encoded_bytes())?;
+            err.write_all(b"/objects/")?;
+            err.write_all(&path)?;
+            err.write_all(b"\n")?;
+        }
+    } else if args.human_readable {
+        writeln!(
+            out,
+            "{} objects, {}",
+            result.loose,
+            size(result.loose_bytes, true)
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{} objects, {} kilobytes",
+            result.loose,
+            result.loose_bytes / 1024
+        )?;
+    }
+    Ok(())
+}
+
+fn size(bytes: u64, human_readable: bool) -> String {
+    if !human_readable {
+        return (bytes / 1024).to_string();
+    }
+    let mut value = bytes as f64;
+    for unit in ["bytes", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+        if value < 1024.0 || unit == "EiB" {
+            return if unit == "bytes" {
+                format!("{bytes} byte{}", plural(bytes as usize))
+            } else {
+                format!("{value:.2} {unit}")
+            };
+        }
+        value /= 1024.0;
+    }
+    bytes.to_string()
+}
+
+fn verify_pack(
+    hash: HashKind,
+    args: &VerifyPack,
+    directory: &Path,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let mut status = 0;
+    for path in &args.packs {
+        let shown = path.with_extension("pack");
+        let records = match verify_pack_file(&directory.join(path), hash) {
+            Ok(records) => records,
+            Err(error) => {
+                let mut err = io::stderr().lock();
+                writeln!(err, "error: {error}")?;
+                if args.verbose || args.stat_only {
+                    out.write_all(shown.as_os_str().as_encoded_bytes())?;
+                    writeln!(out, ": bad")?;
+                }
+                status = 1;
+                continue;
+            }
+        };
+        if !args.verbose && !args.stat_only {
+            continue;
+        }
+        let mut histogram = BTreeMap::new();
+        for row in records {
+            let depth = row.delta.map_or(0, |(_, depth)| depth);
+            *histogram.entry(depth).or_insert(0usize) += 1;
+            if args.verbose {
+                write!(
+                    out,
+                    "{} {:<6} {} {} {}",
+                    row.id,
+                    row.kind.as_str(),
+                    row.size,
+                    row.packed_size,
+                    row.offset
+                )?;
+                if let Some((base, depth)) = row.delta {
+                    write!(out, " {depth} {base}")?;
+                }
+                writeln!(out)?;
+            }
+        }
+        if let Some(full) = histogram.remove(&0) {
+            writeln!(out, "non delta: {full} object{}", plural(full))?;
+        }
+        for (depth, count) in histogram {
+            writeln!(
+                out,
+                "chain length = {depth}: {count} object{}",
+                plural(count)
+            )?;
+        }
+        if args.verbose {
+            out.write_all(shown.as_os_str().as_encoded_bytes())?;
+            writeln!(out, ": ok")?;
+        }
+    }
+    Ok(status)
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}

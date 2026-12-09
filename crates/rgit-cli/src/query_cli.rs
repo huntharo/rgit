@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Subcommand};
 use rgit_core::check_meta::decode_path_line;
 use rgit_core::describe::DescribeOptions;
-use rgit_core::rev_list::{RevListOptions, Side};
+use rgit_core::history_filter::FilterOptions;
+use rgit_core::rev_list::{PatchEquivalence, RevListOptions, Side};
 use rgit_core::store::attributes::Attribute;
 use rgit_core::submodule::SubmoduleState;
 use rgit_core::write::RefLog;
@@ -79,6 +80,10 @@ pub struct RevList {
     reverse: bool,
     #[arg(long)]
     left_right: bool,
+    #[arg(long, conflicts_with = "cherry_pick")]
+    cherry_mark: bool,
+    #[arg(long)]
+    cherry_pick: bool,
     #[arg(long)]
     count: bool,
     #[arg(long)]
@@ -157,7 +162,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             writeln!(out)?;
             0
         }
-        Command::RevList(args) => rev_list(&discover()?, out, args)?,
+        Command::RevList(args) => rev_list(&discover()?, out, args, None)?,
         Command::Metadata(MetadataCommand::RevParse(args)) => {
             rev_parse(&discover()?, directory, out, &args.args)?
         }
@@ -204,11 +209,16 @@ fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {
     values.iter().map(|arg| os_bytes(arg)).collect()
 }
 
-fn rev_list(repo: &Repository, out: &mut impl Write, args: &RevList) -> Result<u8> {
+pub(crate) fn rev_list(
+    repo: &Repository,
+    out: &mut impl Write,
+    args: &RevList,
+    filters: Option<&FilterOptions>,
+) -> Result<u8> {
     if args.revisions.is_empty() && !(args.all || args.branches || args.tags || args.remotes) {
         return Err("rev-list needs at least one revision or ref selector".into());
     }
-    if args.count && args.left_right && args.objects {
+    if args.count && (args.left_right || args.cherry_mark) && args.objects {
         return Err("marked counting and --objects cannot be used together".into());
     }
     let options = RevListOptions {
@@ -223,32 +233,51 @@ fn rev_list(repo: &Repository, out: &mut impl Write, args: &RevList) -> Result<u
         skip: args.skip,
         reverse: args.reverse,
         objects: args.objects,
+        cherry: if args.cherry_mark {
+            PatchEquivalence::Mark
+        } else if args.cherry_pick {
+            PatchEquivalence::Omit
+        } else {
+            PatchEquivalence::Ignore
+        },
     };
-    let result = repo.rev_list(
-        &operands(&args.revisions)?,
-        &options,
-        GraphLimits::default(),
-    )?;
+    let revisions = operands(&args.revisions)?;
+    let limits = GraphLimits::default();
+    let result = if let Some(filters) = filters {
+        repo.rev_list_filtered(&revisions, &options, limits, filters)?
+    } else {
+        repo.rev_list(&revisions, &options, limits)?
+    };
     if args.count {
+        let equivalent = result
+            .commits
+            .iter()
+            .filter(|entry| entry.equivalent)
+            .count();
+        let total = result.commits.len() + result.objects.len() - equivalent;
         if args.left_right {
             let left = result
                 .commits
                 .iter()
-                .filter(|entry| entry.side == Side::Left)
+                .filter(|entry| entry.side == Side::Left && !entry.equivalent)
                 .count();
-            writeln!(
-                out,
-                "{left}\t{}",
-                result.commits.len() - left + result.objects.len()
-            )?;
+            write!(out, "{left}\t{}", total - left)?;
         } else {
-            writeln!(out, "{}", result.commits.len() + result.objects.len())?;
+            write!(out, "{total}")?;
         }
+        if args.cherry_mark {
+            write!(out, "\t{equivalent}")?;
+        }
+        writeln!(out)?;
         return Ok(0);
     }
     for entry in result.commits {
-        if args.left_right {
+        if entry.equivalent {
+            out.write_all(b"=")?;
+        } else if args.left_right {
             out.write_all(if entry.side == Side::Left { b"<" } else { b">" })?;
+        } else if args.cherry_mark {
+            out.write_all(b"+")?;
         }
         writeln!(out, "{}", entry.id)?;
     }

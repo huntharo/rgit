@@ -10,10 +10,11 @@ use rgit_kernel::{
 use crate::{Error, ObjectId, ObjectKind, Repository, fsx::Anchor, store::odb::ObjectDatabase};
 
 use super::{
-    CommitOutcome, CommitRequest, LockFile, Signature,
+    CommitOutcome, CommitRequest, LockFile, RefAction, RefEdit, RefExpectation, RefLog, Signature,
+    SwitchTarget,
     branch::{
-        HEAD, Head, LocalRepository, WorkflowError, boxed, direct, headers, join, parse_oid,
-        preflight_path, publish_logged, read, read_commit,
+        HEAD, Head, LocalRepository, WorkflowError, boxed, branch_name, direct, headers, join,
+        parse_oid, preflight_path, publish_logged, read, read_commit,
     },
     commit::validate_signature,
     failpoint,
@@ -95,6 +96,17 @@ pub enum HistoryOutcome {
     UpToDate,
     Complete,
     Conflicted(Vec<Vec<u8>>),
+}
+
+#[derive(Default)]
+pub struct RebaseOptions<'a> {
+    pub upstream: Option<&'a [u8]>,
+    pub onto: Option<&'a [u8]>,
+    pub branch: Option<&'a [u8]>,
+    pub root: bool,
+    pub autosquash: bool,
+    pub keep_empty: bool,
+    pub update_refs: bool,
 }
 
 impl Repository {
@@ -194,42 +206,120 @@ impl Repository {
         autosquash: bool,
         request: &CommitRequest,
     ) -> Result<HistoryOutcome, Error> {
+        self.rebase_with_options(
+            RebaseOptions {
+                upstream: Some(upstream),
+                onto,
+                autosquash,
+                ..RebaseOptions::default()
+            },
+            request,
+        )
+    }
+
+    pub fn rebase_with_options(
+        &self,
+        options: RebaseOptions<'_>,
+        request: &CommitRequest,
+    ) -> Result<HistoryOutcome, Error> {
+        if options.root == options.upstream.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "rebase requires --root or an upstream",
+            ));
+        }
         let history = History::open(self, request)?;
-        let (head, old) = history.start()?;
-        let upstream = history.local.resolve_commit(upstream)?;
-        let onto = onto
+        let (previous, previous_tip) = history.start()?;
+        let branch = options
+            .branch
+            .map(|name| name.strip_prefix(b"refs/heads/").unwrap_or(name));
+        let (head, old) = if let Some(short) = branch {
+            let name = branch_name(short)?;
+            let target = history
+                .local
+                .direct_ref(&name)?
+                .ok_or_else(|| WorkflowError::Conflict(name.clone()))?;
+            (Head::Branch(name), target)
+        } else {
+            (previous.clone(), previous_tip)
+        };
+        let upstream = options
+            .upstream
+            .map(|name| history.local.resolve_commit(name))
+            .transpose()?;
+        let mut onto = options
+            .onto
             .map(|name| history.local.resolve_commit(name))
             .transpose()?
-            .unwrap_or(upstream);
-        let base = history.base(old, upstream)?;
-        if onto == base && !autosquash {
-            return Ok(HistoryOutcome::UpToDate);
-        }
-        let commits = linear_commits(&history.db, old, Some(base))?;
-        let mut todo = vec![onto];
+            .or(upstream);
+        let base = if let Some(upstream) = upstream {
+            match self
+                .integration_bases(old.into(), upstream.into())?
+                .as_slice()
+            {
+                [base] => Some(base.oid()),
+                [] if options.onto.is_some() => None,
+                [] => return Err(Error::UnsupportedHistory("unrelated integration histories")),
+                _ => return Err(Error::UnsupportedHistory("multiple best merge bases")),
+            }
+        } else {
+            None
+        };
+        let root_replay = options.root && onto.is_none();
+        let mut todo = Vec::new();
         let mut actions = Vec::new();
-        if autosquash {
-            let plan = autosquash_plan(&history.db, &commits)?;
-            if plan.iter().any(|&(_, action)| action != ReplayAction::Pick) {
-                actions.push(ReplayAction::Pick);
-                for (id, action) in plan {
-                    todo.push(id);
-                    actions.push(action);
+        let mut up_to_date = base.is_some() && onto == base;
+        if !up_to_date || options.autosquash {
+            let commits = linear_commits(&history.db, old, base)?;
+            if root_replay {
+                onto = commits.first().copied();
+            }
+            let start = onto.ok_or(Error::UnsupportedHistory("missing rebase base"))?;
+            if !root_replay {
+                todo.push(start);
+            }
+            if options.autosquash {
+                let plan = autosquash_plan(&history.db, &commits)?;
+                if plan.iter().any(|&(_, action)| action != ReplayAction::Pick) {
+                    up_to_date = false;
+                    if !root_replay {
+                        actions.push(ReplayAction::Pick);
+                    }
+                    for (id, action) in plan {
+                        todo.push(id);
+                        actions.push(action);
+                    }
+                } else {
+                    todo.extend(commits);
                 }
-            } else if onto == base {
-                return Ok(HistoryOutcome::UpToDate);
             } else {
                 todo.extend(commits);
             }
-        } else {
-            todo.extend(commits);
-        }
-        for &commit in &todo[1..] {
-            replay_change(&history.db, HistoryKind::Rebase, commit)?;
+            let start = usize::from(!root_replay);
+            for &commit in &todo[start..] {
+                replay_change(&history.db, HistoryKind::Rebase, commit)?;
+            }
         }
         let mut state = State::new(HistoryKind::Rebase, head, old, todo);
-        state.onto = Some(onto);
+        state.onto = onto;
+        state.root_replay = root_replay;
+        state.keep_empty = options.keep_empty;
         state.actions = actions;
+        if options.update_refs && !up_to_date {
+            history.plan_update_refs(&mut state)?;
+        }
+        if state.original_head != previous
+            && let Some(short) = branch
+        {
+            if !up_to_date {
+                history.preflight_state(&state)?;
+            }
+            history
+                .local
+                .checkout(SwitchTarget::Existing(short), false)?;
+        }
+        if up_to_date {
+            return Ok(HistoryOutcome::UpToDate);
+        }
         history.begin(&mut state)
     }
 
@@ -330,6 +420,9 @@ impl State {
             onto: None,
             todo,
             actions: Vec::new(),
+            root_replay: false,
+            keep_empty: false,
+            updates: BTreeMap::new(),
             position: 0,
             phase: Phase::Ready,
             fast_forward: false,
@@ -344,6 +437,10 @@ impl State {
             .get(position)
             .copied()
             .unwrap_or(ReplayAction::Pick)
+    }
+
+    fn replaying_root(&self) -> bool {
+        self.root_replay && self.position == 0
     }
 
     fn head(&self) -> Head {
@@ -487,13 +584,8 @@ impl<'a> History<'a> {
         }
     }
 
-    fn begin(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
-        let _guard = self.local.worktrees_lock()?;
-        self.no_operation()?;
-        self.local
-            .check_head(&state.original_head, Some(state.original))?;
-        // Prepare the first checkout before creating any state or objects.
-        let plan = self.prepare(state)?;
+    fn preflight_state(&self, state: &State) -> Result<(), Error> {
+        state.encode()?;
         if !self.local.store.format().reftable {
             preflight_path(&self.local.git, b"logs/HEAD")?;
             if let Head::Branch(name) = &state.original_head {
@@ -504,6 +596,17 @@ impl<'a> History<'a> {
         for name in [ORIG, JOURNAL, state.kind.marker(), MODE, MESSAGE] {
             preflight_path(&self.local.git, name)?;
         }
+        Ok(())
+    }
+
+    fn begin(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
+        let _guard = self.local.worktrees_lock()?;
+        self.no_operation()?;
+        self.local
+            .check_head(&state.original_head, Some(state.original))?;
+        // Prepare the first checkout before creating any state or objects.
+        let plan = self.prepare(state)?;
+        self.preflight_state(state)?;
         if let Some(previous) = State::load(&self.local.git, self.local.hash())? {
             self.clean_external_merge(&previous)?;
         }
@@ -566,7 +669,11 @@ impl<'a> History<'a> {
         let (plan, request, second) = if moving {
             (
                 IntegrationPlan::clean(self.local.tree(Some(target))?),
-                None,
+                if state.replaying_root() {
+                    Some(replay_change(&self.db, state.kind, target)?.request(self.request))
+                } else {
+                    None
+                },
                 None,
             )
         } else {
@@ -719,6 +826,8 @@ impl<'a> History<'a> {
                 if worktree == tree_id(&self.db, state.current)?
                     && second.is_none()
                     && state.action(state.position) != ReplayAction::Squash
+                    && !state.replaying_root()
+                    && !self.keeps_empty(state, target)?
                 {
                     state.current
                 } else {
@@ -768,6 +877,17 @@ impl<'a> History<'a> {
         } else {
             "integration.after-index"
         })
+    }
+
+    fn keeps_empty(&self, state: &State, target: Oid) -> Result<bool, Error> {
+        if !state.keep_empty || state.action(state.position) != ReplayAction::Pick {
+            return Ok(false);
+        }
+        let old_tree = match single_parent(&self.db, target)? {
+            Some(parent) => tree_id(&self.db, parent)?,
+            None => ObjectId::empty_tree(self.local.hash()).oid(),
+        };
+        Ok(old_tree == tree_id(&self.db, target)?)
     }
 
     fn conflicts(&self) -> Result<Vec<Vec<u8>>, Error> {
@@ -880,7 +1000,9 @@ impl<'a> History<'a> {
         second: Option<Oid>,
         request: &CommitRequest,
     ) -> Result<(Vec<u8>, Option<Oid>), Error> {
-        let parent = if state.action(state.position) == ReplayAction::Pick {
+        let parent = if state.replaying_root() {
+            None
+        } else if state.action(state.position) == ReplayAction::Pick {
             Some(state.current)
         } else {
             single_parent(&self.db, state.current)?
@@ -1052,7 +1174,12 @@ impl<'a> History<'a> {
     fn rebase_todo(&self, state: &State, dir: &Anchor) -> Result<(), Error> {
         let mut todo = Vec::new();
         let mut done = Vec::new();
-        for (position, &commit) in state.todo.iter().enumerate().skip(1) {
+        for (position, &commit) in state
+            .todo
+            .iter()
+            .enumerate()
+            .skip(usize::from(!state.root_replay))
+        {
             let output = if position <= state.position {
                 &mut done
             } else {
@@ -1090,7 +1217,7 @@ impl<'a> History<'a> {
         write_file(
             &dir,
             b"end",
-            format!("{}\n", state.todo.len() - 1).as_bytes(),
+            format!("{}\n", state.todo.len() - usize::from(!state.root_replay)).as_bytes(),
         )?;
         write_file(&dir, b"interactive", b"")?;
         self.rebase_todo(state, &dir)
@@ -1120,10 +1247,25 @@ impl<'a> History<'a> {
 
     fn advance(&self, state: &mut State, result: Option<Oid>) -> Result<(), Error> {
         self.clear_stop(state.kind)?;
-        state.position += 1;
         if let Some(result) = result {
             state.current = result;
         }
+        let next = state.position + 1;
+        if !state.updates.is_empty()
+            && (state.position != 0 || state.root_replay)
+            && state.action(next) == ReplayAction::Pick
+        {
+            let mut first = state.position;
+            while first != 0 && state.action(first) != ReplayAction::Pick {
+                first -= 1;
+            }
+            for id in &state.todo[first..next] {
+                if let Some(group) = state.updates.get_mut(id) {
+                    group.new = Some(state.current);
+                }
+            }
+        }
+        state.position = next;
         state.phase = Phase::Ready;
         self.write_state(state)
     }
@@ -1135,7 +1277,109 @@ impl<'a> History<'a> {
         Ok(())
     }
 
+    fn plan_update_refs(&self, state: &mut State) -> Result<(), Error> {
+        let checked_out = self.checked_out_refs()?;
+        let replayed: BTreeSet<_> = state
+            .todo
+            .iter()
+            .skip(usize::from(!state.root_replay))
+            .copied()
+            .collect();
+        for reference in self
+            .repo
+            .inner
+            .query_refs(|name| name.starts_with(b"refs/heads/"), true)?
+        {
+            if !checked_out.contains(&reference.name)
+                && state.original_head != Head::Branch(reference.name.clone())
+                && replayed.contains(&reference.oid)
+            {
+                self.local
+                    .check_branch(&reference.name, Some(reference.oid))?;
+                if !self.local.store.format().reftable {
+                    preflight_path(&self.local.common, &reference.name)?;
+                    preflight_path(&self.local.common, &join(b"logs", &reference.name))?;
+                }
+                state
+                    .updates
+                    .entry(reference.oid)
+                    .or_default()
+                    .names
+                    .push(reference.name);
+            }
+        }
+        state.encode()?;
+        Ok(())
+    }
+
+    fn checked_out_refs(&self) -> Result<BTreeSet<Vec<u8>>, Error> {
+        Ok(self
+            .local
+            .worktrees()?
+            .into_iter()
+            .filter_map(|entry| entry.branch)
+            .collect())
+    }
+
+    fn update_rebased_refs(&self, state: &State) -> Result<(), Error> {
+        if state.updates.is_empty() {
+            return Ok(());
+        }
+        let checked_out = self.checked_out_refs()?;
+        let mut edits = Vec::new();
+        for (&old, group) in &state.updates {
+            let new = group
+                .new
+                .ok_or(WorkflowError::Malformed("unresolved rebase ref update"))?;
+            if new == old {
+                continue;
+            }
+            for name in &group.names {
+                if checked_out.contains(name) {
+                    continue;
+                }
+                let observed = self.local.direct_ref(name)?;
+                let (action, expected) = if observed == Some(new) {
+                    (RefAction::Verify, new)
+                } else {
+                    (RefAction::Set(new.into()), old)
+                };
+                edits.push(RefEdit {
+                    name: name.clone(),
+                    action,
+                    expected: RefExpectation::MustEqual(expected.into()),
+                });
+            }
+        }
+        let log = RefLog {
+            committer: self.request.committer.clone(),
+            message: b"rebase (update refs)".to_vec(),
+        };
+        self.repo.edit_refs(&edits, &log, || {
+            failpoint("integration.rebase-before-update-refs")?;
+            Ok(true)
+        })?;
+        failpoint("integration.rebase-after-update-refs")?;
+        Ok(())
+    }
+
     fn finish(&self, state: &State) -> Result<(), Error> {
+        if !state.updates.is_empty() {
+            let head = self.local.head()?;
+            let current = self.local.head_oid(&head)?;
+            if head != state.original_head || current != Some(state.current) {
+                self.local.check_head(&state.head(), Some(state.current))?;
+                if let Head::Branch(name) = &state.original_head {
+                    let branch = self.local.direct_ref(name)?;
+                    // Files refs may already have published the tip while
+                    // the detached HEAD was still being reattached.
+                    if branch != Some(state.original) && branch != Some(state.current) {
+                        return Err(WorkflowError::Conflict(name.clone()).into());
+                    }
+                }
+            }
+            self.update_rebased_refs(state)?;
+        }
         if state.kind == HistoryKind::Rebase && matches!(state.original_head, Head::Branch(_)) {
             let head = self.local.head()?;
             if head != state.original_head || self.local.head_oid(&head)? != Some(state.current) {
@@ -1215,6 +1459,19 @@ impl<'a> History<'a> {
     }
 
     fn abort(&self, state: &State) -> Result<(), Error> {
+        if state.position == state.todo.len() {
+            for (&old, group) in &state.updates {
+                if let Some(new) = group.new.filter(|&new| new != old) {
+                    for name in &group.names {
+                        if self.local.direct_ref(name)? == Some(new) {
+                            return Err(Error::UnsupportedCapability(
+                                "rebase ref publication has started; use --continue",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let head = self.local.head()?;
         let id = self
             .local

@@ -79,6 +79,7 @@ pub(crate) enum Kind {
 pub(crate) struct Meta {
     pub(crate) kind: Kind,
     pub(crate) len: u64,
+    pub(crate) disk_bytes: u64,
     pub(crate) id: FileId,
     /// Modification time, `(seconds, nanoseconds)` since the Unix epoch.
     pub(crate) mtime: (i64, u32),

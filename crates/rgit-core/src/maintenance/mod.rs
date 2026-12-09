@@ -3,6 +3,7 @@ mod clean;
 mod commit_graph;
 mod fsck;
 mod gc;
+pub mod pack_plumbing;
 mod repack;
 
 pub use clean::{CleanMode, CleanOptions};

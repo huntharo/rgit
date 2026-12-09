@@ -66,7 +66,7 @@ pub use lock::{
     LockPublishedUnreachableError, LockPublishedUnsyncedError, ObservedTarget,
     RenameOutcomeUncertainError,
 };
-pub use merge::{HistoryAction, HistoryKind, HistoryOutcome, MergePolicy};
+pub use merge::{HistoryAction, HistoryKind, HistoryOutcome, MergePolicy, RebaseOptions};
 pub use merge_tree::{MergeTree, MergeTreeMessage};
 pub use refs::{
     RefExpectation, RefLog, RefLoggedNotPublishedError, RefPublishedUnreachableError,
