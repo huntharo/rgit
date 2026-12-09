@@ -15,3 +15,4 @@ import RgitSpec.Queries
 import RgitSpec.TreePlumbing
 import RgitSpec.HistorySearch
 import RgitSpec.Ergonomics
+import RgitSpec.InspectionOutput

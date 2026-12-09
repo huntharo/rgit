@@ -15,17 +15,20 @@ use rgit_core::write::{
     LocalRepository, MergePolicy, ObjectFormat, RefFormat, ResetMode, Signature, SwitchTarget,
     Worktree, WorktreeTarget,
 };
-use rgit_core::{BStr, DiffSource, GraphLimits, Repository, UntrackedMode};
+use rgit_core::{BStr, GraphLimits, Repository, UntrackedMode};
 
 mod daily;
+mod diff_cli;
 mod ergonomics_cli;
 mod history_cli;
 mod investigation;
+mod log_graph;
 mod maintenance;
 mod patch_cli;
 mod plumbing_cli;
 mod porcelain_v2;
 mod pretty;
+mod pretty_date;
 mod query_cli;
 mod ref_format;
 mod sparse_cli;
@@ -129,7 +132,7 @@ enum Command {
     /// Export a committed tree as tar or gzip-compressed tar.
     Archive(Box<investigation::ArchiveArgs>),
     /// Show staged or unstaged changes, without invoking external diff drivers.
-    Diff(Box<DiffArgs>),
+    Diff(Box<diff_cli::DiffArgs>),
     /// Find best common ancestors, or test whether one commit is an ancestor.
     MergeBase {
         #[arg(short = 'a', long, conflicts_with = "is_ancestor")]
@@ -268,37 +271,6 @@ struct StatusArgs {
     no_renames: bool,
     #[arg(short = 'u', long, default_value = "normal", num_args = 0..=1, default_missing_value = "all")]
     untracked_files: String,
-}
-
-#[derive(Args)]
-#[group(skip)]
-struct DiffArgs {
-    #[arg(long, alias = "staged")]
-    cached: bool,
-    #[arg(long, conflicts_with = "name_status")]
-    name_only: bool,
-    #[arg(long)]
-    name_status: bool,
-    #[arg(long)]
-    quiet: bool,
-    #[arg(long)]
-    exit_code: bool,
-    #[arg(short = 'z')]
-    nul: bool,
-    #[arg(long, overrides_with = "find_renames")]
-    no_renames: bool,
-    #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
-    find_renames: Option<String>,
-    #[arg(long, conflicts_with_all = ["name_only", "name_status"])]
-    stat: bool,
-    #[arg(long)]
-    no_ext_diff: bool,
-    #[arg(long)]
-    no_textconv: bool,
-    #[arg(num_args = 0..=2)]
-    revisions: Vec<OsString>,
-    #[arg(last = true)]
-    paths: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -486,7 +458,13 @@ fn normalize_args() -> Vec<OsString> {
             match command {
                 None if !text.starts_with('-') => command = Some(text.to_owned()),
                 Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree") => {
-                    if let Some(value) = text
+                    if name == "diff"
+                        && let Some(value) = text
+                            .strip_prefix("-U")
+                            .filter(|value| !value.is_empty() && !value.starts_with('='))
+                    {
+                        arg = format!("--unified={value}").into();
+                    } else if let Some(value) = text
                         .strip_prefix("-M")
                         .filter(|value| !value.is_empty() && !value.starts_with('='))
                     {
@@ -618,8 +596,11 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         out.flush()?;
         return Ok(code);
     }
+    if let Command::Diff(args) = &cli.command {
+        return args.run(&directory, out);
+    }
     let repo = match cli.command {
-        Command::Diff(_) | Command::Status(_) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
+        Command::Status(_) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
             Repository::discover_history(&directory)?
         }
         Command::Workflow(WorkflowCommand::Merge(_))
@@ -923,67 +904,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             })?;
             porcelain_v2::write_status(out, report, version_two, nul)?;
         }
-        Command::Diff(args) => {
-            let DiffArgs {
-                cached,
-                name_only,
-                name_status,
-                quiet,
-                exit_code,
-                nul,
-                revisions,
-                paths,
-                find_renames,
-                no_renames,
-                stat,
-                ..
-            } = *args;
-            let source = match (cached, &revisions[..]) {
-                (false, []) => DiffSource::IndexToWorktree,
-                (true, []) => DiffSource::HeadToIndex,
-                (true, [rev]) => DiffSource::TreeToIndex(os_bytes(rev)?),
-                (false, [rev]) => DiffSource::TreeToWorktree(os_bytes(rev)?),
-                (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
-                _ => return Err("diff --cached accepts at most one revision".into()),
-            };
-            let paths = investigation::paths(&repo, &directory, &paths)?;
-            use rgit_core::log_show::HistoryDiff;
-            let style = if quiet || name_only || name_status {
-                HistoryDiff::None
-            } else if stat {
-                HistoryDiff::Stat
-            } else {
-                HistoryDiff::Patch
-            };
-            let renames = if no_renames {
-                None
-            } else {
-                find_renames.as_deref().map(rename_threshold).transpose()?
-            };
-            let (entries, diff) = repo.diff_with_options(source, &paths, style, renames)?;
-            let different = !entries.is_empty();
-            if !quiet {
-                if name_only || name_status {
-                    for entry in entries {
-                        if name_status {
-                            if let Some(rename) = &entry.rename {
-                                write!(out, "R{:03}", rename.score)?;
-                                out.write_all(&[if nul { 0 } else { b'\t' }])?;
-                                write_quoted_path(out, &rename.from, nul, false)?;
-                            } else {
-                                out.write_all(&[entry.code])?;
-                            }
-                            out.write_all(&[if nul { 0 } else { b'\t' }])?;
-                        }
-                        write_entry_path(out, &entry.path, nul, false)?;
-                    }
-                } else {
-                    pretty::diff(out, &diff)?;
-                }
-            }
-            out.flush()?;
-            return Ok(u8::from((quiet || exit_code) && different));
-        }
+        Command::Diff(_) => unreachable!("diff handles its own discovery"),
         Command::MergeBase {
             all,
             is_ancestor,
@@ -1933,6 +1854,24 @@ mod tests {
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
                 &["rgit", "diff", "--cached", "--name-status", "--", "path"],
+                &[
+                    "rgit",
+                    "diff",
+                    "--no-index",
+                    "--ignore-blank-lines",
+                    "--unified=0",
+                    "a",
+                    "b",
+                ],
+                &[
+                    "rgit",
+                    "log",
+                    "--graph",
+                    "--pretty=%h%n%s",
+                    "--date=iso-strict",
+                    "a...b",
+                ],
+                &["rgit", "show", "--numstat", "--format=%s", "HEAD:dir"],
                 &["rgit", "rev-parse", "--path-format=relative", "--git-dir"],
                 &["rgit", "log", "--grep=topic", "--follow", "--", "path"][..],
                 &["rgit", "rev-list", "--author=Name", "--all"],

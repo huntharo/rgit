@@ -1,6 +1,60 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-DAG-440": {
+      "statement": "Replacing a lane with its parent edges preserves every represented parent.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.InspectionOutput.outgoing_preserves_parent"
+    },
+    "REQ-FS-440": {
+      "statement": "A whitespace problem sets the check-failure bit independently of the difference bit.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.InspectionOutput.check_failure_sets_bit"
+    },
+    "REQ-FS-441": {
+      "statement": "A successful standalone diff returns one exactly when the comparison differs.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.InspectionOutput.standalone_difference_is_one"
+    },
+    "REQ-DAG-441": {
+      "statement": "History lane work is bounded by the number and width of active rows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/src/log_graph.rs::lane_work_scales_with_commits_and_active_width"
+    },
+    "REQ-DAG-442": {
+      "statement": "An octopus walk emits all reachable parents and its initial layout matches C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_diff_ergonomics.rs::octopus_graph_matches_tip_and_retains_all_parent_lanes"
+    },
+    "REQ-OBJ-440": {
+      "statement": "Pretty formats, timezone offsets and object display match C Git across both object formats and reference layouts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_diff_ergonomics.rs::pretty_dates_graph_and_object_output_match_git_across_layouts"
+    },
+    "REQ-IDX-440": {
+      "statement": "Porcelain diff output and whitespace checks match C Git for staged, unstaged and committed endpoints.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_diff_ergonomics.rs::diff_output_and_content_options_match_git_across_layouts"
+    },
+    "REQ-FS-442": {
+      "statement": "Standalone diff compares directories, regular files and raw binary data without repository discovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_diff_ergonomics.rs::standalone_diff_matches_git_outside_a_repository"
+    },
+    "REQ-PATH-440": {
+      "statement": "Standalone diff preserves native non-UTF-8 Unix path and file bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_diff_ergonomics.rs::standalone_diff_preserves_non_utf8_paths_and_patch_bytes"
+    },
     "REQ-WRITE-430": {
       "statement": "Checkout recovery refuses a worktree or index image unrelated to either side of the journal.",
       "tier": "lean_spec",

@@ -1,151 +1,639 @@
-use std::io::Write;
-
-use rgit_core::{
-    ObjectId,
-    log_show::{Commit, CommitDiff, FileStat, HistoryEntry, Person, ShowObject, split_message},
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    io::{self, IsTerminal, Write},
 };
 
-use crate::{Result, write_entry_path, write_quoted_path};
+use clap::{Args, ValueEnum};
+use rgit_core::{
+    ObjectId, Repository,
+    log_show::{
+        Abbreviations, Commit, CommitDiff, Decorate, FileStat, HistoryEntry, Person, ShowObject,
+        split_message,
+    },
+};
 
-pub enum Format<'a> {
-    Oneline { abbreviate: bool },
+use crate::{Result, log_graph::Graph, pretty_date::Date, write_entry_path, write_quoted_path};
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct PrettyArgs {
+    #[arg(long, conflicts_with = "format")]
+    oneline: bool,
+    #[arg(long, visible_alias = "pretty", num_args = 0..=1, require_equals = true, default_missing_value = "medium")]
+    format: Option<String>,
+    #[arg(long)]
+    date: Option<String>,
+    #[arg(long)]
+    pub(crate) abbrev: Option<usize>,
+    #[arg(long)]
+    no_abbrev_commit: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "always", require_equals = true, default_value = "auto")]
+    color: Color,
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum Color {
+    Never,
+    Auto,
+    Always,
+}
+
+#[derive(Clone, Copy)]
+enum Layout<'a> {
+    Oneline,
     Short,
     Medium,
     Full,
+    Fuller,
     Raw,
-    Template { text: &'a [u8], separator: bool },
+    Reference,
+    Template { text: &'a [u8], terminator: bool },
 }
 
-impl<'a> Format<'a> {
-    pub fn new(oneline: bool, value: Option<&'a str>) -> Result<Self> {
-        Ok(match value {
-            None if oneline => Self::Oneline { abbreviate: true },
-            None | Some("medium") => Self::Medium,
-            Some("oneline") => Self::Oneline { abbreviate: false },
-            Some("short") => Self::Short,
-            Some("full") => Self::Full,
-            Some("raw") => Self::Raw,
+pub(crate) struct Format<'a> {
+    layout: Layout<'a>,
+    date: Date<'a>,
+    date_selected: bool,
+    abbreviate_header: bool,
+    abbreviation: Option<usize>,
+    color: Color,
+    terminal: bool,
+    repo: &'a Repository,
+    short_ids: RefCell<HashMap<ObjectId, String>>,
+    abbreviation_view: RefCell<Option<Abbreviations>>,
+}
+
+impl PrettyArgs {
+    pub(crate) fn format<'a>(&'a self, repo: &'a Repository) -> Result<Format<'a>> {
+        let layout = match self.format.as_deref() {
+            None if self.oneline => Layout::Oneline,
+            None | Some("medium") => Layout::Medium,
+            Some("oneline") => Layout::Oneline,
+            Some("short") => Layout::Short,
+            Some("full") => Layout::Full,
+            Some("fuller") => Layout::Fuller,
+            Some("raw") => Layout::Raw,
+            Some("reference") => Layout::Reference,
             Some(value) => {
-                let (value, separator) = value.strip_prefix("format:").map_or_else(
-                    || (value.strip_prefix("tformat:").unwrap_or(value), false),
-                    |value| (value, true),
-                );
-                if !value.contains('%') && !separator {
-                    return Err("unrecognized log format".into());
-                }
-                Self::Template {
-                    text: value.as_bytes(),
-                    separator,
+                let (text, terminator) = if let Some(value) = value.strip_prefix("format:") {
+                    (value, false)
+                } else if let Some(value) = value.strip_prefix("tformat:") {
+                    (value, true)
+                } else if value.contains('%') || value.is_empty() {
+                    (value, !value.is_empty())
+                } else {
+                    return Err(format!("unrecognized log format '{value}'").into());
+                };
+                Layout::Template {
+                    text: text.as_bytes(),
+                    terminator,
                 }
             }
+        };
+        Ok(Format {
+            layout,
+            date: Date::parse(self.date.as_deref())?,
+            date_selected: self.date.is_some(),
+            abbreviate_header: self.oneline && !self.no_abbrev_commit,
+            abbreviation: self.abbrev,
+            color: self.color,
+            terminal: io::stdout().is_terminal(),
+            repo,
+            short_ids: RefCell::new(HashMap::new()),
+            abbreviation_view: RefCell::new(None),
         })
+    }
+}
+
+impl Format<'_> {
+    pub(crate) fn decorations(&self, requested: Decorate) -> Decorate {
+        // Explicit %d and %D work even when the automatic header decorations are off.
+        if requested == Decorate::No
+            && let Layout::Template { text, .. } = self.layout
+            && text.windows(2).any(|pair| matches!(pair, b"%d" | b"%D"))
+        {
+            Decorate::Short
+        } else {
+            requested
+        }
+    }
+
+    fn short(&self, id: ObjectId) -> Result<String> {
+        let mut known = self.short_ids.borrow_mut();
+        if let Some(short) = known.get(&id) {
+            return Ok(short.clone());
+        }
+        let mut view = self.abbreviation_view.borrow_mut();
+        if view.is_none() {
+            *view = Some(self.repo.abbreviations(self.abbreviation)?);
+        }
+        let short = view
+            .as_mut()
+            .ok_or("missing abbreviation view")?
+            .abbreviate(id)?;
+        known.insert(id, short.clone());
+        Ok(short)
     }
 
     fn separates(&self) -> bool {
         matches!(
-            self,
-            Self::Short
-                | Self::Medium
-                | Self::Full
-                | Self::Raw
-                | Self::Template {
-                    separator: true,
-                    ..
-                }
+            self.layout,
+            Layout::Short | Layout::Medium | Layout::Full | Layout::Fuller | Layout::Raw
         )
+    }
+
+    fn color_enabled(&self, mode: &[u8]) -> bool {
+        self.color != Color::Never
+            && (mode == b"always" || self.color == Color::Always || self.terminal)
     }
 }
 
-pub fn history(
+#[derive(Clone, Copy, Default)]
+pub(crate) enum StatFormat {
+    #[default]
+    Full,
+    Numstat,
+    Short,
+}
+
+pub(crate) fn history(
     out: &mut impl Write,
     entries: &[HistoryEntry],
     format: &Format<'_>,
     graph: bool,
+    stats: StatFormat,
 ) -> Result<()> {
-    let mut lanes = Vec::<ObjectId>::new();
+    let mut lanes = Graph::default();
     for (index, entry) in entries.iter().enumerate() {
         if index != 0 && format.separates() {
             if graph {
-                for _ in &lanes {
-                    out.write_all(b"| ")?;
-                }
+                out.write_all(&lanes.padding())?;
             }
             out.write_all(b"\n")?;
         }
-        if !graph {
-            metadata(out, entry, format)?;
-            append_diff(out, entry, format)?;
-            continue;
-        }
-        let position = lanes
-            .iter()
-            .position(|id| *id == entry.id)
-            .unwrap_or_else(|| {
-                lanes.push(entry.id);
-                lanes.len() - 1
-            });
-        let old_width = lanes.len();
-        let converges = entry
-            .display_parents
-            .iter()
-            .any(|parent| lanes.contains(parent));
-        lanes.remove(position);
-        for (offset, &parent) in entry.display_parents.iter().enumerate() {
-            if !lanes.contains(&parent) {
-                lanes.insert((position + offset).min(lanes.len()), parent);
-            }
-        }
-        let width = old_width.max(lanes.len());
-        let expands = entry.display_parents.len() > 1 && lanes.len() > old_width;
         let mut message = Vec::new();
         metadata(&mut message, entry, format)?;
-        append_diff(&mut message, entry, format)?;
-        for (line, text) in message.split_inclusive(|&byte| byte == b'\n').enumerate() {
-            for slot in 0..width {
-                out.write_all(if line == 0 && slot == position {
-                    b"* "
-                } else if slot < if line == 0 { old_width } else { lanes.len() } {
-                    b"| "
-                } else {
-                    b"  "
-                })?;
+        let separated_template = matches!(
+            format.layout,
+            Layout::Template {
+                terminator: false,
+                ..
             }
-            out.write_all(text)?;
-            if expands && line == 0 {
-                for slot in 0..width {
-                    out.write_all(if slot == position {
-                        b"|\\"
-                    } else if slot < old_width {
-                        b"| "
-                    } else {
-                        b"  "
-                    })?;
-                }
+        );
+        append_diff(&mut message, entry, format, stats)?;
+        if !graph {
+            out.write_all(&message)?;
+            if separated_template && index + 1 < entries.len() {
+                out.write_all(b"\n")?;
+            }
+            continue;
+        }
+        let row = lanes.advance(entry.id, &entry.display_parents);
+        if let Some(shift) = &row.shift {
+            out.write_all(shift)?;
+            out.write_all(b"\n")?;
+        }
+        let mut transitions = row.split.iter().chain(row.collapse.iter());
+        out.write_all(&row.commit)?;
+        let mut lines = message.split_inclusive(|&byte| byte == b'\n');
+        let first = lines.next().unwrap_or_default();
+        out.write_all(first)?;
+        if !first.ends_with(b"\n")
+            && (!separated_template
+                || index + 1 < entries.len()
+                || row.split.is_some()
+                || row.collapse.is_some())
+        {
+            out.write_all(b"\n")?;
+        }
+        for line in lines {
+            out.write_all(transitions.next().unwrap_or(&row.padding))?;
+            out.write_all(line)?;
+            if !line.ends_with(b"\n") && index + 1 < entries.len() {
                 out.write_all(b"\n")?;
             }
         }
-        if converges && lanes.len() < old_width && old_width >= 2 {
-            for slot in 0..old_width {
-                out.write_all(if slot == position.saturating_sub(1) {
-                    b"|/"
-                } else if slot >= lanes.len() {
-                    b"  "
-                } else {
-                    b"| "
-                })?;
-            }
+        for transition in transitions {
+            out.write_all(transition)?;
             out.write_all(b"\n")?;
         }
     }
     Ok(())
 }
 
-pub fn objects(out: &mut impl Write, objects: &[ShowObject], format: &Format<'_>) -> Result<()> {
+fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
+    let commit = Commit::parse(&entry.data, entry.id.kind())?;
+    let subject = subject(commit.message);
+    match format.layout {
+        Layout::Oneline => {
+            if format.abbreviate_header {
+                out.write_all(entry.abbreviation.as_bytes())?;
+            } else {
+                write!(out, "{}", entry.id)?;
+            }
+            decorate(out, entry, true)?;
+            out.write_all(b" ")?;
+            out.write_all(&subject)?;
+            out.write_all(b"\n")?;
+        }
+        Layout::Reference => {
+            let date = if format.date_selected {
+                format.date
+            } else {
+                Date::Short
+            };
+            write!(out, "{} (", entry.abbreviation)?;
+            out.write_all(&subject)?;
+            writeln!(out, ", {})", date.render(&commit.author))?;
+        }
+        Layout::Template { text, terminator } => {
+            template(out, text, entry, &commit, &subject, format)?;
+            if terminator {
+                out.write_all(b"\n")?;
+            }
+        }
+        other => {
+            write!(out, "commit {}", entry.id)?;
+            decorate(out, entry, true)?;
+            out.write_all(b"\n")?;
+            if matches!(other, Layout::Raw) {
+                out.write_all(split_message(&entry.data)?.0)?;
+            } else {
+                let parents = if !entry.display_parents.is_empty() {
+                    &entry.display_parents
+                } else {
+                    &commit.parents
+                };
+                if parents.len() > 1 {
+                    out.write_all(b"Merge:")?;
+                    for &parent in parents {
+                        write!(out, " {}", format.short(parent)?)?;
+                    }
+                    out.write_all(b"\n")?;
+                }
+                match other {
+                    Layout::Fuller => {
+                        person(out, b"Author:     ", &commit.author)?;
+                        writeln!(out, "AuthorDate: {}", format.date.render(&commit.author))?;
+                        person(out, b"Commit:     ", &commit.committer)?;
+                        writeln!(out, "CommitDate: {}", format.date.render(&commit.committer))?;
+                    }
+                    _ => {
+                        person(out, b"Author: ", &commit.author)?;
+                        if matches!(other, Layout::Full) {
+                            person(out, b"Commit: ", &commit.committer)?;
+                        } else if matches!(other, Layout::Medium) {
+                            writeln!(out, "Date:   {}", format.date.render(&commit.author))?;
+                        }
+                    }
+                }
+            }
+            let message = if matches!(other, Layout::Short) {
+                subject.as_slice()
+            } else {
+                commit.message.trim_ascii_end()
+            };
+            let mut lines = message
+                .split(|&byte| byte == b'\n')
+                .skip_while(|line| line.trim_ascii().is_empty())
+                .peekable();
+            if lines.peek().is_some() {
+                out.write_all(b"\n")?;
+                for line in lines {
+                    out.write_all(b"    ")?;
+                    out.write_all(line)?;
+                    out.write_all(b"\n")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn template(
+    out: &mut impl Write,
+    mut text: &[u8],
+    entry: &HistoryEntry,
+    commit: &Commit<'_>,
+    subject: &[u8],
+    format: &Format<'_>,
+) -> Result<()> {
+    let mut automatic = false;
+    while let Some(position) = text.iter().position(|&byte| byte == b'%') {
+        out.write_all(&text[..position])?;
+        let token = &text[position + 1..];
+        let length = match token {
+            [token @ (b'H' | b'h'), ..] => {
+                if automatic {
+                    out.write_all(b"\x1b[33m")?;
+                }
+                if *token == b'H' {
+                    write!(out, "{}", entry.id)?;
+                } else {
+                    out.write_all(entry.abbreviation.as_bytes())?;
+                }
+                if automatic {
+                    out.write_all(b"\x1b[m")?;
+                }
+                1
+            }
+            [b'T', ..] => {
+                write!(out, "{}", commit.tree)?;
+                1
+            }
+            [b't', ..] => {
+                write!(out, "{}", format.short(commit.tree)?)?;
+                1
+            }
+            [token @ (b'P' | b'p'), ..] => {
+                for (index, &parent) in commit.parents.iter().enumerate() {
+                    if index > 0 {
+                        out.write_all(b" ")?;
+                    }
+                    if *token == b'p' {
+                        write!(out, "{}", format.short(parent)?)?;
+                    } else {
+                        write!(out, "{parent}")?;
+                    }
+                }
+                1
+            }
+            [token @ (b'd' | b'D'), ..] => {
+                if automatic {
+                    decorate_colored(out, entry, *token == b'd')?;
+                } else {
+                    decorate(out, entry, *token == b'd')?;
+                }
+                1
+            }
+            [b'S', ..] => {
+                out.write_all(&entry.source)?;
+                1
+            }
+            [b's', ..] => {
+                out.write_all(subject)?;
+                1
+            }
+            [b'f', ..] => {
+                out.write_all(&sanitized_subject(subject))?;
+                1
+            }
+            [b'b', ..] => {
+                out.write_all(body(commit.message))?;
+                1
+            }
+            [b'B', ..] => {
+                out.write_all(commit.message)?;
+                1
+            }
+            [
+                identity @ (b'a' | b'c'),
+                field @ (b'n' | b'e' | b't' | b'd' | b'i' | b'I' | b'D' | b'r'),
+                ..,
+            ] => {
+                let person = if *identity == b'a' {
+                    &commit.author
+                } else {
+                    &commit.committer
+                };
+                match field {
+                    b'n' => out.write_all(person.name)?,
+                    b'e' => out.write_all(person.email)?,
+                    mode => {
+                        let date = match mode {
+                            b't' => Date::Unix,
+                            b'i' => Date::Iso,
+                            b'I' => Date::Strict,
+                            b'D' => Date::Rfc,
+                            b'r' => Date::Relative,
+                            _ => format.date,
+                        };
+                        out.write_all(date.render(person).as_bytes())?;
+                    }
+                }
+                2
+            }
+            [b'C', rest @ ..] => {
+                if let Some(spec) = rest.strip_prefix(b"(")
+                    && let Some(end) = spec.iter().position(|&byte| byte == b')')
+                {
+                    automatic = &spec[..end] == b"auto" && format.color_enabled(b"auto");
+                    color(out, &spec[..end], format)?;
+                    end + 3
+                } else if let Some(name) = [b"red".as_slice(), b"green", b"blue", b"reset"]
+                    .into_iter()
+                    .find(|name| rest.starts_with(name))
+                {
+                    automatic = false;
+                    color(out, name, format)?;
+                    name.len() + 1
+                } else {
+                    out.write_all(b"%")?;
+                    0
+                }
+            }
+            [b'x', high, low, ..] if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                let nibble = |byte: u8| {
+                    if byte.is_ascii_digit() {
+                        byte - b'0'
+                    } else {
+                        byte.to_ascii_lowercase() - b'a' + 10
+                    }
+                };
+                out.write_all(&[nibble(*high) * 16 + nibble(*low)])?;
+                3
+            }
+            [b'%', ..] => {
+                out.write_all(b"%")?;
+                1
+            }
+            [b'n', ..] => {
+                out.write_all(b"\n")?;
+                1
+            }
+            _ => {
+                out.write_all(b"%")?;
+                0
+            }
+        };
+        text = &token[length..];
+    }
+    out.write_all(text)?;
+    Ok(())
+}
+
+fn body(mut message: &[u8]) -> &[u8] {
+    let mut in_subject = false;
+    while !message.is_empty() {
+        let end = message
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .unwrap_or(message.len());
+        let blank = message[..end].trim_ascii().is_empty();
+        if blank && in_subject {
+            break;
+        }
+        in_subject |= !blank;
+        message = message.get(end + 1..).unwrap_or_default();
+    }
+    while let Some(end) = message.iter().position(|&byte| byte == b'\n') {
+        if !message[..end].trim_ascii().is_empty() {
+            break;
+        }
+        message = &message[end + 1..];
+    }
+    message
+}
+
+fn sanitized_subject(subject: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut separator = false;
+    for &byte in subject {
+        if byte.is_ascii_alphanumeric() || b"._".contains(&byte) {
+            if separator && !result.is_empty() && !result.ends_with(b"-") {
+                result.push(b'-');
+            }
+            if byte != b'.' || !result.ends_with(b".") {
+                result.push(byte);
+            }
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    while result.last() == Some(&b'.') {
+        result.pop();
+    }
+    if result.last() == Some(&b'-') {
+        result.pop();
+    }
+    result
+}
+
+fn color(out: &mut impl Write, specification: &[u8], format: &Format<'_>) -> Result<()> {
+    if specification == b"auto" {
+        return Ok(());
+    }
+    let (mode, specification) = specification
+        .iter()
+        .position(|&byte| byte == b',')
+        .map_or((&[][..], specification), |comma| {
+            (&specification[..comma], &specification[comma + 1..])
+        });
+    if !format.color_enabled(mode) {
+        return Ok(());
+    }
+    let colors = [
+        b"black".as_slice(),
+        b"red",
+        b"green",
+        b"yellow",
+        b"blue",
+        b"magenta",
+        b"cyan",
+        b"white",
+    ];
+    let mut codes = Vec::new();
+    let mut background = false;
+    for word in specification
+        .split(|&byte| byte == b' ')
+        .filter(|word| !word.is_empty())
+    {
+        let code = match word {
+            b"reset" => 0,
+            b"bold" => 1,
+            b"dim" => 2,
+            b"italic" => 3,
+            b"ul" => 4,
+            b"blink" => 5,
+            b"reverse" => 7,
+            b"strike" => 9,
+            b"normal" => continue,
+            _ => {
+                let (name, base) = word
+                    .strip_prefix(b"bright")
+                    .map_or((word, 30), |name| (name, 90));
+                let Some(index) = colors.iter().position(|&color| color == name) else {
+                    return Err("unsupported pretty color".into());
+                };
+                let code = base + index + 10 * usize::from(background);
+                background = true;
+                code
+            }
+        };
+        codes.push(code.to_string());
+    }
+    if codes == ["0"] {
+        out.write_all(b"\x1b[m")?;
+    } else if !codes.is_empty() {
+        write!(out, "\x1b[{}m", codes.join(";"))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn date(person: &Person<'_>, iso: bool) -> String {
+    if iso { Date::Iso } else { Date::Default }.render(person)
+}
+
+fn append_diff(
+    out: &mut Vec<u8>,
+    entry: &HistoryEntry,
+    format: &Format<'_>,
+    stats: StatFormat,
+) -> Result<()> {
+    let changes = &entry.diff;
+    if changes.patch.is_empty() && changes.stats.is_empty() && entry.files.is_empty() {
+        return Ok(());
+    }
+    if !out.is_empty() && !matches!(format.layout, Layout::Oneline) {
+        out.write_all(b"\n")?;
+        if !out[..out.len() - 1].ends_with(b"\n") && !changes.patch.is_empty() {
+            out.write_all(b"\n")?;
+        }
+    }
+    for change in &entry.files {
+        if entry.name_status {
+            out.write_all(&[change.status])?;
+            if let Some(before) = &change.before {
+                write!(out, "{:03}\t", change.score)?;
+                write_quoted_path(out, before, false, false)?;
+            }
+            out.write_all(b"\t")?;
+        }
+        write_entry_path(out, &change.path, false, false)?;
+    }
+    match stats {
+        StatFormat::Full => diff(out, changes),
+        StatFormat::Short => shortstat(out, &changes.stats),
+        StatFormat::Numstat => {
+            for row in &changes.stats {
+                numstat_counts(out, row)?;
+                write_entry_path(out, &row.path, false, false)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn numstat_counts(out: &mut impl Write, row: &FileStat) -> Result<()> {
+    if row.binary_sizes.is_some() {
+        out.write_all(b"-\t-\t")?;
+    } else {
+        write!(out, "{}\t{}\t", row.insertions, row.deletions)?;
+    }
+    Ok(())
+}
+pub fn objects(
+    out: &mut impl Write,
+    objects: &[ShowObject],
+    format: &Format<'_>,
+    stats: StatFormat,
+) -> Result<()> {
     for object in objects {
         match object {
             ShowObject::Commit(entry) => {
-                metadata(out, entry, format)?;
-                append_diff(out, entry, format)?;
+                history(out, std::slice::from_ref(entry), format, false, stats)?;
             }
             ShowObject::Blob(bytes) => out.write_all(bytes)?,
             ShowObject::Tree { revision, entries } => {
@@ -180,7 +668,7 @@ pub fn objects(out: &mut impl Write, objects: &[ShowObject], format: &Format<'_>
                 )?;
                 if let Some(tagger) = tagger {
                     person(out, b"Tagger: ", &tagger)?;
-                    writeln!(out, "Date:   {}", date(&tagger, false))?;
+                    writeln!(out, "Date:   {}", format.date.render(&tagger))?;
                 }
                 if !message.is_empty() {
                     out.write_all(b"\n")?;
@@ -196,74 +684,43 @@ pub fn objects(out: &mut impl Write, objects: &[ShowObject], format: &Format<'_>
     Ok(())
 }
 
-fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
-    let commit = Commit::parse(&entry.data, entry.id.kind())?;
-    let subject = subject(commit.message);
-    match format {
-        Format::Oneline { abbreviate } => {
-            if *abbreviate {
-                write!(out, "{}", entry.abbreviation)?;
-            } else {
-                write!(out, "{}", entry.id)?;
-            }
-            decorate(out, entry, true)?;
-            if !subject.is_empty() {
-                out.write_all(b" ")?;
-                out.write_all(&subject)?;
-            }
-            out.write_all(b"\n")?;
-        }
-        Format::Template { text, separator } => {
-            template(out, text, entry, &commit, &subject)?;
-            if !separator {
-                out.write_all(b"\n")?;
-            }
-        }
-        other => {
-            write!(out, "commit {}", entry.id)?;
-            decorate(out, entry, true)?;
-            writeln!(out)?;
-            if matches!(other, Format::Raw) {
-                out.write_all(split_message(&entry.data)?.0)?;
-            } else {
-                if commit.parents.len() > 1 {
-                    out.write_all(b"Merge:")?;
-                    for parent in &commit.parents {
-                        write!(out, " {}", &parent.to_string()[..7])?;
-                    }
-                    out.write_all(b"\n")?;
-                }
-                person(out, b"Author: ", &commit.author)?;
-                if matches!(other, Format::Full) {
-                    person(out, b"Commit: ", &commit.committer)?;
-                } else if matches!(other, Format::Medium) {
-                    writeln!(out, "Date:   {}", date(&commit.author, false))?;
-                }
-            }
-            if !commit.message.trim_ascii().is_empty() {
-                out.write_all(b"\n")?;
-                let message = if matches!(other, Format::Short) {
-                    subject.as_slice()
-                } else {
-                    commit.message.trim_ascii_end()
-                };
-                for line in message.split(|&byte| byte == b'\n') {
-                    out.write_all(b"    ")?;
-                    out.write_all(line)?;
-                    out.write_all(b"\n")?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn person(out: &mut impl Write, label: &[u8], person: &Person<'_>) -> Result<()> {
     out.write_all(&[label, person.name, b" <", person.email, b">\n"].concat())?;
     Ok(())
 }
 
 pub(crate) use rgit_core::log_show::commit_subject as subject;
+
+fn decorate_colored(out: &mut impl Write, entry: &HistoryEntry, wrapped: bool) -> Result<()> {
+    if entry.decorations.is_empty() {
+        return Ok(());
+    }
+    if wrapped {
+        out.write_all(b"\x1b[33m (\x1b[m")?;
+    }
+    for (index, name) in entry.decorations.iter().enumerate() {
+        if index != 0 {
+            out.write_all(b"\x1b[33m, \x1b[m")?;
+        }
+        if let Some(branch) = name.strip_prefix(b"HEAD -> ") {
+            out.write_all(b"\x1b[1;36mHEAD\x1b[m\x1b[33m -> \x1b[m\x1b[1;32m")?;
+            out.write_all(branch)?;
+        } else if name == b"HEAD" {
+            out.write_all(b"\x1b[1;36mHEAD")?;
+        } else if let Some(tag) = name.strip_prefix(b"tag: ") {
+            out.write_all(b"\x1b[1;33mtag: \x1b[m\x1b[1;33m")?;
+            out.write_all(tag)?;
+        } else {
+            out.write_all(b"\x1b[1;32m")?;
+            out.write_all(name)?;
+        }
+        out.write_all(b"\x1b[m")?;
+    }
+    if wrapped {
+        out.write_all(b"\x1b[33m)\x1b[m")?;
+    }
+    Ok(())
+}
 
 fn decorate(out: &mut impl Write, entry: &HistoryEntry, wrapped: bool) -> Result<()> {
     if !entry.decorations.is_empty() {
@@ -281,142 +738,6 @@ fn decorate(out: &mut impl Write, entry: &HistoryEntry, wrapped: bool) -> Result
         }
     }
     Ok(())
-}
-
-fn template(
-    out: &mut impl Write,
-    mut text: &[u8],
-    entry: &HistoryEntry,
-    commit: &Commit<'_>,
-    subject: &[u8],
-) -> Result<()> {
-    while let Some(position) = text.iter().position(|&byte| byte == b'%') {
-        out.write_all(&text[..position])?;
-        let token = &text[position + 1..];
-        let length = match token {
-            [b'H', ..] => {
-                write!(out, "{}", entry.id)?;
-                1
-            }
-            [b'h', ..] => {
-                out.write_all(entry.abbreviation.as_bytes())?;
-                1
-            }
-            [token @ (b'd' | b'D'), ..] => {
-                decorate(out, entry, *token == b'd')?;
-                1
-            }
-            [b's', ..] => {
-                out.write_all(subject)?;
-                1
-            }
-            [b'a', b'n', ..] => {
-                out.write_all(commit.author.name)?;
-                2
-            }
-            [b'a', b'e', ..] => {
-                out.write_all(commit.author.email)?;
-                2
-            }
-            [b'a', b't', ..] => {
-                write!(out, "{}", commit.author.seconds)?;
-                2
-            }
-            [b'a', b'i', ..] => {
-                write!(out, "{}", date(&commit.author, true))?;
-                2
-            }
-            [b'P', ..] => {
-                for (index, parent) in commit.parents.iter().enumerate() {
-                    if index > 0 {
-                        out.write_all(b" ")?;
-                    }
-                    write!(out, "{parent}")?;
-                }
-                1
-            }
-            [b'B', ..] => {
-                out.write_all(commit.message)?;
-                1
-            }
-            [b'%', ..] => {
-                out.write_all(b"%")?;
-                1
-            }
-            [b'n', ..] => {
-                out.write_all(b"\n")?;
-                1
-            }
-            _ => {
-                out.write_all(b"%")?;
-                0
-            }
-        };
-        text = &token[length..];
-    }
-    out.write_all(text)?;
-    Ok(())
-}
-
-pub(crate) fn date(person: &Person<'_>, iso: bool) -> String {
-    let zone = person.zone.as_bytes();
-    let offset = person.zone[1..].parse::<i64>().unwrap_or_default();
-    let offset = (offset / 100 * 60 + offset % 100) * if zone[0] == b'-' { -60 } else { 60 };
-    let stamp = person.seconds.saturating_add(offset);
-    let days = stamp.div_euclid(86400);
-    let clock = stamp.rem_euclid(86400);
-    let clock = format!(
-        "{:02}:{:02}:{:02}",
-        clock / 3600,
-        clock % 3600 / 60,
-        clock % 60
-    );
-    let (year, month, day) = civil_date(days);
-    if iso {
-        format!("{year:04}-{month:02}-{day:02} {clock} {}", person.zone)
-    } else {
-        let weekday =
-            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][(days + 4).rem_euclid(7) as usize];
-        let month = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ][(month - 1) as usize];
-        format!("{weekday} {month} {day} {clock} {year} {}", person.zone)
-    }
-}
-
-// Gregorian civil date, using a 400-year cycle starting in March.
-fn civil_date(days: i64) -> (i64, i64, i64) {
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let within = days.rem_euclid(146_097);
-    let year = (within - within / 1460 + within / 36524 - within / 146096) / 365;
-    let ordinal = within - (365 * year + year / 4 - year / 100);
-    let march_month = (5 * ordinal + 2) / 153;
-    let day = ordinal - (153 * march_month + 2) / 5 + 1;
-    let month = (march_month + 2) % 12 + 1;
-    (year + era * 400 + i64::from(month < 3), month, day)
-}
-
-fn append_diff(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
-    let changes = &entry.diff;
-    let patch = !changes.patch.is_empty();
-    let stat = !changes.stats.is_empty();
-    if (patch || stat || !entry.files.is_empty()) && !matches!(format, Format::Oneline { .. }) {
-        out.write_all(b"\n")?;
-    }
-    for change in &entry.files {
-        if entry.name_status {
-            out.write_all(&[change.status])?;
-            if let Some(before) = &change.before {
-                write!(out, "{:03}", change.score)?;
-                out.write_all(b"\t")?;
-                write_quoted_path(out, before, false, false)?;
-            }
-            out.write_all(b"\t")?;
-        }
-        write_entry_path(out, &change.path, false, false)?;
-    }
-    diff(out, changes)
 }
 
 pub fn diff(out: &mut impl Write, changes: &CommitDiff) -> Result<()> {
@@ -470,9 +791,16 @@ pub fn diff(out: &mut impl Write, changes: &CommitDiff) -> Result<()> {
             out.write_all(b"\n")?;
         }
     }
-    let total = |key: fn(&FileStat) -> usize| changes.stats.iter().map(key).sum::<usize>();
+    shortstat(out, &changes.stats)
+}
+
+pub(crate) fn shortstat(out: &mut impl Write, stats: &[FileStat]) -> Result<()> {
+    if stats.is_empty() {
+        return Ok(());
+    }
+    let total = |key: fn(&FileStat) -> usize| stats.iter().map(key).sum::<usize>();
     let (files, added, deleted) = (
-        changes.stats.len(),
+        stats.len(),
         total(|row| row.insertions),
         total(|row| row.deletions),
     );

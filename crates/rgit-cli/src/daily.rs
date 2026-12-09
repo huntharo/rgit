@@ -39,10 +39,8 @@ pub struct Log {
     walk: WalkArgs,
     #[command(flatten)]
     filters: FilterArgs,
-    #[arg(long, conflicts_with = "format")]
-    oneline: bool,
-    #[arg(long)]
-    format: Option<String>,
+    #[command(flatten)]
+    pretty: pretty::PrettyArgs,
     #[arg(long, group = "log_diff")]
     stat: bool,
     #[arg(short = 'p', long, group = "log_diff")]
@@ -70,13 +68,19 @@ pub struct Log {
 
 #[derive(Args)]
 pub struct Show {
-    #[arg(long, conflicts_with = "format")]
-    oneline: bool,
-    #[arg(long)]
-    format: Option<String>,
-    #[arg(long, conflicts_with = "no_patch")]
+    #[command(flatten)]
+    pretty: pretty::PrettyArgs,
+    #[arg(long, group = "show_diff")]
     stat: bool,
-    #[arg(short = 's', long)]
+    #[arg(long, group = "show_diff")]
+    numstat: bool,
+    #[arg(long, group = "show_diff")]
+    shortstat: bool,
+    #[arg(long, group = "show_diff")]
+    name_only: bool,
+    #[arg(long, group = "show_diff")]
+    name_status: bool,
+    #[arg(short = 's', long, group = "show_diff")]
     no_patch: bool,
     #[arg(default_value = "HEAD")]
     revision: OsString,
@@ -246,7 +250,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
     match command {
         Command::History(HistoryCommand::Log(args)) => {
             let repo = Repository::discover_history(directory)?;
-            let format = pretty::Format::new(args.oneline, args.format.as_deref())?;
+            let format = args.pretty.format(&repo)?;
             let paths = if args.paths.is_empty() {
                 Vec::new()
             } else {
@@ -263,16 +267,13 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             } else {
                 HistoryDiff::None
             };
-            let template_decorations = args
-                .format
-                .as_deref()
-                .is_some_and(|s| s.contains("%d") || s.contains("%D"));
-            let decorate = match args.decorate.as_deref().filter(|_| !args.no_decorate) {
-                Some("full") => Decorate::Full,
-                Some("short") => Decorate::Short,
-                _ if template_decorations => Decorate::Short,
-                _ => Decorate::No,
-            };
+            let decorate = format.decorations(
+                match args.decorate.as_deref().filter(|_| !args.no_decorate) {
+                    Some("full") => Decorate::Full,
+                    Some("short") => Decorate::Short,
+                    _ => Decorate::No,
+                },
+            );
             let revisions = args
                 .revisions
                 .iter()
@@ -295,17 +296,28 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                     pickaxe_all: args.pickaxe_all,
                     follow: args.follow,
                     decorate,
+                    abbreviation: args.pretty.abbrev,
                 },
             )?;
             let mut output = Vec::new();
-            pretty::history(&mut output, &history, &format, args.graph)?;
+            pretty::history(
+                &mut output,
+                &history,
+                &format,
+                args.graph,
+                pretty::StatFormat::Full,
+            )?;
             out.write_all(&output)?;
         }
         Command::Daily(DailyCommand::Show(args)) => {
             let repo = Repository::discover_history(directory)?;
-            let format = pretty::Format::new(args.oneline, args.format.as_deref())?;
-            let diff = if args.stat {
+            let format = args.pretty.format(&repo)?;
+            let diff = if args.stat || args.shortstat || args.numstat {
                 HistoryDiff::Stat
+            } else if args.name_only {
+                HistoryDiff::NameOnly
+            } else if args.name_status {
+                HistoryDiff::NameStatus
             } else if args.no_patch {
                 HistoryDiff::None
             } else {
@@ -314,8 +326,20 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             let mut output = Vec::new();
             pretty::objects(
                 &mut output,
-                &repo.show_object(os_bytes(&args.revision)?, diff)?,
+                &repo.show_object_formatted(
+                    os_bytes(&args.revision)?,
+                    diff,
+                    format.decorations(Decorate::No),
+                    args.pretty.abbrev,
+                )?,
                 &format,
+                if args.numstat {
+                    pretty::StatFormat::Numstat
+                } else if args.shortstat {
+                    pretty::StatFormat::Short
+                } else {
+                    pretty::StatFormat::Full
+                },
             )?;
             out.write_all(&output)?;
         }
