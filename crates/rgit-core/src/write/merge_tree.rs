@@ -452,7 +452,7 @@ impl MergePlan {
             (Some(_), Some(_), None) => modify_delete(path, theirs, ours),
             (None, Some(_), Some(_)) => message(
                 path,
-                "CONFLICT (add/add)",
+                "CONFLICT (contents)",
                 &[b"CONFLICT (add/add): Merge conflict in ", path],
             ),
             _ => message(

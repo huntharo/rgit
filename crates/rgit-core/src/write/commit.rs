@@ -335,6 +335,12 @@ impl Repository {
         squash: bool,
         body: &[u8],
     ) -> Result<Vec<u8>, Error> {
+        let raw: &[u8] = target.as_ref();
+        if !squash && (raw.starts_with(b"amend:") || raw.starts_with(b"reword:")) {
+            return Err(Error::UnsupportedCapability(
+                "amend: and reword: fixup modes",
+            ));
+        }
         let id = self.commit_id(target)?;
         let (_, raw) = self
             .inner

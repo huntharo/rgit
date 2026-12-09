@@ -58,7 +58,7 @@ pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
 pub use checkout::{CheckoutStage, SwitchTarget};
 pub use commit::{AmendRequest, CommitOutcome, CommitRequest, Signature};
 pub use index::{AddOptions, AddOutcome, AddRefusal};
-pub use index_plumbing::{IndexEdit, ReadTreeMode, UpdateIndexOptions};
+pub use index_plumbing::{IndexEdit, ReadTreeMode, RefreshIssue, UpdateIndexOptions};
 pub use init::{
     InitOptions, InitPublishedError, ObjectFormat, RefFormat, init, init_with_ref_format,
 };

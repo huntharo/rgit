@@ -583,9 +583,14 @@ fn valid_unix_component(component: &[u8]) -> bool {
     rgit_kernel::path::validate_component(&portable).is_ok()
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static DECODED_TREE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeEntry<'_>>, Error> {
-    match tree::decode(data, kind) {
-        Ok(entries) => Ok(entries),
+    let entries = match tree::decode(data, kind) {
+        Ok(entries) => entries,
         #[cfg(unix)]
         Err(KernelError::InvalidPath) => {
             let mut rest = data;
@@ -625,10 +630,13 @@ pub(crate) fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeE
                 }
                 entries.push(entry);
             }
-            Ok(entries)
+            entries
         }
-        Err(error) => Err(error.into()),
-    }
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(test)]
+    DECODED_TREE_ROWS.set(DECODED_TREE_ROWS.get() + entries.len());
+    Ok(entries)
 }
 
 pub(crate) fn encode_tree(

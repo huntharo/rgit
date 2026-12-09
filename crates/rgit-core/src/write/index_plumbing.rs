@@ -40,6 +40,12 @@ pub enum IndexEdit<'a> {
         mode: u32,
         id: ObjectId,
     },
+    CacheStage {
+        path: &'a [u8],
+        mode: u32,
+        id: ObjectId,
+        stage: u8,
+    },
     Flags {
         path: &'a [u8],
         skip_worktree: Option<bool>,
@@ -51,6 +57,11 @@ pub enum IndexEdit<'a> {
 pub struct UpdateIndexOptions {
     pub add: bool,
     pub remove: bool,
+}
+
+pub enum RefreshIssue {
+    NeedsUpdate(Vec<u8>),
+    NeedsMerge(Vec<u8>),
 }
 
 type IndexRows = BTreeMap<(Vec<u8>, u8), StoredEntry>;
@@ -239,6 +250,85 @@ impl Repository {
     }
 
     /// Apply one batch of literal index edits, installing blobs before the
+    /// Refresh cached stat data for clean worktree paths without staging content.
+    pub fn refresh_index(&self) -> Result<Vec<RefreshIssue>, Error> {
+        let anchors = RefAnchors::open(self)?;
+        let local = local(self, &anchors)?;
+        let (snapshot, mut state) = snapshot(self, &anchors.git)?;
+        if state.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.inspection_execution_policy()?;
+        let tracked = entries(&state);
+        let mut reader = WorktreeRead::new(self, local.workdir()?, &anchors.common, &tracked, [])?;
+        let mut issues = Vec::new();
+        let mut changed = false;
+        for (row, tracked) in state.entries.iter_mut().zip(&tracked) {
+            if row.stage != 0 {
+                if !matches!(issues.last(), Some(RefreshIssue::NeedsMerge(path)) if *path == row.path)
+                {
+                    issues.push(RefreshIssue::NeedsMerge(row.path.clone()));
+                }
+                continue;
+            }
+            if row.skip_worktree || row.assume_valid {
+                continue;
+            }
+            if row.mode == 0o160000 {
+                return Err(Error::UnsupportedCapability("refresh of a gitlink"));
+            }
+            match reader.version_with_stat(tracked, true)? {
+                Some((version, stat))
+                    if !row.intent_to_add && version.id == row.id && version.mode == row.mode =>
+                {
+                    changed |= row.stat != stat;
+                    row.stat = stat;
+                }
+                _ => issues.push(RefreshIssue::NeedsUpdate(row.path.clone())),
+            }
+        }
+        if changed {
+            let entries = state
+                .entries
+                .iter()
+                .map(StoredEntry::kernel_entry)
+                .collect::<Vec<_>>();
+            let bytes = encode_index(self.object_hash(), &entries)?;
+            publish_update(&anchors.git, &snapshot, &bytes)?;
+        }
+        Ok(issues)
+    }
+
+    /// Apply ls-tree or ls-files stage records as one index transaction.
+    pub fn update_index_info(&self, input: &[u8], nul: bool) -> Result<(), Error> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let delimiter = if nul { 0 } else { b'\n' };
+        let records = input
+            .strip_suffix(&[delimiter])
+            .unwrap_or(input)
+            .split(|&byte| byte == delimiter)
+            .map(|record| parse_index_info(record, self.object_hash(), nul))
+            .collect::<Result<Vec<_>, _>>()?;
+        let edits = records
+            .iter()
+            .map(|(path, mode, id, stage)| {
+                if *mode == 0 {
+                    IndexEdit::Remove(path)
+                } else {
+                    IndexEdit::CacheStage {
+                        path,
+                        mode: *mode,
+                        id: *id,
+                        stage: *stage,
+                    }
+                }
+            })
+            .collect::<Vec<_>>();
+        self.update_index(&edits, UpdateIndexOptions::default())
+    }
+
     /// complete index becomes visible.
     pub fn update_index(
         &self,
@@ -260,6 +350,7 @@ impl Repository {
                     *path
                 }
                 IndexEdit::Cache { path, .. }
+                | IndexEdit::CacheStage { path, .. }
                 | IndexEdit::Flags { path, .. }
                 | IndexEdit::Remove(path) => *path,
             };
@@ -308,10 +399,16 @@ impl Repository {
                         row.assume_valid = assume;
                     }
                 }
-                IndexEdit::Cache { path, mode, id } => {
+                IndexEdit::Cache { path, mode, id }
+                | IndexEdit::CacheStage { path, mode, id, .. } => {
+                    let (stage, add) = match *edit {
+                        IndexEdit::CacheStage { stage, .. } => (stage, true),
+                        _ => (0, options.add),
+                    };
                     if !matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000)
                         || id.kind() != self.object_hash()
                         || id.is_null()
+                        || stage > 3
                     {
                         return Err(WorkflowError::Malformed("cacheinfo mode or object ID").into());
                     }
@@ -319,15 +416,21 @@ impl Repository {
                         self.require_kind(&anchors, id, ObjectKind::Blob)?;
                         local.sync_object(id.oid())?;
                     }
-                    insert(
-                        &mut rows,
-                        path,
-                        Leaf {
-                            mode,
-                            oid: id.oid(),
-                        },
-                        options.add,
-                    )?;
+                    let leaf = Leaf {
+                        mode,
+                        oid: id.oid(),
+                    };
+                    if stage == 0 {
+                        insert(&mut rows, path, leaf, add)?;
+                    } else {
+                        if rows.contains_key(&(path.to_vec(), 0)) {
+                            return Err(WorkflowError::Malformed(
+                                "index-info conflict stages require removing stage zero",
+                            )
+                            .into());
+                        }
+                        add_stage(&mut rows, path, leaf, stage);
+                    }
                 }
                 IndexEdit::Worktree { path, executable } => {
                     let previous = rows.get(&(path.to_vec(), 0));
@@ -388,12 +491,54 @@ impl Repository {
                 return Err(Error::Injected("update-index blob hash mismatch"));
             }
         }
-        failpoint("update-index.before-lock")?;
-        let lock = prepare(&anchors.git, &snapshot, &bytes)?;
-        failpoint("update-index.before-publish")?;
-        confirm(&anchors.git, &snapshot, &lock)?;
-        lock.publish_synced()
+        publish_update(&anchors.git, &snapshot, &bytes)
     }
+}
+
+fn publish_update(git: &Anchor, snapshot: &IndexSnapshot, bytes: &[u8]) -> Result<(), Error> {
+    failpoint("update-index.before-lock")?;
+    let lock = prepare(git, snapshot, bytes)?;
+    failpoint("update-index.before-publish")?;
+    confirm(git, snapshot, &lock)?;
+    lock.publish_synced()
+}
+
+fn parse_index_info(
+    record: &[u8],
+    hash: rgit_kernel::oid::HashKind,
+    nul: bool,
+) -> Result<(Vec<u8>, u32, ObjectId, u8), Error> {
+    let invalid = || WorkflowError::Malformed("index-info record");
+    let tab = record
+        .iter()
+        .position(|&byte| byte == b'\t')
+        .ok_or_else(invalid)?;
+    let path = &record[tab + 1..];
+    let fields = record[..tab]
+        .splitn(4, |&byte| byte == b' ')
+        .collect::<Vec<_>>();
+    let (mode, oid, stage) = match fields.as_slice() {
+        [mode, oid] | [mode, b"blob" | b"commit" | b"tree", oid] => (*mode, *oid, 0),
+        [mode, oid, [stage @ b'0'..=b'3']] => (*mode, *oid, stage - b'0'),
+        _ => return Err(invalid().into()),
+    };
+    let mode = std::str::from_utf8(mode)
+        .ok()
+        .and_then(|value| u32::from_str_radix(value, 8).ok())
+        .ok_or_else(invalid)?;
+    let id = ObjectId::from_hex(oid)?;
+    if id.kind() != hash || mode == 0 && stage != 0 {
+        return Err(invalid().into());
+    }
+    let path = if !nul && let Some(quoted) = path.strip_prefix(b"\"") {
+        match crate::store::attributes::unquote(quoted) {
+            Some((decoded, [])) => decoded,
+            _ => return Err(invalid().into()),
+        }
+    } else {
+        path.to_vec()
+    };
+    Ok((path, mode, id, stage))
 }
 
 fn local(repo: &Repository, anchors: &RefAnchors) -> Result<LocalRepository, Error> {

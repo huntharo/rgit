@@ -209,6 +209,7 @@ pub enum Error {
     UnsupportedExtension(String),
     Io(std::io::Error),
     InvalidShallow,
+    InvalidRangeDiff,
     GraphLimit {
         resource: &'static str,
         limit: usize,
@@ -256,6 +257,7 @@ impl std::fmt::Display for Error {
             }
             Self::Io(error) => write!(f, "I/O failure: {error}"),
             Self::InvalidShallow => write!(f, "invalid shallow boundary object ID"),
+            Self::InvalidRangeDiff => f.write_str("need two commit ranges"),
             Self::GraphLimit { resource, limit } => {
                 write!(f, "commit graph exceeds {resource} limit ({limit})")
             }
