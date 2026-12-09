@@ -347,7 +347,7 @@ impl Repository {
         }
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
-        let (snapshot, state) = snapshot(self, &anchors.git)?;
+        let (snapshot, mut state) = snapshot(self, &anchors.git)?;
         let mut inspected = entries(&state);
         let mut working = BTreeSet::new();
         for edit in edits {
@@ -381,6 +381,7 @@ impl Repository {
         } else {
             None
         };
+        super::index::smudge_racy_entries(&mut state, snapshot.bytes().is_some());
         let mut rows: IndexRows = state
             .entries
             .into_iter()
@@ -569,7 +570,7 @@ pub(super) fn snapshot(
     }
     let snapshot = IndexSnapshot::read(git)?;
     let mut state = match snapshot.bytes() {
-        Some(bytes) => repo.decode_index(bytes, SystemTime::UNIX_EPOCH)?,
+        Some(bytes) => repo.decode_index(bytes, snapshot.modified())?,
         None => IndexState {
             entries: Vec::new(),
             hash: repo.object_hash(),
