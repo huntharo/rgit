@@ -3,7 +3,10 @@ use std::{collections::BTreeMap, ops::Range};
 
 use super::{
     Error, HashKind, Oid,
-    pack::{LARGE, PACK_HEADER, find_oid, object_count, validate_oids, verify_index, wide, word},
+    pack::{
+        LARGE, PACK_HEADER, find_oid, object_count, oids_with_prefix, validate_oids, verify_index,
+        wide, word,
+    },
 };
 
 pub(super) struct Midx {
@@ -125,6 +128,15 @@ impl Midx {
             locations,
             names,
         })
+    }
+
+    pub(super) fn with_prefix<'a>(
+        &'a self,
+        hash: HashKind,
+        prefix: &'a [u8],
+        digits: usize,
+    ) -> impl Iterator<Item = Result<Oid, Error>> + 'a {
+        oids_with_prefix(hash, &self.raw[self.oids.clone()], prefix, digits)
     }
 
     pub(super) fn find(&self, oid: Oid) -> Option<(usize, u64)> {

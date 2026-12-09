@@ -2,14 +2,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
-use gix::attrs::{Search, search::MetadataCollection};
-use gix::filter::plumbing as filter;
-use gix::index::entry::Mode;
-
 use crate::fsx::{Anchor, Kind};
 use crate::inspection::{InspectionObjects, entries};
+use crate::store::attributes::Attribute;
 use crate::write::{MetadataSnapshot, hash_object, read_info_metadata};
-use crate::{BStr, Error, IndexEntry, ObjectId, ObjectKind, Repository};
+use crate::{Error, IndexEntry, ObjectId, ObjectKind, Repository};
 
 /// A changed path and its Git name-status code (A, D, M, T, or U).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +38,7 @@ impl Repository {
         self.inspection_execution_policy()?;
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
-        let index = entries(&*self.read_index_anchored(&git)?);
+        let index = entries(&self.read_index_anchored(&git)?);
         let head = if cached {
             self.head_entries(&git, &common)?
         } else {
@@ -134,7 +131,7 @@ impl Repository {
     }
 }
 
-fn diff_blob(objects: &mut InspectionObjects<'_>, entry: &IndexEntry) -> Result<Version, Error> {
+fn diff_blob(objects: &mut InspectionObjects, entry: &IndexEntry) -> Result<Version, Error> {
     if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000) {
         return Err(Error::UnsupportedCapability(
             "submodule or unknown-mode patches",
@@ -157,21 +154,12 @@ fn diff_blob(objects: &mut InspectionObjects<'_>, entry: &IndexEntry) -> Result<
 pub(crate) struct WorktreeRead<'a> {
     anchor: &'a Anchor,
     repo: &'a Repository,
-    objects: InspectionObjects<'a>,
+    objects: InspectionObjects,
     snapshot: MetadataSnapshot,
-    stack: gix::worktree::Stack,
-    pipeline: filter::Pipeline,
-    info_attributes: Option<Vec<u8>>,
-    attribute_rules: Option<AttributeRules>,
+    autocrlf: bool,
     pub(crate) ignorecase: bool,
     filemode: bool,
     symlinks: bool,
-}
-
-struct AttributeRules {
-    parent: Vec<u8>,
-    search: Search,
-    collection: MetadataCollection,
 }
 
 impl<'a> WorktreeRead<'a> {
@@ -185,8 +173,8 @@ impl<'a> WorktreeRead<'a> {
         let mut objects = InspectionObjects::new(repo, common)?;
         crate::write::failpoint("inspect.before-info-read")?;
         let (exclude, attributes) = read_info_metadata(common)?;
-        let hash = repo.inner.object_hash();
-        let mut snapshot = MetadataSnapshot::new(hash);
+        let ignorecase = repo.config_bool("core.ignorecase")?.unwrap_or(false);
+        let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
         snapshot.read_directory(anchor, b"")?;
         for entry in entries {
             crate::status::tracked_parents(anchor, &entry.path, |directory| {
@@ -207,44 +195,27 @@ impl<'a> WorktreeRead<'a> {
                 && crate::status::tracked_parents(anchor, &entry.path, |_| Ok(()))?
             {
                 let blob = diff_blob(&mut objects, entry)?;
-                snapshot.insert(entry.path.clone(), blob.data)?;
+                snapshot.insert(entry.path.clone(), blob.data);
             }
         }
-        let config = repo.inner.config_snapshot();
-        let config = config.plumbing();
-        let ignorecase = config.boolean("core.ignorecase")?.unwrap_or(false);
-        let precious = config.boolean("gitoxide.parsePrecious")?.unwrap_or(false);
-        let stack = snapshot.stack(
-            anchor.display_path(),
-            ignorecase,
-            exclude.as_deref(),
-            precious,
-        )?;
-        let mut options = gix::filter::Pipeline::options(&repo.inner)?;
-        options.drivers.clear();
-        let pipeline = filter::Pipeline::new(Default::default(), hash, options);
+        let autocrlf = repo
+            .config_value("core.autocrlf")
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"input"))
+            || repo.config_bool("core.autocrlf")?.unwrap_or(false);
         Ok(Self {
             anchor,
             repo,
             objects,
             snapshot,
-            stack,
-            pipeline,
-            info_attributes: attributes,
-            attribute_rules: None,
+            autocrlf,
             ignorecase,
-            filemode: config.boolean("core.filemode")?.unwrap_or(true),
-            symlinks: config.boolean("core.symlinks")?.unwrap_or(true),
+            filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
+            symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
         })
     }
 
-    pub(crate) fn is_ignored(&mut self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
-        self.snapshot.check(path, false)?;
-        let mode = if is_dir { Mode::DIR } else { Mode::FILE };
-        Ok(self
-            .stack
-            .at_entry(BStr::new(path), Some(mode), &self.snapshot)?
-            .is_excluded())
+    pub(crate) fn is_ignored(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
+        self.snapshot.is_ignored(path, is_dir)
     }
 
     pub(crate) fn change(
@@ -309,100 +280,108 @@ impl<'a> WorktreeRead<'a> {
                 ));
             }
         };
-        let id = hash_object(self.repo.inner.object_hash(), ObjectKind::Blob, &data)?;
+        let id = hash_object(self.repo.object_hash(), ObjectKind::Blob, &data)?;
         Ok(Some(Version { mode, data, id }))
     }
 
-    fn convert(&mut self, file: std::fs::File, entry: &IndexEntry) -> Result<Vec<u8>, Error> {
-        self.snapshot.check(&entry.path, false)?;
-        let relative = BStr::new(&entry.path);
-        if let Some(info) = self.info_attributes.as_deref() {
-            let parent = entry
-                .path
-                .iter()
-                .rposition(|&byte| byte == b'/')
-                .map_or(&[][..], |offset| &entry.path[..offset]);
-            if self
-                .attribute_rules
-                .as_ref()
-                .is_none_or(|rules| rules.parent != parent)
-            {
-                self.attribute_rules = Some(self.attribute_rules_for(parent, info)?);
+    fn convert(&mut self, mut file: std::fs::File, entry: &IndexEntry) -> Result<Vec<u8>, Error> {
+        let attrs = self.snapshot.attributes(&entry.path)?;
+        let attr = |name: &[u8]| attrs.get(name).unwrap_or(&Attribute::Unspecified);
+        if matches!(attr(b"working-tree-encoding"), Attribute::Value(encoding) if !encoding.eq_ignore_ascii_case(b"utf-8") && !encoding.eq_ignore_ascii_case(b"utf8"))
+        {
+            return Err(Error::UnsupportedCapability(
+                "working-tree-encoding conversion",
+            ));
+        }
+
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        if attr(b"ident") == &Attribute::Set {
+            data = collapse_ident(&data);
+        }
+        let text = match attr(b"text") {
+            Attribute::Unspecified => attr(b"crlf"),
+            text => text,
+        };
+        let explicit_eol = matches!(attr(b"eol"), Attribute::Value(eol) if matches!(eol.as_slice(), b"lf" | b"crlf"));
+        let auto = match text {
+            Attribute::Value(mode) => mode == b"auto",
+            Attribute::Unspecified => self.autocrlf && !explicit_eol,
+            _ => false,
+        };
+        if matches!(text, Attribute::Unset)
+            || !(auto || explicit_eol || matches!(text, Attribute::Set))
+            || !has_crlf(&data)
+        {
+            return Ok(data);
+        }
+        if auto
+            && (!looks_like_text(&data)
+                || (!entry.intent_to_add && has_index_crlf(&mut self.objects, entry)?))
+        {
+            return Ok(data);
+        }
+
+        let mut normalized = Vec::with_capacity(data.len());
+        let mut input = data.as_slice();
+        while let Some(offset) = input.iter().position(|&byte| byte == b'\r') {
+            let length = offset + usize::from(input.get(offset + 1) != Some(&b'\n'));
+            normalized.extend_from_slice(&input[..length]);
+            input = &input[offset + 1..];
+        }
+        normalized.extend_from_slice(input);
+        Ok(normalized)
+    }
+}
+
+fn has_crlf(data: &[u8]) -> bool {
+    data.windows(2).any(|pair| pair == b"\r\n")
+}
+
+fn has_index_crlf(objects: &mut InspectionObjects, entry: &IndexEntry) -> Result<bool, Error> {
+    Ok(entry.mode != 0o120000 && has_crlf(&diff_blob(objects, entry)?.data))
+}
+
+fn looks_like_text(data: &[u8]) -> bool {
+    let mut printable = 0usize;
+    let mut nonprintable = 0usize;
+    for (index, &byte) in data.iter().enumerate() {
+        match byte {
+            0 => return false,
+            b'\r' if data.get(index + 1) != Some(&b'\n') => return false,
+            b'\r' | b'\n' => {}
+            8 | 9 | 12 | 27 | 32..=126 | 128..=255 => printable += 1,
+            26 if index + 1 == data.len() => {}
+            _ => nonprintable += 1,
+        }
+    }
+    (printable >> 7) >= nonprintable
+}
+
+fn collapse_ident(data: &[u8]) -> Vec<u8> {
+    use bstr::ByteSlice;
+    let mut output = Vec::with_capacity(data.len());
+    let mut rest = data;
+    while let Some(start) = rest.find(b"$Id:") {
+        output.extend_from_slice(&rest[..start]);
+        let value = &rest[start + 4..];
+        match value.iter().position(|&byte| matches!(byte, b'$' | b'\n')) {
+            Some(end) if value[end] == b'$' => {
+                output.extend_from_slice(b"$Id$");
+                rest = &value[end + 1..];
+            }
+            Some(end) => {
+                output.extend_from_slice(&rest[start..start + 5 + end]);
+                rest = &value[end + 1..];
+            }
+            None => {
+                rest = &rest[start..];
+                break;
             }
         }
-        let platform = self.stack.at_entry(relative, None, &self.snapshot)?;
-        let mut attributes = |path: &BStr, out: &mut gix::attrs::search::Outcome| {
-            if let Some(rules) = &self.attribute_rules {
-                let case = if self.ignorecase {
-                    gix::glob::pattern::Case::Fold
-                } else {
-                    gix::glob::pattern::Case::Sensitive
-                };
-                out.initialize(&rules.collection);
-                rules
-                    .search
-                    .pattern_matching_relative_path(path, case, None, out);
-            } else {
-                platform.matching_attributes(out);
-            }
-        };
-        let mut index_object = |out: &mut Vec<u8>| {
-            let blob = diff_blob(&mut self.objects, entry).map_err(gix::Error::from_error)?;
-            *out = blob.data;
-            Ok(Some(()))
-        };
-        let mut bytes = Vec::new();
-        self.pipeline
-            .convert_to_git(
-                file,
-                gix::path::from_bstr(relative)?.as_ref(),
-                &mut attributes,
-                &mut index_object,
-            )?
-            .read_to_end(&mut bytes)?;
-        Ok(bytes)
     }
-    // The info file has precedence over every per-directory attributes
-    // file. The normal stack takes it by pathname, so build these rules from
-    // the same anchored snapshots when the higher-priority file exists.
-    fn attribute_rules_for(&self, parent: &[u8], info: &[u8]) -> Result<AttributeRules, Error> {
-        let mut search = Search::default();
-        let mut collection = MetadataCollection::default();
-        let dirs = std::iter::once(&parent[..0])
-            .chain(
-                parent
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &byte)| (byte == b'/').then_some(&parent[..i])),
-            )
-            .chain((!parent.is_empty()).then_some(parent));
-        let root = self.anchor.display_path();
-        for directory in dirs {
-            let path = crate::status::join(directory, b".gitattributes");
-            if let Some(data) = self.snapshot.bytes(&path) {
-                let label = root.join(gix::path::from_bstr(BStr::new(&path))?);
-                search.add_patterns_buffer(
-                    data,
-                    label,
-                    Some(root),
-                    &mut collection,
-                    directory.is_empty(),
-                )?;
-            }
-        }
-        search.add_patterns_buffer(
-            info,
-            root.join("info-attributes"),
-            Some(root),
-            &mut collection,
-            true,
-        )?;
-        Ok(AttributeRules {
-            parent: parent.to_vec(),
-            search,
-            collection,
-        })
-    }
+    output.extend_from_slice(rest);
+    output
 }
 
 fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {

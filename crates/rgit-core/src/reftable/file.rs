@@ -1,12 +1,13 @@
 //! Table layout, index traversal validation, and the zlib boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 
-use gix::zlib::{Compression, Decompress, FlushDecompress, Status, stream::deflate};
 use rgit_kernel::reftable::{
     Block, BlockBuilder, BlockKind, Entry, Error as FormatError, MAX_BLOCK_SIZE, Record, Sections,
     Table, block_header,
+};
+use zlib_rs::{
+    DeflateConfig, Inflate, InflateFlush, ReturnCode, Status, compress_bound, compress_slice,
 };
 
 use super::Error;
@@ -243,10 +244,10 @@ fn inflate(prefix: &[u8], input: &[u8], length: usize) -> Result<(Vec<u8>, usize
     // distinguishes an overlong stream from one of exactly the declared size.
     let mut output = vec![0; length + 1];
     output[..prefix.len()].copy_from_slice(prefix);
-    let mut inflater = Decompress::new();
+    let mut inflater = Inflate::new(true, 15);
     let status = inflater
-        .decompress(input, &mut output[prefix.len()..], FlushDecompress::Finish)
-        .map_err(|error| Error::Compression(error.into()))?;
+        .decompress(input, &mut output[prefix.len()..], InflateFlush::Finish)
+        .map_err(|error| Error::Compression(std::io::Error::other(error.as_str()).into()))?;
     if status != Status::StreamEnd || inflater.total_out() as usize != length - prefix.len() {
         return Err(FormatError::BlockLength.into());
     }
@@ -315,9 +316,16 @@ impl Writer<'_> {
             let raw = block.finish()?;
             if kind == BlockKind::Log {
                 self.bytes.extend_from_slice(&raw[prelude..prelude + 4]);
-                let mut stream = deflate::Write::new(&mut self.bytes, Compression::DEFAULT);
-                stream.write_all(&raw[prelude + 4..])?;
-                stream.flush()?;
+                let input = &raw[prelude + 4..];
+                let mut output = vec![0; compress_bound(input.len())];
+                let (compressed, status) =
+                    compress_slice(&mut output, input, DeflateConfig::default());
+                if status != ReturnCode::Ok {
+                    return Err(Error::Compression(
+                        std::io::Error::other(format!("{status:?}")).into(),
+                    ));
+                }
+                self.bytes.extend_from_slice(compressed);
             } else {
                 self.bytes.extend_from_slice(&raw[prelude..]);
             }

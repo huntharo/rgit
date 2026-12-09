@@ -10,6 +10,8 @@
 
 use std::collections::HashSet;
 
+use crate::inspection::{StoredEntry, object_link};
+use crate::store::HashKind;
 use crate::{Error, ObjectId, ObjectKind, Repository};
 
 use super::refs::{Loose, PublishOptions, RefAnchors, format_signature, read_loose};
@@ -78,15 +80,15 @@ impl Repository {
     /// writing anything.
     fn plan_tree_from_index(&self, anchors: &RefAnchors) -> Result<TreePlan, Error> {
         let index = self.read_index_anchored(&anchors.git)?;
-        let hash = self.inner.object_hash();
-        if index.entries().iter().any(|entry| entry.stage_raw() != 0) {
+        let hash = self.object_hash();
+        if index.entries.iter().any(|entry| entry.stage != 0) {
             return Err(Error::UnmergedIndex);
         }
-        let mut files = Vec::with_capacity(index.entries().len());
-        for entry in index.entries() {
+        let mut files = Vec::with_capacity(index.entries.len());
+        for entry in &index.entries {
             check_index_entry(entry, hash)?;
             self.require_kind(anchors, entry.id, ObjectKind::Blob)?;
-            files.push((entry.path(&index), entry.mode.bits(), entry.id));
+            files.push((entry.path.as_slice(), entry.mode, entry.id));
         }
         self.plan_trees(&files)
     }
@@ -107,7 +109,7 @@ impl Repository {
     /// branch), publishing via compare-and-swap against the HEAD target read
     /// before writing objects.
     pub fn commit(&self, request: &CommitRequest) -> Result<CommitOutcome, Error> {
-        if self.inner.is_bare() {
+        if self.is_bare() {
             return Err(Error::UnsupportedCapability("commit in a bare repository"));
         }
         validate_signature(&request.author)?;
@@ -122,7 +124,7 @@ impl Repository {
         self.refuse_in_progress(&anchors.git)?;
         self.refuse_unsupported_commit_config()?;
 
-        let hash = self.inner.object_hash();
+        let hash = self.object_hash();
         let (reference, parent) = match read_loose(&anchors.git, b"HEAD", hash)? {
             None => return Err(super::refs::corrupt("HEAD is missing")),
             Some(Loose::Direct(id)) => {
@@ -220,24 +222,17 @@ impl Repository {
         })
     }
 
-    /// The tree of commit `id`: a loose commit is read and verified only
-    /// through the objects anchor; a packed one through Gitoxide after the
-    /// anchored pack check.
+    /// Read a parent commit through the anchored object store.
     fn parent_tree(&self, anchors: &RefAnchors, id: ObjectId) -> Result<ObjectId, Error> {
-        let objects = anchors.common.sub(b"objects")?;
-        match super::object::read_loose(&objects, &id)? {
-            Some((ObjectKind::Commit, data)) => {
-                Ok(gix::objs::CommitRef::from_bytes(&data, self.inner.object_hash())?.tree())
-            }
-            Some((actual, _)) => Err(Error::UnexpectedKind {
+        let object = self.read_object_at(&anchors.common, id)?;
+        let actual = object.kind.into();
+        if actual != ObjectKind::Commit {
+            return Err(Error::UnexpectedKind {
                 expected: ObjectKind::Commit,
                 actual,
-            }),
-            None => {
-                self.require_kind(anchors, id, ObjectKind::Commit)?;
-                Ok(self.inner.find_object(id)?.try_to_commit_ref()?.tree())
-            }
+            });
         }
+        object_link(&object.data, b"tree ", self.object_hash())
     }
 
     fn refuse_in_progress(&self, git: &Anchor) -> Result<(), Error> {
@@ -251,14 +246,12 @@ impl Repository {
 
     /// Settings that would make C Git produce a different commit object.
     fn refuse_unsupported_commit_config(&self) -> Result<(), Error> {
-        let snapshot = self.inner.config_snapshot();
-        let config = snapshot.plumbing();
-        if config.boolean("commit.gpgSign")?.unwrap_or(false) {
+        if self.config_bool("commit.gpgSign")?.unwrap_or(false) {
             return Err(Error::UnsupportedCapability(
                 "commit signing (commit.gpgSign)",
             ));
         }
-        if let Some(encoding) = config.string("i18n.commitEncoding")
+        if let Some(encoding) = self.config_value("i18n.commitEncoding")
             && !(encoding.eq_ignore_ascii_case(b"utf-8") || encoding.eq_ignore_ascii_case(b"utf8"))
         {
             return Err(Error::UnsupportedCapability(
@@ -271,9 +264,9 @@ impl Repository {
     /// Build nested trees from index-ordered `(path, mode, id)` entries in
     /// memory, without recursion (paths may be arbitrarily deep). Trees are
     /// listed bottom-up, each distinct tree once.
-    fn plan_trees(&self, files: &[(&gix::bstr::BStr, u32, ObjectId)]) -> Result<TreePlan, Error> {
+    fn plan_trees(&self, files: &[(&[u8], u32, ObjectId)]) -> Result<TreePlan, Error> {
         let mut plan = TreePlan {
-            root: ObjectId::empty_tree(self.inner.object_hash()),
+            root: ObjectId::empty_tree(self.object_hash()),
             objects: Vec::new(),
             seen: HashSet::new(),
         };
@@ -356,12 +349,12 @@ impl Repository {
                 Ok::<_, Error>(TreeEntry {
                     mode: crate::inspection::tree_mode(item.mode)?,
                     name: &item.name,
-                    oid: crate::inspection::kernel_oid(item.id)?,
+                    oid: item.id.oid(),
                 })
             })
             .collect::<Result<_, _>>()?;
         entries.sort_unstable_by(tree::compare);
-        let hash = self.inner.object_hash();
+        let hash = self.object_hash();
         let data = crate::inspection::encode_tree(&entries, hash)?;
         let id = super::object::hash_object(hash, ObjectKind::Tree, &data)?;
         if plan.seen.insert(id) {
@@ -379,14 +372,13 @@ struct TreePlan {
 }
 
 /// Entries `write_tree_from_index` cannot represent are refused explicitly.
-fn check_index_entry(entry: &gix::index::Entry, hash: gix::hash::Kind) -> Result<(), Error> {
-    use gix::index::entry::{Flags, Mode};
-    if entry.flags.contains(Flags::INTENT_TO_ADD) {
+fn check_index_entry(entry: &StoredEntry, hash: HashKind) -> Result<(), Error> {
+    if entry.intent_to_add {
         return Err(Error::UnsupportedCapability("intent-to-add index entries"));
     }
     match entry.mode {
-        Mode::FILE | Mode::FILE_EXECUTABLE | Mode::SYMLINK => {}
-        Mode::COMMIT => {
+        0o100644 | 0o100755 | 0o120000 => {}
+        0o160000 => {
             return Err(Error::UnsupportedCapability(
                 "gitlink (submodule) index entries",
             ));

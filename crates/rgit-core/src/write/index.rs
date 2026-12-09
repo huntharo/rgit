@@ -21,9 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
 
-use gix::index::entry::{Flags, Mode, Stat};
+use crate::inspection::{IndexState, Stat, StoredEntry, Time};
+use crate::store::attributes::Attribute;
 
 use crate::fsx::{Anchor, Kind, Meta};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
@@ -157,7 +157,7 @@ struct Tracked {
 
 enum Change {
     Stage {
-        mode: Mode,
+        mode: u32,
         id: ObjectId,
         stat: Stat,
         symlink: bool,
@@ -168,7 +168,7 @@ enum Change {
 /// Everything decided in preflight, ready to publish.
 struct Prepared {
     snapshot: Option<Vec<u8>>,
-    state: gix::index::State,
+    state: IndexState,
     /// Blobs to make durable before the index names them.
     blobs: Vec<(Vec<u8>, ObjectId, bool)>,
     outcome: AddOutcome,
@@ -193,7 +193,7 @@ impl Repository {
     /// may no longer be reachable at that name). Neither means "unchanged",
     /// and neither is retried.
     pub fn add(&self, paths: &[&BStr]) -> Result<AddOutcome, Error> {
-        if self.inner.workdir().is_none() {
+        if self.work_dir().is_none() {
             return Err(Error::UnsupportedCapability("add in a bare repository"));
         }
         let config = self.add_preflight_config()?;
@@ -212,8 +212,7 @@ impl Repository {
             common: self.common_anchor()?,
         };
         super::object::check_object_store(&anchors.common)?;
-        // The in-progress markers Gitoxide's `Repository::state` looks for,
-        // checked through the Git directory anchor (no path lookups).
+        // Check operation markers through the Git directory anchor.
         for marker in [
             &b"rebase-apply"[..],
             b"rebase-merge",
@@ -238,10 +237,8 @@ impl Repository {
 
     fn add_preflight_config(&self) -> Result<AddConfig, Error> {
         self.inspection_execution_policy()?;
-        let snapshot = self.inner.config_snapshot();
-        let config = snapshot.plumbing();
         let flag = |key: &str, default: bool| -> Result<bool, Error> {
-            Ok(config.boolean(key)?.unwrap_or(default))
+            Ok(self.config_bool(key)?.unwrap_or(default))
         };
         if flag("core.sparseCheckout", false)? || flag("index.sparse", false)? {
             return Err(Error::UnsupportedCapability("sparse checkout"));
@@ -251,21 +248,19 @@ impl Repository {
                 "feature.manyFiles (index version 4)",
             ));
         }
-        if let Some(version) = config.integer("index.version")?
-            && !(2..=3).contains(&version)
+        if let Some(version) = self.config_value("index.version")
+            && !matches!(version.trim_ascii(), b"2" | b"3")
         {
             return Err(Error::UnsupportedCapability(
                 "index.version other than 2 or 3",
             ));
         }
         let is_input = |key: &str| {
-            config
-                .string(key)
+            self.config_value(key)
                 .is_some_and(|value| value.eq_ignore_ascii_case(b"input"))
         };
         let is_warn = |key: &str| {
-            config
-                .string(key)
+            self.config_value(key)
                 .is_some_and(|value| value.eq_ignore_ascii_case(b"warn"))
         };
         let autocrlf = is_input("core.autocrlf") || flag("core.autocrlf", false)?;
@@ -293,24 +288,21 @@ impl Repository {
         let Some(prepared) = self.prepare_add(anchors, pathspecs, config)? else {
             return Ok(None);
         };
-        let hash = prepared.state.object_hash();
-        let kind = crate::inspection::kernel_hash(hash)?;
+        let hash = prepared.state.hash;
         let expected = prepared
             .snapshot
             .as_ref()
-            .map(|bytes| {
-                crate::inspection::hash_bytes(hash, bytes).and_then(crate::inspection::kernel_oid)
-            })
+            .map(|bytes| crate::inspection::hash_bytes(hash, bytes).map(ObjectId::oid))
             .transpose()?;
         let mut actions = Vec::new();
         let mut paths = BTreeMap::new();
         for (path, id, symlink) in &prepared.blobs {
-            let oid = crate::inspection::kernel_oid(*id)?;
+            let oid = id.oid();
             if paths.insert(oid, (path, *symlink)).is_none() {
                 actions.push(ObjectAction::Install(oid));
             }
         }
-        let effects = write_plan::plan(true, kind, &actions, Publication::Index { expected })?;
+        let effects = write_plan::plan(true, hash, &actions, Publication::Index { expected })?;
         let mut contents = None;
         let mut lock = None;
         let invalid_plan = || Error::from(rgit_kernel::KernelError::InvalidWritePlan);
@@ -322,7 +314,7 @@ impl Repository {
                     }
                 }
                 Effect::InstallObject(oid) => {
-                    let id = crate::inspection::object_id(oid);
+                    let id = ObjectId::from(oid);
                     if self.object_is_durable(&anchors.common, &id)? {
                         continue;
                     }
@@ -349,10 +341,7 @@ impl Repository {
                     let current = read_index_bytes(&anchors.git)?.map(|(bytes, _)| bytes);
                     let actual = current
                         .as_ref()
-                        .map(|bytes| {
-                            crate::inspection::hash_bytes(hash, bytes)
-                                .and_then(crate::inspection::kernel_oid)
-                        })
+                        .map(|bytes| crate::inspection::hash_bytes(hash, bytes).map(ObjectId::oid))
                         .transpose()?;
                     if actual != expected || current != prepared.snapshot {
                         return Ok(None);
@@ -397,58 +386,31 @@ impl Repository {
         // Decode exactly the bytes read through the Git directory anchor;
         // the index is never opened by path (a FIFO swapped in cannot block).
         let read = read_index_bytes(&anchors.git)?;
-        let file = self.decode_read_index(read.as_ref())?;
+        let mut state = self.decode_read_index(read.as_ref())?;
         let snapshot = read.map(|(bytes, _)| bytes);
-        if file.version() == gix::index::Version::V4 {
+        if state.version == 4 {
             return Err(Error::UnsupportedCapability(
                 "writing a version 4 (path-compressed) index",
             ));
         }
-        let mut state: gix::index::State = file.into();
         // Like C Git, info/ is read from the common directory only. A
         // symlinked or special info/ is refused rather than read through
         // (or silently treated as absent).
         let (info_exclude, info_attributes) = read_info_metadata(&anchors.common)?;
 
         let mut tracked: BTreeMap<Vec<u8>, Tracked> = BTreeMap::new();
-        for (position, entry) in state.entries().iter().enumerate() {
-            let slot = tracked.entry(entry.path(&state).to_vec()).or_default();
-            if entry.stage_raw() == 0 {
+        for (position, entry) in state.entries.iter().enumerate() {
+            let slot = tracked.entry(entry.path.clone()).or_default();
+            if entry.stage == 0 {
                 slot.stage0 = Some(position);
             } else {
                 slot.conflicted = true;
             }
         }
 
-        // Every .gitignore/.gitattributes a lookup can consult is read now,
-        // without following symlinks or blocking on FIFOs, and served to
-        // Gitoxide from memory: it never opens worktree metadata files itself.
-        let mut metadata = MetadataSnapshot::new(state.object_hash());
+        // Snapshot every metadata file a lookup can consult before use.
+        let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
         metadata.prescan(wt, pathspecs, &tracked)?;
-        if let Some(bytes) = info_attributes {
-            metadata.add_info_attributes(&bytes)?;
-        }
-        let precious = self
-            .inner
-            .config_snapshot()
-            .plumbing()
-            .boolean("gitoxide.parsePrecious")?
-            .unwrap_or(false);
-        let mut stack = metadata.stack(
-            self.work_dir()
-                .ok_or(Error::UnsupportedCapability("worktree required"))?,
-            config.ignorecase,
-            info_exclude.as_deref(),
-            precious,
-        )?;
-        let mut attributes = stack.selected_attribute_matches([
-            "text",
-            "eol",
-            "crlf",
-            "ident",
-            "filter",
-            "working-tree-encoding",
-        ]);
 
         // Expand pathspecs into tracked paths to refresh and new paths.
         let mut selected: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -458,7 +420,6 @@ impl Repository {
             wt,
             state: &state,
             tracked: &tracked,
-            stack: &mut stack,
             config,
             selected: &mut selected,
             fresh: &mut fresh,
@@ -480,8 +441,8 @@ impl Repository {
             let existing = tracked
                 .get(path)
                 .and_then(|slot| slot.stage0)
-                .map(|position| state.entries()[position].mode);
-            if !config.symlinks && (symlink || existing == Some(Mode::SYMLINK)) {
+                .map(|position| state.entries[position].mode);
+            if !config.symlinks && (symlink || existing == Some(0o120000)) {
                 // C Git would stage the link-target text of a plain file as a
                 // symlink here; that conversion is not implemented.
                 return Err(Error::UnsupportedCapability(
@@ -490,16 +451,12 @@ impl Repository {
             }
             let (data, stat, executable) = read_worktree(wt, path, symlink)?;
             let mode = if symlink {
-                Mode::SYMLINK
+                0o120000
             } else {
                 file_mode(config, existing, executable)
             };
             if !symlink {
-                metadata.check(path, false)?;
-                attributes.reset();
-                stack
-                    .at_entry(BStr::new(path), None, &metadata)?
-                    .matching_attributes(&mut attributes);
+                let attributes = metadata.attributes(path)?;
                 if let Some(reason) = conversion_refusal(&attributes, &data, config) {
                     return Err(refuse(AddRefusal::Conversion {
                         path: path.clone(),
@@ -507,7 +464,7 @@ impl Repository {
                     }));
                 }
             }
-            let id = gix::objs::compute_hash(state.object_hash(), ObjectKind::Blob, &data)?;
+            let id = super::hash_object(state.hash, ObjectKind::Blob, &data)?;
             changes.insert(
                 path.clone(),
                 Change::Stage {
@@ -555,7 +512,7 @@ impl Repository {
             let existing = tracked
                 .get(path)
                 .and_then(|slot| slot.stage0)
-                .map(|position| &state.entries()[position]);
+                .map(|position| &state.entries[position]);
             match (change, existing) {
                 (Change::Remove, None) => false,
                 (Change::Remove, Some(_)) => {
@@ -563,9 +520,7 @@ impl Repository {
                     true
                 }
                 (Change::Stage { mode, id, stat, .. }, Some(entry))
-                    if entry.id == *id
-                        && entry.mode == *mode
-                        && !entry.flags.contains(Flags::INTENT_TO_ADD) =>
+                    if entry.id == *id && entry.mode == *mode && !entry.intent_to_add =>
                 {
                     entry.stat != *stat
                 }
@@ -607,7 +562,7 @@ impl Repository {
         if super::object::existing_loose(&common.sub(b"objects")?, id)? {
             return Ok(true);
         }
-        Ok(!id.is_empty_tree() && self.inner.has_object(id))
+        Ok(!id.is_empty_tree() && self.object_is_present_at(common, *id)?)
     }
 }
 
@@ -618,30 +573,34 @@ struct AddAnchors {
     common: Anchor,
 }
 
-fn check_replaceable(state: &gix::index::State, path: &[u8], slot: Tracked) -> Result<(), Error> {
+fn check_replaceable(state: &IndexState, path: &[u8], slot: Tracked) -> Result<(), Error> {
     if slot.conflicted {
         return Err(Error::UnmergedIndex);
     }
     if let Some(position) = slot.stage0 {
-        let entry = &state.entries()[position];
-        if entry.mode == Mode::COMMIT {
+        let entry = &state.entries[position];
+        if entry.mode == 0o160000 {
             return Err(refuse(AddRefusal::Submodule(path.to_vec())));
         }
-        if entry.flags.contains(Flags::SKIP_WORKTREE) {
+        if entry.skip_worktree {
             return Err(refuse(AddRefusal::SkipWorktree(path.to_vec())));
         }
-        if entry.flags.contains(Flags::ASSUME_VALID) {
+        if entry.assume_valid {
             return Err(refuse(AddRefusal::AssumeUnchanged(path.to_vec())));
         }
     }
     Ok(())
 }
 
-fn encode_index(state: &gix::index::State) -> Result<Vec<u8>, Error> {
+fn encode_index(state: &IndexState) -> Result<Vec<u8>, Error> {
     use rgit_kernel::index;
 
-    let hash = state.object_hash();
-    let entries = crate::inspection::kernel_index_entries(state)?;
+    let hash = state.hash;
+    let entries: Vec<_> = state
+        .entries
+        .iter()
+        .map(StoredEntry::kernel_entry)
+        .collect();
     let version = if entries
         .iter()
         .any(|entry| entry.skip_worktree || entry.intent_to_add)
@@ -650,70 +609,69 @@ fn encode_index(state: &gix::index::State) -> Result<Vec<u8>, Error> {
     } else {
         index::Version::V2
     };
-    let mut bytes =
-        match index::encode_body(&entries, version, crate::inspection::kernel_hash(hash)?) {
-            Ok(bytes) => bytes,
-            // The kernel codec admits only the portable path subset. Keep
-            // existing Unix index paths writable after anchored validation.
-            #[cfg(unix)]
-            Err(rgit_kernel::KernelError::InvalidPath) => {
-                for entry in &entries {
-                    crate::inspection::validate_path(entry.path)?;
-                }
-                let mut bytes = Vec::new();
-                state.write_to(
-                    &mut bytes,
-                    gix::index::write::Options {
-                        extensions: gix::index::write::Extensions::Given {
-                            tree_cache: false,
-                            end_of_index_entry: false,
-                        },
-                        skip_hash: false,
-                    },
-                )?;
-                bytes
-            }
-            Err(error) => return Err(error.into()),
-        };
+    let mut bytes = match index::encode_body(&entries, version, hash) {
+        Ok(bytes) => bytes,
+        #[cfg(unix)]
+        Err(rgit_kernel::KernelError::InvalidPath) => {
+            crate::inspection::encode_native_index(&entries, version)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     let digest = crate::inspection::hash_bytes(hash, &bytes)?;
     bytes.extend_from_slice(digest.as_slice());
     Ok(bytes)
 }
 
-fn apply_changes(
-    state: &mut gix::index::State,
-    changes: &BTreeMap<Vec<u8>, Change>,
-    had_index: bool,
-) {
+fn apply_changes(state: &mut IndexState, changes: &BTreeMap<Vec<u8>, Change>, had_index: bool) {
     // Racy-git: entries we keep but did not restage, modified in the same
     // second as (or after) the old index was written, must not look clean
     // against the newer index file. Size 0 forces a content comparison.
-    let racy_second = had_index.then(|| state.timestamp().unix_seconds());
-    for entry in state.entries_mut() {
+    let racy_second =
+        had_index.then(
+            || match state.modified.duration_since(std::time::UNIX_EPOCH) {
+                Ok(duration) => duration.as_secs() as i64,
+                Err(error) => {
+                    -(error.duration().as_secs() as i64)
+                        - i64::from(error.duration().subsec_nanos() != 0)
+                }
+            },
+        );
+    for entry in &mut state.entries {
         if let Some(second) = racy_second
-            && entry.stage_raw() == 0
-            && entry.mode != Mode::COMMIT
+            && entry.stage == 0
+            && entry.mode != 0o160000
             && i64::from(entry.stat.mtime.secs) >= second
         {
             entry.stat.size = 0;
         }
     }
-    state.remove_entries(|_, path, entry| {
-        entry.stage_raw() == 0 && changes.contains_key(path.as_ref() as &[u8])
-    });
+    state
+        .entries
+        .retain(|entry| entry.stage != 0 || !changes.contains_key(&entry.path));
     for (path, change) in changes {
         if let Change::Stage { mode, id, stat, .. } = change {
-            state.dangerously_push_entry(*stat, *id, Flags::empty(), *mode, BStr::new(path));
+            state.entries.push(StoredEntry {
+                path: path.clone(),
+                mode: *mode,
+                id: *id,
+                stat: *stat,
+                stage: 0,
+                assume_valid: false,
+                skip_worktree: false,
+                intent_to_add: false,
+            });
         }
     }
-    state.sort_entries();
+    state
+        .entries
+        .sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
 }
 
 /// With `core.ignorecase`/`core.precomposeUnicode`, refuse a new path whose
 /// case-folded spelling (or that of a leading directory) matches a different
 /// existing spelling, and new names that are not precomposed (NFC).
 fn check_spelling(
-    state: &gix::index::State,
+    state: &IndexState,
     tracked: &BTreeMap<Vec<u8>, Tracked>,
     changes: &BTreeMap<Vec<u8>, Change>,
     config: AddConfig,
@@ -727,11 +685,7 @@ fn check_spelling(
         .collect();
     if config.precompose {
         for path in &new {
-            let original = BStr::new(path.as_slice());
-            if matches!(
-                gix::utils::str::precompose_bstr(original.into()),
-                std::borrow::Cow::Owned(_)
-            ) {
+            if std::str::from_utf8(path).is_ok_and(|name| !unicode_normalization::is_nfc(name)) {
                 return Err(refuse(AddRefusal::Spelling((*path).clone())));
             }
         }
@@ -760,10 +714,10 @@ fn check_spelling(
         }
         Ok(())
     };
-    for entry in state.entries() {
-        let path = entry.path(state);
+    for entry in &state.entries {
+        let path = &entry.path;
         if changes
-            .get(path.as_ref() as &[u8])
+            .get(path)
             .is_some_and(|change| matches!(change, Change::Remove))
         {
             continue;
@@ -781,47 +735,29 @@ fn check_spelling(
 /// Builtin conversions that `git add` would apply. Content for which the
 /// conversion is the identity is staged verbatim; anything else is refused.
 fn conversion_refusal(
-    attributes: &gix::attrs::search::Outcome,
+    attributes: &BTreeMap<Vec<u8>, Attribute>,
     data: &[u8],
     config: AddConfig,
 ) -> Option<&'static str> {
-    use gix::attrs::StateRef;
-    let mut text = StateRef::Unspecified;
-    let mut crlf = StateRef::Unspecified;
-    let mut eol = StateRef::Unspecified;
-    let mut ident = StateRef::Unspecified;
-    for item in attributes.iter_selected() {
-        let state = item.assignment.state;
-        match item.assignment.name.as_str() {
-            "filter" if !matches!(state, StateRef::Unspecified | StateRef::Unset) => {
-                return Some("a filter driver");
-            }
-            "working-tree-encoding"
-                if !matches!(state, StateRef::Unspecified | StateRef::Unset) =>
-            {
-                return Some("working-tree-encoding conversion");
-            }
-            "text" => text = state,
-            "crlf" => crlf = state,
-            "eol" => eol = state,
-            "ident" => ident = state,
-            _ => {}
-        }
+    let attr = |key: &[u8]| attributes.get(key).unwrap_or(&Attribute::Unspecified);
+    let enabled = |attr: &Attribute| matches!(attr, Attribute::Set | Attribute::Value(_));
+    if enabled(attr(b"filter")) {
+        return Some("a filter driver");
     }
-    if matches!(ident, StateRef::Set | StateRef::Value(_)) && contains(data, b"$Id") {
+    if enabled(attr(b"working-tree-encoding")) {
+        return Some("working-tree-encoding conversion");
+    }
+    if enabled(attr(b"ident")) && contains(data, b"$Id") {
         return Some("ident keyword collapsing");
     }
-    let text_like = if matches!(text, StateRef::Unspecified) {
-        crlf
-    } else {
-        text
+    let text_like = match attr(b"text") {
+        Attribute::Unspecified => attr(b"crlf"),
+        text => text,
     };
     let converts = match text_like {
-        StateRef::Unset => false,
-        StateRef::Set | StateRef::Value(_) => true,
-        StateRef::Unspecified => {
-            matches!(eol, StateRef::Set | StateRef::Value(_)) || config.autocrlf
-        }
+        Attribute::Unset => false,
+        Attribute::Set | Attribute::Value(_) => true,
+        Attribute::Unspecified => enabled(attr(b"eol")) || config.autocrlf,
     };
     if converts {
         if contains(data, b"\r\n") {
@@ -843,9 +779,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 struct Expander<'a> {
     snapshot: &'a MetadataSnapshot,
     wt: &'a Anchor,
-    state: &'a gix::index::State,
+    state: &'a IndexState,
     tracked: &'a BTreeMap<Vec<u8>, Tracked>,
-    stack: &'a mut gix::worktree::Stack,
     config: AddConfig,
     selected: &'a mut BTreeSet<Vec<u8>>,
     fresh: &'a mut BTreeSet<Vec<u8>>,
@@ -945,7 +880,7 @@ impl Expander<'_> {
             }
             if let Some(slot) = self.tracked.get(&prefix)
                 && let Some(position) = slot.stage0
-                && self.state.entries()[position].mode == Mode::COMMIT
+                && self.state.entries[position].mode == 0o160000
             {
                 return Err(refuse(AddRefusal::Submodule(prefix)));
             }
@@ -967,12 +902,7 @@ impl Expander<'_> {
     }
 
     fn excluded(&mut self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
-        self.snapshot.check(path, is_dir)?;
-        let mode = is_dir.then_some(Mode::DIR);
-        Ok(self
-            .stack
-            .at_entry(BStr::new(path), mode, self.snapshot)?
-            .is_excluded())
+        self.snapshot.is_ignored(path, is_dir)
     }
 
     /// Collect untracked, unignored files and symlinks below `spec`. Tracked
@@ -996,7 +926,7 @@ impl Expander<'_> {
                     Kind::Dir => {
                         if let Some(slot) = self.tracked.get(&path)
                             && let Some(position) = slot.stage0
-                            && self.state.entries()[position].mode == Mode::COMMIT
+                            && self.state.entries[position].mode == 0o160000
                         {
                             // Gitlinks below a pathspec were refused already.
                             continue;
@@ -1142,18 +1072,14 @@ fn read_worktree(wt: &Anchor, path: &[u8], symlink: bool) -> Result<(Vec<u8>, St
 
 /// Like Git without a trusted executable bit, keep a regular entry's mode
 /// (otherwise 100644); with one, use the bit seen on the read descriptor.
-fn file_mode(config: AddConfig, existing: Option<Mode>, executable: bool) -> Mode {
+fn file_mode(config: AddConfig, existing: Option<u32>, executable: bool) -> u32 {
     if !config.filemode {
         return match existing {
-            Some(mode) if mode == Mode::FILE_EXECUTABLE => Mode::FILE_EXECUTABLE,
-            _ => Mode::FILE,
+            Some(0o100755) => 0o100755,
+            _ => 0o100644,
         };
     }
-    if executable {
-        Mode::FILE_EXECUTABLE
-    } else {
-        Mode::FILE
-    }
+    if executable { 0o100755 } else { 0o100644 }
 }
 
 /// Git's executable test (`S_IXUSR`) on the descriptor's own metadata.
@@ -1211,7 +1137,6 @@ fn since_epoch(time: std::io::Result<std::time::SystemTime>) -> Result<std::time
 /// Index stat data as C Git records it (`st_ctime`, not birth time).
 #[cfg(unix)]
 fn stat_of(metadata: &fs::Metadata) -> Result<Stat, Error> {
-    use gix::index::entry::stat::Time;
     use std::os::unix::fs::MetadataExt;
     // Truncation to 32 bits matches Git's on-disk index fields.
     Ok(Stat {
@@ -1233,7 +1158,6 @@ fn stat_of(metadata: &fs::Metadata) -> Result<Stat, Error> {
 
 #[cfg(not(unix))]
 fn stat_of(metadata: &fs::Metadata) -> Result<Stat, Error> {
-    use gix::index::entry::stat::Time;
     let time = |time: std::io::Result<std::time::SystemTime>| -> Result<Time, Error> {
         let duration = since_epoch(time)?;
         Ok(Time {
@@ -1253,7 +1177,6 @@ fn stat_of(metadata: &fs::Metadata) -> Result<Stat, Error> {
 /// anchor. Ownership is not part of [`Meta`]; it is recorded as 0, which only
 /// makes C Git re-check the link's content.
 fn stat_of_link(meta: &Meta) -> Stat {
-    use gix::index::entry::stat::Time;
     // Truncation to 32 bits matches Git's on-disk index fields.
     Stat {
         mtime: Time {
@@ -1327,29 +1250,27 @@ fn has_git_marker(wt: &Anchor, directory: &[u8]) -> Result<bool, Error> {
 /// Largest `.gitignore`/`.gitattributes` file accepted (as for status).
 const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
 
-/// The `.gitignore`/`.gitattributes` content of every directory an ignore or
-/// attribute lookup of this `add` can consult, read before any lookup with
-/// `Anchor::open_read` through the worktree anchor (no-follow, non-blocking)
-/// and validated on the opened descriptor:
-/// a symlink, FIFO, special or oversized file is refused, never followed or
-/// waited on. Gitoxide receives the bytes through id mappings and this
-/// in-memory object source, so a later swap of a metadata file cannot affect
-/// or block the lookup. A lookup in a directory that was not pre-read is an
-/// error rather than a silent "no patterns".
+/// Anchored metadata bytes retained for the duration of one operation.
 pub(crate) struct MetadataSnapshot {
-    hash: gix::hash::Kind,
+    fold: bool,
     scanned: HashSet<Vec<u8>>,
-    files: BTreeMap<Vec<u8>, ObjectId>,
-    blobs: HashMap<ObjectId, Vec<u8>>,
+    files: BTreeMap<Vec<u8>, Vec<u8>>,
+    info_exclude: Option<Vec<u8>>,
+    info_attributes: Option<Vec<u8>>,
 }
 
 impl MetadataSnapshot {
-    pub(crate) fn new(hash: gix::hash::Kind) -> Self {
+    pub(crate) fn new(
+        fold: bool,
+        info_exclude: Option<Vec<u8>>,
+        info_attributes: Option<Vec<u8>>,
+    ) -> Self {
         Self {
-            hash,
+            fold,
             scanned: HashSet::new(),
             files: BTreeMap::new(),
-            blobs: HashMap::new(),
+            info_exclude,
+            info_attributes,
         }
     }
 
@@ -1453,89 +1374,38 @@ impl MetadataSnapshot {
             let Some(bytes) = read_metadata_leaf(wt, &relative)? else {
                 continue;
             };
-            self.insert(relative, bytes)?;
+            self.insert(relative, bytes);
         }
         Ok(())
     }
 
-    pub(crate) fn insert(&mut self, relative: Vec<u8>, bytes: Vec<u8>) -> Result<(), Error> {
-        let id = gix::objs::compute_hash(self.hash, ObjectKind::Blob, &bytes)?;
-        self.files.insert(relative, id);
-        self.blobs.insert(id, bytes);
-        Ok(())
+    pub(crate) fn insert(&mut self, relative: Vec<u8>, bytes: Vec<u8>) {
+        self.files.insert(relative, bytes);
     }
 
     pub(crate) fn bytes(&self, path: &[u8]) -> Option<&[u8]> {
-        self.files
-            .get(path)
-            .and_then(|id| self.blobs.get(id))
-            .map(Vec::as_slice)
+        self.files.get(path).map(Vec::as_slice)
     }
 
-    /// Gitoxide loads `info/attributes` right after the root `.gitattributes`
-    /// as a never-popped list. Appending it to the root list reproduces that
-    /// precedence exactly while serving it from memory.
-    pub(crate) fn add_info_attributes(&mut self, info: &[u8]) -> Result<(), Error> {
-        let mut root = self
-            .files
-            .get(&b".gitattributes"[..])
-            .and_then(|id| self.blobs.get(id))
-            .cloned()
-            .unwrap_or_default();
-        if !root.is_empty() && !root.ends_with(b"\n") {
-            root.push(b'\n');
-        }
-        root.extend_from_slice(info);
-        self.insert(b".gitattributes".to_vec(), root)
+    pub(crate) fn attributes(&self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
+        self.check(path, false)?;
+        Ok(crate::store::attributes::from_snapshot(
+            path,
+            self.fold,
+            self.info_attributes.as_deref(),
+            |name| self.bytes(name),
+        )?)
     }
 
-    /// The attribute and ignore stack over this snapshot: per-directory files
-    /// through id mappings, `info/exclude` as an in-memory global list. No
-    /// file is opened by Gitoxide; `root` only labels the virtual stack.
-    pub(crate) fn stack(
-        &self,
-        root: &Path,
-        ignorecase: bool,
-        info_exclude: Option<&[u8]>,
-        precious: bool,
-    ) -> Result<gix::worktree::Stack, Error> {
-        use gix::worktree::stack::state;
-        let case = if ignorecase {
-            gix::glob::pattern::Case::Fold
-        } else {
-            gix::glob::pattern::Case::Sensitive
-        };
-        let parse = gix::ignore::search::Ignore {
-            support_precious: precious,
-        };
-        let mut buf = Vec::new();
-        let mut collection = gix::attrs::search::MetadataCollection::default();
-        let globals = gix::attrs::Search::new_globals(
-            std::iter::empty::<PathBuf>(),
-            &mut buf,
-            &mut collection,
-        )?;
-        let attributes = state::Attributes::new(
-            globals,
-            None,
-            state::attributes::Source::IdMapping,
-            collection,
-        );
-        let mut excludes = gix::ignore::Search::default();
-        if let Some(bytes) = info_exclude {
-            excludes.add_patterns_buffer(bytes, "info/exclude", None, parse)?;
-        }
-        let ignore = state::Ignore::new(
-            gix::ignore::Search::default(),
-            excludes,
-            None,
-            state::ignore::Source::IdMapping,
-            parse,
-        );
-        let state = gix::worktree::stack::State::AttributesAndIgnoreStack { attributes, ignore };
-        let index = self.index();
-        let mappings = state.id_mappings_from_index(&index, index.path_backing(), case);
-        Ok(gix::worktree::Stack::new(root, state, case, buf, mappings))
+    pub(crate) fn is_ignored(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
+        self.check(path, false)?;
+        Ok(crate::store::ignore::from_snapshot(
+            path,
+            is_dir,
+            self.fold,
+            self.info_exclude.as_deref(),
+            |name| self.bytes(name),
+        )?)
     }
 
     /// Every directory a lookup of `path` consults must have been pre-read.
@@ -1559,42 +1429,6 @@ impl MetadataSnapshot {
                 "ignore/attribute lookup outside the pre-read directories",
             ))
         }
-    }
-
-    /// A synthetic index naming each pre-read file, from which Gitoxide
-    /// derives its path-to-blob mappings.
-    fn index(&self) -> gix::index::State {
-        let mut index = gix::index::State::new(self.hash);
-        for (path, id) in &self.files {
-            index.dangerously_push_entry(
-                Stat::default(),
-                *id,
-                Flags::empty(),
-                Mode::FILE,
-                BStr::new(path),
-            );
-        }
-        index.sort_entries();
-        index
-    }
-}
-
-impl gix::objs::Find for MetadataSnapshot {
-    fn try_find<'a>(
-        &self,
-        id: &gix::hash::oid,
-        buffer: &'a mut Vec<u8>,
-    ) -> gix::Result<Option<gix::objs::Data<'a>>> {
-        let Some(bytes) = self.blobs.get(id) else {
-            return Ok(None);
-        };
-        buffer.clear();
-        buffer.extend_from_slice(bytes);
-        Ok(Some(gix::objs::Data {
-            kind: ObjectKind::Blob,
-            object_hash: self.hash,
-            data: buffer.as_slice(),
-        }))
     }
 }
 
@@ -1673,7 +1507,7 @@ fn read_index_bytes(git: &Anchor) -> Result<Option<(Vec<u8>, std::time::SystemTi
 impl Repository {
     /// The index as read through the Git directory anchor (an absent index
     /// is empty); never opened by path.
-    pub(crate) fn read_index_anchored(&self, git: &Anchor) -> Result<gix::index::File, Error> {
+    pub(crate) fn read_index_anchored(&self, git: &Anchor) -> Result<IndexState, Error> {
         super::failpoint("inspect.before-index-read")?;
         let read = read_index_bytes(git)?;
         self.decode_read_index(read.as_ref())
@@ -1682,13 +1516,15 @@ impl Repository {
     fn decode_read_index(
         &self,
         read: Option<&(Vec<u8>, std::time::SystemTime)>,
-    ) -> Result<gix::index::File, Error> {
+    ) -> Result<IndexState, Error> {
         match read {
             Some((bytes, modified)) => self.decode_index(bytes, *modified),
-            None => Ok(gix::index::File::from_state(
-                gix::index::State::new(self.inner.object_hash()),
-                self.inner.index_path(),
-            )),
+            None => Ok(IndexState {
+                entries: Vec::new(),
+                hash: self.object_hash(),
+                version: 2,
+                modified: std::time::UNIX_EPOCH,
+            }),
         }
     }
 }

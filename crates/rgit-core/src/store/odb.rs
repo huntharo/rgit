@@ -39,7 +39,7 @@ pub struct ObjectDatabase {
 }
 
 impl ObjectDatabase {
-    fn open(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
+    pub(crate) fn open(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
         let objects = shared.sub(b"objects")?;
         if objects.lstat(b"info/alternates")?.is_some() {
             return Err(Error::Unsupported("object alternates"));
@@ -65,27 +65,33 @@ impl ObjectDatabase {
     }
 }
 
-pub(super) struct ReadSession<'a> {
-    db: &'a ObjectDatabase,
-    catalog: Option<Catalog>,
+pub(crate) struct ReadSession<D> {
+    db: D,
+    catalog: Option<Option<Catalog>>,
 }
 
-impl<'a> ReadSession<'a> {
-    pub(super) fn new(db: &'a ObjectDatabase) -> Self {
+impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
+    pub(crate) fn new(db: D) -> Self {
         Self { db, catalog: None }
     }
 
-    pub(super) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
-        if oid.kind() != self.db.kind {
+    pub(crate) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
+        let db = self.db.borrow();
+        if oid.kind() != db.kind {
             return Err(Error::Malformed("object ID for this repository"));
         }
-        if let Some(object) = loose::read(&self.db.objects, oid)? {
+        if let Some(object) = loose::read(&db.objects, oid)? {
             return Ok(object);
         }
+        self.read_packed(oid)
+    }
+
+    pub(crate) fn read_packed(&mut self, oid: Oid) -> Result<Object, Error> {
+        let db = self.db.borrow();
         if self.catalog.is_none() {
-            self.catalog = Catalog::open(&self.db.objects, self.db.kind)?;
+            self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
         }
-        let Some(catalog) = &mut self.catalog else {
+        let Some(Some(catalog)) = &mut self.catalog else {
             return Err(Error::MissingObject(oid));
         };
         let (mut slot, mut entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
@@ -99,7 +105,9 @@ impl<'a> ReadSession<'a> {
             let (kind, data) = catalog.read(slot, entry)?;
             if let pack::Kind::Object(kind) = kind {
                 let object = Object { kind, data };
-                loose::verify(entry.oid, &object)?;
+                if let Some(oid) = entry.oid {
+                    loose::verify(oid, &object)?;
+                }
                 break object;
             }
             if deltas.len() == DELTA_LIMIT {
@@ -112,13 +120,18 @@ impl<'a> ReadSession<'a> {
             deltas.push((entry.oid, data));
             match kind {
                 pack::Kind::Object(_) => return Err(Error::Malformed("delta kind")),
-                pack::Kind::Offset(offset) => entry = catalog.index(slot)?.at(offset)?,
+                pack::Kind::Offset(offset) => entry = catalog.at(slot, offset, None)?,
                 pack::Kind::Reference(base) => {
                     // A closed pack normally contains its base. Keep this
                     // lookup pack-local first even if MIDX chose a duplicate.
-                    if let Some(base_entry) = catalog.index(slot)?.find(base)? {
+                    if let Some(base_entry) = catalog
+                        .index(slot)?
+                        .map(|index| index.find(base))
+                        .transpose()?
+                        .flatten()
+                    {
                         entry = base_entry;
-                    } else if let Some(object) = loose::read(&self.db.objects, base)? {
+                    } else if let Some(object) = loose::read(&db.objects, base)? {
                         break object;
                     } else {
                         (slot, entry) = catalog.lookup(base)?.ok_or(Error::MissingObject(base))?;
@@ -128,9 +141,61 @@ impl<'a> ReadSession<'a> {
         };
         for (id, delta) in deltas.into_iter().rev() {
             object.data = pack::apply_delta(&object.data, &delta)?;
-            loose::verify(id, &object)?;
+            if let Some(id) = id {
+                loose::verify(id, &object)?;
+            }
         }
         Ok(object)
+    }
+
+    pub(super) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
+        let db = self.db.borrow();
+        let width = db.kind.byte_len();
+        let mut full = [b'0'; 64];
+        full[..hex.len()].copy_from_slice(hex);
+        let lower = Oid::from_hex(&full[..width * 2])?;
+        let prefix = &lower.as_bytes()[..hex.len().div_ceil(2)];
+        let mut result = None;
+        let mut record = |oid| {
+            if result.is_some_and(|previous| previous != oid) {
+                return Err(Error::Malformed("ambiguous abbreviated object ID"));
+            }
+            result = Some(oid);
+            Ok(())
+        };
+        let fanout = &hex[..2];
+        if db.objects.lstat(fanout)?.is_some() {
+            for (name, kind) in db.objects.read_dir(fanout)? {
+                if name.len() != width * 2 - 2 || !name.starts_with(&hex[2..]) {
+                    continue;
+                }
+                let spelling = [fanout, &name].concat();
+                if let Ok(oid) = Oid::from_hex(&spelling) {
+                    if !matches!(kind, Kind::File { .. }) {
+                        return Err(Error::Malformed("non-regular loose object"));
+                    }
+                    record(oid)?;
+                }
+            }
+        }
+        if self.catalog.is_none() {
+            self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
+        }
+        if let Some(Some(catalog)) = &mut self.catalog {
+            if let Some(midx) = &catalog.midx {
+                for oid in midx.with_prefix(db.kind, prefix, hex.len()) {
+                    record(oid?)?;
+                }
+            }
+            for slot in 0..catalog.slots.len() {
+                if let Some(index) = catalog.index(slot)? {
+                    for oid in index.with_prefix(prefix, hex.len()) {
+                        record(oid?)?;
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub(super) fn peel(
@@ -163,14 +228,14 @@ impl<'a> ReadSession<'a> {
                     let id = first
                         .strip_prefix(b"tree ")
                         .ok_or(Error::Malformed("commit tree header"))?;
-                    oid = oid_from_hex(self.db.kind, id)?;
+                    oid = oid_from_hex(self.db.borrow().kind, id)?;
                     declared = Some(ObjectKind::Tree);
                 }
                 (ObjectKind::Tag, _) => {
                     let id = first
                         .strip_prefix(b"object ")
                         .ok_or(Error::Malformed("tag target header"))?;
-                    oid = oid_from_hex(self.db.kind, id)?;
+                    oid = oid_from_hex(self.db.borrow().kind, id)?;
                     let kind = match lines.next() {
                         Some(b"type commit") => ObjectKind::Commit,
                         Some(b"type tree") => ObjectKind::Tree,
@@ -197,6 +262,7 @@ impl<'a> ReadSession<'a> {
 
 struct Slot {
     idx_name: Vec<u8>,
+    has_index: bool,
     index: Option<Index>,
     pack: Option<Pack>,
 }
@@ -239,20 +305,28 @@ impl Catalog {
                 }
             }
         }
-        for name in &names {
-            if on_disk.remove(name).is_none() {
+        let mut slots = Vec::new();
+        for name in names.drain(..) {
+            if !valid_idx(&name, hash) {
                 return Err(Error::Malformed("multi-pack-index pack name"));
             }
-        }
-        names.extend(on_disk.into_keys());
-        let slots = names
-            .into_iter()
-            .map(|idx_name| Slot {
-                idx_name,
+            let has_index = on_disk.remove(&name).is_some();
+            slots.push(Slot {
+                idx_name: name,
+                has_index,
                 index: None,
                 pack: None,
-            })
-            .collect();
+            });
+        }
+        slots.extend(on_disk.into_keys().map(|idx_name| Slot {
+            idx_name,
+            has_index: true,
+            index: None,
+            pack: None,
+        }));
+        if slots.len() > PACK_LIMIT {
+            return Err(Error::Limit("pack count"));
+        }
         Ok(Some(Self {
             pack_dir,
             hash,
@@ -262,12 +336,12 @@ impl Catalog {
         }))
     }
 
-    fn index(&mut self, slot: usize) -> Result<&Index, Error> {
+    fn index(&mut self, slot: usize) -> Result<Option<&Index>, Error> {
         let slot = self
             .slots
             .get_mut(slot)
             .ok_or(Error::Malformed("pack index slot"))?;
-        if slot.index.is_none() {
+        if slot.has_index && slot.index.is_none() {
             let raw = read_optional(
                 &self.pack_dir,
                 &slot.idx_name,
@@ -277,23 +351,31 @@ impl Catalog {
             self.index_budget -= raw.len();
             slot.index = Some(Index::parse(self.hash, raw)?);
         }
-        slot.index
-            .as_ref()
-            .ok_or(Error::Malformed("pack index slot"))
+        Ok(slot.index.as_ref())
     }
 
-    fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, Error> {
-        if let Some((slot, offset)) = self.midx.as_ref().and_then(|midx| midx.find(oid)) {
-            let entry = self.index(slot)?.at(offset)?;
-            if entry.oid != oid {
+    fn at(&mut self, slot: usize, offset: u64, oid: Option<Oid>) -> Result<Entry, Error> {
+        if let Some(index) = self.index(slot)? {
+            let entry = index.at(offset)?;
+            if oid.is_some() && entry.oid != oid {
                 return Err(Error::Malformed(
                     "multi-pack-index does not match pack index",
                 ));
             }
-            return Ok(Some((slot, entry)));
+            Ok(entry)
+        } else {
+            Ok(Entry::from_offset(offset, oid))
+        }
+    }
+
+    fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, Error> {
+        if let Some((slot, offset)) = self.midx.as_ref().and_then(|midx| midx.find(oid)) {
+            return Ok(Some((slot, self.at(slot, offset, Some(oid))?)));
         }
         for slot in 0..self.slots.len() {
-            if let Some(entry) = self.index(slot)?.find(oid)? {
+            if let Some(index) = self.index(slot)?
+                && let Some(entry) = index.find(oid)?
+            {
                 return Ok(Some((slot, entry)));
             }
         }
@@ -312,11 +394,12 @@ impl Catalog {
                 .ok_or(Error::Malformed("pack index name"))?
                 .to_vec();
             name.extend_from_slice(b".pack");
-            let index = slot
-                .index
-                .as_ref()
-                .ok_or(Error::Malformed("pack index slot"))?;
-            slot.pack = Some(Pack::open(&self.pack_dir, &name, index)?);
+            slot.pack = Some(Pack::open(
+                &self.pack_dir,
+                &name,
+                self.hash,
+                slot.index.as_ref(),
+            )?);
         }
         slot.pack
             .as_mut()

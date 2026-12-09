@@ -1,13 +1,13 @@
 //! Git pack v2 and pack index v2 (gitformat-pack).
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     ops::Range,
 };
 
 use super::{
     Error, HashKind, ObjectKind, Oid,
-    loose::{checksum, inflate},
+    loose::{checksum, inflate, inflate_stream},
     odb::OBJECT_LIMIT,
 };
 use crate::fsx::Anchor;
@@ -106,6 +106,33 @@ pub(super) fn find_oid(fanout: &[u8], oids: &[u8], oid: Oid) -> Option<usize> {
     None
 }
 
+pub(super) fn oids_with_prefix<'a>(
+    kind: HashKind,
+    oids: &'a [u8],
+    prefix: &'a [u8],
+    digits: usize,
+) -> impl Iterator<Item = Result<Oid, Error>> + 'a {
+    let width = kind.byte_len();
+    let mut low = 0;
+    let mut high = oids.len() / width;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if &oids[mid * width..][..prefix.len()] < prefix {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    oids[low * width..]
+        .chunks_exact(width)
+        .take_while(move |bytes| {
+            let whole = digits / 2;
+            bytes.starts_with(&prefix[..whole])
+                && (digits.is_multiple_of(2) || bytes[whole] & 0xf0 == prefix[whole] & 0xf0)
+        })
+        .map(move |bytes| Ok(Oid::from_bytes(kind, bytes)?))
+}
+
 pub(super) struct Index {
     kind: HashKind,
     raw: Vec<u8>,
@@ -118,10 +145,23 @@ pub(super) struct Index {
 
 #[derive(Clone, Copy)]
 pub(super) struct Entry {
-    pub(super) oid: Oid,
+    pub(super) oid: Option<Oid>,
     pub(super) offset: u64,
     end: Option<u64>,
-    crc: u32,
+    crc: Option<u32>,
+}
+
+impl Entry {
+    /// A multi-pack index provides an offset and, when directly selected by
+    /// OID, the expected object ID. It has no per-entry CRC or boundary.
+    pub(super) fn from_offset(offset: u64, oid: Option<Oid>) -> Self {
+        Self {
+            oid,
+            offset,
+            end: None,
+            crc: None,
+        }
+    }
 }
 
 impl Index {
@@ -214,6 +254,14 @@ impl Index {
         .transpose()
     }
 
+    pub(super) fn with_prefix<'a>(
+        &'a self,
+        prefix: &'a [u8],
+        digits: usize,
+    ) -> impl Iterator<Item = Result<Oid, Error>> + 'a {
+        oids_with_prefix(self.kind, &self.raw[self.oids.clone()], prefix, digits)
+    }
+
     pub(super) fn at(&self, offset: u64) -> Result<Entry, Error> {
         let order = self
             .by_offset
@@ -228,10 +276,10 @@ impl Index {
         let end = self.by_offset.get(order + 1).map(|&row| self.offsets[row]);
         let crc = word(&self.raw, self.crc + row * 4)?;
         Ok(Entry {
-            oid,
+            oid: Some(oid),
             offset,
             end,
-            crc,
+            crc: Some(crc),
         })
     }
 }
@@ -239,12 +287,18 @@ impl Index {
 pub(super) struct Pack {
     file: File,
     end: u64,
+    hash: HashKind,
 }
 
 impl Pack {
-    pub(super) fn open(anchor: &Anchor, name: &[u8], index: &Index) -> Result<Self, Error> {
+    pub(super) fn open(
+        anchor: &Anchor,
+        name: &[u8],
+        hash: HashKind,
+        index: Option<&Index>,
+    ) -> Result<Self, Error> {
         let (mut file, meta) = anchor.open_read(name)?;
-        let width = index.kind.byte_len() as u64;
+        let width = hash.byte_len() as u64;
         let end = meta
             .len
             .checked_sub(width)
@@ -258,26 +312,41 @@ impl Pack {
         if word(&header, 4)? != 2 {
             return Err(Error::Unsupported("pack format other than v2"));
         }
-        if word(&header, 8)? as usize != index.offsets.len()
-            || index
-                .by_offset
-                .last()
-                .map_or(end != PACK_HEADER, |&row| index.offsets[row] >= end)
+        let count = word(&header, 8)? as usize;
+        if count as u64 > end - PACK_HEADER || (count == 0) != (end == PACK_HEADER) {
+            return Err(Error::Malformed("pack count or bounds"));
+        }
+        if let Some(index) = index
+            && (count != index.offsets.len()
+                || index
+                    .by_offset
+                    .last()
+                    .map_or(end != PACK_HEADER, |&row| index.offsets[row] >= end))
         {
             return Err(Error::Malformed("pack count or bounds"));
         }
 
+        let expected = match index {
+            Some(index) => index.pack_hash,
+            None => {
+                let spelling = name
+                    .strip_prefix(b"pack-")
+                    .and_then(|name| name.strip_suffix(b".pack"))
+                    .ok_or(Error::Malformed("pack name"))?;
+                super::oid_from_hex(hash, spelling)?
+            }
+        };
         file.rewind()?;
-        let actual = checksum(index.kind, (&mut file).take(end))?;
+        let actual = checksum(hash, (&mut file).take(end))?;
         let mut trailer = [0; 32];
         file.read_exact(&mut trailer[..width as usize])?;
-        if actual != index.pack_hash || actual.as_bytes() != &trailer[..width as usize] {
+        if actual != expected || actual.as_bytes() != &trailer[..width as usize] {
             return Err(Error::Checksum("pack"));
         }
         if file.read(&mut [0])? != 0 {
             return Err(Error::Malformed("pack grew during read"));
         }
-        Ok(Self { file, end })
+        Ok(Self { file, end, hash })
     }
 
     pub(super) fn read(&mut self, entry: Entry) -> Result<(Kind, Vec<u8>), Error> {
@@ -289,60 +358,71 @@ impl Pack {
         if end > self.end {
             return Err(Error::Malformed("pack entry range"));
         }
-        if len > COMPRESSED_LIMIT as u64 {
-            return Err(Error::Limit("compressed pack entry size"));
-        }
         self.file.seek(SeekFrom::Start(entry.offset))?;
-        let mut record = Vec::new();
-        (&mut self.file).take(len).read_to_end(&mut record)?;
-        if record.len() as u64 != len || crc32fast::hash(&record) != entry.crc {
-            return Err(Error::Checksum("pack entry"));
-        }
-        let mut rest = record.as_slice();
-        let first = byte(&mut rest)?;
-        let size = integer(&mut rest, first & 0x80 != 0, u64::from(first & 15), 4)?;
-        if size > OBJECT_LIMIT as u64 {
-            return Err(Error::Limit("pack entry size"));
-        }
-        let kind = match (first >> 4) & 7 {
-            1 => Kind::Object(ObjectKind::Commit),
-            2 => Kind::Object(ObjectKind::Tree),
-            3 => Kind::Object(ObjectKind::Blob),
-            4 => Kind::Object(ObjectKind::Tag),
-            6 => {
-                let mut next = byte(&mut rest)?;
-                let mut distance = u64::from(next & 127);
-                while next & 128 != 0 {
-                    next = byte(&mut rest)?;
-                    distance = distance
-                        .checked_add(1)
-                        .and_then(|n| n.checked_mul(128))
-                        .and_then(|n| n.checked_add(u64::from(next & 127)))
-                        .ok_or(Error::Malformed("OFS_DELTA distance"))?;
-                }
-                let base = entry
-                    .offset
-                    .checked_sub(distance)
-                    .filter(|&base| distance != 0 && base >= PACK_HEADER)
-                    .ok_or(Error::Malformed("OFS_DELTA base offset"))?;
-                Kind::Offset(base)
+        let (kind, size, data) = if let Some(crc) = entry.crc {
+            if len > COMPRESSED_LIMIT as u64 {
+                return Err(Error::Limit("compressed pack entry size"));
             }
-            7 => {
-                let width = entry.oid.kind().byte_len();
-                let (id, remaining) = rest
-                    .split_at_checked(width)
-                    .ok_or(Error::Malformed("REF_DELTA base OID"))?;
-                rest = remaining;
-                Kind::Reference(Oid::from_bytes(entry.oid.kind(), id)?)
+            let mut record = Vec::new();
+            (&mut self.file).take(len).read_to_end(&mut record)?;
+            if record.len() as u64 != len || crc32fast::hash(&record) != crc {
+                return Err(Error::Checksum("pack entry"));
             }
-            _ => return Err(Error::Malformed("pack entry kind")),
+            let mut rest = record.as_slice();
+            let (kind, size) = read_header(&mut rest, entry.offset, self.hash)?;
+            (kind, size, inflate(rest, size)?)
+        } else {
+            // The MIDX selects an offset into a validated pack. Decode one
+            // zlib stream even when the next record has no MIDX entry.
+            let mut reader =
+                BufReader::new((&mut self.file).take(len.min(COMPRESSED_LIMIT as u64)));
+            let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
+            (kind, size, inflate_stream(&mut reader, size)?)
         };
-        let data = inflate(rest, size as usize)?;
-        if data.len() as u64 != size {
+        if data.len() != size {
             return Err(Error::Malformed("pack entry size"));
         }
         Ok((kind, data))
     }
+}
+
+fn read_header(input: &mut impl Read, offset: u64, hash: HashKind) -> Result<(Kind, usize), Error> {
+    let first = byte(input)?;
+    let size = integer(input, first & 0x80 != 0, u64::from(first & 15), 4)?;
+    if size > OBJECT_LIMIT as u64 {
+        return Err(Error::Limit("pack entry size"));
+    }
+    let kind = match (first >> 4) & 7 {
+        1 => Kind::Object(ObjectKind::Commit),
+        2 => Kind::Object(ObjectKind::Tree),
+        3 => Kind::Object(ObjectKind::Blob),
+        4 => Kind::Object(ObjectKind::Tag),
+        6 => {
+            let mut next = byte(input)?;
+            let mut distance = u64::from(next & 127);
+            while next & 128 != 0 {
+                next = byte(input)?;
+                distance = distance
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(128))
+                    .and_then(|n| n.checked_add(u64::from(next & 127)))
+                    .ok_or(Error::Malformed("OFS_DELTA distance"))?;
+            }
+            let base = offset
+                .checked_sub(distance)
+                .filter(|&base| distance != 0 && base >= PACK_HEADER)
+                .ok_or(Error::Malformed("OFS_DELTA base offset"))?;
+            Kind::Offset(base)
+        }
+        7 => {
+            let mut id = [0; 32];
+            let raw = &mut id[..hash.byte_len()];
+            input.read_exact(raw)?;
+            Kind::Reference(Oid::from_bytes(hash, raw)?)
+        }
+        _ => return Err(Error::Malformed("pack entry kind")),
+    };
+    Ok((kind, size as usize))
 }
 
 pub(super) enum Kind {
@@ -351,16 +431,14 @@ pub(super) enum Kind {
     Reference(Oid),
 }
 
-fn byte(bytes: &mut &[u8]) -> Result<u8, Error> {
-    let (&next, remaining) = bytes
-        .split_first()
-        .ok_or(Error::Malformed("truncated pack entry"))?;
-    *bytes = remaining;
-    Ok(next)
+fn byte(input: &mut impl Read) -> Result<u8, Error> {
+    let mut next = [0];
+    input.read_exact(&mut next)?;
+    Ok(next[0])
 }
 
 fn integer(
-    bytes: &mut &[u8],
+    bytes: &mut impl Read,
     mut more: bool,
     mut value: u64,
     mut shift: u32,

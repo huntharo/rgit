@@ -1,5 +1,5 @@
 //! Anchored worktree attributes with per-attribute precedence (gitattributes).
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use super::{
     Error, METADATA_LIMIT, Repository,
@@ -18,10 +18,10 @@ pub enum Attribute {
 type Assignment = (Vec<u8>, Attribute);
 type Attributes = BTreeMap<Vec<u8>, Attribute>;
 
-struct Source {
+struct Source<'a> {
     start: usize,
     macros_allowed: bool,
-    bytes: Vec<u8>,
+    bytes: Cow<'a, [u8]>,
 }
 
 impl Repository {
@@ -52,7 +52,7 @@ impl Repository {
                     sources.push(Source {
                         start: if parent == 0 { 0 } else { parent + 1 },
                         macros_allowed: parent == 0,
-                        bytes,
+                        bytes: Cow::Owned(bytes),
                     });
                 }
             }
@@ -61,55 +61,91 @@ impl Repository {
             sources.push(Source {
                 start: 0,
                 macros_allowed: true,
-                bytes,
+                bytes: Cow::Owned(bytes),
             });
         }
 
-        let mut macros = BTreeMap::from([(
-            b"binary".to_vec(),
-            vec![
-                (b"diff".to_vec(), Attribute::Unset),
-                (b"merge".to_vec(), Attribute::Unset),
-                (b"text".to_vec(), Attribute::Unset),
-            ],
-        )]);
-        for source in &sources {
-            if source.macros_allowed {
-                for line in glob::strip_bom(&source.bytes).split(|&b| b == b'\n') {
-                    if let Some((name, tail)) = token(line)
-                        && let Some(name) = name.strip_prefix(b"[attr]")
-                        && valid_name(name)
-                        && let Some(assignments) = assignments(tail)
-                    {
-                        macros.insert(name.to_vec(), assignments);
-                    }
-                }
-            }
-        }
-        let mut attributes = Attributes::new();
-        let mut budget = glob::budget();
-        let fold = self.settings().ignore_case;
-        for source in sources.iter().rev() {
-            for line in glob::strip_bom(&source.bytes).rsplit(|&b| b == b'\n') {
-                let Some((pattern, tail)) = token(line) else {
-                    continue;
-                };
-                if pattern.starts_with(b"!") || pattern.starts_with(b"[attr]") {
-                    continue;
-                }
-                if Pattern::new(&pattern).matches(
-                    &path[source.start..],
-                    directory,
-                    fold,
-                    &mut budget,
-                )? && let Some(assignments) = assignments(tail)
-                {
-                    assign(&assignments, &macros, &mut attributes, &mut budget)?;
-                }
-            }
-        }
-        Ok(attributes)
+        evaluate(path, directory, self.settings().ignore_case, &sources)
     }
+}
+
+/// Evaluate a pre-read metadata snapshot without reopening files by name.
+pub(crate) fn from_snapshot<'a>(
+    path: &[u8],
+    fold: bool,
+    info: Option<&'a [u8]>,
+    mut get: impl FnMut(&[u8]) -> Option<&'a [u8]>,
+) -> Result<Attributes, Error> {
+    let mut sources = Vec::new();
+    for parent in std::iter::once(0).chain(glob::parents(path)) {
+        let name = glob::metadata_path(&path[..parent], b".gitattributes");
+        if let Some(bytes) = get(&name) {
+            sources.push(Source {
+                start: if parent == 0 { 0 } else { parent + 1 },
+                macros_allowed: parent == 0,
+                bytes: Cow::Borrowed(bytes),
+            });
+        }
+    }
+    if let Some(bytes) = info {
+        sources.push(Source {
+            start: 0,
+            macros_allowed: true,
+            bytes: Cow::Borrowed(bytes),
+        });
+    }
+    evaluate(path, false, fold, &sources)
+}
+
+fn evaluate(
+    path: &[u8],
+    directory: bool,
+    fold: bool,
+    sources: &[Source<'_>],
+) -> Result<Attributes, Error> {
+    let mut macros = BTreeMap::from([(
+        b"binary".to_vec(),
+        vec![
+            (b"diff".to_vec(), Attribute::Unset),
+            (b"merge".to_vec(), Attribute::Unset),
+            (b"text".to_vec(), Attribute::Unset),
+        ],
+    )]);
+    for source in sources {
+        if source.macros_allowed {
+            for line in glob::strip_bom(&source.bytes).split(|&b| b == b'\n') {
+                if let Some((name, tail)) = token(line)
+                    && let Some(name) = name.strip_prefix(b"[attr]")
+                    && valid_name(name)
+                    && let Some(assignments) = assignments(tail)
+                {
+                    macros.insert(name.to_vec(), assignments);
+                }
+            }
+        }
+    }
+    let mut attributes = Attributes::new();
+    let mut budget = glob::budget();
+    for source in sources.iter().rev() {
+        for line in glob::strip_bom(&source.bytes).rsplit(|&b| b == b'\n') {
+            let Some((pattern, tail)) = token(line) else {
+                continue;
+            };
+            if pattern.starts_with(b"!") || pattern.starts_with(b"[attr]") {
+                continue;
+            }
+            if Pattern::new(&pattern).matches(
+                &path[source.start..],
+                directory,
+                fold,
+                &mut budget,
+            )? && let Some(assignments) = assignments(tail)
+            {
+                assign(&assignments, &macros, &mut attributes, &mut budget)?;
+            }
+        }
+    }
+    Ok(attributes)
 }
 
 fn assign(

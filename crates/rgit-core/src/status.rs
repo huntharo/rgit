@@ -28,7 +28,7 @@ impl Repository {
         let wt = self.worktree_anchor()?;
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
-        let entries = entries(&*self.read_index_anchored(&git)?);
+        let entries = entries(&self.read_index_anchored(&git)?);
         if entries.iter().any(|entry| entry.mode == 0o160000) {
             return Err(Error::UnsupportedCapability("submodule worktree status"));
         }
@@ -106,27 +106,21 @@ impl Repository {
     }
 
     pub(crate) fn inspection_execution_policy(&self) -> Result<(), Error> {
-        let snapshot = self.inner.config_snapshot();
-        let config = snapshot.plumbing();
-        if config.string("core.attributesfile").is_some()
-            || config.string("core.excludesfile").is_some()
+        if self.config_value("core.attributesfile").is_some()
+            || self.config_value("core.excludesfile").is_some()
         {
             return Err(Error::UnsupportedCapability(
                 "custom attribute/ignore paths require a file-access policy",
             ));
         }
-        if let Some(sections) = config.sections_by_name("filter") {
-            for section in sections {
-                for name in section.value_names() {
-                    if ["clean", "smudge", "process"]
-                        .iter()
-                        .any(|key| name.eq_ignore_ascii_case(key))
-                    {
-                        return Err(Error::UnsupportedCapability(
-                            "external conversion filters require an execution grant",
-                        ));
-                    }
-                }
+        for config in std::iter::once(self.inner.config()).chain(self.inner.worktree_config()) {
+            if config.entries().iter().any(|entry| {
+                entry.section.as_ref() == b"filter"
+                    && matches!(entry.name.as_slice(), b"clean" | b"smudge" | b"process")
+            }) {
+                return Err(Error::UnsupportedCapability(
+                    "external conversion filters require an execution grant",
+                ));
             }
         }
         Ok(())

@@ -13,6 +13,52 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  policy:
+    name: Workspace policy and LOC
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 scripts/check-policy.py
+      - name: Install loccount 2.29
+        id: loccount
+        continue-on-error: true
+        run: |
+          if command -v loccount >/dev/null && [[ "$(loccount -V)" == 'loccount 2.29' ]]; then
+            exit 0
+          fi
+          git init "$RUNNER_TEMP/loccount"
+          git -C "$RUNNER_TEMP/loccount" fetch --depth=1 \
+            https://gitlab.com/esr/loccount.git 6fe73b03734517b73276cf21dad71c196602640d
+          git -C "$RUNNER_TEMP/loccount" checkout --detach FETCH_HEAD
+          python3 -m venv "$RUNNER_TEMP/loccount-python"
+          "$RUNNER_TEMP/loccount-python/bin/python3" -m pip install 'PyYAML==6.0.3'
+          PATH="$RUNNER_TEMP/loccount-python/bin:$PATH" make -C "$RUNNER_TEMP/loccount" loccount
+          echo "$RUNNER_TEMP/loccount" >> "$GITHUB_PATH"
+      - name: Record LOC report
+        env:
+          LOCCOUNT_INSTALL: ${{ steps.loccount.outcome }}
+        run: |
+          report="$RUNNER_TEMP/loc-report.json"
+          if [[ "$LOCCOUNT_INSTALL" == failure ]]; then
+            echo '{"status":"skipped","reason":"loccount 2.29 installation failed"}' > "$report"
+          else
+            python3 scripts/loc-report.py --rgit . --format json > "$report"
+          fi
+          {
+            echo '## Lines of code'
+            echo
+            jq -r 'if .status == "ok" then
+              .reports[] | "\(.total.sloc) source lines across \(.total.files) files at `\(.commit)`."
+              else "Skipped. \(.reason)." end' "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: loc-report
+          path: ${{ runner.temp }}/loc-report.json
+          if-no-files-found: error
   style:
     name: Format and Clippy
     runs-on: ubuntu-latest

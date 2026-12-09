@@ -3,13 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
-use gix::bstr::ByteSlice;
+use bstr::ByteSlice;
 use rgit_kernel::{KernelError, dag::Dag};
 
+use crate::inspection::{object_link_line, store_corrupt};
+use crate::store::HashKind;
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
 /// Per-query bounds on retained graph nodes and parent links.
-/// These are not bounds on Gitoxide's object/pack decompression memory.
+/// The object store enforces its own decompression limits.
 #[derive(Debug, Clone, Copy)]
 pub struct GraphLimits {
     pub max_commits: usize,
@@ -64,53 +66,52 @@ impl Repository {
     }
 
     fn commit_id(&self, revision: &BStr) -> Result<ObjectId, Error> {
-        let mut id = self.resolve(revision)?;
-        for _ in 0..64 {
-            let object = self.inner.find_object(id)?;
-            match object.kind {
-                ObjectKind::Commit => return Ok(id),
-                ObjectKind::Tag => id = object.try_to_tag_ref()?.target(),
-                actual => {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Commit,
-                        actual,
-                    });
-                }
-            }
-        }
-        Err(Error::PeelLimit)
+        let id = self.resolve(revision)?;
+        let (oid, _) = self
+            .inner
+            .object_database()?
+            .peel(id.oid(), ObjectKind::Commit.kernel())?;
+        Ok(oid.into())
     }
 
     fn commit_graph(&self, roots: &[ObjectId], limits: GraphLimits) -> Result<Graph, Error> {
-        let references = self.inner.references()?;
-        if let Some(reference) = references.prefixed("refs/replace/")?.next() {
-            reference?;
+        if self.inner.has_replacement_refs()? {
             return Err(Error::UnsupportedHistory("replacement refs"));
         }
-        match std::fs::metadata(self.inner.common_dir().join("info/grafts")) {
-            Ok(metadata) if metadata.len() > 0 => {
-                return Err(Error::UnsupportedHistory("commit grafts"));
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
+        let common = self.common_anchor()?;
+        if common
+            .lstat(b"info/grafts")?
+            .is_some_and(|meta| meta.len > 0)
+        {
+            return Err(Error::UnsupportedHistory("commit grafts"));
         }
         let shallow = self.shallow_boundaries(limits)?;
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
         Graph::load(roots, limits, |id| {
-            let object = self.inner.find_object(id)?;
-            let commit = object.try_to_commit_ref()?;
-            if shallow.contains(&id) {
-                Ok(Vec::new())
-            } else {
-                Ok(commit.parents().collect())
+            let (actual, data) = objects.read(id)?;
+            if actual != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual,
+                });
             }
+            let parents = commit_parents(&data, self.object_hash())?;
+            Ok(if shallow.contains(&id) {
+                Vec::new()
+            } else {
+                parents
+            })
         })
     }
 
     fn shallow_boundaries(&self, limits: GraphLimits) -> Result<HashSet<ObjectId>, Error> {
-        let file = match std::fs::File::open(self.inner.shallow_file()?) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-            Err(error) => return Err(error.into()),
+        let common = self.common_anchor()?;
+        let file = match common.open_read(b"shallow") {
+            Ok((file, _)) => file,
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(HashSet::new());
+            }
+            Err(error) => return Err(error),
         };
         // Enough for one SHA-256 ID plus CRLF per permitted record. Reading
         // through a capped handle also bounds a concurrently growing file.
@@ -137,13 +138,33 @@ impl Repository {
                 });
             }
             let id = ObjectId::from_hex(line).map_err(|_| Error::InvalidShallow)?;
-            if id.kind() != self.inner.object_hash() {
+            if id.kind() != self.object_hash() {
                 return Err(Error::InvalidShallow);
             }
             result.insert(id);
         }
         Ok(result)
     }
+}
+
+pub(crate) fn commit_parents(data: &[u8], hash: HashKind) -> Result<Vec<ObjectId>, Error> {
+    let mut headers = data.lines();
+    object_link_line(headers.next().unwrap_or_default(), b"tree ", hash)?;
+    let mut parents = Vec::new();
+    for header in &mut headers {
+        if !header.starts_with(b"parent ") {
+            if header.starts_with(b"author ")
+                && headers
+                    .next()
+                    .is_some_and(|line| line.starts_with(b"committer "))
+            {
+                return Ok(parents);
+            }
+            break;
+        }
+        parents.push(object_link_line(header, b"parent ", hash)?);
+    }
+    Err(store_corrupt("Malformed commit identity headers"))
 }
 
 impl Graph {

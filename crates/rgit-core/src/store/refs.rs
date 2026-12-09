@@ -23,8 +23,8 @@ pub struct Reference {
 }
 
 #[derive(Clone, Copy)]
-struct PackedRef {
-    oid: Oid,
+pub(crate) struct PackedRef {
+    pub(crate) oid: Oid,
     peeled: Option<Oid>,
 }
 
@@ -78,8 +78,19 @@ impl Repository {
         Ok(result)
     }
 
-    /// Resolve a full object ID, HEAD, or a ref using Git's usual short-name
-    /// search order. Supports the brace peeling suffixes on these names.
+    pub(crate) fn has_replacement_refs(&self) -> Result<bool, Error> {
+        let mut names = BTreeSet::new();
+        collect(self.shared(), b"refs/replace", &mut names, true, false)?;
+        if !names.is_empty() {
+            return Ok(true);
+        }
+        Ok(Files::open(self)?
+            .packed
+            .keys()
+            .any(|name| name.starts_with(b"refs/replace/")))
+    }
+
+    /// Resolve object IDs and refs, with bounded ancestry and peeling suffixes.
     pub fn resolve(&self, revision: &[u8]) -> Result<Oid, Error> {
         if revision.len() > REF_LIMIT {
             return Err(Error::Limit("revision name"));
@@ -89,7 +100,7 @@ impl Repository {
         let mut reader = ReadSession::new(&db);
         let end = revision
             .iter()
-            .position(|&b| b == b'^')
+            .position(|&b| matches!(b, b'^' | b'~'))
             .unwrap_or(revision.len());
         let (name, suffixes) = revision.split_at(end);
         let mut oid = if name.len() == self.format().hash.byte_len() * 2
@@ -97,14 +108,78 @@ impl Repository {
         {
             oid_from_hex(self.format().hash, &name.to_ascii_lowercase())?
         } else {
-            refs.resolve_name(name)?
+            let name = if name == b"@" { b"HEAD" } else { name };
+            match refs.resolve_name(name) {
+                Ok(oid) => oid,
+                Err(Error::MissingRef(_))
+                    if (4..self.format().hash.byte_len() * 2).contains(&name.len())
+                        && name.iter().all(u8::is_ascii_hexdigit) =>
+                {
+                    reader
+                        .resolve_prefix(&name.to_ascii_lowercase())?
+                        .ok_or_else(|| Error::MissingRef(name.to_vec()))?
+                }
+                Err(error) => return Err(error),
+            }
         };
         if suffixes.is_empty() {
             reader.read(oid)?;
             return Ok(oid);
         }
         let mut suffixes = suffixes;
+        let mut ancestry_budget = 1_000_000usize;
         for _ in 0..SYMREF_LIMIT {
+            if !matches!(suffixes.first(), Some(b'^' | b'~')) {
+                return Err(Error::Unsupported("revision syntax"));
+            }
+            if !suffixes.starts_with(b"^{") {
+                let (operator, number) = suffixes.split_at(1);
+                let digits = number
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                let count = if digits == 0 {
+                    1
+                } else {
+                    std::str::from_utf8(&number[..digits])
+                        .ok()
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .ok_or(Error::Limit("revision ancestry"))?
+                };
+                suffixes = &number[digits..];
+                if !suffixes.is_empty() && !matches!(suffixes[0], b'^' | b'~') {
+                    return Err(Error::Unsupported("revision syntax"));
+                }
+                let steps = if operator == b"~" {
+                    count
+                } else {
+                    usize::from(count != 0)
+                };
+                ancestry_budget = ancestry_budget
+                    .checked_sub(steps)
+                    .ok_or(Error::Limit("revision ancestry"))?;
+                let (commit, mut object) = reader.peel(oid, Some(ObjectKind::Commit))?;
+                oid = commit;
+                for _ in 0..steps {
+                    let parents = crate::graph::commit_parents(&object.data, self.format().hash)?;
+                    let parent = if operator == b"~" { 0 } else { count - 1 };
+                    oid = parents
+                        .get(parent)
+                        .ok_or(Error::Malformed("missing commit parent"))?
+                        .oid();
+                    object = reader.read(oid)?;
+                    if object.kind != ObjectKind::Commit {
+                        return Err(Error::UnexpectedKind {
+                            expected: ObjectKind::Commit,
+                            actual: object.kind,
+                        });
+                    }
+                }
+                if suffixes.is_empty() {
+                    return Ok(oid);
+                }
+                continue;
+            }
             let end = suffixes
                 .iter()
                 .position(|&b| b == b'}')
@@ -289,7 +364,10 @@ fn collect(
     Ok(())
 }
 
-fn parse_packed(bytes: &[u8], kind: HashKind) -> Result<BTreeMap<Vec<u8>, PackedRef>, Error> {
+pub(crate) fn parse_packed(
+    bytes: &[u8],
+    kind: HashKind,
+) -> Result<BTreeMap<Vec<u8>, PackedRef>, Error> {
     let mut references = BTreeMap::new();
     let mut previous = None;
     for line in bytes.split(|&b| b == b'\n') {
