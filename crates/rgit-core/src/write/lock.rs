@@ -225,7 +225,7 @@ impl<'a> LockFile<'a> {
         Ok(())
     }
 
-    pub(super) fn sync_content(&self) -> Result<(), Error> {
+    pub(crate) fn sync_content(&self) -> Result<(), Error> {
         let mut file = self
             .file
             .as_ref()
@@ -236,7 +236,7 @@ impl<'a> LockFile<'a> {
         Ok(())
     }
 
-    pub(super) fn confirm_ownership(&self) -> Result<(), Error> {
+    pub(crate) fn confirm_ownership(&self) -> Result<(), Error> {
         if self.still_ours() && self.parent_reachable_from_root() {
             Ok(())
         } else {
@@ -266,7 +266,7 @@ impl<'a> LockFile<'a> {
 
     /// Rename an already synced lock and sync its parent. Keep the
     /// reachability and ownership rechecks adjacent to the publication.
-    pub(super) fn publish_synced(mut self) -> Result<(), Error> {
+    pub(crate) fn publish_synced(mut self) -> Result<(), Error> {
         super::failpoint("lock.before-rename")?;
         // Check identity while our descriptor is still open, so the inode
         // cannot have been freed and reused by a replacement lock.

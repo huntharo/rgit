@@ -357,7 +357,7 @@ pub(crate) fn check_object_store(common: &Anchor) -> Result<(), Error> {
 }
 
 /// Unique-per-process temporary names; `create_new` guarantees exclusivity.
-pub(super) fn unique_suffix() -> String {
+pub(crate) fn unique_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -398,7 +398,11 @@ fn write_temporary(fan: &Anchor, kind: ObjectKind, data: &[u8]) -> Result<Vec<u8
     Ok(name)
 }
 
-fn compress_object(file: &mut File, header: &[u8], data: &[u8]) -> Result<(), Error> {
+pub(crate) fn compress_object(
+    file: &mut impl Write,
+    header: &[u8],
+    data: &[u8],
+) -> Result<(), Error> {
     let mut deflate = Deflate::new(1, true, 15);
     let mut output = vec![0; 64 * 1024];
     for (mut input, flush) in [

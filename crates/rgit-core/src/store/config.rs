@@ -262,10 +262,11 @@ pub struct Format {
     pub hash: HashKind,
     pub relative_worktrees: bool,
     pub worktree_config: bool,
+    pub(crate) reftable: bool,
 }
 
 impl Config {
-    pub(crate) fn format(&self) -> Result<Format, Error> {
+    pub(crate) fn format(&self, transport: bool) -> Result<Format, Error> {
         let version = self
             .get(b"core", None, b"repositoryformatversion")
             .map(|entry| {
@@ -306,9 +307,11 @@ impl Config {
             self.get(b"extensions", None, key)
                 .map(|e| e.value.as_deref())
         };
-        if !matches!(value(b"refstorage"), None | Some(Some(b"files"))) {
-            return Err(Error::UnsupportedExtension(b"refstorage".to_vec()));
-        }
+        let reftable = match value(b"refstorage") {
+            None | Some(Some(b"files")) => false,
+            Some(Some(b"reftable")) if transport => true,
+            _ => return Err(Error::UnsupportedExtension(b"refstorage".to_vec())),
+        };
         let hash = match value(b"objectformat") {
             None | Some(Some(b"sha1")) => HashKind::Sha1,
             Some(Some(b"sha256")) => HashKind::Sha256,
@@ -317,6 +320,7 @@ impl Config {
         Ok(Format {
             version,
             hash,
+            reftable,
             relative_worktrees: self
                 .boolean(b"extensions", b"relativeworktrees")?
                 .unwrap_or(false),

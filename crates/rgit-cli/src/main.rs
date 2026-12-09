@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
+use rgit_core::transport::{
+    self, HttpCredential, Options, PushRef, PushStatus, SshCredential, TagDifference,
+};
 use rgit_core::write::{
     CommitRequest, InitOptions, LocalRepository, ObjectFormat, ResetMode, Signature, SwitchTarget,
     Worktree, WorktreeTarget,
@@ -28,6 +31,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List references advertised by a Smart Git server.
+    LsRemote {
+        #[arg(default_value = "origin")]
+        remote: OsString,
+    },
+    /// Clone into a new directory over Smart HTTP, HTTPS or SSH.
+    Clone {
+        #[arg(long)]
+        bare: bool,
+        #[arg(short = 'n', long)]
+        no_checkout: bool,
+        remote: OsString,
+        target: Option<PathBuf>,
+    },
+    /// Fetch branches and tags without updating the worktree.
+    Fetch {
+        #[arg(default_value = "origin")]
+        remote: OsString,
+    },
+    /// Push explicit source:destination mappings.
+    Push {
+        remote: OsString,
+        #[arg(required = true)]
+        refspecs: Vec<OsString>,
+    },
     /// Create an empty repository (experimental; never reinitializes).
     Init {
         #[arg(short = 'q', long)]
@@ -278,9 +306,16 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
     if let Some(code) = run_local(&cli.command, &directory, out)? {
         return Ok(code);
     }
+    if let Some(code) = run_transport(&cli.command, &directory, out)? {
+        return Ok(code);
+    }
     let repo = Repository::discover(&directory)?;
     match cli.command {
         Command::Init { .. }
+        | Command::LsRemote { .. }
+        | Command::Clone { .. }
+        | Command::Fetch { .. }
+        | Command::Push { .. }
         | Command::Branch { .. }
         | Command::Switch { .. }
         | Command::Reset { .. }
@@ -1020,6 +1055,193 @@ fn os_bytes(value: &std::ffi::OsStr) -> Result<&BStr> {
             .to_str()
             .ok_or("path or revision is not valid UTF-8")?,
     ))
+}
+
+fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+    let code = match command {
+        Command::LsRemote { remote } => {
+            let repo = match transport::TransportRepository::discover(dir) {
+                Ok(repo) => Some(repo),
+                Err(transport::Error::Store(error))
+                    if matches!(*error, rgit_core::store::Error::NotRepository(_)) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let refs =
+                transport::ls_remote(repo.as_ref(), os_bytes(remote)?, &transport_options()?)?;
+            for reference in refs.refs {
+                if let Some(id) = reference.id {
+                    write!(out, "{id}\t")?;
+                    out.write_all(&reference.name)?;
+                    out.write_all(b"\n")?;
+                }
+                if let Some(id) = reference.peeled {
+                    write!(out, "{id}\t")?;
+                    out.write_all(&reference.name)?;
+                    out.write_all(b"^{}\n")?;
+                }
+            }
+            0
+        }
+        Command::Clone {
+            remote,
+            target,
+            bare,
+            no_checkout,
+        } => {
+            let raw = os_bytes(remote)?;
+            let target = match target {
+                Some(path) => dir.join(path),
+                None => {
+                    let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
+                    let basename = trimmed
+                        .rsplit(|byte| *byte == b'/')
+                        .next()
+                        .unwrap_or_default();
+                    let basename = if *bare {
+                        basename
+                    } else {
+                        basename.strip_suffix(b".git").unwrap_or(basename)
+                    };
+                    if basename.is_empty() || matches!(basename, b"." | b"..") {
+                        return Err("clone requires a destination for this URL".into());
+                    }
+                    dir.join(native_path(basename)?)
+                }
+            };
+            transport::clone(raw, &target, *bare, !*no_checkout, &transport_options()?)?;
+            0
+        }
+        Command::Fetch { remote } => {
+            let repo = transport::TransportRepository::discover(dir)?;
+            let result = transport::fetch(&repo, os_bytes(remote)?, &transport_options()?)?;
+            for name in result.updated {
+                write_transport_line(out, b"updated ", &name, b"")?;
+            }
+            write_tag_differences(out, &result.tags)?;
+            0
+        }
+        Command::Push { remote, refspecs } => {
+            let repo = transport::TransportRepository::discover(dir)?;
+            let mut mappings = Vec::with_capacity(refspecs.len());
+            for argument in refspecs {
+                let raw = os_bytes(argument)?;
+                let mut fields = raw.splitn(2, |byte| *byte == b':');
+                let source = fields.next().unwrap_or_default();
+                let destination = fields
+                    .next()
+                    .ok_or("push requires source:destination mappings")?;
+                mappings.push(PushRef {
+                    source,
+                    destination,
+                });
+            }
+            let result =
+                transport::push(&repo, os_bytes(remote)?, &mappings, &transport_options()?)?;
+            let mut failed = false;
+            for (name, status) in result.refs {
+                match status {
+                    PushStatus::UpToDate => write_transport_line(out, b"up to date ", &name, b"")?,
+                    PushStatus::Accepted => write_transport_line(out, b"ok ", &name, b"")?,
+                    PushStatus::Rejected(reason) => {
+                        failed = true;
+                        write_transport_line(out, b"rejected ", &name, &reason)?;
+                    }
+                    PushStatus::Unacknowledged => {
+                        failed = true;
+                        write_transport_line(out, b"unacknowledged ", &name, b"")?;
+                    }
+                }
+            }
+            write_tag_differences(out, &result.tags)?;
+            if let Some(error) = result.tracking_error {
+                failed = true;
+                eprintln!(
+                    "error: remote status received, but local tracking update failed: {error}"
+                );
+            }
+            u8::from(failed)
+        }
+        _ => return Ok(None),
+    };
+    out.flush()?;
+    Ok(Some(code))
+}
+
+fn write_transport_line(
+    out: &mut impl Write,
+    prefix: &[u8],
+    name: &[u8],
+    reason: &[u8],
+) -> Result<()> {
+    out.write_all(prefix)?;
+    out.write_all(name)?;
+    if !reason.is_empty() {
+        write!(out, ": {}", reason.escape_ascii())?;
+    }
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
+fn write_tag_differences(out: &mut impl Write, tags: &[TagDifference]) -> Result<()> {
+    for tag in tags {
+        let describe = |id: Option<rgit_core::ObjectId>| {
+            id.map_or_else(|| "-".to_owned(), |id| id.to_string())
+        };
+        write!(out, "tag {} {} ", describe(tag.local), describe(tag.remote))?;
+        write_transport_line(out, b"", &tag.name, b"")?;
+    }
+    Ok(())
+}
+
+fn transport_options() -> Result<Options> {
+    fn unicode(key: &str) -> Result<Option<String>> {
+        match std::env::var(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+    let token = unicode("RGIT_HTTP_BEARER_TOKEN")?;
+    let user = unicode("RGIT_HTTP_USERNAME")?;
+    let password = unicode("RGIT_HTTP_PASSWORD")?;
+    let http_credential = match (token, user, password) {
+        (Some(token), None, None) => Some(HttpCredential::Bearer(token)),
+        (None, Some(username), Some(password)) => {
+            Some(HttpCredential::Basic { username, password })
+        }
+        (None, None, None) => None,
+        _ => return Err("supply a bearer token or both Basic credential fields".into()),
+    };
+    let ssh_credential = match (
+        std::env::var_os("RGIT_SSH_KEY"),
+        std::env::var_os("RGIT_SSH_KNOWN_HOSTS"),
+    ) {
+        (Some(key), known) => {
+            let known_hosts = known
+                .map(PathBuf::from)
+                .or_else(|| {
+                    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                    std::env::var_os(home)
+                        .map(|path| PathBuf::from(path).join(".ssh").join("known_hosts"))
+                })
+                .ok_or("SSH known_hosts path is required")?;
+            Some(SshCredential {
+                identity_file: key.into(),
+                known_hosts,
+            })
+        }
+        (None, None) => None,
+        (None, Some(_)) => return Err("SSH identity file is required".into()),
+    };
+    Ok(Options {
+        http_credential,
+        http_credential_origin: unicode("RGIT_HTTP_CREDENTIAL_ORIGIN")?,
+        ssh_credential,
+        ..Options::default()
+    })
 }
 
 #[cfg(test)]

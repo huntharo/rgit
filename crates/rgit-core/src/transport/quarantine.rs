@@ -1,0 +1,343 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{self, Read, Write},
+};
+
+use rgit_kernel::{
+    oid::{HashKind, ObjectKind, Oid},
+    tree::TreeMode,
+};
+
+use crate::{
+    ObjectId, Repository,
+    fsx::{Anchor, FileId},
+    graph::commit_parents,
+    inspection::decode_tree,
+    store::{
+        odb::Object,
+        pack::transfer::{IndexedPack, index_pack},
+    },
+    write::{LockFile, failpoint, init::remove_tree, object::unique_suffix},
+};
+
+use super::{Cancellation, Error, RemoteRef, wire};
+
+pub(super) struct PrivateDir<'a> {
+    parent: &'a Anchor,
+    name: Vec<u8>,
+    id: FileId,
+}
+
+impl<'a> PrivateDir<'a> {
+    pub(super) fn new(parent: &'a Anchor, prefix: &str) -> Result<Self, Error> {
+        let name = format!("{prefix}{}", unique_suffix()).into_bytes();
+        if !parent.mkdir(&name)? {
+            return Err(Error::Protocol(
+                "private transport directory already exists",
+            ));
+        }
+        let id = parent.sub(&name)?.id()?;
+        Ok(Self { parent, name, id })
+    }
+
+    fn confirm(&self) -> Result<(), crate::Error> {
+        if self
+            .parent
+            .lstat(&self.name)?
+            .is_some_and(|meta| meta.id == self.id)
+        {
+            Ok(())
+        } else {
+            Err(crate::Error::UnsupportedCapability(
+                "transport staging directory was replaced",
+            ))
+        }
+    }
+
+    pub(super) fn path(&self) -> Result<std::path::PathBuf, Error> {
+        self.confirm()?;
+        Ok(self.parent.sub(&self.name)?.display_path().to_owned())
+    }
+
+    pub(super) fn publish(self, name: &[u8]) -> Result<(), Error> {
+        self.confirm()?;
+        self.parent.rename_noreplace(&self.name, name)?;
+        self.parent.sync()?;
+        Ok(())
+    }
+
+    fn entry(&self, name: &[u8]) -> Vec<u8> {
+        [&self.name[..], b"/", name].concat()
+    }
+}
+
+impl Drop for PrivateDir<'_> {
+    fn drop(&mut self) {
+        if self.confirm().is_ok() {
+            let _ = remove_tree(self.parent, &self.name);
+        }
+    }
+}
+
+pub(super) struct Quarantine<'a> {
+    directory: PrivateDir<'a>,
+}
+
+impl<'a> Quarantine<'a> {
+    pub(super) fn new(objects: &'a Anchor) -> Result<Self, Error> {
+        Ok(Self {
+            directory: PrivateDir::new(objects, ".rgit-quarantine-")?,
+        })
+    }
+
+    pub(super) fn create_pack(&self) -> Result<File, Error> {
+        self.directory.confirm()?;
+        Ok(self
+            .directory
+            .parent
+            .create_new(&self.directory.entry(b"pack"), 0o600)?)
+    }
+
+    pub(super) fn validate(
+        &self,
+        hash: HashKind,
+        refs: &[&RemoteRef],
+        cancel: &Cancellation,
+    ) -> Result<Oid, Error> {
+        self.directory.confirm()?;
+        let (file, _) = self
+            .directory
+            .parent
+            .open_read(&self.directory.entry(b"pack"))?;
+        let IndexedPack {
+            hash: pack_hash,
+            index,
+            objects,
+        } = index_pack(file, hash, || {
+            if cancel.is_cancelled() {
+                Err(io::Error::other("Git transport cancelled"))
+            } else {
+                Ok(())
+            }
+        })?;
+        validate_objects(hash, refs, &objects, cancel)?;
+        let mut file = self
+            .directory
+            .parent
+            .create_new(&self.directory.entry(b"index"), 0o600)?;
+        file.write_all(&index)?;
+        file.sync_all()?;
+        failpoint("transport.pack-validated")?;
+        Ok(pack_hash)
+    }
+
+    pub(super) fn install(&self, hash: Oid) -> Result<(), Error> {
+        self.directory.confirm()?;
+        let root = self.directory.parent;
+        let pack_name = format!("pack/pack-{}.pack", ObjectId::from(hash)).into_bytes();
+        let index_name = format!("pack/pack-{}.idx", ObjectId::from(hash)).into_bytes();
+        let pack = self.directory.entry(b"pack");
+        let index = self.directory.entry(b"index");
+        let mut lock = LockFile::acquire_at(root, &index_name)?;
+        let pack_exists = root.lstat(&pack_name)?.is_some();
+        if pack_exists {
+            compare(root, &pack, &pack_name)?;
+        }
+        if root.lstat(&index_name)?.is_some() {
+            if !pack_exists {
+                return Err(Error::Protocol("existing pack index has no pack"));
+            }
+            return compare(root, &index, &index_name);
+        }
+        let (mut staged_index, _) = root.open_read(&index)?;
+        let mut bytes = Vec::new();
+        staged_index.read_to_end(&mut bytes)?;
+        lock.write_all(&bytes)?;
+        lock.sync_content()?;
+        lock.confirm_ownership()?;
+        let (_, staged) = root.open_read(&pack)?;
+        if !pack_exists {
+            root.hard_link(&pack, &pack_name)?;
+        }
+
+        let result = (|| {
+            root.sub(b"pack")?.sync()?;
+            failpoint("transport.pack-before-index")?;
+            lock.publish_synced()?;
+            Ok(())
+        })();
+        if result.is_err()
+            && !pack_exists
+            && root.lstat(&index_name).is_ok_and(|meta| meta.is_none())
+            && root
+                .lstat(&pack_name)
+                .is_ok_and(|meta| meta.is_some_and(|meta| meta.id == staged.id))
+        {
+            let _ = root.unlink(&pack_name);
+            let _ = root.sub(b"pack").and_then(|dir| dir.sync());
+        }
+        result
+    }
+}
+
+fn compare(root: &Anchor, first: &[u8], second: &[u8]) -> Result<(), Error> {
+    let (mut staged, new) = root.open_read(first)?;
+    let (mut existing, old) = root.open_read(second)?;
+    if new.len != old.len {
+        return Err(Error::Protocol("conflicting existing pack or index"));
+    }
+    let mut a = [0; 32 * 1024];
+    let mut b = [0; 32 * 1024];
+    let mut left = new.len;
+    while left != 0 {
+        let count = left.min(a.len() as u64) as usize;
+        staged.read_exact(&mut a[..count])?;
+        existing.read_exact(&mut b[..count])?;
+        if a[..count] != b[..count] {
+            return Err(Error::Protocol("conflicting existing pack or index"));
+        }
+        left -= count as u64;
+    }
+    Ok(())
+}
+
+pub(super) fn links(hash: HashKind, object: &Object) -> Result<Vec<(Oid, ObjectKind)>, Error> {
+    let mut lines = object.data.split(|&byte| byte == b'\n');
+    let edges = match object.kind {
+        ObjectKind::Blob => Vec::new(),
+        ObjectKind::Tree => decode_tree(&object.data, hash)?
+            .into_iter()
+            .filter_map(|entry| {
+                let kind = match entry.mode {
+                    TreeMode::Tree => ObjectKind::Tree,
+                    TreeMode::Gitlink => return None,
+                    _ => ObjectKind::Blob,
+                };
+                Some((entry.oid, kind))
+            })
+            .collect(),
+        ObjectKind::Commit => {
+            let tree = lines
+                .next()
+                .and_then(|line| line.strip_prefix(b"tree "))
+                .ok_or(Error::Protocol("commit has no tree"))?;
+            let mut edges = vec![(wire::id(hash, tree)?, ObjectKind::Tree)];
+            let parents = commit_parents(&object.data, hash)?;
+            edges.extend(parents.into_iter().map(|id| (id.oid(), ObjectKind::Commit)));
+            edges
+        }
+        ObjectKind::Tag => {
+            let id = lines
+                .next()
+                .and_then(|line| line.strip_prefix(b"object "))
+                .ok_or(Error::Protocol("tag has no target"))?;
+            let kind = match lines.next() {
+                Some(b"type commit") => ObjectKind::Commit,
+                Some(b"type tree") => ObjectKind::Tree,
+                Some(b"type tag") => ObjectKind::Tag,
+                Some(b"type blob") => ObjectKind::Blob,
+                _ => return Err(Error::Protocol("tag has invalid target type")),
+            };
+            if lines
+                .next()
+                .and_then(|line| line.strip_prefix(b"tag "))
+                .is_none_or(<[u8]>::is_empty)
+            {
+                return Err(Error::Protocol("tag has no name"));
+            }
+            vec![(wire::id(hash, id)?, kind)]
+        }
+    };
+    Ok(edges)
+}
+
+fn validate_objects(
+    hash: HashKind,
+    refs: &[&RemoteRef],
+    objects: &BTreeMap<Oid, Object>,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    let mut graph = BTreeMap::new();
+    let mut edge_count = 0usize;
+    for (&oid, object) in objects {
+        cancel.check()?;
+        let edges = links(hash, object)?;
+        edge_count += edges.len();
+        if edge_count > 4_000_000 {
+            return Err(Error::Protocol("pack connectivity exceeds link limit"));
+        }
+        for &(target, kind) in &edges {
+            if objects
+                .get(&target)
+                .is_none_or(|object| object.kind != kind)
+            {
+                return Err(Error::Protocol(
+                    "pack object points to a missing or mistyped object",
+                ));
+            }
+        }
+        graph.insert(oid, edges);
+    }
+    for reference in refs {
+        let Some(id) = reference.id else {
+            continue;
+        };
+        let mut oid = id.oid();
+        let mut seen = BTreeSet::new();
+        loop {
+            let object = objects
+                .get(&oid)
+                .ok_or(crate::Error::MissingObject(oid.into()))?;
+            if (reference.name == b"HEAD" || reference.name.starts_with(b"refs/heads/"))
+                && object.kind != ObjectKind::Commit
+            {
+                return Err(Error::Protocol("branch reference does not name a commit"));
+            }
+            if object.kind != ObjectKind::Tag {
+                if reference.peeled.is_some_and(|target| target.oid() != oid) {
+                    return Err(Error::Protocol("advertised tag peel does not match pack"));
+                }
+                break;
+            }
+            if !seen.insert(oid) || seen.len() > 64 {
+                return Err(Error::Protocol("tag peeling cycle or depth limit"));
+            }
+            oid = graph
+                .get(&oid)
+                .and_then(|edges| edges.first())
+                .ok_or(Error::Protocol("tag has no target"))?
+                .0;
+        }
+    }
+    let mut done = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    let mut stack = Vec::new();
+    for &root in graph.keys() {
+        stack.push((root, false));
+        while let Some((oid, exit)) = stack.pop() {
+            if exit {
+                visiting.remove(&oid);
+                done.insert(oid);
+            } else if !done.contains(&oid) {
+                if !visiting.insert(oid) {
+                    return Err(Error::Protocol("cyclic pack connectivity"));
+                }
+                stack.push((oid, true));
+                stack.extend(graph[&oid].iter().map(|&(target, _)| (target, false)));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn preflight(repo: &Repository) -> Result<Anchor, Error> {
+    let common = repo.common_anchor()?;
+    crate::write::object::check_object_store(&common)?;
+    if common.lstat(b"shallow")?.is_some() {
+        return Err(Error::Protocol("shallow repositories are unsupported"));
+    }
+    let objects = common.sub(b"objects")?;
+    objects.sub(b"pack")?;
+    Ok(objects)
+}

@@ -35,10 +35,17 @@ impl Repository {
     /// Discover from a directory and its ancestors without reading process
     /// configuration, repository-selection variables, or config includes.
     pub fn discover(start: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::discover_inner(start.as_ref(), false)
+    }
+
+    pub(crate) fn discover_transport(start: &Path) -> Result<Self, Error> {
+        Self::discover_inner(start, true)
+    }
+
+    fn discover_inner(original: &Path, transport: bool) -> Result<Self, Error> {
         if fsx::HARDENING != Hardening::Anchored {
             return Err(Error::Unsupported("anchored repository reads"));
         }
-        let original = start.as_ref();
         // Preserve the caller's spelling in paths and diagnostics. Resolve
         // parent components before walking ancestors, since a parent above a
         // symlink must be determined by the filesystem.
@@ -55,7 +62,7 @@ impl Repository {
             match candidate.lstat(b".git")?.map(|meta| meta.kind) {
                 Some(Kind::Dir) => {
                     let git = candidate.sub(b".git")?;
-                    return Self::open(git, Some(candidate));
+                    return Self::open(git, Some(candidate), transport);
                 }
                 Some(Kind::File { .. }) => {
                     let pointer = read_optional(&candidate, b".git", POINTER_LIMIT)?
@@ -65,7 +72,7 @@ impl Repository {
                         .ok_or(Error::Malformed("gitdir file"))?;
                     let target = resolve_path(path, pointer)?.canonicalize()?;
                     let git = Anchor::open(&target, Root::GitDir)?;
-                    return Self::open(git, Some(candidate));
+                    return Self::open(git, Some(candidate), transport);
                 }
                 Some(_) => return Err(Error::Unsupported("non-regular .git entry")),
                 None => {}
@@ -76,13 +83,13 @@ impl Repository {
                         && candidate.lstat(b"refs")?.is_some()))
             {
                 let git = Anchor::open(path, Root::GitDir)?;
-                return Self::open(git, None);
+                return Self::open(git, None, transport);
             }
         }
         Err(Error::NotRepository(start))
     }
 
-    fn open(git: Anchor, worktree: Option<Anchor>) -> Result<Self, Error> {
+    fn open(git: Anchor, worktree: Option<Anchor>, transport: bool) -> Result<Self, Error> {
         let common = read_optional(&git, b"commondir", POINTER_LIMIT)?
             .map(|pointer| {
                 let path = resolve_path(git.display_path(), &pointer)?.canonicalize()?;
@@ -92,7 +99,12 @@ impl Repository {
         let shared = common.as_ref().unwrap_or(&git);
         let config =
             Config::parse(read_optional(shared, b"config", METADATA_LIMIT)?.unwrap_or_default())?;
-        let format = config.format()?;
+        let format = config.format(transport)?;
+        if format.reftable && common.is_some() {
+            return Err(Error::Unsupported(
+                "linked worktrees using reftable transport",
+            ));
+        }
         let worktree_config = if format.worktree_config {
             read_optional(&git, b"config.worktree", METADATA_LIMIT)?
                 .map(Config::parse)
@@ -179,6 +191,19 @@ impl Repository {
             format,
             settings,
         })
+    }
+
+    pub(crate) fn transport_reftable(&self) -> Result<Option<crate::reftable::Stack>, Error> {
+        if !self.format.reftable {
+            return Ok(None);
+        }
+        let hash = match self.format.hash {
+            super::HashKind::Sha1 => crate::reftable::Hash::Sha1,
+            super::HashKind::Sha256 => crate::reftable::Hash::Sha256,
+        };
+        let stack = crate::reftable::Stack::open_at(self.shared(), hash)
+            .map_err(|error| Error::Filesystem(crate::Error::Other(Box::new(error))))?;
+        Ok(Some(stack))
     }
 
     pub(super) fn shared(&self) -> &Anchor {

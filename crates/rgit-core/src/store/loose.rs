@@ -31,7 +31,7 @@ pub(super) fn read(objects: &Anchor, oid: Oid) -> Result<Option<Object>, Error> 
     }))
 }
 
-pub(super) fn checksum(kind: HashKind, mut input: impl Read) -> Result<Oid, Error> {
+pub(crate) fn checksum(kind: HashKind, mut input: impl Read) -> Result<Oid, Error> {
     let mut buffer = [0; 32 * 1024];
     match kind {
         HashKind::Sha1 => {

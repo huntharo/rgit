@@ -11,8 +11,10 @@ pub mod dag;
 pub mod index;
 pub mod oid;
 pub mod path;
+pub mod pktline;
 pub mod refname;
 pub mod reftable;
+pub mod transport;
 pub mod tree;
 pub mod write_plan;
 

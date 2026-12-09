@@ -162,6 +162,7 @@ pub use status::{StatusEntry, UntrackedMode};
 mod fsx;
 pub mod reftable;
 pub mod store;
+pub mod transport;
 pub mod write;
 
 /// Operation errors retain their underlying causes.

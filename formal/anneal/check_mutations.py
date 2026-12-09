@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require Anneal to reject DAG and Reftable mutations with clean v3 proof failures."""
+"""Require Anneal to reject DAG, Reftable and transport mutations with clean v3 proof failures."""
 
 import argparse
 import json
@@ -18,6 +18,10 @@ def main():
         ("src/dag.rs", "mark & 3 == 3", "mark & 3 == 2", dag_receipt),
         ("src/reftable.rs", "byte & 0x7f", "byte & 0x3f",
          dag_receipt.with_name("reftable-mutant.json")),
+        ("src/pktline.rs", "(byte & 31) + 9", "(byte & 31) + 8",
+         dag_receipt.with_name("pktline-mutant.json")),
+        ("src/transport.rs", "(byte != 92)", "(byte != 93)",
+         dag_receipt.with_name("url-byte-mutant.json")),
     ]:
         check_mutation(source, original, replacement, receipt)
 

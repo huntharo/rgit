@@ -118,6 +118,14 @@ impl Stack {
         Ok(Self { git, hash })
     }
 
+    pub(crate) fn open_at(root: &Anchor, hash: Hash) -> Result<Self, Error> {
+        let stack = Self::open(root.display_path(), hash)?;
+        if stack.git.id()? != root.id()? {
+            return Err(Error::ChangedStack);
+        }
+        Ok(stack)
+    }
+
     /// Return the merged snapshot, including the latest tombstones and
     /// the original update index of each retained record.
     pub fn snapshot(&self) -> Result<Option<Table>, Error> {
@@ -147,6 +155,15 @@ impl Stack {
     /// publication when its input tables are available for compaction.
     /// Returns the acknowledged update index.
     pub fn update(&self, changes: &[Change], logs: &[LogChange]) -> Result<u64, Error> {
+        self.update_with(changes, logs, || Ok(()))
+    }
+
+    pub(crate) fn update_with(
+        &self,
+        changes: &[Change],
+        logs: &[LogChange],
+        before_publish: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<u64, Error> {
         if changes.is_empty() && logs.is_empty() {
             return Err(Error::InvalidBatch);
         }
@@ -182,6 +199,8 @@ impl Stack {
                 Err(error) => return Err(error.into()),
             }
         }
+        check_lock(&dir, &lock)?;
+        before_publish()?;
         publish(&dir, lock, &layers[..start], header, &bytes)?;
         drop(locks);
         Ok(update)

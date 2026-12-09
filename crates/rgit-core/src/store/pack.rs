@@ -1,4 +1,5 @@
 //! Git pack v2 and pack index v2 (gitformat-pack).
+pub(crate) mod transfer;
 use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
