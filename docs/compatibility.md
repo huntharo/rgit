@@ -29,16 +29,16 @@ execution is prohibited.
 | `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
 | `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases are sorted by object ID; plain mode returns one of them. |
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
-| `rgit -C <directory> rev-list --count <revision>` | Count unique reachable commits from one revision, including the tip. |
+| `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit -C <directory> add [--] <path>...` | Stage literal files or directories relative to `-C` (`.` for all). No pathspec magic or globbing. Silent on success. |
 | `rgit -C <directory> commit [-q] -m <message>... [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--no-ff\|--ff-only] [-m <message>] <revision>` | Integrate one commit. The default fast-forwards when possible and otherwise creates a two-parent merge. |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
-| `rgit -C <directory> rebase [--onto <target>] <upstream>` | Replay the current branch's linear commits on a new base. Accepts `--continue`, `--skip`, and `--abort`. |
+| `rgit -C <directory> rebase [--autosquash] [--onto <target>] <upstream>` | Replay the current branch's linear commits on a new base. Accepts `--continue`, `--skip`, and `--abort`. |
 | `rgit -C <directory> pull --ff-only\|--no-rebase\|--rebase [<remote-or-url> [<branch>]]` | Fetch the advertised remote branch using the connected transport and integrate its exact fetched commit under the requested policy. |
-| `rgit log [-n <count>] [--oneline\|--format=<format>] [--stat] [--graph] [<revision>\|<a>..<b>] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. |
+| `rgit log [-n <count>] [--oneline\|--format=<format>] [--stat\|--name-only\|--name-status\|-p] [--graph] [<revisions>...] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. See [history search](#history-search-and-patch-equivalence). |
 | `rgit show [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>]` | Display one commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
 | `rgit restore [-S/--staged] [-W/--worktree] [-s/--source <tree-ish>] <paths>...` | Restore selected index entries, worktree leaves, or both. |
 | `rgit rm [--cached] [-r] [-f] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
@@ -64,6 +64,44 @@ commands/options fail explicitly. Show-ref filtering, JSON output and full Git
 revision/config compatibility are outside this contract.
 Argument errors exit 2; operation errors exit 128. Diagnostic prose differs from
 C Git. A closed output pipe ends without a panic.
+
+## History search and patch equivalence
+
+`log` and `rev-list` accept `--author`, `--committer`, `--grep`,
+`-i/--regexp-ignore-case`, `-F/--fixed-strings`, and `--invert-grep`. Repeated
+patterns within one field are alternatives. Author, committer and message
+conditions combine together. Matching uses the basic byte expressions and
+ASCII case folding described below for `grep`. The author and committer match
+uses the stored identity through the closing email bracket. `--since/--after`
+and `--until/--before` use committer time. They accept Unix seconds and ISO
+timestamps. Dates without an offset use UTC.
+
+Both walkers accept `--first-parent`, `--merges`, `--no-merges`, `--skip`,
+`--reverse`, and the ref selectors `--all`, `--branches`, `--tags`, and
+`--remotes`. Pagination applies after filtering and before reversing. Older
+commits at a `--since` boundary stop traversal on that parent line.
+
+`log -S <string>` counts nonoverlapping literal byte matches in changed blobs.
+With `-i`, it folds ASCII case before comparing.
+It compares rename pairs together and emits only matching file changes when
+a diff format is requested. Equal subtrees are skipped by object ID and
+each distinct candidate blob is counted once per walk. `log --follow -- <path>`
+tracks one literal file starting at one commit, including exact and similar
+renames. With merges and ambiguous renames, the followed lineage or similarity
+score can differ from C Git. Explicit `--decorate[=short|full|no]` displays
+branch, remote-tracking, tag, stash and HEAD labels. Text patches use the
+existing rgit hunk renderer and can group edits differently from C Git.
+
+`patch-id [--stable|--unstable]` reads Git unified patches from stdin and
+prints the patch ID and the associated commit ID (all zeros for unlabelled
+input). It uses the repository hash, or SHA-1 outside a repository, and skips
+whitespace and hunk coordinates. Combined merge patches are outside this
+slice. `cherry [-v] [<upstream> [<head> [<limit>]]]` compares stable patch
+signatures for non-merge commits unique to each side. An omitted upstream
+uses the current branch's tracking configuration. A limit excludes its
+ancestors from the reported side. Untouched subtrees are skipped, and commit
+pairs are matched by signature lookup. Gitlinks are outside the patch
+signature contract.
 
 ## Investigation and interchange (experimental)
 
@@ -467,6 +505,16 @@ for the selected branch. It uses the current branch's configured remote and
 merge branch when omitted, with `origin` and the current branch name as
 defaults. A valid fetch can remain published after integration refuses a
 non-fast-forward or stops on conflicts.
+
+Plain `commit --fixup=<commit>` and `commit --squash=<commit>` create a
+title from the target subject. Optional `-m` paragraphs follow the title.
+`rebase --autosquash` matches earlier replay commits by subject, hash, or
+subject prefix. The private journal retains the reordered plan and fold
+actions across restarts. Fixup preserves the target message. Squash appends
+the additional message paragraphs and retains the target author. This is
+a non-editor workflow. Skipping a stopped target leaves its following fold
+actions in the replay plan, as in C Git. Interactive editing and the `amend:` and `reword:`
+fixup modes are outside this slice.
 
 The supported history is bounded to one best merge base, linear replay
 of at most 10,000 commits, and a text edit matrix of at most 16 million cells.

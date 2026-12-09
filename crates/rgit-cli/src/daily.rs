@@ -1,27 +1,47 @@
 use std::{ffi::OsString, io::Write, path::Path};
 
 use clap::{ArgGroup, Args, Subcommand};
-use rgit_core::{Repository, log_show::HistoryDiff, write::LocalRepository};
+use rgit_core::{
+    Repository,
+    log_show::{Decorate, HistoryDiff, HistoryOptions},
+    write::LocalRepository,
+};
 
 use crate::{
-    Command, Result, identity, os_bytes, pretty, repo_relative, stripspace, worktree_prefix,
-    write_entry_path,
+    Command, Result,
+    history_cli::{FilterArgs, HistoryCommand, WalkArgs},
+    identity, os_bytes, pretty, repo_relative, stripspace, worktree_prefix, write_entry_path,
 };
 
 #[derive(Args)]
 pub struct Log {
-    #[arg(short = 'n', long = "max-count", default_value_t = usize::MAX)]
-    count: usize,
+    #[command(flatten)]
+    walk: WalkArgs,
+    #[command(flatten)]
+    filters: FilterArgs,
     #[arg(long, conflicts_with = "format")]
     oneline: bool,
     #[arg(long)]
     format: Option<String>,
-    #[arg(long)]
+    #[arg(long, group = "log_diff")]
     stat: bool,
+    #[arg(short = 'p', long, group = "log_diff")]
+    patch: bool,
+    #[arg(long, group = "log_diff")]
+    name_only: bool,
+    #[arg(long, group = "log_diff")]
+    name_status: bool,
+    #[arg(short = 'S')]
+    pickaxe: Option<OsString>,
+    #[arg(long)]
+    follow: bool,
+    #[arg(long, conflicts_with = "no_decorate", num_args = 0..=1, require_equals = true, default_missing_value = "short", value_parser = ["short", "full", "no"])]
+    decorate: Option<String>,
+    #[arg(long)]
+    no_decorate: bool,
     #[arg(long)]
     graph: bool,
-    #[arg(default_value = "HEAD")]
-    revision: OsString,
+    revisions: Vec<OsString>,
     #[arg(last = true)]
     paths: Vec<OsString>,
 }
@@ -202,7 +222,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             .collect::<Result<Vec<_>>>()
     };
     match command {
-        Command::Log(args) => {
+        Command::History(HistoryCommand::Log(args)) => {
             let repo = Repository::discover_history(directory)?;
             let format = pretty::Format::new(args.oneline, args.format.as_deref())?;
             let paths = if args.paths.is_empty() {
@@ -212,15 +232,47 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             };
             let diff = if args.stat {
                 HistoryDiff::Stat
+            } else if args.patch {
+                HistoryDiff::Patch
+            } else if args.name_only {
+                HistoryDiff::NameOnly
+            } else if args.name_status {
+                HistoryDiff::NameStatus
             } else {
                 HistoryDiff::None
             };
-            let history = repo.history(
-                os_bytes(&args.revision)?,
-                args.count,
-                &paths,
-                diff,
-                args.graph,
+            let template_decorations = args
+                .format
+                .as_deref()
+                .is_some_and(|s| s.contains("%d") || s.contains("%D"));
+            let decorate = match args.decorate.as_deref().filter(|_| !args.no_decorate) {
+                Some("full") => Decorate::Full,
+                Some("short") => Decorate::Short,
+                _ if template_decorations => Decorate::Short,
+                _ => Decorate::No,
+            };
+            let revisions = args
+                .revisions
+                .iter()
+                .map(|name| os_bytes(name))
+                .collect::<Result<Vec<_>>>()?;
+            let history = repo.history_filtered(
+                &revisions,
+                &HistoryOptions {
+                    walk: args.walk.options(),
+                    filters: args.filters.options()?,
+                    paths: &paths,
+                    diff,
+                    graph: args.graph,
+                    pickaxe: args
+                        .pickaxe
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                    follow: args.follow,
+                    decorate,
+                },
             )?;
             let mut output = Vec::new();
             pretty::history(&mut output, &history, &format, args.graph)?;

@@ -364,7 +364,10 @@ fn attach_renames(changes: &mut Vec<DiffChange>, mut renames: BTreeMap<Vec<u8>, 
     }
 }
 
-fn upstream(config: &crate::store::config::Config, name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn upstream(
+    config: &crate::store::config::Config,
+    name: &[u8],
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let remote = config
         .get(b"branch", Some(name), b"remote")?
         .value

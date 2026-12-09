@@ -154,11 +154,14 @@ pub mod archive;
 pub mod blame;
 pub mod bundle;
 pub mod check_meta;
+pub mod cherry;
 pub mod describe;
 mod diff;
 pub mod diff_plumbing;
 pub mod grep;
+pub mod history_filter;
 pub mod patch_exchange;
+pub mod patch_id;
 pub mod plumbing;
 pub use diff::{DiffChange, DiffEntry, DiffSource};
 
@@ -373,7 +376,7 @@ impl Repository {
         self.inner.work_dir()
     }
 
-    pub(crate) fn object_hash(&self) -> HashKind {
+    pub fn object_hash(&self) -> HashKind {
         self.inner.format().hash
     }
 

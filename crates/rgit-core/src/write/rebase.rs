@@ -21,6 +21,40 @@ pub(super) enum Phase {
     Publishing { worktree: Oid, result: Oid },
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ReplayAction {
+    Pick,
+    Fixup,
+    Squash,
+}
+
+impl ReplayAction {
+    pub fn command(self) -> &'static [u8] {
+        match self {
+            Self::Pick => b"pick",
+            Self::Fixup => b"fixup",
+            Self::Squash => b"squash",
+        }
+    }
+
+    fn encode(self) -> u8 {
+        match self {
+            Self::Pick => b'p',
+            Self::Fixup => b'f',
+            Self::Squash => b's',
+        }
+    }
+
+    fn decode(value: u8) -> Result<Self, Error> {
+        match value {
+            b'p' => Ok(Self::Pick),
+            b'f' => Ok(Self::Fixup),
+            b's' => Ok(Self::Squash),
+            _ => Err(WorkflowError::Malformed("autosquash action").into()),
+        }
+    }
+}
+
 pub(super) struct State {
     pub kind: HistoryKind,
     pub original_head: Head,
@@ -28,6 +62,7 @@ pub(super) struct State {
     pub current: Oid,
     pub onto: Option<Oid>,
     pub todo: Vec<Oid>,
+    pub actions: Vec<ReplayAction>,
     pub position: usize,
     pub phase: Phase,
     pub fast_forward: bool,
@@ -44,7 +79,11 @@ impl State {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut raw = b"rgit integration 1\n".to_vec();
+        let mut raw = if self.actions.is_empty() {
+            b"rgit integration 1\n".to_vec()
+        } else {
+            b"rgit integration 2\n".to_vec()
+        };
         raw.extend_from_slice(self.kind.name());
         raw.push(b'\n');
         raw.extend_from_slice(&self.original_head.encode()?);
@@ -77,6 +116,10 @@ impl State {
             raw.extend_from_slice(&id.to_hex()?);
             raw.push(b'\n');
         }
+        if !self.actions.is_empty() {
+            raw.extend(self.actions.iter().map(|action| action.encode()));
+            raw.push(b'\n');
+        }
         raw.extend_from_slice(&self.label);
         raw.push(b'\n');
         raw.extend_from_slice(&self.message);
@@ -89,9 +132,11 @@ impl State {
     fn decode(raw: &[u8], hash: HashKind) -> Result<Self, Error> {
         let invalid = || WorkflowError::Malformed("integration journal");
         let mut chunks = raw.split(|&byte| byte == b'\n');
-        if chunks.next() != Some(b"rgit integration 1") {
-            return Err(invalid().into());
-        }
+        let autosquash = match chunks.next() {
+            Some(b"rgit integration 1") => false,
+            Some(b"rgit integration 2") => true,
+            _ => return Err(invalid().into()),
+        };
         let kind = HistoryKind::parse(chunks.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
         let head = chunks.next().ok_or_else(invalid)?;
         let original_head = match head.strip_prefix(b"ref: ") {
@@ -135,6 +180,18 @@ impl State {
         for _ in 0..count {
             todo.push(parse_oid(hash, chunks.next().ok_or_else(invalid)?)?);
         }
+        let actions = if autosquash {
+            let raw = chunks.next().ok_or_else(invalid)?;
+            if kind != HistoryKind::Rebase || raw.len() != count || !raw.starts_with(b"pp") {
+                return Err(invalid().into());
+            }
+            raw.iter()
+                .copied()
+                .map(ReplayAction::decode)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
         if (kind == HistoryKind::Rebase) != onto.is_some()
@@ -150,6 +207,7 @@ impl State {
             current,
             onto,
             todo,
+            actions,
             position,
             phase,
             fast_forward,
@@ -210,4 +268,71 @@ pub(super) fn single_parent(db: &ObjectDatabase, commit: Oid) -> Result<Option<O
         return Err(Error::UnsupportedCapability("replaying a merge commit"));
     }
     Ok(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autosquash_journal_validates_version_actions_and_replay_bounds() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let old = match hash {
+                HashKind::Sha1 => Oid::Sha1([1; 20]),
+                HashKind::Sha256 => Oid::Sha256([1; 32]),
+            };
+            let new = match hash {
+                HashKind::Sha1 => Oid::Sha1([2; 20]),
+                HashKind::Sha256 => Oid::Sha256([2; 32]),
+            };
+            let mut state = State {
+                kind: HistoryKind::Rebase,
+                original_head: Head::Detached(old),
+                original: old,
+                current: new,
+                onto: Some(new),
+                todo: vec![new, old, new],
+                position: 2,
+                phase: Phase::Publishing {
+                    worktree: new,
+                    result: old,
+                },
+                fast_forward: false,
+                no_fast_forward: false,
+                actions: Vec::new(),
+                label: Vec::new(),
+                message: Vec::new(),
+            };
+            let prior = state.encode()?;
+            assert!(prior.starts_with(b"rgit integration 1\n"));
+            assert!(State::decode(&prior, hash)?.actions.is_empty());
+
+            state.actions = vec![ReplayAction::Pick, ReplayAction::Pick, ReplayAction::Fixup];
+            let encoded = state.encode()?;
+            let mut lines = encoded.split(|&b| b == b'\n').collect::<Vec<_>>();
+            let index = lines
+                .iter()
+                .position(|row| *row == b"ppf")
+                .ok_or(WorkflowError::Malformed("test action record"))?;
+            for first in [b'p', b'f', b's', b'?'] {
+                for second in [b'p', b'f', b's', b'?'] {
+                    for third in [b'p', b'f', b's', b'?'] {
+                        let actions = [first, second, third];
+                        let mut candidate = lines.clone();
+                        candidate[index] = &actions;
+                        let raw = candidate.join(&b'\n');
+                        let valid = first == b'p' && second == b'p' && third != b'?';
+                        assert_eq!(State::decode(&raw, hash).is_ok(), valid, "{actions:?}");
+                    }
+                }
+            }
+            for actions in [b"".as_slice(), b"pp", b"ppf\r", b"ppff"] {
+                lines[index] = actions;
+                assert!(State::decode(&lines.join(&b'\n'), hash).is_err());
+            }
+            state.position = state.todo.len();
+            assert!(State::decode(&state.encode()?, hash).is_err());
+        }
+        Ok(())
+    }
 }

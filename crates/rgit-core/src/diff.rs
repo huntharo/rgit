@@ -654,7 +654,7 @@ pub(crate) fn render_patch(
     render_change(output, path, old, new, None)
 }
 
-fn render_change(
+pub(crate) fn render_change(
     output: &mut Vec<u8>,
     path: &[u8],
     old: Option<&Version>,
