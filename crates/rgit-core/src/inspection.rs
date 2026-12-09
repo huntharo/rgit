@@ -185,8 +185,19 @@ impl Repository {
             if state.is_sparse() {
                 return Err(Error::UnsupportedCapability("sparse index"));
             }
-            if !(v4 || cfg!(unix) && error == KernelError::InvalidPath) {
-                return Err(error.into());
+            if !v4 {
+                if error != KernelError::InvalidPath {
+                    return Err(error.into());
+                }
+                if !cfg!(unix) {
+                    // Keep the rejected path in the inspection diagnostic.
+                    // Only Unix can admit a name outside the portable subset.
+                    let path_error = state
+                        .entries()
+                        .iter()
+                        .find_map(|entry| validate_path(entry.path(&state)).err());
+                    return Err(path_error.unwrap_or_else(|| Error::InvalidPath(Vec::new())));
+                }
             }
             index::validate_order(&kernel_index_entries(&state)?)?;
             state
