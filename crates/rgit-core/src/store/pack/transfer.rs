@@ -1,0 +1,215 @@
+//! Verify a self-contained transfer and construct the native v2 index.
+
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{BufReader, Read, Seek},
+};
+
+use rgit_kernel::oid::ObjectHeader;
+
+use super::{
+    COMPRESSED_LIMIT, Error, HashKind, Kind, Oid, PACK_HEADER, apply_delta, checksum,
+    inflate_stream, read_header, word,
+};
+use crate::store::odb::Object;
+
+const MAX_OBJECTS: usize = 262_144;
+const MAX_INFLATED: usize = 512 * 1024 * 1024;
+const MAX_DEPTH: u8 = 64;
+
+pub(crate) struct IndexedPack {
+    pub hash: Oid,
+    pub index: Vec<u8>,
+    pub objects: BTreeMap<Oid, Object>,
+}
+
+struct Record {
+    offset: u64,
+    crc: u32,
+    contents: Option<(Kind, Vec<u8>)>,
+}
+
+pub(crate) fn index_pack(
+    file: File,
+    hash: HashKind,
+    mut check: impl FnMut() -> std::io::Result<()>,
+) -> Result<IndexedPack, Error> {
+    let mut file = BufReader::new(file);
+    let end = file
+        .get_ref()
+        .metadata()?
+        .len()
+        .checked_sub(hash.byte_len() as u64)
+        .filter(|&len| len >= PACK_HEADER)
+        .ok_or(Error::Malformed("pack trailer"))?;
+    let mut header = [0; PACK_HEADER as usize];
+    file.read_exact(&mut header)?;
+    if !header.starts_with(b"PACK") {
+        return Err(Error::Malformed("pack signature"));
+    }
+    if word(&header, 4)? != 2 {
+        return Err(Error::Unsupported("pack format other than v2"));
+    }
+    let count = word(&header, 8)? as usize;
+    if count > MAX_OBJECTS || count as u64 > (end - PACK_HEADER) / 9 {
+        return Err(Error::Limit("pack object count"));
+    }
+    file.rewind()?;
+    let pack_hash = checksum(hash, (&mut file).take(end))?;
+    let mut trailer = [0; 32];
+    file.read_exact(&mut trailer[..hash.byte_len()])?;
+    if pack_hash.as_bytes() != &trailer[..hash.byte_len()] {
+        return Err(Error::Checksum("received pack"));
+    }
+    file.seek(std::io::SeekFrom::Start(PACK_HEADER))?;
+    let mut records = Vec::with_capacity(count);
+    let mut stored = 0usize;
+    let mut offsets = BTreeMap::new();
+    let mut scratch = [0; 32 * 1024];
+    for row in 0..count {
+        check()?;
+        let offset = file.stream_position()?;
+        let limit = (end - offset).min(COMPRESSED_LIMIT as u64);
+        let mut reader = (&mut file).take(limit);
+        let (kind, size) = read_header(&mut reader, offset, hash)?;
+        if size > MAX_INFLATED - stored {
+            return Err(Error::Limit("inflated pack size"));
+        }
+        let bytes = inflate_stream(&mut reader, size)?;
+        if bytes.len() != size {
+            return Err(Error::Malformed("pack object size"));
+        }
+        stored += size;
+        let record_len = limit - reader.limit();
+        file.seek_relative(-(record_len as i64))?;
+        let mut crc = crc32fast::Hasher::new();
+        let mut left = record_len as usize;
+        while left != 0 {
+            let take = left.min(scratch.len());
+            file.read_exact(&mut scratch[..take])?;
+            crc.update(&scratch[..take]);
+            left -= take;
+        }
+        records.push(Record {
+            offset,
+            crc: crc.finalize(),
+            contents: Some((kind, bytes)),
+        });
+        offsets.insert(offset, row);
+    }
+    if file.stream_position()? != end {
+        return Err(Error::Malformed("unconsumed pack bytes"));
+    }
+    let mut rows = vec![None; count];
+    let mut objects = BTreeMap::<Oid, Object>::new();
+    let mut depths = BTreeMap::new();
+    let mut missing: Vec<_> = (0..count).collect();
+    for _ in 0..=MAX_DEPTH {
+        if missing.is_empty() {
+            break;
+        }
+        let before = missing.len();
+        let mut pending = Vec::new();
+        for row in missing {
+            check()?;
+            let (kind, data) = records[row]
+                .contents
+                .as_ref()
+                .ok_or(Error::Malformed("pack record resolved twice"))?;
+            let base = match kind {
+                Kind::Object(_) => None,
+                Kind::Offset(offset) => {
+                    let index = offsets
+                        .get(offset)
+                        .ok_or(Error::Malformed("delta base offset"))?;
+                    rows[*index]
+                }
+                Kind::Reference(base) => depths.get(base).map(|&depth| (*base, depth)),
+            };
+            if !matches!(kind, Kind::Object(_)) && base.is_none() {
+                pending.push(row);
+                continue;
+            }
+            let (kind, data, depth) = match (kind, base) {
+                (Kind::Object(kind), _) => {
+                    let kind = *kind;
+                    let (_, data) = records[row]
+                        .contents
+                        .take()
+                        .ok_or(Error::Malformed("pack record"))?;
+                    (kind, data, 0)
+                }
+                (_, Some((oid, depth))) if depth < MAX_DEPTH => {
+                    let object = objects
+                        .get(&oid)
+                        .ok_or(Error::Malformed("missing delta base"))?;
+                    let inflated = apply_delta(&object.data, data)?;
+                    stored -= data.len();
+                    if inflated.len() > MAX_INFLATED - stored {
+                        return Err(Error::Limit("inflated delta size"));
+                    }
+                    stored += inflated.len();
+                    records[row].contents = None;
+                    (object.kind, inflated, depth + 1)
+                }
+                _ => return Err(Error::Limit("pack delta depth")),
+            };
+            let header = ObjectHeader {
+                kind,
+                size: data.len(),
+            }
+            .encode()?;
+            let oid = checksum(hash, header.as_slice().chain(data.as_slice()))?;
+            rows[row] = Some((oid, depth));
+            depths.insert(oid, depth);
+            if objects.insert(oid, Object { kind, data }).is_some() {
+                return Err(Error::Malformed("duplicate object in pack"));
+            }
+        }
+        if pending.len() == before {
+            return Err(Error::Malformed("cyclic or missing pack delta base"));
+        }
+        missing = pending;
+    }
+    if !missing.is_empty() {
+        return Err(Error::Limit("pack delta resolution"));
+    }
+    let mut entries = BTreeMap::new();
+    for (resolved, record) in rows.into_iter().zip(records) {
+        let (oid, _) = resolved.ok_or(Error::Malformed("missing indexed object"))?;
+        entries.insert(oid, (record.offset, record.crc));
+    }
+    let mut index = b"\xfftOc\0\0\0\x02".to_vec();
+    let mut fanout = [0u32; 256];
+    for oid in entries.keys() {
+        fanout[usize::from(oid.as_bytes()[0])] += 1;
+    }
+    let mut sum = 0;
+    for count in fanout {
+        sum += count;
+        index.extend_from_slice(&sum.to_be_bytes());
+    }
+    for oid in entries.keys() {
+        index.extend_from_slice(oid.as_bytes());
+    }
+    for &(_, crc) in entries.values() {
+        index.extend_from_slice(&crc.to_be_bytes());
+    }
+    for &(offset, _) in entries.values() {
+        // Transfers are bounded below the v2 large-offset threshold.
+        let offset = u32::try_from(offset)
+            .ok()
+            .filter(|&n| n < super::LARGE)
+            .ok_or(Error::Limit("transfer pack offset"))?;
+        index.extend_from_slice(&offset.to_be_bytes());
+    }
+    index.extend_from_slice(pack_hash.as_bytes());
+    let index_hash = checksum(hash, index.as_slice())?;
+    index.extend_from_slice(index_hash.as_bytes());
+    Ok(IndexedPack {
+        hash: pack_hash,
+        index,
+        objects,
+    })
+}

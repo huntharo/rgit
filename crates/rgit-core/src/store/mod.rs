@@ -14,9 +14,9 @@ pub mod odb;
 pub mod refs;
 
 mod glob;
-mod loose;
+pub(crate) mod loose;
 mod midx;
-mod pack;
+pub(crate) mod pack;
 
 use std::{fmt, io::Read, path::PathBuf};
 

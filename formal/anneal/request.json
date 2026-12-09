@@ -12,8 +12,10 @@
       "src/index.rs",
       "src/oid.rs",
       "src/path.rs",
+      "src/pktline.rs",
       "src/refname.rs",
       "src/reftable.rs",
+      "src/transport.rs",
       "src/tree.rs",
       "src/write_plan.rs"
     ]
@@ -24,9 +26,11 @@
       "dag::reached_from_both",
       "oid::hex_byte",
       "path::fold_ascii",
+      "pktline::hex_digit",
       "refname::forbidden_byte",
       "reftable::varint_continues",
-      "reftable::varint_digit"
+      "reftable::varint_digit",
+      "transport::url_byte_allowed"
     ]
   },
   "proof": {

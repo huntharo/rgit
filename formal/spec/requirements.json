@@ -266,6 +266,86 @@
       "tier": "lean_spec",
       "status": "proven",
       "lean_theorem": "RgitSpec.WriteLifecycle.cas_before_publish"
+    },
+    "REQ-TRANSPORT-001": {
+      "statement": "Execution requests never grant network access.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.forbidden_execution_cannot_dial"
+    },
+    "REQ-TRANSPORT-002": {
+      "statement": "Denied rewrite or redirect endpoints cannot authorize a dial.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.denied_rewrite_cannot_dial"
+    },
+    "REQ-TRANSPORT-003": {
+      "statement": "Pkt-line data payloads exactly account for the declared length within the wire limit.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.data_respects_frame_limit"
+    },
+    "REQ-TRANSPORT-004": {
+      "statement": "Validation, CAS and prepublication cancellation determine whether public effects can begin.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.failed_precondition_stops_publication"
+    },
+    "REQ-TRANSPORT-005": {
+      "statement": "The pkt-line digit decoder maps each ASCII hex digit to its value and every other byte to the invalid sentinel.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::hex_digit",
+      "notes": "The selected-unit receipt and Rust mutation gate verify the scalar classifier over all 256 inputs."
+    },
+    "REQ-TRANSPORT-006": {
+      "statement": "The URL byte predicate excludes control bytes, whitespace, non-ASCII bytes and backslash.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/transport.rs::url_byte_allowed",
+      "notes": "The selected-unit receipt and Rust mutation gate verify the scalar classifier over all 256 inputs."
+    },
+    "REQ-TRANSPORT-007": {
+      "statement": "Execution capabilities refuse before Smart HTTP makes a network dial or mutates repository state.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::execution_capabilities_refuse_before_dial_or_write"
+    },
+    "REQ-TRANSPORT-008": {
+      "statement": "C Git Smart HTTP interoperability exercises SHA-1 and SHA-256 clone, fetch and push with partial acknowledgments and invalid pack refusal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::smart_http_c_git_oracle"
+    },
+    "REQ-TRANSPORT-009": {
+      "statement": "An HTTPS peer must prove a trusted chain and the requested hostname before clone creates a destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::smart_https_requires_trusted_certificate_and_matching_hostname"
+    },
+    "REQ-TRANSPORT-010": {
+      "statement": "Unknown or changed SSH host keys are rejected before authentication and clone publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_ssh.rs::ssh_strict_host_verification_and_c_git_transport"
+    },
+    "REQ-TRANSPORT-011": {
+      "statement": "Connected workflows use committed content while an APFS mapping is live and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::native_apfs_live_and_final_unmap_connected_workflows"
+    },
+    "REQ-TRANSPORT-012": {
+      "statement": "Fetch cleans up owned staging state on handled failures around pack validation, locked ref CAS and index publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::fetch_handled_failpoints_leave_the_original_repository"
+    },
+    "REQ-TRANSPORT-013": {
+      "statement": "A lost ref CAS leaves existing objects and refs unchanged, and a crash before index publication leaves the new pack inaccessible for reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::fetch_cas_and_crash_visibility_have_independent_git_observers"
     }
   }
 }

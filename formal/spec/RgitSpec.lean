@@ -4,3 +4,4 @@ import RgitSpec.PathSafety
 import RgitSpec.Index
 import RgitSpec.WriteLifecycle
 import RgitSpec.Reftable
+import RgitSpec.Transport

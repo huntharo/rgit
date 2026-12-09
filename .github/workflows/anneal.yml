@@ -31,7 +31,7 @@ jobs:
           mkdir -p target/anneal-receipts
           cargo anneal verify --request formal/anneal/request.json --receipt-out target/anneal-receipts/kernel.json
           cargo anneal inspect target/anneal-receipts/kernel.json
-      - name: Reject a reachability mutation
+      - name: Reject kernel mutations
         run: python3 formal/anneal/check_mutations.py --receipt-out target/anneal-receipts/dag-mutant.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()

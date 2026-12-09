@@ -12,6 +12,10 @@ failpoints = []
 
 [dependencies]
 bstr = { version = "=1.13.1", default-features = false, features = ["std"] }
+base64 = "0.22"
+puressh = { version = "=0.1.4", default-features = false, features = ["client"] }
+rustls-rustcrypto = "=0.1.0-pre.0"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 unicode-normalization = "=0.1.26"
 rgit-kernel = { path = "../rgit-kernel" }
 similar.workspace = true

@@ -33,6 +33,15 @@ def continuation (n : Nat) : Val := .bool (decide (128 ≤ n))
 when they differ only in their most significant bit. -/
 def base128Digit (n : Nat) : Val := byte (n % 128)
 
+/-- Pkt-line accepts the ASCII decimal and both case variants of the hexadecimal alphabet. -/
+def packetDigit (n : Nat) : Val :=
+  byte (if 48 ≤ n ∧ n ≤ 57 then n - 48 else
+    if 65 ≤ n ∧ n ≤ 70 then n - 55 else
+    if 97 ≤ n ∧ n ≤ 102 then n - 87 else 255)
+
+/-- A URL byte is visible ASCII with backslash excluded. -/
+def urlByte (n : Nat) : Val := .bool (decide (32 < n ∧ n < 127 ∧ n ≠ 92))
+
 /-- The call reaches the specified return, and every terminal outcome equals it. -/
 noncomputable def returns (p : Program) (q : Query) (value : Val) : Prop :=
   let outcome := TerminalOut.returned ⟨value, q.callerMem⟩
@@ -52,9 +61,11 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
     returnsByteFunction p "rust-path-v1::path::fold_ascii" lower ∧
+    returnsByteFunction p "rust-path-v1::pktline::hex_digit" packetDigit ∧
     returnsByteFunction p "rust-path-v1::refname::forbidden_byte" forbidden ∧
     returnsByteFunction p "rust-path-v1::reftable::varint_continues" continuation ∧
-    returnsByteFunction p "rust-path-v1::reftable::varint_digit" base128Digit⟩
+    returnsByteFunction p "rust-path-v1::reftable::varint_digit" base128Digit ∧
+    returnsByteFunction p "rust-path-v1::transport::url_byte_allowed" urlByte⟩
 
 end Specs
 

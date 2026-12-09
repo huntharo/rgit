@@ -1,0 +1,91 @@
+# 0006. Execution trust for connected Git workflows
+
+Status: experimental G2 transport contract. [PWR-323](https://linear.app/pwrdrvr/issue/PWR-323) implements the transport vertical slice for [PWR-176](https://linear.app/pwrdrvr/issue/PWR-176).
+
+## Trust boundary
+
+The operator supplies the remote and any credentials. Repository configuration,
+the worktree, the remote, network responses and fetched object data may be
+hostile. A transport may resolve the approved endpoint, open a socket, perform
+the requested Git service, and read or publish the objects and refs required by
+that service. Transport approval grants no local execution capability.
+
+The HTTP peer can read or modify any unencrypted request and response. HTTP
+supports anonymous transport only. HTTPS verifies certificate chains and host
+names using the Mozilla roots or an explicit set of trust anchors supplied by
+the API. Bearer and Basic credentials require an operator-specified HTTPS
+origin that matches the final URL. SSH authenticates the server against
+`known_hosts` before key authentication. Unknown, mismatching and revoked keys
+fail. The client requests only the fixed Git service on the authenticated peer
+and admits only literal ASCII path components for that SSH request. No local
+shell, server-supplied command, SSH agent, forwarding, prompt or external
+helper participates.
+
+## Policy before effects
+
+1. Read repository-local configuration and any enabled worktree configuration.
+   Refuse includes, credential helpers, filter drivers including LFS, hooks
+   configuration, external SSH or Git service overrides, active fsmonitor,
+   signing commands and disabled TLS verification. For push, refuse a local
+   `pre-push` hook. System/global Git and SSH configuration are outside the
+   configuration boundary. The transport explicitly refuses the ambient Git
+   execution and verification overrides listed in the compatibility contract.
+2. Apply at most one longest-prefix URL rewrite. For a push without an
+   explicit push URL, prefer matching `pushInsteadOf` rules. Otherwise use
+   `insteadOf`. Validate the result through the same allowlist as direct
+   input. Helper spellings such as `ext::` and `fd::` are refused, including
+   when they originate in a rewrite. Only `http://`, `https://` and `ssh://`
+   are admitted. The client parses the selected authority and path before
+   making any connection.
+3. A Smart HTTP discovery redirect can move the discovery path within the
+   same scheme and authority. The client validates each Location and caps
+   the chain at four. It refuses protocol-relative, cross-origin and
+   push/fetch POST redirects. No proxy or cookie state is imported.
+4. Read service advertisements with a bounded pkt-line decoder. Fetch and
+   ls-remote require Git protocol v2. Push requires receive-pack's
+   `report-status` protocol with explicit old/new IDs. Negotiate one object
+   hash. Unrequested optional capabilities have no effect. Refuse shallow
+   local history and unexpected response sections.
+
+## Publication and interruption
+
+Fetch and clone request a self-contained pack without `thin-pack`. Sideband
+data streams to a unique directory under the anchored object store. Before an
+index becomes visible, rgit verifies the pack trailer, decodes object and
+delta data with size/depth bounds, computes object IDs and record CRCs, checks
+that object links and advertised tips have the expected types and targets, and
+constructs the v2 index. Gitlinks refer to external repositories and are not
+part of this connectivity walk.
+
+An existing repository ref transaction checks every expected value with the
+destination locks held. For files refs it also holds `packed-refs.lock`. For
+reftable the stack holds `tables.list.lock`. Cancellation and ref conflict
+before publication discard private files. The complete pack file goes into
+place and is synced first. Publishing the index makes the pair available to
+readers. Reference publication follows that step. A newly cloned repository
+is assembled privately and renamed into place as one directory.
+
+| Interruption | State visible to another process |
+| --- | --- |
+| Validation fails, prepublication cancellation, ref CAS fails, or a lock is held | Previous objects and refs. Handled failures remove their private files and owned locks. |
+| Process terminates before index publication | Ref values remain old. A private directory, an unindexed pack or owned locks can remain. |
+| Process terminates after index publication | The complete pack is available. Each files ref is wholly old or new. A reftable batch becomes visible through one list rename. |
+| Failure after publication begins | The error can accompany a complete unreferenced pack or a partially published files-ref batch. The operation leaves previously published files in place. |
+
+Pack and ref visibility are two ordered publication points, as in
+[ADR-0003](0003-local-write-lifecycle.md). The files-ref backend uses one
+rename per ref. Abrupt termination cannot clean up files or locks left by its
+process. Recovery follows the existing lock ownership rules in ADR-0003 and
+[ADR-0004](0004-anchored-filesystem-access.md). Cancellation is checked during
+reads, validation and before the first public effect. A cancelled push whose
+request reached the server may already have changed remote state. Only
+acknowledged local tracking updates are eligible for publication.
+
+## Verification scope
+
+The standalone Lean model specifies the dial, packet length and publication
+preconditions. The selected Anneal unit targets the scalar ASCII hex digit
+and URL-byte classifiers over every byte value. Rust enforces the remaining
+parsing and protocol state transitions, and C Git loopback tests exercise the
+observable protocol and storage boundary. These proofs do not model TLS,
+SSH cryptography, the host filesystem or network I/O.

@@ -382,7 +382,7 @@ fn mkdir_new(anchor: &Anchor, rel: &[u8]) -> Result<(), Error> {
 
 /// Remove the private directory tree `rel` this call created, through the
 /// anchor and without following symlinks.
-fn remove_tree(anchor: &Anchor, rel: &[u8]) -> Result<(), Error> {
+pub(crate) fn remove_tree(anchor: &Anchor, rel: &[u8]) -> Result<(), Error> {
     for (name, kind) in anchor.read_dir(rel)? {
         let child = [rel, b"/", &name].concat();
         if kind == Kind::Dir {

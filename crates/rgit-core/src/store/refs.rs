@@ -1,4 +1,4 @@
-//! Local files references and revision lookup.
+//! Local references and revision lookup.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rgit_kernel::refname::validate_refname;
@@ -28,6 +28,7 @@ pub(crate) struct PackedRef {
     peeled: Option<Oid>,
 }
 
+#[derive(Clone)]
 enum Value {
     Direct(PackedRef),
     Symbolic(Vec<u8>),
@@ -35,25 +36,33 @@ enum Value {
 
 impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
-        let refs = Files::open(self)?;
+        let refs = RefView::open(self)?;
         let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
-        collect(
-            self.shared(),
-            b"refs",
-            &mut names,
-            false,
-            self.common.is_some(),
-        )?;
-        if self.common.is_some() {
-            for prefix in [
-                b"refs/bisect".as_slice(),
-                b"refs/worktree",
-                b"refs/rewritten",
-            ] {
-                collect(&self.git, prefix, &mut names, true, false)?;
+        if let Some(table) = &refs.table {
+            names.extend(
+                table
+                    .keys()
+                    .filter(|key| key.starts_with(b"refs/"))
+                    .cloned(),
+            );
+        } else {
+            collect(
+                self.shared(),
+                b"refs",
+                &mut names,
+                false,
+                self.common.is_some(),
+            )?;
+            if self.common.is_some() {
+                for prefix in [
+                    b"refs/bisect".as_slice(),
+                    b"refs/worktree",
+                    b"refs/rewritten",
+                ] {
+                    collect(&self.git, prefix, &mut names, true, false)?;
+                }
             }
         }
-
         let db = self.object_database()?;
         let mut reader = ReadSession::new(&db);
         let mut result = Vec::new();
@@ -79,12 +88,16 @@ impl Repository {
     }
 
     pub(crate) fn has_replacement_refs(&self) -> Result<bool, Error> {
+        let refs = RefView::open(self)?;
+        if let Some(table) = &refs.table {
+            return Ok(table.keys().any(|name| name.starts_with(b"refs/replace/")));
+        }
         let mut names = BTreeSet::new();
         collect(self.shared(), b"refs/replace", &mut names, true, false)?;
         if !names.is_empty() {
             return Ok(true);
         }
-        Ok(Files::open(self)?
+        Ok(refs
             .packed
             .keys()
             .any(|name| name.starts_with(b"refs/replace/")))
@@ -95,7 +108,7 @@ impl Repository {
         if revision.len() > REF_LIMIT {
             return Err(Error::Limit("revision name"));
         }
-        let refs = Files::open(self)?;
+        let refs = RefView::open(self)?;
         let db = self.object_database()?;
         let mut reader = ReadSession::new(&db);
         let end = revision
@@ -210,23 +223,67 @@ impl Repository {
     }
 }
 
-struct Files<'a> {
+struct RefView<'a> {
     repo: &'a Repository,
     packed: BTreeMap<Vec<u8>, PackedRef>,
     kind: HashKind,
+    table: Option<BTreeMap<Vec<u8>, Value>>,
 }
 
-impl<'a> Files<'a> {
+impl<'a> RefView<'a> {
     fn open(repo: &'a Repository) -> Result<Self, Error> {
         let kind = repo.format().hash;
+        if let Some(stack) = repo.transport_reftable()? {
+            use crate::reftable::{Record, RefValue};
+            let mut values = BTreeMap::new();
+            let snapshot = stack
+                .snapshot()
+                .map_err(|error| Error::Filesystem(crate::Error::Other(Box::new(error))))?;
+            for entry in snapshot.into_iter().flat_map(|table| table.refs) {
+                let Record::Ref { value, .. } = entry.record else {
+                    return Err(Error::Malformed("reftable entry kind"));
+                };
+                validate_name(&entry.key)?;
+                let value = match value {
+                    RefValue::Deletion => continue,
+                    RefValue::Direct(oid) => Value::Direct(PackedRef {
+                        oid: Oid::from_bytes(kind, &oid)?,
+                        peeled: None,
+                    }),
+                    RefValue::Peeled(oid, peeled) => Value::Direct(PackedRef {
+                        oid: Oid::from_bytes(kind, &oid)?,
+                        peeled: Some(Oid::from_bytes(kind, &peeled)?),
+                    }),
+                    RefValue::Symbolic(target) => {
+                        validate_name(&target)?;
+                        Value::Symbolic(target)
+                    }
+                };
+                values.insert(entry.key, value);
+            }
+            return Ok(Self {
+                repo,
+                packed: BTreeMap::new(),
+                kind,
+                table: Some(values),
+            });
+        }
         let packed = read_optional(repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)?
             .map(|bytes| parse_packed(&bytes, kind))
             .transpose()?
             .unwrap_or_default();
-        Ok(Self { repo, packed, kind })
+        Ok(Self {
+            repo,
+            packed,
+            kind,
+            table: None,
+        })
     }
 
     fn value(&self, name: &[u8]) -> Result<Option<Value>, Error> {
+        if let Some(table) = &self.table {
+            return Ok(table.get(name).cloned());
+        }
         let local = name == b"HEAD" || is_per_worktree(name);
         let root = if local {
             &self.repo.git

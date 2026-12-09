@@ -3,8 +3,10 @@
 This is an experimental foundation, not a replacement for daily Git workflows.
 Inspection commands never write. `init`, `add` and `commit` are an experimental
 local write slice (see [Local writes](#local-writes-experimental) and
-[decision 0003](decisions/0003-local-write-lifecycle.md)); every other mutation,
-network access and external execution are not implemented.
+[decision 0003](decisions/0003-local-write-lifecycle.md)). The experimental
+connected commands use the in-process transports in
+[decision 0006](decisions/0006-transport-execution-trust.md). Runtime external
+execution is prohibited.
 
 ## Supported commands
 
@@ -28,6 +30,10 @@ network access and external execution are not implemented.
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit -C <directory> add [--] <path>...` | Stage literal files or directories relative to `-C` (`.` for all). No pathspec magic or globbing. Silent on success. |
 | `rgit -C <directory> commit [-q] -m <message>... [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
+| `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
+| `rgit clone [--bare] [--no-checkout] <url> [<directory>]` | Discover the hash and default branch, fetch branch and tag closure, and publish a new directory. The parent directory must already exist. |
+| `rgit fetch [<remote-or-url>]` | Refresh branch tracking refs and import missing tags. Leaves the current branch, index and worktree in place. |
+| `rgit push <remote-or-url> <source>:<refs/heads/name-or-refs/tags/name> ...` | Send explicit branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
 
 `-C` accepts one directory. Each rev-parse invocation accepts one query. Other
 commands/options fail explicitly. `cat-file -p`, batch mode, show-ref filtering,
@@ -273,6 +279,58 @@ with mtime and ctime preserved, are staged and committed by a fresh `rgit add`
 and `rgit commit`. Same-second edits after `add` remain visible to `status` and
 the next `add`. Crash durability on power loss is not tested.
 
+## Connected commands (experimental)
+
+| Transport | ls-remote | clone and fetch | push |
+| --- | --- | --- | --- |
+| Smart HTTP | Git v2 `ls-refs` | Git v2 `fetch` | Smart receive-pack with per-ref acknowledgment |
+| Smart HTTPS | Same v2 protocol with server certificate verification | Same fetch protocol | Same receive-pack protocol, with optional explicit credentials |
+| SSH URL | Git v2 via `git-upload-pack` on the authenticated server | Git v2 `fetch` | `git-receive-pack` on the authenticated server |
+| Local paths, SCP-style SSH, `git://`, file URLs, remote helpers and dumb HTTP | Refused | Refused | Refused |
+
+SHA-1 and SHA-256 are supported with matching peer and repository formats.
+Clone creates files refs. Fetch and push accept files refs or a standalone
+reftable repository. Local inspection and G1 commands retain their existing
+reftable discovery rules. Unsupported repository extensions, shallow history,
+alternate object stores and thin packs are refused. Fetch currently requests
+the entire graph for changed refs. It does not write `FETCH_HEAD` or reflogs,
+prune refs, implement configured fetch refspecs, or negotiate partial history.
+A named remote is taken from the repository config. Fetching a literal URL maps
+branches under `refs/remotes/origin/`.
+
+Push permits fast-forward branch updates and new tags. Explicit deletions,
+forced updates and wildcard mappings are unsupported. The result identifies
+each destination as up to date, accepted, rejected or unacknowledged. An exact
+`ok` after a successful remote unpack can advance its named remote branch
+tracking ref. A local CAS or publication failure after the server reply is
+reported separately from the remote statuses. Transport failures after a push
+begins can leave the server outcome indeterminate.
+
+Fetch and push report differing tag IDs from the two pre-transfer snapshots.
+The output is `tag <local-id-or-> <remote-id-or-> <refname>` in refname order.
+An annotation's tag object ID participates in the comparison. A differing tag
+on fetch stays at its existing local value. Fetch imports missing tags and
+push sends new tags only when requested by refspec. Tag differences do not
+change the command's exit status.
+
+For HTTPS Basic credentials set `RGIT_HTTP_USERNAME` and
+`RGIT_HTTP_PASSWORD`. For bearer authentication set `RGIT_HTTP_BEARER_TOKEN`.
+Both require `RGIT_HTTP_CREDENTIAL_ORIGIN` with the exact HTTPS scheme and
+authority. The library can also take explicit DER trust anchors. SSH takes an
+unencrypted OpenSSH identity from `RGIT_SSH_KEY` and reads
+`RGIT_SSH_KNOWN_HOSTS` (default `~/.ssh/known_hosts`). SSH and HTTP ignore
+system/global configuration and proxy settings. `GIT_SSH`,
+`GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_PROXY_COMMAND`,
+`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS` and `GIT_SSL_NO_VERIFY` are
+refused for connected commands. The library cancellation token is checked
+before network operations, throughout pack receipt and verification, and before
+publication. A blocking HTTP operation remains subject to its I/O timeout.
+
+An invalid or incomplete fetch leaves no published pack, index or ref.
+Publication makes the pack available through its index before updating refs.
+See [decision 0006](decisions/0006-transport-execution-trust.md) for supported
+redirects, crash visibility, and pack and ref limits.
+
 ## Commit ancestry
 
 Graph queries peel annotated tags to commits, load reachable parent edges and
@@ -311,8 +369,8 @@ repository must fail explicitly. Unknown mandatory extensions also fail.
 Native discovery loads repository-local configuration and enabled worktree
 configuration. System/global config, includes and repository-selection
 environment overrides are outside discovery. The runtime dependency graph is
-free of Gitoxide. The CLI has no network, credential, hook, pager, editor or
-remote-helper entry points. CI checks the lockfile, manifests and runtime
+free of Gitoxide. Connected commands use explicit credentials and the CLI
+has no hook, pager, editor or remote-helper entry points. CI checks the lockfile, manifests and runtime
 source policy.
 
 Native revision lookup supports refs, full and unique abbreviated object IDs,
@@ -335,7 +393,7 @@ and edges within their per-query limits.
 4. Preserve native live writable-mmap and fresh-process final-unmap APFS
    regressions, then extend the correctness gate to each future write-enabled
    workflow; no withdrawn broad ctime workaround.
-5. Execution-capability policy before hooks, filters or transport.
+5. Preserve fail-closed execution tests and verify each new transport capability at the native boundary.
 
 The source of product requirements is the
 [Rust Git engine project](https://linear.app/pwrdrvr/project/rust-git-engine-36a81e321166).

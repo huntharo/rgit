@@ -1108,6 +1108,137 @@ impl std::error::Error for RefLoggedNotPublishedError {
     }
 }
 
+impl Repository {
+    /// Stage the complete files-ref batch, then publish its prerequisite pack
+    /// while every destination's expected value is still protected by a lock.
+    pub(crate) fn publish_transport_refs(
+        &self,
+        updates: &[RefUpdate],
+        publish_objects: impl FnOnce() -> Result<(), crate::transport::Error>,
+    ) -> Result<(), crate::transport::Error> {
+        if let Some(stack) = self.inner.transport_reftable()? {
+            use crate::reftable::{Change, RefValue};
+            let changes = updates
+                .iter()
+                .map(|update| {
+                    let expected = match update.expected {
+                        RefExpectation::MustNotExist => None,
+                        RefExpectation::MustEqual(oid) => {
+                            Some(RefValue::Direct(oid.as_bytes().to_vec()))
+                        }
+                        RefExpectation::Any => {
+                            return Err(crate::transport::Error::Protocol(
+                                "reftable update requires expected value",
+                            ));
+                        }
+                    };
+                    Ok(Change {
+                        name: update.name.clone(),
+                        expected,
+                        value: RefValue::Direct(update.new.as_bytes().to_vec()),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut prerequisite_error = None;
+            let publication = stack.update_with(&changes, &[], || {
+                if let Err(error) = publish_objects() {
+                    prerequisite_error = Some(error);
+                    return Err(crate::reftable::Error::Filesystem(
+                        Error::UnsupportedCapability("failed to publish transfer objects"),
+                    ));
+                }
+                Ok(())
+            });
+            if let Some(error) = prerequisite_error {
+                return Err(error);
+            }
+            publication.map_err(|error| Error::Other(Box::new(error)))?;
+            return Ok(());
+        }
+        let anchor = self.common_anchor()?;
+        let mut created = Vec::new();
+        let operation = (|| {
+            let mut locks = Vec::with_capacity(updates.len());
+            let mut previous: Option<&[u8]> = None;
+            for update in updates {
+                let name = update.name.as_slice();
+                if previous.is_some_and(|old| old >= name)
+                    || !name.starts_with(b"refs/")
+                    || is_per_worktree(name)
+                    || matches!(update.expected, RefExpectation::Any)
+                    || update.log.is_some()
+                {
+                    return Err(crate::transport::Error::Protocol(
+                        "invalid transport ref transaction",
+                    ));
+                }
+                previous = Some(name);
+                self.ref_location(name)?;
+                self.check_object_id(update.new)?;
+                for (index, &byte) in name.iter().enumerate() {
+                    if byte == b'/' && anchor.mkdir(&name[..index])? {
+                        let dir = name[..index].to_vec();
+                        let identity = anchor.sub(&dir)?.id()?;
+                        sync_parent_dir(&anchor, &dir)?;
+                        created.push((dir, identity));
+                    }
+                }
+                let mut lock = LockFile::acquire_at(&anchor, name)?;
+                lock.write_all(format!("{}\n", update.new).as_bytes())?;
+                lock.sync_content()?;
+                locks.push(lock);
+            }
+            let packed_lock = LockFile::acquire_at(&anchor, b"packed-refs")?;
+            let hash = self.object_hash();
+            let packed = packed_refs(&anchor, hash)?;
+            for (update, lock) in updates.iter().zip(&locks) {
+                let name = &update.name;
+                let actual = match read_loose(&anchor, name, hash)? {
+                    Some(Loose::Direct(id)) => Some(id),
+                    Some(Loose::Symbolic(_)) => {
+                        return Err(
+                            Error::UnsupportedCapability("symbolic transport destination").into(),
+                        );
+                    }
+                    None => packed.lookup(name),
+                };
+                let expected = match update.expected {
+                    RefExpectation::MustEqual(id) => Some(id),
+                    _ => None,
+                };
+                if actual != expected {
+                    return Err(Error::RefConflict {
+                        name: name.clone(),
+                        expected,
+                        actual,
+                    }
+                    .into());
+                }
+                lock.confirm_ownership()?;
+            }
+            packed_lock.confirm_ownership()?;
+            super::failpoint("transport.refs-locked")?;
+            publish_objects()?;
+            for lock in locks {
+                lock.publish_synced()?;
+            }
+            Ok(())
+        })();
+        if operation.is_err() {
+            for (dir, identity) in created.into_iter().rev() {
+                if anchor
+                    .lstat(&dir)
+                    .is_ok_and(|meta| meta.is_some_and(|meta| meta.id == identity))
+                {
+                    // rmdir only removes our directory if it is still empty.
+                    let _ = anchor.rmdir(&dir);
+                }
+            }
+        }
+        operation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
