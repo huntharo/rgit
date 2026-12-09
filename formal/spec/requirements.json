@@ -1,0 +1,268 @@
+{
+  "version": 1,
+  "requirements": {
+    "REQ-APFS-001": {
+      "statement": "Status sees mapped changes while a writable shared mapping remains live.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status.rs::native_shared_mmap_live_with_closed_mapper_fd",
+      "notes": "Requires native APFS."
+    },
+    "REQ-APFS-002": {
+      "statement": "A fresh status process sees mapped changes after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status.rs::native_shared_mmap_final_unmap_with_closed_mapper_fd",
+      "notes": "Requires native APFS."
+    },
+    "REQ-APFS-003": {
+      "statement": "Add and commit store mapped bytes while a writable shared mapping remains live.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_write_gates.rs::apfs_live_mapping_add_commit",
+      "notes": "Requires native APFS."
+    },
+    "REQ-APFS-004": {
+      "statement": "Fresh add and commit store mapped bytes after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_write_gates.rs::apfs_final_unmap_add_commit",
+      "notes": "Requires native APFS."
+    },
+    "REQ-APFS-005": {
+      "statement": "Each additional v1 write workflow passes native live and final-unmap gates.",
+      "tier": "os_oracle",
+      "status": "specified",
+      "notes": "PWR-174 requires both native APFS cases for each new write workflow before merge."
+    },
+    "REQ-DAG-001": {
+      "statement": "A strict ancestor ranks higher than its descendant in the finite parent-edge graph.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Dag.strict_ancestor_rank"
+    },
+    "REQ-DAG-002": {
+      "statement": "A complete Kahn order propagates exactly the two-tip common-ancestor mask.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Dag.two_tip_mask_exact"
+    },
+    "REQ-DAG-003": {
+      "statement": "The best-base selector returns exactly the undominated common ancestors.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Dag.best_bases_correct",
+      "rust_symbol": "crates/rgit-cli/tests/graph.rs::seeded_dags_match_independent_oracle_with_both_hashes_and_graph_formats"
+    },
+    "REQ-FS-001": {
+      "statement": "Unix write traversal remains confined to the held worktree root during ancestor swaps.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fs_hardening.rs::worktree_ancestors",
+      "notes": "Unix anchored backend, at the covered pause points."
+    },
+    "REQ-FS-002": {
+      "statement": "Unix object, ref and reflog writes stay anchored when Git directory descendants are swapped.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fs_hardening.rs::git_dir_parts",
+      "notes": "Unix anchored backend, at the covered pause points."
+    },
+    "REQ-FS-003": {
+      "statement": "Unix writer lock replacement is detected and foreign locks are preserved at the tested pause points.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fs_hardening.rs::lock_identity",
+      "notes": "Unix anchored backend. Uninterrupted identity through each syscall boundary remains a model assumption."
+    },
+    "REQ-FS-004": {
+      "statement": "Windows reports an uncertain publication outcome when the renamed target is replaced before observation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/fsx_windows_lock.rs::replacement_after_rename_is_reported_as_uncertain_and_kept",
+      "notes": "Windows legacy backend, with failpoints."
+    },
+    "REQ-FS-005": {
+      "statement": "Windows links and renames use held directory handles and preserve lock identity through publication.",
+      "tier": "os_oracle",
+      "status": "specified",
+      "notes": "PWR-197 tracks the handle-relative primitives and native NTFS evidence."
+    },
+    "REQ-FS-006": {
+      "statement": "Read-only commands use anchored traversal under concurrent path swaps.",
+      "tier": "os_oracle",
+      "status": "specified",
+      "notes": "PWR-196 tracks the migration from read-only preflight to anchored I/O."
+    },
+    "REQ-FS-007": {
+      "statement": "Inspection preserves native index and tree path bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/inspection.rs::raw_index_and_tree_path_bytes_match_c_git"
+    },
+    "REQ-IDX-001": {
+      "statement": "Canonical insertion preserves strict path and stage order, stage exclusivity and valid file modes.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Index.insert_preserves",
+      "rust_symbol": "crates/rgit-cli/tests/inspection.rs::index_versions_flags_and_conflict_stages_match_c_git"
+    },
+    "REQ-IDX-002": {
+      "statement": "Removing every entry at a path preserves index validity.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Index.remove_preserves"
+    },
+    "REQ-IDX-003": {
+      "statement": "Installing a resolved entry at stage zero preserves index validity.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Index.resolve_preserves"
+    },
+    "REQ-IDX-004": {
+      "statement": "Only the new stage-zero entry remains at a resolved path.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Index.resolve_replaces_all_stages"
+    },
+    "REQ-IDX-005": {
+      "statement": "Same-path entries coexist only at distinct nonzero stages.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Index.stage_zero_exclusive"
+    },
+    "REQ-IDX-006": {
+      "statement": "Canonical insertion retains the newly written entry in the resulting index.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Index.inserted_entry_present"
+    },
+    "REQ-OBJ-001": {
+      "statement": "Canonical loose framing uniquely identifies the object kind and payload.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Object.framing_injective",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle.rs::object_ids_match_c_git_hash_object"
+    },
+    "REQ-OBJ-002": {
+      "statement": "A present root in a closed object store transitively reaches only present objects.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Object.reachability_closed",
+      "rust_symbol": "crates/rgit-cli/tests/inspection.rs::malformed_or_missing_recursive_tree_is_not_partial_success"
+    },
+    "REQ-OBJ-003": {
+      "statement": "Publishing durable roots from a closed durable store preserves objects before names.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Object.publish_from_closed_store"
+    },
+    "REQ-PATH-001": {
+      "statement": "The executable byte-path check accepts exactly the nonempty paths whose components are all safe.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PathSafety.check_path_iff",
+      "rust_symbol": "crates/rgit-cli/tests/inspection.rs::unsafe_index_paths_and_inconsistent_entries_are_refused"
+    },
+    "REQ-PATH-002": {
+      "statement": "A Windows or HFS+ metadata alias in any component causes refusal.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PathSafety.reject_metadata_alias"
+    },
+    "REQ-PATH-003": {
+      "statement": "Every nonempty prefix of a safe anchored descent is safe.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PathSafety.safe_descent_prefix"
+    },
+    "REQ-PATH-004": {
+      "statement": "A symlink observation at a traversed parent causes refusal.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PathSafety.reject_symlink_parent",
+      "rust_symbol": "crates/rgit-cli/tests/status.rs::tracked_paths_with_symlinked_parents_are_refused"
+    },
+    "REQ-PATH-005": {
+      "statement": "Representative metadata aliases and invalid components fail while an ordinary raw non-UTF-8 component remains safe.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PathSafety.cross_platform_examples"
+    },
+    "REQ-REFTABLE-001": {
+      "statement": "Prefix-compressed key streams with restart markers decode to the original keys and markers.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Reftable.block_round_trip"
+    },
+    "REQ-REFTABLE-002": {
+      "statement": "A compacted table has strictly increasing unique ref keys.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Reftable.compact_sorted"
+    },
+    "REQ-REFTABLE-003": {
+      "statement": "Disjoint table index ranges order all updates in older and newer tables.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Reftable.stacked_updates_monotone"
+    },
+    "REQ-REFTABLE-004": {
+      "statement": "Compaction preserves the latest acknowledged update for every key, including tombstones and original indices.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Reftable.compaction_preserves_acknowledged"
+    },
+    "REQ-REFTABLE-005": {
+      "statement": "The native reftable backend interoperates with Git through append, compaction and recovery.",
+      "tier": "os_oracle",
+      "status": "specified",
+      "notes": "Requires the native reftable backend and a differential crash oracle."
+    },
+    "REQ-REFTABLE-006": {
+      "statement": "Every acknowledged ref record survives compaction intact or has a strictly newer surviving update of the same key.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Reftable.compact_retains_or_supersedes"
+    },
+    "REQ-WRITE-001": {
+      "statement": "At any reachable phase, crash recovery preserves durable named objects, whole-file old-or-new observation and lock identity.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.crash_safety"
+    },
+    "REQ-WRITE-002": {
+      "statement": "Each lifecycle transition preserves publication and lock-use invariants.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.step_preserves"
+    },
+    "REQ-WRITE-003": {
+      "statement": "A fresh process observes recoverable index publication after injected add interruptions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_failpoints.rs::interrupted_add",
+      "notes": "Requires the failpoints feature."
+    },
+    "REQ-WRITE-004": {
+      "statement": "A fresh process observes recoverable branch and reflog state after injected commit interruptions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_failpoints.rs::interrupted_commit_on_branch",
+      "notes": "Requires the failpoints feature."
+    },
+    "REQ-WRITE-005": {
+      "statement": "The Rust write planner refines the Lean lifecycle transitions.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.WriteLifecycle.step_preserves",
+      "notes": "Requires a planner refinement receipt from the Anneal track."
+    },
+    "REQ-WRITE-006": {
+      "statement": "Entering the verified phases of publication implies that the old snapshot matched the expected value under the locks.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.WriteLifecycle.cas_before_publish"
+    }
+  }
+}
