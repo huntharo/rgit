@@ -223,18 +223,19 @@ fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Re
     Ok(())
 }
 
-fn snapshot(root: &Path, directory: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+type Snapshot = Vec<(PathBuf, Option<Vec<u8>>)>;
+
+fn snapshot(root: &Path, directory: &Path) -> Result<Snapshot> {
     let mut files = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
+        let relative = path.strip_prefix(root)?.to_path_buf();
         if entry.file_type()?.is_dir() {
-            let mut branch = path.strip_prefix(root)?.to_path_buf();
-            branch.push(".");
-            files.push((branch, Vec::new()));
+            files.push((relative, None));
             files.extend(snapshot(root, &path)?);
         } else {
-            files.push((path.strip_prefix(root)?.to_path_buf(), fs::read(&path)?));
+            files.push((relative, Some(fs::read(&path)?)));
         }
     }
     files.sort();
@@ -520,64 +521,67 @@ fn smart_https_requires_trusted_certificate_and_matching_hostname() -> Result {
                 vec![CertificateDer::from(TEST_LEAF)],
                 PrivatePkcs8KeyDer::from(TEST_KEY).into(),
             )?;
-    let source = fixture("sha1")?;
-    git(source.path(), &["clone", "--bare", ".", "server.git"])?;
-    let server = Server::with_tls(source.path(), Some(Arc::new(config)))?;
-    let target = source.path().join("https-clone");
-    assert!(matches!(
-        transport::clone(
-            server.url.as_bytes(),
-            &target,
-            false,
-            true,
-            &Options::default()
-        ),
-        Err(Error::Http(_))
-    ));
-    assert!(!target.exists());
+    let config = Arc::new(config);
+    for hash in ["sha1", "sha256"] {
+        let source = fixture(hash)?;
+        git(source.path(), &["clone", "--bare", ".", "server.git"])?;
+        let server = Server::with_tls(source.path(), Some(Arc::clone(&config)))?;
+        let target = source.path().join("https-clone");
+        assert!(matches!(
+            transport::clone(
+                server.url.as_bytes(),
+                &target,
+                false,
+                true,
+                &Options::default()
+            ),
+            Err(Error::Http(_))
+        ));
+        assert!(!target.exists());
 
-    let verified = Options {
-        https_roots: vec![TEST_CA.to_vec()],
-        ..Options::default()
-    };
-    let wrong_name = server.url.replace("127.0.0.1", "localhost");
-    assert!(matches!(
-        transport::ls_remote(None, wrong_name.as_bytes(), &verified),
-        Err(Error::Http(_))
-    ));
-    transport::clone(server.url.as_bytes(), &target, false, true, &verified)?;
-    git(&target, &["fsck", "--strict"])?;
-    git(
-        source.path(),
-        &["commit", "--allow-empty", "-m", "outbound"],
-    )?;
-    git(source.path(), &["push", "server.git", "main"])?;
-    let repo = transport::TransportRepository::discover(&target)?;
-    assert_eq!(
-        transport::fetch(&repo, b"origin", &verified)?.updated.len(),
-        1
-    );
+        let verified = Options {
+            https_roots: vec![TEST_CA.to_vec()],
+            ..Options::default()
+        };
+        let wrong_name = server.url.replace("127.0.0.1", "localhost");
+        assert!(matches!(
+            transport::ls_remote(None, wrong_name.as_bytes(), &verified),
+            Err(Error::Http(_))
+        ));
+        transport::clone(server.url.as_bytes(), &target, false, true, &verified)?;
+        git(&target, &["fsck", "--strict"])?;
+        git(
+            source.path(),
+            &["commit", "--allow-empty", "-m", "outbound"],
+        )?;
+        git(source.path(), &["push", "server.git", "main"])?;
+        let repo = transport::TransportRepository::discover(&target)?;
+        assert_eq!(
+            transport::fetch(&repo, b"origin", &verified)?.updated.len(),
+            1
+        );
 
-    git(
-        &source.path().join("server.git"),
-        &["config", "http.receivepack", "true"],
-    )?;
-    git(&target, &["merge", "--ff-only", "origin/main"])?;
-    git(&target, &["commit", "--allow-empty", "-m", "back over TLS"])?;
-    let pushed = transport::push(
-        &repo,
-        b"origin",
-        &[PushRef {
-            source: b"main",
-            destination: b"refs/heads/main",
-        }],
-        &verified,
-    )?;
-    assert_eq!(
-        pushed.refs[b"refs/heads/main".as_slice()],
-        PushStatus::Accepted
-    );
-    server.finish();
+        git(
+            &source.path().join("server.git"),
+            &["config", "http.receivepack", "true"],
+        )?;
+        git(&target, &["merge", "--ff-only", "origin/main"])?;
+        git(&target, &["commit", "--allow-empty", "-m", "back over TLS"])?;
+        let pushed = transport::push(
+            &repo,
+            b"origin",
+            &[PushRef {
+                source: b"main",
+                destination: b"refs/heads/main",
+            }],
+            &verified,
+        )?;
+        assert_eq!(
+            pushed.refs[b"refs/heads/main".as_slice()],
+            PushStatus::Accepted
+        );
+        server.finish();
+    }
     Ok(())
 }
 
@@ -796,5 +800,121 @@ fn native_apfs_live_and_final_unmap_connected_workflows() -> Result {
         git(&remote, &["fsck", "--strict"])?;
         server.finish();
     }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn fetch_cas_and_crash_visibility_have_independent_git_observers() -> Result {
+    use std::{process::Command, time::Instant};
+
+    let source = fixture("sha1")?;
+    git(source.path(), &["clone", "--bare", ".", "server.git"])?;
+    let server = Server::new(source.path())?;
+    let root = source.path();
+    let local = root.join("fetch");
+    assert_rgit(root, &["clone", &server.url, "fetch"])?;
+    git(root, &["commit", "--allow-empty", "-m", "new tip"])?;
+    git(root, &["push", "server.git", "main"])?;
+
+    let git_dir = local.join(".git");
+    let ready = root.join("fetch-ready");
+    let release = root.join("fetch-release");
+    let mut fetch = Command::new(env!("CARGO_BIN_EXE_rgit"));
+    fetch.current_dir(root).arg("-C").arg(&local).arg("fetch");
+    let mut paused = fetch
+        .env("RGIT_FAILPOINT", "transport.pack-validated:pause")
+        .env("RGIT_FAILPOINT_READY", &ready)
+        .env("RGIT_FAILPOINT_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let end = Instant::now() + Duration::from_secs(15);
+    while !ready.exists() {
+        if Instant::now() >= end || paused.try_wait()?.is_some() {
+            let _ = paused.kill();
+            let output = paused.wait_with_output()?;
+            return Err(format!(
+                "fetch did not reach CAS gate: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let competing = (|| -> Result<_> {
+        git(&local, &["update-ref", "-d", "refs/remotes/origin/main"])?;
+        let mut expected = snapshot(&git_dir, &git_dir)?;
+        expected.retain(|(path, _)| {
+            !path.starts_with("objects")
+                || !path.components().any(|part| {
+                    part.as_os_str()
+                        .to_string_lossy()
+                        .starts_with(".rgit-quarantine-")
+                })
+        });
+        Ok(expected)
+    })();
+    fs::write(&release, b"release")?;
+    let refused = paused.wait_with_output()?;
+    assert_eq!(refused.status.code(), Some(128));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("changed"));
+    let before_crash = competing?;
+    assert_eq!(snapshot(&git_dir, &git_dir)?, before_crash);
+    git(&local, &["fsck", "--strict"])?;
+
+    let crashed = fetch
+        .env("RGIT_FAILPOINT", "transport.pack-before-index")
+        .output()?;
+    assert!(!crashed.status.success());
+    let all = snapshot(&git_dir, &git_dir)?;
+    let added: Vec<_> = all
+        .iter()
+        .filter(|entry| !before_crash.contains(entry))
+        .collect();
+    assert!(
+        added
+            .iter()
+            .any(|(path, _)| path.starts_with("objects/pack")
+                && path.extension().is_some_and(|ext| ext == "pack"))
+    );
+    assert!(
+        !added
+            .iter()
+            .any(|(path, _)| path.starts_with("objects/pack")
+                && path.extension().is_some_and(|ext| ext == "idx"))
+    );
+    assert!(!local.join(".git/refs/remotes/origin/main").exists());
+    // A new process can still read the old repository and sees no new commit
+    // until the index is published.
+    let tip = std::str::from_utf8(&git(root, &["rev-parse", "main"])?.stdout)?
+        .trim()
+        .to_owned();
+    assert!(
+        !git_command(&local)
+            .args(["cat-file", "-e", &tip])
+            .output()?
+            .status
+            .success()
+    );
+    git(&local, &["fsck", "--strict"])?;
+
+    // This fixture owns the terminated process and can identify its files.
+    for (path, _) in added.into_iter().rev() {
+        let path = git_dir.join(path);
+        if path.is_dir() {
+            fs::remove_dir(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    assert_eq!(snapshot(&git_dir, &git_dir)?, before_crash);
+    assert_rgit(&local, &["fetch"])?;
+    assert_eq!(
+        git(&local, &["rev-parse", "origin/main"])?.stdout,
+        format!("{tip}\n").as_bytes()
+    );
+    git(&local, &["fsck", "--strict"])?;
+    server.finish();
     Ok(())
 }

@@ -340,6 +340,12 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::fetch_handled_failpoints_leave_the_original_repository"
+    },
+    "REQ-TRANSPORT-013": {
+      "statement": "A lost ref CAS leaves existing objects and refs unchanged, and a crash before index publication leaves the new pack inaccessible for reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::fetch_cas_and_crash_visibility_have_independent_git_observers"
     }
   }
 }
