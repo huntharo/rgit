@@ -81,40 +81,51 @@ impl LocalRepository {
         plan: impl FnOnce(&Config) -> Result<(Vec<Edit>, T), Error>,
         prerequisite: impl FnOnce(T) -> Result<(), Error>,
     ) -> Result<bool, Error> {
-        let snapshot = read(&self.common, CONFIG, LIMIT)?;
-        let config = Config::parse(snapshot.clone().unwrap_or_default()).map_err(boxed)?;
-        let (mut edits, effects) = plan(&config)?;
-        if edits.is_empty() {
-            return Ok(false);
-        }
-        edits.sort_by_key(|(range, _)| range.start);
-        let mut bytes = Vec::new();
-        let mut last = 0;
-        for (range, replacement) in edits {
-            bytes.extend_from_slice(&config.raw()[last..range.start]);
-            bytes.extend_from_slice(&replacement);
-            last = range.end;
-        }
-        bytes.extend_from_slice(&config.raw()[last..]);
-        if bytes.len() > LIMIT {
-            return Err(WorkflowError::Limit("repository config").into());
-        }
-        let candidate = Config::parse(bytes).map_err(boxed)?;
-        let mut lock = LockFile::acquire_at(&self.common, CONFIG)?;
-        if read(&self.common, CONFIG, LIMIT)? != snapshot {
-            return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
-        }
-        lock.write_all(candidate.raw())?;
-        lock.sync_content()?;
-        failpoint("config.before-publish")?;
-        lock.confirm_ownership()?;
-        if read(&self.common, CONFIG, LIMIT)? != snapshot {
-            return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
-        }
-        prerequisite(effects)?;
-        lock.publish_synced()?;
-        Ok(true)
+        edit_at(&self.common, plan, prerequisite)
     }
+}
+
+pub(super) fn edit_at<T>(
+    root: &crate::fsx::Anchor,
+    plan: impl FnOnce(&Config) -> Result<(Vec<Edit>, T), Error>,
+    prerequisite: impl FnOnce(T) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let snapshot = read(root, CONFIG, LIMIT)?;
+    let config = Config::parse(snapshot.clone().unwrap_or_default()).map_err(boxed)?;
+    let (mut edits, effects) = plan(&config)?;
+    if edits.is_empty() {
+        return Ok(false);
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut bytes = Vec::new();
+    let mut last = 0;
+    for (range, replacement) in edits {
+        bytes.extend_from_slice(&config.raw()[last..range.start]);
+        bytes.extend_from_slice(&replacement);
+        last = range.end;
+    }
+    bytes.extend_from_slice(&config.raw()[last..]);
+    if bytes.len() > LIMIT {
+        return Err(WorkflowError::Limit("repository config").into());
+    }
+    let candidate = Config::parse(bytes).map_err(boxed)?;
+    let mut lock = LockFile::acquire_at(root, CONFIG)?;
+    if read(root, CONFIG, LIMIT)? != snapshot {
+        return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
+    }
+    lock.write_all(candidate.raw())?;
+    lock.sync_content()?;
+    failpoint("config.before-publish")?;
+    lock.confirm_ownership()?;
+    if read(root, CONFIG, LIMIT)? != snapshot {
+        return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
+    }
+    prerequisite(effects)?;
+    if read(root, CONFIG, LIMIT)? != snapshot {
+        return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
+    }
+    lock.publish_synced()?;
+    Ok(true)
 }
 
 type Key<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8]);

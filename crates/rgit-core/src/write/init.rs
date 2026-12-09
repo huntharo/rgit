@@ -84,6 +84,29 @@ pub fn init_with_ref_format(
     }
 }
 
+pub(crate) fn initialize_submodule(
+    git: &Anchor,
+    hash: crate::store::HashKind,
+    reftable: bool,
+    branch: &[u8],
+) -> Result<(), Error> {
+    let options = InitOptions {
+        bare: false,
+        initial_branch: branch.to_vec(),
+        object_format: match hash {
+            crate::store::HashKind::Sha1 => ObjectFormat::Sha1,
+            crate::store::HashKind::Sha256 => ObjectFormat::Sha256,
+        },
+    };
+    let head = branch_reference(branch)?;
+    let format = if reftable {
+        RefFormat::Reftable
+    } else {
+        RefFormat::Files
+    };
+    populate_in_place(git, &options, &head, format, false, None)
+}
+
 /// `refs/heads/<name>` validated with `git check-ref-format` rules, as C Git
 /// does for `--initial-branch` (it accepts e.g. `HEAD`, `@` and `-x`).
 fn branch_reference(name: &[u8]) -> Result<Vec<u8>, Error> {

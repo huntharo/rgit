@@ -261,6 +261,10 @@ impl Repository {
         &self.git
     }
 
+    pub(crate) fn worktree_anchor(&self) -> Option<&Anchor> {
+        self.worktree.as_ref()
+    }
+
     pub fn git_dir(&self) -> &Path {
         self.git.display_path()
     }

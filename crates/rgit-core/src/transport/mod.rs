@@ -8,10 +8,13 @@ mod shallow;
 pub use push::{Lease, PushOptions, PushOutcome, PushRef, PushStatus, push, push_with};
 pub(crate) use quarantine::links as object_links;
 mod transfer;
+pub(crate) use approve as approve_submodule_remote;
+pub(crate) use local::path as submodule_remote_path;
 pub use transfer::{
     CloneOptions, FetchOptions, FetchOutcome, PullPolicy, TagDifference, clone, clone_with, fetch,
     fetch_with, prune, pull, remote_names,
 };
+pub(crate) use transfer::{clone_submodule, fetch_submodule};
 mod wire;
 
 use std::{
@@ -242,7 +245,7 @@ pub fn ls_remote(
     options.cancellation.finish(outcome)
 }
 
-fn approve(
+pub(crate) fn approve(
     repo: Option<&Repository>,
     remote: &[u8],
     push: bool,

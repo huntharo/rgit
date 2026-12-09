@@ -791,3 +791,186 @@ pub(super) fn tag_differences(
         })
         .collect()
 }
+
+// A submodule's two destination roots are already held by its transaction.
+pub(crate) fn clone_submodule(
+    parent: &Repository,
+    git: Anchor,
+    worktree: Anchor,
+    url: &[u8],
+    branch: Option<&[u8]>,
+    target: Option<ObjectId>,
+    options: &Options,
+) -> Result<(Repository, ObjectId), Error> {
+    let (approved, _) = approve(Some(parent), url, false)?;
+    let mut peer = Peer::open(&approved, options)?;
+    let refs = peer.list()?;
+    if refs.object_format != parent.object_hash() {
+        return Err(Error::Protocol(
+            "submodule object format differs from superproject",
+        ));
+    }
+    let selected = submodule_tip(&refs, branch)?;
+    let initial = selected
+        .symref_target
+        .as_deref()
+        .unwrap_or(&selected.name)
+        .strip_prefix(b"refs/heads/")
+        .unwrap_or(b"master");
+    let tip = selected
+        .id
+        .ok_or(Error::Protocol("submodule remote HEAD is unborn"))?;
+    write::init::initialize_submodule(
+        &git,
+        refs.object_format,
+        parent.inner.format().reftable,
+        initial,
+    )?;
+    let repo = Repository {
+        inner: crate::store::Repository::open_submodule(git, worktree)?,
+    };
+    let mut updates = BTreeMap::new();
+    let mut required = Vec::new();
+    for reference in &refs.refs {
+        let Some(id) = reference.id else { continue };
+        if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
+            let name = [b"refs/remotes/origin/", short].concat();
+            updates.insert(
+                name.clone(),
+                RefEdit {
+                    name,
+                    action: RefAction::Set(id),
+                    expected: RefExpectation::MustNotExist,
+                },
+            );
+            if short == initial {
+                let name = reference.name.clone();
+                updates.insert(
+                    name.clone(),
+                    RefEdit {
+                        name,
+                        action: RefAction::Set(id),
+                        expected: RefExpectation::MustNotExist,
+                    },
+                );
+            }
+        } else if reference.name.starts_with(b"refs/tags/") {
+            updates.insert(reference.name.clone(), tag_edit(reference, id));
+        } else if reference.name != b"HEAD" {
+            continue;
+        }
+        required.push(reference);
+    }
+    let direct = target.map(|id| RemoteRef {
+        name: b"HEAD".to_vec(),
+        id: Some(id),
+        symref_target: None,
+        peeled: None,
+    });
+    if let Some(direct) = &direct {
+        required.push(direct);
+    }
+    let root = preflight(&repo)?;
+    receive(
+        &repo,
+        &mut peer,
+        &root,
+        Receive {
+            refs: required,
+            optional_tags: Vec::new(),
+            updates,
+            depth: Depth::Keep,
+        },
+    )?;
+    if let Some(default) = refs
+        .refs
+        .iter()
+        .find(|reference| reference.name == b"HEAD")
+        .and_then(|reference| reference.symref_target.as_deref())
+        .and_then(|reference| reference.strip_prefix(b"refs/heads/"))
+    {
+        repo.edit_symbolic_ref(
+            b"refs/remotes/origin/HEAD",
+            Some(&[b"refs/remotes/origin/", default].concat()),
+            None,
+        )?;
+    }
+    Ok((repo, target.unwrap_or(tip)))
+}
+
+pub(crate) fn fetch_submodule(
+    repo: &Repository,
+    branch: Option<&[u8]>,
+    target: Option<ObjectId>,
+    options: &Options,
+) -> Result<ObjectId, Error> {
+    let (url, named) = approve(Some(repo), b"origin", false)?;
+    if named.is_none() {
+        return Err(Error::Protocol("submodule origin is missing"));
+    }
+    let mut peer = Peer::open(&url, options)?;
+    let announced = peer.list()?;
+    if announced.object_format != repo.object_hash() {
+        return Err(Error::Protocol("submodule remote changed object format"));
+    }
+    let direct;
+    let selected = if let Some(id) = target {
+        direct = RemoteRef {
+            name: b"HEAD".to_vec(),
+            id: Some(id),
+            symref_target: None,
+            peeled: None,
+        };
+        &direct
+    } else {
+        submodule_tip(&announced, branch)?
+    };
+    let tip = selected
+        .id
+        .ok_or(Error::Protocol("submodule remote HEAD is unborn"))?;
+    let mut updates = BTreeMap::new();
+    if target.is_none()
+        && let Some(short) = selected
+            .symref_target
+            .as_deref()
+            .unwrap_or(&selected.name)
+            .strip_prefix(b"refs/heads/")
+    {
+        let name = [b"refs/remotes/origin/", short].concat();
+        let expected = expectation(local_refs(repo)?.get(&name).copied());
+        updates.insert(
+            name.clone(),
+            RefEdit {
+                name,
+                action: RefAction::Set(tip),
+                expected,
+            },
+        );
+    }
+    let root = preflight(repo)?;
+    receive(
+        repo,
+        &mut peer,
+        &root,
+        Receive {
+            refs: vec![selected],
+            optional_tags: Vec::new(),
+            updates,
+            depth: Depth::Keep,
+        },
+    )?;
+    Ok(tip)
+}
+
+fn submodule_tip<'a>(refs: &'a RemoteRefs, branch: Option<&[u8]>) -> Result<&'a RemoteRef, Error> {
+    let name = branch.map_or_else(
+        || b"HEAD".to_vec(),
+        |short| [b"refs/heads/", short].concat(),
+    );
+    refs.refs
+        .iter()
+        .find(|reference| reference.name == name)
+        .ok_or(Error::Protocol(
+            "requested submodule branch was not advertised",
+        ))
+}

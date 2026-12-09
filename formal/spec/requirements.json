@@ -1,6 +1,42 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-WRITE-460": {
+      "statement": "A submodule add publishes its metadata and gitlink together in the index and can resume after interruption.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::add_resume_keeps_metadata_and_gitlink_in_one_index_publication"
+    },
+    "REQ-WRITE-461": {
+      "statement": "Submodule lifecycle operations interoperate with C Git across SHA-1, SHA-256, files refs, and reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::submodule_lifecycle_interoperates_with_c_git_across_hashes_and_refs"
+    },
+    "REQ-APFS-460": {
+      "statement": "Submodule deinit observes same-size writable mmap edits with a closed mapper FD, both live and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::native_apfs_live_and_final_unmap_submodule_deinit_refuses_dirty_mapping"
+    },
+    "REQ-OBJ-460": {
+      "statement": "ZIP readers verify the archive's bytes and metadata against an independently generated C Git fixture.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::zip_records_extract_and_match_git_metadata"
+    },
+    "REQ-OBJ-461": {
+      "statement": "Bundle verify detects pack corruption, and unbundle imports objects independently of the advertised ref filter.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::bundle_filters_heads_and_verifies_pack_across_backends"
+    },
+    "REQ-WRITE-462": {
+      "statement": "A bundle publication failure leaves its objects quarantined and allows an independent retry to install the complete pack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::bundle_quarantine_failure_leaves_the_receiver_readable_and_retryable"
+    },
     "REQ-OBJ-451": {
       "statement": "The first pack record byte supplies a three-bit type and a four-bit initial size.",
       "tier": "anneal_mir",
