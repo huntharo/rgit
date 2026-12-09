@@ -65,3 +65,31 @@ fn relative_operations_preserve_identity_and_no_replace() -> io::Result<()> {
     assert_eq!(dest.names()?, [OsStr::new("target")]);
     Ok(())
 }
+
+#[test]
+fn deleting_readonly_temporary_preserves_the_published_link() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = Directory::open_root(temp.path())?;
+    let source_name = OsStr::new("temporary");
+    let published_name = OsStr::new("published");
+    let (mut file, _) = dir.open_entry(source_name, Open::Create)?;
+    file.write_all(b"object")?;
+    file.sync_all()?;
+    let mut permissions = file.metadata()?.permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)?;
+    drop(file);
+
+    dir.link(&dir, source_name, published_name)?;
+    let (file, _) = dir.open_entry(source_name, Open::Delete)?;
+    delete(&file)?;
+    drop(file);
+    assert_eq!(dir.names()?, [published_name]);
+    assert!(
+        std::fs::metadata(temp.path().join(published_name))?
+            .permissions()
+            .readonly()
+    );
+    assert_eq!(std::fs::read(temp.path().join(published_name))?, b"object");
+    Ok(())
+}

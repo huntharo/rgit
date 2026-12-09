@@ -378,15 +378,22 @@ pub fn file_id(file: &File) -> io::Result<(u64, u128)> {
 /// Delete the entry represented by this DELETE-access handle. No name is
 /// re-opened and no other writer's replacement can be removed.
 pub fn delete(file: &File) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // Loose-object temporaries are read-only and may already share their
+    // attributes with the published hard link. Delete the selected name
+    // without clearing the attribute on the shared file.
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
     // SAFETY: The handle is live and the input is the aligned structure
-    // required by FileDispositionInfo.
+    // required by FileDispositionInfoEx.
     let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
-            FileDispositionInfo,
+            FileDispositionInfoEx,
             (&raw const info).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
         )
     };
     win_result(ok)

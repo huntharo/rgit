@@ -298,12 +298,17 @@ impl<'a> LockFile<'a> {
                 }
                 #[cfg(windows)]
                 {
+                    // The deny-delete handle protects the source through the
+                    // rename. Release it after publication so a later writer
+                    // can replace the visible reference while we observe it.
+                    drop(self.file.take());
                     super::failpoint("lock.renamed-unverified")
                         .map_err(|source| unsynced(target_display.clone(), source))?;
                     if let Some(observed) = observe_anchored(root, target_rel, self.identity) {
                         return Err(uncertain(target_display, self.identity, observed));
                     }
                 }
+                #[cfg(not(windows))]
                 drop(self.file.take());
                 let synced = super::failpoint("lock.after-rename").and_then(|()| dir.get().sync());
                 synced.map_err(|source| unsynced(target_display, source))
@@ -324,6 +329,10 @@ impl<'a> LockFile<'a> {
                 // `RenameOutcomeUncertainError`).
                 #[cfg(windows)]
                 {
+                    // The deny-delete handle protects the source through the
+                    // rename. Release it after publication so a later writer
+                    // can replace the visible reference while we observe it.
+                    drop(self.file.take());
                     super::failpoint("lock.renamed-unverified")?;
                     observe_after_rename(target, self.identity)?;
                 }

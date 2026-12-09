@@ -104,10 +104,35 @@ impl Drop for Swapped {
 
 /// Move the original aside and install a directory symlink or junction.
 pub fn swap_for_link(path: &Path, target: &Path) -> Result<Swapped> {
+    swap(path, target, false)?.ok_or_else(|| "expected directory link to be installed".into())
+}
+
+/// NTFS can refuse to rename an ancestor of a held file. Only the source
+/// rename may take this path. Link setup errors still fail the scenario.
+pub fn swap_held_parent(path: &Path, target: &Path) -> Result<Option<Swapped>> {
+    swap(path, target, cfg!(windows))
+}
+
+fn swap(path: &Path, target: &Path, allow_sharing_denial: bool) -> Result<Option<Swapped>> {
     let mut name = path.file_name().ok_or("no file name")?.to_os_string();
     name.push(".fsx-original");
     let original = path.with_file_name(name);
-    fs::rename(path, &original)?;
+    match fs::rename(path, &original) {
+        Ok(()) => {}
+        Err(error) if allow_sharing_denial && matches!(error.raw_os_error(), Some(5 | 32)) => {
+            if !path.is_dir() || original.exists() {
+                return Err(
+                    format!("failed directory move changed {}: {error}", path.display()).into(),
+                );
+            }
+            eprintln!(
+                "NTFS protected {} from a move while a descendant lock was held: {error}",
+                path.display()
+            );
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    }
     if let Err(error) = link_dir(target, path) {
         fs::rename(&original, path)?;
         return Err(format!(
@@ -116,11 +141,11 @@ pub fn swap_for_link(path: &Path, target: &Path) -> Result<Swapped> {
         )
         .into());
     }
-    Ok(Swapped {
+    Ok(Some(Swapped {
         path: path.to_path_buf(),
         original,
         restored: false,
-    })
+    }))
 }
 
 #[cfg(unix)]

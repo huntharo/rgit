@@ -33,7 +33,9 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use fs_hardening_support::inode;
-use fs_hardening_support::{Recorded, assert_untouched, case, record, swap_for_link};
+use fs_hardening_support::{
+    Recorded, assert_untouched, case, record, swap_for_link, swap_held_parent,
+};
 use lifecycle_support::Scenario;
 use lifecycle_support::crash::Paused;
 use lifecycle_support::driver::{Driver, ok};
@@ -314,7 +316,23 @@ fn git_dir_swap_during_commit(
         &mut fx.s.driver.commit_cmd(&fx.repo(), &["swap"], when, &[]),
         "commit.ref-locked",
     )?;
-    let mut swap = swap_for_link(&fx.git_dir().join(rel), &target)?;
+    let path = fx.git_dir().join(rel);
+    let swap = if rel == "refs/heads" {
+        swap_held_parent(&path, &target)?
+    } else {
+        Some(swap_for_link(&path, &target)?)
+    };
+    let Some(mut swap) = swap else {
+        return judge_denied_parent_move(
+            &fx,
+            paused,
+            &outside,
+            &expected,
+            &path,
+            &target,
+            "commit.ref-locked",
+        );
+    };
     let output = release(paused)?;
     // A refusal must not have published anywhere: with the original
     // refs/heads still moved aside, its `main` keeps the OLD bytes and no ref
@@ -379,6 +397,24 @@ fn git_dir_swap_during_commit(
     )
 }
 
+fn judge_denied_parent_move(
+    fx: &Fixture,
+    paused: Paused,
+    outside: &Recorded,
+    expected: &Model,
+    path: &Path,
+    target: &Path,
+    context: &str,
+) -> Result {
+    ok(&release(paused)?, context)?;
+    // Repeat the exact move and link setup after the lock is gone. This
+    // distinguishes a held-handle refusal from a broken fixture or ACL.
+    swap_for_link(path, target)?.restore()?;
+    assert_untouched(&fx.outside, outside, context)?;
+    no_decoy_objects(fx)?;
+    observe::assert_state(expected)
+}
+
 /// `refs/heads` swapped AFTER the reflog append (`ref.logged`, or
 /// `lock.before-rename` inside the ref lock's commit), i.e. past the
 /// pre-append lock re-check. The pre-rename parent check must refuse: the
@@ -419,7 +455,12 @@ fn refs_heads_swap_after_append(hash: Hash, point: &str) -> Result {
         &mut fx.s.driver.commit_cmd(&fx.repo(), &["swap"], when, &[]),
         point,
     )?;
-    let mut swap = swap_for_link(&git_dir.join("refs/heads"), &target)?;
+    let heads = git_dir.join("refs/heads");
+    let Some(mut swap) = swap_held_parent(&heads, &target)? else {
+        let mut expected = fx.s.model.clone();
+        expected.commit(0, &["swap"], when);
+        return judge_denied_parent_move(&fx, paused, &outside, &expected, &heads, &target, point);
+    };
     let output = release(paused)?;
     let context = format!("commit with refs/heads swapped at {point}");
     // Judged while the original directory is still moved aside.
