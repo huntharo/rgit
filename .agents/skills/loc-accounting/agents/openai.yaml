@@ -1,0 +1,3 @@
+interface:
+  display_name: "rgit LOC Accounting"
+  short_description: "Count and compare rgit, gitoxide, and C Git lines of code"
