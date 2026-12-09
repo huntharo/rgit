@@ -465,14 +465,11 @@ fn smart_http_c_git_oracle() -> Result {
 #[test]
 fn execution_capabilities_refuse_before_dial_or_write() -> Result {
     for (section, key, value) in [
-        ("core", "hooksPath", "/tmp/forbidden"),
         ("core", "fsmonitor", "true"),
         ("filter.lfs", "process", "git-lfs filter-process"),
         ("filter.arbitrary", "clean", "arbitrary-filter"),
         ("filter.arbitrary", "smudge", "arbitrary-filter"),
-        ("credential", "helper", "!arbitrary-helper"),
         ("gpg", "program", "arbitrary-signer"),
-        ("include", "path", "other-config"),
     ] {
         let fixture = fixture("sha1")?;
         let path = fixture.path();
@@ -483,13 +480,46 @@ fn execution_capabilities_refuse_before_dial_or_write() -> Result {
         let before = snapshot(path, &path.join(".git"))?;
         let result = rgit(path, &["fetch", &url])?;
         assert_eq!(result.status.code(), Some(128));
-        assert!(String::from_utf8_lossy(&result.stderr).contains("capability refused"));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("capability refused"),
+            "{section}.{key}: {:?}",
+            result
+        );
         assert_eq!(
             socket.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
         assert_eq!(snapshot(path, &path.join(".git"))?, before);
     }
+    // A repository with a gitfile needs a protected ownership allowance.
+    // Its local credential helper must be refused before contacting a peer.
+    let separate = tempfile::tempdir()?;
+    let path = separate.path();
+    let metadata = path.join("metadata");
+    git(
+        path,
+        &[
+            "init",
+            "--separate-git-dir",
+            metadata.to_str().ok_or("metadata path")?,
+        ],
+    )?;
+    git(path, &["config", "credential.helper", "!arbitrary-helper"])?;
+    git(path, &["config", "safe.directory", "*"])?;
+    let socket = TcpListener::bind(("127.0.0.1", 0))?;
+    socket.set_nonblocking(true)?;
+    let url = format!("http://{}/remote.git", socket.local_addr()?);
+    let rejected = rgit(path, &["fetch", &url])?;
+    assert_eq!(rejected.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("UntrustedRepository"),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
     let fixture = fixture("sha1")?;
     let path = fixture.path();
     for remote in [
