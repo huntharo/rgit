@@ -20,6 +20,21 @@ impl Repository {
     /// Return newest-first entries and the name used in reflog selectors.
     pub fn reflog(&self, name: &BStr, limit: usize) -> Result<(Vec<u8>, Vec<ReflogEntry>), Error> {
         let name: &[u8] = name.as_ref();
+        if let Some(entries) = self.inner.read_reflog(name, limit)? {
+            let name = if name == b"@" { b"HEAD" } else { name };
+            return Ok((name.to_vec(), entries));
+        }
+        self.resolve(BStr::new(name))?;
+        Ok((name.to_vec(), Vec::new()))
+    }
+}
+
+impl crate::store::Repository {
+    pub(crate) fn read_reflog(
+        &self,
+        name: &[u8],
+        limit: usize,
+    ) -> Result<Option<Vec<ReflogEntry>>, Error> {
         let name = if name == b"@" { b"HEAD" } else { name };
         let candidates = [
             name.to_vec(),
@@ -29,10 +44,10 @@ impl Repository {
             [b"refs/remotes/".as_slice(), name].concat(),
             [b"refs/remotes/".as_slice(), name, b"/HEAD"].concat(),
         ];
-        let git = self.git_dir_anchor()?;
-        let common = self.common_anchor()?;
-        let hash = self.object_hash();
-        if let Some(stack) = self.inner.transport_reftable()? {
+        let git = self.git_anchor();
+        let common = self.shared();
+        let hash = self.format().hash;
+        if let Some(stack) = self.transport_reftable()? {
             let table = stack
                 .snapshot()
                 .map_err(|error| Error::Other(Box::new(error)))?;
@@ -72,7 +87,7 @@ impl Repository {
                         }
                     }
                     if found {
-                        return Ok((name.to_vec(), records));
+                        return Ok(Some(records));
                     }
                 }
             }
@@ -83,9 +98,9 @@ impl Repository {
                     && !candidate.starts_with(b"refs/worktree/")
                     && !candidate.starts_with(b"refs/rewritten/")
                 {
-                    &common
+                    common
                 } else {
-                    &git
+                    git
                 };
                 let path = [b"logs/".as_slice(), candidate].concat();
                 if let Some(data) = crate::store::read_optional(anchor, &path, 128 * 1024 * 1024)? {
@@ -115,13 +130,18 @@ impl Repository {
                             message: message.to_vec(),
                         });
                     }
-                    return Ok((name.to_vec(), records));
+                    return Ok(Some(records));
                 }
             }
         }
-        self.resolve(BStr::new(name))?;
-        Ok((name.to_vec(), Vec::new()))
+        Ok(None)
     }
+}
+
+pub(crate) fn checkout_message(message: &[u8]) -> Option<(&[u8], &[u8])> {
+    let message = message.strip_prefix(b"checkout: moving from ")?;
+    let end = message.windows(4).position(|part| part == b" to ")?;
+    (end != 0).then(|| (&message[..end], &message[end + 4..]))
 }
 
 fn valid_log_name(name: &[u8]) -> bool {

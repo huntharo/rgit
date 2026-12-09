@@ -1,0 +1,581 @@
+//! Branch and path checkout, using the anchored worktree projection engine.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rgit_kernel::{
+    index::Entry,
+    oid::{ObjectKind, Oid},
+};
+
+use crate::{
+    Error,
+    reftable::{Change, LogChange, RefValue, Stack},
+};
+
+use super::{
+    LockFile,
+    branch::{
+        HEAD, Head, LocalRepository, WorkflowError, boxed, branch_name, direct, join,
+        preflight_path, publish_logged,
+    },
+    branch_tracking::{Tracking, tracking_edits},
+    failpoint,
+    refs::create_ref_dirs,
+    restore::select_paths,
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, validate_names},
+};
+
+#[path = "checkout_journal.rs"]
+mod journal;
+
+pub enum SwitchTarget<'a> {
+    Existing(&'a [u8]),
+    New { name: &'a [u8], start: &'a [u8] },
+    Reset { name: &'a [u8], start: &'a [u8] },
+    Detached(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum CheckoutStage {
+    #[default]
+    Index,
+    Ours,
+    Theirs,
+}
+
+struct Destination {
+    head: Head,
+    id: Oid,
+    // Some means the branch will be written, with this expected prior tip.
+    write_branch: Option<Option<Oid>>,
+    tracking: Option<Tracking>,
+    label: Vec<u8>,
+}
+
+impl LocalRepository {
+    pub fn switch(&self, request: SwitchTarget<'_>) -> Result<(), Error> {
+        self.switch_checkout(request, false, false)
+    }
+
+    pub fn checkout(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
+        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
+        if journal::recover(self)? {
+            return Ok(());
+        }
+        self.switch_checkout(request, force, true)
+    }
+
+    fn destination(
+        &self,
+        request: SwitchTarget<'_>,
+        allow_revision: bool,
+    ) -> Result<Destination, Error> {
+        let mut tracking = None;
+        let (head, id, write_branch, label) = match request {
+            SwitchTarget::Existing(raw) => {
+                let previous = self.store.checkout_alias(raw)?;
+                let short = previous.as_deref().unwrap_or(raw);
+                if let Ok(full) = branch_name(short) {
+                    if let Some(id) = self.direct_ref(&full)? {
+                        return Ok(Destination {
+                            head: Head::Branch(full),
+                            id,
+                            write_branch: None,
+                            tracking: None,
+                            label: short.to_vec(),
+                        });
+                    }
+                    if previous.is_none()
+                        && let Some((upstream, dest)) = self.guessed_tracking(short)?
+                    {
+                        tracking = Some(upstream);
+                        return Ok(Destination {
+                            head: Head::Branch(full),
+                            id: self.resolve_commit(&dest)?,
+                            write_branch: Some(None),
+                            tracking,
+                            label: short.to_vec(),
+                        });
+                    }
+                }
+                if allow_revision
+                    || previous.is_some()
+                        && short.len() == self.hash().byte_len() * 2
+                        && short.iter().all(u8::is_ascii_hexdigit)
+                {
+                    let id = self.resolve_commit(short)?;
+                    (Head::Detached(id), id, None, short.to_vec())
+                } else {
+                    return Err(WorkflowError::MissingBranch(short.to_vec()).into());
+                }
+            }
+            SwitchTarget::New { name, start } | SwitchTarget::Reset { name, start } => {
+                let full = branch_name(name)?;
+                let expected = self.direct_ref(&full)?;
+                if expected.is_some() && matches!(request, SwitchTarget::New { .. }) {
+                    return Err(WorkflowError::Conflict(full).into());
+                }
+                (
+                    Head::Branch(full),
+                    self.resolve_commit(start)?,
+                    Some(expected),
+                    name.to_vec(),
+                )
+            }
+            SwitchTarget::Detached(revision) => {
+                let id = self.resolve_commit(revision)?;
+                (Head::Detached(id), id, None, revision.to_vec())
+            }
+        };
+        Ok(Destination {
+            head,
+            id,
+            write_branch,
+            tracking,
+            label,
+        })
+    }
+
+    fn switch_checkout(
+        &self,
+        request: SwitchTarget<'_>,
+        force: bool,
+        allow_revision: bool,
+    ) -> Result<(), Error> {
+        self.preflight()?;
+        let wt = self.workdir()?;
+        let stack = self.store.transport_reftable()?;
+        if stack.is_some() && self.git.id()? != self.common.id()? {
+            return Err(Error::UnsupportedCapability(
+                "checkout in a linked reftable worktree",
+            ));
+        }
+        let old = self.head()?;
+        let old_id = self.head_oid(&old)?;
+        if old_id.is_none()
+            && let SwitchTarget::New { name, start } | SwitchTarget::Reset { name, start } = request
+            && matches!(start, b"HEAD" | b"@")
+        {
+            return self.checkout_unborn(&old, name, stack.as_ref());
+        }
+        let destination = self.destination(request, allow_revision)?;
+        let id = destination.id;
+        if let Head::Branch(name) = &destination.head {
+            if destination.write_branch == Some(None) && stack.is_none() {
+                self.preflight_new_branch(name)?;
+                preflight_path(&self.common, &join(b"logs", name))?;
+            }
+            self.require_unused(name, old == destination.head)?;
+        }
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        let input = snapshot.decode(self)?;
+        let old_tree = self.tree(old_id)?;
+        let target = self.tree(Some(id))?;
+        let mut source = Tree::new();
+        for entry in &input.entries {
+            check_checkout_entry(entry)?;
+            if entry.stage != 0 && !force {
+                return Err(Error::UnmergedIndex);
+            }
+            source
+                .entry(entry.path.to_vec())
+                .or_insert_with(|| index_leaf(entry));
+        }
+
+        let updates = if force {
+            source
+                .keys()
+                .chain(target.keys())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        } else {
+            let mut updates = BTreeSet::new();
+            for path in old_tree.keys().chain(target.keys()) {
+                let (base, staged, chosen) =
+                    (old_tree.get(path), source.get(path), target.get(path));
+                if base != chosen && staged != chosen {
+                    if staged != base {
+                        return Err(WorkflowError::ChangedPath(path.clone()).into());
+                    }
+                    updates.insert(path.clone());
+                }
+            }
+            updates
+        };
+        let mut next = input
+            .entries
+            .iter()
+            .copied()
+            .filter(|entry| !updates.contains(entry.path))
+            .collect::<Vec<_>>();
+        next.extend(
+            updates
+                .iter()
+                .filter_map(|path| target.get(path).map(|leaf| entry(path, *leaf))),
+        );
+        next.sort_unstable_by_key(|entry| entry.path);
+        validate_names(self, next.iter().map(|entry| entry.path))?;
+        let bytes = encode_index(self.hash(), &next)?;
+        let db = self.store.object_database()?;
+        let checkout = Checkout::new(self, Some(wt), &source, &target, &updates, !force, &db)?;
+        checkout.refuse_untracked_overwrites(&source)?;
+        self.sync_object(id)?;
+
+        let old_label = match &old {
+            Head::Branch(branch) => crate::branch_query::short_ref(branch).to_vec(),
+            Head::Detached(id) => id.to_hex()?,
+        };
+        let message = [
+            b"checkout: moving from ".as_slice(),
+            &old_label,
+            b" to ",
+            &destination.label,
+        ]
+        .concat();
+        let guard = self.worktrees_lock()?;
+        let mut index_lock = LockFile::acquire_at(&self.git, b"index")?;
+        snapshot.confirm(&self.git)?;
+        index_lock.write_all(&bytes)?;
+        index_lock.sync_content()?;
+        let apply = || {
+            failpoint("switch.before-worktree")?;
+            guard.confirm_ownership()?;
+            snapshot.confirm(&self.git)?;
+            index_lock.confirm_ownership()?;
+            if allow_revision {
+                checkout.confirm(wt)?;
+                journal::save(
+                    self,
+                    Some((&old, old_id, &destination, &message)),
+                    &updates,
+                    &target,
+                    &snapshot,
+                    Some(&bytes),
+                )?;
+            }
+            checkout.apply(wt, None)?;
+            failpoint("switch.after-worktree")?;
+            index_lock.publish_synced()?;
+            failpoint("switch.after-index")
+        };
+        let publish = || {
+            if let Some(stack) = &stack {
+                self.publish_checkout_table(stack, &old, old_id, &destination, &message, apply)
+            } else {
+                self.publish_checkout_files(&old, old_id, &destination, &message, apply)
+            }
+        };
+        self.publish_tracking(&destination, publish)?;
+        if allow_revision {
+            journal::clear(self)?;
+        }
+        Ok(())
+    }
+
+    fn checkout_unborn(&self, old: &Head, name: &[u8], stack: Option<&Stack>) -> Result<(), Error> {
+        let target = branch_name(name)?;
+        let Head::Branch(old_name) = old else {
+            return Err(WorkflowError::Malformed("unborn checkout requires symbolic HEAD").into());
+        };
+        let guard = self.worktrees_lock()?;
+        self.require_unused(&target, old_name == &target)?;
+        self.check_head(old, None)?;
+        if let Some(stack) = stack {
+            for reference in self
+                .store
+                .query_refs(|name| name.starts_with(b"refs/heads/"), false)?
+            {
+                if reference.name == target
+                    || super::branch::is_parent(&reference.name, &target)
+                    || super::branch::is_parent(&target, &reference.name)
+                {
+                    return Err(WorkflowError::Conflict(target).into());
+                }
+            }
+            let changes = [Change {
+                name: HEAD.to_vec(),
+                expected: Some(RefValue::Symbolic(old_name.clone())),
+                value: RefValue::Symbolic(target.clone()),
+            }];
+            stack
+                .update_scripting(
+                    &changes,
+                    &[],
+                    &[(old_name.clone(), None), (target, None)],
+                    self.store.settings().ignore_case,
+                    || guard.confirm_ownership().map_err(Into::into),
+                )
+                .map_err(boxed)
+        } else {
+            self.preflight_new_branch(&target)?;
+            let mut lock = LockFile::acquire_at(&self.git, HEAD)?;
+            self.check_head(old, None)?;
+            self.preflight_new_branch(&target)?;
+            lock.write_all(&Head::Branch(target).encode()?)?;
+            guard.confirm_ownership()?;
+            lock.commit()
+        }
+    }
+
+    fn publish_tracking(
+        &self,
+        destination: &Destination,
+        publish: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if let Some(tracking) = &destination.tracking {
+            self.edit_config_with(
+                |config| {
+                    Ok((
+                        tracking_edits(config, &destination.label, Some(tracking))?,
+                        (),
+                    ))
+                },
+                |()| publish(),
+            )?;
+            Ok(())
+        } else {
+            publish()
+        }
+    }
+
+    fn publish_checkout_files(
+        &self,
+        old: &Head,
+        old_id: Option<Oid>,
+        new: &Destination,
+        message: &[u8],
+        apply: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        preflight_path(&self.git, b"logs/HEAD")?;
+        let signature = self.log_identity()?;
+        let mut head_lock = LockFile::acquire_at(&self.git, HEAD)?;
+        self.check_head(old, old_id)?;
+        let mut branch_lock = match &new.head {
+            Head::Branch(name) => {
+                self.require_unused(name, *old == new.head)?;
+                if new.write_branch == Some(None) {
+                    self.prepare_branch(name)?;
+                }
+                Some(self.lock_branch(name, new.write_branch.unwrap_or(Some(new.id)))?)
+            }
+            Head::Detached(_) => None,
+        };
+        let source_lock = match old {
+            Head::Branch(name) if *old != new.head && old_id.is_some() => {
+                Some(self.lock_branch(name, old_id)?)
+            }
+            _ => None,
+        };
+        let packed_lock = LockFile::acquire_at(&self.common, b"packed-refs")?;
+        head_lock.write_all(&new.head.encode()?)?;
+        head_lock.sync_content()?;
+        create_ref_dirs(&self.git, b"logs/HEAD")?;
+        if let (Some(_), Some(lock)) = (new.write_branch, &mut branch_lock) {
+            lock.write_all(&direct(new.id)?)?;
+            lock.sync_content()?;
+        }
+        self.check_head(old, old_id)?;
+        head_lock.confirm_ownership()?;
+        packed_lock.confirm_ownership()?;
+        if let Head::Branch(name) = &new.head {
+            self.check_branch(name, new.write_branch.unwrap_or(Some(new.id)))?;
+        }
+        super::branch::confirm(&branch_lock)?;
+        super::branch::confirm(&source_lock)?;
+        apply()?;
+        head_lock.confirm_ownership()?;
+        if let (Some(expected), Head::Branch(name), Some(lock)) =
+            (new.write_branch, &new.head, branch_lock)
+        {
+            lock.confirm_ownership()?;
+            create_ref_dirs(&self.common, &join(b"logs", name))?;
+            self.append_log(
+                &self.common,
+                name,
+                expected,
+                new.id,
+                &signature,
+                b"branch: checkout",
+            )?;
+            publish_logged(lock)?;
+        }
+        self.append_log(&self.git, HEAD, old_id, new.id, &signature, message)?;
+        publish_logged(head_lock)
+    }
+
+    fn publish_checkout_table(
+        &self,
+        stack: &Stack,
+        old: &Head,
+        old_id: Option<Oid>,
+        new: &Destination,
+        message: &[u8],
+        apply: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let bytes = |id: Oid| id.as_bytes().to_vec();
+        let direct = |id| RefValue::Direct(bytes(id));
+        let value = |head: &Head| match head {
+            Head::Branch(name) => RefValue::Symbolic(name.clone()),
+            Head::Detached(id) => direct(*id),
+        };
+        let mut changes = vec![Change {
+            name: HEAD.to_vec(),
+            expected: Some(value(old)),
+            value: value(&new.head),
+        }];
+        let mut checks = Vec::new();
+        let mut log = self.table_log(message)?;
+        if let Some(id) = old_id {
+            log.old = bytes(id);
+        }
+        log.new = bytes(new.id);
+        let mut logs = vec![LogChange {
+            name: HEAD.to_vec(),
+            value: Some(log.clone()),
+        }];
+        if let Head::Branch(name) = old {
+            checks.push((name.clone(), old_id.map(direct)));
+        }
+        if let Head::Branch(name) = &new.head {
+            self.require_unused(name, *old == new.head)?;
+            if let Some(expected) = new.write_branch {
+                changes.push(Change {
+                    name: name.clone(),
+                    expected: expected.map(direct),
+                    value: direct(new.id),
+                });
+                log.old = expected.map_or_else(|| vec![0; self.hash().byte_len()], bytes);
+                log.message = b"branch: checkout".to_vec();
+                logs.push(LogChange {
+                    name: name.clone(),
+                    value: Some(log),
+                });
+            } else {
+                checks.push((name.clone(), Some(direct(new.id))));
+            }
+        }
+        stack
+            .update_scripting(
+                &changes,
+                &logs,
+                &checks,
+                self.store.settings().ignore_case,
+                || apply().map_err(Into::into),
+            )
+            .map_err(boxed)
+    }
+
+    pub fn checkout_paths(
+        &self,
+        paths: &[Vec<u8>],
+        revision: Option<&[u8]>,
+        stage: CheckoutStage,
+        force: bool,
+    ) -> Result<(), Error> {
+        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
+        if journal::recover(self)? {
+            return Ok(());
+        }
+        let wt = self.workdir()?;
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        let input = snapshot.decode(self)?;
+        let mut source = Tree::new();
+        let mut stages = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for value in &input.entries {
+            check_checkout_entry(value)?;
+            let leaf = index_leaf(value);
+            source.entry(value.path.to_vec()).or_insert(leaf);
+            stages
+                .entry(value.path)
+                .or_default()
+                .insert(value.stage, leaf);
+        }
+        let db = self.store.object_database()?;
+        let mut target = match revision {
+            Some(revision) => {
+                let oid = self.store.resolve(revision)?;
+                let (tree, _) = db.peel(oid, ObjectKind::Tree)?;
+                self.flatten_tree(&db, tree)?
+            }
+            None => source.clone(),
+        };
+        let specs = if revision.is_some() {
+            select_paths(paths, &target, &target)?
+        } else {
+            select_paths(paths, &source, &target)?
+        };
+        let mut selected = specs.clone();
+        if revision.is_none() {
+            for path in specs {
+                let versions = &stages[path.as_slice()];
+                if let Some(leaf) = versions.get(&0) {
+                    target.insert(path, *leaf);
+                    continue;
+                }
+                let version = match stage {
+                    CheckoutStage::Index => None,
+                    CheckoutStage::Ours => versions.get(&2),
+                    CheckoutStage::Theirs => versions.get(&3),
+                };
+                if let Some(leaf) = version {
+                    target.insert(path, *leaf);
+                } else if force {
+                    selected.remove(&path);
+                } else {
+                    return Err(WorkflowError::ChangedPath(path).into());
+                }
+            }
+        }
+        let bytes = if revision.is_some() {
+            let mut next = input
+                .entries
+                .iter()
+                .copied()
+                .filter(|entry| !selected.contains(entry.path))
+                .collect::<Vec<_>>();
+            next.extend(selected.iter().map(|path| entry(path, target[path])));
+            next.sort_unstable_by(|left, right| {
+                (left.path, left.stage).cmp(&(right.path, right.stage))
+            });
+            validate_names(self, next.iter().map(|entry| entry.path))?;
+            Some(encode_index(self.hash(), &next)?)
+        } else {
+            None
+        };
+        let checkout = Checkout::new(self, Some(wt), &source, &target, &selected, false, &db)?;
+        checkout.refuse_untracked_overwrites(&source)?;
+        let mut lock = LockFile::acquire_at(&self.git, b"index")?;
+        snapshot.confirm(&self.git)?;
+        if let Some(bytes) = &bytes {
+            lock.write_all(bytes)?;
+            lock.sync_content()?;
+        }
+        failpoint("checkout.paths-before-worktree")?;
+        snapshot.confirm(&self.git)?;
+        lock.confirm_ownership()?;
+        checkout.confirm(wt)?;
+        journal::save(self, None, &selected, &target, &snapshot, bytes.as_deref())?;
+        checkout.apply(wt, None)?;
+        failpoint("checkout.paths-after-worktree")?;
+        if bytes.is_some() {
+            lock.publish_synced()?;
+        }
+        journal::clear(self)?;
+        Ok(())
+    }
+}
+
+fn check_checkout_entry(entry: &Entry<'_>) -> Result<(), Error> {
+    if entry.assume_valid || entry.skip_worktree || entry.intent_to_add || entry.stat[6] == 0o160000
+    {
+        return Err(Error::UnsupportedCapability("special index entries"));
+    }
+    Ok(())
+}
+
+fn index_leaf(entry: &Entry<'_>) -> Leaf {
+    Leaf {
+        mode: entry.stat[6],
+        oid: entry.oid,
+    }
+}

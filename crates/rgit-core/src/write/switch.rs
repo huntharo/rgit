@@ -22,163 +22,17 @@ use crate::{
 };
 
 use super::{
-    LockFile,
     branch::{
-        HEAD, Head, LocalRepository, WorkflowError, boxed, branch_name, direct, headers, join,
-        parents, parse_oid, preflight_path, publish_logged, read, read_commit,
+        LocalRepository, WorkflowError, boxed, headers, join, parents, parse_oid, read, read_commit,
     },
     failpoint,
     object::unique_suffix,
-    refs::create_ref_dirs,
 };
 
 const INDEX_LIMIT: usize = 128 * 1024 * 1024;
 const DATA_LIMIT: usize = 512 * 1024 * 1024;
 
-pub enum SwitchTarget<'a> {
-    Existing(&'a [u8]),
-    New { name: &'a [u8], start: &'a [u8] },
-    Detached(&'a [u8]),
-}
-
 impl LocalRepository {
-    pub fn switch(&self, target: SwitchTarget<'_>) -> Result<(), Error> {
-        self.preflight()?;
-        let wt = self.workdir()?;
-        let old = self.head()?;
-        let old_id = self.head_oid(&old)?;
-        let (new, id, create) = match target {
-            SwitchTarget::Existing(short) => {
-                let name = branch_name(short)?;
-                let id = self
-                    .direct_ref(&name)?
-                    .ok_or_else(|| WorkflowError::MissingBranch(name.clone()))?;
-                (Head::Branch(name), id, false)
-            }
-            SwitchTarget::New { name, start } => {
-                let name = branch_name(name)?;
-                self.preflight_new_branch(&name)?;
-                (Head::Branch(name), self.resolve_commit(start)?, true)
-            }
-            SwitchTarget::Detached(revision) => {
-                let id = self.resolve_commit(revision)?;
-                (Head::Detached(id), id, false)
-            }
-        };
-        let snapshot = IndexSnapshot::read(&self.git)?;
-        let input = snapshot.decode(self)?;
-        let source = self.tree(old_id)?;
-        let target = self.tree(Some(id))?;
-        let updates = source
-            .keys()
-            .chain(target.keys())
-            .filter(|path| source.get(*path) != target.get(*path))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let staged = indexed(&input.entries)?;
-        for path in &updates {
-            if staged.get(path) != source.get(path) {
-                return Err(WorkflowError::ChangedPath(path.clone()).into());
-            }
-        }
-        let mut next = input
-            .entries
-            .iter()
-            .copied()
-            .filter(|entry| !updates.contains(entry.path))
-            .collect::<Vec<_>>();
-        next.extend(
-            updates
-                .iter()
-                .filter_map(|path| target.get(path).map(|leaf| entry(path, *leaf))),
-        );
-        next.sort_unstable_by_key(|entry| entry.path);
-        validate_names(self, next.iter().map(|entry| entry.path))?;
-        let bytes = encode_index(self.hash(), &next)?;
-        let db = self.store.object_database().map_err(boxed)?;
-        let checkout = Checkout::new(self, Some(wt), &source, &target, &updates, true, &db)?;
-
-        preflight_path(&self.git, b"logs/HEAD")?;
-        let signature = self.log_identity()?;
-        let guard = self.worktrees_lock()?;
-        let mut head_lock = LockFile::acquire_at(&self.git, HEAD)?;
-        let mut index_lock = LockFile::acquire_at(&self.git, b"index")?;
-        self.check_head(&old, old_id)?;
-        snapshot.confirm(&self.git)?;
-        let mut branch_lock = match &new {
-            Head::Branch(name) => {
-                self.require_unused(name, old == new)?;
-                if create {
-                    self.prepare_branch(name)?;
-                }
-                Some(self.lock_branch(name, (!create).then_some(id))?)
-            }
-            Head::Detached(_) => None,
-        };
-        let source_lock = match &old {
-            Head::Branch(name) if old != new && old_id.is_some() => {
-                Some(self.lock_branch(name, old_id)?)
-            }
-            _ => None,
-        };
-        let packed_lock = LockFile::acquire_at(&self.common, b"packed-refs")?;
-        head_lock.write_all(&new.encode()?)?;
-        head_lock.sync_content()?;
-        index_lock.write_all(&bytes)?;
-        index_lock.sync_content()?;
-        create_ref_dirs(&self.git, b"logs/HEAD")?;
-        if create && let Some(lock) = &mut branch_lock {
-            lock.write_all(&direct(id)?)?;
-            lock.sync_content()?;
-        }
-        failpoint("switch.before-worktree")?;
-        self.check_head(&old, old_id)?;
-        snapshot.confirm(&self.git)?;
-        guard.confirm_ownership()?;
-        head_lock.confirm_ownership()?;
-        index_lock.confirm_ownership()?;
-        packed_lock.confirm_ownership()?;
-        if let Head::Branch(name) = &new {
-            self.check_branch(name, (!create).then_some(id))?;
-            self.require_unused(name, old == new)?;
-        }
-        if let Some(lock) = &branch_lock {
-            lock.confirm_ownership()?;
-        }
-        if let Some(lock) = &source_lock {
-            lock.confirm_ownership()?;
-        }
-        checkout.apply(wt, None)?;
-        let finish = || {
-            failpoint("switch.after-worktree")?;
-            index_lock.publish_synced()?;
-            failpoint("switch.after-index")?;
-            guard.confirm_ownership()?;
-            head_lock.confirm_ownership()?;
-            if create && let (Head::Branch(name), Some(lock)) = (&new, branch_lock) {
-                lock.confirm_ownership()?;
-                self.append_log(
-                    &self.common,
-                    name,
-                    None,
-                    id,
-                    &signature,
-                    b"branch: created by switch",
-                )?;
-                publish_logged(lock)?;
-            }
-            self.append_log(&self.git, HEAD, old_id, id, &signature, b"checkout: switch")?;
-            publish_logged(head_lock)
-        };
-        finish().map_err(|source| {
-            WorkflowError::Interrupted {
-                stage: "switch worktree prepared; reset --hard to the desired commit to recover",
-                source,
-            }
-            .into()
-        })
-    }
-
     pub(super) fn tree(&self, id: Option<Oid>) -> Result<Tree, Error> {
         let Some(id) = id else { return Ok(Tree::new()) };
         let db = self.store.object_database().map_err(boxed)?;
@@ -455,6 +309,50 @@ impl Checkout {
         require_clean: bool,
         objects: CheckoutObjects<'_>,
     ) -> Result<Self, Error> {
+        Self::plan(
+            repo,
+            wt,
+            source,
+            target,
+            paths,
+            require_clean,
+            objects,
+            None,
+        )
+    }
+
+    pub(super) fn recover(
+        repo: &LocalRepository,
+        wt: &Anchor,
+        source: &Tree,
+        target: &Tree,
+        before: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        db: &ObjectDatabase,
+    ) -> Result<Self, Error> {
+        Self::plan(
+            repo,
+            Some(wt),
+            source,
+            target,
+            paths,
+            true,
+            (db, None),
+            Some(before),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan(
+        repo: &LocalRepository,
+        wt: Option<&Anchor>,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        require_clean: bool,
+        objects: CheckoutObjects<'_>,
+        before_recovery: Option<&Tree>,
+    ) -> Result<Self, Error> {
         let (db, blobs) = objects;
         let config = repo.store.config();
         let config_value = |key| {
@@ -527,6 +425,14 @@ impl Checkout {
                 }
             }
         }
+        if let Some(before) = before_recovery {
+            plan.remove.extend(
+                paths
+                    .iter()
+                    .filter(|path| before.contains_key(*path) && !target.contains_key(*path))
+                    .cloned(),
+            );
+        }
         if let Some(wt) = wt {
             plan.observe(wt, source, require_clean)?;
             plan.confirm(wt)?;
@@ -570,8 +476,7 @@ impl Checkout {
                     }
                     Some(Kind::File { .. } | Kind::Symlink)
                         if self.remove.contains(parent)
-                            || (!require_clean
-                                && self.remove.contains(&path)
+                            || (self.remove.contains(&path)
                                 && self
                                     .write
                                     .get(parent)
@@ -604,12 +509,14 @@ impl Checkout {
                     self.collect_obsolete_dirs(wt, &path)?;
                 }
                 Some(Kind::Dir)
-                    if !require_clean
-                        && self.remove.contains(&path)
-                        && self
+                    if self.remove.contains(&path)
+                        && (self
                             .write
                             .keys()
-                            .any(|target| super::branch::is_parent(&path, target)) => {}
+                            .any(|target| super::branch::is_parent(&path, target))
+                            || source
+                                .keys()
+                                .any(|target| super::branch::is_parent(&path, target))) => {}
                 Some(Kind::File { .. } | Kind::Symlink) if source.contains_key(&path) => {}
                 Some(Kind::File { .. } | Kind::Symlink)
                     if !require_clean

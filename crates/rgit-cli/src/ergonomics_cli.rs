@@ -1,0 +1,523 @@
+use std::{ffi::OsString, io::Write, path::Path};
+
+use clap::{Args, Subcommand};
+use rgit_core::{FileSelection, Repository, TreeSelection};
+
+use crate::{Command, Result, os_bytes, repo_relative, worktree_prefix, write_entry_path};
+
+#[derive(Subcommand)]
+pub(crate) enum ListingCommand {
+    /// List references and their object IDs.
+    ShowRef(Box<ShowRefArgs>),
+    /// List paths in the index and working tree.
+    LsFiles(Box<LsFilesArgs>),
+    /// List entries from a tree.
+    LsTree(Box<LsTreeArgs>),
+}
+
+#[derive(Args)]
+#[command(args_override_self = true)]
+pub(crate) struct ShowRefArgs {
+    #[arg(long, visible_alias = "branches")]
+    heads: bool,
+    #[arg(long)]
+    tags: bool,
+    #[arg(long, conflicts_with = "exists")]
+    verify: bool,
+    #[arg(long, conflicts_with_all = ["heads", "tags", "hash", "abbrev", "dereference", "quiet"], num_args = 1)]
+    exists: Option<OsString>,
+    #[arg(short = 's', long)]
+    hash: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "auto")]
+    abbrev: Option<String>,
+    #[arg(short = 'd', long)]
+    dereference: bool,
+    #[arg(short, long)]
+    quiet: bool,
+    names: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub(crate) struct LsFilesArgs {
+    #[arg(short, long)]
+    cached: bool,
+    #[arg(short, long)]
+    others: bool,
+    #[arg(short, long)]
+    ignored: bool,
+    #[arg(short, long)]
+    modified: bool,
+    #[arg(short, long)]
+    deleted: bool,
+    #[arg(short, long)]
+    stage: bool,
+    #[arg(short, long)]
+    unmerged: bool,
+    #[arg(long)]
+    exclude_standard: bool,
+    #[arg(short = 'z')]
+    nul: bool,
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub(crate) struct LsTreeArgs {
+    #[arg(short = 'r')]
+    recursive: bool,
+    #[arg(short = 'd')]
+    directories_only: bool,
+    #[arg(short = 't')]
+    include_directories: bool,
+    #[arg(short, long)]
+    long: bool,
+    #[arg(long, visible_alias = "name-status")]
+    name_only: bool,
+    #[arg(long)]
+    full_name: bool,
+    #[arg(long)]
+    full_tree: bool,
+    #[arg(short = 'z')]
+    nul: bool,
+    revision: OsString,
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub(crate) struct AddArgs {
+    #[arg(short = 'u', long, overrides_with = "all")]
+    pub update: bool,
+    #[arg(short = 'A', long, overrides_with = "update")]
+    pub all: bool,
+    #[arg(short, long)]
+    pub force: bool,
+    #[arg(required_unless_present_any = ["update", "all"])]
+    pub paths: Vec<OsString>,
+}
+
+pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+    let Command::Listing(command) = command else {
+        return Ok(None);
+    };
+    let repo = Repository::discover_history(directory)?;
+    let code = match command {
+        ListingCommand::ShowRef(args) => show_ref(&repo, args, out)?,
+        ListingCommand::LsFiles(args) => {
+            let prefix = prefix(&repo, directory)?;
+            let paths = listing_paths(&prefix, &args.paths)?;
+            let rows = repo.list_files(
+                &FileSelection {
+                    cached: args.cached,
+                    others: args.others,
+                    ignored: args.ignored,
+                    modified: args.modified,
+                    deleted: args.deleted,
+                    stage: args.stage,
+                    unmerged: args.unmerged,
+                    exclude_standard: args.exclude_standard,
+                },
+                &paths,
+            )?;
+            for path in rows.others {
+                write_entry_path(out, &relative(&prefix, &path), args.nul, false)?;
+            }
+            for row in rows.index {
+                if args.stage || args.unmerged {
+                    write!(out, "{:06o} {} {}\t", row.mode, row.id, row.stage)?;
+                }
+                write_entry_path(out, &relative(&prefix, &row.path), args.nul, false)?;
+            }
+            0
+        }
+        ListingCommand::LsTree(args) => {
+            let prefix = if args.full_tree {
+                Vec::new()
+            } else {
+                prefix(&repo, directory)?
+            };
+            let paths = listing_paths(&prefix, &args.paths)?;
+            let output_prefix = if args.full_tree || args.full_name {
+                &[]
+            } else {
+                prefix.as_slice()
+            };
+            for row in repo.list_tree(
+                os_bytes(&args.revision)?,
+                &TreeSelection {
+                    recursive: args.recursive,
+                    directories_only: args.directories_only,
+                    include_directories: args.include_directories,
+                    long: args.long && !args.name_only,
+                },
+                &paths,
+            )? {
+                if !args.name_only {
+                    write!(out, "{:06o} {} {}", row.mode, row.kind.as_str(), row.id)?;
+                    if args.long {
+                        match row.size {
+                            Some(size) => write!(out, " {size:>7}")?,
+                            None => write!(out, " {:>7}", "-")?,
+                        }
+                    }
+                    out.write_all(b"\t")?;
+                }
+                write_entry_path(out, &relative(output_prefix, &row.path), args.nul, false)?;
+            }
+            0
+        }
+    };
+    Ok(Some(code))
+}
+
+fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Result<u8> {
+    if let Some(name) = &args.exists {
+        if !args.names.is_empty() {
+            return Err("show-ref --exists accepts one reference name".into());
+        }
+        return match repo.reference_exists(os_bytes(name)?) {
+            Ok(true) => Ok(0),
+            Ok(false) => {
+                eprintln!("error: reference does not exist");
+                Ok(2)
+            }
+            Err(error) => {
+                eprintln!("error: failed to look up reference: {error}");
+                Ok(1)
+            }
+        };
+    }
+    if args.verify && args.names.is_empty() {
+        return Err("--verify requires a reference".into());
+    }
+    let names = args
+        .names
+        .iter()
+        .map(|name| os_bytes(name).map(|bytes| bytes.to_vec()))
+        .collect::<Result<Vec<_>>>()?;
+    let refs =
+        match repo.show_references(&names, args.verify, args.heads, args.tags, args.dereference) {
+            Err(rgit_core::Error::Store(error))
+                if args.verify
+                    && args.quiet
+                    && matches!(
+                        *error,
+                        rgit_core::store::Error::MissingRef(_)
+                            | rgit_core::store::Error::InvalidRef(_)
+                    ) =>
+            {
+                return Ok(1);
+            }
+            result => result?,
+        };
+    let format_id = |id: rgit_core::ObjectId| {
+        if let Some(abbrev) = args.abbrev.as_deref() {
+            if abbrev == "auto" {
+                repo.abbreviate(id)
+            } else {
+                let length = abbrev
+                    .parse::<usize>()
+                    .map_err(|error| rgit_core::Error::Other(Box::new(error)))?;
+                if length == 0 {
+                    Ok(id.to_string())
+                } else {
+                    repo.abbreviate_to(id, Some(length))
+                }
+            }
+        } else {
+            Ok(id.to_string())
+        }
+    };
+    if !args.quiet {
+        for (reference, peeled) in &refs {
+            write!(out, "{}", format_id(reference.id)?)?;
+            if !args.hash {
+                out.write_all(b" ")?;
+                out.write_all(&reference.name)?;
+            }
+            writeln!(out)?;
+            if let Some(id) = peeled {
+                write!(out, "{} ", format_id(*id)?)?;
+                out.write_all(&reference.name)?;
+                out.write_all(b"^{}\n")?;
+            }
+        }
+    }
+    Ok(u8::from(refs.is_empty()))
+}
+
+fn prefix(repo: &Repository, dir: &Path) -> Result<Vec<u8>> {
+    if repo.work_dir().is_some() {
+        worktree_prefix(repo, dir)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+pub(crate) fn path_arguments(prefix: &[u8], paths: &[OsString]) -> Result<Vec<Vec<u8>>> {
+    paths
+        .iter()
+        .map(|part| repo_relative(prefix, os_bytes(part)?))
+        .collect()
+}
+
+fn listing_paths(prefix: &[u8], paths: &[OsString]) -> Result<Vec<Vec<u8>>> {
+    if paths.is_empty() && !prefix.is_empty() {
+        Ok(vec![[prefix, b"/"].concat()])
+    } else {
+        path_arguments(prefix, paths)
+    }
+}
+
+fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    if prefix.is_empty() {
+        return path.to_vec();
+    }
+    let from: Vec<_> = prefix.split(|&b| b == b'/').collect();
+    let to: Vec<_> = path.split(|&b| b == b'/').collect();
+    let shared = from
+        .iter()
+        .zip(&to)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut result = b"../".repeat(from.len() - shared);
+    result.extend_from_slice(&to[shared..].join(&b'/'));
+    result
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("branch_action").args([
+    "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
+])))]
+pub(crate) struct BranchArgs {
+    #[arg(short = 'd', long)]
+    delete: bool,
+    #[arg(short = 'D')]
+    force_delete: bool,
+    #[arg(short = 'm', long = "move")]
+    move_branch: bool,
+    #[arg(short = 'a', long)]
+    all: bool,
+    #[arg(short = 'r', long)]
+    remotes: bool,
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    verbose: u8,
+    #[arg(long)]
+    show_current: bool,
+    #[arg(short = 'l', long)]
+    list: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "HEAD", conflicts_with = "no_merged")]
+    merged: Option<OsString>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "HEAD")]
+    no_merged: Option<OsString>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "HEAD")]
+    contains: Option<OsString>,
+    #[arg(short = 'u', long)]
+    set_upstream_to: Option<OsString>,
+    #[arg(long)]
+    unset_upstream: bool,
+    names: Vec<OsString>,
+}
+
+pub(crate) fn branch(args: &BranchArgs, directory: &Path, out: &mut impl Write) -> Result<u8> {
+    use rgit_core::{BranchSelection, write::LocalRepository};
+    let names = args
+        .names
+        .iter()
+        .map(|name| os_bytes(name).map(AsRef::<[u8]>::as_ref))
+        .collect::<Result<Vec<_>>>()?;
+    let read = || Repository::discover_history(directory);
+    let local = || LocalRepository::discover_ergonomics(directory);
+    let output = if args.show_current {
+        if !names.is_empty() {
+            return Err("branch --show-current accepts no branch name".into());
+        }
+        if let Some(name) = read()?.current_branch()? {
+            out.write_all(&name)?;
+            writeln!(out)?;
+        }
+        0
+    } else if args.set_upstream_to.is_some() || args.unset_upstream {
+        if names.len() > 1 {
+            return Err("branch upstream configuration accepts one branch".into());
+        }
+        let (branch, upstream) = local()?.branch_upstream(
+            names.first().copied(),
+            args.set_upstream_to
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(AsRef::as_ref),
+        )?;
+        if let Some(upstream) = upstream {
+            out.write_all(b"branch '")?;
+            out.write_all(&branch)?;
+            out.write_all(b"' set up to track '")?;
+            out.write_all(&upstream)?;
+            out.write_all(b"'.\n")?;
+        }
+        0
+    } else if args.delete || args.force_delete {
+        if names.is_empty() {
+            return Err("branch deletion requires a name".into());
+        }
+        let repo = local()?;
+        for name in names {
+            let name = repo.prior_branch_name(name)?;
+            repo.delete_branch_ergonomic(&name, args.force_delete)?;
+        }
+        0
+    } else if args.move_branch {
+        let repo = local()?;
+        match names.as_slice() {
+            [old, new] => repo.rename_branch_ergonomic(Some(&repo.prior_branch_name(old)?), new)?,
+            [new] => repo.rename_branch_ergonomic(None, new)?,
+            _ => return Err("branch rename requires a new name".into()),
+        }
+        0
+    } else if args.list
+        || names.is_empty()
+        || args.all
+        || args.remotes
+        || args.merged.is_some()
+        || args.no_merged.is_some()
+        || args.contains.is_some()
+    {
+        let repo = read()?;
+        let merged = args
+            .merged
+            .as_deref()
+            .or(args.no_merged.as_deref())
+            .map(os_bytes)
+            .transpose()?
+            .map(|revision| (revision, args.no_merged.is_none()));
+        let options = BranchSelection {
+            locals: args.all || !args.remotes,
+            remotes: args.all || args.remotes,
+            patterns: &names.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>(),
+            merged,
+            contains: args.contains.as_deref().map(os_bytes).transpose()?,
+            verbose: args.verbose > 0,
+        };
+        let items = repo.list_branches(&options)?;
+        let width = items
+            .iter()
+            .map(|row| display_width(&row.name))
+            .max()
+            .unwrap_or(0);
+        for row in items {
+            out.write_all(if row.current { b"* " } else { b"  " })?;
+            out.write_all(&row.name)?;
+            if args.verbose > 0 {
+                for _ in display_width(&row.name)..width {
+                    out.write_all(b" ")?;
+                }
+            }
+            if let Some(target) = row.symbolic {
+                out.write_all(b" -> ")?;
+                out.write_all(&target)?;
+            } else if args.verbose > 0 {
+                write!(out, " {} ", repo.abbreviate(row.id)?)?;
+                if let Some(tracking) = row.tracking {
+                    let detail = match tracking.counts {
+                        Some((0, 0)) => String::new(),
+                        Some((ahead, 0)) => format!("ahead {ahead}"),
+                        Some((0, behind)) => format!("behind {behind}"),
+                        Some((ahead, behind)) => format!("ahead {ahead}, behind {behind}"),
+                        None if args.verbose > 1 => "gone".to_string(),
+                        None => String::new(),
+                    };
+                    if args.verbose > 1 || !detail.is_empty() {
+                        out.write_all(b"[")?;
+                        if args.verbose > 1 {
+                            out.write_all(&tracking.name)?;
+                            if !detail.is_empty() {
+                                out.write_all(b": ")?;
+                            }
+                        }
+                        write!(out, "{detail}] ")?;
+                    }
+                }
+                out.write_all(&row.subject)?;
+            }
+            writeln!(out)?;
+        }
+        0
+    } else {
+        let (name, start) = match names.as_slice() {
+            [name] => (*name, b"HEAD".as_slice()),
+            [name, start] => (*name, *start),
+            _ => return Err("branch creation accepts one name and an optional start point".into()),
+        };
+        local()?.create_branch_ergonomic(name, start)?;
+        0
+    };
+    out.flush()?;
+    Ok(output)
+}
+
+fn display_width(bytes: &[u8]) -> usize {
+    std::str::from_utf8(bytes).map_or(bytes.len(), |name| name.chars().count())
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("checkout_mode").args([
+    "create", "reset_branch", "detach", "ours", "theirs",
+])))]
+pub(crate) struct CheckoutArgs {
+    #[arg(short = 'b', conflicts_with = "paths")]
+    create: Option<OsString>,
+    #[arg(short = 'B', conflicts_with = "paths")]
+    reset_branch: Option<OsString>,
+    #[arg(long, conflicts_with = "paths")]
+    detach: bool,
+    #[arg(short, long)]
+    force: bool,
+    #[arg(long, requires = "paths", conflicts_with = "target")]
+    ours: bool,
+    #[arg(long, requires = "paths", conflicts_with = "target")]
+    theirs: bool,
+    target: Option<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
+}
+
+pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
+    use rgit_core::write::{CheckoutStage, LocalRepository, SwitchTarget};
+    let local = LocalRepository::discover_ergonomics(directory)?;
+    let target = args
+        .target
+        .as_deref()
+        .map(os_bytes)
+        .transpose()?
+        .map(AsRef::as_ref);
+    if !args.paths.is_empty() {
+        let repo = Repository::discover_history(directory)?;
+        let paths = path_arguments(&worktree_prefix(&repo, directory)?, &args.paths)?;
+        let stage = if args.ours {
+            CheckoutStage::Ours
+        } else if args.theirs {
+            CheckoutStage::Theirs
+        } else {
+            CheckoutStage::Index
+        };
+        local.checkout_paths(&paths, target, stage, args.force)?;
+    } else {
+        let start = target.unwrap_or(b"HEAD");
+        let request = if let Some(name) = &args.create {
+            SwitchTarget::New {
+                name: os_bytes(name)?,
+                start,
+            }
+        } else if let Some(name) = &args.reset_branch {
+            SwitchTarget::Reset {
+                name: os_bytes(name)?,
+                start,
+            }
+        } else if args.detach {
+            SwitchTarget::Detached(start)
+        } else {
+            SwitchTarget::Existing(target.ok_or("checkout requires a branch, revision or paths")?)
+        };
+        local.checkout(request, args.force)?;
+    }
+    Ok(0)
+}

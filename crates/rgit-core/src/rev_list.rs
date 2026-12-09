@@ -64,6 +64,11 @@ pub(crate) struct CommitNode {
     pub(crate) tree: ObjectId,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REACHABILITY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct QueryWalk {
     objects: InspectionObjects,
     shallow: HashSet<ObjectId>,
@@ -133,6 +138,8 @@ impl QueryWalk {
         let mut reached = HashSet::new();
         let mut pending: Vec<_> = roots.into_iter().collect();
         while let Some(id) = pending.pop() {
+            #[cfg(test)]
+            REACHABILITY_WORK.with(|work| work.set(work.get() + 1));
             if reached.insert(id) {
                 pending.extend(&self.node(id)?.parents);
             }

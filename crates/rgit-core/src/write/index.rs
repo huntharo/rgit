@@ -39,6 +39,13 @@ pub struct AddOutcome {
     pub removed: Vec<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AddOptions {
+    pub update: bool,
+    pub all: bool,
+    pub force: bool,
+}
+
 /// Why `add` refused; carried as the source of [`Error::Other`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -148,6 +155,8 @@ struct AddConfig {
     autocrlf: bool,
     safecrlf_die: bool,
     resolve_conflicts: bool,
+    tracked_only: bool,
+    force: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -167,13 +176,13 @@ enum Change {
 }
 
 /// Everything decided in preflight, ready to publish.
-struct Prepared {
-    snapshot: Option<Vec<u8>>,
-    state: IndexState,
+pub(super) struct Prepared {
+    pub(super) snapshot: Option<Vec<u8>>,
+    pub(super) state: IndexState,
     /// Blobs to make durable before the index names them.
-    blobs: Vec<(Vec<u8>, ObjectId, bool)>,
+    pub(super) blobs: Vec<(Vec<u8>, ObjectId, bool)>,
     outcome: AddOutcome,
-    changed: bool,
+    pub(super) changed: bool,
 }
 
 impl Repository {
@@ -194,6 +203,14 @@ impl Repository {
     /// may no longer be reachable at that name). Neither means "unchanged",
     /// and neither is retried.
     pub fn add(&self, paths: &[&BStr]) -> Result<AddOutcome, Error> {
+        self.add_with_options(paths, AddOptions::default())
+    }
+
+    pub fn add_with_options(
+        &self,
+        paths: &[&BStr],
+        options: AddOptions,
+    ) -> Result<AddOutcome, Error> {
         if self.work_dir().is_none() {
             return Err(Error::UnsupportedCapability("add in a bare repository"));
         }
@@ -203,24 +220,75 @@ impl Repository {
             pathspecs.push(normalize_pathspec(path)?);
         }
         if pathspecs.is_empty() {
-            return Ok(AddOutcome::default());
+            if options.all || options.update {
+                pathspecs.push(Vec::new());
+            } else {
+                return Ok(AddOutcome::default());
+            }
         }
+        config.tracked_only = options.update;
+        config.force = options.force;
         // Every root is opened before the first mutation; all worktree, Git
         // directory and object access below is relative to these handles.
+        let worktree = self.worktree_anchor()?;
+        let git = self.git_dir_anchor()?;
+        let common = self.common_anchor()?;
         let anchors = AddAnchors {
-            worktree: self.worktree_anchor()?,
-            git: self.git_dir_anchor()?,
-            common: self.common_anchor()?,
+            worktree: &worktree,
+            git: &git,
+            common: &common,
         };
-        super::object::check_object_store(&anchors.common)?;
-        config.resolve_conflicts = super::am::resolving(self, &anchors.git)?
-            || super::merge::can_stage_resolution(self, &anchors.git)?;
+        super::object::check_object_store(anchors.common)?;
+        config.resolve_conflicts = super::am::resolving(self, anchors.git)?
+            || super::merge::can_stage_resolution(self, anchors.git)?;
         for _ in 0..2 {
             if let Some(outcome) = self.add_attempt(&anchors, &pathspecs, config)? {
                 return Ok(outcome);
             }
         }
         Err(refuse(AddRefusal::IndexChanged))
+    }
+
+    pub(super) fn prepare_commit_all(
+        &self,
+        anchors: &super::refs::RefAnchors,
+        worktree: &Anchor,
+    ) -> Result<Prepared, Error> {
+        let mut config = self.add_preflight_config()?;
+        config.tracked_only = true;
+        self.prepare_add(
+            &AddAnchors {
+                worktree,
+                git: &anchors.git,
+                common: &anchors.common,
+            },
+            &[Vec::new()],
+            config,
+        )?
+        .ok_or_else(|| refuse(AddRefusal::IndexChanged))
+    }
+
+    pub(super) fn install_commit_all_blobs(
+        &self,
+        anchors: &super::refs::RefAnchors,
+        worktree: &Anchor,
+        prepared: &Prepared,
+    ) -> Result<(), Error> {
+        let mut seen = HashSet::new();
+        for (path, id, symlink) in &prepared.blobs {
+            if seen.insert(*id) && !self.object_is_durable(&anchors.common, id)? {
+                let (data, _, _) = read_worktree(worktree, path, *symlink)?;
+                if super::hash_object(prepared.state.hash, ObjectKind::Blob, &data)? != *id {
+                    return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
+                }
+                if self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)? != *id {
+                    return Err(crate::inspection::store_corrupt(
+                        "prepared staging hash mismatch",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn add_preflight_config(&self) -> Result<AddConfig, Error> {
@@ -261,6 +329,8 @@ impl Repository {
             autocrlf,
             safecrlf_die,
             resolve_conflicts: false,
+            tracked_only: false,
+            force: false,
         })
     }
 
@@ -304,13 +374,13 @@ impl Repository {
                 }
                 Effect::InstallObject(oid) => {
                     let id = ObjectId::from(oid);
-                    if self.object_is_durable(&anchors.common, &id)? {
+                    if self.object_is_durable(anchors.common, &id)? {
                         continue;
                     }
                     let &(path, symlink) = paths.get(&oid).ok_or_else(invalid_plan)?;
-                    let (data, _, _) = read_worktree(&anchors.worktree, path, symlink)?;
+                    let (data, _, _) = read_worktree(anchors.worktree, path, symlink)?;
                     let written =
-                        self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)?;
+                        self.write_loose_object_at(anchors.common, ObjectKind::Blob, &data)?;
                     if written != id {
                         return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
                     }
@@ -321,13 +391,13 @@ impl Repository {
                 }
                 Effect::AcquireTargetLock(Target::Index) => {
                     super::failpoint("add.objects-written")?;
-                    lock = Some(super::LockFile::acquire_at(&anchors.git, b"index")?);
+                    lock = Some(super::LockFile::acquire_at(anchors.git, b"index")?);
                 }
                 Effect::CompareUnderLock {
                     target: Target::Index,
                     expected,
                 } => {
-                    let current = read_index_bytes(&anchors.git)?.map(|(bytes, _)| bytes);
+                    let current = read_index_bytes(anchors.git)?.map(|(bytes, _)| bytes);
                     let actual = current
                         .as_ref()
                         .map(|bytes| crate::inspection::hash_bytes(hash, bytes).map(ObjectId::oid))
@@ -371,10 +441,10 @@ impl Repository {
         pathspecs: &[Vec<u8>],
         config: AddConfig,
     ) -> Result<Option<Prepared>, Error> {
-        let wt = &anchors.worktree;
+        let wt = anchors.worktree;
         // Decode exactly the bytes read through the Git directory anchor;
         // the index is never opened by path (a FIFO swapped in cannot block).
-        let read = read_index_bytes(&anchors.git)?;
+        let read = read_index_bytes(anchors.git)?;
         let mut state = self.decode_read_index(read.as_ref())?;
         let snapshot = read.map(|(bytes, _)| bytes);
         if state.version == 4 {
@@ -385,7 +455,7 @@ impl Repository {
         // Like C Git, info/ is read from the common directory only. A
         // symlinked or special info/ is refused rather than read through
         // (or silently treated as absent).
-        let (info_exclude, info_attributes) = read_info_metadata(&anchors.common)?;
+        let (info_exclude, info_attributes) = read_info_metadata(anchors.common)?;
 
         let mut tracked: BTreeMap<Vec<u8>, Tracked> = BTreeMap::new();
         for (position, entry) in state.entries.iter().enumerate() {
@@ -399,7 +469,7 @@ impl Repository {
 
         // Snapshot every metadata file a lookup can consult before use.
         let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
-        metadata.prescan(wt, pathspecs, &tracked)?;
+        metadata.prescan(wt, pathspecs, &tracked, config.tracked_only)?;
 
         // Expand pathspecs into tracked paths to refresh and new paths.
         let mut selected: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -563,10 +633,10 @@ impl Repository {
 }
 
 /// The policy roots of one `add`, opened before its first mutation.
-struct AddAnchors {
-    worktree: Anchor,
-    git: Anchor,
-    common: Anchor,
+struct AddAnchors<'a> {
+    worktree: &'a Anchor,
+    git: &'a Anchor,
+    common: &'a Anchor,
 }
 
 fn check_replaceable(
@@ -593,7 +663,7 @@ fn check_replaceable(
     Ok(())
 }
 
-fn encode_index(state: &IndexState) -> Result<Vec<u8>, Error> {
+pub(super) fn encode_index(state: &IndexState) -> Result<Vec<u8>, Error> {
     use rgit_kernel::index;
 
     let hash = state.hash;
@@ -810,6 +880,12 @@ impl Expander<'_> {
         }
 
         let located = self.locate(spec)?;
+        if self.config.tracked_only {
+            if !any_tracked && !spec.is_empty() {
+                return Err(refuse(AddRefusal::PathspecNoMatch(spec.to_vec())));
+            }
+            return Ok(());
+        }
         // C Git stages tracked content at or below an ignored directory but
         // then fails ("paths are ignored"); rgit refuses the whole call.
         if self.below_ignored_directory(spec)?
@@ -903,7 +979,7 @@ impl Expander<'_> {
     }
 
     fn excluded(&mut self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
-        self.snapshot.is_ignored(path, is_dir)
+        Ok(!self.config.force && self.snapshot.is_ignored(path, is_dir)?)
     }
 
     /// Collect untracked, unignored files and symlinks below `spec`. Tracked
@@ -1289,6 +1365,7 @@ impl MetadataSnapshot {
         wt: &Anchor,
         pathspecs: &[Vec<u8>],
         tracked: &BTreeMap<Vec<u8>, Tracked>,
+        tracked_only: bool,
     ) -> Result<(), Error> {
         self.read_directory(wt, b"")?;
         let mut seen = 0usize;
@@ -1308,8 +1385,9 @@ impl MetadataSnapshot {
             for path in under {
                 self.read_ancestors(wt, &path, false)?;
             }
-            if !spec.is_empty()
-                && !matches!(lstat_absent(wt, spec)?, Some(meta) if meta.kind == Kind::Dir)
+            if tracked_only
+                || !spec.is_empty()
+                    && !matches!(lstat_absent(wt, spec)?, Some(meta) if meta.kind == Kind::Dir)
             {
                 continue;
             }
@@ -1505,7 +1583,9 @@ fn read_metadata_leaf(anchor: &Anchor, rel: &[u8]) -> Result<Option<Vec<u8>>, Er
 /// Raw index bytes and modification time, read through the Git directory
 /// anchor (no-follow, non-blocking, regular files only); `None` if there is
 /// no index.
-fn read_index_bytes(git: &Anchor) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, Error> {
+pub(super) fn read_index_bytes(
+    git: &Anchor,
+) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, Error> {
     match git.lstat(b"index")? {
         None => return Ok(None),
         Some(meta) if !matches!(meta.kind, Kind::File { .. }) => {
