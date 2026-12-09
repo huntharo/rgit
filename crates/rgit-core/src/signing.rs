@@ -490,6 +490,13 @@ fn allowed_line(line: &str) -> Result<Allowed, Error> {
             }
         }
     };
+    if allowed
+        .after
+        .zip(allowed.before)
+        .is_some_and(|(after, before)| after >= before)
+    {
+        return Err(input("invalid allowed signers validity window"));
+    }
     let mut words = keys.split_ascii_whitespace();
     let algorithm = words.next().ok_or_else(malformed)?;
     if !matches!(algorithm, "ssh-ed25519" | "ecdsa-sha2-nistp256" | "ssh-rsa") {

@@ -478,7 +478,12 @@ fn normalize_args() -> Vec<OsString> {
 fn main() -> ExitCode {
     let mut matches = Cli::command().get_matches_from(normalize_args());
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
-    match run(cli, &mut io::stdout().lock()) {
+    let result = {
+        let mut out = io::stdout().lock();
+        let mut err = io::stderr().lock();
+        run(cli, &mut out, &mut err)
+    };
+    match result {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             // Match Unix pipelines without turning an ordinary early reader exit
@@ -495,7 +500,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
+fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     // Canonicalize the explicit start directory, never process-global cwd.
     let directory = dunce::canonicalize(&cli.directory)?;
     if let Command::Workflow(WorkflowCommand::Init(args)) = &cli.command {
@@ -547,7 +552,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
     if let Command::Worktrees(command) = &cli.command {
         return worktree_cli::run(command, &directory, out);
     }
-    if let Some(code) = run_local(&cli.command, &directory, out)? {
+    if let Some(code) = run_local(&cli.command, &directory, out, err)? {
         return Ok(code);
     }
     if let Some(code) = run_transport(&cli.command, &directory, out)? {
@@ -978,13 +983,18 @@ fn print_history(out: &mut impl Write, outcome: HistoryOutcome) -> Result<u8> {
     Ok(code)
 }
 
-fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+fn run_local(
+    command: &Command,
+    directory: &Path,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<Option<u8>> {
     fn bytes(value: &Option<OsString>) -> Result<Option<&BStr>> {
         value.as_deref().map(os_bytes).transpose()
     }
     match command {
         Command::Branch(args) => {
-            return ergonomics_cli::branch(args, directory, out).map(Some);
+            return ergonomics_cli::branch(args, directory, out, err).map(Some);
         }
         Command::Workflow(WorkflowCommand::Checkout(args)) => {
             return ergonomics_cli::checkout(args, directory).map(Some);

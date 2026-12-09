@@ -9,10 +9,22 @@ use super::{
     config::{Edit, append, assignment, header},
 };
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum BranchUpstreamOutcome {
+    Set(Vec<u8>),
+    Unset,
+    SelfTracking,
+}
+
 pub(super) struct Tracking {
     pub remote: Vec<u8>,
     pub source: Vec<u8>,
     pub display: Vec<u8>,
+}
+
+enum TrackingResolution {
+    Upstream(Tracking),
+    SelfTracking,
 }
 
 impl LocalRepository {
@@ -31,7 +43,7 @@ impl LocalRepository {
         &self,
         branch: Option<&[u8]>,
         named: Option<&[u8]>,
-    ) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+    ) -> Result<(Vec<u8>, BranchUpstreamOutcome), Error> {
         let full = match branch {
             Some(branch) => branch_name(branch)?,
             None => match self.head()? {
@@ -50,11 +62,20 @@ impl LocalRepository {
         } else {
             Some(super::LockFile::acquire_at(&self.git, HEAD)?)
         };
+        let self_tracking = std::cell::Cell::new(false);
         let tracking = self.edit_config_with(
             |config| {
-                let tracking = named
+                let tracking = match named
                     .map(|name| self.find_tracking(config, name, &full))
-                    .transpose()?;
+                    .transpose()?
+                {
+                    Some(TrackingResolution::Upstream(tracking)) => Some(tracking),
+                    Some(TrackingResolution::SelfTracking) => {
+                        self_tracking.set(true);
+                        return Ok((Vec::new(), None));
+                    }
+                    None => None,
+                };
                 let edits = tracking_edits(config, short, tracking.as_ref())?;
                 Ok((edits, tracking))
             },
@@ -79,16 +100,22 @@ impl LocalRepository {
                 Ok(())
             },
         )?;
+        if self_tracking.get() {
+            return Ok((short.to_vec(), BranchUpstreamOutcome::SelfTracking));
+        }
         if !tracking {
             return Err(WorkflowError::Malformed("branch has no upstream information").into());
         }
-        let display = named
-            .map(|name| {
-                self.find_tracking(self.store.config(), name, &full)
-                    .map(|tracking| tracking.display)
-            })
-            .transpose()?;
-        Ok((short.to_vec(), display))
+        let outcome = match named {
+            Some(name) => match self.find_tracking(self.store.config(), name, &full)? {
+                TrackingResolution::Upstream(tracking) => {
+                    BranchUpstreamOutcome::Set(tracking.display)
+                }
+                TrackingResolution::SelfTracking => BranchUpstreamOutcome::SelfTracking,
+            },
+            None => BranchUpstreamOutcome::Unset,
+        };
+        Ok((short.to_vec(), outcome))
     }
 
     fn find_tracking(
@@ -96,7 +123,7 @@ impl LocalRepository {
         config: &Config,
         name: &[u8],
         branch: &[u8],
-    ) -> Result<Tracking, Error> {
+    ) -> Result<TrackingResolution, Error> {
         let mut candidates = Vec::new();
         if name.starts_with(b"refs/") {
             candidates.push(name.to_vec());
@@ -117,14 +144,14 @@ impl LocalRepository {
                 .symbolic_reference(&candidate, true)?
                 .unwrap_or(candidate);
             if full == branch {
-                return Err(WorkflowError::Malformed("branch cannot track itself").into());
+                return Ok(TrackingResolution::SelfTracking);
             }
             if full.starts_with(b"refs/heads/") {
-                return Ok(Tracking {
+                return Ok(TrackingResolution::Upstream(Tracking {
                     remote: b".".to_vec(),
                     display: short_ref(&full).to_vec(),
                     source: full,
-                });
+                }));
             }
             let mut mappings = remotes(config).flat_map(|remote| {
                 fetch_mappings(config, remote, &full, true).map(move |source| (remote, source))
@@ -133,11 +160,11 @@ impl LocalRepository {
                 if mappings.next().is_some() {
                     return Err(WorkflowError::Conflict(full.clone()).into());
                 }
-                return Ok(Tracking {
+                return Ok(TrackingResolution::Upstream(Tracking {
                     remote: remote.to_vec(),
                     source,
                     display: short_ref(&full).to_vec(),
-                });
+                }));
             }
         }
         Err(WorkflowError::MissingBranch(name.to_vec()).into())

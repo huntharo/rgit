@@ -20,6 +20,7 @@ pub use apply::ApplyTarget;
 mod bisect;
 mod branch;
 mod branch_tracking;
+pub use branch_tracking::BranchUpstreamOutcome;
 mod checkout;
 mod commit;
 mod commit_all;

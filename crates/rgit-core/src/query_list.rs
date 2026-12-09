@@ -257,9 +257,10 @@ impl Repository {
                         .is_some_and(|tail| tail.starts_with(b"/"))
                 });
             let descend = tree && (toward_path || selected && opts.recursive);
-            if (selected || toward_path && opts.include_directories)
+            let recursive_parent = toward_path && opts.recursive && opts.directories_only;
+            if (selected || toward_path && opts.include_directories || recursive_parent)
                 && if tree {
-                    !descend || opts.include_directories || opts.directories_only && selected
+                    !descend || opts.include_directories || opts.directories_only
                 } else {
                     !opts.directories_only
                 }
