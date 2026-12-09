@@ -32,6 +32,7 @@ pub(crate) mod object;
 mod plumbing_write;
 mod rebase;
 mod refs;
+mod refs_migrate;
 mod remote;
 mod reset;
 mod restore;
@@ -48,7 +49,9 @@ pub use bisect::{BisectAction, BisectMark, BisectOutcome};
 pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
 pub use commit::{AmendRequest, CommitOutcome, CommitRequest, Signature};
 pub use index::{AddOutcome, AddRefusal};
-pub use init::{InitOptions, InitPublishedError, ObjectFormat, init};
+pub use init::{
+    InitOptions, InitPublishedError, ObjectFormat, RefFormat, init, init_with_ref_format,
+};
 pub use lock::{
     LockPublishedUnreachableError, LockPublishedUnsyncedError, ObservedTarget,
     RenameOutcomeUncertainError,

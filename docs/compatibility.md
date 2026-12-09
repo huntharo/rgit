@@ -24,12 +24,12 @@ execution is prohibited.
 | `rgit -C <directory> show-ref` | Sorted refs and unpeeled object IDs; empty list exits 1. Collect all refs before output so corruption cannot look like partial success. |
 | `rgit -C <directory> ls-files [-s/--stage] [-u/--unmerged] [-z]` | Index paths, optionally modes, object IDs and conflict stages; unmerged implies stage output. |
 | `rgit -C <directory> ls-tree -r [--name-only] [-z] <revision>` | Flattened recursive tree entries, including symlinks and gitlinks. |
-| `rgit -C <directory> status [--porcelain[=v1]] [-s] [-z] [-u[no\|normal\|all]] [--no-renames]` | Porcelain v1 changes, with tracked and untracked groups separately sorted. Default output is short, not Git's long human format. |
+| `rgit -C <directory> status [--porcelain[=v1\|v2]] [--branch] [-s] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames]` | Porcelain v1 and v2 changes, with tracked, untracked and ignored groups separately sorted. Default output is short, not Git's long human format. |
 | `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
 | `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases are sorted by object ID; plain mode returns one of them. |
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list --count <revision>` | Count unique reachable commits from one revision, including the tip. |
-| `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
+| `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit -C <directory> add [--] <path>...` | Stage literal files or directories relative to `-C` (`.` for all). No pathspec magic or globbing. Silent on success. |
 | `rgit -C <directory> commit [-q] -m <message>... [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--no-ff\|--ff-only] [-m <message>] <revision>` | Integrate one commit. The default fast-forwards when possible and otherwise creates a two-parent merge. |
@@ -44,7 +44,7 @@ execution is prohibited.
 | `rgit mv [-f] <source> <destination>` | Move one tracked file or directory and its index entries. |
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a -m <message>] <name> [<target>]` | List, delete, and write unsigned lightweight or annotated tags on files and reftable refs. |
-| `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url` | Manage repository-local remote definitions and files-backend tracking refs. |
+| `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit config [--local] (--get\|--get-all\|--list\|--unset\|--unset-all\|<key> <value>)` | Read and edit repository-local settings. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files-backend stash entries. |
 | `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
@@ -162,13 +162,10 @@ Builtin text/EOL/ident conversions participate in comparisons. External
 clean/smudge/process filters, custom attributes/excludes paths and submodule
 worktree status are refused. Status includes untracked directory collapsing,
 intent-to-add, mode/type changes and all seven conflict stage combinations.
-Renames are always represented as delete/add, including when --no-renames is
-omitted. Ignored files are omitted; ignored-file output and pathspecs are not
-implemented. Status porcelain v2 and long human output are not implemented.
+Status detects renames by default and accepts `--no-renames`. Status pathspecs and long human output are outside this slice.
 
 Diffs support text patches, binary change notices, modes and symlink targets.
-Patches preserve raw content bytes. Binary patches, rename/copy detection,
-combined conflict patches and submodule content diffs are not implemented. See
+Patches preserve raw content bytes. Binary patches, copy detection, combined conflict patches and submodule content diffs are outside this slice. See
 [revision diff and literal path filtering](#investigation-and-interchange-experimental). Name output can report conflicts
 as U; requesting an unsupported patch is an error before any stdout is written.
 `--no-ext-diff` and `--no-textconv` are accepted; drivers and textconv are never
@@ -204,8 +201,7 @@ needs, so a refused `add` or `commit` behind a held lock can leave new complete,
 unreferenced loose objects (existing objects, refs, index and worktree are
 unchanged). This follows the objects-before-names rule.
 
-- Repositories: bare repositories for `add`/`commit`; reftable and other
-  unsupported extensions (at discovery); index version 4, `index.version` other
+- Repositories: bare repositories for `add`/`commit`; unsupported extensions (at discovery); index version 4, `index.version` other
   than 2/3, `feature.manyFiles`, split index, sparse checkout or sparse index;
   with `core.symlinks=false` (the C Git default on Windows), a path that is or
   is tracked as a symbolic link; in-progress merge, cherry-pick, revert, rebase or
@@ -483,9 +479,8 @@ conflict patch exclusion.
   Single-value writes and unsets refuse repeated keys. Includes, global
   and system config scopes, URL rewrite rules, and custom refspec
   destinations are outside the supported remote workflow. Remote rename
-  and remove support the conventional files-backend tracking namespace,
-  including packed refs and a symbolic remote HEAD. Reftable remote
-  definitions can be edited while their tracking namespace is empty.
+  and remove support the conventional tracking namespace on both backends,
+  including packed refs, reflogs and a symbolic remote HEAD.
 - **Stash.** `push` and `save` take an optional message and `-u` or
   `--include-untracked`. Ignored files are excluded. `list` enumerates the
   reflog newest first. `show` reports a diffstat against the first parent,
@@ -495,8 +490,7 @@ conflict patch exclusion.
   Apply keeps pre-existing staged paths and stages files added by the
   stash. It combines compatible changes by path and refuses overlapping
   incompatible content or index changes before applying. In-file merges,
-  `--index`, path-limited stashes, stash branches and reftable stash writes
-  are unsupported. A conflicting or interrupted application keeps the
+  `--index`, path-limited stashes and stash branches are unsupported. A conflicting or interrupted application keeps the
   stash. Pop drops the selected entry only after successful application
   and after comparing the observed ref and log again under their locks.
 
@@ -640,12 +634,43 @@ an unspecified traversal order.
 Roots and shallow boundaries are loaded once per query. There is no claim of an
 atomic snapshot against concurrent repository mutation or object pruning.
 
+## Reference migration and machine-readable status
+
+`init --ref-format=files|reftable` selects a reference backend with either
+object format. Reftable uses the format-v1 extension, a physical HEAD
+marker and a native table for the initial symbolic HEAD. Standalone
+reftable supports add, commit and amend, restore, rm, mv, stash, bisect,
+remote tracking changes and worktree add/list/remove. Worktree operations
+are entered from the main repository. C Git can open the linked checkouts
+that rgit creates. rgit discovery from a linked reftable checkout remains
+unsupported.
+
+`refs migrate --ref-format=files|reftable [--dry-run]` copies live refs,
+symbolic targets and ordered reflogs. Dry runs validate without changing
+repository files. Run migration with other Git processes idle. Linked
+worktrees, in-progress operations, held locks and source names that the
+destination cannot represent cause refusal. The config rename selects the
+fully prepared store. If interrupted, the selected store remains readable
+and private directories, locks or inactive backend files may remain.
+Recovery of the inactive layout and stale locks requires confirming that
+all writers have stopped before cleaning those paths. Append, stash reflog
+edits and bisect ref batches use a reftable list rename under its own lock.
+
+`status --porcelain=v2 --branch` emits full-width IDs and modes, unmerged
+stages, branch/upstream information, and exact or similarity-based rename
+scores. `-z` uses raw path bytes and destination-first rename fields.
+`diff -M[<n>]` and `--find-renames[=<n>]` use the same matcher in name
+status, patches and diffstats. Identical OIDs match first. Similarity uses
+shared content spans and a deterministic bounded shortlist, which can
+miss candidates in collections with many repeated spans. The score is an
+estimate and can differ from C Git. `--no-renames` disables pairing.
+
 ## Repository and platform boundaries
 
 The test matrix covers SHA-1 and SHA-256, loose and packed objects/refs, nested
-discovery, bare repositories and linked worktrees. Standalone reftable repositories support the documented tag, history,
-config, and connected commands. Other workflows explicitly refuse reftable
-discovery. Unknown mandatory extensions also fail.
+discovery, bare repositories and linked worktrees. Standalone reftable repositories support the documented local, investigation
+and connected commands that select the reftable backend. See the backend
+limits below. Unknown mandatory extensions also fail.
 
 Native discovery loads repository-local configuration and enabled worktree
 configuration. System/global config, includes and repository-selection

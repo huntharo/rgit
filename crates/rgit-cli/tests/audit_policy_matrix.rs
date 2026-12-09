@@ -52,7 +52,7 @@ fn repository_bytes(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     Ok(bytes)
 }
 
-fn assert_reftable_refusal(root: &Path, args: &[&str]) -> Result {
+fn assert_backend_refusal(root: &Path, args: &[&str], expected: &[&str]) -> Result {
     let before = repository_bytes(root)?;
     let output = Command::new(env!("CARGO_BIN_EXE_rgit"))
         .arg("-C")
@@ -66,7 +66,7 @@ fn assert_reftable_refusal(root: &Path, args: &[&str]) -> Result {
     assert_eq!(output.status.code(), Some(128), "{args:?}: {output:?}");
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(
-        diagnostic.contains("reftable") || diagnostic.contains("refstorage"),
+        expected.iter().any(|needle| diagnostic.contains(needle)),
         "{args:?}: {diagnostic}"
     );
     assert_eq!(
@@ -107,16 +107,35 @@ fn every_files_ref_only_workflow_refuses_reftable_before_mutation() -> Result {
         &["branch", "blocked"][..],
         &["switch", "-c", "blocked"],
         &["reset", "--soft", "HEAD"],
-        &["add", "a"],
+    ] {
+        assert_backend_refusal(root.path(), args, &["refstorage"])?;
+    }
+    git_ok(
+        root.path(),
+        &["symbolic-ref", "HEAD", "refs/heads/main/nested"],
+    )?;
+    assert_backend_refusal(
+        root.path(),
+        &["commit", "--allow-empty", "-m", "namespace collision"],
+        &["invalid reference name"],
+    )?;
+    git_ok(root.path(), &["symbolic-ref", "HEAD", "refs/heads/main"])?;
+    git_ok(
+        root.path(),
+        &["config", "extensions.compatObjectFormat", "sha256"],
+    )?;
+    for args in [
+        &["add", "a"][..],
         &["commit", "--allow-empty", "-m", "blocked"],
         &["stash", "list"],
         &["restore", "a"],
         &["rm", "--cached", "a"],
         &["mv", "a", "blocked"],
         &["worktree", "list"],
-        &["status", "--porcelain"],
+        &["status", "--porcelain=v2"],
+        &["refs", "migrate", "--ref-format=files"],
     ] {
-        assert_reftable_refusal(root.path(), args)?;
+        assert_backend_refusal(root.path(), args, &["compatobjectformat"])?;
     }
     Ok(())
 }

@@ -296,7 +296,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 .as_ref()
                 .map(|source| bytes(source))
                 .transpose()?;
-            LocalRepository::discover(directory)?.restore(
+            LocalRepository::discover_tags(directory)?.restore(
                 &paths,
                 args.staged,
                 args.worktree,
@@ -305,7 +305,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
         }
         Command::Rm(args) => {
             let paths = relative(&args.paths)?;
-            let removed = LocalRepository::discover(directory)?.remove_paths(
+            let removed = LocalRepository::discover_tags(directory)?.remove_paths(
                 &paths,
                 args.cached,
                 args.recursive,
@@ -321,7 +321,8 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
         }
         Command::Mv(args) => {
             let paths = relative(&[args.source.clone(), args.destination.clone()])?;
-            LocalRepository::discover(directory)?.move_path(&paths[0], &paths[1], args.force)?;
+            LocalRepository::discover_tags(directory)?
+                .move_path(&paths[0], &paths[1], args.force)?;
         }
         Command::Stash(args) => stash(args, directory, out)?,
         Command::Remote(args) => remote(args, &LocalRepository::discover_tags(directory)?, out)?,
@@ -450,10 +451,10 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
 }
 
 fn stash(args: &Stash, directory: &Path, out: &mut impl Write) -> Result<()> {
-    let local = LocalRepository::discover(directory)?;
+    let local = LocalRepository::discover_tags(directory)?;
     let push =
         |options: &StashPush, description: Option<&OsString>, out: &mut dyn Write| -> Result<()> {
-            let repo = Repository::discover(directory)?;
+            let repo = Repository::discover_history(directory)?;
             let message = options
                 .message
                 .as_ref()
@@ -499,7 +500,7 @@ fn stash(args: &Stash, directory: &Path, out: &mut impl Write) -> Result<()> {
             } else {
                 HistoryDiff::Stat
             };
-            let diff = Repository::discover(directory)?.history_diff(base, entry, style)?;
+            let diff = Repository::discover_history(directory)?.history_diff(base, entry, style)?;
             pretty::diff(out, &diff)?;
         }
         Some(StashCommand::Apply { stash }) => {

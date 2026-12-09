@@ -277,9 +277,8 @@ fn non_utf8_filesystem_paths_remain_lossless() -> Result {
 }
 
 #[test]
-fn reftable_is_refused_before_empty_success() -> Result {
-    // The format marker is sufficient to test our capability boundary even on
-    // a C Git release that cannot create real reftables.
+fn missing_reftable_store_is_refused_before_empty_success() -> Result {
+    // A format marker over a files store must never fall back to those refs.
     let root = fixture("sha1")?;
     git(
         root.path(),
@@ -292,7 +291,7 @@ fn reftable_is_refused_before_empty_success() -> Result {
     let output = rgit(root.path(), &["show-ref"])?;
     assert_eq!(output.status.code(), Some(128));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("refstorage"));
+    assert!(!output.stderr.is_empty());
     Ok(())
 }
 

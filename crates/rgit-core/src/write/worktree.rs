@@ -11,16 +11,19 @@ use rgit_kernel::{oid::Oid, path::validate_component};
 use crate::{
     Error,
     fsx::{Anchor, FileId, Kind, Root},
+    reftable::{Change, Hash, LogChange, RefValue, Stack},
 };
 
 use super::{
     LockFile,
     branch::{
-        HEAD, Head, LocalRepository, WorkflowError, boxed, branch_name, direct, native_bytes,
-        preflight_path, publish_logged, read,
+        HEAD, Head, LocalRepository, WorkflowError, boxed, branch_name, direct, is_parent,
+        log_line, native_bytes, preflight_path, publish_logged, read,
     },
     failpoint,
+    init::{REFTABLE_HEAD, REFTABLE_SENTINEL},
     object::unique_suffix,
+    refs_migrate::parse_log,
     switch::{Checkout, IndexSnapshot, check_content, indexed, tree_index},
 };
 
@@ -63,6 +66,25 @@ impl LocalRepository {
         Ok(worktrees)
     }
 
+    fn worktree_head(&self, git: &Anchor) -> Result<Head, Error> {
+        if !self.store.format().reftable {
+            return Head::read(git, self.hash());
+        }
+        let stack = Stack::open_at(git, reftable_hash(self.hash())).map_err(boxed)?;
+        match stack.reference(HEAD).map_err(boxed)? {
+            Some(RefValue::Symbolic(target)) => {
+                if !target.starts_with(b"refs/heads/")
+                    || rgit_kernel::refname::validate_refname(&target).is_err()
+                {
+                    return Err(Error::InvalidRefName(target));
+                }
+                Ok(Head::Branch(target))
+            }
+            Some(RefValue::Direct(id)) => Ok(Head::Detached(Oid::from_bytes(self.hash(), &id)?)),
+            _ => Err(WorkflowError::Malformed("worktree reftable HEAD").into()),
+        }
+    }
+
     fn main_worktree(&self) -> Result<Worktree, Error> {
         let bare = self
             .store
@@ -83,7 +105,7 @@ impl LocalRepository {
         } else {
             return Err(Error::UnsupportedCapability("separate main Git directory"));
         };
-        let head = Head::read(&self.common, self.hash())?;
+        let head = self.worktree_head(&self.common)?;
         self.describe(path, head, bare, None, false)
     }
 
@@ -143,7 +165,7 @@ impl LocalRepository {
                 .parent()
                 .ok_or(WorkflowError::Malformed("worktree path"))?
                 .to_path_buf();
-            let head = Head::read(&admin, self.hash())?;
+            let head = self.worktree_head(&admin)?;
             let locked =
                 read(&admin, b"locked", PATH_LIMIT)?.map(|bytes| bytes.trim_ascii_end().to_vec());
             let prunable = match Anchor::open(&path, Root::Worktree) {
@@ -224,11 +246,27 @@ impl LocalRepository {
                 (Head::Detached(id), id, false)
             }
         };
+        let shared_stack = self.store.transport_reftable()?;
+        let main_head = self.head()?;
         if let Head::Branch(name) = &head {
             self.require_unused(name, false)?;
             if create {
-                self.preflight_new_branch(name)?;
-                preflight_path(&self.common, &super::branch::join(b"logs", name))?;
+                if shared_stack.is_some() {
+                    for existing in self.store.references()? {
+                        let existing = existing.name;
+                        if existing == *name
+                            || is_parent(&existing, name)
+                            || is_parent(name, &existing)
+                            || (self.store.settings().ignore_case
+                                && existing.eq_ignore_ascii_case(name))
+                        {
+                            return Err(WorkflowError::Conflict(name.clone()).into());
+                        }
+                    }
+                } else {
+                    self.preflight_new_branch(name)?;
+                    preflight_path(&self.common, &super::branch::join(b"logs", name))?;
+                }
             }
         }
         let target = self.tree(Some(id))?;
@@ -241,6 +279,7 @@ impl LocalRepository {
         let guard = self.worktrees_lock()?;
         let head_guard = LockFile::acquire_at(&self.git, HEAD)?;
         let mut branch_guard = match (&head, create) {
+            _ if shared_stack.is_some() => None,
             (Head::Branch(name), true) => {
                 self.prepare_branch(name)?;
                 Some(self.lock_branch(name, None)?)
@@ -248,7 +287,10 @@ impl LocalRepository {
             (Head::Branch(name), false) => Some(self.lock_branch(name, Some(id))?),
             _ => None,
         };
-        let packed_guard = LockFile::acquire_at(&self.common, b"packed-refs")?;
+        let packed_guard = shared_stack
+            .is_none()
+            .then(|| LockFile::acquire_at(&self.common, b"packed-refs"))
+            .transpose()?;
         if self.common.mkdir(WORKTREES)? {
             self.common.sync()?;
         }
@@ -270,23 +312,53 @@ impl LocalRepository {
             put(wt, b".git", &pointer)?;
             put(admin, b"gitdir", &[backlink.as_slice(), b"\n"].concat())?;
             put(admin, b"commondir", b"../..\n")?;
-            put(admin, HEAD, &head.encode()?)?;
             put(admin, b"index", &index)?;
-            super::refs::create_ref_dirs(admin, b"logs/HEAD")?;
-            self.append_log(
-                admin,
-                HEAD,
-                None,
-                id,
-                &signature,
-                b"checkout: linked worktree",
-            )?;
+            if shared_stack.is_some() {
+                admin.mkdir(b"reftable")?;
+                admin.mkdir(b"refs")?;
+                put(admin, b"refs/heads", REFTABLE_SENTINEL)?;
+                put(admin, HEAD, REFTABLE_HEAD)?;
+                put(admin, b"reftable/tables.list", b"")?;
+                let stack = Stack::open_at(admin, reftable_hash(self.hash())).map_err(boxed)?;
+                let log = log_line(
+                    self.hash(),
+                    None,
+                    id,
+                    &signature,
+                    b"checkout: linked worktree",
+                )?;
+                stack
+                    .update(
+                        &[Change {
+                            name: HEAD.to_vec(),
+                            expected: None,
+                            value: table_head(&head),
+                        }],
+                        &[LogChange {
+                            name: HEAD.to_vec(),
+                            value: Some(parse_log(self.hash(), &log)?),
+                        }],
+                    )
+                    .map_err(boxed)?;
+                admin.sub(b"refs")?.sync()?;
+            } else {
+                put(admin, HEAD, &head.encode()?)?;
+                super::refs::create_ref_dirs(admin, b"logs/HEAD")?;
+                self.append_log(
+                    admin,
+                    HEAD,
+                    None,
+                    id,
+                    &signature,
+                    b"checkout: linked worktree",
+                )?;
+            }
             wt.sync()?;
             admin.sync()?;
             failpoint("worktree.before-publish")?;
             guard.confirm_ownership()?;
             head_guard.confirm_ownership()?;
-            packed_guard.confirm_ownership()?;
+            super::branch::confirm(&packed_guard)?;
             wt_stage.confirm()?;
             admin_stage.confirm()?;
             confirm_root(&parent)?;
@@ -297,6 +369,42 @@ impl LocalRepository {
             confirm_destination(&parent, &leaf, existing.map(|meta| meta.id))?;
             if let Some(lock) = &branch_guard {
                 lock.confirm_ownership()?;
+            }
+            if let (Some(stack), Head::Branch(name)) = (&shared_stack, &head) {
+                self.sync_object(id)?;
+                let target = RefValue::Direct(id.as_bytes().to_vec());
+                let mut logs = Vec::new();
+                if create {
+                    let log = log_line(
+                        self.hash(),
+                        None,
+                        id,
+                        &signature,
+                        b"branch: created by worktree",
+                    )?;
+                    logs.push(LogChange {
+                        name: name.clone(),
+                        value: Some(parse_log(self.hash(), &log)?),
+                    });
+                }
+                let main = table_head(&main_head);
+                stack
+                    .update(
+                        &[
+                            Change {
+                                name: HEAD.to_vec(),
+                                expected: Some(main.clone()),
+                                value: main,
+                            },
+                            Change {
+                                name: name.clone(),
+                                expected: (!create).then(|| target.clone()),
+                                value: target,
+                            },
+                        ],
+                        &logs,
+                    )
+                    .map_err(boxed)?;
             }
             if create && let (Head::Branch(name), Some(mut lock)) = (&head, branch_guard.take()) {
                 lock.write_all(&direct(id)?)?;
@@ -353,7 +461,7 @@ impl LocalRepository {
         };
         let admin = &linked.admin;
         let index = IndexSnapshot::read(admin)?;
-        let head = Head::read(admin, self.hash())?;
+        let head = self.worktree_head(admin)?;
         let root = self.common.sub(WORKTREES)?;
         let admin_id = admin.id()?;
         let wt_id = wt.as_ref().map(Anchor::id).transpose()?;
@@ -370,8 +478,20 @@ impl LocalRepository {
         }
         let head_lock = LockFile::acquire_at(admin, HEAD)?;
         let index_lock = LockFile::acquire_at(admin, b"index")?;
-        let held = [b"HEAD.lock".as_slice(), b"index.lock"];
-        for (name, lock) in held.into_iter().zip([&head_lock, &index_lock]) {
+        let table_lock = self
+            .store
+            .format()
+            .reftable
+            .then(|| LockFile::acquire_at(admin, b"reftable/tables.list"))
+            .transpose()?;
+        let mut held = vec![b"HEAD.lock".as_slice(), b"index.lock"];
+        if table_lock.is_some() {
+            held.push(b"reftable/tables.list.lock");
+        }
+        for (&name, lock) in held
+            .iter()
+            .zip([&head_lock, &index_lock].into_iter().chain(&table_lock))
+        {
             admin_entries.push(Removal {
                 path: name.to_vec(),
                 id: lock.held_id()?,
@@ -383,10 +503,11 @@ impl LocalRepository {
         guard.confirm_ownership()?;
         head_lock.confirm_ownership()?;
         index_lock.confirm_ownership()?;
+        super::branch::confirm(&table_lock)?;
         confirm_root(&parent)?;
         confirm_registry(&self.common, &root)?;
         index.confirm(admin)?;
-        if Head::read(admin, self.hash())? != head
+        if self.worktree_head(admin)? != head
             || admin.lstat(b"locked")?.is_some()
             || root
                 .lstat(&linked.name)?
@@ -428,6 +549,7 @@ impl LocalRepository {
             {
                 drop(head_lock);
                 drop(index_lock);
+                drop(table_lock);
                 if list_for_removal(admin, true)? != admin_entries {
                     return Err(WorkflowError::ChangedWorktree(path.clone()).into());
                 }
@@ -442,6 +564,7 @@ impl LocalRepository {
             {
                 drop(head_lock);
                 drop(index_lock);
+                drop(table_lock);
             }
             erase(&moved, &admin_entries)?;
             root.rmdir(&temporary)?;
@@ -606,6 +729,20 @@ fn confirm_root(anchor: &Anchor) -> Result<(), Error> {
         return Err(WorkflowError::ChangedWorktree(anchor.display_path().to_path_buf()).into());
     }
     Ok(())
+}
+
+fn table_head(head: &Head) -> RefValue {
+    match head {
+        Head::Branch(name) => RefValue::Symbolic(name.clone()),
+        Head::Detached(id) => RefValue::Direct(id.as_bytes().to_vec()),
+    }
+}
+
+fn reftable_hash(hash: rgit_kernel::oid::HashKind) -> Hash {
+    match hash {
+        rgit_kernel::oid::HashKind::Sha1 => Hash::Sha1,
+        rgit_kernel::oid::HashKind::Sha256 => Hash::Sha256,
+    }
 }
 
 fn confirm_registry(common: &Anchor, registry: &Anchor) -> Result<(), Error> {

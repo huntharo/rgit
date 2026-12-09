@@ -2,13 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rgit_kernel::refname::validate_refname;
+use rgit_kernel::{oid::Oid, refname::validate_refname, reftable::log_key};
 
-use crate::{Error, store::config::Config};
+use crate::{
+    Error,
+    reftable::{self, Entry as TableEntry, Record, RefValue, Stack, Table, split_log_key},
+    store::config::Config,
+};
 
 use super::{
     LockFile,
-    branch::{LocalRepository, WorkflowError, direct, join, preflight_path, read, sync_parent},
+    branch::{
+        LocalRepository, WorkflowError, boxed, direct, join, preflight_path, read, sync_parent,
+    },
     config::{Edit, append, assignment, header},
     failpoint,
     refs::{Loose, create_ref_dirs, read_loose},
@@ -206,7 +212,182 @@ fn require_remote(config: &Config, name: &[u8], present: bool) -> Result<(), Err
 
 const LOG_LIMIT: usize = 32 * 1024 * 1024;
 
-struct Tracking {
+enum Tracking {
+    Files(FilesTracking),
+    Reftable(TableTracking),
+}
+
+impl Tracking {
+    fn plan(repo: &LocalRepository, source: &[u8], dest: Option<&[u8]>) -> Result<Self, Error> {
+        if let Some(stack) = repo.store.transport_reftable()? {
+            Ok(Self::Reftable(TableTracking::plan(
+                repo, stack, source, dest,
+            )?))
+        } else {
+            Ok(Self::Files(FilesTracking::plan(repo, source, dest)?))
+        }
+    }
+
+    fn publish(&self, repo: &LocalRepository) -> Result<(), Error> {
+        match self {
+            Self::Files(tracking) => tracking.publish(repo),
+            Self::Reftable(tracking) => tracking.publish(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct TrackingRows {
+    refs: Vec<TableEntry>,
+    logs: Vec<TableEntry>,
+}
+
+struct TableTracking {
+    stack: Stack,
+    source: Vec<u8>,
+    destination: Option<Vec<u8>>,
+    old: TrackingRows,
+    new: TrackingRows,
+}
+
+impl TrackingRows {
+    fn read(table: &Table, prefix: &[u8]) -> Self {
+        let lower = |rows: &[TableEntry]| rows.partition_point(|row| row.key.as_slice() < prefix);
+        let collect = |rows: &[TableEntry]| {
+            rows[lower(rows)..]
+                .iter()
+                .take_while(|row| row.key.starts_with(prefix))
+                .filter(|row| {
+                    !matches!(
+                        row.record,
+                        Record::Ref {
+                            value: RefValue::Deletion,
+                            ..
+                        } | Record::Log(None)
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+        Self {
+            refs: collect(&table.refs),
+            logs: collect(&table.logs),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.refs.is_empty() && self.logs.is_empty()
+    }
+}
+
+impl TableTracking {
+    fn plan(
+        repo: &LocalRepository,
+        stack: Stack,
+        source: &[u8],
+        dest: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        let snapshot = stack
+            .snapshot()
+            .map_err(boxed)?
+            .ok_or(WorkflowError::Malformed("missing reftable stack"))?;
+        let old = TrackingRows::read(&snapshot, source);
+        let mut new = TrackingRows {
+            refs: Vec::new(),
+            logs: Vec::new(),
+        };
+        if let Some(dest) = dest {
+            if !TrackingRows::read(&snapshot, dest).is_empty() {
+                return Err(WorkflowError::Conflict(dest.to_vec()).into());
+            }
+            let rename = |name: &[u8]| -> Result<Vec<u8>, Error> {
+                let suffix = name
+                    .strip_prefix(source)
+                    .ok_or(Error::UnsupportedCapability(
+                        "remote symref outside tracking namespace",
+                    ))?;
+                let target = [dest, suffix].concat();
+                validate_refname(&target).map_err(|_| Error::InvalidRefName(target.clone()))?;
+                Ok(target)
+            };
+            for row in &old.refs {
+                let Record::Ref { value, update } = &row.record else {
+                    return Err(WorkflowError::Malformed("remote tracking record").into());
+                };
+                let value = match value {
+                    RefValue::Symbolic(target) => RefValue::Symbolic(rename(target)?),
+                    RefValue::Direct(id) | RefValue::Peeled(id, _) => {
+                        repo.sync_object(Oid::from_bytes(repo.hash(), id)?)?;
+                        value.clone()
+                    }
+                    RefValue::Deletion => {
+                        return Err(WorkflowError::Malformed("remote tracking record").into());
+                    }
+                };
+                new.refs.push(TableEntry {
+                    key: rename(&row.key)?,
+                    record: Record::Ref {
+                        value,
+                        update: *update,
+                    },
+                });
+            }
+            for row in &old.logs {
+                let (name, update) = split_log_key(&row.key).map_err(boxed)?;
+                new.logs.push(TableEntry {
+                    key: log_key(&rename(name)?, update).map_err(boxed)?,
+                    record: row.record.clone(),
+                });
+            }
+        }
+        Ok(Self {
+            stack,
+            source: source.to_vec(),
+            destination: dest.map(<[u8]>::to_vec),
+            old,
+            new,
+        })
+    }
+
+    fn publish(&self) -> Result<(), Error> {
+        if self.old.is_empty() {
+            return Ok(());
+        }
+        self.stack
+            .edit_snapshot(|table, update| {
+                if TrackingRows::read(table, &self.source) != self.old
+                    || self
+                        .destination
+                        .as_ref()
+                        .is_some_and(|dest| !TrackingRows::read(table, dest).is_empty())
+                {
+                    return Err(reftable::Error::Conflict(self.source.clone()));
+                }
+                let keep = |row: &TableEntry| {
+                    !row.key.starts_with(&self.source)
+                        && !self
+                            .destination
+                            .as_ref()
+                            .is_some_and(|dest| row.key.starts_with(dest))
+                };
+                table.refs.retain(keep);
+                table.logs.retain(keep);
+                for row in &self.new.refs {
+                    let mut row = row.clone();
+                    if let Record::Ref { update: index, .. } = &mut row.record {
+                        *index = update;
+                    }
+                    table.refs.push(row);
+                }
+                table.logs.extend(self.new.logs.iter().cloned());
+                failpoint("remote.refs-locked")?;
+                Ok(true)
+            })
+            .map_err(boxed)
+    }
+}
+
+struct FilesTracking {
     source: Vec<u8>,
     refs: Vec<TrackingRef>,
 }
@@ -218,7 +399,7 @@ struct TrackingRef {
     log: Option<Vec<u8>>,
 }
 
-impl Tracking {
+impl FilesTracking {
     fn plan(repo: &LocalRepository, source: &[u8], dest: Option<&[u8]>) -> Result<Self, Error> {
         let mut refs = Vec::new();
         for reference in repo.store.references()? {
@@ -228,11 +409,6 @@ impl Tracking {
                 }
                 continue;
             };
-            if repo.store.format().reftable {
-                return Err(Error::UnsupportedCapability(
-                    "reftable remote-tracking ref changes",
-                ));
-            }
             let new = dest.map(|dest| [dest, suffix].concat());
             let old = reference.name;
             let value = read_loose(&repo.common, &old, repo.hash())?

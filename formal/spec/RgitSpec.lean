@@ -10,3 +10,4 @@ import RgitSpec.Transport
 import RgitSpec.Merge
 import RgitSpec.CommitGraph
 import RgitSpec.PatchExchange
+import RgitSpec.RefMigration

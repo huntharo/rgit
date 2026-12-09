@@ -9,8 +9,8 @@ use rgit_core::transport::{
 };
 use rgit_core::write::{
     AmendRequest, CommitRequest, HistoryAction, HistoryKind, HistoryOutcome, InitOptions,
-    LocalRepository, MergePolicy, ObjectFormat, ResetMode, Signature, SwitchTarget, Worktree,
-    WorktreeTarget,
+    LocalRepository, MergePolicy, ObjectFormat, RefFormat, ResetMode, Signature, SwitchTarget,
+    Worktree, WorktreeTarget,
 };
 use rgit_core::{BStr, DiffSource, GraphLimits, Repository, UntrackedMode};
 
@@ -19,6 +19,7 @@ mod investigation;
 mod maintenance;
 mod patch_cli;
 mod plumbing_cli;
+mod porcelain_v2;
 mod pretty;
 mod ref_format;
 
@@ -117,9 +118,16 @@ enum Command {
         initial_branch: Option<OsString>,
         #[arg(long, value_name = "FORMAT", default_value = "sha1")]
         object_format: String,
+        #[arg(long, value_enum, default_value = "files")]
+        ref_format: RefFormatArg,
         /// Distinct id: `directory` is the global `-C` argument.
         #[arg(value_name = "DIRECTORY")]
         target: Option<PathBuf>,
+    },
+    /// Manage the reference store.
+    Refs {
+        #[command(subcommand)]
+        action: RefsCommand,
     },
     /// Stage literal paths or directories (experimental; no pathspec magic).
     Add {
@@ -227,6 +235,10 @@ enum Command {
         porcelain: Option<String>,
         #[arg(short = 's', long)]
         short: bool,
+        #[arg(short = 'b', long)]
+        branch: bool,
+        #[arg(long)]
+        ignored: bool,
         #[arg(short = 'z')]
         nul: bool,
         #[arg(long)]
@@ -266,8 +278,12 @@ enum Command {
         exit_code: bool,
         #[arg(short = 'z')]
         nul: bool,
-        #[arg(long)]
+        #[arg(long, overrides_with = "find_renames")]
         no_renames: bool,
+        #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
+        find_renames: Option<String>,
+        #[arg(long, conflicts_with_all = ["name_only", "name_status"])]
+        stat: bool,
         #[arg(long)]
         no_ext_diff: bool,
         #[arg(long)]
@@ -388,8 +404,67 @@ struct RevParse {
     verify: Option<OsString>,
 }
 
+#[derive(Subcommand)]
+enum RefsCommand {
+    /// Convert refs and reflogs to a different backend.
+    Migrate {
+        #[arg(long, value_enum)]
+        ref_format: RefFormatArg,
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RefFormatArg {
+    Files,
+    Reftable,
+}
+
+impl From<RefFormatArg> for RefFormat {
+    fn from(value: RefFormatArg) -> Self {
+        match value {
+            RefFormatArg::Files => Self::Files,
+            RefFormatArg::Reftable => Self::Reftable,
+        }
+    }
+}
+
+fn normalize_args() -> Vec<OsString> {
+    let mut args = std::env::args_os().collect::<Vec<_>>();
+    let mut command = None;
+    let mut directory = false;
+    for arg in args.iter_mut().skip(1) {
+        if directory {
+            directory = false;
+            continue;
+        }
+        if *arg == "-C" {
+            directory = true;
+            continue;
+        }
+        if *arg == "--" {
+            break;
+        }
+        let Some(text) = arg.to_str() else { continue };
+        match command {
+            None if !text.starts_with('-') => command = Some(text == "diff"),
+            Some(true) => {
+                if let Some(value) = text
+                    .strip_prefix("-M")
+                    .filter(|value| !value.is_empty() && !value.starts_with('='))
+                {
+                    *arg = format!("--find-renames={value}").into();
+                }
+            }
+            _ => {}
+        }
+    }
+    args
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_args());
     match run(cli, &mut io::stdout().lock()) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
@@ -415,6 +490,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         bare,
         initial_branch,
         object_format,
+        ref_format,
         target,
     } = &cli.command
     {
@@ -433,7 +509,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         let target = target
             .as_ref()
             .map_or_else(|| directory.clone(), |path| directory.join(path));
-        let repo = rgit_core::write::init(&target, &options)?;
+        let repo = rgit_core::write::init_with_ref_format(&target, &options, (*ref_format).into())?;
         if !quiet {
             out.write_all(b"Initialized empty Git repository in ")?;
             // Same absolute form as `rev-parse --absolute-git-dir` (forward
@@ -470,7 +546,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         return Ok(code);
     }
     let repo = match cli.command {
-        Command::Diff { .. } => Repository::discover_history(&directory)?,
+        Command::Diff { .. } | Command::Status { .. } | Command::ShowRef | Command::Refs { .. } => {
+            Repository::discover_history(&directory)?
+        }
         Command::Merge { .. }
         | Command::CherryPick(_)
         | Command::Revert(_)
@@ -717,29 +795,47 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                 writeln!(out)?;
             }
         }
+        Command::Refs {
+            action:
+                RefsCommand::Migrate {
+                    ref_format,
+                    dry_run,
+                },
+        } => {
+            repo.migrate_refs(ref_format.into(), dry_run)?;
+        }
         Command::Status {
             porcelain,
             short: _,
             nul,
-            no_renames: _,
+            no_renames,
             untracked_files,
+            branch,
+            ignored,
         } => {
-            if porcelain
-                .as_deref()
-                .is_some_and(|version| !["v1", "1"].contains(&version))
-            {
-                return Err("only porcelain v1 status is implemented".into());
-            }
+            let version_two = match porcelain.as_deref() {
+                Some("v2" | "2") => true,
+                Some("v1" | "1") | None => false,
+                Some(_) => return Err("unsupported status porcelain version".into()),
+            };
             let untracked = match untracked_files.as_str() {
                 "no" => UntrackedMode::None,
                 "normal" => UntrackedMode::Normal,
                 "all" => UntrackedMode::All,
                 _ => return Err("untracked-files must be no, normal or all".into()),
             };
-            for entry in repo.status(untracked)? {
-                out.write_all(&[entry.index, entry.worktree, b' '])?;
-                write_entry_path(out, &entry.path, nul, true)?;
-            }
+            let rename_threshold = if no_renames {
+                None
+            } else {
+                repo.status_rename_threshold()?
+            };
+            let report = repo.status_report(rgit_core::StatusOptions {
+                untracked,
+                ignored,
+                branch,
+                rename_threshold,
+            })?;
+            porcelain_v2::write_status(out, report, version_two, nul)?;
         }
         Command::Diff {
             cached,
@@ -750,6 +846,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
             nul,
             revisions,
             paths,
+            find_renames,
+            no_renames,
+            stat,
             ..
         } => {
             let source = match (cached, &revisions[..]) {
@@ -761,19 +860,39 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                 _ => return Err("diff --cached accepts at most one revision".into()),
             };
             let paths = investigation::paths(&repo, &directory, &paths)?;
-            let patch = !(quiet || name_only || name_status);
-            let (entries, mut output) = repo.diff_selected(source, &paths, patch)?;
+            use rgit_core::log_show::HistoryDiff;
+            let style = if quiet || name_only || name_status {
+                HistoryDiff::None
+            } else if stat {
+                HistoryDiff::Stat
+            } else {
+                HistoryDiff::Patch
+            };
+            let renames = if no_renames {
+                None
+            } else {
+                find_renames.as_deref().map(rename_threshold).transpose()?
+            };
+            let (entries, diff) = repo.diff_with_options(source, &paths, style, renames)?;
             let different = !entries.is_empty();
             if !quiet {
                 if name_only || name_status {
                     for entry in entries {
                         if name_status {
-                            output.extend_from_slice(&[entry.code, if nul { 0 } else { b'\t' }]);
+                            if let Some(rename) = &entry.rename {
+                                write!(out, "R{:03}", rename.score)?;
+                                out.write_all(&[if nul { 0 } else { b'\t' }])?;
+                                write_quoted_path(out, &rename.from, nul, false)?;
+                            } else {
+                                out.write_all(&[entry.code])?;
+                            }
+                            out.write_all(&[if nul { 0 } else { b'\t' }])?;
                         }
-                        write_entry_path(&mut output, &entry.path, nul, false)?;
+                        write_entry_path(out, &entry.path, nul, false)?;
                     }
+                } else {
+                    pretty::diff(out, &diff)?;
                 }
-                out.write_all(&output)?;
             }
             out.flush()?;
             return Ok(u8::from((quiet || exit_code) && different));
@@ -974,7 +1093,7 @@ fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Resul
             repo.reset(mode, os_bytes(revision)?)?;
         }
         Command::Worktree { command } => {
-            let repo = LocalRepository::discover(directory)?;
+            let repo = LocalRepository::discover_tags(directory)?;
             match command {
                 WorktreeCommand::Add {
                     branch,
@@ -1325,10 +1444,38 @@ fn write_path(out: &mut impl Write, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn rename_threshold(spec: &str) -> Result<u8> {
+    let invalid = || format!("invalid rename threshold '{spec}'");
+    if let Some(percent) = spec.strip_suffix('%') {
+        let value = percent.parse::<f64>().map_err(|_| invalid())?;
+        if (0.0..=100.0).contains(&value) {
+            return Ok(value.ceil() as u8);
+        }
+    } else if !spec.is_empty() && spec.bytes().all(|byte| byte.is_ascii_digit()) {
+        let mut digits = spec.bytes().chain(std::iter::repeat(b'0'));
+        let tens = digits.next().ok_or_else(invalid)? - b'0';
+        let units = digits.next().ok_or_else(invalid)? - b'0';
+        return Ok(tens * 10
+            + units
+            + u8::from(spec.as_bytes().iter().skip(2).any(|&byte| byte != b'0')));
+    }
+    Err(invalid().into())
+}
+
 fn write_entry_path(out: &mut impl Write, path: &[u8], nul: bool, quote_space: bool) -> Result<()> {
+    write_quoted_path(out, path, nul, quote_space)?;
+    out.write_all(&[if nul { 0 } else { b'\n' }])?;
+    Ok(())
+}
+
+fn write_quoted_path(
+    out: &mut impl Write,
+    path: &[u8],
+    nul: bool,
+    quote_space: bool,
+) -> Result<()> {
     if nul {
         out.write_all(path)?;
-        out.write_all(&[0])?;
         return Ok(());
     }
     let quote = path.iter().any(|&byte| {
@@ -1357,7 +1504,6 @@ fn write_entry_path(out: &mut impl Write, path: &[u8], nul: bool, quote_space: b
     if quote {
         out.write_all(b"\"")?;
     }
-    out.write_all(b"\n")?;
     Ok(())
 }
 

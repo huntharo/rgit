@@ -501,42 +501,46 @@ impl Repository {
                     render_patch(&mut result.patch, path, old.as_ref(), new.as_ref())?;
                 }
             } else {
-                let content = |version| match version {
-                    Some(Version { data, .. }) => data,
-                    None => Vec::new(),
-                };
-                let (before, after) = (content(old), content(new));
-                let mut stat = FileStat {
-                    path: path.clone(),
-                    insertions: 0,
-                    deletions: 0,
-                    binary_sizes: None,
-                };
-                if before == after {
-                    // A mode-only change still contributes a path.
-                } else if before
-                    .iter()
-                    .take(8000)
-                    .chain(after.iter().take(8000))
-                    .any(|byte| *byte == 0)
-                {
-                    stat.binary_sizes = Some((before.len(), after.len()));
-                } else {
-                    for line in
-                        similar::TextDiff::from_lines(&before[..], &after[..]).iter_all_changes()
-                    {
-                        match line.tag() {
-                            similar::ChangeTag::Insert => stat.insertions += 1,
-                            similar::ChangeTag::Delete => stat.deletions += 1,
-                            similar::ChangeTag::Equal => {}
-                        }
-                    }
-                }
-                result.stats.push(stat);
+                result
+                    .stats
+                    .push(file_stat(path.clone(), old.as_ref(), new.as_ref()));
             }
         }
         Ok(result)
     }
+}
+
+pub(crate) fn file_stat(path: Vec<u8>, old: Option<&Version>, new: Option<&Version>) -> FileStat {
+    fn data(version: Option<&Version>) -> &[u8] {
+        version.map_or(&[], |version| &version.data)
+    }
+    let (before, after) = (data(old), data(new));
+    let mut stat = FileStat {
+        path,
+        insertions: 0,
+        deletions: 0,
+        binary_sizes: None,
+    };
+    if before == after {
+        return stat;
+    }
+    if before
+        .iter()
+        .take(8000)
+        .chain(after.iter().take(8000))
+        .any(|byte| *byte == 0)
+    {
+        stat.binary_sizes = Some((before.len(), after.len()));
+    } else {
+        for line in similar::TextDiff::from_lines(before, after).iter_all_changes() {
+            match line.tag() {
+                similar::ChangeTag::Insert => stat.insertions += 1,
+                similar::ChangeTag::Delete => stat.deletions += 1,
+                similar::ChangeTag::Equal => {}
+            }
+        }
+    }
+    stat
 }
 
 fn graph_parents(

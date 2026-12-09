@@ -65,6 +65,33 @@ impl Repository {
         Ok(graph.dag()?.reachable_count(graph.roots[0])?)
     }
 
+    pub(crate) fn ahead_behind(
+        &self,
+        left: ObjectId,
+        right: ObjectId,
+    ) -> Result<(usize, usize), Error> {
+        if left == right {
+            return Ok((0, 0));
+        }
+        let graph = self.commit_graph(&[left, right], GraphLimits::default())?;
+        let mut flags = vec![0; graph.nodes.len()];
+        for (root, flag) in graph.roots.iter().zip([1, 2]) {
+            let mut pending = vec![*root];
+            while let Some(node) = pending.pop() {
+                if flags[node] & flag == 0 {
+                    flags[node] |= flag;
+                    pending.extend_from_slice(
+                        &graph.parents[graph.offsets[node]..graph.offsets[node + 1]],
+                    );
+                }
+            }
+        }
+        Ok((
+            flags.iter().filter(|&&flag| flag == 1).count(),
+            flags.iter().filter(|&&flag| flag == 2).count(),
+        ))
+    }
+
     pub(crate) fn integration_bases(
         &self,
         left: ObjectId,
