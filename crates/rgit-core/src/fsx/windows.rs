@@ -8,7 +8,7 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use rgit_fs_win::{Directory, Open};
+use rgit_fs_win::{Directory, Open, RenameSource};
 
 use super::{FileId, Kind, Meta};
 use crate::Error;
@@ -231,8 +231,12 @@ impl Dir {
         self.create(rel, Open::Create)
     }
 
-    pub(crate) fn create_lock(&self, rel: &[u8]) -> Result<File, Error> {
-        self.create(rel, Open::Lock)
+    pub(crate) fn create_lock(&self, rel: &[u8]) -> Result<RenameSource, Error> {
+        let parent = self.parent(rel)?;
+        parent
+            .dir()
+            .create_lock(&parent.leaf)
+            .map_err(|error| parent.mutation_error(error, "exclusive lock creation"))
     }
 
     pub(crate) fn mkdir(&self, rel: &[u8]) -> Result<bool, Error> {
@@ -251,8 +255,9 @@ impl Dir {
     }
 
     pub(crate) fn rename_noreplace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
-        let source = self.parent(from)?.open(Open::Delete)?.0;
-        if !matches!(kind(&source)?, Kind::Dir | Kind::File { .. }) {
+        let from = self.parent(from)?;
+        let source = from.dir().open_rename_source(&from.leaf)?;
+        if !matches!(kind(source.file())?, Kind::Dir | Kind::File { .. }) {
             return Err(Error::UnsupportedCapability(
                 "rename of a Windows reparse point",
             ));
@@ -260,11 +265,11 @@ impl Dir {
         self.rename(&source, to, false)
     }
 
-    pub(crate) fn rename_lock(&self, file: &File, to: &[u8]) -> Result<(), Error> {
+    pub(crate) fn rename_lock(&self, file: &RenameSource, to: &[u8]) -> Result<(), Error> {
         self.rename(file, to, true)
     }
 
-    fn rename(&self, file: &File, to: &[u8], replace: bool) -> Result<(), Error> {
+    fn rename(&self, file: &RenameSource, to: &[u8], replace: bool) -> Result<(), Error> {
         let destination = self.parent(to)?;
         destination
             .dir()

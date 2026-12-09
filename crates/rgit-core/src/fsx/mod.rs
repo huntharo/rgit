@@ -164,12 +164,16 @@ impl Anchor {
 
     /// Create a Windows lock with DELETE access and deny delete sharing.
     #[cfg(windows)]
-    pub(crate) fn create_lock(&self, rel: &[u8]) -> Result<File, Error> {
+    pub(crate) fn create_lock(&self, rel: &[u8]) -> Result<rgit_fs_win::RenameSource, Error> {
         self.inner.create_lock(rel)
     }
 
     #[cfg(windows)]
-    pub(crate) fn rename_lock(&self, file: &File, to: &[u8]) -> Result<(), Error> {
+    pub(crate) fn rename_lock(
+        &self,
+        file: &rgit_fs_win::RenameSource,
+        to: &[u8],
+    ) -> Result<(), Error> {
         self.inner.rename_lock(file, to)
     }
 

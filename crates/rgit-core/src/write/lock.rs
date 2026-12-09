@@ -24,10 +24,36 @@ use crate::fsx::Anchor;
 /// the target is never partially written.
 pub(crate) struct LockFile<'a> {
     location: Location<'a>,
-    file: Option<File>,
+    file: Option<LockHandle>,
     identity: Identity,
     /// Set once the lock path has been renamed away (or must not be touched).
     released: bool,
+}
+
+enum LockHandle {
+    File(File),
+    #[cfg(windows)]
+    Native(rgit_fs_win::RenameSource),
+}
+
+impl LockHandle {
+    fn file(&self) -> &File {
+        match self {
+            Self::File(file) => file,
+            #[cfg(windows)]
+            Self::Native(source) => source.file(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn native(&self) -> Result<&rgit_fs_win::RenameSource, Error> {
+        match self {
+            Self::Native(source) => Ok(source),
+            Self::File(_) => Err(Error::Injected(
+                "anchored lock is missing its native handle",
+            )),
+        }
+    }
 }
 
 enum Location<'a> {
@@ -99,9 +125,9 @@ impl<'a> LockFile<'a> {
                 _ => None,
             };
             #[cfg(unix)]
-            let created = dir.get().create_new(&lock, 0o666);
+            let created = dir.get().create_new(&lock, 0o666).map(LockHandle::File);
             #[cfg(windows)]
-            let created = dir.get().create_lock(&lock);
+            let created = dir.get().create_lock(&lock).map(LockHandle::Native);
             let file = match created {
                 Ok(file) => file,
                 Err(Error::AlreadyExists(_)) => {
@@ -112,11 +138,11 @@ impl<'a> LockFile<'a> {
                 }
                 Err(error) => return Err(error),
             };
-            let identity = match Identity::of_file(&file) {
+            let identity = match Identity::of_file(file.file()) {
                 Ok(identity) => identity,
                 Err(error) => {
                     #[cfg(windows)]
-                    let _ = crate::fsx::delete_lock(&file);
+                    let _ = crate::fsx::delete_lock(file.file());
                     return Err(error);
                 }
             };
@@ -181,7 +207,7 @@ impl<'a> LockFile<'a> {
                 target: target.to_owned(),
                 lock_path,
             },
-            file: Some(file),
+            file: Some(LockHandle::File(file)),
             identity,
             released: false,
         };
@@ -190,7 +216,11 @@ impl<'a> LockFile<'a> {
     }
 
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let file = self.file.as_mut().ok_or(Error::Injected("lock reused"))?;
+        let mut file = self
+            .file
+            .as_ref()
+            .ok_or(Error::Injected("lock reused"))?
+            .file();
         file.write_all(bytes)?;
         Ok(())
     }
@@ -211,7 +241,11 @@ impl<'a> LockFile<'a> {
     /// after the rename is [`RenameOutcomeUncertainError`], also a
     /// post-publication type.
     pub(crate) fn commit(mut self) -> Result<(), Error> {
-        let file = self.file.as_mut().ok_or(Error::Injected("lock reused"))?;
+        let mut file = self
+            .file
+            .as_ref()
+            .ok_or(Error::Injected("lock reused"))?
+            .file();
         file.flush()?;
         file.sync_all()?;
         super::failpoint("lock.before-rename")?;
@@ -243,7 +277,10 @@ impl<'a> LockFile<'a> {
                 dir.get().rename_replace(_lock, target)?;
                 #[cfg(windows)]
                 dir.get().rename_lock(
-                    self.file.as_ref().ok_or(Error::Injected("lock reused"))?,
+                    self.file
+                        .as_ref()
+                        .ok_or(Error::Injected("lock reused"))?
+                        .native()?,
                     target,
                 )?;
                 self.released = true;
@@ -316,7 +353,12 @@ impl<'a> LockFile<'a> {
     /// held descriptor. Used to re-validate a guard lock that is never renamed
     /// (`HEAD.lock` while a branch is updated) against an anchored `lstat`.
     pub(crate) fn held_id(&self) -> Result<crate::fsx::FileId, Error> {
-        crate::fsx::file_id(self.file.as_ref().ok_or(Error::Injected("lock reused"))?)
+        crate::fsx::file_id(
+            self.file
+                .as_ref()
+                .ok_or(Error::Injected("lock reused"))?
+                .file(),
+        )
     }
 
     fn still_ours(&self) -> bool {
@@ -349,7 +391,7 @@ impl Drop for LockFile<'_> {
         #[cfg(windows)]
         if let Location::Anchored { .. } = &self.location {
             if let Some(file) = self.file.take() {
-                let _ = crate::fsx::delete_lock(&file);
+                let _ = crate::fsx::delete_lock(file.file());
             }
             return;
         }
@@ -1133,7 +1175,9 @@ mod tests {
         let dir = scratch("lock-variants")?;
         let target = dir.join("HEAD");
         std::fs::write(dir.join("ours"), b"ours")?;
-        let ours = Identity::of_path(&dir.join("ours"))?;
+        // Keep its identity allocated while later entries occupy the same name.
+        let ours_file = File::open(dir.join("ours"))?;
+        let ours = Identity::of_file(&ours_file)?;
         std::fs::rename(dir.join("ours"), &target)?;
         assert_eq!(observe(&target, ours), None);
 
@@ -1193,6 +1237,7 @@ mod tests {
             );
             assert!(!observed.to_string().contains("not found"), "{observed}");
         }
+        drop(ours_file);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

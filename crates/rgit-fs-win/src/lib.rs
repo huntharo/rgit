@@ -12,6 +12,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::*;
@@ -31,14 +32,25 @@ const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 const MAX_LEAF: usize = 255;
 
-pub struct Directory(File);
+pub struct Directory {
+    file: File,
+    enumeration: Mutex<()>,
+}
+
+/// Source opened synchronously with DELETE access.
+pub struct RenameSource(File);
+
+impl RenameSource {
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Open {
     Metadata,
     Read,
     Create,
-    Lock,
     Append,
     Delete,
 }
@@ -95,12 +107,6 @@ impl Directory {
                 FILE_CREATE,
                 FILE_NON_DIRECTORY_FILE,
             ),
-            Open::Lock => (
-                FILE_GENERIC_WRITE | DELETE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                FILE_CREATE,
-                FILE_NON_DIRECTORY_FILE,
-            ),
             Open::Append => (
                 FILE_GENERIC_WRITE & !FILE_WRITE_DATA,
                 SHARE_ALL,
@@ -116,6 +122,22 @@ impl Directory {
             disposition,
             options,
         )
+    }
+
+    pub fn open_rename_source(&self, name: &OsStr) -> io::Result<RenameSource> {
+        self.open_entry(name, Open::Delete)
+            .map(|(file, _)| RenameSource(file))
+    }
+
+    pub fn create_lock(&self, name: &OsStr) -> io::Result<RenameSource> {
+        self.open_relative(
+            name,
+            FILE_GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE,
+        )
+        .map(|(file, _)| RenameSource(file))
     }
 
     fn open_relative(
@@ -135,7 +157,7 @@ impl Directory {
         };
         let attributes = OBJECT_ATTRIBUTES {
             Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-            RootDirectory: self.0.as_raw_handle(),
+            RootDirectory: self.file.as_raw_handle(),
             ObjectName: &mut name,
             Attributes: OBJ_CASE_INSENSITIVE,
             SecurityDescriptor: null_mut(),
@@ -171,30 +193,35 @@ impl Directory {
     }
 
     pub fn identity(&self) -> io::Result<(u64, u128)> {
-        file_id(&self.0)
+        file_id(&self.file)
     }
 
     /// Rename the open source itself, holding the destination directory.
-    /// The source must have been opened for DELETE (Lock or Delete).
-    pub fn rename(&self, source: &File, name: &OsStr, replace: bool) -> io::Result<()> {
-        let flags = FILE_RENAME_FLAG_POSIX_SEMANTICS
-            | if replace {
-                FILE_RENAME_FLAG_REPLACE_IF_EXISTS
-            } else {
-                0
-            };
+    pub fn rename(&self, source: &RenameSource, name: &OsStr, replace: bool) -> io::Result<()> {
+        let flags = if replace {
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+        } else {
+            0
+        };
         let (info, bytes) = NameInformation::new(self, name, flags)?;
         // SAFETY: The source and destination handles stay alive. The aligned
         // input has the SDK layout with the counted UTF-16 tail inline.
         let ok = unsafe {
             SetFileInformationByHandle(
-                source.as_raw_handle(),
+                source.0.as_raw_handle(),
                 FileRenameInfoEx,
                 (&raw const info).cast(),
                 bytes,
             )
         };
-        win_result(ok)
+        match win_result(ok) {
+            // Some Win32 implementations reject RootDirectory on this class.
+            // Issue that same operation to NT, with both handles still held.
+            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+                set_name(&source.0, &info, bytes, FileRenameInformationEx)
+            }
+            result => result,
+        }
     }
 
     /// Create a hard link without replacing an existing destination.
@@ -209,55 +236,34 @@ impl Directory {
         // The native information class is needed for hard links: Win32's
         // FILE_INFO_BY_HANDLE_CLASS has no link class. Zero flags means no replace.
         let (info, bytes) = NameInformation::new(self, name, 0)?;
-        let mut result = IO_STATUS_BLOCK::default();
-        // SAFETY: Both handles stay alive, the initialized input has the SDK
-        // layout and size, and the output is valid for the synchronous call.
-        let status = unsafe {
-            NtSetInformationFile(
-                source.as_raw_handle(),
-                &mut result,
-                (&raw const info).cast(),
-                bytes,
-                FileLinkInformationEx,
-            )
-        };
-        nt_result(status)
+        set_name(&source, &info, bytes, FileLinkInformationEx)
     }
 
     pub fn names(&self) -> io::Result<Vec<OsString>> {
-        // Use a fresh file object so two enumerations never share a cursor.
-        // SAFETY: The held Directory is valid for the call and the constants
-        // request a synchronous directory handle.
-        let handle = unsafe {
-            ReOpenFile(
-                self.0.as_raw_handle(),
-                FILE_LIST_DIRECTORY,
-                SHARE_ALL,
-                FILE_FLAG_BACKUP_SEMANTICS,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: ReOpenFile returned a new owned handle.
-        let directory = unsafe { OwnedHandle::from_raw_handle(handle) };
-
+        // The directory owns the enumeration cursor. Restart each scan and
+        // serialize scans on this handle so callers get independent results.
+        let _cursor = self
+            .enumeration
+            .lock()
+            .map_err(|_| io::Error::other("directory enumeration lock poisoned"))?;
         #[repr(align(8))]
         struct Buffer([u8; 16 * 1024]);
         let mut buffer = Buffer([0; 16 * 1024]);
         let mut names = Vec::new();
+        let mut class = FileFullDirectoryRestartInfo;
         loop {
             buffer.0.fill(0);
             // SAFETY: The handle is live and the output is writable, aligned,
             // and covers the declared size. Parsing below checks all offsets.
             let ok = unsafe {
                 GetFileInformationByHandleEx(
-                    directory.as_raw_handle(),
-                    FileFullDirectoryInfo,
+                    self.file.as_raw_handle(),
+                    class,
                     buffer.0.as_mut_ptr().cast(),
                     buffer.0.len() as u32,
                 )
             };
+            class = FileFullDirectoryInfo;
             match win_result(ok) {
                 Ok(()) => directory_names(&buffer.0, &mut names)?,
                 Err(error) if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) => {
@@ -269,9 +275,34 @@ impl Directory {
     }
 }
 
+fn set_name(
+    source: &File,
+    info: &NameInformation,
+    bytes: u32,
+    class: FILE_INFORMATION_CLASS,
+) -> io::Result<()> {
+    let mut result = IO_STATUS_BLOCK::default();
+    // SAFETY: Both handles stay alive. Callers only pass source handles from
+    // our synchronous NtCreateFile, with an aligned, SDK-layout input of the
+    // declared size. The output is writable for the call.
+    let status = unsafe {
+        NtSetInformationFile(
+            source.as_raw_handle(),
+            &mut result,
+            (info as *const NameInformation).cast(),
+            bytes,
+            class,
+        )
+    };
+    nt_result(status)
+}
+
 fn directory(file: File) -> io::Result<Directory> {
     if kind(&file)? == Kind::Directory {
-        Ok(Directory(file))
+        Ok(Directory {
+            file,
+            enumeration: Mutex::new(()),
+        })
     } else {
         Err(io::Error::new(
             io::ErrorKind::NotADirectory,
@@ -423,12 +454,16 @@ struct NameInformation {
 const _: () = {
     assert!(offset_of!(NameInformation, root) == offset_of!(FILE_RENAME_INFO, RootDirectory));
     assert!(offset_of!(NameInformation, root) == offset_of!(FILE_LINK_INFORMATION, RootDirectory));
+    assert!(
+        offset_of!(NameInformation, root) == offset_of!(FILE_RENAME_INFORMATION, RootDirectory)
+    );
     assert!(offset_of!(NameInformation, bytes) == offset_of!(FILE_RENAME_INFO, FileNameLength));
     assert!(
         offset_of!(NameInformation, bytes) == offset_of!(FILE_LINK_INFORMATION, FileNameLength)
     );
     assert!(offset_of!(NameInformation, name) == offset_of!(FILE_RENAME_INFO, FileName));
     assert!(offset_of!(NameInformation, name) == offset_of!(FILE_LINK_INFORMATION, FileName));
+    assert!(offset_of!(NameInformation, name) == offset_of!(FILE_RENAME_INFORMATION, FileName));
 };
 
 impl NameInformation {
@@ -436,7 +471,7 @@ impl NameInformation {
         let leaf = leaf(name)?;
         let mut info = Self {
             flags,
-            root: directory.0.as_raw_handle(),
+            root: directory.file.as_raw_handle(),
             bytes: (leaf.len() * size_of::<u16>()) as u32,
             name: [0; MAX_LEAF + 1],
         };

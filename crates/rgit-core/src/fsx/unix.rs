@@ -166,6 +166,10 @@ impl Dir {
                 match open_beneath(self.fd.as_fd(), &name, DIRECTORY, Mode::empty()) {
                     Ok(fd) => return Ok(Some(fd)),
                     Err(Errno::NOSYS) => {}
+                    // The component walk classifies a symlink in a directory
+                    // position as ENOTDIR. Keep that classification for callers
+                    // such as reflog preflight that distinguish it from other I/O.
+                    Err(Errno::LOOP) => return Err(io(Errno::NOTDIR)),
                     Err(error) => return Err(io(error)),
                 }
             }

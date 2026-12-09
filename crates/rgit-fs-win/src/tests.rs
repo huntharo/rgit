@@ -18,6 +18,7 @@ fn relative_operations_preserve_identity_and_no_replace() -> io::Result<()> {
     let root = Directory::open_root(temp.path())?;
     root.create_dir(OsStr::new("sub"))?;
     let dest = root.open_dir(OsStr::new("sub"))?;
+    assert!(dest.names()?.is_empty());
     let source_name = OsStr::new("source");
     let target_name = OsStr::new("target");
     let (mut source, created) = root.open_entry(source_name, Open::Create)?;
@@ -39,8 +40,8 @@ fn relative_operations_preserve_identity_and_no_replace() -> io::Result<()> {
         Some(io::ErrorKind::AlreadyExists),
     );
 
-    let (lock, _) = root.open_entry(OsStr::new("target.lock"), Open::Lock)?;
-    let our_id = file_id(&lock)?;
+    let lock = root.create_lock(OsStr::new("target.lock"))?;
+    let our_id = file_id(lock.file())?;
     assert_ne!(our_id, id);
     assert_eq!(
         dest.rename(&lock, target_name, false)
@@ -54,12 +55,12 @@ fn relative_operations_preserve_identity_and_no_replace() -> io::Result<()> {
     assert_eq!(file_id(&target)?, id);
     assert_eq!(dest.names()?, [OsStr::new("target")]);
     assert_eq!(dest.names()?, [OsStr::new("target")]);
-    delete(&lock)?;
+    delete(lock.file())?;
     drop(lock);
     drop(published);
     assert!(dest.names()?.is_empty());
 
-    let (source, _) = root.open_entry(source_name, Open::Delete)?;
+    let source = root.open_rename_source(source_name)?;
     dest.rename(&source, target_name, false)?;
     assert_eq!(dest.names()?, [OsStr::new("target")]);
     Ok(())
