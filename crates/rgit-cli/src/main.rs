@@ -46,6 +46,7 @@ struct Cli {
     command: Command,
 }
 
+// Keep clap's generated builder frames bounded as subcommands are added.
 #[derive(Subcommand)]
 enum Command {
     /// Merge two commit trees without touching the index or worktree.
@@ -66,214 +67,66 @@ enum Command {
     DiffFiles(Box<tree_plumbing_cli::DiffFilesArgs>),
     /// Validate and optionally normalize a reference name.
     CheckRefFormat(Box<tree_plumbing_cli::CheckRefFormatArgs>),
-    /// List references advertised by a repository.
-    LsRemote {
-        #[arg(default_value = "origin")]
-        remote: OsString,
-    },
-    /// Clone into a new directory.
-    Clone(CloneArgs),
-    /// Fetch branches and tags without updating the worktree.
-    Fetch(FetchArgs),
-    /// Fetch a remote branch, then integrate it with an explicit policy.
-    #[command(group(ArgGroup::new("pull_policy").required(true).args(["ff_only", "no_rebase", "rebase"])))]
-    Pull {
-        #[arg(long)]
-        ff_only: bool,
-        #[arg(long)]
-        no_rebase: bool,
-        #[arg(long)]
-        rebase: bool,
-        remote: Option<OsString>,
-        #[arg(requires = "remote")]
-        branch: Option<OsString>,
-    },
-    /// Integrate one commit or resume a stopped merge.
-    #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort"])))]
-    #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff"])))]
-    Merge {
-        #[arg(long, requires = "target")]
-        ff_only: bool,
-        #[arg(long, requires = "target")]
-        no_ff: bool,
-        #[arg(short = 'm', long = "message", conflicts_with = "abort")]
-        messages: Vec<OsString>,
-        #[arg(long = "continue")]
-        resume: bool,
-        #[arg(long)]
-        abort: bool,
-        target: Option<OsString>,
-    },
-    /// Apply commits in the order given.
-    CherryPick(ReplayArgs),
-    /// Reverse commits in the order given.
-    Revert(ReplayArgs),
-    /// Replay a linear range of commits onto another base.
-    Rebase(Box<RebaseArgs>),
-    /// Push branch or tag updates.
-    Push(PushArgs),
-    /// Create an empty repository (experimental; never reinitializes).
-    Init {
-        #[arg(short = 'q', long)]
-        quiet: bool,
-        #[arg(long)]
-        bare: bool,
-        #[arg(short = 'b', long, value_name = "NAME")]
-        initial_branch: Option<OsString>,
-        #[arg(long, value_name = "FORMAT", default_value = "sha1")]
-        object_format: String,
-        #[arg(long, value_enum, default_value = "files")]
-        ref_format: RefFormatArg,
-        /// Distinct id: `directory` is the global `-C` argument.
-        #[arg(value_name = "DIRECTORY")]
-        target: Option<PathBuf>,
-    },
-    /// Manage the reference store.
-    Refs {
-        #[command(subcommand)]
-        action: RefsCommand,
-    },
-    /// Stage literal paths or directories (experimental; no pathspec magic).
-    Add {
-        #[arg(required = true, allow_hyphen_values = false)]
-        paths: Vec<OsString>,
-    },
-    /// Record the index as a new commit on HEAD (experimental; no hooks).
-    Commit(Box<CommitArgs>),
+    #[command(flatten)]
+    Workflow(WorkflowCommand),
     #[command(flatten)]
     History(history_cli::HistoryCommand),
-    /// Display a commit, tag, tree or blob.
-    Show(daily::Show),
-    /// List, create or delete tags.
-    Tag(daily::Tag),
-    /// Restore selected paths in the index or worktree.
-    Restore(daily::Restore),
-    /// Remove tracked paths.
-    Rm(daily::Rm),
-    /// Move a tracked file or directory.
-    Mv(daily::Mv),
-    /// Save or restore staged and working changes.
-    Stash(daily::Stash),
-    /// Manage repository remotes.
-    Remote(daily::Remote),
-    /// Read or edit repository-local configuration.
-    Config(daily::Config),
+    #[command(flatten)]
+    Daily(daily::DailyCommand),
     /// List, create, delete or rename a local branch.
-    #[command(group(ArgGroup::new("branch_action").args(["delete", "force_delete", "move_branch"])))]
-    Branch {
-        #[arg(short = 'd', long)]
-        delete: bool,
-        #[arg(short = 'D')]
-        force_delete: bool,
-        #[arg(short = 'm', long = "move")]
-        move_branch: bool,
-        name: Option<OsString>,
-        start: Option<OsString>,
-    },
+    Branch(Box<BranchArgs>),
     /// Switch branches or check out a commit.
-    Switch {
-        #[arg(short = 'c', long, conflicts_with = "detach")]
-        create: Option<OsString>,
-        #[arg(long)]
-        detach: bool,
-        target: Option<OsString>,
-    },
+    Switch(Box<SwitchArgs>),
     /// Reset HEAD, optionally replacing the index and working files.
-    #[command(group(ArgGroup::new("reset_mode").args(["soft", "mixed", "hard"])))]
-    Reset {
-        #[arg(long)]
-        soft: bool,
-        #[arg(long)]
-        mixed: bool,
-        #[arg(long)]
-        hard: bool,
-        #[arg(default_value = "HEAD")]
-        revision: OsString,
-    },
+    Reset(Box<ResetArgs>),
     /// Add, list or remove linked worktrees.
     Worktree {
         #[command(subcommand)]
         command: WorktreeCommand,
     },
     /// Resolve one revision or inspect repository paths.
-    Repack(maintenance::Repack),
+    Repack(Box<maintenance::Repack>),
     Gc,
     CommitGraph {
         #[command(subcommand)]
         action: maintenance::CommitGraph,
     },
-    Fsck(maintenance::Fsck),
-    Clean(maintenance::Clean),
-    /// Resolve revisions and report repository paths and formats.
-    RevParse(query_cli::OrderedArgs),
-    /// Describe a commit using the nearest reachable tag.
-    Describe(query_cli::Describe),
-    /// Read, set or delete a symbolic reference.
-    SymbolicRef(query_cli::SymbolicRef),
-    /// Diagnose ignore rules for paths.
-    CheckIgnore(query_cli::CheckIgnore),
-    /// Diagnose attributes for paths.
-    CheckAttr(query_cli::OrderedArgs),
-    /// Inspect indexed submodules.
-    Submodule {
-        #[command(subcommand)]
-        action: query_cli::Submodule,
-    },
+    Fsck(Box<maintenance::Fsck>),
+    Clean(Box<maintenance::Clean>),
+    #[command(flatten)]
+    Metadata(query_cli::MetadataCommand),
     /// Manage the sparse worktree projection.
     SparseCheckout {
         #[command(subcommand)]
         action: sparse_cli::SparseCheckout,
     },
-    /// Read object metadata and contents.
-    CatFile(plumbing_cli::CatFile),
-    HashObject(plumbing_cli::HashObject),
-    #[command(name = "mktree")]
-    MkTree(plumbing_cli::MkTree),
-    CommitTree(plumbing_cli::CommitTree),
-    UpdateRef(plumbing_cli::UpdateRef),
-    ForEachRef(plumbing_cli::ForEachRef),
-    Grep(plumbing_cli::Grep),
-    Notes(plumbing_cli::Notes),
-    Apply(patch_cli::Apply),
-    FormatPatch(patch_cli::FormatPatch),
-    Am(patch_cli::Am),
+    #[command(flatten)]
+    Object(plumbing_cli::ObjectCommand),
+    Apply(Box<patch_cli::Apply>),
+    FormatPatch(Box<patch_cli::FormatPatch>),
+    Am(Box<patch_cli::Am>),
     /// List references and their object IDs, without peeling tags.
     ShowRef,
     /// Inspect staged and unstaged changes without refreshing the index.
-    Status {
-        #[arg(long, num_args = 0..=1, default_missing_value = "v1", require_equals = true)]
-        porcelain: Option<String>,
-        #[arg(short = 's', long)]
-        short: bool,
-        #[arg(short = 'b', long)]
-        branch: bool,
-        #[arg(long)]
-        ignored: bool,
-        #[arg(short = 'z')]
-        nul: bool,
-        #[arg(long)]
-        no_renames: bool,
-        #[arg(short = 'u', long, default_value = "normal", num_args = 0..=1, default_missing_value = "all")]
-        untracked_files: String,
-    },
+    Status(Box<StatusArgs>),
     /// Trace lines to the commits that introduced them.
-    Blame(investigation::BlameArgs),
+    Blame(Box<investigation::BlameArgs>),
     /// Search history for the first bad commit.
     Bisect {
         #[command(subcommand)]
         command: investigation::BisectCommand,
     },
     /// Show a reference's updates, newest first.
-    Reflog(investigation::ReflogArgs),
+    Reflog(Box<investigation::ReflogArgs>),
     /// Summarize commits by author.
-    Shortlog(investigation::ShortlogArgs),
+    Shortlog(Box<investigation::ShortlogArgs>),
     /// Exchange native Git bundles.
     Bundle {
         #[command(subcommand)]
         command: investigation::BundleCommand,
     },
     /// Export a committed tree as tar or gzip-compressed tar.
-    Archive(investigation::ArchiveArgs),
+    Archive(Box<investigation::ArchiveArgs>),
     /// Show staged or unstaged changes, without invoking external diff drivers.
     Diff(Box<DiffArgs>),
     /// List index paths and optionally their object IDs, modes and stages.
@@ -308,7 +161,147 @@ enum Command {
     RevList(Box<history_cli::RevList>),
 }
 
-// Build these options in a separate frame to fit the Windows CLI stack.
+#[derive(Subcommand)]
+enum WorkflowCommand {
+    /// List references advertised by a repository.
+    LsRemote {
+        #[arg(default_value = "origin")]
+        remote: OsString,
+    },
+    /// Clone into a new directory.
+    Clone(Box<CloneArgs>),
+    /// Fetch branches and tags without updating the worktree.
+    Fetch(Box<FetchArgs>),
+    /// Fetch a remote branch, then integrate it with an explicit policy.
+    Pull(Box<PullArgs>),
+    /// Integrate one commit or resume a stopped merge.
+    Merge(Box<MergeArgs>),
+    /// Apply commits in the order given.
+    CherryPick(Box<ReplayArgs>),
+    /// Reverse commits in the order given.
+    Revert(Box<ReplayArgs>),
+    /// Replay a linear range of commits onto another base.
+    Rebase(Box<RebaseArgs>),
+    /// Push branch or tag updates.
+    Push(Box<PushArgs>),
+    /// Create an empty repository (experimental; never reinitializes).
+    Init(Box<InitArgs>),
+    /// Manage the reference store.
+    Refs {
+        #[command(subcommand)]
+        action: RefsCommand,
+    },
+    /// Stage literal paths or directories (experimental; no pathspec magic).
+    Add {
+        #[arg(required = true, allow_hyphen_values = false)]
+        paths: Vec<OsString>,
+    },
+    /// Record the index as a new commit on HEAD (experimental; no hooks).
+    Commit(Box<CommitArgs>),
+}
+
+// Keep argument construction out of the top-level parser frame.
+#[derive(Args)]
+#[command(group(ArgGroup::new("pull_policy").required(true).args(["ff_only", "no_rebase", "rebase"])))]
+struct PullArgs {
+    #[arg(long)]
+    ff_only: bool,
+    #[arg(long)]
+    no_rebase: bool,
+    #[arg(long)]
+    rebase: bool,
+    remote: Option<OsString>,
+    #[arg(requires = "remote")]
+    branch: Option<OsString>,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort"])))]
+#[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff"])))]
+struct MergeArgs {
+    #[arg(long, requires = "target")]
+    ff_only: bool,
+    #[arg(long, requires = "target")]
+    no_ff: bool,
+    #[arg(short = 'm', long = "message", conflicts_with = "abort")]
+    messages: Vec<OsString>,
+    #[arg(long = "continue")]
+    resume: bool,
+    #[arg(long)]
+    abort: bool,
+    target: Option<OsString>,
+}
+
+#[derive(Args)]
+struct InitArgs {
+    #[arg(short = 'q', long)]
+    quiet: bool,
+    #[arg(long)]
+    bare: bool,
+    #[arg(short = 'b', long, value_name = "NAME")]
+    initial_branch: Option<OsString>,
+    #[arg(long, value_name = "FORMAT", default_value = "sha1")]
+    object_format: String,
+    #[arg(long, value_enum, default_value = "files")]
+    ref_format: RefFormatArg,
+    /// Distinct id: `directory` is the global `-C` argument.
+    #[arg(value_name = "DIRECTORY")]
+    target: Option<PathBuf>,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("branch_action").args(["delete", "force_delete", "move_branch"])))]
+struct BranchArgs {
+    #[arg(short = 'd', long)]
+    delete: bool,
+    #[arg(short = 'D')]
+    force_delete: bool,
+    #[arg(short = 'm', long = "move")]
+    move_branch: bool,
+    name: Option<OsString>,
+    start: Option<OsString>,
+}
+
+#[derive(Args)]
+struct SwitchArgs {
+    #[arg(short = 'c', long, conflicts_with = "detach")]
+    create: Option<OsString>,
+    #[arg(long)]
+    detach: bool,
+    target: Option<OsString>,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("reset_mode").args(["soft", "mixed", "hard"])))]
+struct ResetArgs {
+    #[arg(long)]
+    soft: bool,
+    #[arg(long)]
+    mixed: bool,
+    #[arg(long)]
+    hard: bool,
+    #[arg(default_value = "HEAD")]
+    revision: OsString,
+}
+
+#[derive(Args)]
+struct StatusArgs {
+    #[arg(long, num_args = 0..=1, default_missing_value = "v1", require_equals = true)]
+    porcelain: Option<String>,
+    #[arg(short = 's', long)]
+    short: bool,
+    #[arg(short = 'b', long)]
+    branch: bool,
+    #[arg(long)]
+    ignored: bool,
+    #[arg(short = 'z')]
+    nul: bool,
+    #[arg(long)]
+    no_renames: bool,
+    #[arg(short = 'u', long, default_value = "normal", num_args = 0..=1, default_missing_value = "all")]
+    untracked_files: String,
+}
+
 #[derive(Args)]
 #[group(skip)]
 struct DiffArgs {
@@ -340,7 +333,6 @@ struct DiffArgs {
     paths: Vec<OsString>,
 }
 
-// Keep argument construction out of the top-level parser frame.
 #[derive(Args)]
 struct CommitArgs {
     #[arg(long, conflicts_with_all = ["squash", "amend"])]
@@ -562,15 +554,15 @@ fn main() -> ExitCode {
 fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<u8> {
     // Canonicalize the explicit start directory, never process-global cwd.
     let directory = dunce::canonicalize(&cli.directory)?;
-    if let Command::Init {
-        quiet,
-        bare,
-        initial_branch,
-        object_format,
-        ref_format,
-        target,
-    } = &cli.command
-    {
+    if let Command::Workflow(WorkflowCommand::Init(args)) = &cli.command {
+        let InitArgs {
+            quiet,
+            bare,
+            initial_branch,
+            object_format,
+            ref_format,
+            target,
+        } = args.as_ref();
         let mut options = InitOptions {
             bare: *bare,
             object_format: match object_format.as_str() {
@@ -635,15 +627,20 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         return Ok(code);
     }
     let repo = match cli.command {
-        Command::Diff(_) | Command::Status { .. } | Command::ShowRef | Command::Refs { .. } => {
+        Command::Diff(_)
+        | Command::Status(_)
+        | Command::ShowRef
+        | Command::Workflow(WorkflowCommand::Refs { .. }) => {
             Repository::discover_history(&directory)?
         }
-        Command::Merge { .. }
-        | Command::CherryPick(_)
-        | Command::Revert(_)
-        | Command::Rebase(_)
-        | Command::Add { .. }
-        | Command::Commit(_) => Repository::discover_integration(&directory)?,
+        Command::Workflow(WorkflowCommand::Merge(_))
+        | Command::Workflow(WorkflowCommand::CherryPick(_))
+        | Command::Workflow(WorkflowCommand::Revert(_))
+        | Command::Workflow(WorkflowCommand::Rebase(_))
+        | Command::Workflow(WorkflowCommand::Add { .. })
+        | Command::Workflow(WorkflowCommand::Commit(_)) => {
+            Repository::discover_integration(&directory)?
+        }
         _ if maintenance::supported(&cli.command) => rgit_core::maintenance::discover(&directory)?,
         _ => Repository::discover(&directory)?,
     };
@@ -669,47 +666,34 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         | Command::Shortlog(_)
         | Command::Bundle { .. }
         | Command::Archive(_) => unreachable!("investigation command was handled above"),
-        Command::CatFile(_)
-        | Command::HashObject(_)
-        | Command::MkTree(_)
-        | Command::CommitTree(_)
-        | Command::UpdateRef(_)
-        | Command::ForEachRef(_)
-        | Command::Grep(_)
-        | Command::Notes(_) => unreachable!("plumbing command was handled above"),
+        Command::Object(_) => unreachable!("plumbing command was handled above"),
 
         Command::Repack(_)
         | Command::Gc
         | Command::CommitGraph { .. }
         | Command::Fsck(_)
         | Command::Clean(_) => unreachable!("maintenance was handled above"),
-        Command::Init { .. }
-        | Command::LsRemote { .. }
-        | Command::Clone(_)
-        | Command::Fetch(_)
-        | Command::Pull { .. }
-        | Command::Push(_)
-        | Command::Branch { .. }
-        | Command::Switch { .. }
-        | Command::Reset { .. }
+        Command::Workflow(WorkflowCommand::Init(_))
+        | Command::Workflow(WorkflowCommand::LsRemote { .. })
+        | Command::Workflow(WorkflowCommand::Clone(_))
+        | Command::Workflow(WorkflowCommand::Fetch(_))
+        | Command::Workflow(WorkflowCommand::Pull(_))
+        | Command::Workflow(WorkflowCommand::Push(_))
+        | Command::Branch(_)
+        | Command::Switch(_)
+        | Command::Reset(_)
         | Command::Worktree { .. }
         | Command::History(_)
-        | Command::Show(_)
-        | Command::Tag(_)
-        | Command::Restore(_)
-        | Command::Rm(_)
-        | Command::Mv(_)
-        | Command::Stash(_)
-        | Command::Remote(_)
-        | Command::Config(_) => unreachable!("handled before discovery"),
-        Command::Merge {
-            ff_only,
-            no_ff,
-            messages,
-            resume,
-            abort,
-            target,
-        } => {
+        | Command::Daily(_) => unreachable!("handled before discovery"),
+        Command::Workflow(WorkflowCommand::Merge(args)) => {
+            let MergeArgs {
+                ff_only,
+                no_ff,
+                messages,
+                resume,
+                abort,
+                target,
+            } = *args;
             let request = integration_request(&repo, &messages)?;
             let result = if let Some(target) = target {
                 let policy = if ff_only {
@@ -736,13 +720,13 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             };
             return print_history(out, result);
         }
-        Command::CherryPick(args) => {
-            return run_replay(out, &repo, HistoryKind::CherryPick, args);
+        Command::Workflow(WorkflowCommand::CherryPick(args)) => {
+            return run_replay(out, &repo, HistoryKind::CherryPick, *args);
         }
-        Command::Revert(args) => {
-            return run_replay(out, &repo, HistoryKind::Revert, args);
+        Command::Workflow(WorkflowCommand::Revert(args)) => {
+            return run_replay(out, &repo, HistoryKind::Revert, *args);
         }
-        Command::Rebase(args) => {
+        Command::Workflow(WorkflowCommand::Rebase(args)) => {
             let RebaseArgs {
                 recovery,
                 onto,
@@ -766,7 +750,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             };
             return print_history(out, result);
         }
-        Command::Add { paths } => {
+        Command::Workflow(WorkflowCommand::Add { paths }) => {
             let prefix = worktree_prefix(&repo, &directory)?;
             let paths = paths
                 .iter()
@@ -801,7 +785,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             let paths = literal;
             repo.add(&paths)?;
         }
-        Command::Commit(args) => {
+        Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {
                 fixup,
                 squash,
@@ -876,14 +860,9 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
                 out.write_all(b"\n")?;
             }
         }
-        Command::RevParse(_)
-        | Command::RevList(_)
-        | Command::Describe(_)
-        | Command::SymbolicRef(_)
-        | Command::CheckIgnore(_)
-        | Command::CheckAttr(_)
-        | Command::Submodule { .. }
-        | Command::SparseCheckout { .. } => unreachable!("query command was handled above"),
+        Command::Metadata(_) | Command::RevList(_) | Command::SparseCheckout { .. } => {
+            unreachable!("query command was handled above")
+        }
         Command::ShowRef => {
             let references = repo.references()?;
             if references.is_empty() {
@@ -895,24 +874,25 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
                 writeln!(out)?;
             }
         }
-        Command::Refs {
+        Command::Workflow(WorkflowCommand::Refs {
             action:
                 RefsCommand::Migrate {
                     ref_format,
                     dry_run,
                 },
-        } => {
+        }) => {
             repo.migrate_refs(ref_format.into(), dry_run)?;
         }
-        Command::Status {
-            porcelain,
-            short: _,
-            nul,
-            no_renames,
-            untracked_files,
-            branch,
-            ignored,
-        } => {
+        Command::Status(args) => {
+            let StatusArgs {
+                porcelain,
+                short: _,
+                nul,
+                no_renames,
+                untracked_files,
+                branch,
+                ignored,
+            } = *args;
             let version_two = match porcelain.as_deref() {
                 Some("v2" | "2") => true,
                 Some("v1" | "1") | None => false,
@@ -1120,13 +1100,14 @@ fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Resul
         value.as_deref().map(os_bytes).transpose()
     }
     match command {
-        Command::Branch {
-            delete,
-            force_delete,
-            move_branch,
-            name,
-            start,
-        } => {
+        Command::Branch(args) => {
+            let BranchArgs {
+                delete,
+                force_delete,
+                move_branch,
+                name,
+                start,
+            } = args.as_ref();
             let repo = LocalRepository::discover(directory)?;
             let name = bytes(name)?;
             let start = bytes(start)?;
@@ -1151,11 +1132,12 @@ fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Resul
                 }
             }
         }
-        Command::Switch {
-            create,
-            detach,
-            target,
-        } => {
+        Command::Switch(args) => {
+            let SwitchArgs {
+                create,
+                detach,
+                target,
+            } = args.as_ref();
             let repo = LocalRepository::discover(directory)?;
             let target = bytes(target)?.map(AsRef::as_ref);
             let request = if let Some(branch) = bytes(create)? {
@@ -1170,12 +1152,13 @@ fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Resul
             };
             repo.switch(request)?;
         }
-        Command::Reset {
-            soft,
-            hard,
-            revision,
-            ..
-        } => {
+        Command::Reset(args) => {
+            let ResetArgs {
+                soft,
+                hard,
+                revision,
+                ..
+            } = args.as_ref();
             let repo = LocalRepository::discover(directory)?;
             let mode = if *soft {
                 ResetMode::Soft
@@ -1641,7 +1624,7 @@ fn os_bytes(value: &std::ffi::OsStr) -> Result<&BStr> {
 
 fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<Option<u8>> {
     let code = match command {
-        Command::LsRemote { remote } => {
+        Command::Workflow(WorkflowCommand::LsRemote { remote }) => {
             let repo = match transport::TransportRepository::discover(dir) {
                 Ok(repo) => Some(repo),
                 Err(transport::Error::Store(error))
@@ -1667,15 +1650,16 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             }
             0
         }
-        Command::Clone(CloneArgs {
-            remote,
-            target,
-            bare,
-            no_checkout,
-            depth,
-            single_branch,
-            branch,
-        }) => {
+        Command::Workflow(WorkflowCommand::Clone(args)) => {
+            let CloneArgs {
+                remote,
+                target,
+                bare,
+                no_checkout,
+                depth,
+                single_branch,
+                branch,
+            } = args.as_ref();
             let raw = os_bytes(remote)?;
             let target = dir.join(match target {
                 Some(path) => path.clone(),
@@ -1699,13 +1683,14 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             )?;
             0
         }
-        Command::Fetch(FetchArgs {
-            remote,
-            prune,
-            tags,
-            depth,
-            unshallow,
-        }) => {
+        Command::Workflow(WorkflowCommand::Fetch(args)) => {
+            let FetchArgs {
+                remote,
+                prune,
+                tags,
+                depth,
+                unshallow,
+            } = args.as_ref();
             let repo = transport::TransportRepository::discover(dir)?;
             let result = transport::fetch_with(
                 &repo,
@@ -1721,7 +1706,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             print_fetch(out, result)?;
             0
         }
-        Command::Remote(args) => match &args.command {
+        Command::Daily(daily::DailyCommand::Remote(args)) => match &args.command {
             Some(daily::RemoteCommand::Prune { name }) => {
                 let repo = transport::TransportRepository::discover(dir)?;
                 let names = transport::prune(&repo, os_bytes(name)?, &transport_options(dir)?)?;
@@ -1759,13 +1744,14 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             }
             _ => return Ok(None),
         },
-        Command::Pull {
-            ff_only,
-            rebase,
-            remote,
-            branch,
-            ..
-        } => {
+        Command::Workflow(WorkflowCommand::Pull(args)) => {
+            let PullArgs {
+                ff_only,
+                rebase,
+                remote,
+                branch,
+                ..
+            } = args.as_ref();
             let request = integration_request(&Repository::discover_integration(dir)?, &[])?;
             let repo = transport::TransportRepository::discover(dir)?;
             let policy = if *ff_only {
@@ -1793,14 +1779,15 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             )?;
             return print_history(out, result).map(Some);
         }
-        Command::Push(PushArgs {
-            remote,
-            refspecs,
-            force,
-            force_with_lease,
-            delete,
-            tags,
-        }) => {
+        Command::Workflow(WorkflowCommand::Push(args)) => {
+            let PushArgs {
+                remote,
+                refspecs,
+                force,
+                force_with_lease,
+                delete,
+                tags,
+            } = args.as_ref();
             let repo = transport::TransportRepository::discover(dir)?;
             if *delete && (remote.is_none() || refspecs.is_empty()) {
                 return Err("push --delete requires a remote and at least one ref".into());
@@ -1971,59 +1958,72 @@ mod tests {
 
     #[test]
     fn transport_and_plumbing_arguments_parse_on_a_one_mebibyte_stack() -> io::Result<()> {
-        let worker = std::thread::Builder::new()
-            .stack_size(1024 * 1024)
-            .spawn(|| {
-                let clone = Cli::try_parse_from(["rgit", "clone", "--depth=2", "./source"]);
-                assert!(matches!(
-                    clone.map(|cli| cli.command),
-                    Ok(Command::Clone(_))
-                ));
-                let fetch = Cli::try_parse_from(["rgit", "fetch", "--prune"]);
-                assert!(matches!(
-                    fetch.map(|cli| cli.command),
-                    Ok(Command::Fetch(_))
-                ));
-                let push = Cli::try_parse_from(["rgit", "push", "--force-with-lease", "origin"]);
-                assert!(matches!(push.map(|cli| cli.command), Ok(Command::Push(_))));
-                for args in [
-                    &["rgit", "log", "--grep=topic", "--follow", "--", "path"][..],
-                    &["rgit", "rev-list", "--author=Name", "--all"],
-                    &["rgit", "patch-id", "--stable"],
-                    &["rgit", "patch-id", "--verbatim"],
-                    &[
-                        "rgit",
-                        "log",
-                        "--all-match",
-                        "--grep=a",
-                        "--grep=b",
-                        "-Sx",
-                        "--pickaxe-all",
-                    ],
-                    &["rgit", "cherry", "-v", "main"],
-                    &["rgit", "commit", "--fixup=HEAD"],
-                    &["rgit", "rebase", "--autosquash", "base"],
-                    &["rgit", "merge-tree", "--write-tree", "left", "right"][..],
-                    &["rgit", "range-diff", "old...new"],
-                    &["rgit", "write-tree", "--missing-ok"],
-                    &["rgit", "read-tree", "-m", "-u", "base", "next"],
-                    &["rgit", "update-index", "--add", "--chmod=+x", "path"],
-                    &["rgit", "update-index", "-z", "--index-info"],
-                    &["rgit", "update-index", "--refresh"],
-                    &["rgit", "diff-tree", "-r", "--stdin"],
-                    &["rgit", "diff-tree", "--numstat", "--exit-code", "HEAD"],
-                    &["rgit", "diff-index", "--cached", "HEAD"],
-                    &["rgit", "diff-files", "--quiet"],
-                    &[
-                        "rgit",
-                        "check-ref-format",
-                        "--normalize",
-                        "refs/heads/topic",
-                    ],
-                ] {
-                    assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
-                }
-            })?;
+        check_parser_stack(1024 * 1024)
+    }
+
+    #[test]
+    fn transport_and_plumbing_arguments_parse_on_a_half_mebibyte_stack() -> io::Result<()> {
+        check_parser_stack(512 * 1024)
+    }
+
+    fn check_parser_stack(bytes: usize) -> io::Result<()> {
+        let worker = std::thread::Builder::new().stack_size(bytes).spawn(|| {
+            let clone = Cli::try_parse_from(["rgit", "clone", "--depth=2", "./source"]);
+            assert!(matches!(
+                clone.map(|cli| cli.command),
+                Ok(Command::Workflow(WorkflowCommand::Clone(_)))
+            ));
+            let fetch = Cli::try_parse_from(["rgit", "fetch", "--prune"]);
+            assert!(matches!(
+                fetch.map(|cli| cli.command),
+                Ok(Command::Workflow(WorkflowCommand::Fetch(_)))
+            ));
+            let push = Cli::try_parse_from(["rgit", "push", "--force-with-lease", "origin"]);
+            assert!(matches!(
+                push.map(|cli| cli.command),
+                Ok(Command::Workflow(WorkflowCommand::Push(_)))
+            ));
+            for args in [
+                &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "diff", "--cached", "--name-status", "--", "path"],
+                &["rgit", "rev-parse", "--path-format=relative", "--git-dir"],
+                &["rgit", "log", "--grep=topic", "--follow", "--", "path"][..],
+                &["rgit", "rev-list", "--author=Name", "--all"],
+                &["rgit", "patch-id", "--stable"],
+                &["rgit", "patch-id", "--verbatim"],
+                &[
+                    "rgit",
+                    "log",
+                    "--all-match",
+                    "--grep=a",
+                    "--grep=b",
+                    "-Sx",
+                    "--pickaxe-all",
+                ],
+                &["rgit", "cherry", "-v", "main"],
+                &["rgit", "commit", "--fixup=HEAD"],
+                &["rgit", "rebase", "--autosquash", "base"],
+                &["rgit", "merge-tree", "--write-tree", "left", "right"][..],
+                &["rgit", "range-diff", "old...new"],
+                &["rgit", "write-tree", "--missing-ok"],
+                &["rgit", "read-tree", "-m", "-u", "base", "next"],
+                &["rgit", "update-index", "--add", "--chmod=+x", "path"],
+                &["rgit", "update-index", "-z", "--index-info"],
+                &["rgit", "update-index", "--refresh"],
+                &["rgit", "diff-tree", "-r", "--stdin"],
+                &["rgit", "diff-tree", "--numstat", "--exit-code", "HEAD"],
+                &["rgit", "diff-index", "--cached", "HEAD"],
+                &["rgit", "diff-files", "--quiet"],
+                &[
+                    "rgit",
+                    "check-ref-format",
+                    "--normalize",
+                    "refs/heads/topic",
+                ],
+            ] {
+                assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+            }
+        })?;
         assert!(worker.join().is_ok());
         Ok(())
     }

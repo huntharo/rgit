@@ -16,6 +16,7 @@ const PACK_INDEX_LIMIT: usize = 32 * 1024 * 1024;
 const INDEX_BUDGET: usize = 64 * 1024 * 1024;
 const DELTA_BUDGET: usize = 64 * 1024 * 1024;
 const PACK_LIMIT: usize = 96;
+const PACK_CATALOG_RELOADS: usize = 2;
 const DELTA_LIMIT: usize = 512;
 const PEEL_LIMIT: usize = 64;
 
@@ -87,15 +88,36 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn read_packed(&mut self, oid: Oid) -> Result<Object, Error> {
+        self.with_catalog(|db, catalog| {
+            let catalog = catalog.ok_or(Error::MissingObject(oid))?;
+            let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
+            Self::resolve_entry(db, catalog, slot, entry)
+        })
+    }
+
+    fn with_catalog<T>(
+        &mut self,
+        mut read: impl FnMut(&ObjectDatabase, Option<&mut Catalog>) -> Result<T, CatalogError>,
+    ) -> Result<T, Error> {
         let db = self.db.borrow();
-        if self.catalog.is_none() {
-            self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
+        let mut reloads = PACK_CATALOG_RELOADS;
+        loop {
+            if self.catalog.is_none() {
+                self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
+            }
+            let result = read(db, self.catalog.as_mut().and_then(Option::as_mut));
+            if matches!(result, Err(CatalogError::Unavailable(_))) {
+                // Repack can retire a discovered file before its lazy open.
+                // Restart the whole lookup so indexes, MIDX offsets, and
+                // delta slots are all from the same refreshed catalog.
+                self.catalog = None;
+                if reloads > 0 {
+                    reloads -= 1;
+                    continue;
+                }
+            }
+            return result.map_err(Error::from);
         }
-        let Some(Some(catalog)) = &mut self.catalog else {
-            return Err(Error::MissingObject(oid));
-        };
-        let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
-        Self::resolve_entry(db, catalog, slot, entry)
     }
 
     fn resolve_entry(
@@ -103,13 +125,13 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         catalog: &mut Catalog,
         mut slot: usize,
         mut entry: Entry,
-    ) -> Result<Object, Error> {
+    ) -> Result<Object, CatalogError> {
         let mut visited = BTreeSet::new();
         let mut deltas = Vec::new();
         let mut bytes = 0;
         let mut object = loop {
             if !visited.insert((slot, entry.offset)) {
-                return Err(Error::DeltaCycle);
+                return Err(Error::DeltaCycle.into());
             }
             let (kind, data) = catalog.read(slot, entry)?;
             if let pack::Kind::Object(kind) = kind {
@@ -120,15 +142,15 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 break object;
             }
             if deltas.len() == DELTA_LIMIT {
-                return Err(Error::Limit("delta depth"));
+                return Err(Error::Limit("delta depth").into());
             }
             bytes += data.len();
             if bytes > DELTA_BUDGET {
-                return Err(Error::Limit("delta chain instructions"));
+                return Err(Error::Limit("delta chain instructions").into());
             }
             deltas.push((entry.oid, data));
             match kind {
-                pack::Kind::Object(_) => return Err(Error::Malformed("delta kind")),
+                pack::Kind::Object(_) => return Err(Error::Malformed("delta kind").into()),
                 pack::Kind::Offset(offset) => entry = catalog.at(slot, offset, None)?,
                 pack::Kind::Reference(base) => {
                     // A closed pack normally contains its base. Keep this
@@ -160,23 +182,28 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// Inventory every on-disk pack index, including duplicate copies the
     /// MIDX would hide. Full verification decodes each physical record.
     pub(crate) fn pack_inventory(&mut self, verify: bool) -> Result<PackInventory, Error> {
-        let db = self.db.borrow();
-        if self.catalog.is_none() {
-            self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
-        }
-        let Some(Some(catalog)) = &mut self.catalog else {
+        self.with_catalog(|db, catalog| Self::inventory(db, catalog, verify))
+    }
+
+    fn inventory(
+        db: &ObjectDatabase,
+        catalog: Option<&mut Catalog>,
+        verify: bool,
+    ) -> Result<PackInventory, CatalogError> {
+        let Some(catalog) = catalog else {
             return Ok(BTreeMap::new());
         };
         let mut result = BTreeMap::new();
         for slot in 0..catalog.slots.len() {
             let name = catalog.slots[slot].idx_name.clone();
             let pack_name = pack_name(&name)?;
-            if !catalog
-                .pack_dir
-                .lstat(&pack_name)?
-                .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }))
-            {
-                return Err(Error::Malformed("missing or non-regular indexed pack"));
+            let Some(meta) = catalog.pack_dir.lstat(&pack_name).map_err(Error::from)? else {
+                return Err(CatalogError::Unavailable(
+                    "missing or non-regular indexed pack",
+                ));
+            };
+            if !matches!(meta.kind, Kind::File { .. }) {
+                return Err(Error::Malformed("missing or non-regular indexed pack").into());
             }
             let index = catalog
                 .index(slot)?
@@ -197,13 +224,13 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 let oid = oid?;
                 let (slot, offset) = midx.find(oid).ok_or(Error::Malformed("MIDX lookup"))?;
                 if result[&catalog.slots[slot].idx_name].get(&oid) != Some(&offset) {
-                    return Err(Error::Malformed("MIDX disagrees with pack index"));
+                    return Err(Error::Malformed("MIDX disagrees with pack index").into());
                 }
                 indexed_ids.insert(oid);
             }
             for name in &midx.names {
                 if result[name].keys().any(|oid| !indexed_ids.contains(oid)) {
-                    return Err(Error::Malformed("object absent from MIDX"));
+                    return Err(Error::Malformed("object absent from MIDX").into());
                 }
             }
         }
@@ -211,11 +238,18 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
-        let db = self.db.borrow();
+        self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex))
+    }
+
+    fn find_prefix(
+        db: &ObjectDatabase,
+        catalog: Option<&mut Catalog>,
+        hex: &[u8],
+    ) -> Result<Option<Oid>, CatalogError> {
         let width = db.kind.byte_len();
         let mut full = [b'0'; 64];
         full[..hex.len()].copy_from_slice(hex);
-        let lower = Oid::from_hex(&full[..width * 2])?;
+        let lower = Oid::from_hex(&full[..width * 2]).map_err(Error::from)?;
         let prefix = &lower.as_bytes()[..hex.len().div_ceil(2)];
         let mut result = None;
         let mut record = |oid| {
@@ -226,24 +260,21 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             Ok(())
         };
         let fanout = &hex[..2];
-        if db.objects.lstat(fanout)?.is_some() {
-            for (name, kind) in db.objects.read_dir(fanout)? {
+        if db.objects.lstat(fanout).map_err(Error::from)?.is_some() {
+            for (name, kind) in db.objects.read_dir(fanout).map_err(Error::from)? {
                 if name.len() != width * 2 - 2 || !name.starts_with(&hex[2..]) {
                     continue;
                 }
                 let spelling = [fanout, &name].concat();
                 if let Ok(oid) = Oid::from_hex(&spelling) {
                     if !matches!(kind, Kind::File { .. }) {
-                        return Err(Error::Malformed("non-regular loose object"));
+                        return Err(Error::Malformed("non-regular loose object").into());
                     }
                     record(oid)?;
                 }
             }
         }
-        if self.catalog.is_none() {
-            self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
-        }
-        if let Some(Some(catalog)) = &mut self.catalog {
+        if let Some(catalog) = catalog {
             if let Some(midx) = &catalog.midx {
                 for oid in midx.with_prefix(db.kind, prefix, hex.len()) {
                     record(oid?)?;
@@ -324,6 +355,26 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
 pub(crate) type PackInventory = BTreeMap<Vec<u8>, BTreeMap<Oid, u64>>;
 
+enum CatalogError {
+    Unavailable(&'static str),
+    Store(Error),
+}
+
+impl From<Error> for CatalogError {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<CatalogError> for Error {
+    fn from(error: CatalogError) -> Self {
+        match error {
+            CatalogError::Unavailable(context) => Self::Malformed(context),
+            CatalogError::Store(error) => error,
+        }
+    }
+}
+
 struct Slot {
     idx_name: Vec<u8>,
     has_index: bool,
@@ -400,7 +451,7 @@ impl Catalog {
         }))
     }
 
-    fn index(&mut self, slot: usize) -> Result<Option<&Index>, Error> {
+    fn index(&mut self, slot: usize) -> Result<Option<&Index>, CatalogError> {
         let slot = self
             .slots
             .get_mut(slot)
@@ -411,20 +462,18 @@ impl Catalog {
                 &slot.idx_name,
                 PACK_INDEX_LIMIT.min(self.index_budget),
             )?
-            .ok_or(Error::Malformed("disappearing pack index"))?;
+            .ok_or(CatalogError::Unavailable("disappearing pack index"))?;
             self.index_budget -= raw.len();
             slot.index = Some(Index::parse(self.hash, raw)?);
         }
         Ok(slot.index.as_ref())
     }
 
-    fn at(&mut self, slot: usize, offset: u64, oid: Option<Oid>) -> Result<Entry, Error> {
+    fn at(&mut self, slot: usize, offset: u64, oid: Option<Oid>) -> Result<Entry, CatalogError> {
         if let Some(index) = self.index(slot)? {
             let entry = index.at(offset)?;
             if oid.is_some() && entry.oid != oid {
-                return Err(Error::Malformed(
-                    "multi-pack-index does not match pack index",
-                ));
+                return Err(Error::Malformed("multi-pack-index does not match pack index").into());
             }
             Ok(entry)
         } else {
@@ -432,7 +481,7 @@ impl Catalog {
         }
     }
 
-    fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, Error> {
+    fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {
         if let Some((slot, offset)) = self.midx.as_ref().and_then(|midx| midx.find(oid)) {
             return Ok(Some((slot, self.at(slot, offset, Some(oid))?)));
         }
@@ -446,25 +495,31 @@ impl Catalog {
         Ok(None)
     }
 
-    fn open_pack(&mut self, slot: usize) -> Result<&mut Pack, Error> {
+    fn open_pack(&mut self, slot: usize) -> Result<&mut Pack, CatalogError> {
         let slot = self
             .slots
             .get_mut(slot)
             .ok_or(Error::Malformed("pack slot"))?;
         if slot.pack.is_none() {
             let name = pack_name(&slot.idx_name)?;
-            slot.pack = Some(Pack::open(
-                &self.pack_dir,
-                &name,
-                self.hash,
-                slot.index.as_ref(),
-            )?);
+            let pack = Pack::open(&self.pack_dir, &name, self.hash, slot.index.as_ref());
+            slot.pack = Some(match pack {
+                Ok(pack) => pack,
+                Err(Error::Filesystem(crate::Error::Io(error)))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Err(CatalogError::Unavailable("missing indexed pack"));
+                }
+                Err(error) => return Err(error.into()),
+            });
         }
-        slot.pack.as_mut().ok_or(Error::Malformed("pack slot"))
+        slot.pack
+            .as_mut()
+            .ok_or_else(|| Error::Malformed("pack slot").into())
     }
 
-    fn read(&mut self, slot: usize, entry: Entry) -> Result<(pack::Kind, Vec<u8>), Error> {
-        self.open_pack(slot)?.read(entry)
+    fn read(&mut self, slot: usize, entry: Entry) -> Result<(pack::Kind, Vec<u8>), CatalogError> {
+        Ok(self.open_pack(slot)?.read(entry)?)
     }
 }
 
@@ -473,4 +528,127 @@ fn pack_name(index: &[u8]) -> Result<Vec<u8>, Error> {
         .strip_suffix(b".idx")
         .ok_or(Error::Malformed("pack index name"))?;
     Ok([base, b".pack"].concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::Path, process::Command};
+
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut command = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        let output = command
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("absent-global-config"))
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "gc.auto=0",
+            ])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        Ok(output.stdout)
+    }
+
+    fn packed_commit(root: &Path, hash: &str) -> Result<String, Box<dyn std::error::Error>> {
+        git(root, &["init", "-b", "main", "--object-format", hash])?;
+        git(root, &["commit", "--allow-empty", "-qm", "first"])?;
+        git(root, &["repack", "-ad"])?;
+        Ok(String::from_utf8(git(root, &["rev-parse", "HEAD"])?)?
+            .trim_end()
+            .to_owned())
+    }
+
+    #[test]
+    fn packed_read_reloads_after_git_retires_a_discovered_index_or_pack()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in ["sha1", "sha256"] {
+            for preload_index in [false, true] {
+                let fixture = tempfile::tempdir()?;
+                let root = fixture.path();
+                let old = packed_commit(root, hash)?;
+                let oid = Oid::from_hex(old.as_bytes()).map_err(Error::from)?;
+                let expected = git(root, &["cat-file", "commit", &old])?;
+
+                let db = Repository::discover(root)?.object_database()?;
+                let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
+                assert_eq!(catalog.slots.len(), 1);
+                let name = catalog.slots[0].idx_name.clone();
+                if preload_index {
+                    assert!(catalog.index(0).map_err(Error::from)?.is_some());
+                }
+                assert!(catalog.slots[0].pack.is_none());
+                let mut reader = ReadSession::new(&db);
+                reader.catalog = Some(Some(catalog));
+
+                // Install the replacement before retiring the files in the
+                // reader's snapshot, just as a concurrent Git repack would.
+                git(root, &["commit", "--allow-empty", "-qm", "second"])?;
+                git(root, &["repack", "-ad"])?;
+                let packs = db.objects.sub(b"pack")?;
+                assert!(packs.lstat(&name)?.is_none());
+                assert!(packs.lstat(&pack_name(&name)?)?.is_none());
+                assert_eq!(git(root, &["cat-file", "commit", &old])?, expected);
+                assert_eq!(
+                    reader.read(oid)?,
+                    Object {
+                        kind: ObjectKind::Commit,
+                        data: expected
+                    },
+                    "{hash}, preloaded index = {preload_index}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_missing_midx_pack_and_malformed_pack_still_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in ["sha1", "sha256"] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            let oid = packed_commit(root, hash)?;
+            let oid = Oid::from_hex(oid.as_bytes()).map_err(Error::from)?;
+            git(root, &["multi-pack-index", "write"])?;
+
+            let db = Repository::discover(root)?.object_database()?;
+            let catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
+            let midx = catalog.midx.ok_or("missing MIDX")?;
+            let (slot, _) = midx.find(oid).ok_or("commit absent from MIDX")?;
+            let name = pack_name(&catalog.slots[slot].idx_name)?;
+            let pack = root
+                .join(".git/objects/pack")
+                .join(std::str::from_utf8(&name)?);
+            let mut bytes = std::fs::read(&pack)?;
+            std::fs::rename(&pack, root.join("retired.pack"))?;
+
+            let mut reader = ReadSession::new(&db);
+            assert!(matches!(
+                reader.read(oid),
+                Err(Error::Malformed("missing indexed pack"))
+            ));
+            assert!(reader.catalog.is_none());
+
+            bytes[0] ^= 1;
+            std::fs::write(pack, bytes)?;
+            assert!(matches!(
+                reader.read(oid),
+                Err(Error::Malformed("pack signature"))
+            ));
+            assert!(reader.catalog.is_some());
+        }
+        Ok(())
+    }
 }

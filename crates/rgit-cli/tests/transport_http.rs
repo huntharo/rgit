@@ -814,6 +814,23 @@ fn fetch_cas_and_crash_visibility_have_independent_git_observers() -> Result {
     let root = source.path();
     let local = root.join("fetch");
     assert_rgit(root, &["clone", &server.url, "fetch"])?;
+    assert_eq!(
+        git(&local, &["symbolic-ref", "refs/remotes/origin/HEAD"])?.stdout,
+        b"refs/remotes/origin/main\n"
+    );
+    let competing_tip = git(
+        &local,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "competing tip",
+        ],
+    )?
+    .stdout;
+    let competing_id = std::str::from_utf8(&competing_tip)?.trim();
     git(root, &["commit", "--allow-empty", "-m", "new tip"])?;
     git(root, &["push", "server.git", "main"])?;
 
@@ -843,7 +860,11 @@ fn fetch_cas_and_crash_visibility_have_independent_git_observers() -> Result {
         thread::sleep(Duration::from_millis(10));
     }
     let competing = (|| -> Result<_> {
-        git(&local, &["update-ref", "-d", "refs/remotes/origin/main"])?;
+        // Change the CAS value while keeping origin/HEAD resolvable to C Git.
+        git(
+            &local,
+            &["update-ref", "refs/remotes/origin/main", competing_id],
+        )?;
         let mut expected = snapshot(&git_dir, &git_dir)?;
         expected.retain(|(path, _)| {
             !path.starts_with("objects")
@@ -884,7 +905,9 @@ fn fetch_cas_and_crash_visibility_have_independent_git_observers() -> Result {
             .any(|(path, _)| path.starts_with("objects/pack")
                 && path.extension().is_some_and(|ext| ext == "idx"))
     );
-    assert!(!local.join(".git/refs/remotes/origin/main").exists());
+    for revision in ["origin/main", "origin/HEAD"] {
+        assert_eq!(git(&local, &["rev-parse", revision])?.stdout, competing_tip);
+    }
     // A new process can still read the old repository and sees no new commit
     // until the index is published.
     let tip = std::str::from_utf8(&git(root, &["rev-parse", "main"])?.stdout)?
@@ -910,10 +933,12 @@ fn fetch_cas_and_crash_visibility_have_independent_git_observers() -> Result {
     }
     assert_eq!(snapshot(&git_dir, &git_dir)?, before_crash);
     assert_rgit(&local, &["fetch"])?;
-    assert_eq!(
-        git(&local, &["rev-parse", "origin/main"])?.stdout,
-        format!("{tip}\n").as_bytes()
-    );
+    for revision in ["origin/main", "origin/HEAD"] {
+        assert_eq!(
+            git(&local, &["rev-parse", revision])?.stdout,
+            format!("{tip}\n").as_bytes()
+        );
+    }
     git(&local, &["fsck", "--strict"])?;
     server.finish();
     Ok(())

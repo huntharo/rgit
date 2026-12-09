@@ -5,7 +5,7 @@ use crate::{
     fsx::{Anchor, FileId, Kind, Meta},
     inspection::validate_path,
     status::join,
-    store::discover::Settings,
+    store::{discover::Settings, ignore::IgnoreCache},
     write::{LockFile, failpoint},
 };
 
@@ -98,6 +98,7 @@ impl Repository {
             tracked_paths,
             tracked_dir_paths,
             settings,
+            ignore: IgnoreCache::default(),
             directories: BTreeMap::new(),
             entries: Vec::new(),
         };
@@ -149,6 +150,7 @@ struct Plan<'a> {
     tracked_paths: BTreeSet<Vec<u8>>,
     tracked_dir_paths: BTreeSet<Vec<u8>>,
     settings: Settings,
+    ignore: IgnoreCache,
     directories: BTreeMap<Vec<u8>, FileId>,
     entries: Vec<Entry>,
 }
@@ -194,7 +196,10 @@ impl Plan<'_> {
                         && kind != Kind::Other
                     {
                         let ignored = !self.options.include_ignored
-                            && self.repo.inner.is_ignored(&relative, is_dir)?;
+                            && self
+                                .ignore
+                                .matching(&self.repo.inner, &relative, is_dir)?
+                                .is_some_and(|rule| rule.ignored);
                         let selected =
                             self.options.include_ignored || ignored == self.options.only_ignored;
                         if is_dir {

@@ -1251,13 +1251,15 @@ fn has_git_marker(wt: &Anchor, directory: &[u8]) -> Result<bool, Error> {
 /// Largest `.gitignore`/`.gitattributes` file accepted (as for status).
 const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
 
-/// Anchored metadata bytes retained for the duration of one operation.
+/// Anchored metadata retained for the duration of one operation.
 pub(crate) struct MetadataSnapshot {
     fold: bool,
     scanned: HashSet<Vec<u8>>,
     files: BTreeMap<Vec<u8>, Vec<u8>>,
-    info_exclude: Option<Vec<u8>>,
-    info_attributes: Option<Vec<u8>>,
+    ignore: BTreeMap<Vec<u8>, crate::store::ignore::IgnoreRules>,
+    attributes: BTreeMap<Vec<u8>, crate::store::attributes::AttributeRules>,
+    info_exclude: Option<crate::store::ignore::IgnoreRules>,
+    info_attributes: Option<crate::store::attributes::AttributeRules>,
 }
 
 impl MetadataSnapshot {
@@ -1270,8 +1272,12 @@ impl MetadataSnapshot {
             fold,
             scanned: HashSet::new(),
             files: BTreeMap::new(),
-            info_exclude,
-            info_attributes,
+            ignore: BTreeMap::new(),
+            attributes: BTreeMap::new(),
+            info_exclude: info_exclude
+                .map(|bytes| crate::store::ignore::IgnoreRules::new(&bytes, fold)),
+            info_attributes: info_attributes
+                .map(|bytes| crate::store::attributes::AttributeRules::new(&bytes, fold, true)),
         }
     }
 
@@ -1381,6 +1387,26 @@ impl MetadataSnapshot {
     }
 
     pub(crate) fn insert(&mut self, relative: Vec<u8>, bytes: Vec<u8>) {
+        let name = relative.rsplit(|&byte| byte == b'/').next();
+        match name {
+            Some(b".gitignore") => {
+                self.ignore.insert(
+                    relative.clone(),
+                    crate::store::ignore::IgnoreRules::new(&bytes, self.fold),
+                );
+            }
+            Some(b".gitattributes") => {
+                self.attributes.insert(
+                    relative.clone(),
+                    crate::store::attributes::AttributeRules::new(
+                        &bytes,
+                        self.fold,
+                        relative == b".gitattributes",
+                    ),
+                );
+            }
+            _ => {}
+        }
         self.files.insert(relative, bytes);
     }
 
@@ -1390,11 +1416,11 @@ impl MetadataSnapshot {
 
     pub(crate) fn attributes(&self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
         self.check(path, false)?;
-        Ok(crate::store::attributes::from_snapshot(
+        Ok(crate::store::attributes::from_compiled_snapshot(
             path,
             self.fold,
-            self.info_attributes.as_deref(),
-            |name| self.bytes(name),
+            self.info_attributes.as_ref(),
+            |name, _| self.attributes.get(name),
         )?)
     }
 
@@ -1404,8 +1430,8 @@ impl MetadataSnapshot {
             path,
             is_dir,
             self.fold,
-            self.info_exclude.as_deref(),
-            |name| self.bytes(name),
+            self.info_exclude.as_ref(),
+            |name| self.ignore.get(name),
         )?)
     }
 

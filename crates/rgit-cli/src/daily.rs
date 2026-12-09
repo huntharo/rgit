@@ -13,6 +13,26 @@ use crate::{
     identity, os_bytes, pretty, repo_relative, stripspace, worktree_prefix, write_entry_path,
 };
 
+#[derive(Subcommand)]
+pub(crate) enum DailyCommand {
+    /// Display a commit, tag, tree or blob.
+    Show(Box<Show>),
+    /// List, create or delete tags.
+    Tag(Box<Tag>),
+    /// Restore selected paths in the index or worktree.
+    Restore(Box<Restore>),
+    /// Remove tracked paths.
+    Rm(Box<Rm>),
+    /// Move a tracked file or directory.
+    Mv(Box<Mv>),
+    /// Save or restore staged and working changes.
+    Stash(Box<Stash>),
+    /// Manage repository remotes.
+    Remote(Box<Remote>),
+    /// Read or edit repository-local configuration.
+    Config(Box<Config>),
+}
+
 #[derive(Args)]
 pub struct Log {
     #[command(flatten)]
@@ -281,7 +301,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             pretty::history(&mut output, &history, &format, args.graph)?;
             out.write_all(&output)?;
         }
-        Command::Show(args) => {
+        Command::Daily(DailyCommand::Show(args)) => {
             let repo = Repository::discover_history(directory)?;
             let format = pretty::Format::new(args.oneline, args.format.as_deref())?;
             let diff = if args.stat {
@@ -299,7 +319,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             )?;
             out.write_all(&output)?;
         }
-        Command::Tag(args) => {
+        Command::Daily(DailyCommand::Tag(args)) => {
             let local = LocalRepository::discover_tags(directory)?;
             let names = args
                 .names
@@ -352,7 +372,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 )?;
             }
         }
-        Command::Restore(args) => {
+        Command::Daily(DailyCommand::Restore(args)) => {
             let paths = relative(&args.paths)?;
             let revision = args
                 .source
@@ -366,7 +386,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 revision,
             )?;
         }
-        Command::Rm(args) => {
+        Command::Daily(DailyCommand::Rm(args)) => {
             let paths = relative(&args.paths)?;
             let removed = LocalRepository::discover_tags(directory)?.remove_paths(
                 &paths,
@@ -382,14 +402,16 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 out.write_all(b"'\n")?;
             }
         }
-        Command::Mv(args) => {
+        Command::Daily(DailyCommand::Mv(args)) => {
             let paths = relative(&[args.source.clone(), args.destination.clone()])?;
             LocalRepository::discover_tags(directory)?
                 .move_path(&paths[0], &paths[1], args.force)?;
         }
-        Command::Stash(args) => stash(args, directory, out)?,
-        Command::Remote(args) => remote(args, &LocalRepository::discover_tags(directory)?, out)?,
-        Command::Config(args) => {
+        Command::Daily(DailyCommand::Stash(args)) => stash(args, directory, out)?,
+        Command::Daily(DailyCommand::Remote(args)) => {
+            remote(args, &LocalRepository::discover_tags(directory)?, out)?
+        }
+        Command::Daily(DailyCommand::Config(args)) => {
             return config(args, &LocalRepository::discover_tags(directory)?, out).map(Some);
         }
         _ => return Ok(None),

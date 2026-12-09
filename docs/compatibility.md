@@ -702,6 +702,9 @@ redirects, crash visibility, and pack and ref limits.
   complete pack without an index or a private staging file. These files do
   not become object lookup candidates. A retry can reuse the complete pack
   once the operator has removed the interrupted writer's stale locks.
+  Readers reload the pack catalog up to twice when maintenance removes a
+  discovered index or pack before it opens. Persistent missing MIDX packs
+  and invalid pack data remain hard errors.
 - GC traverses HEAD, refs (including stash), reflogs and indexed objects.
   It removes reachable loose copies after verifying their packed copies.
   Unreachable loose copies observe a default 14-day grace period. Supported
