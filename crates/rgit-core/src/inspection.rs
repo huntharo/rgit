@@ -509,14 +509,20 @@ pub(crate) fn object_link_line(
     Ok(id)
 }
 
-pub(crate) fn validate_path(path: &[u8]) -> Result<(), Error> {
-    if rgit_kernel::path::validate_path(path).is_err() {
-        #[cfg(unix)]
-        if path.split(|&byte| byte == b'/').all(valid_unix_component) {
-            return Ok(());
-        }
-        return Err(Error::InvalidPath(path.to_vec()));
+/// Validate repository path structure without applying native filename rules.
+pub(crate) fn validate_git_path(path: &[u8]) -> Result<(), Error> {
+    if rgit_kernel::path::validate_path(path).is_ok() {
+        return Ok(());
     }
+    #[cfg(unix)]
+    if path.split(|&byte| byte == b'/').all(valid_unix_component) {
+        return Ok(());
+    }
+    Err(Error::InvalidPath(path.to_vec()))
+}
+
+pub(crate) fn validate_path(path: &[u8]) -> Result<(), Error> {
+    validate_git_path(path)?;
     // Windows device names and pathname characters are a platform
     // capability check beyond the kernel's portable .git-alias policy.
     #[cfg(windows)]

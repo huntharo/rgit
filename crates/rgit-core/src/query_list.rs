@@ -3,7 +3,9 @@
 use crate::{
     BStr, Error, IndexEntry, ObjectId, ObjectKind, Reference, Repository,
     diff::WorktreeRead,
-    inspection::{InspectionObjects, decode_tree, tree_mode_bits, validate_path},
+    inspection::{
+        InspectionObjects, decode_tree, tree_mode_bits, validate_git_path, validate_path,
+    },
     log_show::matches_path,
     status::{UntrackedMode, join, untracked_paths, walk_worktree},
     store::{self, odb::ReadSession},
@@ -298,7 +300,8 @@ impl Repository {
 fn validate_query_paths(paths: &[Vec<u8>]) -> Result<(), Error> {
     for path in paths {
         if path != b"." {
-            validate_path(path.strip_suffix(b"/").unwrap_or(path))?;
+            // Selectors are matched against validated entries in memory.
+            validate_git_path(path.strip_suffix(b"/").unwrap_or(path))?;
         }
     }
     Ok(())
@@ -309,6 +312,44 @@ mod tests {
     use super::*;
     use crate::store::glob::METADATA_WORK;
     use std::fs;
+
+    #[test]
+    fn query_pathspecs_allow_globs_with_windows_filename_rules() -> Result<(), Error> {
+        for spec in [
+            b"*.ignore".as_slice(),
+            b"dir/file?.txt",
+            b"dir/[ab]*",
+            b".",
+            b"dir/",
+        ] {
+            validate_query_paths(&[spec.to_vec()])?;
+        }
+        #[cfg(windows)]
+        assert!(matches!(
+            validate_path(b"*.ignore"),
+            Err(Error::InvalidPath(_))
+        ));
+
+        for spec in [
+            b"".as_slice(),
+            b"/file",
+            b"../*.ignore",
+            b"dir/../*",
+            b"dir//*.ignore",
+            b".GiT/*",
+            b"dir/git~1/*",
+            b"dir/file\0*",
+        ] {
+            assert!(
+                matches!(
+                    validate_query_paths(&[spec.to_vec()]),
+                    Err(Error::InvalidPath(_))
+                ),
+                "accepted {spec:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn untracked_listing_reuses_compiled_ignore_rules() -> Result<(), Box<dyn std::error::Error>> {
