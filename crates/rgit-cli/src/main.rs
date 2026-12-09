@@ -13,7 +13,6 @@ use rgit_core::transport::{
 use rgit_core::write::{
     AmendRequest, CommitRequest, HistoryAction, HistoryKind, HistoryOutcome, InitOptions,
     LocalRepository, MergePolicy, ObjectFormat, RefFormat, ResetMode, Signature, SwitchTarget,
-    Worktree, WorktreeTarget,
 };
 use rgit_core::{BStr, DiffSource, GraphLimits, Repository, UntrackedMode};
 
@@ -28,8 +27,10 @@ mod porcelain_v2;
 mod pretty;
 mod query_cli;
 mod ref_format;
+mod signing_cli;
 mod sparse_cli;
 mod tree_plumbing_cli;
+mod worktree_cli;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -50,41 +51,24 @@ struct Cli {
 // Keep clap's generated builder frames bounded as subcommands are added.
 #[derive(Subcommand)]
 enum Command {
-    /// Merge two commit trees without touching the index or worktree.
-    MergeTree(Box<tree_plumbing_cli::MergeTreeArgs>),
-    /// Compare two versions of a commit series.
-    RangeDiff(Box<tree_plumbing_cli::RangeDiffArgs>),
-    /// Store a tree for the current index.
-    WriteTree(Box<tree_plumbing_cli::WriteTreeArgs>),
-    /// Load or merge trees into the index.
-    ReadTree(Box<tree_plumbing_cli::ReadTreeArgs>),
-    /// Edit the index atomically.
-    UpdateIndex(Box<tree_plumbing_cli::UpdateIndexArgs>),
-    /// Compare trees or a commit and its parent.
-    DiffTree(Box<tree_plumbing_cli::DiffTreeArgs>),
-    /// Compare a tree with the index or working tree.
-    DiffIndex(Box<tree_plumbing_cli::DiffIndexArgs>),
-    /// Compare the index with tracked worktree files.
-    DiffFiles(Box<tree_plumbing_cli::DiffFilesArgs>),
-    /// Validate and optionally normalize a reference name.
-    CheckRefFormat(Box<tree_plumbing_cli::CheckRefFormatArgs>),
+    #[command(flatten)]
+    TreePlumbing(tree_plumbing_cli::TreePlumbingCommand),
     #[command(flatten)]
     Workflow(WorkflowCommand),
     #[command(flatten)]
     History(history_cli::HistoryCommand),
     #[command(flatten)]
     Daily(daily::DailyCommand),
+    #[command(flatten)]
+    Signing(signing_cli::SigningCommand),
     /// List, create, delete or rename branches.
     Branch(Box<ergonomics_cli::BranchArgs>),
     /// Switch branches or check out a commit.
     Switch(Box<SwitchArgs>),
     /// Reset HEAD, optionally replacing the index and working files.
     Reset(Box<ResetArgs>),
-    /// Add, list or remove linked worktrees.
-    Worktree {
-        #[command(subcommand)]
-        command: WorktreeCommand,
-    },
+    #[command(flatten)]
+    Worktrees(worktree_cli::WorktreeRoot),
     /// Resolve one revision or inspect repository paths.
     Repack(Box<maintenance::Repack>),
     Gc,
@@ -303,6 +287,8 @@ struct DiffArgs {
 
 #[derive(Args)]
 struct CommitArgs {
+    #[command(flatten)]
+    signing: signing_cli::CommitSigning,
     #[arg(short = 'a', long)]
     all: bool,
     #[arg(long, conflicts_with_all = ["squash", "amend"])]
@@ -409,35 +395,6 @@ impl RecoveryArgs {
             None
         }
     }
-}
-
-#[derive(Subcommand)]
-enum WorktreeCommand {
-    /// Create a linked worktree, trying copy-on-write on eligible filesystems.
-    Add {
-        #[arg(short = 'b', conflicts_with = "detach")]
-        branch: Option<OsString>,
-        #[arg(long)]
-        detach: bool,
-        /// Try copy-on-write when supported (also the default).
-        #[arg(long)]
-        cow: bool,
-        path: PathBuf,
-        start: Option<OsString>,
-    },
-    /// List the main and linked worktrees.
-    List {
-        #[arg(long)]
-        porcelain: bool,
-        #[arg(short = 'z', requires = "porcelain")]
-        nul: bool,
-    },
-    /// Remove a linked worktree.
-    Remove {
-        #[arg(short = 'f', long)]
-        force: bool,
-        path: PathBuf,
-    },
 }
 
 #[derive(Subcommand)]
@@ -588,6 +545,9 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         out.flush()?;
         return Ok(code);
     }
+    if let Command::Worktrees(command) = &cli.command {
+        return worktree_cli::run(command, &directory, out);
+    }
     if let Some(code) = run_local(&cli.command, &directory, out)? {
         return Ok(code);
     }
@@ -618,6 +578,9 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         out.flush()?;
         return Ok(code);
     }
+    if let Some(code) = signing_cli::run(&cli.command, &directory, out)? {
+        return Ok(code);
+    }
     let repo = match cli.command {
         Command::Diff(_) | Command::Status(_) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
             Repository::discover_history(&directory)?
@@ -637,15 +600,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         return Ok(code);
     }
     match cli.command {
-        Command::MergeTree(_)
-        | Command::RangeDiff(_)
-        | Command::WriteTree(_)
-        | Command::ReadTree(_)
-        | Command::UpdateIndex(_)
-        | Command::DiffTree(_)
-        | Command::DiffIndex(_)
-        | Command::DiffFiles(_)
-        | Command::CheckRefFormat(_) => unreachable!("tree plumbing command was handled above"),
+        Command::TreePlumbing(_) => unreachable!("tree plumbing command was handled above"),
         Command::Apply(_) | Command::FormatPatch(_) | Command::Am(_) => {
             unreachable!("patch command was handled above")
         }
@@ -674,9 +629,10 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         | Command::Workflow(WorkflowCommand::Checkout(_))
         | Command::Switch(_)
         | Command::Reset(_)
-        | Command::Worktree { .. }
+        | Command::Worktrees(_)
         | Command::History(_)
-        | Command::Daily(_) => unreachable!("handled before discovery"),
+        | Command::Daily(_)
+        | Command::Signing(_) => unreachable!("handled before discovery"),
         Command::Workflow(WorkflowCommand::Merge(args)) => {
             let MergeArgs {
                 ff_only,
@@ -794,6 +750,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         }
         Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {
+                signing,
                 all,
                 fixup,
                 squash,
@@ -837,8 +794,9 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             if message.is_empty() && (!amend || !no_edit || !messages.is_empty()) {
                 return Err("aborting commit due to empty commit message".into());
             }
+            let signing = signing.mode()?;
             let (outcome, message) = if amend {
-                repo.amend_with_options(
+                repo.amend_with_options_and_signing(
                     &AmendRequest {
                         message: (!messages.is_empty()).then_some(message),
                         author: reset_author
@@ -847,9 +805,10 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
                         committer,
                     },
                     all,
+                    signing,
                 )?
             } else {
-                let outcome = repo.commit_with_options(
+                let outcome = repo.commit_with_options_and_signing(
                     &CommitRequest {
                         message: message.clone(),
                         author: identity(&repo, "AUTHOR", now)?,
@@ -857,6 +816,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
                         allow_empty,
                     },
                     all,
+                    signing,
                 )?;
                 (outcome, message)
             };
@@ -1116,132 +1076,10 @@ fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Resul
             };
             repo.reset(mode, os_bytes(revision)?)?;
         }
-        Command::Worktree { command } => {
-            let repo = LocalRepository::discover_tags(directory)?;
-            match command {
-                WorktreeCommand::Add {
-                    branch,
-                    detach,
-                    path,
-                    start,
-                    ..
-                } => {
-                    let start = bytes(start)?.map(AsRef::as_ref);
-                    let request = if let Some(branch) = bytes(branch)? {
-                        WorktreeTarget::New { branch, start }
-                    } else if *detach {
-                        WorktreeTarget::Detached(start)
-                    } else {
-                        WorktreeTarget::Auto(start)
-                    };
-                    repo.add_worktree(&directory.join(path), request)?;
-                }
-                WorktreeCommand::List { porcelain, nul } => {
-                    for worktree in repo.worktrees()? {
-                        print_worktree(out, &worktree, *porcelain, *nul)?;
-                    }
-                }
-                WorktreeCommand::Remove { force, path } => {
-                    repo.remove_worktree(&directory.join(path), *force)?;
-                }
-            }
-        }
         _ => return Ok(None),
     }
     out.flush()?;
     Ok(Some(0))
-}
-
-fn print_worktree(
-    out: &mut impl Write,
-    entry: &Worktree,
-    porcelain: bool,
-    nul: bool,
-) -> Result<()> {
-    let path: &[u8] = os_bytes(entry.path.as_os_str())?;
-    #[cfg(windows)]
-    let path = path
-        .strip_prefix(b"\\\\?\\")
-        .unwrap_or(path)
-        .iter()
-        .map(|&b| if b == b'\\' { b'/' } else { b })
-        .collect::<Vec<_>>();
-    #[cfg(windows)]
-    let path = path.as_slice();
-    let id = entry
-        .id
-        .map(|id| id.to_hex())
-        .transpose()
-        .map_err(rgit_core::Error::from)?;
-    if porcelain {
-        let sep = if nul { 0 } else { b'\n' };
-        out.write_all(b"worktree ")?;
-        if nul {
-            out.write_all(path)?;
-            out.write_all(&[sep])?;
-        } else {
-            write_entry_path(out, path, false, false)?;
-        }
-        if entry.bare {
-            out.write_all(b"bare")?;
-        } else {
-            out.write_all(b"HEAD ")?;
-            out.write_all(
-                id.as_deref()
-                    .unwrap_or(b"0000000000000000000000000000000000000000"),
-            )?;
-            out.write_all(&[sep])?;
-            if let Some(branch) = &entry.branch {
-                out.write_all(b"branch ")?;
-                out.write_all(branch)?;
-            } else {
-                out.write_all(b"detached")?;
-            }
-        }
-        out.write_all(&[sep])?;
-        if let Some(reason) = &entry.locked {
-            out.write_all(b"locked")?;
-            if !reason.is_empty() {
-                out.write_all(b" ")?;
-                if !nul {
-                    write_entry_path(out, reason, false, false)?;
-                } else {
-                    out.write_all(reason)?;
-                    out.write_all(&[sep])?;
-                }
-            } else {
-                out.write_all(&[sep])?;
-            }
-        }
-        if entry.prunable {
-            out.write_all(b"prunable gitdir file points to non-existent location")?;
-            out.write_all(&[sep])?;
-        }
-        out.write_all(&[sep])?;
-    } else {
-        out.write_all(path)?;
-        if entry.bare {
-            out.write_all(b" (bare)")?;
-        } else {
-            out.write_all(b"  ")?;
-            out.write_all(id.as_ref().map_or(b"0000000".as_slice(), |hex| &hex[..7]))?;
-            if let Some(branch) = &entry.branch {
-                out.write_all(b" [")?;
-                out.write_all(branch.strip_prefix(b"refs/heads/").unwrap_or(branch))?;
-                out.write_all(b"]")?;
-            } else {
-                out.write_all(b" (detached HEAD)")?;
-            }
-        }
-        if entry.locked.is_some() {
-            out.write_all(b" locked")?;
-        }
-        if entry.prunable {
-            out.write_all(b" prunable")?;
-        }
-        writeln!(out)?;
-    }
-    Ok(())
 }
 
 /// The `-C` directory relative to the worktree root, as `/`-separated bytes.
@@ -1932,6 +1770,26 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "verify-commit", "--raw", "-v", "HEAD"],
+                &["rgit", "verify-tag", "v1"],
+                &["rgit", "commit", "-S", "-m", "signed"],
+                &["rgit", "commit", "-Skey", "-m", "signed"],
+                &[
+                    "rgit",
+                    "commit",
+                    "--gpg-sign=key",
+                    "--no-gpg-sign",
+                    "-m",
+                    "unsigned",
+                ],
+                &["rgit", "tag", "-s", "-m", "signed", "v1"],
+                &["rgit", "worktree", "prune", "-nv", "--expire=now"],
+                &["rgit", "worktree", "lock", "--reason=backup", "linked"],
+                &["rgit", "worktree", "unlock", "linked"],
+                &["rgit", "worktree", "move", "-f", "-f", "linked", "new"],
+                &["rgit", "worktree", "repair", "new"],
+                &["rgit", "log", "--show-signature"],
+                &["rgit", "show", "--show-signature"],
                 &["rgit", "diff", "--cached", "--name-status", "--", "path"],
                 &["rgit", "rev-parse", "--path-format=relative", "--git-dir"],
                 &["rgit", "log", "--grep=topic", "--follow", "--", "path"][..],

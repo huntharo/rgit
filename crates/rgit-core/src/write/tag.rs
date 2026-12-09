@@ -7,6 +7,7 @@ use rgit_kernel::{oid::Oid, refname::validate_refname};
 use crate::{
     Error, ObjectKind,
     reftable::{Change, Record, RefValue},
+    signing::{Signer, Signing},
     store::{self, glob},
 };
 
@@ -54,6 +55,23 @@ impl LocalRepository {
         Ok(tags)
     }
 
+    pub fn tag_signing_default(&self, annotated: bool) -> Result<bool, Error> {
+        let boolean = |name| -> Result<bool, Error> {
+            for config in self
+                .store
+                .worktree_config()
+                .into_iter()
+                .chain(Some(self.store.config()))
+            {
+                if let Some(value) = config.boolean(b"tag", name)? {
+                    return Ok(value);
+                }
+            }
+            Ok(false)
+        };
+        Ok(boolean(b"gpgsign")? || (annotated && boolean(b"forcesignannotated")?))
+    }
+
     pub fn create_tag(
         &self,
         short: &[u8],
@@ -61,13 +79,25 @@ impl LocalRepository {
         annotation: Option<(&Signature, &[u8])>,
         force: bool,
     ) -> Result<(), Error> {
+        self.create_tag_with_signing(short, revision, annotation, force, Signing::Config)
+    }
+
+    pub fn create_tag_with_signing(
+        &self,
+        short: &[u8],
+        revision: &[u8],
+        annotation: Option<(&Signature, &[u8])>,
+        force: bool,
+        signing: Signing<'_>,
+    ) -> Result<(), Error> {
         let name = tag_name(short)?;
-        let config = self.store.config();
-        if config.boolean(b"tag", b"gpgsign")? == Some(true)
-            || (annotation.is_some()
-                && config.boolean(b"tag", b"forcesignannotated")? == Some(true))
-        {
-            return Err(Error::UnsupportedCapability("tag signing"));
+        let signing_default =
+            matches!(signing, Signing::Config) && self.tag_signing_default(annotation.is_some())?;
+        let signer = Signer::new(&self.store, signing, signing_default)?;
+        if signer.is_some() && annotation.is_none() {
+            return Err(Error::UnsupportedCapability(
+                "signed tag requires a tagger and message",
+            ));
         }
         check_object_store(&self.common)?;
         let target = self.store.resolve(revision)?;
@@ -106,6 +136,10 @@ impl LocalRepository {
             .concat();
             if !message.is_empty() && !message.ends_with(b"\n") {
                 data.push(b'\n');
+            }
+            if let Some(signer) = signer {
+                let armor = signer.sign(&data)?;
+                data.extend_from_slice(&armor);
             }
             self.sync_object(target)?;
             install_object(&self.common, self.hash(), ObjectKind::Tag, &data)?.oid()

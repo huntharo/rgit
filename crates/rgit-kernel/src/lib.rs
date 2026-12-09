@@ -16,6 +16,7 @@ pub mod path;
 pub mod pktline;
 pub mod refname;
 pub mod reftable;
+pub mod sshsig;
 pub mod transport;
 pub mod tree;
 pub mod write_plan;

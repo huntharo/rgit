@@ -314,8 +314,9 @@ replaced only through an exclusively created `<file>.lock`, synced and renamed;
 reference updates compare the expected value while holding the lock. A held
 lock refuses the operation (exit 128, naming the lock) and is never removed by
 rgit. On Unix, files and directory entries are synced; Windows has no directory
-sync, so its guarantees are atomic visibility only. Hooks never run; signing,
-`commit.gpgSign` and `i18n.commitEncoding` other than UTF-8 are refused.
+sync, so its guarantees are atomic visibility only. Hooks never run.
+The commit encoder accepts UTF-8. The SSH signature support below applies
+to `commit`, `commit --amend` and annotated tag creation.
 
 Every refusal below is a capability, format or input check that happens before
 the first object or index write. Lock contention is different: it is detected
@@ -605,8 +606,7 @@ conflict patch exclusion.
   uses the ordinary commit compare-and-swap and appends `commit (amend):`
   to applicable reflogs. Editors and hooks are unavailable.
 - **Tags, local config and remotes.** Tags support shell-style patterns and
-  SHA-1 and SHA-256 object targets. Tag signatures and tag reflog creation
-  are outside this slice. Config uses only the shared repository-local
+  SHA-1 and SHA-256 object targets. Tag reflog creation is unsupported. Config uses only the shared repository-local
   config, matches section and variable names case-insensitively, and keeps
   subsection case. Mutations preserve unrelated config bytes and comments.
   Single-value writes and unsets refuse repeated keys. Includes, global
@@ -798,7 +798,7 @@ atomic snapshot against concurrent repository mutation or object pruning.
 object format. Reftable uses the format-v1 extension, a physical HEAD
 marker and a native table for the initial symbolic HEAD. Standalone
 reftable supports add, commit and amend, restore, rm, mv, stash, bisect,
-remote tracking changes and worktree add/list/remove. Worktree operations
+remote tracking changes and the worktree lifecycle. Worktree operations
 are entered from the main repository. C Git can open the linked checkouts
 that rgit creates. rgit discovery from a linked reftable checkout remains
 unsupported.
@@ -873,6 +873,58 @@ boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
 `checkout.after-leaf`, `sparse-checkout.worktree`,
 `sparse-checkout.patterns`, `sparse-checkout.config` and
 `sparse-checkout.index`.
+
+## SSH signatures and linked worktree lifecycle (PWR-375)
+
+`commit -S[<key>]` and `--gpg-sign[=<key>]` sign the commit or amended
+commit when `gpg.format=ssh`. `commit.gpgSign` enables the same behavior
+without a flag. `--no-gpg-sign` overrides the setting. Pass `-a` with
+the signing flag to stage tracked changes and sign the resulting commit.
+`tag -s` and `--sign` sign an annotation supplied with `-m`. `tag.gpgSign` and
+`tag.forceSignAnnotated` apply to configured tag creation. `--no-sign`
+disables signing. A requested signature needs an unencrypted OpenSSH private
+key. Relative key and trust-file paths start at the worktree root or the bare
+Git directory. Literal public keys, agents, encrypted keys, certificate
+authorities, a configured revocation file, and non-SSH formats are refused
+at the applicable signing or verification boundary.
+
+Commit signatures use the native hash's `gpgsig` or `gpgsig-sha256`
+header. Annotated tag signatures follow the tag message. SSH signatures use
+the Git namespace and support Ed25519, ECDSA P-256 and RSA-SHA2.
+`verify-commit`, `verify-tag`, `log --show-signature` and
+`show --show-signature` use the repository's `gpg.ssh.allowedSignersFile`.
+Verification requires both a valid signature and a matching allowed key.
+Namespace patterns and signer validity windows are evaluated against the
+object's committer or tagger timestamp. For timestamps in allowed signers
+files, use UTC with the `Z` suffix or run with an explicit UTC `TZ`.
+Display reports verification results without changing the command's exit
+status. Explicit verification reports a nonzero status for any failed object.
+SSH diagnostics are the same in raw mode, with no extra message for unsigned
+objects in that mode.
+
+Worktree lock and unlock use an administrative marker. A locked worktree
+is protected from pruning and requires two `--force` flags to move.
+Prune keeps existing worktrees and stale registrations with indexes newer
+than `--expire`. It accepts `now`, `never`, Unix seconds, ISO dates,
+and relative seconds through weeks. Dry runs leave bytes unchanged. A move
+uses an anchored, same-filesystem directory rename with no replacement.
+Submodules, the main worktree, and the relative-worktree repository extension
+are refused for moves. Repair accepts moved paths, or repairs known links
+from the main checkout with no arguments.
+
+| Failpoint | Observable state |
+| --- | --- |
+| `worktree.before-lock`, `worktree.before-unlock` | The marker retains its prior state. |
+| `worktree.after-unlock` | The marker is absent. |
+| `worktree.before-move` | The source checkout and registration remain in place. |
+| `worktree.after-move` | The checkout is at its new path and its forward Git pointer works. Repair that path to update the administrative pointer. |
+| `worktree.before-repair`, `worktree.after-repair-gitfile` | Links are individually complete. Repair can be retried after an interrupted publication. |
+| `worktree.before-prune`, `worktree.after-prune` | The prior registration is intact or its directory has moved to a private name outside the registry. |
+
+After a process abort, confirm all writers have stopped before cleaning any
+stale lock or private prune directory. Signed object publication uses the
+existing commit and tag locks and failpoints. An interrupted write may leave
+an unreachable signed object.
 
 ## Repository and platform boundaries
 

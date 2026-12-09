@@ -1,3 +1,5 @@
+use rgit_core::{ObjectKind, signing::Verifier};
+
 use std::io::Write;
 
 use rgit_core::{
@@ -61,6 +63,7 @@ pub fn history(
     entries: &[HistoryEntry],
     format: &Format<'_>,
     graph: bool,
+    verifier: &mut Option<Verifier<'_>>,
 ) -> Result<()> {
     let mut lanes = Vec::<ObjectId>::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -73,7 +76,7 @@ pub fn history(
             out.write_all(b"\n")?;
         }
         if !graph {
-            metadata(out, entry, format)?;
+            metadata(out, entry, format, verifier)?;
             append_diff(out, entry, format)?;
             continue;
         }
@@ -98,7 +101,7 @@ pub fn history(
         let width = old_width.max(lanes.len());
         let expands = entry.display_parents.len() > 1 && lanes.len() > old_width;
         let mut message = Vec::new();
-        metadata(&mut message, entry, format)?;
+        metadata(&mut message, entry, format, verifier)?;
         append_diff(&mut message, entry, format)?;
         for (line, text) in message.split_inclusive(|&byte| byte == b'\n').enumerate() {
             for slot in 0..width {
@@ -140,11 +143,16 @@ pub fn history(
     Ok(())
 }
 
-pub fn objects(out: &mut impl Write, objects: &[ShowObject], format: &Format<'_>) -> Result<()> {
+pub fn objects(
+    out: &mut impl Write,
+    objects: &[ShowObject],
+    format: &Format<'_>,
+    verifier: &mut Option<Verifier<'_>>,
+) -> Result<()> {
     for object in objects {
         match object {
             ShowObject::Commit(entry) => {
-                metadata(out, entry, format)?;
+                metadata(out, entry, format, verifier)?;
                 append_diff(out, entry, format)?;
             }
             ShowObject::Blob(bytes) => out.write_all(bytes)?,
@@ -178,6 +186,7 @@ pub fn objects(out: &mut impl Write, objects: &[ShowObject], format: &Format<'_>
                     ]
                     .concat(),
                 )?;
+                crate::signing_cli::show(out, verifier, ObjectKind::Tag, data)?;
                 if let Some(tagger) = tagger {
                     person(out, b"Tagger: ", &tagger)?;
                     writeln!(out, "Date:   {}", date(&tagger, false))?;
@@ -196,7 +205,12 @@ pub fn objects(out: &mut impl Write, objects: &[ShowObject], format: &Format<'_>
     Ok(())
 }
 
-fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
+fn metadata(
+    out: &mut impl Write,
+    entry: &HistoryEntry,
+    format: &Format<'_>,
+    verifier: &mut Option<Verifier<'_>>,
+) -> Result<()> {
     let commit = Commit::parse(&entry.data, entry.id.kind())?;
     let subject = subject(commit.message);
     match format {
@@ -207,6 +221,17 @@ fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> 
                 write!(out, "{}", entry.id)?;
             }
             decorate(out, entry, true)?;
+            let mut signature = Vec::new();
+            crate::signing_cli::show(&mut signature, verifier, ObjectKind::Commit, &entry.data)?;
+            if !signature.is_empty() {
+                out.write_all(b" ")?;
+                out.write_all(&signature)?;
+                if !subject.is_empty() {
+                    out.write_all(&subject)?;
+                    out.write_all(b"\n")?;
+                }
+                return Ok(());
+            }
             if !subject.is_empty() {
                 out.write_all(b" ")?;
                 out.write_all(&subject)?;
@@ -214,6 +239,7 @@ fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> 
             out.write_all(b"\n")?;
         }
         Format::Template { text, separator } => {
+            crate::signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
             template(out, text, entry, &commit, &subject)?;
             if !separator {
                 out.write_all(b"\n")?;
@@ -223,6 +249,7 @@ fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> 
             write!(out, "commit {}", entry.id)?;
             decorate(out, entry, true)?;
             writeln!(out)?;
+            crate::signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
             if matches!(other, Format::Raw) {
                 out.write_all(split_message(&entry.data)?.0)?;
             } else {

@@ -162,6 +162,16 @@ impl Anchor {
         self.inner.rename_noreplace(from, to)
     }
 
+    /// Atomic no-replace rename between separately anchored directories.
+    pub(crate) fn rename_to(
+        &self,
+        from: &[u8],
+        destination: &Self,
+        to: &[u8],
+    ) -> Result<(), Error> {
+        self.inner.rename_to(from, &destination.inner, to)
+    }
+
     /// Create a Windows lock with DELETE access and deny delete sharing.
     #[cfg(windows)]
     pub(crate) fn create_lock(&self, rel: &[u8]) -> Result<rgit_fs_win::RenameSource, Error> {
@@ -173,8 +183,9 @@ impl Anchor {
         &self,
         file: &rgit_fs_win::RenameSource,
         to: &[u8],
+        replace: bool,
     ) -> Result<(), Error> {
-        self.inner.rename_lock(file, to)
+        self.inner.rename_lock(file, to, replace)
     }
 
     #[cfg(windows)]
