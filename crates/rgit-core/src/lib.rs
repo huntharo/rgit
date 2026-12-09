@@ -152,10 +152,12 @@ impl fmt::Display for ObjectKind {
 
 pub mod archive;
 pub mod blame;
+mod branch_query;
 pub mod bundle;
 pub mod check_meta;
 pub mod cherry;
 pub mod describe;
+pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
 mod diff;
 pub mod diff_plumbing;
 pub mod grep;
@@ -168,6 +170,8 @@ pub use diff::{DiffChange, DiffEntry, DiffSource};
 mod graph;
 pub use graph::GraphLimits;
 mod inspection;
+mod query_list;
+pub use query_list::{FileListing, FileSelection, TreeListing, TreeSelection};
 pub mod log_show;
 pub mod maintenance;
 pub mod range_diff;

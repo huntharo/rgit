@@ -378,6 +378,57 @@ fn ssh_signing_config_overrides_and_supported_key_algorithms() -> Result {
     Ok(())
 }
 
+#[test]
+fn signed_commit_all_stages_tracked_content_and_refuses_invalid_keys_before_writes() -> Result {
+    if !working_ssh_keygen() {
+        eprintln!("SKIP: ssh-keygen is unavailable");
+        return Ok(());
+    }
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let f = Fixture::new(hash, backend)?;
+            f.ssh("ed25519", &[])?;
+            fs::write(f.root.join("tracked"), b"staged by signed commit\n")?;
+            fs::write(f.root.join("untracked"), b"leave this untracked\n")?;
+
+            let head = f.git(&["rev-parse", "HEAD"])?.stdout;
+            let index = fs::read(f.root.join(".git/index"))?;
+            let objects = f.git(&["count-objects", "-v"])?.stdout;
+            f.rgit(&["commit", "-a", "-Smissing-key", "-m", "unpublished"], 128)?;
+            assert_eq!(f.git(&["rev-parse", "HEAD"])?.stdout, head);
+            assert_eq!(fs::read(f.root.join(".git/index"))?, index);
+            assert_eq!(f.git(&["count-objects", "-v"])?.stdout, objects);
+
+            f.rgit(&["commit", "-a", "-S", "-m", "signed tracked changes"], 0)?;
+            verified(&f.git(&["verify-commit", "HEAD"])?)?;
+            assert_eq!(
+                f.git(&["show", "HEAD:tracked"])?.stdout,
+                b"staged by signed commit\n"
+            );
+            assert_eq!(
+                f.git(&["show", ":tracked"])?.stdout,
+                b"staged by signed commit\n"
+            );
+            assert!(f.git(&["ls-files", "untracked"])?.stdout.is_empty());
+
+            fs::write(f.root.join("tracked"), b"staged by signed amend\n")?;
+            f.rgit(&["commit", "--amend", "--no-edit", "-a", "-S"], 0)?;
+            verified(&f.git(&["verify-commit", "HEAD"])?)?;
+            assert_eq!(
+                f.git(&["show", "HEAD:tracked"])?.stdout,
+                b"staged by signed amend\n"
+            );
+            assert_eq!(
+                f.git(&["show", ":tracked"])?.stdout,
+                b"staged by signed amend\n"
+            );
+            assert_eq!(f.git(&["rev-parse", "HEAD^"])?.stdout, head);
+            f.git(&["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
 fn shown(f: &Fixture) -> Result {
     let args = ["worktree", "list", "--porcelain", "-z"];
     let expected = f.git(&args)?.stdout;

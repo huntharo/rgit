@@ -19,7 +19,10 @@ mod apply;
 pub use apply::ApplyTarget;
 mod bisect;
 mod branch;
+mod branch_tracking;
+mod checkout;
 mod commit;
+mod commit_all;
 pub(crate) mod config;
 mod failpoint;
 mod index;
@@ -52,8 +55,9 @@ mod worktree;
 pub use crate::fsx::Hardening as FilesystemHardening;
 pub use bisect::{BisectAction, BisectMark, BisectOutcome};
 pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
+pub use checkout::{CheckoutStage, SwitchTarget};
 pub use commit::{AmendRequest, CommitOutcome, CommitRequest, Signature};
-pub use index::{AddOutcome, AddRefusal};
+pub use index::{AddOptions, AddOutcome, AddRefusal};
 pub use index_plumbing::{IndexEdit, ReadTreeMode, RefreshIssue, UpdateIndexOptions};
 pub use init::{
     InitOptions, InitPublishedError, ObjectFormat, RefFormat, init, init_with_ref_format,
@@ -71,7 +75,6 @@ pub use refs::{
 pub use remote::RemoteUrls;
 pub use reset::ResetMode;
 pub use stash::SavedStash;
-pub use switch::SwitchTarget;
 pub use update_ref::{RefAction, RefEdit};
 pub use worktree::{PrunedWorktree, Worktree, WorktreeTarget};
 

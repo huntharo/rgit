@@ -58,6 +58,12 @@ pub struct CommitOutcome {
     pub parent: Option<ObjectId>,
 }
 
+struct CommitMode {
+    allow_empty: bool,
+    amend: bool,
+    all: bool,
+}
+
 /// Per-worktree state files whose presence means another operation is in
 /// progress. Bisection is deliberately absent: C Git commits during bisect.
 const IN_PROGRESS: &[(&str, &str)] = &[
@@ -264,14 +270,25 @@ impl Repository {
     /// writing anything.
     fn plan_tree_from_index(&self, anchors: &RefAnchors) -> Result<TreePlan, Error> {
         let index = self.read_index_anchored(&anchors.git)?;
+        self.plan_tree_from_entries(anchors, &index.entries, &HashSet::new())
+    }
+
+    fn plan_tree_from_entries(
+        &self,
+        anchors: &RefAnchors,
+        entries: &[StoredEntry],
+        staged_objects: &HashSet<ObjectId>,
+    ) -> Result<TreePlan, Error> {
         let hash = self.object_hash();
-        if index.entries.iter().any(|entry| entry.stage != 0) {
+        if entries.iter().any(|entry| entry.stage != 0) {
             return Err(Error::UnmergedIndex);
         }
-        let mut files = Vec::with_capacity(index.entries.len());
-        for entry in &index.entries {
+        let mut files = Vec::with_capacity(entries.len());
+        for entry in entries {
             check_index_entry(entry, hash)?;
-            self.require_kind(anchors, entry.id, ObjectKind::Blob)?;
+            if !staged_objects.contains(&entry.id) {
+                self.require_kind(anchors, entry.id, ObjectKind::Blob)?;
+            }
             files.push((entry.path.as_slice(), entry.mode, entry.id));
         }
         Self::plan_trees(hash, &files)
@@ -297,7 +314,15 @@ impl Repository {
     /// branch), publishing via compare-and-swap against the HEAD target read
     /// before writing objects.
     pub fn commit(&self, request: &CommitRequest) -> Result<CommitOutcome, Error> {
-        self.commit_with_signing(request, Signing::Config)
+        self.commit_with_options(request, false)
+    }
+
+    pub fn commit_with_options(
+        &self,
+        request: &CommitRequest,
+        all: bool,
+    ) -> Result<CommitOutcome, Error> {
+        self.commit_with_options_and_signing(request, all, Signing::Config)
     }
 
     pub fn commit_with_signing(
@@ -305,16 +330,28 @@ impl Repository {
         request: &CommitRequest,
         signing: Signing<'_>,
     ) -> Result<CommitOutcome, Error> {
+        self.commit_with_options_and_signing(request, false, signing)
+    }
+
+    pub fn commit_with_options_and_signing(
+        &self,
+        request: &CommitRequest,
+        all: bool,
+        signing: Signing<'_>,
+    ) -> Result<CommitOutcome, Error> {
         let signer = self.commit_signer(signing)?;
-        if let Some(outcome) = self.commit_integration_merge(request, signer.as_ref())? {
+        if !all && let Some(outcome) = self.commit_integration_merge(request, signer.as_ref())? {
             return Ok(outcome);
         }
         self.commit_index(
             Some(&request.message),
             Some(&request.author),
             &request.committer,
-            request.allow_empty,
-            false,
+            CommitMode {
+                allow_empty: request.allow_empty,
+                amend: false,
+                all,
+            },
             signer.as_ref(),
         )
         .map(|(outcome, _)| outcome)
@@ -348,7 +385,15 @@ impl Repository {
     }
 
     pub fn amend(&self, request: &AmendRequest) -> Result<(CommitOutcome, Vec<u8>), Error> {
-        self.amend_with_signing(request, Signing::Config)
+        self.amend_with_options(request, false)
+    }
+
+    pub fn amend_with_options(
+        &self,
+        request: &AmendRequest,
+        all: bool,
+    ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        self.amend_with_options_and_signing(request, all, Signing::Config)
     }
 
     pub fn amend_with_signing(
@@ -356,13 +401,25 @@ impl Repository {
         request: &AmendRequest,
         signing: Signing<'_>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        self.amend_with_options_and_signing(request, false, signing)
+    }
+
+    pub fn amend_with_options_and_signing(
+        &self,
+        request: &AmendRequest,
+        all: bool,
+        signing: Signing<'_>,
+    ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let signer = self.commit_signer(signing)?;
         self.commit_index(
             request.message.as_deref(),
             request.author.as_ref(),
             &request.committer,
-            true,
-            true,
+            CommitMode {
+                allow_empty: true,
+                amend: true,
+                all,
+            },
             signer.as_ref(),
         )
     }
@@ -378,10 +435,14 @@ impl Repository {
         message: Option<&[u8]>,
         author: Option<&Signature>,
         committer: &Signature,
-        allow_empty: bool,
-        amend: bool,
+        mode: CommitMode,
         signer: Option<&Signer>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        let CommitMode {
+            allow_empty,
+            amend,
+            all,
+        } = mode;
         if self.is_bare() {
             return Err(Error::UnsupportedCapability("commit in a bare repository"));
         }
@@ -470,7 +531,30 @@ impl Repository {
             .ok_or_else(|| invalid_input("missing commit message"))?;
 
         // Decide on an in-memory tree so a refusal writes nothing.
-        let plan = self.plan_tree_from_index(&anchors)?;
+        let worktree = all.then(|| self.worktree_anchor()).transpose()?;
+        let _operation = all
+            .then(|| super::LockFile::acquire_at(&anchors.git, super::commit_all::GUARD))
+            .transpose()?;
+        if all
+            && super::branch::read(
+                &anchors.git,
+                super::commit_all::JOURNAL,
+                super::commit_all::LIMIT,
+            )?
+            .is_some()
+        {
+            return Err(Error::UnsupportedCapability("pending commit -a recovery"));
+        }
+        let staged = worktree
+            .as_ref()
+            .map(|worktree| self.prepare_commit_all(&anchors, worktree))
+            .transpose()?;
+        let plan = if let Some(staged) = &staged {
+            let objects = staged.blobs.iter().map(|(_, id, _)| *id).collect();
+            self.plan_tree_from_entries(&anchors, &staged.state.entries, &objects)?
+        } else {
+            self.plan_tree_from_index(&anchors)?
+        };
         let tree = plan.root;
         if !allow_empty && parent_tree.unwrap_or_else(|| ObjectId::empty_tree(hash)) == tree {
             return Err(Error::NothingToCommit);
@@ -521,6 +605,34 @@ impl Repository {
                 message: log_message,
             }),
         };
+        let stage_index = if let Some((staged, worktree)) = staged.as_ref().zip(worktree.as_ref()) {
+            let bytes = super::index::encode_index(&staged.state)?;
+            self.install_commit_all_blobs(&anchors, worktree, staged)?;
+            let mut index = super::LockFile::acquire_at(&anchors.git, b"index")?;
+            if super::index::read_index_bytes(&anchors.git)?.map(|(data, _)| data)
+                != staged.snapshot
+            {
+                return Err(Error::UnsupportedCapability(
+                    "index changed while staging for commit",
+                ));
+            }
+            if staged.changed {
+                index.write_all(&bytes)?;
+                index.sync_content()?;
+                super::commit_all::save(
+                    &anchors.git,
+                    &reference,
+                    parent,
+                    id,
+                    staged.snapshot.as_deref(),
+                    &bytes,
+                )?;
+                super::failpoint("commit-all.before-ref")?;
+            }
+            Some((index, staged.changed))
+        } else {
+            None
+        };
         // On a branch, publish_ref holds HEAD.lock across the publication and
         // requires HEAD to still name the branch, so HEAD cannot be re-pointed
         // (for example by a branch switch) in between; HEAD is not touched.
@@ -546,6 +658,11 @@ impl Repository {
                     parent,
                 },
             )?;
+        }
+        if let Some((index, true)) = stage_index {
+            super::failpoint("commit-all.after-ref")?;
+            index.publish_synced()?;
+            super::commit_all::clear(&anchors.git)?;
         }
         Ok((
             CommitOutcome {

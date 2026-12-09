@@ -1,0 +1,384 @@
+//! Branch selection and tracking configuration shared by revision and ref workflows.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
+    log_show::{commit_subject, split_message},
+    rev_list::QueryWalk,
+    store::{config::Config, glob::wild, odb::ReadSession},
+};
+
+#[derive(Default)]
+pub struct BranchSelection<'a> {
+    pub locals: bool,
+    pub remotes: bool,
+    pub patterns: &'a [Vec<u8>],
+    pub merged: Option<(&'a BStr, bool)>,
+    pub contains: Option<&'a BStr>,
+    pub verbose: bool,
+}
+
+pub struct BranchListing {
+    pub name: Vec<u8>,
+    pub current: bool,
+    pub id: ObjectId,
+    pub symbolic: Option<Vec<u8>>,
+    pub subject: Vec<u8>,
+    pub tracking: Option<TrackingStatus>,
+}
+
+pub struct TrackingStatus {
+    pub name: Vec<u8>,
+    pub counts: Option<(usize, usize)>,
+}
+
+impl Repository {
+    pub fn current_branch(&self) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .inner
+            .head_reference()?
+            .0
+            .map(|name| name[b"refs/heads/".len()..].to_vec()))
+    }
+
+    pub fn list_branches(
+        &self,
+        options: &BranchSelection<'_>,
+    ) -> Result<Vec<BranchListing>, Error> {
+        let (head, head_id) = self.inner.head_reference()?;
+        let refs = self.inner.query_branch_refs(|name| {
+            options.locals && name.starts_with(b"refs/heads/")
+                || options.remotes && name.starts_with(b"refs/remotes/")
+        })?;
+        let mut candidates = Vec::new();
+        let matches = |name: &[u8]| {
+            options.patterns.is_empty()
+                || options
+                    .patterns
+                    .iter()
+                    .any(|pattern| wild(pattern, name, false, false))
+        };
+        if options.locals
+            && head.is_none()
+            && matches(b"HEAD")
+            && let Some(id) = head_id
+        {
+            candidates.push((
+                self.detached_branch_label(id.into())?,
+                b"HEAD".to_vec(),
+                id.into(),
+                true,
+                None,
+            ));
+        }
+        for (reference, symbolic) in refs {
+            let full = reference.name;
+            let (name, pattern_name) = if let Some(short) = full.strip_prefix(b"refs/heads/") {
+                (short, short)
+            } else {
+                let short = &full[b"refs/remotes/".len()..];
+                (
+                    if options.locals {
+                        &full[b"refs/".len()..]
+                    } else {
+                        short
+                    },
+                    short,
+                )
+            };
+            if matches(pattern_name) {
+                candidates.push((
+                    name.to_vec(),
+                    full.clone(),
+                    reference.oid.into(),
+                    head.as_deref() == Some(full.as_slice()),
+                    symbolic.map(|target| short_ref(&target).to_vec()),
+                ));
+            }
+        }
+
+        let mut graph = QueryWalk::new(self, GraphLimits::default())?;
+        let merged = options
+            .merged
+            .map(|(revision, select)| {
+                let root = self.commit_id(revision)?;
+                graph.reachable([root]).map(|commits| (commits, select))
+            })
+            .transpose()?;
+        let contains = options
+            .contains
+            .map(|revision| {
+                let target = self.commit_id(revision)?;
+                let reached = graph.reachable(candidates.iter().map(|item| item.2))?;
+                containing_commits(&graph, reached, target)
+            })
+            .transpose()?;
+
+        let db = self.inner.object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let mut stats = HashMap::new();
+        let mut result = Vec::new();
+        for (name, full, id, current, symbolic) in candidates {
+            if merged
+                .as_ref()
+                .is_some_and(|(history, select)| history.contains(&id) != *select)
+                || contains
+                    .as_ref()
+                    .is_some_and(|commits| !commits.contains(&id))
+            {
+                continue;
+            }
+            let (subject, tracking) = if options.verbose && symbolic.is_none() {
+                let object = reader.peel(id.oid(), Some(ObjectKind::Commit.kernel()))?.1;
+                let subject = commit_subject(split_message(&object.data)?.1);
+                let mut tracking = None;
+                if let Some(short) = full.strip_prefix(b"refs/heads/")
+                    && let Some((name, upstream)) =
+                        crate::status::upstream(self.inner.config(), short)
+                {
+                    let counts = if let Some(other) = self.inner.exact_ref_id(&upstream)? {
+                        let other = other.into();
+                        let key = (id, other);
+                        Some(match stats.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                *entry.insert(self.ahead_behind(id, other)?)
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    tracking = Some(TrackingStatus { name, counts });
+                }
+                (subject, tracking)
+            } else {
+                (Vec::new(), None)
+            };
+            result.push(BranchListing {
+                name,
+                current,
+                id,
+                symbolic,
+                subject,
+                tracking,
+            });
+        }
+        Ok(result)
+    }
+
+    fn detached_branch_label(&self, actual: ObjectId) -> Result<Vec<u8>, Error> {
+        let log = self
+            .inner
+            .read_reflog(b"HEAD", usize::MAX)?
+            .unwrap_or_default();
+        let mut label = None;
+        for entry in log {
+            let Some((_, dest)) = crate::reflog::checkout_message(&entry.message) else {
+                continue;
+            };
+            if matches!(dest, b"HEAD" | b"@") {
+                continue;
+            }
+            let local = [b"refs/heads/".as_slice(), dest].concat();
+            let full = if rgit_kernel::refname::validate_refname(&local).is_ok()
+                && rgit_kernel::path::validate_path(&local).is_ok()
+                && self.inner.exact_ref_id(&local)? == Some(entry.new.oid())
+            {
+                local
+            } else if dest.iter().all(u8::is_ascii_hexdigit) {
+                self.abbreviate(entry.new)?.into_bytes()
+            } else {
+                dest.to_vec()
+            };
+            label = Some((entry.new, full));
+            break;
+        }
+        let (start, label) = match label {
+            Some(value) => value,
+            None => (actual, self.abbreviate(actual)?.into_bytes()),
+        };
+        let prefix = if actual == start {
+            b"(HEAD detached at ".as_slice()
+        } else {
+            b"(HEAD detached from "
+        };
+        Ok([prefix, &label, b")"].concat())
+    }
+}
+
+fn containing_commits(
+    graph: &QueryWalk,
+    reached: HashSet<ObjectId>,
+    target: ObjectId,
+) -> Result<HashSet<ObjectId>, Error> {
+    if !reached.contains(&target) {
+        return Ok(HashSet::new());
+    }
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for child in reached {
+        let node = graph.nodes.get(&child).ok_or(Error::GraphCycle)?;
+        for &parent in &node.parents {
+            #[cfg(test)]
+            crate::rev_list::REACHABILITY_WORK.with(|work| work.set(work.get() + 1));
+            children.entry(parent).or_default().push(child);
+        }
+    }
+    let mut pending = vec![target];
+    let mut result = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if result.insert(node)
+            && let Some(next) = children.remove(&node)
+        {
+            pending.extend(next);
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn short_ref(full: &[u8]) -> &[u8] {
+    [b"refs/heads/".as_slice(), b"refs/remotes/", b"refs/tags/"]
+        .into_iter()
+        .find_map(|prefix| full.strip_prefix(prefix))
+        .unwrap_or(full)
+}
+
+pub(crate) fn fetch_specs<'a>(
+    config: &'a Config,
+    remote: &'a [u8],
+) -> impl Iterator<Item = &'a [u8]> {
+    config
+        .entries()
+        .iter()
+        .filter(move |entry| {
+            entry.section.as_ref() == b"remote"
+                && entry.subsection.as_deref() == Some(remote)
+                && entry.name == b"fetch"
+        })
+        .filter_map(|entry| entry.value.as_deref())
+}
+
+pub(crate) fn fetch_destination(config: &Config, remote: &[u8], source: &[u8]) -> Option<Vec<u8>> {
+    fetch_mappings(config, remote, source, false).next()
+}
+
+pub(crate) fn fetch_mappings<'a>(
+    config: &'a Config,
+    remote: &'a [u8],
+    name: &'a [u8],
+    reverse: bool,
+) -> impl Iterator<Item = Vec<u8>> + 'a {
+    fetch_specs(config, remote).filter_map(move |spec| {
+        let spec = spec.strip_prefix(b"+").unwrap_or(spec);
+        let colon = spec.iter().position(|&byte| byte == b':')?;
+        let (source, dest) = (&spec[..colon], &spec[colon + 1..]);
+        let mapped = if reverse {
+            map_refspec(dest, source, name)?
+        } else {
+            map_refspec(source, dest, name)?
+        };
+        let source = if reverse { mapped.as_slice() } else { name };
+        (!fetch_specs(config, remote).any(|negative| {
+            negative
+                .strip_prefix(b"^")
+                .is_some_and(|pattern| refspec_capture(pattern, source).is_some())
+        }))
+        .then_some(mapped)
+    })
+}
+
+pub(crate) fn remotes(config: &Config) -> impl Iterator<Item = &[u8]> {
+    let names: std::collections::BTreeSet<_> = config
+        .entries()
+        .iter()
+        .filter(|entry| entry.section.as_ref() == b"remote")
+        .filter_map(|entry| entry.subsection.as_deref())
+        .collect();
+    names.into_iter()
+}
+
+fn refspec_capture<'a>(pattern: &[u8], name: &'a [u8]) -> Option<&'a [u8]> {
+    if let Some(star) = pattern.iter().position(|&byte| byte == b'*') {
+        name.strip_prefix(&pattern[..star])?
+            .strip_suffix(&pattern[star + 1..])
+    } else {
+        (pattern == name).then_some(&[])
+    }
+}
+
+fn map_refspec(source: &[u8], dest: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let captured = refspec_capture(source, name)?;
+    if dest.is_empty() {
+        None
+    } else if let Some(star) = dest.iter().position(|&byte| byte == b'*') {
+        Some([&dest[..star], captured, &dest[star + 1..]].concat())
+    } else {
+        Some(dest.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rev_list::REACHABILITY_WORK;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    #[test]
+    fn branch_ancestry_walks_have_linear_graph_work() -> Result<(), Box<dyn std::error::Error>> {
+        let mut results = Vec::new();
+        for n in [10, 100, 1000] {
+            let root = tempfile::tempdir()?;
+            crate::write::init(root.path(), &crate::write::InitOptions::default())?;
+            let mut import = Command::new("git")
+                .current_dir(root.path())
+                .arg("fast-import")
+                .arg("--quiet")
+                .stdin(Stdio::piped())
+                .spawn()?;
+            let mut stream = Vec::new();
+            for i in 1..=n {
+                write!(
+                    stream,
+                    "commit refs/heads/main\nmark :{i}\ncommitter T <t@example.com> 1 +0000\ndata 1\nx\n\n"
+                )?;
+            }
+            for i in 1..=n {
+                write!(stream, "reset refs/heads/tip-{i:04}\nfrom :{i}\n\n")?;
+            }
+            import
+                .stdin
+                .take()
+                .ok_or("missing git fast-import stdin")?
+                .write_all(&stream)?;
+            assert!(import.wait()?.success());
+            let repo = Repository::discover_history(root.path())?;
+            let middle = format!("tip-{:04}", n / 2);
+            let middle = BStr::new(middle.as_bytes());
+            let mut measurements = Vec::new();
+            for (merged, contains, expected) in [
+                (Some((middle, true)), None, n / 2),
+                (None, Some(middle), n / 2 + 2),
+            ] {
+                REACHABILITY_WORK.with(|work| work.set(0));
+                let rows = repo.list_branches(&BranchSelection {
+                    locals: true,
+                    merged,
+                    contains,
+                    ..BranchSelection::default()
+                })?;
+                assert_eq!(rows.len(), expected);
+                measurements.push(REACHABILITY_WORK.with(std::cell::Cell::get));
+            }
+            results.push(measurements);
+        }
+        for pair in results.windows(2) {
+            for (&small, &large) in pair[0].iter().zip(&pair[1]) {
+                assert!(small > 0 && large <= 11 * small, "{small} -> {large}");
+            }
+        }
+        Ok(())
+    }
+}

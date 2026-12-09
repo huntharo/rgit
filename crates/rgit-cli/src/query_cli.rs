@@ -428,7 +428,7 @@ fn rev_parse(
                 short = Some(Some(std::str::from_utf8(&raw[8..])?.parse::<usize>()?));
                 false
             }
-            (true, raw) if raw.starts_with(b"-") => {
+            (true, raw) if raw != b"-" && raw.starts_with(b"-") => {
                 out.write_all(raw)?;
                 writeln!(out)?;
                 false

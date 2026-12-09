@@ -52,59 +52,43 @@ impl Repository {
     pub(crate) fn tree_entries_at(
         &self,
         common: &Anchor,
-        mut id: ObjectId,
+        id: ObjectId,
     ) -> Result<Vec<IndexEntry>, Error> {
         let mut objects = InspectionObjects::new(self, common)?;
         let kind = self.object_hash();
-        for _ in 0..64 {
-            let (actual, data) = objects.read(id)?;
-            match actual {
-                ObjectKind::Tree => {
-                    let mut pending = vec![(Vec::new(), data)];
-                    let mut entries = Vec::new();
-                    while let Some((directory, data)) = pending.pop() {
-                        for entry in decode_tree(&data, kind)? {
-                            let mut path = directory.clone();
-                            path.extend_from_slice(entry.name);
-                            validate_path(&path)?;
-                            let id = entry.oid.into();
-                            if entry.mode == tree::TreeMode::Tree {
-                                let (actual, data) = objects.read(id)?;
-                                if actual != ObjectKind::Tree {
-                                    return Err(Error::UnexpectedKind {
-                                        expected: ObjectKind::Tree,
-                                        actual,
-                                    });
-                                }
-                                path.push(b'/');
-                                pending.push((path, data));
-                                continue;
-                            }
-                            entries.push(IndexEntry {
-                                path,
-                                id,
-                                mode: tree_mode_bits(entry.mode),
-                                stage: 0,
-                                assume_unchanged: false,
-                                skip_worktree: false,
-                                intent_to_add: false,
-                            });
-                        }
+        let mut pending = vec![(Vec::new(), objects.tree(id, kind)?)];
+        let mut entries = Vec::new();
+        while let Some((directory, data)) = pending.pop() {
+            for entry in decode_tree(&data, kind)? {
+                let mut path = directory.clone();
+                path.extend_from_slice(entry.name);
+                validate_path(&path)?;
+                let id = entry.oid.into();
+                if entry.mode == tree::TreeMode::Tree {
+                    let (actual, data) = objects.read(id)?;
+                    if actual != ObjectKind::Tree {
+                        return Err(Error::UnexpectedKind {
+                            expected: ObjectKind::Tree,
+                            actual,
+                        });
                     }
-                    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-                    return Ok(entries);
+                    path.push(b'/');
+                    pending.push((path, data));
+                    continue;
                 }
-                ObjectKind::Commit => id = object_link(&data, b"tree ", kind)?,
-                ObjectKind::Tag => id = object_link(&data, b"object ", kind)?,
-                actual => {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Tree,
-                        actual,
-                    });
-                }
+                entries.push(IndexEntry {
+                    path,
+                    id,
+                    mode: tree_mode_bits(entry.mode),
+                    stage: 0,
+                    assume_unchanged: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                });
             }
         }
-        Err(Error::PeelLimit)
+        entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
     }
 
     pub(crate) fn decode_index(
@@ -421,6 +405,24 @@ impl InspectionObjects {
         })
     }
 
+    pub(crate) fn tree(&mut self, mut id: ObjectId, kind: HashKind) -> Result<Vec<u8>, Error> {
+        for _ in 0..64 {
+            let (actual, data) = self.read(id)?;
+            match actual {
+                ObjectKind::Tree => return Ok(data),
+                ObjectKind::Commit => id = object_link(&data, b"tree ", kind)?,
+                ObjectKind::Tag => id = object_link(&data, b"object ", kind)?,
+                actual => {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Tree,
+                        actual,
+                    });
+                }
+            }
+        }
+        Err(Error::PeelLimit)
+    }
+
     pub(crate) fn read(&mut self, id: ObjectId) -> Result<(ObjectKind, Vec<u8>), Error> {
         if id.is_empty_tree() {
             return Ok((ObjectKind::Tree, Vec::new()));
@@ -507,14 +509,20 @@ pub(crate) fn object_link_line(
     Ok(id)
 }
 
-pub(crate) fn validate_path(path: &[u8]) -> Result<(), Error> {
-    if rgit_kernel::path::validate_path(path).is_err() {
-        #[cfg(unix)]
-        if path.split(|&byte| byte == b'/').all(valid_unix_component) {
-            return Ok(());
-        }
-        return Err(Error::InvalidPath(path.to_vec()));
+/// Validate repository path structure without applying native filename rules.
+pub(crate) fn validate_git_path(path: &[u8]) -> Result<(), Error> {
+    if rgit_kernel::path::validate_path(path).is_ok() {
+        return Ok(());
     }
+    #[cfg(unix)]
+    if path.split(|&byte| byte == b'/').all(valid_unix_component) {
+        return Ok(());
+    }
+    Err(Error::InvalidPath(path.to_vec()))
+}
+
+pub(crate) fn validate_path(path: &[u8]) -> Result<(), Error> {
+    validate_git_path(path)?;
     // Windows device names and pathname characters are a platform
     // capability check beyond the kernel's portable .git-alias policy.
     #[cfg(windows)]

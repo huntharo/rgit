@@ -22,17 +22,17 @@ execution is prohibited.
 | `rgit -C <directory> cat-file -t <object>` | Object type. |
 | `rgit -C <directory> cat-file -s <object>` | Uncompressed object byte length. |
 | `rgit -C <directory> cat-file <type> <object>` | Raw bytes for blob/tree/commit/tag, with bounded tag/commit peeling to the requested type. |
-| `rgit -C <directory> show-ref` | Sorted refs and unpeeled object IDs; empty list exits 1. Collect all refs before output so corruption cannot look like partial success. |
-| `rgit -C <directory> ls-files [-s/--stage] [-u/--unmerged] [-z]` | Index paths, optionally modes, object IDs and conflict stages; unmerged implies stage output. |
-| `rgit -C <directory> ls-tree -r [--name-only] [-z] <revision>` | Flattened recursive tree entries, including symlinks and gitlinks. |
+| `rgit show-ref [--heads] [--tags] [--verify] [--hash[=<n>]] [--abbrev[=<n>]] [-d] [-q] [<pattern>...]` | List sorted refs matched by complete trailing components. With `--verify`, match full ref names. `--exists <ref>` tests the stored reference and exits 0 when found, 2 when absent, or 1 on lookup failure. |
+| `rgit ls-files [-c] [-o] [-i] [-m] [-d] [--exclude-standard] [-s] [-u] [-z] [<pathspec>...]` | Select cached, untracked, ignored, modified or deleted paths. Unmerged output includes all conflict stages. Standard excludes use the repository ignore cache. |
+| `rgit ls-tree [-r] [-d] [-t] [-l] [--name-only] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
 | `rgit -C <directory> status [--porcelain[=v1\|v2]] [--branch] [-s] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames]` | Porcelain v1 and v2 changes, with tracked, untracked and ignored groups separately sorted. Default output is short, not Git's long human format. |
 | `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
 | `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases are sorted by object ID; plain mode returns one of them. |
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
-| `rgit -C <directory> add [--] <path>...` | Stage literal files or directories relative to `-C` (`.` for all). No pathspec magic or globbing. Silent on success. |
-| `rgit -C <directory> commit [-q] -m <message>... [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
+| `rgit add [-u\|-A] [-f] [--] [<path>...]` | Stage literal files or directories relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. |
+| `rgit commit [-q] [-a/--all] -m <message>... [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--no-ff\|--ff-only] [-m <message>] <revision>` | Integrate one commit. The default fast-forwards when possible and otherwise creates a two-parent merge. |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
@@ -60,10 +60,37 @@ execution is prohibited.
 | `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
 
 `-C` accepts one directory. A rev-parse invocation can combine queries. Other
-commands/options fail explicitly. Show-ref filtering, JSON output and full Git
+commands/options fail explicitly. JSON output and full Git
 revision/config compatibility are outside this contract.
 Argument errors exit 2; operation errors exit 128. Diagnostic prose differs from
 C Git. A closed output pipe ends without a panic.
+
+## Checkout, branch and revision aliases
+
+| Invocation | Contract |
+| --- | --- |
+| `checkout <branch>`, `checkout -b <name> [<start>]`, `checkout -B <name> [<start>]`, `checkout --detach [<revision>]` | Switch between branches and detached commits. A unique remote fetch mapping can create a local tracking branch. Refuse conflicting edits unless forced. Untracked obstructions are preserved even with force. |
+| `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. |
+| `branch [-a\|-r] [-v\|-vv] [--list] [--merged [<commit>]\|--no-merged [<commit>]] [--contains [<commit>]] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--show-current` prints the attached branch name. |
+| `branch -u <upstream> [<branch>]`, `branch --unset-upstream [<branch>]` | Replace or remove the repository-local tracking configuration through one `config.lock` publication. |
+
+`@{u}` and `@{upstream}` resolve the configured upstream of the current or
+named branch. Remote upstreams use the configured fetch refspec. `@{-N}`
+reads checkout messages from the HEAD reflog in either ref store. Checkout,
+switch, merge, branch rename and deletion, and rev-parse accept `-` for the
+previous checkout. C Git accepts `@{-1}` in rev-parse and treats a bare
+`-` there as an option.
+
+Checkout and `commit -a` record pending index or worktree publication in
+the per-worktree Git directory. A subsequent checkout replays a pending
+checkout before performing another request. `commit -a` publishes the saved
+index if the commit was published, or retries staging when HEAD still holds
+the expected old value. Recovery compares the observed images to the journal
+and refuses unrelated edits. After a process interruption, remove stale locks
+only after confirming their owner has exited. Reftable checkout currently
+covers standalone worktrees. The checkout CLI uses silent success output and
+literal file and directory pathspecs. Explicit ignored add operands refuse the
+whole command.
 
 ## History search and patch equivalence
 
@@ -851,8 +878,9 @@ boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
 
 `commit -S[<key>]` and `--gpg-sign[=<key>]` sign the commit or amended
 commit when `gpg.format=ssh`. `commit.gpgSign` enables the same behavior
-without a flag. `--no-gpg-sign` overrides the setting. `tag -s` and
-`--sign` sign an annotation supplied with `-m`. `tag.gpgSign` and
+without a flag. `--no-gpg-sign` overrides the setting. Pass `-a` with
+the signing flag to stage tracked changes and sign the resulting commit.
+`tag -s` and `--sign` sign an annotation supplied with `-m`. `tag.gpgSign` and
 `tag.forceSignAnnotated` apply to configured tag creation. `--no-sign`
 disables signing. A requested signature needs an unencrypted OpenSSH private
 key. Relative key and trust-file paths start at the worktree root or the bare

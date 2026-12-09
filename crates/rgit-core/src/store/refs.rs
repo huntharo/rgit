@@ -34,6 +34,8 @@ enum Value {
     Symbolic(Vec<u8>),
 }
 
+type RefAndSymref = (Reference, Option<Vec<u8>>);
+
 impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
         let result = self.reference_names_and_ids()?;
@@ -61,6 +63,26 @@ impl Repository {
         select: impl Fn(&[u8]) -> bool,
         skip_dangling: bool,
     ) -> Result<Vec<Reference>, Error> {
+        Ok(self
+            .query_refs_impl(select, skip_dangling, false)?
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect())
+    }
+
+    pub(crate) fn query_branch_refs(
+        &self,
+        select: impl Fn(&[u8]) -> bool,
+    ) -> Result<Vec<RefAndSymref>, Error> {
+        self.query_refs_impl(select, true, true)
+    }
+
+    fn query_refs_impl(
+        &self,
+        select: impl Fn(&[u8]) -> bool,
+        skip_dangling: bool,
+        read_symbolic: bool,
+    ) -> Result<Vec<RefAndSymref>, Error> {
         let refs = RefView::open(self)?;
         let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
         if let Some(table) = &refs.table {
@@ -96,11 +118,22 @@ impl Repository {
                 Ok(None) => return Err(Error::MissingRef(name)),
                 Err(error) => return Err(error),
             };
-            result.push(Reference {
-                name,
-                oid: target.oid,
-                peeled: target.peeled,
-            });
+            let symbolic = if read_symbolic
+                && name.starts_with(b"refs/remotes/")
+                && let Some(Value::Symbolic(target)) = refs.value(&name)?
+            {
+                Some(target)
+            } else {
+                None
+            };
+            result.push((
+                Reference {
+                    name,
+                    oid: target.oid,
+                    peeled: target.peeled,
+                },
+                symbolic,
+            ));
         }
         Ok(result)
     }
@@ -174,6 +207,8 @@ impl Repository {
         strict: bool,
     ) -> Result<Option<Vec<u8>>, Error> {
         let view = RefView::open(self)?;
+        let expanded = self.revision_alias(name, &view)?;
+        let name = expanded.as_deref().unwrap_or(name);
         let candidates = dwim(name);
         for full in candidates {
             if validate_name(&full).is_err() || view.value(&full)?.is_none() {
@@ -245,6 +280,13 @@ impl Repository {
         }
     }
 
+    pub(crate) fn raw_ref_exists(&self, name: &[u8]) -> Result<bool, Error> {
+        if validate_name(name).is_err() {
+            return Ok(false);
+        }
+        Ok(RefView::open(self)?.value(name)?.is_some())
+    }
+
     pub(crate) fn exact_ref_id(&self, name: &[u8]) -> Result<Option<Oid>, Error> {
         validate_name(name)?;
         Ok(RefView::open(self)?
@@ -302,6 +344,71 @@ impl Repository {
             .any(|name| name.starts_with(b"refs/replace/")))
     }
 
+    pub(crate) fn previous_checkout(&self, count: usize) -> Result<Option<Vec<u8>>, Error> {
+        if count == 0 {
+            return Ok(None);
+        }
+        Ok(self
+            .read_reflog(b"HEAD", usize::MAX)?
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                crate::reflog::checkout_message(&entry.message).map(|(source, _)| source.to_vec())
+            })
+            .nth(count - 1))
+    }
+
+    pub(crate) fn checkout_alias(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let digits = if name == b"-" {
+            &b"1"[..]
+        } else if let Some(digits) = name.strip_prefix(b"@{-").and_then(|n| n.strip_suffix(b"}")) {
+            digits
+        } else {
+            return Ok(None);
+        };
+        let count = std::str::from_utf8(digits)
+            .ok()
+            .filter(|_| digits.iter().all(u8::is_ascii_digit))
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| Error::InvalidRef(name.to_vec()))?;
+        Ok(Some(
+            self.previous_checkout(count)?
+                .ok_or_else(|| Error::MissingRef(name.to_vec()))?,
+        ))
+    }
+
+    fn revision_alias(&self, name: &[u8], refs: &RefView<'_>) -> Result<Option<Vec<u8>>, Error> {
+        if let Some(prior) = self.checkout_alias(name)? {
+            return Ok(Some(prior));
+        }
+        let Some(branch) = name
+            .strip_suffix(b"@{upstream}")
+            .or_else(|| name.strip_suffix(b"@{u}"))
+        else {
+            return Ok(None);
+        };
+        let key = if branch.is_empty() || branch == b"HEAD" || branch == b"@" {
+            match refs.value(b"HEAD")? {
+                Some(Value::Symbolic(target)) => target,
+                _ => return Err(Error::Unsupported("upstream of detached HEAD")),
+            }
+        } else if branch.starts_with(b"refs/heads/") {
+            branch.to_vec()
+        } else {
+            [b"refs/heads/".as_slice(), branch].concat()
+        };
+        let short = key
+            .strip_prefix(b"refs/heads/")
+            .ok_or_else(|| Error::InvalidRef(key.clone()))?;
+        if refs.value(&key)?.is_none() {
+            return Err(Error::MissingRef(key));
+        }
+        let (_, full) = crate::status::upstream(self.config(), short)
+            .ok_or(Error::Unsupported("no upstream configured for branch"))?;
+        validate_name(&full)?;
+        Ok(Some(full))
+    }
+
     /// Resolve object IDs and refs, with bounded ancestry and peeling suffixes.
     pub fn resolve(&self, revision: &[u8]) -> Result<Oid, Error> {
         if revision.len() > REF_LIMIT {
@@ -315,6 +422,8 @@ impl Repository {
             .position(|&b| matches!(b, b'^' | b'~'))
             .unwrap_or(revision.len());
         let (name, suffixes) = revision.split_at(end);
+        let expanded = self.revision_alias(name, &refs)?;
+        let name = expanded.as_deref().unwrap_or(name);
         let mut oid = if name.len() == self.format().hash.byte_len() * 2
             && name.iter().all(u8::is_ascii_hexdigit)
         {
@@ -497,19 +606,24 @@ impl<'a> RefView<'a> {
         if let Some(table) = &self.table {
             return Ok(table.get(name).cloned());
         }
-        let local = name == b"HEAD" || is_per_worktree(name);
+        let local = matches!(name, b"HEAD" | b"ORIG_HEAD") || is_per_worktree(name);
         let root = if local {
             &self.repo.git
         } else {
             self.repo.shared()
         };
-        // A directory where a ref could live is normal, as is an absent
-        // parent. Other entries still go through the no-follow open.
-        if root.lstat(name)?.is_some_and(|meta| meta.kind == Kind::Dir) {
-            return Ok(self.packed.get(name).copied().map(Value::Direct));
+        // Descending through a leaf or looking up a directory does not name a ref.
+        let packed = || self.packed.get(name).copied().map(Value::Direct);
+        match root.lstat(name) {
+            Ok(Some(meta)) if meta.kind != Kind::Dir => {}
+            Ok(_) => return Ok(packed()),
+            Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                return Ok(packed());
+            }
+            Err(error) => return Err(error.into()),
         }
         let Some(bytes) = read_optional(root, name, REF_LIMIT)? else {
-            return Ok(self.packed.get(name).copied().map(Value::Direct));
+            return Ok(packed());
         };
         let bytes = bytes.trim_ascii_end();
         if let Some(symref) = bytes.strip_prefix(b"ref:") {
@@ -579,7 +693,7 @@ fn dwim(name: &[u8]) -> [Vec<u8>; 6] {
 }
 
 fn validate_name(name: &[u8]) -> Result<(), Error> {
-    if name == b"HEAD" {
+    if matches!(name, b"HEAD" | b"ORIG_HEAD") {
         return Ok(());
     }
     if name.len() > REF_LIMIT
