@@ -1,0 +1,59 @@
+# Audit the locked workspace graph across the release targets.
+[graph]
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+all-features = false
+
+[licenses]
+# Permissive licenses from the Pwr family allowlist. Keep about.toml in sync.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BlueOak-1.0.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Python-2.0",
+    "Unlicense",
+    # Unicode License v3 covers Unicode data, e.g. in unicode-ident.
+    "Unicode-3.0",
+    # The permissive zlib license is one of zlib-rs's options.
+    "Zlib",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+private = { ignore = true }
+
+[[licenses.exceptions]]
+# webpki-roots redistributes Mozilla's root certificate list as permissively
+# licensed data under the Community Data License Agreement.
+crate = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
+
+[advisories]
+# Vulnerabilities are errors. Also fail unmaintained and unsound advisories
+# anywhere in the dependency graph.
+yanked = "warn"
+unmaintained = "all"
+unsound = "all"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+# cargo-deny package specs match exact names. scripts/check-policy.py also
+# rejects every gix-* name in the manifests and lockfile without a target filter.
+deny = [{ crate = "gix", reason = "ADR-0005 requires a zero-Gitoxide workspace" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -11,18 +11,18 @@ publish.workspace = true
 failpoints = []
 
 [dependencies]
-bstr = { version = "=1.13.1", default-features = false, features = ["std"] }
-base64 = "0.22"
-puressh = { version = "=0.1.4", default-features = false, features = ["client"] }
-rustls-rustcrypto = "=0.1.0-pre.0"
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-unicode-normalization = "=0.1.26"
+bstr = { version = "1.14.0", default-features = false, features = ["std"] }
+base64.workspace = true
+puressh = { workspace = true, features = ["client"] }
+rustls.workspace = true
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+unicode-normalization = "0.1.26"
 rgit-kernel = { path = "../rgit-kernel" }
 similar.workspace = true
-crc32fast = "=1.5.5"
-sha1dc = "=0.1.5"
-sha2 = { version = "=0.11.1", default-features = false }
-zlib-rs = "=0.6.8"
+crc32fast = "1.5.6"
+sha1dc = "0.1.5"
+sha2 = { version = "0.11.3", default-features = false }
+zlib-rs = "0.6.9"
 
 # Safe atomic no-replace rename and no-follow/non-blocking opens.
 [target.'cfg(unix)'.dependencies]

@@ -156,6 +156,8 @@ impl<'a> Http<'a> {
                 .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
                 .into()
         };
+        #[expect(deprecated, reason = "ring supports classical TLS key exchange only")]
+        let provider = rustls::crypto::ring::default_provider();
         let config = ureq::Agent::config_builder()
             .max_redirects(0)
             .http_status_as_error(false)
@@ -168,7 +170,7 @@ impl<'a> Http<'a> {
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .root_certs(roots)
-                    .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
+                    .unversioned_rustls_crypto_provider(Arc::new(provider))
                     .build(),
             )
             .build();
