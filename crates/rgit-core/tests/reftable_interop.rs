@@ -297,6 +297,34 @@ fn git_and_rgit_append_compact_and_reopen_both_hashes() -> TestResult {
         );
         run(root, &["fsck", "--strict"])?;
 
+        let compacted = fs::read_to_string(table_dir.join("tables.list"))?;
+        let guard = table_dir.join(format!("{}.lock", compacted.trim()));
+        fs::write(&guard, b"keep the log-only table separate")?;
+        stack.update(
+            &[],
+            &[native_log(
+                hash,
+                &id,
+                b"refs/heads/rgit-tip",
+                b"log-only append".to_vec(),
+            )],
+        )?;
+        fs::remove_file(guard)?;
+        let tables = fs::read_to_string(table_dir.join("tables.list"))?;
+        let log_table =
+            fs::read(table_dir.join(tables.lines().last().ok_or("no log-only table")?))?;
+        let (header, sections, _) = rgit_kernel::reftable::Sections::decode(&log_table)?;
+        assert_eq!(sections.logs, 0);
+        assert_eq!(log_table[header.version.header_size()], b'g');
+        let log = run(
+            root,
+            &["reflog", "show", "--format=%gs", "refs/heads/rgit-tip"],
+        )?;
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            ["log-only append", "native append"]
+        );
+
         // Git can append again after both native publications.
         run(root, &["update-ref", "refs/heads/git-after-rgit", &second])?;
         let after = stack.snapshot()?.ok_or("missing final stack")?;
@@ -305,9 +333,89 @@ fn git_and_rgit_append_compact_and_reopen_both_hashes() -> TestResult {
             Some(&&RefValue::Direct(id))
         );
         run(root, &["fsck", "--strict"])?;
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        git_observes_native_recovery(root, &stack, format, &second)?;
         eprintln!(
             "PASS: bidirectional Git reftable {format} with refs, peeled tags, logs, compaction and fsck"
         );
     }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+#[test]
+fn differential_crash_child() -> TestResult {
+    if let Some(root) = std::env::var_os("RGIT_REFTABLE_INTEROP_CRASH") {
+        let hash = match std::env::var("RGIT_REFTABLE_INTEROP_HASH")?.as_str() {
+            "sha1" => Hash::Sha1,
+            "sha256" => Hash::Sha256,
+            _ => return Err("unsupported hash fixture".into()),
+        };
+        let id = oid(&std::env::var("RGIT_REFTABLE_INTEROP_ID")?)?;
+        let stack = Stack::open(&Path::new(&root).join(".git"), hash)?;
+        let name = b"refs/heads/rgit-crash-candidate".to_vec();
+        stack.update(
+            &[Change {
+                name: name.clone(),
+                expected: None,
+                value: RefValue::Direct(id.clone()),
+            }],
+            &[native_log(hash, &id, &name, b"crash transaction".to_vec())],
+        )?;
+        return Err("configured crash did not occur".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "failpoints", debug_assertions))]
+fn git_observes_native_recovery(root: &Path, stack: &Stack, format: &str, id: &str) -> TestResult {
+    for (point, published) in [("lock.before-rename", false), ("lock.after-rename", true)] {
+        let child = Command::new(std::env::current_exe()?)
+            .args(["--exact", "differential_crash_child"])
+            .env("RGIT_REFTABLE_INTEROP_CRASH", root)
+            .env("RGIT_REFTABLE_INTEROP_HASH", format)
+            .env("RGIT_REFTABLE_INTEROP_ID", id)
+            .env("RGIT_FAILPOINT", point)
+            .output()?;
+        assert!(
+            !child.status.success() && child.status.code() != Some(101),
+            "{child:?}"
+        );
+        let name = "refs/heads/rgit-crash-candidate";
+        let output = git(root)
+            .args(["show-ref", "--verify", "--quiet", name])
+            .output()?;
+        assert!(if published {
+            output.status.success()
+        } else {
+            output.status.code() == Some(1)
+        });
+        if published {
+            assert_eq!(run(root, &["rev-parse", name])?.trim(), id);
+            assert_eq!(
+                run(root, &["reflog", "show", "--format=%gs", name])?.trim(),
+                "crash transaction"
+            );
+        } else {
+            // The crashed process is gone and this fixture owns its stale lock.
+            fs::remove_file(root.join(".git/reftable/tables.list.lock"))?;
+            // A compaction interrupted before publication can also leave
+            // its own input locks. Git could read throughout the interruption.
+            let dir = root.join(".git/reftable");
+            for table in fs::read_to_string(dir.join("tables.list"))?.lines() {
+                let lock = dir.join(format!("{table}.lock"));
+                if lock.exists() {
+                    fs::remove_file(lock)?;
+                }
+            }
+        }
+        run(root, &["fsck", "--strict"])?;
+    }
+    let compacted = stack.snapshot()?.ok_or("missing recovered stack")?;
+    assert_eq!(
+        refs(&compacted).get(&b"refs/heads/rgit-crash-candidate"[..]),
+        Some(&&RefValue::Direct(oid(id)?))
+    );
+    eprintln!("PASS: Git verified {format} refs and reflogs around native crash recovery");
     Ok(())
 }

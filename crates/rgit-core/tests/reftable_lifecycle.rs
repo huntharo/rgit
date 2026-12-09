@@ -153,6 +153,35 @@ fn concurrent_compaction_retains_or_supersedes_every_acknowledgment() -> TestRes
 }
 
 #[test]
+fn append_compacts_geometrically_and_prunes_obsolete_tables() -> TestResult {
+    let root = tempfile::tempdir()?;
+    fixture(root.path())?;
+    let stack = Stack::open(root.path(), Hash::Sha1)?;
+    let dir = root.path().join("reftable");
+    let list = dir.join("tables.list");
+    let first = b"refs/heads/first";
+    let second = b"refs/heads/other";
+    assert_eq!(stack.update(&[change(first, None, direct(1))], &[])?, 1);
+    let base = fs::read_to_string(&list)?;
+    assert_eq!(stack.update(&[change(second, None, direct(2))], &[])?, 2);
+    let compacted = fs::read_to_string(&list)?;
+    assert_eq!(compacted.lines().count(), 1);
+    assert_ne!(compacted, base);
+    let table = stack
+        .snapshot()?
+        .ok_or("missing automatically compacted stack")?;
+    assert_eq!((table.header.min, table.header.max), (1, 2));
+    assert_eq!(value(Some(&table), first), Some((1, &direct(1))));
+    assert_eq!(value(Some(&table), second), Some((2, &direct(2))));
+    let obsolete = dir.join(base.trim());
+    assert!(obsolete.is_file());
+    assert_eq!(stack.prune()?, 1);
+    assert!(!obsolete.exists());
+    assert!(dir.join(compacted.trim()).is_file());
+    Ok(())
+}
+
+#[test]
 fn corruption_and_foreign_locks_refuse_without_publication() -> TestResult {
     let root = tempfile::tempdir()?;
     fixture(root.path())?;
@@ -175,6 +204,14 @@ fn corruption_and_foreign_locks_refuse_without_publication() -> TestResult {
     let saved = fs::read_to_string(&list)?;
     let table = table_dir.join(saved.trim());
     let bytes = fs::read(&table)?;
+    let stale = [
+        change(b"refs/heads/other", None, direct(4)),
+        change(SHARED, Some(direct(2)), direct(3)),
+    ];
+    assert!(matches!(stack.update(&stale, &[]), Err(Error::Conflict(name)) if name == SHARED));
+    assert_eq!(fs::read_to_string(&list)?, saved);
+    assert_eq!(fs::read_dir(&table_dir)?.count(), 2);
+
     let mut damage = bytes.clone();
     damage[0] ^= 1;
     fs::write(&table, &damage)?;

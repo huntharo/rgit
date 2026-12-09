@@ -185,7 +185,8 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Table, Error> {
             sections.object_index,
             false,
         ),
-        (Section::Log, Section::LogIndex, sections.log_index, true),
+        // Git can omit the index for a small number of log blocks.
+        (Section::Log, Section::LogIndex, sections.log_index, false),
     ] {
         if root == 0 {
             if required
