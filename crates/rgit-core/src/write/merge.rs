@@ -115,7 +115,9 @@ impl Repository {
         let dir = self.work_dir().ok_or(Error::UnsupportedCapability(
             "integration requires a worktree",
         ))?;
-        match LocalRepository::open(crate::store::Repository::discover_transport(dir)?)?.head()? {
+        match LocalRepository::from_store(crate::store::Repository::discover_transport(dir)?)?
+            .head()?
+        {
             Head::Branch(name) => Ok(Some(name[b"refs/heads/".len()..].to_vec())),
             Head::Detached(_) => Ok(None),
         }
@@ -337,7 +339,8 @@ impl<'a> History<'a> {
         let worktree = repo.work_dir().ok_or(Error::UnsupportedCapability(
             "integration requires a worktree",
         ))?;
-        let local = LocalRepository::open(crate::store::Repository::discover_transport(worktree)?)?;
+        let local =
+            LocalRepository::from_store(crate::store::Repository::discover_transport(worktree)?)?;
         for (selected, held) in [
             (repo.git_dir_anchor()?, &local.git),
             (repo.common_anchor()?, &local.common),
@@ -386,13 +389,6 @@ impl<'a> History<'a> {
                     ));
                 }
             }
-        }
-        if let Some(state) = State::load(&self.local.git, self.local.hash())?
-            && !externally_finished(&self.local.git, &state)?
-        {
-            return Err(Error::UnsupportedCapability(
-                "in-progress repository operation",
-            ));
         }
         for name in [MODE, MESSAGE, b"REBASE_HEAD", b"BISECT_LOG"] {
             if self.local.git.lstat(name)?.is_some() {
@@ -571,7 +567,7 @@ impl<'a> History<'a> {
             &plan.worktree,
             &paths,
             true,
-            (&self.db, &plan.blobs),
+            (&self.db, Some(&plan.blobs)),
         )?;
         checkout.require_clean_tree(wt, &ours, &self.db)?;
         Ok(Prepared {
@@ -751,7 +747,7 @@ impl<'a> History<'a> {
             .iter()
             .map(|(path, leaf)| (path.as_slice(), leaf.mode, ObjectId::from(leaf.oid)))
             .collect();
-        let plan = self.repo.plan_trees(&entries)?;
+        let plan = Repository::plan_trees(self.local.hash(), &entries)?;
         self.repo.write_planned_trees(&self.local.common, &plan)?;
         Ok(plan.root.oid())
     }
@@ -1052,7 +1048,7 @@ impl<'a> History<'a> {
             | Phase::Publishing { worktree: tree, .. } => Some(tree),
         };
         if let Some(tree) = planned {
-            source.extend(self.local.tree_at(tree, &self.db)?);
+            source.extend(self.local.flatten_tree(&self.db, tree)?);
         }
         for entry in snapshot.decode(&self.local)?.entries {
             source.insert(
@@ -1432,6 +1428,16 @@ fn remove_file(root: &Anchor, name: &[u8]) -> Result<(), Error> {
         root.sync()?;
     }
     Ok(())
+}
+
+pub(super) fn integration_in_progress(
+    git: &Anchor,
+    hash: rgit_kernel::oid::HashKind,
+) -> Result<bool, Error> {
+    let Some(state) = State::load(git, hash)? else {
+        return Ok(false);
+    };
+    Ok(!externally_finished(git, &state)?)
 }
 
 fn externally_finished(git: &Anchor, state: &State) -> Result<bool, Error> {

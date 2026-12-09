@@ -1,6 +1,6 @@
 //! Byte-oriented repository-local Git config (git-config CONFIGURATION FILE).
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use super::{Error, HashKind};
 
@@ -17,31 +17,44 @@ pub struct Entry {
 pub struct Config {
     raw: Vec<u8>,
     entries: Vec<Entry>,
+    pub(crate) variables: Vec<Range<usize>>,
+    pub(crate) headers: Vec<(Section, Range<usize>)>,
 }
 
 impl Config {
     pub fn parse(raw: Vec<u8>) -> Result<Self, Error> {
         let input = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
         let mut entries = Vec::new();
+        let mut variables = Vec::new();
+        let mut headers = Vec::new();
         let mut section = None;
+        let mut offset = raw.len() - input.len();
         let mut lines = input.split_inclusive(|&byte| byte == b'\n').enumerate();
         while let Some((number, first)) = lines.next() {
             let syntax = || Error::ConfigSyntax(number + 1);
+            let first_offset = offset;
+            offset += first.len();
             if first.contains(&0) {
                 return Err(syntax());
             }
             let mut part = trim_start(first);
             while part.starts_with(b"[") {
                 let (header, remaining) = parse_section(part).ok_or_else(syntax)?;
+                headers.push((
+                    header.clone(),
+                    (offset - part.len())..(offset - remaining.len()),
+                ));
                 section = Some(header);
                 part = trim_start(remaining);
             }
+            let start = first_offset + first.len() - part.len();
             let mut line = Vec::new();
             let mut quoted = false;
             loop {
                 if let Some(prefix) = continuation(part, &mut quoted) {
                     line.extend_from_slice(&part[..prefix]);
                     if let Some((_, next)) = lines.next() {
+                        offset += next.len();
                         part = next;
                         continue;
                     }
@@ -69,6 +82,7 @@ impl Config {
                 [b'=', value @ ..] => Some(parse_value(value).ok_or_else(syntax)?),
                 _ => return Err(syntax()),
             };
+            variables.push(start..(offset - trailing_trivia(line).min(part.len())));
             entries.push(Entry {
                 section: section.clone(),
                 subsection: subsection.clone(),
@@ -76,7 +90,12 @@ impl Config {
                 value,
             });
         }
-        Ok(Self { raw, entries })
+        Ok(Self {
+            raw,
+            entries,
+            variables,
+            headers,
+        })
     }
 
     /// The original bytes, including comments, quoting and whitespace.
@@ -100,6 +119,26 @@ impl Config {
     pub fn boolean(&self, section: &[u8], name: &[u8]) -> Result<Option<bool>, Error> {
         self.get(section, None, name).map(boolean).transpose()
     }
+}
+
+fn trailing_trivia(line: &[u8]) -> usize {
+    let mut escaped = false;
+    let mut quoted = false;
+    for (position, &byte) in line.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' => escaped = true,
+            b'"' => quoted = !quoted,
+            b'#' | b';' if !quoted => {
+                return line.len() - line[..position].trim_ascii_end().len();
+            }
+            _ => {}
+        }
+    }
+    line.len() - line.trim_ascii_end().len()
 }
 
 fn name_byte(b: u8) -> bool {

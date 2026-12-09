@@ -127,16 +127,16 @@ impl Repository {
     }
 }
 
-struct WalkEntry {
-    path: Vec<u8>,
+pub(crate) struct WalkEntry {
+    pub(crate) path: Vec<u8>,
     parent: Option<usize>,
-    kind: Kind,
-    nested: bool,
+    pub(crate) kind: Kind,
+    pub(crate) nested: bool,
 }
 
 /// Record anchored directory observations once. Ignored directories are
 /// included so their metadata is checked, but nested repositories are opaque.
-fn walk_worktree(anchor: &Anchor) -> Result<Vec<WalkEntry>, Error> {
+pub(crate) fn walk_worktree(anchor: &Anchor) -> Result<Vec<WalkEntry>, Error> {
     let mut entries = Vec::new();
     let mut pending = vec![None];
     while let Some(parent) = pending.pop() {

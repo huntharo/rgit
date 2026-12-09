@@ -150,10 +150,11 @@ pub struct LocalRepository {
 
 impl LocalRepository {
     pub fn discover(path: &Path) -> Result<Self, Error> {
-        Self::open(store::Repository::discover(path).map_err(boxed)?)
+        let store = store::Repository::discover(path).map_err(boxed)?;
+        Self::from_store(store)
     }
 
-    pub(super) fn open(store: store::Repository) -> Result<Self, Error> {
+    pub(super) fn from_store(store: store::Repository) -> Result<Self, Error> {
         let common = Anchor::open(store.common_dir(), Root::CommonDir)?;
         let git = Anchor::open(store.git_dir(), Root::GitDir)?;
         let wt = store
@@ -224,6 +225,11 @@ impl LocalRepository {
     }
 
     pub(super) fn preflight(&self) -> Result<(), Error> {
+        if super::merge::integration_in_progress(&self.git, self.hash())? {
+            return Err(Error::UnsupportedCapability(
+                "in-progress history integration",
+            ));
+        }
         for name in [
             b"MERGE_HEAD".as_slice(),
             b"CHERRY_PICK_HEAD",
@@ -567,7 +573,7 @@ impl LocalRepository {
             })
     }
 
-    fn remove_branch(
+    pub(super) fn remove_branch(
         &self,
         name: &[u8],
         packed: Packed,
@@ -729,7 +735,10 @@ pub(super) fn sync_parent(root: &Anchor, path: &[u8]) -> Result<(), Error> {
     }
 }
 
-fn optional_lock<'a>(root: &'a Anchor, path: &[u8]) -> Result<Option<LockFile<'a>>, Error> {
+pub(super) fn optional_lock<'a>(
+    root: &'a Anchor,
+    path: &[u8],
+) -> Result<Option<LockFile<'a>>, Error> {
     match LockFile::acquire_at(root, path) {
         Ok(lock) => Ok(Some(lock)),
         Err(error) if missing(&error) => Ok(None),
@@ -737,7 +746,7 @@ fn optional_lock<'a>(root: &'a Anchor, path: &[u8]) -> Result<Option<LockFile<'a
     }
 }
 
-fn confirm(lock: &Option<LockFile<'_>>) -> Result<(), Error> {
+pub(super) fn confirm(lock: &Option<LockFile<'_>>) -> Result<(), Error> {
     if let Some(lock) = lock {
         lock.confirm_ownership()?;
     }
@@ -773,7 +782,7 @@ pub(super) fn publish_logged(lock: LockFile<'_>) -> Result<(), Error> {
     })
 }
 
-fn log_line(
+pub(super) fn log_line(
     hash: HashKind,
     old: Option<Oid>,
     new: Oid,
@@ -836,17 +845,31 @@ impl Packed {
         Ok(Self { bytes, refs })
     }
 
-    fn value(&self, name: &[u8]) -> Option<Oid> {
+    pub(super) fn value(&self, name: &[u8]) -> Option<Oid> {
         self.refs.get(name).copied()
     }
 
     fn without(&self, name: &[u8]) -> Option<Vec<u8>> {
-        self.value(name)?;
+        self.without_refs(&std::collections::BTreeSet::from([name]))
+    }
+
+    pub(super) fn without_refs(
+        &self,
+        names: &std::collections::BTreeSet<&[u8]>,
+    ) -> Option<Vec<u8>> {
+        if !names.iter().any(|name| self.value(name).is_some()) {
+            return None;
+        }
         let mut out = Vec::new();
         let mut omit = false;
         for line in self.bytes.split_inclusive(|&b| b == b'\n') {
             if !line.starts_with(b"^") {
-                omit = !line.starts_with(b"#") && line.ends_with(&[b" ", name, b"\n"].concat());
+                omit = !line.starts_with(b"#")
+                    && line
+                        .splitn(2, |&b| b == b' ')
+                        .nth(1)
+                        .and_then(|name| name.strip_suffix(b"\n"))
+                        .is_some_and(|name| names.contains(name));
             }
             if !omit {
                 out.extend_from_slice(line);

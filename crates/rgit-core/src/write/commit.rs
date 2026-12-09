@@ -37,6 +37,15 @@ pub struct CommitRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmendRequest {
+    /// None reuses the original message byte for byte.
+    pub message: Option<Vec<u8>>,
+    /// None preserves the original author and author date.
+    pub author: Option<Signature>,
+    pub committer: Signature,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitOutcome {
     pub id: ObjectId,
     pub tree: ObjectId,
@@ -90,7 +99,7 @@ impl Repository {
             self.require_kind(anchors, entry.id, ObjectKind::Blob)?;
             files.push((entry.path.as_slice(), entry.mode, entry.id));
         }
-        self.plan_trees(&files)
+        Self::plan_trees(hash, &files)
     }
 
     /// Store planned trees bottom-up; each is synced (an existing loose copy
@@ -116,6 +125,34 @@ impl Repository {
         if let Some(outcome) = self.commit_integration_merge(request)? {
             return Ok(outcome);
         }
+        self.commit_index(
+            Some(&request.message),
+            Some(&request.author),
+            &request.committer,
+            request.allow_empty,
+            false,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    pub fn amend(&self, request: &AmendRequest) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        self.commit_index(
+            request.message.as_deref(),
+            request.author.as_ref(),
+            &request.committer,
+            true,
+            true,
+        )
+    }
+
+    fn commit_index(
+        &self,
+        message: Option<&[u8]>,
+        author: Option<&Signature>,
+        committer: &Signature,
+        allow_empty: bool,
+        amend: bool,
+    ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         if self.inner.format().reftable {
             return Err(Error::UnsupportedCapability(
                 "standalone commit with reftable",
@@ -124,9 +161,11 @@ impl Repository {
         if self.is_bare() {
             return Err(Error::UnsupportedCapability("commit in a bare repository"));
         }
-        validate_signature(&request.author)?;
-        validate_signature(&request.committer)?;
-        if request.message.contains(&0) {
+        if let Some(author) = author {
+            validate_signature(author)?;
+        }
+        validate_signature(committer)?;
+        if message.is_some_and(|message| message.contains(&0)) {
             return Err(invalid_input("commit message contains a NUL byte"));
         }
         // Both Git directory roots are opened before any read that decides
@@ -163,28 +202,60 @@ impl Repository {
                 }
             }
         };
-        let parent_tree = match parent {
-            Some(id) => Some(self.parent_tree(&anchors, id)?),
-            None => None,
+        let previous = parent
+            .map(|id| self.parent_commit(&anchors, id))
+            .transpose()?;
+        let parent_tree = previous
+            .as_ref()
+            .map(|data| object_link(data, b"tree ", hash))
+            .transpose()?;
+        let old = if amend {
+            Some(crate::log_show::Commit::parse(
+                previous
+                    .as_deref()
+                    .ok_or(Error::UnsupportedCapability("amend on an unborn branch"))?,
+                hash,
+            )?)
+        } else {
+            None
         };
+        let parents = old.as_ref().map_or_else(
+            || parent.into_iter().collect(),
+            |commit| commit.parents.clone(),
+        );
+        let author = match author {
+            Some(author) => format_signature(author),
+            None => old
+                .as_ref()
+                .ok_or_else(|| invalid_input("missing author"))?
+                .author
+                .raw
+                .to_vec(),
+        };
+        let message = message
+            .or_else(|| old.as_ref().map(|commit| commit.message))
+            .ok_or_else(|| invalid_input("missing commit message"))?;
 
         // Decide on an in-memory tree so a refusal writes nothing.
         let plan = self.plan_tree_from_index(&anchors)?;
         let tree = plan.root;
-        if !request.allow_empty && parent_tree.unwrap_or_else(|| ObjectId::empty_tree(hash)) == tree
-        {
+        if !allow_empty && parent_tree.unwrap_or_else(|| ObjectId::empty_tree(hash)) == tree {
             return Err(Error::NothingToCommit);
         }
         let mut data = format!("tree {}\n", tree.to_hex()).into_bytes();
-        if let Some(parent) = parent {
+        for parent in &parents {
+            if amend {
+                self.require_kind(&anchors, *parent, ObjectKind::Commit)?;
+                self.sync_loose_object(&anchors, *parent)?;
+            }
             data.extend_from_slice(format!("parent {}\n", parent.to_hex()).as_bytes());
         }
         data.extend_from_slice(b"author ");
-        data.extend_from_slice(&format_signature(&request.author));
+        data.extend_from_slice(&author);
         data.extend_from_slice(b"\ncommitter ");
-        data.extend_from_slice(&format_signature(&request.committer));
+        data.extend_from_slice(&format_signature(committer));
         data.extend_from_slice(b"\n\n");
-        data.extend_from_slice(&request.message);
+        data.extend_from_slice(message);
         let id = super::object::hash_object(hash, ObjectKind::Commit, &data)?;
         let mut objects: Vec<_> = plan
             .objects
@@ -193,24 +264,25 @@ impl Repository {
             .collect();
         objects.push((id, ObjectKind::Commit, &data));
 
-        let subject = request
-            .message
+        let subject = message
             .split(|&byte| byte == b'\n')
             .next()
             .unwrap_or_default();
-        let mut message = if parent.is_some() {
+        let mut log_message = if amend {
+            b"commit (amend): ".to_vec()
+        } else if parent.is_some() {
             b"commit: ".to_vec()
         } else {
             b"commit (initial): ".to_vec()
         };
-        message.extend_from_slice(subject);
+        log_message.extend_from_slice(subject);
         let update = RefUpdate {
             name: reference.clone(),
             new: id,
             expected: parent.map_or(RefExpectation::MustNotExist, RefExpectation::MustEqual),
             log: Some(RefLog {
-                committer: request.committer.clone(),
-                message,
+                committer: committer.clone(),
+                message: log_message,
             }),
         };
         // On a branch, publish_ref holds HEAD.lock across the publication and
@@ -226,16 +298,19 @@ impl Repository {
                 parent,
             },
         )?;
-        Ok(CommitOutcome {
-            id,
-            tree,
-            reference,
-            parent,
-        })
+        Ok((
+            CommitOutcome {
+                id,
+                tree,
+                reference,
+                parent: parents.first().copied(),
+            },
+            message.to_vec(),
+        ))
     }
 
     /// Read a parent commit through the anchored object store.
-    fn parent_tree(&self, anchors: &RefAnchors, id: ObjectId) -> Result<ObjectId, Error> {
+    fn parent_commit(&self, anchors: &RefAnchors, id: ObjectId) -> Result<Vec<u8>, Error> {
         let object = self.read_object_at(&anchors.common, id)?;
         let actual = object.kind.into();
         if actual != ObjectKind::Commit {
@@ -244,10 +319,15 @@ impl Repository {
                 actual,
             });
         }
-        object_link(&object.data, b"tree ", self.object_hash())
+        Ok(object.data)
     }
 
     fn refuse_in_progress(&self, git: &Anchor) -> Result<(), Error> {
+        if super::merge::integration_in_progress(git, self.object_hash())? {
+            return Err(Error::UnsupportedCapability(
+                "in-progress history integration",
+            ));
+        }
         for (name, what) in IN_PROGRESS {
             if git.lstat(name.as_bytes())?.is_some() {
                 return Err(Error::UnsupportedCapability(what));
@@ -276,9 +356,12 @@ impl Repository {
     /// Build nested trees from index-ordered `(path, mode, id)` entries in
     /// memory, without recursion (paths may be arbitrarily deep). Trees are
     /// listed bottom-up, each distinct tree once.
-    pub(super) fn plan_trees(&self, files: &[(&[u8], u32, ObjectId)]) -> Result<TreePlan, Error> {
+    pub(super) fn plan_trees(
+        hash: HashKind,
+        files: &[(&[u8], u32, ObjectId)],
+    ) -> Result<TreePlan, Error> {
         let mut plan = TreePlan {
-            root: ObjectId::empty_tree(self.object_hash()),
+            root: ObjectId::empty_tree(hash),
             objects: Vec::new(),
             seen: HashSet::new(),
         };
@@ -298,7 +381,7 @@ impl Repository {
                 if inside {
                     break;
                 }
-                self.close_level(&mut stack, &mut plan)?;
+                Self::close_level(hash, &mut stack, &mut plan)?;
             }
             // Open the remaining directory components.
             let open_len = stack[stack.len() - 1].0.len();
@@ -319,20 +402,20 @@ impl Repository {
             });
         }
         while stack.len() > 1 {
-            self.close_level(&mut stack, &mut plan)?;
+            Self::close_level(hash, &mut stack, &mut plan)?;
         }
         let (_, items) = stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
-        plan.root = self.plan_tree_object(items, &mut plan)?;
+        plan.root = Self::plan_tree_object(hash, items, &mut plan)?;
         Ok(plan)
     }
 
     fn close_level(
-        &self,
+        hash: HashKind,
         stack: &mut Vec<(Vec<u8>, Vec<TreeItem>)>,
         plan: &mut TreePlan,
     ) -> Result<(), Error> {
         let (path, items) = stack.pop().ok_or(Error::Injected("tree stack underflow"))?;
-        let id = self.plan_tree_object(items, plan)?;
+        let id = Self::plan_tree_object(hash, items, plan)?;
         let name = match path.iter().rposition(|&byte| byte == b'/') {
             Some(slash) => path[slash + 1..].to_vec(),
             None => path,
@@ -349,7 +432,7 @@ impl Repository {
     }
 
     fn plan_tree_object(
-        &self,
+        hash: HashKind,
         items: Vec<TreeItem>,
         plan: &mut TreePlan,
     ) -> Result<ObjectId, Error> {
@@ -366,7 +449,6 @@ impl Repository {
             })
             .collect::<Result<_, _>>()?;
         entries.sort_unstable_by(tree::compare);
-        let hash = self.object_hash();
         let data = crate::inspection::encode_tree(&entries, hash)?;
         let id = super::object::hash_object(hash, ObjectKind::Tree, &data)?;
         if plan.seen.insert(id) {
@@ -379,7 +461,7 @@ impl Repository {
 /// Tree objects computed from the index, bottom-up, not yet written.
 pub(super) struct TreePlan {
     pub(super) root: ObjectId,
-    objects: Vec<(ObjectId, Vec<u8>)>,
+    pub(super) objects: Vec<(ObjectId, Vec<u8>)>,
     seen: HashSet<ObjectId>,
 }
 

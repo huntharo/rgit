@@ -193,10 +193,10 @@ impl LocalRepository {
             return Err(WorkflowError::Malformed("duplicate commit tree").into());
         }
         self.sync_object(id)?;
-        self.tree_at(root, &db)
+        self.flatten_tree(&db, root)
     }
 
-    pub(super) fn tree_at(&self, root: Oid, db: &ObjectDatabase) -> Result<Tree, Error> {
+    pub(super) fn flatten_tree(&self, db: &ObjectDatabase, root: Oid) -> Result<Tree, Error> {
         let mut leaves = BTreeMap::new();
         let mut pending = vec![(Vec::new(), root, 0)];
         let mut count = 0;
@@ -411,6 +411,8 @@ pub(super) struct Checkout {
     trust_mode: bool,
 }
 
+type CheckoutObjects<'a> = (&'a ObjectDatabase, Option<&'a BTreeMap<Oid, Vec<u8>>>);
+
 impl Checkout {
     pub(super) fn new(
         repo: &LocalRepository,
@@ -421,15 +423,7 @@ impl Checkout {
         require_clean: bool,
         db: &ObjectDatabase,
     ) -> Result<Self, Error> {
-        Self::with_blobs(
-            repo,
-            wt,
-            source,
-            target,
-            paths,
-            require_clean,
-            (db, &BTreeMap::new()),
-        )
+        Self::with_blobs(repo, wt, source, target, paths, require_clean, (db, None))
     }
 
     pub(super) fn with_blobs(
@@ -439,7 +433,7 @@ impl Checkout {
         target: &Tree,
         paths: &BTreeSet<Vec<u8>>,
         require_clean: bool,
-        objects: (&ObjectDatabase, &BTreeMap<Oid, Vec<u8>>),
+        objects: CheckoutObjects<'_>,
     ) -> Result<Self, Error> {
         let (db, blobs) = objects;
         let config = repo.store.config();
@@ -479,7 +473,7 @@ impl Checkout {
                 if leaf.mode == 0o120000 && (cfg!(windows) || !repo.store.settings().symlinks) {
                     return Err(Error::UnsupportedCapability("checkout symbolic links"));
                 }
-                let change = if let Some(data) = blobs.get(&leaf.oid) {
+                let change = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
                     loaded = loaded.saturating_add(data.len());
                     if loaded > DATA_LIMIT {
                         return Err(WorkflowError::Limit("checkout bytes").into());
@@ -539,7 +533,13 @@ impl Checkout {
                 let meta = observe(wt, parent)?;
                 self.observed.insert(parent.to_vec(), meta);
                 match meta.map(|meta| meta.kind) {
-                    Some(Kind::Dir) => {}
+                    Some(Kind::Dir) => {
+                        if wt.lstat(&join(parent, b".git"))?.is_some() {
+                            return Err(Error::UnsupportedCapability(
+                                "checkout into a nested repository",
+                            ));
+                        }
+                    }
                     Some(Kind::File { .. } | Kind::Symlink)
                         if self.remove.contains(parent)
                             || (!require_clean
@@ -630,6 +630,20 @@ impl Checkout {
         }
         for (path, expected) in &self.clean {
             if !matches_content(wt, path, expected, self.trust_mode)? {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refuse_untracked_overwrites(&self, source: &Tree) -> Result<(), Error> {
+        for path in self.write.keys() {
+            if !source.contains_key(path)
+                && self
+                    .observed
+                    .get(path)
+                    .is_some_and(|observed| observed.is_some_and(|meta| meta.kind != Kind::Dir))
+            {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
@@ -748,14 +762,14 @@ fn check_attributes(
     wt: Option<&Anchor>,
     target: &Tree,
     paths: &BTreeSet<Vec<u8>>,
-    (db, blobs): (&ObjectDatabase, &BTreeMap<Oid, Vec<u8>>),
+    (db, blobs): CheckoutObjects<'_>,
 ) -> Result<(), Error> {
     if paths.is_empty() {
         return Ok(());
     }
     let limit = 8 * 1024 * 1024;
     if let Some(bytes) = read(&repo.common, b"info/attributes", limit)? {
-        check_attribute_bytes(&bytes)?;
+        check_attribute_bytes(&bytes, blobs.is_some())?;
     }
     let mut dirs = BTreeSet::from([b"".as_slice()]);
     dirs.extend(paths.iter().flat_map(|path| parents(path)));
@@ -765,14 +779,14 @@ fn check_attributes(
             if leaf.mode == 0o120000 {
                 return Err(Error::UnsupportedCapability("symbolic link attributes"));
             }
-            let data = match blobs.get(&leaf.oid) {
+            let data = match blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
                 Some(data) => data.clone(),
                 None => content(db, *leaf, &mut 0)?.data,
             };
             if data.len() > limit {
                 return Err(WorkflowError::Limit("attributes").into());
             }
-            check_attribute_bytes(&data)?;
+            check_attribute_bytes(&data, blobs.is_some())?;
         }
         if let Some(wt) = wt {
             let mut complete = true;
@@ -783,14 +797,14 @@ fn check_attributes(
                 }
             }
             if complete && let Some(bytes) = read(wt, &name, limit)? {
-                check_attribute_bytes(&bytes)?;
+                check_attribute_bytes(&bytes, blobs.is_some())?;
             }
         }
     }
     Ok(())
 }
 
-fn check_attribute_bytes(bytes: &[u8]) -> Result<(), Error> {
+fn check_attribute_bytes(bytes: &[u8], merging: bool) -> Result<(), Error> {
     for line in bytes.split(|&byte| byte == b'\n') {
         if line.trim_ascii_start().starts_with(b"#") {
             continue;
@@ -798,17 +812,17 @@ fn check_attribute_bytes(bytes: &[u8]) -> Result<(), Error> {
         if line
             .split(|byte: &u8| byte.is_ascii_whitespace() || *byte == b'"')
             .any(|part| {
-                matches!(
-                    part.split(|&b| b == b'=').next().unwrap_or_default(),
-                    b"filter"
-                        | b"working-tree-encoding"
-                        | b"text"
-                        | b"eol"
-                        | b"crlf"
-                        | b"ident"
-                        | b"merge"
-                        | b"conflict-marker-size"
-                )
+                let name = part.split(|&b| b == b'=').next().unwrap_or_default();
+                (merging && matches!(name, b"merge" | b"conflict-marker-size"))
+                    || matches!(
+                        name,
+                        b"filter"
+                            | b"working-tree-encoding"
+                            | b"text"
+                            | b"eol"
+                            | b"crlf"
+                            | b"ident"
+                    )
             })
         {
             return Err(Error::UnsupportedCapability("checkout content conversion"));
@@ -841,11 +855,15 @@ fn observe(wt: &Anchor, path: &[u8]) -> Result<Option<Meta>, Error> {
     wt.lstat(path)
 }
 
-fn same_identity(a: Option<Meta>, b: Option<Meta>) -> bool {
+pub(super) fn same_identity(a: Option<Meta>, b: Option<Meta>) -> bool {
     a.map(|m| (m.id, m.kind)) == b.map(|m| (m.id, m.kind))
 }
 
-fn require_identity(wt: &Anchor, path: &[u8], expected: Option<Meta>) -> Result<(), Error> {
+pub(super) fn require_identity(
+    wt: &Anchor,
+    path: &[u8],
+    expected: Option<Meta>,
+) -> Result<(), Error> {
     if !same_identity(expected, observe(wt, path)?) {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }

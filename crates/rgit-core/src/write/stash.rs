@@ -1,0 +1,620 @@
+//! Files-ref stash stacks. Save the recovery commit before cleaning the
+//! worktree. Pop publishes a reflog edit only after checkout and index sync.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rgit_kernel::oid::Oid;
+
+use crate::{
+    Error, ObjectId, ObjectKind, Repository,
+    fsx::{Anchor, Kind},
+    log_show::{Commit, split_message},
+    status::walk_worktree,
+};
+
+use super::{
+    LockFile, Signature,
+    branch::{
+        Head, LocalRepository, WorkflowError, direct, log_line, parse_oid, preflight_path, read,
+        read_commit,
+    },
+    commit::{TreePlan, validate_signature},
+    failpoint,
+    object::{check_object_store, hash_object, install_object},
+    refs::{create_ref_dirs, format_signature},
+    restore::prepare_index,
+    rm_mv::prune_empty,
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, check_content, indexed, validate_names},
+};
+
+const REF: &[u8] = b"refs/stash";
+const LOG: &[u8] = b"logs/refs/stash";
+const LOG_LIMIT: usize = 32 * 1024 * 1024;
+const CONTENT_LIMIT: usize = 512 * 1024 * 1024;
+
+pub struct SavedStash {
+    pub id: ObjectId,
+    pub message: Vec<u8>,
+}
+
+struct Stack {
+    tip: Option<Oid>,
+    raw: Option<Vec<u8>>,
+    entries: Vec<LogEntry>,
+}
+
+struct LogEntry {
+    id: Oid,
+    line: Vec<u8>,
+    message: Vec<u8>,
+}
+
+impl Stack {
+    fn read(repo: &LocalRepository) -> Result<Self, Error> {
+        preflight_path(&repo.common, REF)?;
+        preflight_path(&repo.common, LOG)?;
+        let tip = repo.direct_ref(REF)?;
+        let raw = read(&repo.common, LOG, LOG_LIMIT)?;
+        let mut entries = Vec::new();
+        for line in raw
+            .as_deref()
+            .unwrap_or_default()
+            .split_inclusive(|&byte| byte == b'\n')
+        {
+            let width = repo.hash().byte_len() * 2;
+            if line.len() < 2 * (width + 1) || line[width] != b' ' || line[2 * width + 1] != b' ' {
+                return Err(WorkflowError::Malformed("stash reflog record").into());
+            }
+            parse_oid(repo.hash(), &line[..width])?;
+            let id = parse_oid(repo.hash(), &line[width + 1..2 * width + 1])?;
+            let message = line
+                .splitn(2, |&byte| byte == b'\t')
+                .nth(1)
+                .and_then(|bytes| bytes.strip_suffix(b"\n"))
+                .ok_or(WorkflowError::Malformed("stash reflog message"))?;
+            entries.push(LogEntry {
+                id,
+                line: line.to_vec(),
+                message: message.to_vec(),
+            });
+        }
+        if tip != entries.last().map(|entry| entry.id) {
+            return Err(WorkflowError::Malformed(
+                "stash ref and reflog disagree; preserve both for recovery",
+            )
+            .into());
+        }
+        Ok(Self { tip, raw, entries })
+    }
+
+    fn confirm(&self, repo: &LocalRepository) -> Result<(), Error> {
+        if repo.direct_ref(REF)? != self.tip || read(&repo.common, LOG, LOG_LIMIT)? != self.raw {
+            return Err(WorkflowError::Conflict(REF.to_vec()).into());
+        }
+        Ok(())
+    }
+
+    fn at(&self, number: usize) -> Result<(usize, &LogEntry), Error> {
+        let index = self
+            .entries
+            .len()
+            .checked_sub(number.saturating_add(1))
+            .ok_or(WorkflowError::Malformed("missing stash entry"))?;
+        Ok((index, &self.entries[index]))
+    }
+}
+
+struct Capture {
+    tree: Tree,
+    blobs: BTreeMap<Oid, Vec<u8>>,
+    size: usize,
+}
+
+impl Capture {
+    fn new() -> Self {
+        Self {
+            tree: Tree::new(),
+            blobs: BTreeMap::new(),
+            size: 0,
+        }
+    }
+
+    fn add(
+        &mut self,
+        repo: &LocalRepository,
+        wt: &Anchor,
+        path: &[u8],
+        old: Option<Leaf>,
+        trust_mode: bool,
+    ) -> Result<(), Error> {
+        let Some(meta) = wt.lstat(path)? else {
+            return Ok(());
+        };
+        let (mode, data) = match meta.kind {
+            Kind::File { executable } => {
+                let mode = if !trust_mode {
+                    old.map_or(0o100644, |leaf| {
+                        if leaf.mode == 0o100755 {
+                            0o100755
+                        } else {
+                            0o100644
+                        }
+                    })
+                } else if executable {
+                    0o100755
+                } else {
+                    0o100644
+                };
+                let data = read(wt, path, CONTENT_LIMIT - self.size)?
+                    .ok_or_else(|| WorkflowError::ChangedPath(path.to_vec()))?;
+                (mode, data)
+            }
+            Kind::Symlink if repo.store.settings().symlinks => (0o120000, wt.read_link(path)?),
+            _ => return Err(WorkflowError::ChangedPath(path.to_vec()).into()),
+        };
+        let current = wt.lstat(path)?;
+        if current.is_none_or(|current| current.id != meta.id || current.kind != meta.kind) {
+            return Err(WorkflowError::ChangedPath(path.to_vec()).into());
+        }
+        let oid = hash_object(repo.hash(), ObjectKind::Blob, &data)?.oid();
+        self.tree.insert(path.to_vec(), Leaf { mode, oid });
+        self.size += data.len();
+        if self.size > CONTENT_LIMIT {
+            return Err(WorkflowError::Limit("stash data").into());
+        }
+        self.blobs.entry(oid).or_insert(data);
+        Ok(())
+    }
+
+    fn install(&self, repo: &LocalRepository) -> Result<(), Error> {
+        for data in self.blobs.values() {
+            install_object(&repo.common, repo.hash(), ObjectKind::Blob, data)?;
+        }
+        Ok(())
+    }
+}
+
+impl LocalRepository {
+    pub fn stashes(&self) -> Result<Vec<SavedStash>, Error> {
+        Ok(Stack::read(self)?
+            .entries
+            .into_iter()
+            .rev()
+            .map(|entry| SavedStash {
+                id: entry.id.into(),
+                message: entry.message,
+            })
+            .collect())
+    }
+
+    pub fn stash_comparison(&self, position: usize) -> Result<(ObjectId, ObjectId), Error> {
+        let stack = Stack::read(self)?;
+        let id = stack.at(position)?.1.id;
+        let db = self.store.object_database()?;
+        let object = read_commit(&db, id)?;
+        let (base, _, _) = stash_parents(&object.data, self.hash())?;
+        Ok((base.into(), id.into()))
+    }
+
+    pub fn push_stash(
+        &self,
+        message: Option<&[u8]>,
+        include_untracked: bool,
+        author: &Signature,
+        committer: &Signature,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.preflight()?;
+        validate_signature(author)?;
+        validate_signature(committer)?;
+        let identities = (author, committer);
+        if message.is_some_and(|message| message.contains(&0)) {
+            return Err(WorkflowError::Malformed("stash message").into());
+        }
+        check_object_store(&self.common)?;
+        let wt = self.workdir()?;
+        let head = self.head()?;
+        let base = self
+            .head_oid(&head)?
+            .ok_or(Error::UnsupportedCapability("stash on an unborn branch"))?;
+        let stack = Stack::read(self)?;
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        let index = indexed(&snapshot.decode(self)?.entries)?;
+        let baseline = self.tree(Some(base))?;
+        let db = self.store.object_database()?;
+        let trust_mode = self
+            .store
+            .config()
+            .boolean(b"core", b"filemode")?
+            .unwrap_or(!cfg!(windows));
+        let mut working = Capture::new();
+        for (path, &leaf) in &index {
+            working.add(self, wt, path, Some(leaf), trust_mode)?;
+        }
+        let mut extra = Capture::new();
+        if include_untracked {
+            for item in walk_worktree(wt)? {
+                if item.nested && !self.store.is_ignored(&item.path, true)? {
+                    return Err(Error::UnsupportedCapability("nested repository in stash"));
+                }
+                if !matches!(item.kind, Kind::Dir)
+                    && !index.contains_key(&item.path)
+                    && !self.store.is_ignored(&item.path, false)?
+                {
+                    extra.add(self, wt, &item.path, None, trust_mode)?;
+                }
+            }
+        }
+        if index == baseline && working.tree == baseline && extra.tree.is_empty() {
+            return Ok(None);
+        }
+
+        let mut source = working.tree.clone();
+        source.extend(extra.tree.clone());
+        let paths = changed_paths(&source, &baseline);
+        let plan = Checkout::new(self, Some(wt), &source, &baseline, &paths, false, &db)?;
+        plan.refuse_untracked_overwrites(&source)?;
+        // Also check attributes when the index differs but cleanup needs no
+        // worktree change (e.g. an unstaged edit back to HEAD).
+        let captured = source.keys().cloned().collect();
+        Checkout::new(
+            self,
+            Some(wt),
+            &Tree::new(),
+            &Tree::new(),
+            &captured,
+            false,
+            &db,
+        )?;
+
+        let base_object = read_commit(&db, base)?;
+        let (_, base_message) = split_message(&base_object.data)?;
+        let branch = match &head {
+            Head::Branch(name) => name.strip_prefix(b"refs/heads/").unwrap_or(name),
+            Head::Detached(_) => b"(no branch)",
+        };
+        let hex = base.to_hex()?;
+        let description = [branch, b": ", &hex[..7], b" ", &first_line(base_message)].concat();
+        let summary = message.map_or_else(
+            || [b"WIP on ", description.as_slice()].concat(),
+            |message| [b"On ", branch, b": ", message].concat(),
+        );
+        let tree_plan = |tree: &Tree| {
+            let files = tree
+                .iter()
+                .map(|(path, leaf)| (path.as_slice(), leaf.mode, leaf.oid.into()))
+                .collect::<Vec<_>>();
+            Repository::plan_trees(self.hash(), &files)
+        };
+        validate_names(self, source.keys().map(Vec::as_slice))?;
+        let index_plan = tree_plan(&index)?;
+        let work_plan = tree_plan(&working.tree)?;
+        let extra_plan = include_untracked
+            .then(|| tree_plan(&extra.tree))
+            .transpose()?;
+
+        for leaf in index.values() {
+            let actual = ObjectKind::from(db.read(leaf.oid)?.kind);
+            if actual != ObjectKind::Blob {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Blob,
+                    actual,
+                });
+            }
+            self.sync_object(leaf.oid)?;
+        }
+        let mut updated_log = stack.raw.clone().unwrap_or_default();
+        let estimated = updated_log
+            .len()
+            .saturating_add(summary.len())
+            .saturating_add(1024);
+        if estimated > LOG_LIMIT {
+            return Err(WorkflowError::Limit("stash reflog").into());
+        }
+        working.install(self)?;
+        extra.install(self)?;
+        let index_commit = self.write_stash_commit(
+            &index_plan,
+            &[base],
+            identities,
+            &[b"index on ".as_slice(), &description, b"\n"].concat(),
+        )?;
+        let mut stash_parents = vec![base, index_commit];
+        if let Some(extra_plan) = extra_plan {
+            stash_parents.push(self.write_stash_commit(
+                &extra_plan,
+                &[],
+                identities,
+                &[b"untracked files on ".as_slice(), &description, b"\n"].concat(),
+            )?);
+        }
+        let id = self.write_stash_commit(&work_plan, &stash_parents, identities, &summary)?;
+        let log_message = summary
+            .split(u8::is_ascii_whitespace)
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(&b' ');
+        updated_log.extend(log_line(
+            self.hash(),
+            stack.tip,
+            id,
+            committer,
+            &log_message,
+        )?);
+
+        let head_lock = LockFile::acquire_at(&self.git, b"HEAD")?;
+        let branch_lock = match &head {
+            Head::Branch(name) => Some(self.lock_branch(name, Some(base))?),
+            Head::Detached(_) => None,
+        };
+        let index_lock = prepare_index(self, &snapshot, Some(&baseline))?;
+        create_ref_dirs(&self.common, REF)?;
+        create_ref_dirs(&self.common, LOG)?;
+        let mut ref_lock = LockFile::acquire_at(&self.common, REF)?;
+        let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
+        let packed = LockFile::acquire_at(&self.common, b"packed-refs")?;
+        ref_lock.write_all(&direct(id)?)?;
+        ref_lock.sync_content()?;
+        log_lock.write_all(&updated_log)?;
+        log_lock.sync_content()?;
+        failpoint("stash.before-save")?;
+        self.check_head(&head, Some(base))?;
+        snapshot.confirm(&self.git)?;
+        stack.confirm(self)?;
+        head_lock.confirm_ownership()?;
+        super::branch::confirm(&branch_lock)?;
+        index_lock.confirm_ownership()?;
+        ref_lock.confirm_ownership()?;
+        packed.confirm_ownership()?;
+        plan.confirm(wt)?;
+        // Read bytes again under the publication locks, including same-size
+        // mmap edits that keep all observable stat fields unchanged.
+        validate_capture(wt, &db, &index, &source, trust_mode)?;
+        log_lock.publish_synced()?;
+        super::branch::publish_logged(ref_lock)?;
+        let finish = || {
+            failpoint("stash.after-save")?;
+            validate_capture(wt, &db, &index, &source, trust_mode)?;
+            plan.apply(wt, None)?;
+            prune_empty(
+                wt,
+                paths.iter().filter(|path| !baseline.contains_key(*path)),
+            )?;
+            failpoint("stash.after-worktree")?;
+            index_lock.publish_synced()
+        };
+        finish().map_err(|source| WorkflowError::Interrupted {
+            stage: "stash saved; cleanup may be incomplete",
+            source,
+        })?;
+        Ok(Some(summary))
+    }
+
+    pub fn apply_stash(&self, position: usize, pop: bool) -> Result<Option<SavedStash>, Error> {
+        self.preflight()?;
+        let stack = Stack::read(self)?;
+        let (selected, entry) = stack.at(position)?;
+        let wt = self.workdir()?;
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        let current = indexed(&snapshot.decode(self)?.entries)?;
+        let db = self.store.object_database()?;
+        let object = read_commit(&db, entry.id)?;
+        let (base, index_parent, extra) = stash_parents(&object.data, self.hash())?;
+        let base = self.tree(Some(base))?;
+        self.tree(Some(index_parent))?;
+        let saved = self.tree(Some(entry.id))?;
+        let extra = self.tree(extra)?;
+        let modified = changed_paths(&base, &saved);
+        let trust_mode = self
+            .store
+            .config()
+            .boolean(b"core", b"filemode")?
+            .unwrap_or(!cfg!(windows));
+        let mut target = current.clone();
+        let mut next_index = current.clone();
+        for path in &modified {
+            let old = base.get(path);
+            let new = saved.get(path);
+            let staged = current.get(path);
+            if staged != old && staged != new {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+            if let Some(&leaf) = new {
+                target.insert(path.clone(), leaf);
+                if staged.is_none() && old.is_none() {
+                    next_index.insert(path.clone(), leaf);
+                }
+            } else {
+                target.remove(path);
+            }
+        }
+        for (path, &leaf) in &extra {
+            if target.contains_key(path) || wt.lstat(path)?.is_some() {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+            target.insert(path.clone(), leaf);
+        }
+        validate_names(self, target.keys().map(Vec::as_slice))?;
+        validate_names(self, next_index.keys().map(Vec::as_slice))?;
+        let paths = modified
+            .into_iter()
+            .chain(extra.keys().cloned())
+            .collect::<BTreeSet<_>>();
+        let plan = Checkout::new(self, Some(wt), &current, &target, &paths, true, &db)?;
+        let lock = prepare_index(
+            self,
+            &snapshot,
+            (next_index != current).then_some(&next_index),
+        )?;
+        failpoint("stash.before-apply")?;
+        snapshot.confirm(&self.git)?;
+        lock.confirm_ownership()?;
+        stack.confirm(self)?;
+        for path in &paths {
+            if !current.contains_key(path) && wt.lstat(path)?.is_some() {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+            if let Some(&leaf) = current.get(path)
+                && !check_content(wt, path, leaf, &db, trust_mode)?
+            {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+        }
+        plan.apply(wt, None)?;
+        let finish = || {
+            failpoint("stash.after-apply")?;
+            lock.confirm_ownership()?;
+            if next_index != current {
+                lock.publish_synced()?;
+            }
+            Ok(())
+        };
+        finish().map_err(|source| WorkflowError::Interrupted {
+            stage: "stash application began; saved entry retained",
+            source,
+        })?;
+        // A concurrent push/drop changes the reflog snapshot. Refuse to drop
+        // in that case, even if the chosen stash ID happens to be duplicated.
+        if pop {
+            self.drop_from_stack(&stack, Some(selected))?;
+            return Ok(Some(SavedStash {
+                id: entry.id.into(),
+                message: entry.message.clone(),
+            }));
+        }
+        Ok(None)
+    }
+
+    pub fn drop_stash(&self, position: usize) -> Result<ObjectId, Error> {
+        let stack = Stack::read(self)?;
+        let (selected, entry) = stack.at(position)?;
+        self.drop_from_stack(&stack, Some(selected))?;
+        Ok(entry.id.into())
+    }
+
+    pub fn clear_stashes(&self) -> Result<(), Error> {
+        let stack = Stack::read(self)?;
+        if !stack.entries.is_empty() {
+            self.drop_from_stack(&stack, None)?;
+        }
+        Ok(())
+    }
+
+    fn drop_from_stack(&self, stack: &Stack, selected: Option<usize>) -> Result<(), Error> {
+        let mut ref_lock = LockFile::acquire_at(&self.common, REF)?;
+        let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
+        let packed = LockFile::acquire_at(&self.common, b"packed-refs")?;
+        stack.confirm(self)?;
+        let mut tip = None;
+        if let Some(selected) = selected {
+            for (index, entry) in stack.entries.iter().enumerate() {
+                if index != selected {
+                    let line = &entry.line;
+                    if index == selected + 1 {
+                        let width = self.hash().byte_len() * 2;
+                        log_lock.write_all(&stack.entries[selected].line[..width])?;
+                        log_lock.write_all(&line[width..])?;
+                    } else {
+                        log_lock.write_all(line)?;
+                    }
+                    tip = Some(entry.id);
+                }
+            }
+        }
+        failpoint("stash.before-drop")?;
+        stack.confirm(self)?;
+        ref_lock.confirm_ownership()?;
+        log_lock.confirm_ownership()?;
+        packed.confirm_ownership()?;
+        if let Some(tip) = tip {
+            log_lock.sync_content()?;
+            if stack.tip != Some(tip) {
+                ref_lock.write_all(&direct(tip)?)?;
+                ref_lock.commit()?;
+            }
+            log_lock.publish_synced()?;
+        } else {
+            self.remove_branch(REF, self.packed()?, packed, true)?;
+        }
+        Ok(())
+    }
+
+    fn write_stash_commit(
+        &self,
+        plan: &TreePlan,
+        parents: &[Oid],
+        identities: (&Signature, &Signature),
+        message: &[u8],
+    ) -> Result<Oid, Error> {
+        for (_, data) in &plan.objects {
+            install_object(&self.common, self.hash(), ObjectKind::Tree, data)?;
+        }
+        let mut data = [b"tree ", plan.root.to_string().as_bytes(), b"\n"].concat();
+        for parent in parents {
+            data.extend([b"parent ", parent.to_hex()?.as_slice(), b"\n"].concat());
+        }
+        data.extend(
+            [
+                b"author ".as_slice(),
+                &format_signature(identities.0),
+                b"\ncommitter ",
+                &format_signature(identities.1),
+                b"\n\n",
+                message,
+            ]
+            .concat(),
+        );
+        Ok(install_object(&self.common, self.hash(), ObjectKind::Commit, &data)?.oid())
+    }
+}
+
+fn first_line(message: &[u8]) -> Vec<u8> {
+    message
+        .split(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii_end()
+        .to_vec()
+}
+
+fn stash_parents(
+    data: &[u8],
+    hash: rgit_kernel::oid::HashKind,
+) -> Result<(Oid, Oid, Option<Oid>), Error> {
+    let commit = Commit::parse(data, hash)?;
+    match commit.parents.as_slice() {
+        [base, index, extra] => Ok((base.oid(), index.oid(), Some(extra.oid()))),
+        [base, index] => Ok((base.oid(), index.oid(), None)),
+        _ => Err(WorkflowError::Malformed("stash commit parents").into()),
+    }
+}
+
+fn changed_paths(before: &Tree, after: &Tree) -> BTreeSet<Vec<u8>> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect()
+}
+
+fn validate_capture(
+    wt: &Anchor,
+    db: &crate::store::odb::ObjectDatabase,
+    indexed: &Tree,
+    source: &Tree,
+    trust_mode: bool,
+) -> Result<(), Error> {
+    for path in source
+        .keys()
+        .chain(indexed.keys().filter(|path| !source.contains_key(*path)))
+    {
+        let unchanged = match source.get(path) {
+            Some(&leaf) => check_content(wt, path, leaf, db, trust_mode)?,
+            None => wt.lstat(path)?.is_none(),
+        };
+        if !unchanged {
+            return Err(WorkflowError::ChangedPath(path.clone()).into());
+        }
+    }
+    Ok(())
+}

@@ -8,10 +8,14 @@ use rgit_core::transport::{
     self, HttpCredential, Options, PullPolicy, PushRef, PushStatus, SshCredential, TagDifference,
 };
 use rgit_core::write::{
-    CommitRequest, HistoryAction, HistoryKind, HistoryOutcome, InitOptions, LocalRepository,
-    MergePolicy, ObjectFormat, ResetMode, Signature, SwitchTarget, Worktree, WorktreeTarget,
+    AmendRequest, CommitRequest, HistoryAction, HistoryKind, HistoryOutcome, InitOptions,
+    LocalRepository, MergePolicy, ObjectFormat, ResetMode, Signature, SwitchTarget, Worktree,
+    WorktreeTarget,
 };
 use rgit_core::{BStr, GraphLimits, ObjectKind, Repository, UntrackedMode};
+
+mod daily;
+mod pretty;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -122,10 +126,34 @@ enum Command {
         #[arg(short = 'm', long = "message", value_name = "MSG")]
         messages: Vec<OsString>,
         #[arg(long)]
+        amend: bool,
+        #[arg(long, requires = "amend")]
+        no_edit: bool,
+        #[arg(long, requires = "amend")]
+        reset_author: bool,
+        #[arg(long)]
         allow_empty: bool,
         #[arg(short = 'q', long)]
         quiet: bool,
     },
+    /// Walk commit history.
+    Log(daily::Log),
+    /// Display a commit, tag, tree or blob.
+    Show(daily::Show),
+    /// List, create or delete tags.
+    Tag(daily::Tag),
+    /// Restore selected paths in the index or worktree.
+    Restore(daily::Restore),
+    /// Remove tracked paths.
+    Rm(daily::Rm),
+    /// Move a tracked file or directory.
+    Mv(daily::Mv),
+    /// Save or restore staged and working changes.
+    Stash(daily::Stash),
+    /// Manage repository remotes.
+    Remote(daily::Remote),
+    /// Read or edit repository-local configuration.
+    Config(daily::Config),
     /// List, create, delete or rename a local branch.
     #[command(group(ArgGroup::new("branch_action").args(["delete", "force_delete", "move_branch"])))]
     Branch {
@@ -383,6 +411,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
     if let Some(code) = run_transport(&cli.command, &directory, out)? {
         return Ok(code);
     }
+    if let Some(code) = daily::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
     let repo = match cli.command {
         Command::Merge { .. }
         | Command::CherryPick(_)
@@ -402,7 +434,16 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         | Command::Branch { .. }
         | Command::Switch { .. }
         | Command::Reset { .. }
-        | Command::Worktree { .. } => unreachable!("handled before discovery"),
+        | Command::Worktree { .. }
+        | Command::Log(_)
+        | Command::Show(_)
+        | Command::Tag(_)
+        | Command::Restore(_)
+        | Command::Rm(_)
+        | Command::Mv(_)
+        | Command::Stash(_)
+        | Command::Remote(_)
+        | Command::Config(_) => unreachable!("handled before discovery"),
         Command::Merge {
             ff_only,
             no_ff,
@@ -501,6 +542,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         }
         Command::Commit {
             messages,
+            amend,
+            no_edit,
+            reset_author,
             allow_empty,
             quiet,
         } => {
@@ -510,7 +554,6 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs()
                 .try_into()?;
-            let author = identity(&repo, "AUTHOR", now)?;
             let committer = identity(&repo, "COMMITTER", now)?;
             // Like C Git's `-m`: paragraphs joined by a blank line, then the
             // default `whitespace` cleanup (stripspace without comments).
@@ -524,21 +567,32 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                     raw.push(b'\n');
                 }
             }
-            let message = if messages.is_empty() {
+            let message = if messages.is_empty() && !amend {
                 repo.integration_merge_message()?
                     .ok_or("commit requires -m outside a stopped merge")?
             } else {
                 stripspace(&raw)
             };
-            if message.is_empty() {
+            if message.is_empty() && (!amend || !no_edit || !messages.is_empty()) {
                 return Err("aborting commit due to empty commit message".into());
             }
-            let outcome = repo.commit(&CommitRequest {
-                message: message.clone(),
-                author,
-                committer,
-                allow_empty,
-            })?;
+            let (outcome, message) = if amend {
+                repo.amend(&AmendRequest {
+                    message: (!messages.is_empty()).then_some(message),
+                    author: reset_author
+                        .then(|| identity(&repo, "AUTHOR", now))
+                        .transpose()?,
+                    committer,
+                })?
+            } else {
+                let outcome = repo.commit(&CommitRequest {
+                    message: message.clone(),
+                    author: identity(&repo, "AUTHOR", now)?,
+                    committer,
+                    allow_empty,
+                })?;
+                (outcome, message)
+            };
             if !quiet {
                 let reference = outcome.reference.as_slice();
                 let branch = reference

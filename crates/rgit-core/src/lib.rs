@@ -156,6 +156,7 @@ pub use diff::DiffEntry;
 mod graph;
 pub use graph::GraphLimits;
 mod inspection;
+pub mod log_show;
 pub use inspection::IndexEntry;
 mod status;
 pub use status::{StatusEntry, UntrackedMode};

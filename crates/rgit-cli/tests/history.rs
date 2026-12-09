@@ -335,6 +335,44 @@ fn interrupted_merge_and_rebase_recover_from_fresh_processes() -> Result {
 }
 
 #[test]
+fn merge_attributes_do_not_disable_restore() -> Result {
+    let actual = init("sha1", "files")?.ok_or("files fixture required")?;
+    let root = actual.path();
+    divergence(root, false)?;
+    fs::write(root.join(".gitattributes"), b"mapped merge=custom\n")?;
+    fs::write(root.join("mapped"), b"unstaged\n")?;
+    expect(root, &["restore", "mapped"], 0)?;
+    assert_eq!(fs::read(root.join("mapped"))?, b"ours\nanchor\nlast\n");
+    expect(root, &["merge", "other"], 128)?;
+    assert!(!root.join(".git/rgit-integration").exists());
+    receipts(root)
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn daily_writes_refuse_an_interrupted_fast_forward() -> Result {
+    let actual = init("sha256", "files")?.ok_or("files fixture required")?;
+    let root = actual.path();
+    divergence(root, false)?;
+    git(root, &["reset", "--hard", "base"])?;
+    let original = rev(root, "HEAD")?;
+    let output = command(root)
+        .args(["merge", "--ff-only", "other"])
+        .env("RGIT_FAILPOINT", "integration.after-index:error")
+        .output()?;
+    assert_eq!(output.status.code(), Some(128), "{output:?}");
+    assert!(root.join(".git/rgit-integration").is_file());
+    assert!(!root.join(".git/MERGE_HEAD").exists());
+    expect(root, &["commit", "--amend", "--no-edit"], 128)?;
+    expect(root, &["restore", "mapped"], 128)?;
+    expect(root, &["stash", "push"], 128)?;
+    assert_eq!(rev(root, "HEAD")?, original);
+    expect(root, &["merge", "--continue"], 0)?;
+    assert_eq!(rev(root, "HEAD")?, rev(root, "other")?);
+    receipts(root)
+}
+
+#[test]
 #[cfg(target_os = "macos")]
 fn native_apfs_live_and_final_unmap_dirty_integration_refusal() -> Result {
     let helper =
