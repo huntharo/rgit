@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::fsx::{Anchor, Kind, Root};
-use crate::{BStr, Error, Repository};
+use crate::{Error, Repository};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectFormat {
@@ -61,6 +61,8 @@ pub fn init(directory: &Path, options: &InitOptions) -> Result<Repository, Error
     if directory.as_os_str().is_empty() {
         return Err(Error::InvalidPath(Vec::new()));
     }
+    // Init publishes a new namespace without replacing an existing name.
+    // The kernel plan covers updates to an existing index, HEAD, or ref.
     if options.bare {
         init_bare(directory, options, &head_ref)
     } else {
@@ -73,7 +75,10 @@ pub fn init(directory: &Path, options: &InitOptions) -> Result<Repository, Error
 fn branch_reference(name: &[u8]) -> Result<Vec<u8>, Error> {
     let mut full = b"refs/heads/".to_vec();
     full.extend_from_slice(name);
-    if name.is_empty() || gix::validate::reference::name(BStr::new(&full)).is_err() {
+    if name.is_empty()
+        || rgit_kernel::refname::validate_refname(&full).is_err()
+        || rgit_kernel::path::validate_path(&full).is_err()
+    {
         return Err(Error::InvalidRefName(name.to_vec()));
     }
     Ok(full)

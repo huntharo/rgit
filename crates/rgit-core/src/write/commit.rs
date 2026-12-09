@@ -171,14 +171,13 @@ impl Repository {
         data.extend_from_slice(&format_signature(&request.committer));
         data.extend_from_slice(b"\n\n");
         data.extend_from_slice(&request.message);
-        self.write_planned_trees(&anchors.common, &plan)?;
-        let id = self.write_loose_object_at(&anchors.common, ObjectKind::Commit, &data)?;
-        // The parent was not written by this operation; sync its loose copy
-        // (packed objects are durable already) before a ref names the child.
-        if let Some(parent) = parent {
-            self.sync_loose_object(&anchors, parent)?;
-        }
-        super::failpoint("commit.objects-written")?;
+        let id = super::object::hash_object(hash, ObjectKind::Commit, &data)?;
+        let mut objects: Vec<_> = plan
+            .objects
+            .iter()
+            .map(|(id, bytes)| (*id, ObjectKind::Tree, bytes.as_slice()))
+            .collect();
+        objects.push((id, ObjectKind::Commit, &data));
 
         let subject = request
             .message
@@ -209,6 +208,8 @@ impl Repository {
             PublishOptions {
                 locked: "commit.ref-locked",
                 head_must_name_ref: reference != b"HEAD",
+                objects: &objects,
+                parent,
             },
         )?;
         Ok(CommitOutcome {
@@ -344,19 +345,25 @@ impl Repository {
 
     fn plan_tree_object(
         &self,
-        mut items: Vec<TreeItem>,
+        items: Vec<TreeItem>,
         plan: &mut TreePlan,
     ) -> Result<ObjectId, Error> {
-        // Git orders tree entries as if directory names ended with '/'.
-        items.sort_by(|a, b| a.sort_key().cmp(b.sort_key()));
-        let mut data = Vec::new();
-        for item in &items {
-            data.extend_from_slice(format!("{:o} ", item.mode).as_bytes());
-            data.extend_from_slice(&item.name);
-            data.push(0);
-            data.extend_from_slice(item.id.as_slice());
-        }
-        let id = gix::objs::compute_hash(self.inner.object_hash(), ObjectKind::Tree, &data)?;
+        use rgit_kernel::tree::{self, TreeEntry};
+
+        let mut entries: Vec<_> = items
+            .iter()
+            .map(|item| {
+                Ok::<_, Error>(TreeEntry {
+                    mode: crate::inspection::tree_mode(item.mode)?,
+                    name: &item.name,
+                    oid: crate::inspection::kernel_oid(item.id)?,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        entries.sort_unstable_by(tree::compare);
+        let hash = self.inner.object_hash();
+        let data = crate::inspection::encode_tree(&entries, hash)?;
+        let id = super::object::hash_object(hash, ObjectKind::Tree, &data)?;
         if plan.seen.insert(id) {
             plan.objects.push((id, data));
         }
@@ -402,13 +409,6 @@ struct TreeItem {
     name: Vec<u8>,
     mode: u32,
     id: ObjectId,
-}
-
-impl TreeItem {
-    fn sort_key(&self) -> impl Iterator<Item = u8> + '_ {
-        let suffix = (self.mode == 0o040000).then_some(b'/');
-        self.name.iter().copied().chain(suffix)
-    }
 }
 
 /// Refuse identities C Git could not parse back: `<`, `>`, newline or NUL in
