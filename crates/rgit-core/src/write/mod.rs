@@ -20,7 +20,7 @@ pub use apply::ApplyTarget;
 mod bisect;
 mod branch;
 mod commit;
-mod config;
+pub(crate) mod config;
 mod failpoint;
 mod index;
 pub(crate) mod init;

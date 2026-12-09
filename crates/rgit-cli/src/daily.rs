@@ -139,11 +139,11 @@ pub struct Remote {
     #[arg(short = 'v', long)]
     verbose: bool,
     #[command(subcommand)]
-    command: Option<RemoteCommand>,
+    pub(crate) command: Option<RemoteCommand>,
 }
 
 #[derive(Subcommand)]
-enum RemoteCommand {
+pub(crate) enum RemoteCommand {
     Add {
         name: OsString,
         url: OsString,
@@ -158,6 +158,14 @@ enum RemoteCommand {
     },
     GetUrl {
         name: OsString,
+    },
+    Prune {
+        name: OsString,
+    },
+    Update {
+        #[arg(long)]
+        prune: bool,
+        names: Vec<OsString>,
     },
     SetUrl {
         name: OsString,
@@ -426,6 +434,9 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
                 .ok_or("remote has no fetch URL")?;
             out.write_all(url)?;
             out.write_all(b"\n")?;
+        }
+        Some(RemoteCommand::Prune { .. } | RemoteCommand::Update { .. }) => {
+            unreachable!("handled by transport")
         }
         None => {
             for (name, urls) in local.remotes()? {

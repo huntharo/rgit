@@ -17,6 +17,7 @@ execution is prohibited.
 | `rgit -C <directory> rev-parse --show-toplevel` | Absolute worktree root; error for bare repositories. |
 | `rgit -C <directory> rev-parse --absolute-git-dir` | Absolute per-worktree Git directory. |
 | `rgit -C <directory> rev-parse --is-bare-repository` | `true` or `false`. |
+| `rgit rev-parse --is-shallow-repository` | Whether the repository has shallow commit boundaries. |
 | `rgit -C <directory> rev-parse --verify <revision>` | One object ID; missing/unborn revisions fail. |
 | `rgit -C <directory> cat-file -t <object>` | Object type. |
 | `rgit -C <directory> cat-file -s <object>` | Uncompressed object byte length. |
@@ -44,19 +45,19 @@ execution is prohibited.
 | `rgit mv [-f] <source> <destination>` | Move one tracked file or directory and its index entries. |
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a -m <message>] <name> [<target>]` | List, delete, and write unsigned lightweight or annotated tags on files and reftable refs. |
-| `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
+| `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit config [--local] (--get\|--get-all\|--list\|--unset\|--unset-all\|<key> <value>)` | Read and edit repository-local settings. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files-backend stash entries. |
 | `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
-| `rgit clone [--bare] [--no-checkout] <url> [<directory>]` | Discover the hash and default branch, fetch branch and tag closure, and publish a new directory. The parent directory must already exist. |
-| `rgit fetch [<remote-or-url>]` | Refresh branch tracking refs and import missing tags. Leaves the current branch, index and worktree in place. |
+| `rgit clone [--depth <n>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
+| `rgit fetch [--prune] [--tags] [--depth <n>\|--unshallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
 | `rgit repack [-a] [-d] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
 | `rgit gc` | Consolidate packs, compact a reftable stack and prune redundant loose copies. |
 | `rgit commit-graph write --reachable` | Publish a single commit-graph from HEAD and refs, including annotated tags. |
 | `rgit commit-graph verify` | Check the graph's checksum, layout, generation numbers and commit metadata. |
 | `rgit fsck [--strict] [--full] [--connectivity-only]` | Report corrupt, missing and dangling objects and validate repository metadata. Full scans are the default. |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
-| `rgit push <remote-or-url> <source>:<refs/heads/name-or-refs/tags/name> ...` | Send explicit branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
+| `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
 
 `-C` accepts one directory. A rev-parse invocation can combine queries. Other
 commands/options fail explicitly. Show-ref filtering, JSON output and full Git
@@ -72,7 +73,7 @@ C Git. A closed output pipe ends without a panic.
 | `bisect start [<bad> [<good>...]]`, `bisect good\|bad\|skip [<revision>]`, `bisect reset [<commit>]`, `bisect log` | Maintain an interactive session using C Git's state names on files or reftable refs. Read and write with SHA-1 or SHA-256. Refuse a dirty index or worktree, concurrent locks, custom terms, path-limited sessions and no-checkout sessions. |
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
 | `shortlog [-s] [-n] [-e] [<revision>]` | Group reachable commits by their stored author name and optionally email. Defaults to HEAD. Sort by name or by descending count, then name. |
-| `bundle create <file> <revisions>...`, `bundle verify\|list-heads\|unbundle <file>` | Exchange v2 SHA-1 and v3 SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Import validates declared prerequisites, checksums, deltas and object links, then installs a full-object pack without updating refs. |
+| `bundle create <file> <revisions>...`, `bundle verify\|list-heads\|unbundle <file>` | Exchange v2 SHA-1 and v3 SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Import validates declared prerequisites, checksums, deltas and object links, then installs a self-contained pack without updating refs. |
 | `archive [--format=tar\|tar.gz] [--prefix=<dir>/] [-o <file>] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
@@ -514,32 +515,51 @@ remain at each interrupted phase under decision 0003.
 | Smart HTTP | Git v2 `ls-refs` | Git v2 `fetch` | Smart receive-pack with per-ref acknowledgment |
 | Smart HTTPS | Same v2 protocol with server certificate verification | Same fetch protocol | Same receive-pack protocol, with optional explicit credentials |
 | SSH URL | Git v2 via `git-upload-pack` on the authenticated server | Git v2 `fetch` | `git-receive-pack` on the authenticated server |
-| Local paths, SCP-style SSH, `git://`, file URLs, remote helpers and dumb HTTP | Refused | Refused | Refused |
+| Local paths and `file://` | Read anchored refs | Pack and validate the selected closure in process | Validate a native pack and update the target using anchored locks |
+| SCP-style SSH, `git://`, remote helpers and dumb HTTP | Refused | Refused | Refused |
 
-SHA-1 and SHA-256 are supported with matching peer and repository formats.
-Clone creates files refs. Fetch and push accept files refs or a standalone
-reftable repository. Local inspection and G1 commands retain their existing
-reftable discovery rules. Unsupported repository extensions, shallow history,
-alternate object stores and thin packs are refused. Fetch currently requests
-the entire graph for changed refs. It does not write `FETCH_HEAD` or reflogs,
-prune refs, implement configured fetch refspecs, or negotiate partial history.
-A named remote is taken from the repository config. Fetching a literal URL maps
-branches under `refs/remotes/origin/`.
+SHA-1 and SHA-256 require matching formats at both ends. Local paths and file
+URLs can point at a standalone files-ref or reftable repository. Clone creates
+files refs, and fetch and push support both backends. Relative paths are
+resolved from the command directory, including `-C`. A file URL accepts an
+empty authority or `localhost` and percent-encoded path bytes. Local transport
+refuses repository pointer files, alternate object stores and configured
+execution capabilities. Local push also refuses receive hooks, receive or
+transfer configuration, linked worktrees, updates to a checked-out branch,
+and deletion of the branch named by remote HEAD.
 
-Push permits fast-forward branch updates and new tags. Explicit deletions,
-forced updates and wildcard mappings are unsupported. The result identifies
-each destination as up to date, accepted, rejected or unacknowledged. An exact
-`ok` after a successful remote unpack can advance its named remote branch
-tracking ref. A local CAS or publication failure after the server reply is
-reported separately from the remote statuses. Transport failures after a push
-begins can leave the server outcome indeterminate.
+Clone uses the advertised default branch unless `--branch` names a branch or
+tag. Tag selection detaches HEAD. Depth implies single-branch selection.
+Fetch supports exact and trailing-wildcard branch tracking refspecs in
+`refs/remotes/`. A literal URL can fetch objects without updating tracking
+refs. `--prune` and `remote prune` remove stale destinations covered by a
+named remote's tracking refspecs. `remote update` fetches configured remotes or
+the names supplied. Fetch leaves the branch, index and worktree in place and
+does not write FETCH_HEAD or reflogs.
 
-Fetch and push report differing tag IDs from the two pre-transfer snapshots.
-The output is `tag <local-id-or-> <remote-id-or-> <refname>` in refname order.
-An annotation's tag object ID participates in the comparison. A differing tag
-on fetch stays at its existing local value. Fetch imports missing tags and
-push sends new tags only when requested by refspec. Tag differences do not
-change the command's exit status.
+Shallow boundaries are stored in the common Git directory as sorted full
+object IDs. Log, ancestry queries, fsck and GC treat those commits as roots.
+Fetch can set a new depth or request complete history. A shallow source may
+limit the available history. Smart HTTP, HTTPS and SSH negotiate shallow
+history using Git v2. Pack checksums, IDs, deltas and connectivity are verified
+before a transfer publishes refs. See [decision 0006](decisions/0006-transport-execution-trust.md)
+for publication order and interruption behavior.
+
+Push defaults to the current branch and prefers its configured push remote.
+Push accepts branch or tag mappings, deletions and `--tags`. A plain push
+requires fast-forward branch updates and permits new tags. `--force` can
+replace either. `--force-with-lease` compares the advertised ref to its
+tracking value, or to an explicit local revision or object ID. An empty
+explicit expectation requires an absent destination. The receiver still
+checks the advertised old value during publication. Successful acknowledgments
+can advance or delete a named remote's local tracking ref. A local tracking
+failure is reported separately. Network interruption after a push begins can
+leave the server outcome indeterminate.
+
+Fetch and push report differing tag IDs from their pre-transfer snapshots as
+`tag <local-id-or-> <remote-id-or-> <refname>` in refname order. Fetch follows
+missing tags included in the fetched history. `--tags` also requests tags
+outside that history. A differing tag on fetch keeps its local value.
 
 For HTTPS Basic credentials set `RGIT_HTTP_USERNAME` and
 `RGIT_HTTP_PASSWORD`. For bearer authentication set `RGIT_HTTP_BEARER_TOKEN`.
@@ -562,9 +582,12 @@ redirects, crash visibility, and pack and ref limits.
 ## Repository maintenance (experimental)
 
 - Native maintenance supports SHA-1 and SHA-256 with files or reftable refs.
-  Repack writes full-object pack v2 files, index v2 files with 64-bit offsets
-  where required, and optional v1 multi-pack indexes. It reads existing deltas
-  but does not generate new ones. `-a -d` preserves packs marked `.keep` and
+  Repack writes pack v2, index v2 with 64-bit offsets where required, and
+  optional v1 multi-pack indexes. Repack, GC, bundle and transport share a
+  deterministic OFS_DELTA encoder. It sorts bounded batches by type,
+  available tree names, and size. It tries up to four earlier bases of the
+  same type and caps depth at 50.
+  Entries use a delta when it saves at least 12 bytes in the encoded pack. `-a -d` preserves packs marked `.keep` and
   existing cruft packs. If an index already exists at `multi-pack-index`,
   repack refreshes it. The object database's existing object, pack-count and
   metadata read limits apply.
@@ -587,8 +610,9 @@ redirects, crash visibility, and pack and ref limits.
   Verification checks the layout and commit objects, including corrected
   dates when present and Bloom filter bounds. Split commit-graph and MIDX
   chains, alternates, and promisor packs are outside the maintenance write
-  boundary. Commit-graph writes refuse shallow history, grafts, replacement
-  refs and timestamps outside the format's unsigned 34-bit range.
+  boundary. Commit-graph operations skip shallow repositories. Writes refuse
+  grafts, replacement refs and timestamps outside the format's unsigned
+  34-bit range.
   `merge-base` and `rev-list` derive exact ancestry from commit parents and
   do not consult the commit-graph, even when the file is corrupt.
 - Fsck checks physical loose objects and each indexed pack, including

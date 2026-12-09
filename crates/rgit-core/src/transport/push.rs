@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+};
 
 use rgit_kernel::{
     oid::{ObjectKind, Oid},
@@ -7,22 +10,43 @@ use rgit_kernel::{
 
 use crate::{
     BStr, GraphLimits, ObjectId, Repository,
-    store::{loose::checksum, odb::ReadSession},
-    write::{RefUpdate, object::compress_object},
+    store::{
+        loose::checksum,
+        odb::ReadSession,
+        pack::write::{HEADER, PackWriter},
+    },
+    write::{RefAction, RefEdit, failpoint},
 };
 
 use super::{
-    Cancellation, Error, Options, TagDifference, approve,
-    client::Connection,
-    quarantine::{links, preflight},
-    transfer::{expectation, local_refs, tag_differences, tracking_prefix},
-    wire::{self, ReceiveAdvertisement, ReceiveUpdate},
+    Cancellation, Error, Options, RemoteRef, TagDifference, approve, check_hooks,
+    local::{self, Peer, scoped_links},
+    quarantine::{Quarantine, Validation, preflight},
+    shallow::{self, Boundaries},
+    transfer::{expectation, local_refs, tag_differences, tracking_specs},
+    wire::{self, Acknowledgments, ReceiveAdvertisement, ReceiveUpdate},
 };
 
 #[derive(Clone, Copy, Debug)]
 pub struct PushRef<'a> {
     pub source: &'a [u8],
     pub destination: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Lease<'a> {
+    Tracking,
+    Ref {
+        name: &'a [u8],
+        expected: Option<&'a [u8]>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PushOptions<'a> {
+    pub force: bool,
+    pub tags: bool,
+    pub leases: &'a [Lease<'a>],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,48 +70,192 @@ pub fn push(
     refspecs: &[PushRef<'_>],
     options: &Options,
 ) -> Result<PushOutcome, Error> {
+    push_with(
+        repo,
+        Some(remote),
+        refspecs,
+        PushOptions::default(),
+        options,
+    )
+}
+
+pub fn push_with(
+    repo: &super::TransportRepository,
+    remote: Option<&[u8]>,
+    refspecs: &[PushRef<'_>],
+    push: PushOptions<'_>,
+    options: &Options,
+) -> Result<PushOutcome, Error> {
     let repo = &repo.0;
-    let (url, named) = approve(Some(repo), remote, true)?;
-    preflight(repo)?;
-    let local = local_refs(repo)?;
-    let tracking = named.as_deref().map(tracking_prefix).transpose()?;
-    if refspecs.is_empty() || refspecs.len() > 65_536 {
-        return Err(Error::Protocol(
-            "push requires explicit refspecs within the ref limit",
-        ));
-    }
-    let mut specs = BTreeMap::new();
-    for spec in refspecs {
-        let dest = spec.destination;
-        if !(dest.starts_with(b"refs/heads/") || dest.starts_with(b"refs/tags/"))
-            || validate_refname(dest).is_err()
-        {
-            return Err(Error::Protocol(
-                "push destination must be a full branch or tag reference",
-            ));
-        }
-        if spec.source.is_empty() || specs.contains_key(dest) {
-            return Err(Error::Protocol(
-                "empty source or duplicate push destination",
-            ));
-        }
-        let id = repo.resolve(BStr::new(spec.source))?;
-        let object = repo.inner.object_database()?.read(id.oid())?;
-        if dest.starts_with(b"refs/heads/") && object.kind != ObjectKind::Commit {
-            return Err(Error::Protocol("push branch source must be a commit"));
-        }
-        specs.insert(dest.to_vec(), id);
-    }
-    let mut connection = Connection::new(&url, options)?;
-    let transfer = wire::push(&mut connection, |remote| {
-        prepare(repo, remote, &local, &specs, &options.cancellation)
-    });
-    let (mut acks, (mut statuses, tags)) = match transfer {
-        Ok(report) => report,
-        Err(error) => return options.cancellation.finish(Err(error)),
+    let (branch, _) = repo.inner.head_reference()?;
+    let short = branch
+        .as_deref()
+        .and_then(|name| name.strip_prefix(b"refs/heads/"));
+    let config = |section, subsection, key| {
+        [repo.inner.worktree_config(), Some(repo.inner.config())]
+            .into_iter()
+            .flatten()
+            .find_map(|config| config.get(section, subsection, key)?.value.as_deref())
     };
-    let mut updates = BTreeMap::new();
-    for (dest, new) in &specs {
+    let remote = remote
+        .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"pushremote")))
+        .or_else(|| config(b"remote", None, b"pushdefault"))
+        .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"remote")))
+        .unwrap_or(b"origin");
+    let (url, named) = approve(Some(repo), remote, true)?;
+    super::quarantine::check_store(repo)?;
+    let tracking = named
+        .as_deref()
+        .map(|name| tracking_specs(repo, name))
+        .transpose()?
+        .unwrap_or_default();
+    let common = repo.inner.shared();
+    let boundaries = shallow::read(repo, common)?;
+    let local = local_refs(repo)?;
+    let null = ObjectId::null(repo.object_hash());
+    let mut specs = BTreeMap::new();
+    let mut deletions = BTreeSet::new();
+    let db = repo.inner.object_database()?;
+    let mut reader = ReadSession::new(&db);
+    let implicit;
+    let mut mappings = refspecs;
+    if mappings.is_empty() && !push.tags {
+        let branch = branch
+            .as_deref()
+            .ok_or(Error::Protocol("push on detached HEAD requires a refspec"))?;
+        implicit = [PushRef {
+            source: branch,
+            destination: branch,
+        }];
+        mappings = &implicit;
+    }
+    for spec in mappings {
+        if spec.source.is_empty() && !spec.destination.starts_with(b"refs/") {
+            destination(&BTreeMap::new(), spec.destination)?;
+            if !deletions.insert(spec.destination) {
+                return Err(Error::Protocol("duplicate push destination"));
+            }
+            continue;
+        }
+        let dest = destination(&local, spec.destination)?;
+        if specs.contains_key(&dest) {
+            return Err(Error::Protocol("duplicate push destination"));
+        }
+        let id = if spec.source.is_empty() {
+            null
+        } else {
+            let id = repo.resolve(BStr::new(spec.source))?;
+            if dest.starts_with(b"refs/heads/") && reader.read(id.oid())?.kind != ObjectKind::Commit
+            {
+                return Err(Error::Protocol("push branch source must be a commit"));
+            }
+            id
+        };
+        specs.insert(dest, id);
+    }
+    if push.tags {
+        for (name, &id) in local.range(b"refs/tags/".to_vec()..) {
+            if !name.starts_with(b"refs/tags/") {
+                break;
+            }
+            specs.entry(name.clone()).or_insert(id);
+        }
+    }
+    if specs.len() + deletions.len() > wire::MAX_REFS {
+        return Err(Error::Protocol("push exceeds the ref limit"));
+    }
+
+    let tracking_name = |name: &[u8]| tracking.iter().find_map(|spec| spec.destination(name));
+    let tracking_value = |name: &[u8]| {
+        tracking_name(name)
+            .and_then(|name| local.get(&name).copied())
+            .unwrap_or(null)
+    };
+    let mut explicit = BTreeMap::new();
+    let mut lease_all = false;
+    for lease in push.leases {
+        match lease {
+            Lease::Tracking => lease_all = true,
+            Lease::Ref { name, expected } => {
+                let value = match expected {
+                    Some(b"") => Some(null),
+                    Some(revision) => Some(repo.parse_ref_edit_oid(BStr::new(revision))?),
+                    None => None,
+                };
+                if explicit.insert(*name, value).is_some() {
+                    return Err(Error::Protocol("duplicate push lease"));
+                }
+            }
+        }
+    }
+
+    let cancel = &options.cancellation;
+    let prepare = |advertisement: &ReceiveAdvertisement| {
+        let remote = advertised_ids(advertisement);
+        let mut specs = specs.clone();
+        for short in &deletions {
+            let name = destination(&remote, short)?;
+            if specs.insert(name, null).is_some() {
+                return Err(Error::Protocol("duplicate push destination"));
+            }
+        }
+        let mut leases = BTreeMap::new();
+        for (&name, &value) in &explicit {
+            let name = if deletions.contains(name) {
+                destination(&remote, name)?
+            } else {
+                destination(&local, name)?
+            };
+            let value = value.unwrap_or_else(|| tracking_value(&name));
+            if leases.insert(name, value).is_some() {
+                return Err(Error::Protocol("duplicate push lease"));
+            }
+        }
+        if lease_all {
+            for name in specs.keys() {
+                leases
+                    .entry(name.clone())
+                    .or_insert_with(|| tracking_value(name));
+            }
+        }
+        let (updates, statuses) =
+            plan_updates(repo, advertisement, &specs, &leases, push.force, cancel)?;
+        Ok((
+            updates,
+            (
+                specs,
+                statuses,
+                tag_differences(&local, &advertisement.refs),
+            ),
+        ))
+    };
+    let transfer = match Peer::open(&url, options)? {
+        Peer::Network(mut connection) => wire::push(&mut connection, &boundaries, |remote| {
+            let (updates, outcomes) = prepare(remote)?;
+            let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, cancel)?;
+            Ok((updates, pack, outcomes))
+        }),
+        Peer::Local(destination, _) => {
+            check_receiver(&destination)?;
+            let announced = local::list(&destination, cancel)?;
+            let remote = ReceiveAdvertisement {
+                hash: announced.object_format,
+                refs: announced.refs,
+                hash_advertised: false,
+                delete_refs: true,
+                ofs_delta: true,
+            };
+            let (updates, outcomes) = prepare(&remote)?;
+            let pack = push_pack(repo, &updates, &boundaries, true, cancel)?;
+            receive_local(&destination, &updates, &pack, cancel).map(|acks| (acks, outcomes))
+        }
+    };
+    let (mut acks, (specs, mut statuses, tags)) = match transfer {
+        Ok(report) => report,
+        Err(error) => return cancel.finish(Err(error)),
+    };
+    let mut edits = BTreeMap::new();
+    for (dest, &new) in &specs {
         if statuses.contains_key(dest) {
             continue;
         }
@@ -97,30 +265,26 @@ pub fn push(
             _ => PushStatus::Unacknowledged,
         };
         if status == PushStatus::Accepted
-            && let (Some(prefix), Some(branch)) = (&tracking, dest.strip_prefix(b"refs/heads/"))
+            && let Some(name) = tracking_name(dest)
         {
-            let name = [&prefix[..], branch].concat();
             let old = local.get(&name).copied();
-            if old != Some(*new) {
-                updates.insert(
+            let new_id = (!new.is_null()).then_some(new);
+            if old != new_id {
+                edits.insert(
                     name.clone(),
-                    RefUpdate {
+                    RefEdit {
                         name,
-                        new: *new,
+                        action: new_id.map_or(RefAction::Delete, RefAction::Set),
                         expected: expectation(old),
-                        log: None,
                     },
                 );
             }
         }
         statuses.insert(dest.clone(), status);
     }
-    let tracking_error = if updates.is_empty() {
-        None
-    } else {
-        let batch: Vec<_> = updates.into_values().collect();
-        repo.publish_transport_refs(&batch, || Ok(())).err()
-    };
+    let tracking_error = repo
+        .publish_transport_refs(&edits.into_values().collect::<Vec<_>>(), false, || Ok(()))
+        .err();
     Ok(PushOutcome {
         refs: statuses,
         tags,
@@ -128,15 +292,46 @@ pub fn push(
     })
 }
 
-type StatusAndTags = (BTreeMap<Vec<u8>, PushStatus>, Vec<TagDifference>);
+fn destination(local: &BTreeMap<Vec<u8>, ObjectId>, name: &[u8]) -> Result<Vec<u8>, Error> {
+    let full = if name.starts_with(b"refs/") {
+        name.to_vec()
+    } else {
+        let branch = [b"refs/heads/", name].concat();
+        let tag = [b"refs/tags/", name].concat();
+        match (local.contains_key(&branch), local.contains_key(&tag)) {
+            (true, true) => return Err(Error::Protocol("ambiguous push destination")),
+            (false, true) => tag,
+            _ => branch,
+        }
+    };
+    if !(full.starts_with(b"refs/heads/") || full.starts_with(b"refs/tags/"))
+        || validate_refname(&full).is_err()
+    {
+        return Err(Error::Protocol(
+            "push destination must name a branch or tag",
+        ));
+    }
+    Ok(full)
+}
 
-fn prepare(
+fn advertised_ids(advertisement: &ReceiveAdvertisement) -> BTreeMap<Vec<u8>, ObjectId> {
+    advertisement
+        .refs
+        .iter()
+        .filter_map(|reference| reference.id.map(|id| (reference.name.clone(), id)))
+        .collect()
+}
+
+type Statuses = BTreeMap<Vec<u8>, PushStatus>;
+
+fn plan_updates(
     repo: &Repository,
     advertisement: &ReceiveAdvertisement,
-    local: &BTreeMap<Vec<u8>, ObjectId>,
     specs: &BTreeMap<Vec<u8>, ObjectId>,
+    leases: &BTreeMap<Vec<u8>, ObjectId>,
+    force: bool,
     cancel: &Cancellation,
-) -> Result<(Vec<ReceiveUpdate>, Vec<u8>, StatusAndTags), Error> {
+) -> Result<(Vec<ReceiveUpdate>, Statuses), Error> {
     let hash = repo.object_hash();
     if advertisement.hash != hash {
         return Err(Error::Protocol(
@@ -150,61 +345,200 @@ fn prepare(
         .collect();
     let mut statuses = BTreeMap::new();
     let mut updates = Vec::new();
-    for (name, new) in specs {
+    for (name, &new) in specs {
         cancel.check()?;
         let old = remote
             .get(name.as_slice())
             .copied()
             .unwrap_or(ObjectId::null(hash));
-        if old == *new {
-            statuses.insert(name.clone(), PushStatus::UpToDate);
-            continue;
+        let lease = leases.get(name).copied();
+        let status = if lease.is_some_and(|lease| lease != old) {
+            Some(PushStatus::Rejected(b"stale info".to_vec()))
+        } else if new.is_null() && !advertisement.delete_refs {
+            Some(PushStatus::Rejected(
+                b"remote does not support deletion".to_vec(),
+            ))
+        } else if new.is_null() && old.is_null() {
+            Some(PushStatus::Rejected(b"remote ref does not exist".to_vec()))
+        } else if new == old {
+            Some(PushStatus::UpToDate)
+        } else if !old.is_null() && !new.is_null() && !force && lease.is_none() {
+            non_fast_forward(repo, name, old, new)?.map(PushStatus::Rejected)
+        } else {
+            None
+        };
+        if let Some(status) = status {
+            statuses.insert(name.clone(), status);
+        } else {
+            updates.push(ReceiveUpdate {
+                name: name.clone(),
+                old: old.oid(),
+                new: new.oid(),
+            });
         }
-        if !old.is_null() {
-            let refusal = if name.starts_with(b"refs/tags/") {
-                Some(b"tag already exists".to_vec())
-            } else {
-                match repo.is_ancestor(
-                    BStr::new(old.to_string().as_bytes()),
-                    BStr::new(new.to_string().as_bytes()),
-                    GraphLimits::default(),
-                ) {
-                    Ok(true) => None,
-                    Ok(false) => Some(b"non-fast-forward".to_vec()),
-                    Err(crate::Error::Store(error))
-                        if matches!(*error, crate::store::Error::MissingObject(_)) =>
-                    {
-                        Some(b"fetch first (remote tip is unavailable)".to_vec())
-                    }
-                    Err(crate::Error::MissingObject(_)) => {
-                        Some(b"fetch first (remote tip is unavailable)".to_vec())
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            };
-            if let Some(reason) = refusal {
-                statuses.insert(name.clone(), PushStatus::Rejected(reason));
-                continue;
-            }
-        }
-        updates.push(ReceiveUpdate {
-            name: name.clone(),
-            old: old.oid(),
-            new: new.oid(),
-        });
     }
-    let pack = if updates.is_empty() {
-        Vec::new()
-    } else {
-        encode_pack(repo, updates.iter().map(|update| update.new), cancel)?
-    };
-    let tags = tag_differences(local, &advertisement.refs);
-    Ok((updates, pack, (statuses, tags)))
+    Ok((updates, statuses))
 }
 
-fn encode_pack(
+fn non_fast_forward(
+    repo: &Repository,
+    name: &[u8],
+    old: ObjectId,
+    new: ObjectId,
+) -> Result<Option<Vec<u8>>, Error> {
+    if name.starts_with(b"refs/tags/") {
+        return Ok(Some(b"tag already exists".to_vec()));
+    }
+    match repo.is_ancestor(
+        BStr::new(old.to_string().as_bytes()),
+        BStr::new(new.to_string().as_bytes()),
+        GraphLimits::default(),
+    ) {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some(b"non-fast-forward".to_vec())),
+        Err(crate::Error::Store(error))
+            if matches!(*error, crate::store::Error::MissingObject(_)) =>
+        {
+            Ok(Some(b"fetch first (remote tip is unavailable)".to_vec()))
+        }
+        Err(crate::Error::MissingObject(_)) => {
+            Ok(Some(b"fetch first (remote tip is unavailable)".to_vec()))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn check_receiver(repo: &Repository) -> Result<(), Error> {
+    let common = repo.inner.shared();
+    if repo.inner.git_dir() != repo.inner.common_dir() || common.lstat(b"worktrees")?.is_some() {
+        return Err(Error::Protocol(
+            "local push to a repository with linked worktrees is unsupported",
+        ));
+    }
+    check_hooks(
+        repo,
+        &[
+            b"pre-receive",
+            b"update",
+            b"proc-receive",
+            b"post-receive",
+            b"post-update",
+            b"push-to-checkout",
+            b"reference-transaction",
+        ],
+    )?;
+    for entry in super::configuration(repo) {
+        if matches!(entry.section.as_ref(), b"receive" | b"transfer") {
+            return Err(Error::Protocol(
+                "local receive configuration is unsupported",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn receive_local(
+    repo: &Repository,
+    updates: &[ReceiveUpdate],
+    pack: &[u8],
+    cancel: &Cancellation,
+) -> Result<Acknowledgments, Error> {
+    let mut acks = Acknowledgments::default();
+    if updates.is_empty() {
+        return Ok(acks);
+    }
+    let common = repo.inner.shared();
+    let boundaries = shallow::read(repo, common)?;
+    let edits: Vec<_> = updates
+        .iter()
+        .map(|update| {
+            let id = ObjectId::from(update.new);
+            let old = ObjectId::from(update.old);
+            RefEdit {
+                name: update.name.clone(),
+                action: if id.is_null() {
+                    RefAction::Delete
+                } else {
+                    RefAction::Set(id)
+                },
+                expected: expectation((!old.is_null()).then_some(old)),
+            }
+        })
+        .collect();
+    let root = preflight(repo)?;
+    let stage = if pack.is_empty() {
+        None
+    } else {
+        let quarantine = Quarantine::new(&root)?;
+        let mut file = quarantine.create_pack()?;
+        file.write_all(pack)?;
+        file.sync_all()?;
+        drop(file);
+        let refs: Vec<_> = updates
+            .iter()
+            .filter(|update| !ObjectId::from(update.new).is_null())
+            .map(|update| RemoteRef {
+                name: update.name.clone(),
+                id: Some(update.new.into()),
+                symref_target: None,
+                peeled: None,
+            })
+            .collect();
+        let required: Vec<_> = refs.iter().collect();
+        let db = repo.inner.object_database()?;
+        let (pack_id, _) = quarantine.validate(
+            repo.object_hash(),
+            Validation {
+                required: &required,
+                optional: &[],
+                boundaries: &boundaries,
+                previous: &boundaries,
+                destination: Some(&db),
+            },
+            cancel,
+        )?;
+        Some((quarantine, pack_id))
+    };
+    let _shallow_lock = shallow::Change::stage(repo, common, &boundaries, &boundaries)?;
+    repo.publish_transport_refs(&edits, true, || {
+        cancel.check()?;
+        if let Some((quarantine, pack_id)) = stage {
+            quarantine.install(pack_id)?;
+        }
+        failpoint("transport.push-before-refs")?;
+        Ok(())
+    })?;
+    acks.unpacked = true;
+    acks.refs
+        .extend(updates.iter().map(|update| (update.name.clone(), None)));
+    Ok(acks)
+}
+
+fn push_pack(
+    repo: &Repository,
+    updates: &[ReceiveUpdate],
+    boundaries: &Boundaries,
+    ofs_delta: bool,
+    cancel: &Cancellation,
+) -> Result<Vec<u8>, Error> {
+    let mut roots = updates
+        .iter()
+        .map(|update| update.new)
+        .filter(|id| !ObjectId::from(*id).is_null())
+        .peekable();
+    if roots.peek().is_some() {
+        encode_pack(repo, roots, boundaries, &[], ofs_delta, cancel)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+pub(super) fn encode_pack(
     repo: &Repository,
     roots: impl Iterator<Item = Oid>,
+    boundaries: &Boundaries,
+    tags: &[&RemoteRef],
+    ofs_delta: bool,
     cancel: &Cancellation,
 ) -> Result<Vec<u8>, Error> {
     let hash = repo.object_hash();
@@ -212,35 +546,46 @@ fn encode_pack(
     let mut reader = ReadSession::new(&db);
     let mut visited = BTreeSet::new();
     let mut todo: Vec<_> = roots.collect();
+    let mut annotated = BTreeMap::<_, Vec<_>>::new();
+    for tag in tags {
+        if let (Some(id), Some(target)) = (tag.id, tag.peeled) {
+            annotated.entry(target.oid()).or_default().push(id.oid());
+        }
+    }
     let mut edges = 0;
     let mut raw = 0;
-    let mut pack = b"PACK\0\0\0\x02\0\0\0\0".to_vec();
+    let mut pack = HEADER.to_vec();
+    pack.extend_from_slice(&[0; 4]);
+    let mut writer = PackWriter::new(pack, (wire::MAX_PACK - hash.byte_len()) as u64);
+    if !ofs_delta {
+        writer = writer.without_deltas();
+    }
     while let Some(oid) = todo.pop() {
         cancel.check()?;
         if !visited.insert(oid) {
             continue;
         }
         if visited.len() > 262_144 {
-            return Err(Error::Protocol("push pack exceeds object count limit"));
+            return Err(Error::Protocol("transfer pack exceeds object count limit"));
         }
         let object = reader.read(oid)?;
         raw += object.data.len();
         if raw > wire::MAX_PACK {
-            return Err(Error::Protocol("push pack exceeds inflated size limit"));
+            return Err(Error::Protocol("transfer pack exceeds inflated size limit"));
         }
-        let links = links(hash, &object)?;
+        let links = scoped_links(hash, oid, &object, boundaries)?;
         edges += links.len();
         if edges > 4_000_000 {
-            return Err(Error::Protocol("push pack exceeds object link limit"));
+            return Err(Error::Protocol("transfer pack exceeds object link limit"));
         }
         todo.extend(links.into_iter().map(|(oid, _)| oid));
-        crate::store::pack::transfer::full_object_header(&mut pack, object.kind, object.data.len());
-        compress_object(&mut pack, b"", &object.data)?;
-        if pack.len() > wire::MAX_PACK - hash.byte_len() {
-            return Err(Error::Protocol("push pack exceeds wire size limit"));
+        if let Some(tags) = annotated.remove(&oid) {
+            todo.extend(tags);
         }
+        writer.add(oid, object)?;
     }
-    pack[8..12].copy_from_slice(&(visited.len() as u32).to_be_bytes());
+    let (mut pack, _, entries) = writer.finish()?;
+    pack[8..12].copy_from_slice(&(entries.len() as u32).to_be_bytes());
     let digest = checksum(hash, pack.as_slice())?;
     pack.extend_from_slice(digest.as_bytes());
     Ok(pack)

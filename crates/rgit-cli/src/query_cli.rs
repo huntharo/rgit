@@ -335,6 +335,10 @@ fn rev_parse(
                 writeln!(out, "{}", repo.is_bare())?;
                 false
             }
+            (true, b"--is-shallow-repository") => {
+                writeln!(out, "{}", repo.is_shallow()?)?;
+                false
+            }
             (
                 true,
                 b"--show-object-format"

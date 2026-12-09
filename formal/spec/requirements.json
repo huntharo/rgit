@@ -546,6 +546,72 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::fetch_cas_and_crash_visibility_have_independent_git_observers"
     },
+    "REQ-TRANSPORT-014": {
+      "statement": "The local transport cannot authorize a network connection.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.local_transport_cannot_dial"
+    },
+    "REQ-TRANSPORT-015": {
+      "statement": "Indexed shallow commits have their new cut recorded.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.indexed_shallow_commit_has_cut"
+    },
+    "REQ-TRANSPORT-016": {
+      "statement": "Existing cuts remain until the completed parent history is indexed.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.old_cut_removed_after_index"
+    },
+    "REQ-TRANSPORT-017": {
+      "statement": "An explicit force-with-lease update requires the advertised value to equal the expectation.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.lease_requires_expected_value"
+    },
+    "REQ-TRANSPORT-018": {
+      "statement": "An offset delta points strictly backward and the chain depth stays within fifty.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.delta_base_precedes_entry_and_bounds_depth"
+    },
+    "REQ-TRANSPORT-019": {
+      "statement": "Local shallow history is interoperable between both hash and ref formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::local_shallow_transport_matches_c_git"
+    },
+    "REQ-TRANSPORT-020": {
+      "statement": "Concurrent destination writes defeat an otherwise matching local push lease.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::local_push_lease_cas_rejects_a_concurrent_writer"
+    },
+    "REQ-TRANSPORT-021": {
+      "statement": "A local transfer interrupted at the pack, shallow or ref cutover leaves a connected repository and can be retried.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::local_transfer_crashes_preserve_connectivity_and_retry"
+    },
+    "REQ-TRANSPORT-022": {
+      "statement": "Native APFS live and final-unmap shallow transfers use committed objects for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::native_apfs_live_and_final_unmap_local_shallow_transfer"
+    },
+    "REQ-TRANSPORT-023": {
+      "statement": "Offset delta packs reduce historical text storage and pass C Git's strict verifier in both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pack_write.rs::offset_delta_packs_are_smaller_and_pass_c_git_verify_and_index_pack"
+    },
+    "REQ-TRANSPORT-024": {
+      "statement": "Git v2 shallow fetch and unshallow interoperate with C Git over Smart HTTP.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::smart_http_shallow_fetch_interoperates_with_c_git"
+    },
     "REQ-MERGE-001": {
       "statement": "Equal entries select a single stage-zero result.",
       "tier": "lean_spec",

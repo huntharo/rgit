@@ -12,12 +12,12 @@ use crate::{
     store::{
         loose, midx,
         odb::{PackInventory, ReadSession},
-        pack::transfer::{encode_index, full_object_header},
+        pack::{
+            transfer::encode_index,
+            write::{HEADER, PackWriter},
+        },
     },
-    write::{
-        LockFile, failpoint,
-        object::{compress_object, unique_suffix},
-    },
+    write::{LockFile, failpoint, object::unique_suffix},
 };
 
 use super::{MAX_METADATA, MAX_OBJECTS, Storage, changed, check_file, loose_path};
@@ -304,23 +304,14 @@ impl<'a> StagedPack<'a> {
             name,
             id,
         };
-        file.write_all(b"PACK\0\0\0\x02")?;
+        file.write_all(HEADER)?;
         file.write_all(&(selected.len() as u32).to_be_bytes())?;
-        let mut entries = BTreeMap::new();
-        let mut offset = 12u64;
+        let mut writer = PackWriter::new(file, u64::MAX);
         let mut read = ReadSession::new(&storage.db);
-        let mut record = Vec::new();
         for &id in selected {
-            let object = read.read(id)?;
-            record.clear();
-            full_object_header(&mut record, object.kind, object.data.len());
-            compress_object(&mut record, b"", &object.data)?;
-            file.write_all(&record)?;
-            entries.insert(id, (offset, crc32fast::hash(&record)));
-            offset = offset
-                .checked_add(record.len() as u64)
-                .ok_or(crate::store::Error::Limit("pack size"))?;
+            writer.add(id, read.read(id)?)?;
         }
+        let (mut file, offset, entries) = writer.finish()?;
         let (reader, observed) = pack.open_read(&temp.name)?;
         if observed.id != id || observed.len != offset {
             return Err(changed("staged pack"));

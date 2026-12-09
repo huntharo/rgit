@@ -21,10 +21,10 @@ impl Repository {
     pub fn write_commit_graph(&self) -> Result<(), Error> {
         let storage = Storage::open(self)?;
         storage.mutation_policy()?;
-        check_split(&storage)?;
         if !storage.graph_policy()?.is_empty() {
-            return Err(Error::UnsupportedHistory("shallow commit-graph"));
+            return Ok(());
         }
+        check_split(&storage)?;
         let previous = read_optional(&storage.objects, PATH, MAX_METADATA)?;
 
         let mut read = ReadSession::new(&storage.db);
@@ -75,6 +75,9 @@ impl Repository {
 }
 
 pub(super) fn verify(storage: &Storage<'_>) -> Result<(), Error> {
+    if !storage.graph_policy()?.is_empty() {
+        return Ok(());
+    }
     check_split(storage)?;
     let Some(raw) = read_optional(&storage.objects, PATH, MAX_METADATA)? else {
         return Ok(());

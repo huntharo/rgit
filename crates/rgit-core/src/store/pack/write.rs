@@ -1,0 +1,358 @@
+//! Bounded, deterministic pack writer using only backward delta references.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    io::Write,
+};
+
+use rgit_kernel::oid::{ObjectKind, Oid};
+
+use crate::{Error, store::odb::Object, write::object::compress_object};
+
+use super::transfer::{full_object_header, object_header};
+
+const BATCH: usize = 128;
+const WINDOW: usize = 4;
+const MAX_DEPTH: u8 = 50;
+const MAX_DELTA_INPUT: usize = 256 * 1024;
+const BLOCK: usize = 16;
+const MIN_SAVING: usize = 12;
+pub(crate) const HEADER: &[u8; 8] = b"PACK\0\0\0\x02";
+
+pub(crate) type Entries = BTreeMap<Oid, (u64, u32)>;
+
+pub(crate) struct PackWriter<W> {
+    output: W,
+    entries: Entries,
+    offset: u64,
+    limit: u64,
+    delta: bool,
+    pending: Vec<(Oid, Object)>,
+    bases: [VecDeque<Base>; 4],
+    #[cfg(test)]
+    candidates: usize,
+}
+
+struct Base {
+    offset: u64,
+    depth: u8,
+    data: Vec<u8>,
+    blocks: HashMap<[u8; BLOCK], usize>,
+}
+
+impl Base {
+    fn new(offset: u64, depth: u8, data: Vec<u8>) -> Self {
+        let mut blocks = HashMap::with_capacity(data.len() / BLOCK);
+        for (index, bytes) in data.chunks_exact(BLOCK).enumerate() {
+            let mut key = [0; BLOCK];
+            key.copy_from_slice(bytes);
+            blocks.entry(key).or_insert(index * BLOCK);
+        }
+        Self {
+            offset,
+            depth,
+            data,
+            blocks,
+        }
+    }
+}
+
+fn kind_order(kind: ObjectKind) -> usize {
+    match kind {
+        ObjectKind::Commit => 0,
+        ObjectKind::Tree => 1,
+        ObjectKind::Blob => 2,
+        ObjectKind::Tag => 3,
+    }
+}
+
+impl<W: Write> PackWriter<W> {
+    /// The caller supplies the pack header and fills in the final count/hash.
+    pub(crate) fn new(output: W, limit: u64) -> Self {
+        Self {
+            output,
+            entries: BTreeMap::new(),
+            offset: 12,
+            limit,
+            delta: true,
+            pending: Vec::new(),
+            bases: std::array::from_fn(|_| VecDeque::new()),
+            #[cfg(test)]
+            candidates: 0,
+        }
+    }
+
+    pub(crate) fn without_deltas(mut self) -> Self {
+        self.delta = false;
+        self
+    }
+
+    pub(crate) fn add(&mut self, id: Oid, object: Object) -> Result<(), Error> {
+        if !self.delta || object.data.len() > MAX_DELTA_INPUT {
+            return self.record(id, object);
+        }
+        self.pending.push((id, object));
+        if self.pending.len() == BATCH {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        let mut batch = std::mem::take(&mut self.pending);
+        let ids: BTreeSet<_> = batch.iter().map(|(id, _)| *id).collect();
+        let mut names: BTreeMap<Oid, Vec<u8>> = BTreeMap::new();
+        for (id, tree) in &batch {
+            if tree.kind != ObjectKind::Tree {
+                continue;
+            }
+            let mut data = tree.data.as_slice();
+            // Path hints improve grouping when a tree is in this batch.
+            // Repack can also include arbitrary objects for fsck to inspect.
+            while let Ok((entry, rest)) = rgit_kernel::tree::parse_entry(data, id.kind()) {
+                if ids.contains(&entry.oid)
+                    && names
+                        .get(&entry.oid)
+                        .is_none_or(|name| entry.name < name.as_slice())
+                {
+                    names.insert(entry.oid, entry.name.to_vec());
+                }
+                data = rest;
+            }
+        }
+        batch.sort_unstable_by(|(left, a), (right, b)| {
+            (kind_order(a.kind), names.get(left), a.data.len(), left).cmp(&(
+                kind_order(b.kind),
+                names.get(right),
+                b.data.len(),
+                right,
+            ))
+        });
+        for (id, object) in batch {
+            self.record(id, object)?;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, id: Oid, object: Object) -> Result<(), Error> {
+        let mut record = Vec::new();
+        full_object_header(&mut record, object.kind, object.data.len());
+        compress_object(&mut record, b"", &object.data)?;
+        let mut depth = 0;
+        let bases = &mut self.bases[kind_order(object.kind)];
+        if self.delta && (BLOCK * 2..=MAX_DELTA_INPUT).contains(&object.data.len()) {
+            let mut candidate = Vec::new();
+            for base in bases.iter().rev() {
+                if base.depth == MAX_DEPTH
+                    || object.data.len().abs_diff(base.data.len()) >= record.len()
+                {
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    self.candidates += 1;
+                }
+                let delta = make_delta(base, &object.data);
+                if delta.len().saturating_add(MIN_SAVING) >= object.data.len() {
+                    continue;
+                }
+                candidate.clear();
+                object_header(&mut candidate, 6, delta.len());
+                offset_bytes(&mut candidate, self.offset - base.offset);
+                compress_object(&mut candidate, b"", &delta)?;
+                if candidate.len() + MIN_SAVING <= record.len() {
+                    std::mem::swap(&mut record, &mut candidate);
+                    depth = base.depth + 1;
+                }
+            }
+            if bases.len() == WINDOW {
+                bases.pop_front();
+            }
+            bases.push_back(Base::new(self.offset, depth, object.data));
+        }
+        let end = self
+            .offset
+            .checked_add(record.len() as u64)
+            .filter(|&end| end <= self.limit)
+            .ok_or(crate::store::Error::Limit("pack size"))?;
+        self.output.write_all(&record)?;
+        self.entries
+            .insert(id, (self.offset, crc32fast::hash(&record)));
+        self.offset = end;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<(W, u64, Entries), Error> {
+        self.flush()?;
+        Ok((self.output, self.offset, self.entries))
+    }
+}
+
+fn offset_bytes(out: &mut Vec<u8>, mut distance: u64) {
+    let mut bytes = [0; 10];
+    let mut start = bytes.len() - 1;
+    bytes[start] = (distance & 127) as u8;
+    while distance > 127 {
+        distance = (distance >> 7) - 1;
+        start -= 1;
+        bytes[start] = 128 | (distance & 127) as u8;
+    }
+    out.extend_from_slice(&bytes[start..]);
+}
+
+fn size_bytes(out: &mut Vec<u8>, mut size: usize) {
+    while size > 127 {
+        out.push(128 | (size & 127) as u8);
+        size >>= 7;
+    }
+    out.push(size as u8);
+}
+
+fn copy(out: &mut Vec<u8>, offset: usize, size: usize) {
+    let opcode_index = out.len();
+    let mut opcode = 128;
+    out.push(0);
+    for (index, byte) in (offset as u32)
+        .to_le_bytes()
+        .into_iter()
+        .chain((size as u32).to_le_bytes().into_iter().take(3))
+        .enumerate()
+    {
+        if byte != 0 {
+            opcode |= 1 << index;
+            out.push(byte);
+        }
+    }
+    out[opcode_index] = opcode;
+}
+
+fn literal(out: &mut Vec<u8>, bytes: &[u8]) {
+    for chunk in bytes.chunks(127) {
+        out.push(chunk.len() as u8);
+        out.extend_from_slice(chunk);
+    }
+}
+
+fn make_delta(base: &Base, target: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    size_bytes(&mut out, base.data.len());
+    size_bytes(&mut out, target.len());
+    let mut position = 0;
+    let mut unencoded = 0;
+    while let Some(block) = target[position..].first_chunk::<BLOCK>() {
+        let Some(&offset) = base.blocks.get(block) else {
+            position += 1;
+            continue;
+        };
+        let suffix = base.data[offset + BLOCK..]
+            .iter()
+            .zip(&target[position + BLOCK..])
+            .take_while(|(left, right)| left == right)
+            .count();
+        let size = BLOCK + suffix;
+        literal(&mut out, &target[unencoded..position]);
+        copy(&mut out, offset, size);
+        position += size;
+        unencoded = position;
+    }
+    literal(&mut out, &target[unencoded..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Kind, apply_delta, read_header};
+    use super::*;
+    use rgit_kernel::oid::HashKind;
+
+    fn generated(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn seeded_delta_instruction_and_offset_round_trips() -> Result<(), Error> {
+        for seed in 1..=128 {
+            let bytes = generated(seed, (seed as usize * 593) % 75_013);
+            let mut newer = bytes.clone();
+            let position = (seed as usize * 199) % newer.len();
+            let end = newer.len().min(position + 82);
+            newer.splice(position..end, generated(seed + 128, seed as usize % 200));
+            let base = Base::new(12, 0, bytes);
+            let delta = make_delta(&base, &newer);
+            assert_eq!(apply_delta(&base.data, &delta)?, newer, "seed {seed}");
+        }
+        for distance in [
+            1,
+            127,
+            128,
+            129,
+            16_511,
+            16_512,
+            16_513,
+            1 << 28,
+            u64::MAX - 12,
+        ] {
+            let mut record = Vec::new();
+            object_header(&mut record, 6, 1024);
+            offset_bytes(&mut record, distance);
+            let (kind, size) = read_header(&mut record.as_slice(), distance + 12, HashKind::Sha1)?;
+            assert!(matches!(kind, Kind::Offset(12)), "distance {distance}");
+            assert_eq!(size, 1024);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_candidate_work_scales_with_window_and_object_count() -> Result<(), Error> {
+        let mut previous = 0;
+        for count in [10u32, 100, 1000] {
+            let base = generated(17, 256);
+            let mut writer = PackWriter::new(Vec::new(), u64::MAX);
+            for version in 0..count {
+                let mut id = [0; 20];
+                id[..4].copy_from_slice(&version.to_be_bytes());
+                let mut data = base.clone();
+                data[80..84].copy_from_slice(&version.to_le_bytes());
+                writer.add(
+                    Oid::Sha1(id),
+                    Object {
+                        kind: ObjectKind::Blob,
+                        data,
+                    },
+                )?;
+            }
+            writer.flush()?;
+            assert!(
+                writer.candidates >= count as usize - 1,
+                "fixture needs similar objects"
+            );
+            assert!(writer.candidates <= WINDOW * count as usize);
+            if previous != 0 {
+                assert!(writer.candidates < previous * 14);
+            }
+            let mut depths = BTreeMap::new();
+            for &(offset, _) in writer.entries.values() {
+                let mut raw = &writer.output[(offset - 12) as usize..];
+                let (kind, _) = read_header(&mut raw, offset, HashKind::Sha1)?;
+                let depth = match kind {
+                    Kind::Object(ObjectKind::Blob) => 0,
+                    Kind::Offset(base) => 1 + depths[&base],
+                    _ => panic!("unexpected pack entry"),
+                };
+                assert!(depth <= MAX_DEPTH);
+                depths.insert(offset, depth);
+            }
+            assert!(depths.values().any(|&depth| depth != 0));
+            previous = writer.candidates;
+        }
+        Ok(())
+    }
+}

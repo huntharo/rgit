@@ -34,9 +34,10 @@ helper participates.
    explicit push URL, prefer matching `pushInsteadOf` rules. Otherwise use
    `insteadOf`. Validate the result through the same allowlist as direct
    input. Helper spellings such as `ext::` and `fd::` are refused, including
-   when they originate in a rewrite. Only `http://`, `https://` and `ssh://`
-   are admitted. The client parses the selected authority and path before
-   making any connection.
+   when they originate in a rewrite. Approved endpoints are `http://`,
+   `https://`, `ssh://`, a native path, or a local `file://` URL. Local
+   endpoints open the exact repository and retain its anchors. Repository
+   pointer files and worktrees with a separate common directory are refused.
 3. A Smart HTTP discovery redirect can move the discovery path within the
    same scheme and authority. The client validates each Location and caps
    the chain at four. It refuses protocol-relative, cross-origin and
@@ -44,8 +45,10 @@ helper participates.
 4. Read service advertisements with a bounded pkt-line decoder. Fetch and
    ls-remote require Git protocol v2. Push requires receive-pack's
    `report-status` protocol with explicit old/new IDs. Negotiate one object
-   hash. Unrequested optional capabilities have no effect. Refuse shallow
-   local history and unexpected response sections.
+   hash. Git v2 shallow requests carry existing cuts and a requested depth.
+   Local fetch computes the same cut by counting commit edges from wanted tips.
+   Unexpected response sections are refused. Local push compares its expected
+   destination under the receiver’s ref locks.
 
 ## Publication and interruption
 
@@ -61,19 +64,22 @@ An existing repository ref transaction checks every expected value with the
 destination locks held. For files refs it also holds `packed-refs.lock`. For
 reftable the stack holds `tables.list.lock`. Cancellation and ref conflict
 before publication discard private files. The complete pack file goes into
-place and is synced first. Publishing the index makes the pair available to
-readers. Reference publication follows that step. A newly cloned repository
+place and is synced first. New shallow boundaries become visible before
+the pack index, while previous boundaries remain in place until the newly
+available parent closure is indexed. A boundary file may briefly include an
+unreferenced object ID that has yet to become visible. A retry advertises only
+boundaries whose objects are available. References are published after the
+pack and shallow metadata. A newly cloned repository
 is assembled privately and renamed into place as one directory.
 
 | Interruption | State visible to another process |
 | --- | --- |
 | Validation fails, prepublication cancellation, ref CAS fails, or a lock is held | Previous objects and refs. Handled failures remove their private files and owned locks. |
-| Process terminates before index publication | Ref values remain old. A private directory, an unindexed pack or owned locks can remain. |
+| Process terminates before index publication | Ref values remain old. A private directory, an unindexed pack, added boundaries for unreferenced objects, or owned locks can remain. |
 | Process terminates after index publication | The complete pack is available. Each files ref is wholly old or new. A reftable batch becomes visible through one list rename. |
 | Failure after publication begins | The error can accompany a complete unreferenced pack or a partially published files-ref batch. The operation leaves previously published files in place. |
 
-Pack and ref visibility are two ordered publication points, as in
-[ADR-0003](0003-local-write-lifecycle.md). The files-ref backend uses one
+Objects precede ref visibility, as in [ADR-0003](0003-local-write-lifecycle.md). The files-ref backend uses one
 rename per ref. Abrupt termination cannot clean up files or locks left by its
 process. Recovery follows the existing lock ownership rules in ADR-0003 and
 [ADR-0004](0004-anchored-filesystem-access.md). Cancellation is checked during
@@ -83,8 +89,8 @@ acknowledged local tracking updates are eligible for publication.
 
 ## Verification scope
 
-The standalone Lean model specifies the dial, packet length and publication
-preconditions. The selected Anneal unit targets the scalar ASCII hex digit
+The standalone Lean model specifies the dial, packet length, publication,
+shallow cutover, lease and delta base preconditions. The selected Anneal unit targets the scalar ASCII hex digit
 and URL-byte classifiers over every byte value. Rust enforces the remaining
 parsing and protocol state transitions, and C Git loopback tests exercise the
 observable protocol and storage boundary. These proofs do not model TLS,
