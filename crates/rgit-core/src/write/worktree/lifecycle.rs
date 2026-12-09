@@ -105,11 +105,6 @@ fn require_regular(meta: Option<Meta>, path: &[u8]) -> Result<Meta, Error> {
 
 impl LocalRepository {
     fn registrations(&self) -> Result<Option<(Anchor, Vec<Registration>)>, Error> {
-        if self.store.format().relative_worktrees {
-            return Err(Error::UnsupportedCapability(
-                "relative linked worktree layout",
-            ));
-        }
         if self.common.lstat(WORKTREES)?.is_none() {
             return Ok(None);
         }
@@ -305,6 +300,11 @@ impl LocalRepository {
 
     pub fn move_worktree(&self, path: &Path, target: &Path, force: u8) -> Result<(), Error> {
         self.preflight()?;
+        if self.store.format().relative_worktrees {
+            return Err(Error::UnsupportedCapability(
+                "moving a relative linked worktree layout",
+            ));
+        }
         if crate::fsx::HARDENING != crate::fsx::Hardening::Anchored {
             return Err(Error::UnsupportedCapability(
                 "worktree move requires anchored filesystem access",

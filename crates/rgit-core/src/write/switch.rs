@@ -564,11 +564,22 @@ impl Checkout {
             }
         }
         for (path, expected) in &self.clean {
-            if !matches_content(wt, path, expected, self.trust_mode)? {
+            if !self.was_missing(path) && !matches_content(wt, path, expected, self.trust_mode)? {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
         Ok(())
+    }
+
+    fn was_missing(&self, path: &[u8]) -> bool {
+        self.observed
+            .get(path)
+            .is_some_and(|observed| observed.is_none())
+            || parents(path).any(|parent| {
+                self.observed
+                    .get(parent)
+                    .is_some_and(|observed| observed.is_none())
+            })
     }
 
     pub(super) fn refuse_untracked_overwrites(&self, source: &Tree) -> Result<(), Error> {
@@ -619,6 +630,7 @@ impl Checkout {
         }
         let mut created = BTreeMap::new();
         for (path, change) in &self.write {
+            failpoint("checkout.before-leaf")?;
             for parent in parents(path) {
                 if let Some(Some(meta)) = self.observed.get(parent)
                     && meta.kind == Kind::Dir
@@ -657,6 +669,7 @@ impl Checkout {
 
     fn confirm_leaf(&self, path: &[u8], parent: &Anchor, leaf: &[u8]) -> Result<(), Error> {
         if let Some(expected) = self.clean.get(path)
+            && !self.was_missing(path)
             && !matches_content(parent, leaf, expected, self.trust_mode)?
         {
             return Err(WorkflowError::ChangedPath(path.to_vec()).into());
