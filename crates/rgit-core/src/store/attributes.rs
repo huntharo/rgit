@@ -29,6 +29,16 @@ impl Repository {
     /// Unspecified assignments are returned explicitly, while keys with no
     /// assignment are absent. Paths ending in / name directories.
     pub fn attributes(&self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
+        self.attribute_query(path, false, |_| Ok(None))
+            .map(|(values, _)| values)
+    }
+
+    pub(crate) fn attribute_query(
+        &self,
+        path: &[u8],
+        ordered: bool,
+        mut fallback: impl FnMut(&[u8]) -> Result<Option<Vec<u8>>, Error>,
+    ) -> Result<(Attributes, Vec<Vec<u8>>), Error> {
         let directory = path.ends_with(b"/");
         let path = path.strip_suffix(b"/").unwrap_or(path);
         glob::validate_path(path)?;
@@ -47,8 +57,14 @@ impl Repository {
         if let Some(worktree) = &self.worktree {
             for parent in std::iter::once(0).chain(glob::parents(path)) {
                 let name = glob::metadata_path(&path[..parent], b".gitattributes");
-                if let Some(bytes) = read_optional(worktree, &name, byte_budget)? {
-                    byte_budget -= bytes.len();
+                let bytes = match read_optional(worktree, &name, byte_budget)? {
+                    Some(bytes) => Some(bytes),
+                    None => fallback(&name)?,
+                };
+                if let Some(bytes) = bytes {
+                    byte_budget = byte_budget
+                        .checked_sub(bytes.len())
+                        .ok_or(Error::Limit("attribute bytes"))?;
                     sources.push(Source {
                         start: if parent == 0 { 0 } else { parent + 1 },
                         macros_allowed: parent == 0,
@@ -65,7 +81,35 @@ impl Repository {
             });
         }
 
-        evaluate(path, directory, self.settings().ignore_case, &sources)
+        let values = evaluate(path, directory, self.settings().ignore_case, &sources)?;
+        if !ordered {
+            return Ok((values, Vec::new()));
+        }
+        let mut names = vec![
+            b"binary".to_vec(),
+            b"diff".to_vec(),
+            b"merge".to_vec(),
+            b"text".to_vec(),
+        ];
+        for source in &sources {
+            for line in glob::strip_bom(&source.bytes).split(|&byte| byte == b'\n') {
+                if let Some((pattern, tail)) = token(line)
+                    && !pattern.starts_with(b"!")
+                    && let Some(assignments) = assignments(tail)
+                {
+                    if let Some(name) = pattern.strip_prefix(b"[attr]")
+                        && source.macros_allowed
+                        && valid_name(name)
+                    {
+                        names.push(name.to_vec());
+                    }
+                    names.extend(assignments.into_iter().map(|(name, _)| name));
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        names.retain(|name| values.contains_key(name) && seen.insert(name.clone()));
+        Ok((values, names))
     }
 }
 
@@ -175,7 +219,7 @@ fn assign(
     Ok(())
 }
 
-fn valid_name(name: &[u8]) -> bool {
+pub(crate) fn valid_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name[0] != b'-'
         && name
@@ -226,7 +270,7 @@ fn token(line: &[u8]) -> Option<(Vec<u8>, &[u8])> {
 }
 
 /// The leading pattern can use Git's C-style double-quoted path syntax.
-fn unquote(mut line: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+pub(crate) fn unquote(mut line: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let mut bytes = Vec::new();
     while let Some((&b, remaining)) = line.split_first() {
         line = remaining;

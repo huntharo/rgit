@@ -272,12 +272,12 @@ fn tag_inputs_identical_commits_and_cli_errors() -> Result {
     same(root.path(), &["merge-base", "HEAD", "v1"])?;
     same(root.path(), &["merge-base", "--is-ancestor", "v1", "HEAD"])?;
     same(root.path(), &["rev-list", "--count", "v1"])?;
+    same(root.path(), &["rev-list", "HEAD"])?;
+    same(root.path(), &["rev-list", "--count", "HEAD", "HEAD"])?;
     for args in [
         vec!["merge-base", "HEAD", "HEAD:file.txt"],
         vec!["merge-base", "--all", "--is-ancestor", "HEAD", "HEAD"],
         vec!["merge-base", "--octopus", "HEAD", "HEAD"],
-        vec!["rev-list", "HEAD"],
-        vec!["rev-list", "--count", "HEAD", "HEAD"],
     ] {
         let output = rgit(root.path(), &args)?;
         assert!(!output.status.success());

@@ -5,14 +5,14 @@ const PATH_LIMIT: usize = 4096;
 const MATCH_BUDGET: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
-pub(super) struct Pattern<'a> {
+pub(crate) struct Pattern<'a> {
     bytes: &'a [u8],
     anchored: bool,
     directory: bool,
 }
 
 impl<'a> Pattern<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let directory = bytes.ends_with(b"/");
         let bytes = bytes.strip_suffix(b"/").unwrap_or(bytes);
         let anchored = bytes.contains(&b'/');
@@ -24,7 +24,7 @@ impl<'a> Pattern<'a> {
         }
     }
 
-    pub(super) fn matches(
+    pub(crate) fn matches(
         &self,
         path: &[u8],
         directory: bool,

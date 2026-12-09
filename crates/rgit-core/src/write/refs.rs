@@ -41,7 +41,7 @@ impl RefAnchors {
         })
     }
 
-    fn of(&self, location: &RefLocation) -> &Anchor {
+    pub(super) fn of(&self, location: &RefLocation) -> &Anchor {
         if location.shared {
             &self.common
         } else {
@@ -568,7 +568,7 @@ impl Repository {
 
     /// Refuse a name that would be a directory of, or inside, another ref
     /// (`refs/heads/a` vs `refs/heads/a/b`), loose or packed.
-    fn check_directory_conflicts(
+    pub(super) fn check_directory_conflicts(
         &self,
         anchors: &RefAnchors,
         location: &RefLocation,
@@ -698,7 +698,7 @@ pub(super) struct RefLocation {
     /// Full name, which is also its path below its Git directory.
     name: Vec<u8>,
     /// In the common Git directory (otherwise the per-worktree one).
-    shared: bool,
+    pub(super) shared: bool,
 }
 
 /// Diagnostic path for errors only; never used for I/O.
