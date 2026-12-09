@@ -69,7 +69,7 @@ C Git. A closed output pipe ends without a panic.
 | Invocation | Contract |
 | --- | --- |
 | `blame [-L <first>,<last>] [--porcelain\|--line-porcelain] [-s] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
-| `bisect start [<bad> [<good>...]]`, `bisect good\|bad\|skip [<revision>]`, `bisect reset [<commit>]`, `bisect log` | Maintain an interactive files-ref session using C Git's state names. Read and write with SHA-1 or SHA-256. Refuse a dirty index or worktree, concurrent locks, custom terms, path-limited sessions and no-checkout sessions. |
+| `bisect start [<bad> [<good>...]]`, `bisect good\|bad\|skip [<revision>]`, `bisect reset [<commit>]`, `bisect log` | Maintain an interactive session using C Git's state names on files or reftable refs. Read and write with SHA-1 or SHA-256. Refuse a dirty index or worktree, concurrent locks, custom terms, path-limited sessions and no-checkout sessions. |
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
 | `shortlog [-s] [-n] [-e] [<revision>]` | Group reachable commits by their stored author name and optionally email. Defaults to HEAD. Sort by name or by descending count, then name. |
 | `bundle create <file> <revisions>...`, `bundle verify\|list-heads\|unbundle <file>` | Exchange v2 SHA-1 and v3 SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Import validates declared prerequisites, checksums, deltas and object links, then installs a full-object pack without updating refs. |
@@ -655,6 +655,9 @@ and private directories, locks or inactive backend files may remain.
 Recovery of the inactive layout and stale locks requires confirming that
 all writers have stopped before cleaning those paths. Append, stash reflog
 edits and bisect ref batches use a reftable list rename under its own lock.
+Reflog deletions and rewrites can target a log key from an earlier table.
+During compaction, the latest published value for that key wins, including a
+deletion marker carried forward in a partial stack.
 
 `status --porcelain=v2 --branch` emits full-width IDs and modes, unmerged
 stages, branch/upstream information, and exact or similarity-based rename

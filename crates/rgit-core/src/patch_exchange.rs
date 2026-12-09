@@ -59,6 +59,10 @@ impl FilePatch {
     }
 
     pub(crate) fn edit(&self, data: &[u8], path: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(self.edit_with_work(data, path)?.0)
+    }
+
+    fn edit_with_work(&self, data: &[u8], path: &[u8]) -> Result<(Vec<u8>, usize), Error> {
         if data.contains(&0) {
             return Err(Error::UnsupportedCapability("patching binary content"));
         }
@@ -66,7 +70,8 @@ impl FilePatch {
         let mut output = Vec::new();
         let mut cursor = 0;
         let mut offset = 0;
-        let mut budget = 64 * 1024 * 1024usize;
+        let limit = 64 * 1024 * 1024usize;
+        let mut budget = limit;
         let context_error = || {
             Error::Other(Box::new(std::io::Error::other(format!(
                 "patch does not apply to {}",
@@ -74,49 +79,15 @@ impl FilePatch {
             ))))
         };
         for hunk in &self.hunks {
-            let old: Vec<_> = hunk.lines.iter().filter(|line| line.kind != b'+').collect();
-            let Some(last) = source.len().checked_sub(old.len()) else {
-                return Err(context_error());
-            };
-            if cursor > last {
-                return Err(context_error());
-            }
+            let old: Vec<_> = hunk
+                .lines
+                .iter()
+                .filter(|line| line.kind != b'+')
+                .map(|line| line.content.as_slice())
+                .collect();
             let expected = hunk.old.saturating_add_signed(offset);
-            let preferred = expected.clamp(cursor, last);
-            let mut matched = None;
-            for delta in 0..=(preferred - cursor).max(last - preferred) {
-                let earlier = (delta != 0)
-                    .then(|| preferred.checked_sub(delta))
-                    .flatten()
-                    .filter(|&i| i >= cursor);
-                let later = preferred.checked_add(delta).filter(|&i| i <= last);
-                for position in later.into_iter().chain(earlier) {
-                    if old.is_empty() && position != expected {
-                        return Err(context_error());
-                    }
-                    let mut equal = true;
-                    for (line, expected) in source[position..position + old.len()].iter().zip(&old)
-                    {
-                        budget = budget
-                            .checked_sub(1 + line.len().min(expected.content.len()))
-                            .ok_or(Error::UnsupportedCapability(
-                                "patch context matching work limit",
-                            ))?;
-                        if *line != expected.content {
-                            equal = false;
-                            break;
-                        }
-                    }
-                    if equal {
-                        matched = Some(position);
-                        break;
-                    }
-                }
-                if matched.is_some() {
-                    break;
-                }
-            }
-            let position = matched.ok_or_else(context_error)?;
+            let position = find_context(&source, &old, cursor, expected, &mut budget)?
+                .ok_or_else(context_error)?;
             for line in &source[cursor..position] {
                 output.extend_from_slice(line);
             }
@@ -129,7 +100,7 @@ impl FilePatch {
         for line in &source[cursor..] {
             output.extend_from_slice(line);
         }
-        Ok(output)
+        Ok((output, limit - budget))
     }
 
     fn reverse(&mut self) {
@@ -145,6 +116,104 @@ impl FilePatch {
                 };
             }
         }
+    }
+}
+
+fn equal_line(left: &[u8], right: &[u8], budget: &mut usize) -> Result<bool, Error> {
+    *budget =
+        budget
+            .checked_sub(1 + left.len().min(right.len()))
+            .ok_or(Error::UnsupportedCapability(
+                "patch context matching work limit",
+            ))?;
+    Ok(left == right)
+}
+
+// Advance a prefix match, retaining overlapping matches after a mismatch.
+fn advance_match(
+    pattern: &[&[u8]],
+    prefixes: &[usize],
+    mut matched: usize,
+    line: &[u8],
+    budget: &mut usize,
+) -> Result<usize, Error> {
+    loop {
+        if equal_line(line, pattern[matched], budget)? {
+            return Ok(matched + 1);
+        }
+        if matched == 0 {
+            return Ok(0);
+        }
+        matched = prefixes[matched - 1];
+    }
+}
+
+fn find_context(
+    source: &[&[u8]],
+    pattern: &[&[u8]],
+    cursor: usize,
+    expected: usize,
+    budget: &mut usize,
+) -> Result<Option<usize>, Error> {
+    let Some(last) = source
+        .len()
+        .checked_sub(pattern.len())
+        .filter(|&last| cursor <= last)
+    else {
+        return Ok(None);
+    };
+    let preferred = expected.clamp(cursor, last);
+    if pattern.is_empty() {
+        return Ok((expected == preferred).then_some(preferred));
+    }
+    let mut matched = 0;
+    for (&actual, &wanted) in source[preferred..preferred + pattern.len()]
+        .iter()
+        .zip(pattern)
+    {
+        if !equal_line(actual, wanted, budget)? {
+            break;
+        }
+        matched += 1;
+    }
+    if matched == pattern.len() {
+        return Ok(Some(preferred));
+    }
+    if cursor == last {
+        return Ok(None);
+    }
+
+    let mut prefixes = vec![0; pattern.len()];
+    matched = 0;
+    for (i, &line) in pattern.iter().enumerate().skip(1) {
+        matched = advance_match(pattern, &prefixes, matched, line, budget)?;
+        prefixes[i] = matched;
+    }
+
+    // Search both directions in growing windows. The prefix matcher visits
+    // each window in linear work, even with highly repetitive context.
+    let limit = (preferred - cursor).max(last - preferred);
+    let mut radius = 1;
+    loop {
+        let start = preferred.saturating_sub(radius).max(cursor);
+        let end = preferred.saturating_add(radius).min(last);
+        matched = 0;
+        let mut best = None;
+        for (i, &line) in source[start..end + pattern.len()].iter().enumerate() {
+            matched = advance_match(pattern, &prefixes, matched, line, budget)?;
+            if matched == pattern.len() {
+                let position = start + i + 1 - pattern.len();
+                let rank = (position.abs_diff(preferred), position < preferred);
+                if best.is_none_or(|(previous, _)| rank < previous) {
+                    best = Some((rank, position));
+                }
+                matched = prefixes[matched - 1];
+            }
+        }
+        if best.is_some() || radius >= limit {
+            return Ok(best.map(|(_, position)| position));
+        }
+        radius = radius.saturating_mul(2).min(limit);
     }
 }
 
@@ -534,6 +603,105 @@ impl Repository {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn unified_hunk_start_count_and_line_kinds_form_a_consistent_matrix() {
+        for old_start in [0, 1] {
+            for new_start in [0, 1] {
+                for old_count in [0, 1, 2] {
+                    for new_count in [0, 1, 2] {
+                        // Each complete prefix can end a hunk. Later text is
+                        // outside the hunk once both declared ranges are full.
+                        for (body, complete_prefixes) in [
+                            ("-old\n+new\n", &[(1, 0), (1, 1)][..]),
+                            ("+new\n", &[(0, 1)]),
+                            ("-old\n", &[(1, 0)]),
+                            (" context\n-old\n+new\n", &[(1, 1), (2, 1), (2, 2)]),
+                            ("-old\n+new", &[(1, 0)]),
+                        ] {
+                            let patch = format!(
+                                "--- a/file\n+++ b/file\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{body}"
+                            );
+                            let accepted = (old_start != 0 || old_count == 0)
+                                && (new_start != 0 || new_count == 0)
+                                && complete_prefixes.contains(&(old_count, new_count));
+                            assert_eq!(
+                                parse(patch.as_bytes(), 1, false).is_ok(),
+                                accepted,
+                                "{patch:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_match_agrees_with_nearest_slice_search() -> Result<(), Error> {
+        let line = |letter| {
+            if letter == 0 {
+                b"a\n".as_slice()
+            } else {
+                b"b\n".as_slice()
+            }
+        };
+        for source_bits in 0..64 {
+            let source: Vec<_> = (0..6).map(|i| line((source_bits >> i) & 1)).collect();
+            for width in 1..=4 {
+                for pattern_bits in 0..(1 << width) {
+                    let pattern: Vec<_> =
+                        (0..width).map(|i| line((pattern_bits >> i) & 1)).collect();
+                    for cursor in 0..source.len() {
+                        for expected in 0..=source.len() {
+                            let winner = (cursor..=source.len() - width)
+                                .filter(|&start| source[start..].starts_with(&pattern))
+                                .min_by_key(|&start| (start.abs_diff(expected), start < expected));
+                            let mut budget = 1024;
+                            assert_eq!(
+                                find_context(&source, &pattern, cursor, expected, &mut budget)?,
+                                winner,
+                                "{source:?}/{pattern:?}/{cursor}/{expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_repeated_context_has_subquadratic_search_work() -> Result<(), Error> {
+        let mut previous = None;
+        for count in [10, 100, 1_000] {
+            let context = b"identical repeated context for a relocated hunk\n";
+            let mut patch = b"--- a/file\n+++ b/file\n".to_vec();
+            let span = count + 1;
+            writeln!(patch, "@@ -1,{span} +1,{span} @@")?;
+            for _ in 0..count {
+                patch.push(b' ');
+                patch.extend_from_slice(context);
+            }
+            patch.extend_from_slice(b"-target\n+replacement\n");
+
+            let mut before = context.repeat(2 * count);
+            before.extend_from_slice(b"target\n");
+            let mut expected = context.repeat(2 * count);
+            expected.extend_from_slice(b"replacement\n");
+            let (edited, work) = parse(&patch, 1, false)?[0].edit_with_work(&before, b"file")?;
+            assert_eq!(edited, expected);
+            eprintln!("{count} repeated context lines: {work} charged bytes");
+            if let Some(previous) = previous {
+                assert!(
+                    work <= previous * 25,
+                    "{count}: {previous} -> {work} charged bytes"
+                );
+            }
+            previous = Some(work);
+        }
+        Ok(())
+    }
 
     #[test]
     fn generated_hunks_round_trip_against_a_sequence_edit_model() -> Result<(), Error> {

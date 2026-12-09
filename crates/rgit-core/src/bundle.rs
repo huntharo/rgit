@@ -441,6 +441,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundle_pack_indexing_scales_in_record_passes_and_source_bytes() -> Result<(), Error> {
+        use std::{cell::Cell, io};
+
+        struct Counted<'a> {
+            input: Cursor<Vec<u8>>,
+            bytes: &'a Cell<usize>,
+        }
+
+        impl Read for Counted<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let count = self.input.read(buffer)?;
+                self.bytes.set(self.bytes.get() + count);
+                Ok(count)
+            }
+        }
+
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.input.seek(position)
+            }
+        }
+
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let mut previous = None;
+            for count in [10, 100, 1_000] {
+                let mut pack = Pack::new();
+                for n in 0..count {
+                    let data = format!("bundle blob {n:04}\n").into_bytes();
+                    let object = Object {
+                        kind: ObjectKind::Blob,
+                        data,
+                    };
+                    let framed = format!("blob {}\0", object.data.len());
+                    let id = checksum(hash, framed.as_bytes().chain(object.data.as_slice()))?;
+                    pack.add(id, &object)?;
+                }
+                let (input, id, expected_index) = pack.finish(hash)?;
+                let length = input.len();
+                let bytes = Cell::new(0);
+                let mut operations = 0;
+                let indexed = index_pack_from(
+                    Counted {
+                        input: Cursor::new(input),
+                        bytes: &bytes,
+                    },
+                    length as u64,
+                    hash,
+                    || {
+                        operations += 1;
+                        Ok(())
+                    },
+                    |_| Err(crate::store::Error::Malformed("unexpected external delta")),
+                )?;
+                assert_eq!(indexed.hash, id);
+                assert_eq!(indexed.objects.len(), count);
+                assert_eq!(indexed.index, expected_index);
+                let bytes = bytes.get();
+                eprintln!("{hash:?} {count}: {operations} record visits, {bytes} bytes read");
+                assert_eq!(operations, count * 2);
+                if let Some(previous) = previous {
+                    assert!(
+                        bytes <= previous * 20,
+                        "{hash:?} {count}: {previous} -> {bytes} bytes"
+                    );
+                }
+                previous = Some(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn header_version_capability_and_oid_width_matrix() {
         for version in [
             b"# v2 git bundle\n".as_slice(),

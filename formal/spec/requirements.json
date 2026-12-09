@@ -1,6 +1,19 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-REFTABLE-391": {
+      "statement": "Reftable reflog edits can use keys from older publications. A partial compaction preserves the newest edit for each key and rejects entries from future publications.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/reftable_reflog_edits.rs::historical_log_edits_keep_the_original_key_through_partial_compaction",
+      "notes": "The existing Lean table interval model applies to ref records. Reflog keys address historical entries independently of the publication interval."
+    },
+    "REQ-REFTABLE-392": {
+      "statement": "A subsequent rgit notes or batch ref update can read a C Git stack containing a reflog deletion for a historical log key.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_mbt.rs::seeded_notes_and_ref_batches_match_independent_maps"
+    },
     "REQ-WRITE-386": {
       "statement": "An apply process abort leaves recoverable state and replay preserves a foreign lock.",
       "tier": "os_oracle",

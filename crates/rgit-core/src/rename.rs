@@ -208,6 +208,7 @@ mod tests {
 
     #[test]
     fn shared_seeds_keep_candidate_and_comparison_work_bounded() -> Result<(), Error> {
+        let mut previous = None;
         for count in [10, 100, 1_000] {
             let old = ObjectId::from(rgit_kernel::oid::Oid::from_bytes(HashKind::Sha1, &[1; 20])?);
             let new = ObjectId::from(rgit_kernel::oid::Oid::from_bytes(HashKind::Sha1, &[2; 20])?);
@@ -234,7 +235,12 @@ mod tests {
                     .concat())
                 },
             )?;
+            eprintln!("{count} files on each side: {work} units of rename matching work");
             assert!(work <= count * 32, "{count} files: {work} comparisons");
+            if let Some(previous) = previous {
+                assert!(work <= previous * 10);
+            }
+            previous = Some(work);
         }
         Ok(())
     }

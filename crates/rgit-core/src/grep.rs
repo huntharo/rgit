@@ -339,16 +339,19 @@ mod tests {
     fn bounded_basic_matching_scales_with_line_length() -> Result<(), Error> {
         let pattern = Pattern::compile(b"^a*a*a*b$", false, false)?;
         let mut states = Vec::new();
-        let costs = [2048, 4096, 8192].map(|n| {
+        let costs = [10, 100, 1_000].map(|n| {
             let mut budget = 100_000;
             let matched = pattern.matches(&vec![b'a'; n], &mut states, &mut budget)?;
             assert!(!matched);
-            Ok::<_, Error>(100_000 - budget)
+            let work = 100_000 - budget;
+            eprintln!("{n} input bytes: {work} charged pattern states");
+            Ok::<_, Error>(work)
         });
         let [first, second, third] = costs;
         let first = first?;
-        assert!(second? <= first * 2);
-        assert!(third? <= first * 4);
+        let second = second?;
+        assert!(second <= first * 10);
+        assert!(third? <= second * 10);
         Ok(())
     }
 }

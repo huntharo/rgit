@@ -72,6 +72,7 @@ fn parse_format(mut text: &str) -> Result<Vec<Piece<'_>>> {
             pieces.push(Piece::Escape(b'%'));
             text = rest;
         } else if let Some(hex) = text.get(..2)
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
             && let Ok(value) = u8::from_str_radix(hex, 16)
         {
             pieces.push(Piece::Escape(value));
