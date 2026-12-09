@@ -10,7 +10,7 @@ use crate::{
     fsx::{Anchor, Kind, Meta},
     inspection::store_corrupt,
     store::{
-        loose, midx,
+        bitmap, loose, midx,
         odb::{PackInventory, ReadSession},
         pack::{
             transfer::encode_index,
@@ -30,13 +30,18 @@ pub struct RepackOptions {
     pub all: bool,
     pub delete: bool,
     pub write_midx: bool,
+    pub write_bitmap: bool,
 }
 
 impl Repository {
-    pub fn repack(&self, options: RepackOptions) -> Result<(), Error> {
+    pub fn repack(&self, mut options: RepackOptions) -> Result<(), Error> {
         let storage = Storage::open(self)?;
         storage.mutation_policy()?;
         storage.deletion_policy(options.delete)?;
+        options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
+        if options.write_bitmap {
+            options.all = true;
+        }
         let input = Inputs::read(&storage)?;
         let mut selected: BTreeSet<_> = input
             .loose
@@ -61,6 +66,35 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub(super) fn read(storage: &Storage<'_>) -> Result<Self, Error> {
+        let first = Self::inventory(storage)?;
+        if first.validate_loose(storage)? {
+            return Ok(first);
+        }
+        // A cooperating Git process can repack between the snapshot and the
+        // first open of a loose file. Restart from the packs it published.
+        let latest = Self::inventory(storage)?;
+        if !latest.validate_loose(storage)?
+            || first
+                .loose
+                .keys()
+                .any(|id| !latest.loose.contains_key(id) && !latest.packed_ids.contains(id))
+        {
+            return Err(changed("loose object inventory"));
+        }
+        Ok(latest)
+    }
+
+    fn validate_loose(&self, storage: &Storage<'_>) -> Result<bool, Error> {
+        failpoint("maintenance.before-loose-validation")?;
+        for &id in self.loose.keys() {
+            if loose::read(&storage.objects, id)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn inventory(storage: &Storage<'_>) -> Result<Self, Error> {
         let packs = ReadSession::new(&storage.db).pack_inventory(true)?;
         let packed_ids = packs
             .values()
@@ -115,12 +149,15 @@ impl Inputs {
         if selected.is_empty() && self.packs.is_empty() {
             return Ok(());
         }
-        // Read every candidate before staging. In particular, a bad loose
-        // copy must surface even when a good packed copy already exists.
-        for &id in self.loose.keys() {
-            loose::read(&storage.objects, id)?.ok_or_else(|| changed("loose object inventory"))?;
-        }
-
+        let roots = if options.write_bitmap && storage.graph_policy()?.is_empty() {
+            storage
+                .refs()?
+                .into_iter()
+                .map(|(oid, _)| oid)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
         storage.mutation_policy()?;
         storage.objects.mkdir(b"pack")?;
@@ -163,9 +200,49 @@ impl Inputs {
         if final_packs.len() > MAX_PACKS {
             return Err(crate::store::Error::Limit("pack count").into());
         }
-        let midx = (options.write_midx || self.midx.is_some())
-            .then(|| midx::encode(storage.hash, &final_packs))
-            .transpose()?;
+        let mut bitmap = None;
+        let midx = if options.write_midx || self.midx.is_some() {
+            let mut bytes = midx::encode(storage.hash, &final_packs)?;
+            if let Some(staged) = staged.as_ref().filter(|_| !roots.is_empty()) {
+                bytes = midx::encode_bitmapped(storage.hash, &final_packs, &staged.idx_name())?;
+                let id = Oid::from_bytes(
+                    storage.hash,
+                    &bytes[bytes.len() - storage.hash.byte_len()..],
+                )?;
+                let midx = midx::Midx::parse(storage.hash, bytes.clone(), MAX_PACKS)?;
+                if let Some(layout) = midx.bitmap_layout(storage.hash, &pack, id)?
+                    && let Some(data) = bitmap::encode(&storage.db, id, &layout, &roots, true)?
+                {
+                    let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
+                    bitmap = Some((name.into_bytes(), data));
+                }
+            }
+            Some(bytes)
+        } else {
+            if let Some(staged) = staged.as_ref().filter(|_| !roots.is_empty()) {
+                let layout = bitmap::Layout::pack(
+                    staged
+                        .entries
+                        .iter()
+                        .map(|(&id, &(offset, _))| (id, offset)),
+                );
+                if let Some(data) =
+                    bitmap::encode(&storage.db, staged.hash, &layout, &roots, false)?
+                {
+                    bitmap = Some((sibling(&staged.idx_name(), b".bitmap"), data));
+                }
+            }
+            None
+        };
+        let mut bitmap_lock = if let Some((name, bytes)) = &bitmap {
+            let mut lock = LockFile::acquire_at(&pack, name)?;
+            let old = crate::store::read_optional(&pack, name, MAX_METADATA)?;
+            lock.write_all(bytes)?;
+            lock.sync_content()?;
+            Some((lock, old))
+        } else {
+            None
+        };
         if let Some(bytes) = &midx {
             midx_lock.write_all(bytes)?;
             midx_lock.sync_content()?;
@@ -174,6 +251,15 @@ impl Inputs {
         self.confirm_packs(&pack)?;
         if let Some(staged) = &staged {
             staged.publish()?;
+        }
+        if let Some((lock, old)) = bitmap_lock.take()
+            && let Some((name, _)) = &bitmap
+        {
+            failpoint("maintenance.before-bitmap")?;
+            if crate::store::read_optional(&pack, name, MAX_METADATA)? != old {
+                return Err(changed("bitmap index"));
+            }
+            lock.publish_replacing_readonly()?;
         }
         failpoint("maintenance.before-midx")?;
         if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {

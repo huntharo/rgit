@@ -275,7 +275,7 @@ impl LocalRepository {
             }
         }
         let target = self.tree(Some(id))?;
-        let index = tree_index(self.hash(), &target)?;
+        let index = tree_index(self, None, &target)?;
         let db = self.store.object_database().map_err(boxed)?;
         let paths = target.keys().cloned().collect::<BTreeSet<_>>();
         let plan = Checkout::new(self, None, &Default::default(), &target, &paths, false, &db)?;

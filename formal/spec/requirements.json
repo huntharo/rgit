@@ -87,6 +87,60 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/history_diff_ergonomics.rs::octopus_graph_matches_tip_and_retains_all_parent_lanes"
     },
+    "REQ-IDX-407": {
+      "statement": "Index v4 preserves native path prefixes, conflict stages, extended flags and checksums across both Git implementations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::index_v4_cross_reads_long_paths_flags_and_conflict_stages"
+    },
+    "REQ-OBJ-407": {
+      "statement": "Pack and MIDX v1 reachability bitmaps interoperate with C Git and produce the same object counts as the full walk.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::pack_and_midx_bitmaps_cross_read_both_hashes"
+    },
+    "REQ-MERGE-407": {
+      "statement": "Rerere preimages, postimages and worktree tracking records interoperate across both object hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::rerere_cache_and_tracking_round_trip_with_c_git"
+    },
+    "REQ-WRITE-407": {
+      "statement": "Maintenance refreshes a loose inventory when verified packs replace its objects between snapshot and read.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::repack_refreshes_a_loose_snapshot_after_another_git_packs_it"
+    },
+    "REQ-WRITE-408": {
+      "statement": "A failed bitmap publication leaves its source readable and supports retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::bitmap_publication_failure_keeps_pack_readable_and_allows_retry"
+    },
+    "REQ-WRITE-409": {
+      "statement": "Rerere postimage publication can resume after interruption while keeping the old tracking record valid.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::rerere_postimage_publication_resumes_after_interruption"
+    },
+    "REQ-DAG-407": {
+      "statement": "A complete bitmap count matches the regular walk and bypasses commit decoding at each tested scale.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/rev_list.rs::bitmap_object_counts_do_not_decode_commits_at_each_scale"
+    },
+    "REQ-APFS-407": {
+      "statement": "Rerere records live and final-unmapped APFS changes without relying on file timestamps.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::native_apfs_rerere_records_live_and_final_unmapped_resolution"
+    },
+    "REQ-APFS-408": {
+      "statement": "Index v4 conversion and bitmap generation preserve live and final-unmapped APFS worktree edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/operational_parity.rs::native_apfs_index_v4_and_bitmap_preserve_live_and_final_unmapped_changes"
+    },
     "REQ-OBJ-454": {
       "statement": "Pack, index, MIDX and object enumeration interoperate across both hash and ref formats.",
       "tier": "os_oracle",

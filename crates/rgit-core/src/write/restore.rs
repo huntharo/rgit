@@ -116,7 +116,9 @@ pub(super) fn prepare_index<'a>(
     snapshot: &IndexSnapshot,
     tree: Option<&Tree>,
 ) -> Result<LockFile<'a>, Error> {
-    let bytes = tree.map(|tree| tree_index(repo.hash(), tree)).transpose()?;
+    let bytes = tree
+        .map(|tree| tree_index(repo, snapshot.bytes(), tree))
+        .transpose()?;
     let mut lock = LockFile::acquire_at(&repo.git, b"index")?;
     snapshot.confirm(&repo.git)?;
     if let Some(bytes) = bytes {

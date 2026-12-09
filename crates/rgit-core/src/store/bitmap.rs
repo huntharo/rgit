@@ -1,0 +1,484 @@
+//! Reachability bitmap v1 for pack indexes and standalone multi-pack indexes.
+
+mod ewah;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Seek, SeekFrom},
+};
+
+use crate::fsx::{Anchor, Kind};
+
+use super::{
+    Error, HashKind, ObjectKind, Oid, loose,
+    midx::Midx,
+    odb::{ObjectDatabase, ReadSession},
+    pack::{Index, verify_index, wide, word},
+    read_optional,
+};
+use ewah::{Bits, Ewah};
+
+const FULL_DAG: u16 = 1;
+const HASH_CACHE: u16 = 4;
+const LOOKUP_TABLE: u16 = 16;
+const MAX_BITMAP: usize = 64 * 1024 * 1024;
+const MAX_OBJECTS: usize = 1_000_000;
+const MAX_EDGES: usize = 4_000_000;
+const MAX_SELECTED: usize = 32;
+
+pub(crate) struct Layout {
+    ids: Vec<Oid>,
+    /// Index row in bitmap order.
+    order: Vec<usize>,
+}
+
+impl Layout {
+    pub(crate) fn pack(rows: impl IntoIterator<Item = (Oid, u64)>) -> Self {
+        let (ids, offsets): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let mut order: Vec<_> = (0..ids.len()).collect();
+        order.sort_unstable_by_key(|&i| offsets[i]);
+        Self { ids, order }
+    }
+
+    pub(super) fn midx(ids: Vec<Oid>, order: Vec<usize>) -> Self {
+        Self { ids, order }
+    }
+
+    fn inverse(&self) -> Vec<usize> {
+        let mut result = vec![0; self.ids.len()];
+        for (pos, &row) in self.order.iter().enumerate() {
+            result[row] = pos;
+        }
+        result
+    }
+}
+
+fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Result<&'a [u8], Error> {
+    let (part, rest) = bytes
+        .split_at_checked(count)
+        .ok_or(Error::Malformed("truncated bitmap"))?;
+    *bytes = rest;
+    Ok(part)
+}
+
+fn take_u32(bytes: &mut &[u8]) -> Result<u32, Error> {
+    word(take(bytes, 4)?, 0)
+}
+
+fn slot(kind: ObjectKind) -> usize {
+    match kind {
+        ObjectKind::Commit => 0,
+        ObjectKind::Tree => 1,
+        ObjectKind::Blob => 2,
+        ObjectKind::Tag => 3,
+    }
+}
+
+pub(crate) fn encode(
+    db: &ObjectDatabase,
+    checksum: Oid,
+    layout: &Layout,
+    roots: &[Oid],
+    midx: bool,
+) -> Result<Option<Vec<u8>>, crate::Error> {
+    let count = layout.ids.len();
+    if count > MAX_OBJECTS {
+        return Err(Error::Limit("bitmap object count").into());
+    }
+    let mut types = std::array::from_fn::<_, 4, _>(|_| Bits::new(count));
+    let mut graph = Vec::with_capacity(count);
+    let inverse = layout.inverse();
+    let mut read = ReadSession::new(db);
+    let mut edges = 0;
+    for (row, &id) in layout.ids.iter().enumerate() {
+        let object = read.read(id)?;
+        types[slot(object.kind)].set(inverse[row]);
+        let mut links = Vec::new();
+        for (child, _) in crate::transport::object_links(checksum.kind(), &object)
+            .map_err(|err| crate::Error::Other(Box::new(err)))?
+        {
+            let Ok(index) = layout.ids.binary_search(&child) else {
+                // A bitmap declares full closure. Shallow or incomplete packs
+                // therefore cannot publish a bitmap.
+                return Ok(None);
+            };
+            edges += 1;
+            if edges > MAX_EDGES {
+                return Err(Error::Limit("bitmap graph edges").into());
+            }
+            links.push(index);
+        }
+        graph.push(links);
+    }
+    let mut selected = BTreeSet::new();
+    for root in roots {
+        let (commit, _) = read.peel(*root, None)?;
+        if let Ok(row) = layout.ids.binary_search(&commit)
+            && types[0].has(inverse[row])
+        {
+            selected.insert(row);
+            if selected.len() == MAX_SELECTED {
+                break;
+            }
+        }
+    }
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let mut out = b"BITM".to_vec();
+    out.extend_from_slice(&1u16.to_be_bytes());
+    let flags = FULL_DAG | if midx { HASH_CACHE } else { 0 };
+    out.extend_from_slice(&flags.to_be_bytes());
+    out.extend_from_slice(&(selected.len() as u32).to_be_bytes());
+    out.extend_from_slice(checksum.as_bytes());
+    for bits in &types {
+        bits.encode(&mut out);
+    }
+    let mut previous: Option<Bits> = None;
+    for row in selected {
+        let mut pending = vec![row];
+        let mut reached = Bits::new(count);
+        while let Some(row) = pending.pop() {
+            let position = inverse[row];
+            if !reached.has(position) {
+                reached.set(position);
+                pending.extend(&graph[row]);
+            }
+        }
+        let mut full = Vec::new();
+        reached.encode(&mut full);
+        let mut delta = Vec::new();
+        if let Some(base) = &previous {
+            let mut difference = reached.clone();
+            difference.xor(base);
+            difference.encode(&mut delta);
+        }
+        out.extend_from_slice(&(row as u32).to_be_bytes());
+        if !delta.is_empty() && delta.len() < full.len() {
+            out.extend_from_slice(&[1, 0]);
+            out.extend_from_slice(&delta);
+        } else {
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&full);
+        }
+        previous = Some(reached);
+    }
+    if midx {
+        // Zero is a valid name hash for an unknown name.
+        out.resize(out.len() + count * 4, 0);
+    }
+    let trailer = loose::checksum(checksum.kind(), out.as_slice())?;
+    out.extend_from_slice(trailer.as_bytes());
+    Ok(Some(out))
+}
+
+struct Entry<'a> {
+    offset: usize,
+    xor: Option<usize>,
+    bits: Ewah<'a>,
+}
+
+struct Bitmap<'a> {
+    entries: Vec<Entry<'a>>,
+    rows: BTreeMap<usize, usize>,
+    types: [Bits; 4],
+}
+
+impl<'a> Bitmap<'a> {
+    fn parse(checksum: Oid, raw: &'a [u8], layout: &Layout) -> Result<Self, Error> {
+        let body = verify_index(checksum.kind(), raw)?;
+        let mut input = body;
+        if take(&mut input, 6)? != b"BITM\0\x01" {
+            return Err(Error::Malformed("bitmap header"));
+        }
+        let flags = u16::from_be_bytes(
+            take(&mut input, 2)?
+                .try_into()
+                .map_err(|_| Error::Malformed("bitmap options"))?,
+        );
+        if flags & FULL_DAG == 0 || flags & !(FULL_DAG | HASH_CACHE | LOOKUP_TABLE) != 0 {
+            return Err(Error::Unsupported("bitmap options"));
+        }
+        let length = take_u32(&mut input)? as usize;
+        let objects = layout.ids.len();
+        if length > objects || objects > MAX_OBJECTS || length > input.len() / 26 {
+            return Err(Error::Malformed("bitmap entry count"));
+        }
+        if take(&mut input, checksum.kind().byte_len())? != checksum.as_bytes() {
+            return Err(Error::Checksum("bitmap source"));
+        }
+        if flags & HASH_CACHE != 0 {
+            input = input
+                .get(..input.len().saturating_sub(objects * 4))
+                .filter(|_| input.len() >= objects * 4)
+                .ok_or(Error::Malformed("bitmap name-hash cache"))?;
+        }
+        let mut lookup = &[][..];
+        if flags & LOOKUP_TABLE != 0 {
+            let start = input
+                .len()
+                .checked_sub(length * 16)
+                .ok_or(Error::Malformed("bitmap lookup table"))?;
+            (input, lookup) = input.split_at(start);
+        }
+        let mut types = std::array::from_fn(|_| Bits::new(objects));
+        let mut union = Bits::new(objects);
+        for mask in &mut types {
+            Ewah::parse(&mut input, objects)?.xor_into(objects, mask)?;
+            let mut overlap = union.clone();
+            overlap.and(mask);
+            if overlap.count() != 0 {
+                return Err(Error::Malformed("overlapping bitmap object types"));
+            }
+            union.or(mask);
+        }
+        if union.count() != objects {
+            return Err(Error::Malformed("incomplete bitmap object types"));
+        }
+        let mut entries = Vec::with_capacity(length);
+        let mut rows = BTreeMap::new();
+        let inverse = layout.inverse();
+        for i in 0..length {
+            let offset = body.len()
+                - (input.len()
+                    + lookup.len()
+                    + if flags & HASH_CACHE != 0 {
+                        objects * 4
+                    } else {
+                        0
+                    });
+            let row = take_u32(&mut input)? as usize;
+            let fields = take(&mut input, 2)?;
+            let distance = usize::from(fields[0]);
+            if !inverse
+                .get(row)
+                .is_some_and(|&position| types[0].has(position))
+                || rows.insert(row, i).is_some()
+                || distance > i
+                || distance > 160
+                || fields[1] & !1 != 0
+            {
+                return Err(Error::Malformed("bitmap commit entry"));
+            }
+            entries.push(Entry {
+                offset,
+                xor: (distance != 0).then(|| i - distance),
+                bits: Ewah::parse(&mut input, objects)?,
+            });
+        }
+        if !input.is_empty() {
+            return Err(Error::Malformed("trailing bitmap data"));
+        }
+        if flags & LOOKUP_TABLE != 0 {
+            let positions: BTreeMap<_, _> = rows
+                .values()
+                .enumerate()
+                .map(|(i, &entry)| (entry, i))
+                .collect();
+            for ((&row, &entry), record) in rows.iter().zip(lookup.chunks_exact(16)) {
+                let xor = entries[entry]
+                    .xor
+                    .map_or(u32::MAX, |base| positions[&base] as u32);
+                if word(record, 0)? as usize != row
+                    || wide(record, 4)? != entries[entry].offset as u64
+                    || word(record, 12)? != xor
+                {
+                    return Err(Error::Malformed("bitmap commit lookup record"));
+                }
+            }
+        }
+        Ok(Self {
+            entries,
+            rows,
+            types,
+        })
+    }
+
+    fn add_roots(
+        &self,
+        db: &ObjectDatabase,
+        roots: &[Oid],
+        layout: &Layout,
+        set: &mut Bits,
+    ) -> Result<bool, Error> {
+        let objects = layout.ids.len();
+        let inverse = layout.inverse();
+        let mut work = 0;
+        let mut pending_roots = roots.to_vec();
+        let mut read = ReadSession::new(db);
+        while let Some(root) = pending_roots.pop() {
+            let Ok(row) = layout.ids.binary_search(&root) else {
+                return Ok(false);
+            };
+            let position = inverse[row];
+            if set.has(position) {
+                continue;
+            }
+            if self.types[2].has(position) {
+                set.set(position);
+                continue;
+            }
+            if self.types[3].has(position) {
+                let object = read.read(root)?;
+                if object.kind != ObjectKind::Tag {
+                    return Err(Error::Malformed("bitmap tag type"));
+                }
+                let target = object
+                    .data
+                    .split(|&b| b == b'\n')
+                    .next()
+                    .and_then(|line| line.strip_prefix(b"object "))
+                    .ok_or(Error::Malformed("bitmap tag target"))?;
+                pending_roots.push(super::oid_from_hex(root.kind(), target)?);
+                set.set(position);
+                continue;
+            }
+            let Some(&entry) = self.rows.get(&row) else {
+                return Ok(false);
+            };
+            let mut pending = Some(entry);
+            let mut reach = Bits::new(objects);
+            while let Some(i) = pending {
+                work += objects.div_ceil(64);
+                if work > 32 * 1024 * 1024 {
+                    return Ok(false);
+                }
+                let entry = &self.entries[i];
+                entry.bits.xor_into(objects, &mut reach)?;
+                pending = entry.xor;
+            }
+            if !reach.has(position) {
+                return Err(Error::Malformed("bitmap does not include its commit"));
+            }
+            set.or(&reach);
+        }
+        Ok(true)
+    }
+
+    fn count(
+        &self,
+        db: &ObjectDatabase,
+        layout: &Layout,
+        positive: &[Oid],
+        negative: &[Oid],
+    ) -> Result<Option<usize>, Error> {
+        let mut included = Bits::new(layout.ids.len());
+        let mut excluded = Bits::new(layout.ids.len());
+        if self.add_roots(db, positive, layout, &mut included)?
+            && self.add_roots(db, negative, layout, &mut excluded)?
+        {
+            included.and_not(&excluded);
+            return Ok(Some(included.count()));
+        }
+        Ok(None)
+    }
+}
+
+fn check_pack_trailer(pack: &Anchor, name: &[u8], oid: Oid) -> Result<(), Error> {
+    let (mut file, meta) = pack.open_read(name)?;
+    let width = oid.kind().byte_len();
+    let start = meta
+        .len
+        .checked_sub(width as u64)
+        .filter(|&length| length >= super::pack::PACK_HEADER)
+        .ok_or(Error::Malformed("bitmap pack bounds"))?;
+    let mut trailer = [0; 32];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut trailer[..width])?;
+    if &trailer[..width] != oid.as_bytes() {
+        return Err(Error::Checksum("bitmap backing pack"));
+    }
+    Ok(())
+}
+
+pub(crate) struct BitmapFiles {
+    pack: Anchor,
+    names: Vec<Vec<u8>>,
+}
+
+impl BitmapFiles {
+    pub(crate) fn open(objects: &Anchor) -> Result<Option<Self>, Error> {
+        if objects.lstat(b"pack")?.is_none() {
+            return Ok(None);
+        }
+        let pack = objects.sub(b"pack")?;
+        let mut names = pack
+            .read_dir(b"")?
+            .into_iter()
+            .filter_map(|(name, _)| name.ends_with(b".bitmap").then_some(name))
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok(None);
+        }
+        names.sort_unstable();
+        Ok(Some(Self { pack, names }))
+    }
+
+    pub(crate) fn count(
+        self,
+        db: &ObjectDatabase,
+        kind: HashKind,
+        positive: &[Oid],
+        negative: &[Oid],
+    ) -> Result<Option<usize>, Error> {
+        let Self { pack, names } = self;
+        if let Some(midx) = read_optional(&pack, b"multi-pack-index", MAX_BITMAP)? {
+            let trailer = verify_index(kind, &midx)?.len();
+            let id = Oid::from_bytes(kind, &midx[trailer..])?;
+            let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
+            if let Some(bytes) = read_optional(&pack, name.as_bytes(), MAX_BITMAP)? {
+                let midx = Midx::parse(kind, midx, 96)?;
+                if let Some(layout) = midx.bitmap_layout(kind, &pack, id)? {
+                    for index in &midx.names {
+                        let stem = index
+                            .strip_prefix(b"pack-")
+                            .and_then(|name| name.strip_suffix(b".idx"))
+                            .ok_or(Error::Malformed("bitmap MIDX pack name"))?;
+                        let oid = super::oid_from_hex(kind, stem)?;
+                        let name = [b"pack-".as_slice(), stem, b".pack"].concat();
+                        check_pack_trailer(&pack, &name, oid)?;
+                    }
+                    return Bitmap::parse(id, &bytes, &layout)?
+                        .count(db, &layout, positive, negative);
+                }
+            }
+        }
+        for name in names {
+            let Some(hex) = name
+                .strip_prefix(b"pack-")
+                .and_then(|s| s.strip_suffix(b".bitmap"))
+            else {
+                continue;
+            };
+            let Ok(id) = super::oid_from_hex(kind, hex) else {
+                continue;
+            };
+            let stem = &name[..name.len() - 7];
+            let pack_name = [stem, b".pack"].concat();
+            if !pack
+                .lstat(&pack_name)?
+                .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }))
+            {
+                continue;
+            }
+            let Some(index) = read_optional(&pack, &[stem, b".idx"].concat(), MAX_BITMAP)? else {
+                continue;
+            };
+            let Some(bytes) = read_optional(&pack, &name, MAX_BITMAP)? else {
+                continue;
+            };
+            let index = Index::parse(kind, index)?;
+            check_pack_trailer(&pack, &pack_name, id)?;
+            if index.pack_hash() != id {
+                return Err(Error::Checksum("bitmap pack index"));
+            }
+            let layout = Layout::pack(index.rows().collect::<Result<Vec<_>, _>>()?);
+            if let Some(count) =
+                Bitmap::parse(id, &bytes, &layout)?.count(db, &layout, positive, negative)?
+            {
+                return Ok(Some(count));
+            }
+        }
+        Ok(None)
+    }
+}

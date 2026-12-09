@@ -179,14 +179,18 @@ impl LocalRepository {
         let old_tree = self.tree(old_id)?;
         let target = self.tree(Some(id))?;
         let mut source = Tree::new();
-        for entry in &input.entries {
-            check_checkout_entry(entry)?;
+        for entry in input
+            .entries
+            .iter()
+            .map(crate::inspection::StoredEntry::kernel_entry)
+        {
+            check_checkout_entry(&entry)?;
             if entry.stage != 0 && !force {
                 return Err(Error::UnmergedIndex);
             }
             source
                 .entry(entry.path.to_vec())
-                .or_insert_with(|| index_leaf(entry));
+                .or_insert_with(|| index_leaf(&entry));
         }
 
         let updates = if force {
@@ -212,7 +216,7 @@ impl LocalRepository {
         let mut next = input
             .entries
             .iter()
-            .copied()
+            .map(crate::inspection::StoredEntry::kernel_entry)
             .filter(|entry| !updates.contains(entry.path))
             .collect::<Vec<_>>();
         next.extend(
@@ -222,7 +226,7 @@ impl LocalRepository {
         );
         next.sort_unstable_by_key(|entry| entry.path);
         validate_names(self, next.iter().map(|entry| entry.path))?;
-        let bytes = encode_index(self.hash(), &next)?;
+        let bytes = encode_index(self.hash(), input.version, &next)?;
         let db = self.store.object_database()?;
         let checkout = Checkout::new(self, Some(wt), &source, &target, &updates, !force, &db)?;
         checkout.refuse_untracked_overwrites(&source)?;
@@ -492,9 +496,13 @@ impl LocalRepository {
         let input = snapshot.decode(self)?;
         let mut source = Tree::new();
         let mut stages = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for value in &input.entries {
-            check_checkout_entry(value)?;
-            let leaf = index_leaf(value);
+        for value in input
+            .entries
+            .iter()
+            .map(crate::inspection::StoredEntry::kernel_entry)
+        {
+            check_checkout_entry(&value)?;
+            let leaf = index_leaf(&value);
             source.entry(value.path.to_vec()).or_insert(leaf);
             stages
                 .entry(value.path)
@@ -541,7 +549,7 @@ impl LocalRepository {
             let mut next = input
                 .entries
                 .iter()
-                .copied()
+                .map(crate::inspection::StoredEntry::kernel_entry)
                 .filter(|entry| !selected.contains(entry.path))
                 .collect::<Vec<_>>();
             next.extend(selected.iter().map(|path| entry(path, target[path])));
@@ -549,7 +557,7 @@ impl LocalRepository {
                 (left.path, left.stage).cmp(&(right.path, right.stage))
             });
             validate_names(self, next.iter().map(|entry| entry.path))?;
-            Some(encode_index(self.hash(), &next)?)
+            Some(encode_index(self.hash(), input.version, &next)?)
         } else {
             None
         };

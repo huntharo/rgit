@@ -16,6 +16,8 @@ pub(crate) struct Repack {
     delete: bool,
     #[arg(long)]
     write_midx: bool,
+    #[arg(short = 'b', long = "write-bitmap-index")]
+    write_bitmap: bool,
 }
 
 #[derive(Subcommand)]
@@ -76,6 +78,7 @@ pub(crate) fn run(
                 all: args.all,
                 delete: args.delete,
                 write_midx: args.write_midx,
+                write_bitmap: args.write_bitmap,
             })?;
             0
         }

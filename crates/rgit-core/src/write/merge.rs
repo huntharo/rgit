@@ -348,6 +348,7 @@ impl Repository {
                     ));
                 }
                 history.restore(&state, state.current)?;
+                self.rerere_clear()?;
                 history.advance(&mut state, None)?;
                 history.run(&mut state)
             }
@@ -705,7 +706,10 @@ impl<'a> History<'a> {
             )
         };
         validate_names(&self.local, plan.worktree.keys().map(Vec::as_slice))?;
-        let bytes = plan.index(self.local.hash())?;
+        let bytes = plan.index(
+            self.local.hash(),
+            self.local.index_version(snapshot.bytes())?,
+        )?;
         let paths = changed_paths(&ours, &plan.worktree);
         let wt = self.local.workdir()?;
         let mut checkout = Checkout::with_blobs(
@@ -891,6 +895,7 @@ impl<'a> History<'a> {
     }
 
     fn conflicts(&self) -> Result<Vec<Vec<u8>>, Error> {
+        self.repo.rerere_automatic()?;
         let snap = IndexSnapshot::read(&self.local.git)?;
         Ok(snap
             .decode(&self.local)?
@@ -920,6 +925,7 @@ impl<'a> History<'a> {
         let lock = LockFile::acquire_at(&self.local.git, b"index")?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         let tree = indexed(&snapshot.decode(&self.local)?.entries)?;
+        self.repo.rerere_automatic()?;
         let mut request = if state.kind == HistoryKind::Merge {
             self.request.clone()
         } else {
@@ -1428,8 +1434,8 @@ impl<'a> History<'a> {
             source.insert(
                 entry.path.to_vec(),
                 Leaf {
-                    mode: entry.stat[6],
-                    oid: entry.oid,
+                    mode: entry.mode,
+                    oid: entry.id.oid(),
                 },
             );
         }
@@ -1443,7 +1449,7 @@ impl<'a> History<'a> {
             false,
             &self.db,
         )?;
-        let bytes = super::switch::tree_index(self.local.hash(), &target)?;
+        let bytes = super::switch::tree_index(&self.local, snapshot.bytes(), &target)?;
         let head = self.local.head()?;
         let old = self.local.head_oid(&head)?;
         let head_lock = LockFile::acquire_at(git, HEAD)?;
@@ -1489,6 +1495,7 @@ impl<'a> History<'a> {
             return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
         }
         self.restore(state, state.original)?;
+        self.repo.rerere_clear()?;
         if !restored {
             let base = if state.kind == HistoryKind::Rebase
                 && matches!(state.original_head, Head::Branch(_))
@@ -1634,7 +1641,7 @@ impl IntegrationPlan {
         Ok(plan)
     }
 
-    fn index(&self, hash: rgit_kernel::oid::HashKind) -> Result<Vec<u8>, Error> {
+    fn index(&self, hash: rgit_kernel::oid::HashKind, version: u8) -> Result<Vec<u8>, Error> {
         let mut entries = Vec::new();
         for (path, leaf) in &self.worktree {
             if let Some(stages) = self.stages.get(path) {
@@ -1650,7 +1657,7 @@ impl IntegrationPlan {
                 entries.push(entry(path, *leaf));
             }
         }
-        encode_index(hash, &entries)
+        encode_index(hash, version, &entries)
     }
 }
 

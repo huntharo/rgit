@@ -7,6 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod attributes;
+pub(crate) mod bitmap;
 pub mod config;
 pub mod discover;
 pub mod ignore;
