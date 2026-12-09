@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require Anneal to reject a semantics-breaking DAG reachability mutation."""
+"""Require Anneal to reject DAG and Reftable mutations with clean v3 proof failures."""
 
 import argparse
 import json
@@ -13,8 +13,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt-out", type=Path, required=True)
     args = parser.parse_args()
-    receipt_path = args.receipt_out.resolve()
+    dag_receipt = args.receipt_out.resolve()
+    for source, original, replacement, receipt in [
+        ("src/dag.rs", "mark & 3 == 3", "mark & 3 == 2", dag_receipt),
+        ("src/reftable.rs", "byte & 0x7f", "byte & 0x3f",
+         dag_receipt.with_name("reftable-mutant.json")),
+    ]:
+        check_mutation(source, original, replacement, receipt)
 
+
+def check_mutation(filename, original, replacement, receipt_path):
     here = Path(__file__).resolve().parent
     request = json.loads((here / "request.json").read_text())
     source = (here / request["compilation"]["source_root"]).resolve()
@@ -28,12 +36,12 @@ def main():
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / name, destination)
 
-        dag = mutant / "src/dag.rs"
-        rust = dag.read_text()
-        original = "mark & 3 == 3"
+        path = mutant / filename
+        rust = path.read_text()
         if rust.count(original) != 1:
-            raise SystemExit("Expected one DAG reachability predicate to mutate")
-        dag.write_text(rust.replace(original, "mark & 3 == 2"))
+            raise SystemExit(f"Expected one mutation site for {filename}")
+        path.write_text(rust.replace(original, replacement))
+        receipt_path.unlink(missing_ok=True)
 
         request["compilation"]["source_root"] = str(mutant)
         mutated_request = root / "request.json"
@@ -54,7 +62,7 @@ def main():
                 or receipt.get("reason")
                 or receipt.get("taint_reasons")):
             raise SystemExit(f"Mutation did not yield a clean proof rejection: {receipt}")
-    print("Anneal rejected the mutant with an untainted Receipt v3 proof failure.")
+    print(f"Anneal rejected the {filename} mutant with an untainted Receipt v3 proof failure.")
 
 
 if __name__ == "__main__":
