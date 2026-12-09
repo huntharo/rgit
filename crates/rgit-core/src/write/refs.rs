@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 
 use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication};
 
-use crate::inspection::{kernel_hash, kernel_oid, object_id};
+use crate::store::HashKind;
 
 use crate::fsx::{Anchor, Kind};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
@@ -111,22 +111,22 @@ impl Repository {
         let location = self.ref_location(&update.name)?;
         self.check_object_id(update.new)?;
         let anchor = anchors.of(&location);
-        let hash = self.inner.object_hash();
+        let hash = self.object_hash();
         let expected = match update.expected {
             RefExpectation::MustEqual(id) => Some(id),
             _ => None,
         };
         let publication = if update.name == b"HEAD" {
             Publication::DetachedHead {
-                expected: expected.map(kernel_oid).transpose()?,
-                new: kernel_oid(update.new)?,
+                expected: expected.map(ObjectId::oid),
+                new: update.new.oid(),
                 log: update.log.is_some(),
             }
         } else {
             Publication::Ref {
                 name: &update.name,
-                expected: expected.map(kernel_oid).transpose()?,
-                new: kernel_oid(update.new)?,
+                expected: expected.map(ObjectId::oid),
+                new: update.new.oid(),
                 log: update.log.is_some(),
                 require_head_target: options.head_must_name_ref,
             }
@@ -134,14 +134,14 @@ impl Repository {
         let mut actions = Vec::new();
         let mut payloads = BTreeMap::new();
         for &(id, kind, bytes) in options.objects {
-            let oid = kernel_oid(id)?;
+            let oid = id.oid();
             actions.push(ObjectAction::Install(oid));
             payloads.insert(oid, (kind, bytes));
         }
         if let Some(parent) = options.parent {
-            actions.push(ObjectAction::Require(kernel_oid(parent)?));
+            actions.push(ObjectAction::Require(parent.oid()));
         }
-        let effects = write_plan::plan(true, kernel_hash(hash)?, &actions, publication)?;
+        let effects = write_plan::plan(true, hash, &actions, publication)?;
         let mut head_lock = None;
         let mut head_names_ref = false;
         let mut lock = None;
@@ -159,12 +159,14 @@ impl Repository {
                 }
                 Effect::InstallObject(oid) => {
                     let &(kind, bytes) = payloads.get(&oid).ok_or_else(invalid_plan)?;
-                    if self.write_loose_object_at(&anchors.common, kind, bytes)? != object_id(oid) {
+                    if self.write_loose_object_at(&anchors.common, kind, bytes)?
+                        != ObjectId::from(oid)
+                    {
                         return Err(corrupt("prepared object hash mismatch"));
                     }
                 }
                 Effect::RequireDurableObject(oid) => {
-                    let id = object_id(oid);
+                    let id = ObjectId::from(oid);
                     // Install writes/syncs a complete object, including any
                     // already-existing loose copy. Require also handles the
                     // new ref's type and existing objects without payloads.
@@ -215,11 +217,12 @@ impl Repository {
                 }
                 Effect::CompareUnderLock { expected, .. } => {
                     current = self.ref_value_for_update(anchors, &location)?;
-                    if update.expected != RefExpectation::Any && current != expected.map(object_id)
+                    if update.expected != RefExpectation::Any
+                        && current != expected.map(ObjectId::from)
                     {
                         return Err(Error::RefConflict {
                             name: update.name.clone(),
-                            expected: expected.map(object_id),
+                            expected: expected.map(ObjectId::from),
                             actual: current,
                         });
                     }
@@ -252,7 +255,7 @@ impl Repository {
                                 update,
                                 (*shared, path),
                                 current,
-                                object_id(new),
+                                ObjectId::from(new),
                                 logged,
                             )?;
                             logged = true;
@@ -268,7 +271,7 @@ impl Repository {
                             update,
                             (*shared, path),
                             current,
-                            object_id(new),
+                            ObjectId::from(new),
                             logged,
                         )?;
                         logged = true;
@@ -311,7 +314,7 @@ impl Repository {
         anchors: &RefAnchors,
         location: &RefLocation,
     ) -> Result<Option<ObjectId>, Error> {
-        let hash = self.inner.object_hash();
+        let hash = self.object_hash();
         match read_loose(anchors.of(location), &location.name, hash)? {
             Some(Loose::Direct(id)) => Ok(Some(id)),
             Some(Loose::Symbolic(_)) if location.name == b"HEAD" => {
@@ -346,7 +349,7 @@ impl Repository {
             .log
             .as_ref()
             .ok_or(rgit_kernel::KernelError::InvalidWritePlan)?;
-        let old = old.unwrap_or_else(|| ObjectId::null(self.inner.object_hash()));
+        let old = old.unwrap_or_else(|| ObjectId::null(self.object_hash()));
         let line = reflog_line(old, new, log);
         let root = if shared {
             &anchors.common
@@ -382,11 +385,7 @@ impl Repository {
         log: bool,
     ) -> Result<Vec<(bool, Vec<u8>)>, Error> {
         self.check_directory_conflicts(anchors, location)?;
-        match read_loose(
-            anchors.of(location),
-            &location.name,
-            self.inner.object_hash(),
-        )? {
+        match read_loose(anchors.of(location), &location.name, self.object_hash())? {
             Some(Loose::Symbolic(_)) if location.name == b"HEAD" => {
                 return Err(Error::UnsupportedCapability(
                     "updating a symbolic HEAD; update the branch it names",
@@ -404,7 +403,7 @@ impl Repository {
             // HEAD.lock at publication.
             let head_names_ref = location.name != b"HEAD"
                 && matches!(
-                    read_loose(&anchors.git, b"HEAD", self.inner.object_hash())?,
+                    read_loose(&anchors.git, b"HEAD", self.object_hash())?,
                     Some(Loose::Symbolic(target)) if target == location.name
                 );
             self.reflog_targets(anchors, location, head_names_ref)
@@ -442,7 +441,7 @@ impl Repository {
         name: &[u8],
     ) -> Result<Option<Loose>, Error> {
         let location = self.ref_location(name)?;
-        let hash = self.inner.object_hash();
+        let hash = self.object_hash();
         match read_loose(anchors.of(&location), name, hash)? {
             Some(value) => Ok(Some(value)),
             None if location.shared => Ok(packed_refs(&anchors.common, hash)?
@@ -459,7 +458,7 @@ impl Repository {
         common: &Anchor,
         name: &[u8],
     ) -> Result<Option<ObjectId>, Error> {
-        let hash = self.inner.object_hash();
+        let hash = self.object_hash();
         let mut name = name.to_vec();
         for _ in 0..64 {
             let location = self.ref_location(&name)?;
@@ -487,11 +486,11 @@ impl Repository {
         revision: &BStr,
     ) -> Result<ObjectId, Error> {
         let bytes: &[u8] = revision.as_ref();
-        let hash = self.inner.object_hash();
-        if bytes.len() == hash.len_in_hex()
+        let hash = self.object_hash();
+        if bytes.len() == hash.byte_len() * 2
             && let Ok(id) = rgit_kernel::oid::Oid::from_hex(&bytes.to_ascii_lowercase())
         {
-            return Ok(object_id(id));
+            return Ok(ObjectId::from(id));
         }
         if bytes == b"HEAD" || bytes.starts_with(b"refs/") && valid_ref_name(bytes) {
             return self
@@ -499,8 +498,7 @@ impl Repository {
                 .ok_or_else(|| corrupt("Missing reference"));
         }
         if !bytes.is_empty() {
-            // Simple names use anchored files refs. Expressions and unique
-            // short object IDs still use Gitoxide's revision parser.
+            // Simple names can use the already held files-ref roots.
             for prefix in [
                 b"refs/".as_slice(),
                 b"refs/tags/",
@@ -519,7 +517,7 @@ impl Repository {
     }
 
     fn check_object_id(&self, id: ObjectId) -> Result<(), Error> {
-        if id.kind() != self.inner.object_hash() {
+        if id.kind() != self.object_hash() {
             return Err(Error::UnsupportedCapability(
                 "object ID of a different hash algorithm",
             ));
@@ -534,7 +532,6 @@ impl Repository {
     /// path lookup); otherwise the packed store is asked, after the anchored
     /// pack check.
     pub(super) fn require_present(&self, anchors: &RefAnchors, id: ObjectId) -> Result<(), Error> {
-        use gix::objs::Exists;
         let objects = anchors.common.sub(b"objects")?;
         let hex = id.to_hex().to_string();
         let loose = format!("{}/{}", &hex[..2], &hex[2..]);
@@ -543,9 +540,7 @@ impl Repository {
             return Ok(());
         }
         super::object::check_object_store(&anchors.common)?;
-        // Ask the object store directly: `Repository::has_object` reports the
-        // empty tree as present even when it is not stored.
-        if self.inner.objects.exists(&id) {
+        if self.object_is_present_at(&anchors.common, id)? {
             Ok(())
         } else {
             Err(Error::MissingObject(id))
@@ -553,8 +548,7 @@ impl Repository {
     }
 
     /// The kind of `id` is `expected`. A loose object's header is read only
-    /// through the objects anchor (no-follow, non-blocking); a packed one is
-    /// read by Gitoxide after the anchored pack check.
+    /// through the objects anchor (no-follow, non-blocking).
     pub(super) fn require_kind(
         &self,
         anchors: &RefAnchors,
@@ -564,10 +558,7 @@ impl Repository {
         let objects = anchors.common.sub(b"objects")?;
         let actual = match super::object::loose_header(&objects, &id)? {
             Some((kind, _)) => kind,
-            None => {
-                self.require_present(anchors, id)?;
-                self.inner.find_header(id)?.kind()
-            }
+            None => self.read_object_at(&anchors.common, id)?.kind.into(),
         };
         if actual != expected {
             return Err(Error::UnexpectedKind { expected, actual });
@@ -608,7 +599,7 @@ impl Repository {
             return Err(Error::AlreadyExists(shown(anchor, name)));
         }
         if location.shared {
-            let packed = packed_refs(&anchors.common, self.inner.object_hash())?;
+            let packed = packed_refs(&anchors.common, self.object_hash())?;
             let mut child = name.clone();
             child.push(b'/');
             for packed_name in packed.names() {
@@ -672,16 +663,14 @@ impl Repository {
     }
 
     fn log_all_ref_updates(&self) -> Result<LogMode, Error> {
-        let snapshot = self.inner.config_snapshot();
-        let config = snapshot.plumbing();
-        match config.boolean("core.logAllRefUpdates") {
+        match self.config_bool("core.logAllRefUpdates") {
             Ok(Some(true)) => Ok(LogMode::Normal),
             Ok(Some(false)) => Ok(LogMode::Never),
-            Ok(None) if self.inner.is_bare() => Ok(LogMode::Never),
+            Ok(None) if self.is_bare() => Ok(LogMode::Never),
             Ok(None) => Ok(LogMode::Normal),
-            Err(error) => match config.string("core.logAllRefUpdates") {
+            Err(error) => match self.config_value("core.logAllRefUpdates") {
                 Some(value) if value.eq_ignore_ascii_case(b"always") => Ok(LogMode::Always),
-                _ => Err(error.into()),
+                _ => Err(error),
             },
         }
     }
@@ -754,7 +743,7 @@ fn is_per_worktree(name: &[u8]) -> bool {
 pub(super) fn read_loose(
     anchor: &Anchor,
     rel: &[u8],
-    hash: gix::hash::Kind,
+    hash: HashKind,
 ) -> Result<Option<Loose>, Error> {
     match anchor.lstat(rel)? {
         None => return Ok(None),
@@ -777,7 +766,7 @@ pub(super) fn read_loose(
 }
 
 /// `packed-refs` of the common directory, read through its anchor.
-fn packed_refs(common: &Anchor, hash: gix::hash::Kind) -> Result<PackedRefs, Error> {
+fn packed_refs(common: &Anchor, hash: HashKind) -> Result<PackedRefs, Error> {
     match common.lstat(b"packed-refs")? {
         None => return Ok(PackedRefs(Vec::new())),
         Some(meta) if !matches!(meta.kind, Kind::File { .. }) => {
@@ -790,13 +779,12 @@ fn packed_refs(common: &Anchor, hash: gix::hash::Kind) -> Result<PackedRefs, Err
     let (mut file, _) = common.open_read(b"packed-refs")?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let buffer = gix::refs::packed::Buffer::from_bytes(&bytes, hash)?;
-    let mut refs = Vec::new();
-    for reference in buffer.iter()? {
-        let reference = reference?;
-        refs.push((reference.name.as_bstr().to_vec(), reference.target()));
-    }
-    Ok(PackedRefs(refs))
+    let refs = crate::store::refs::parse_packed(&bytes, hash)?;
+    Ok(PackedRefs(
+        refs.into_iter()
+            .map(|(name, entry)| (name, entry.oid.into()))
+            .collect(),
+    ))
 }
 
 fn valid_ref_name(name: &[u8]) -> bool {
@@ -807,12 +795,12 @@ fn valid_ref_name(name: &[u8]) -> bool {
             && crate::inspection::validate_path(name).is_ok()
 }
 
-fn parse_loose(bytes: &[u8], hash: gix::hash::Kind) -> Option<Loose> {
+fn parse_loose(bytes: &[u8], hash: HashKind) -> Option<Loose> {
     if let Some(rest) = bytes.strip_prefix(b"ref:") {
         let target = rest.trim_ascii();
         return valid_ref_name(target).then(|| Loose::Symbolic(target.to_vec()));
     }
-    let hex_len = hash.len_in_hex();
+    let hex_len = hash.byte_len() * 2;
     let hex = bytes.get(..hex_len)?;
     if !bytes[hex_len..]
         .first()
@@ -822,12 +810,12 @@ fn parse_loose(bytes: &[u8], hash: gix::hash::Kind) -> Option<Loose> {
     }
     rgit_kernel::oid::Oid::from_hex(&hex.to_ascii_lowercase())
         .ok()
-        .map(object_id)
+        .map(ObjectId::from)
         .map(Loose::Direct)
 }
 
 pub(super) fn corrupt(message: &'static str) -> Error {
-    gix::error::corruption(message).corrupted_error().into()
+    crate::inspection::store_corrupt(message)
 }
 
 /// Create the missing parent directories of `rel` below `anchor`, making

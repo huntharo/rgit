@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::path::PathBuf;
-
-use gix::odb::pack;
+#[cfg(unix)]
+use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use rgit_kernel::oid::{HashKind, Oid};
 use rgit_kernel::{KernelError, index, tree};
+use sha2::{Digest, Sha256};
 
-use crate::fsx::{Anchor, Kind};
+use crate::fsx::Anchor;
+use crate::store::odb::{ObjectDatabase, ReadSession};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
 /// A persisted index entry, including conflict stages and intentional opt-outs.
@@ -50,8 +51,7 @@ impl Repository {
 
     fn tree_entries_at(&self, common: &Anchor, mut id: ObjectId) -> Result<Vec<IndexEntry>, Error> {
         let mut objects = InspectionObjects::new(self, common)?;
-        let hash = self.inner.object_hash();
-        let kind = kernel_hash(hash)?;
+        let kind = self.object_hash();
         for _ in 0..64 {
             let (actual, data) = objects.read(id)?;
             match actual {
@@ -63,7 +63,7 @@ impl Repository {
                             let mut path = directory.clone();
                             path.extend_from_slice(entry.name);
                             validate_path(&path)?;
-                            let id = object_id(entry.oid);
+                            let id = entry.oid.into();
                             if entry.mode == tree::TreeMode::Tree {
                                 let (actual, data) = objects.read(id)?;
                                 if actual != ObjectKind::Tree {
@@ -90,8 +90,8 @@ impl Repository {
                     entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
                     return Ok(entries);
                 }
-                ObjectKind::Commit => id = gix::objs::CommitRef::from_bytes(&data, hash)?.tree(),
-                ObjectKind::Tag => id = gix::objs::TagRef::from_bytes(&data, hash)?.target(),
+                ObjectKind::Commit => id = object_link(&data, b"tree ", kind)?,
+                ObjectKind::Tag => id = object_link(&data, b"object ", kind)?,
                 actual => {
                     return Err(Error::UnexpectedKind {
                         expected: ObjectKind::Tree,
@@ -106,123 +106,310 @@ impl Repository {
     pub(crate) fn decode_index(
         &self,
         data: &[u8],
-        modified: std::time::SystemTime,
-    ) -> Result<gix::index::File, Error> {
-        use gix::index::entry::{Flags, Mode, Stat, stat::Time};
-
-        let hash = self.inner.object_hash();
-        let kind = kernel_hash(hash)?;
-        let (body, stored) = index::split_checksum(data, kind)?;
+        modified: SystemTime,
+    ) -> Result<IndexState, Error> {
+        let hash = self.object_hash();
+        let (body, stored) = index::split_checksum(data, hash)?;
         if stored.as_bytes().iter().any(|&byte| byte != 0) {
-            index::verify_checksum(stored, kernel_oid(hash_bytes(hash, body)?)?)?;
+            index::verify_checksum(stored, hash_bytes(hash, body)?.oid())?;
         }
-        let decoded = index::decode(data, kind);
-        let mut state = if let Ok(decoded) = decoded {
-            let mut state = gix::index::State::new(hash);
-            for entry in decoded.entries {
-                let [cs, cn, ms, mn, dev, ino, mode, uid, gid, size] = entry.stat;
-                let mut flags = Flags::from_bits_retain(u32::from(entry.stage) << 12);
-                flags.set(Flags::ASSUME_VALID, entry.assume_valid);
-                flags.set(Flags::SKIP_WORKTREE, entry.skip_worktree);
-                flags.set(Flags::INTENT_TO_ADD, entry.intent_to_add);
-                state.dangerously_push_entry(
-                    Stat {
-                        ctime: Time {
-                            secs: cs,
-                            nsecs: cn,
-                        },
-                        mtime: Time {
-                            secs: ms,
-                            nsecs: mn,
-                        },
-                        dev,
-                        ino,
-                        uid,
-                        gid,
-                        size,
-                    },
-                    object_id(entry.oid),
-                    flags,
-                    Mode::from_bits_retain(mode),
-                    BStr::new(entry.path),
-                );
+        let (entries, version) = match index::decode(data, hash) {
+            Ok(decoded) => (
+                decoded.entries.into_iter().map(StoredEntry::from).collect(),
+                2,
+            ),
+            Err(KernelError::InvalidIndexHeader) if body.starts_with(b"DIRC\0\0\0\x04") => {
+                (decode_native_index(body, hash, 4)?, 4)
             }
-            state
-        } else {
-            // The kernel covers portable v2/v3 paths. Keep read compatibility
-            // for v4 and Unix-only path bytes, and identify split/sparse
-            // indexes whose placeholder entries precede the required marker.
-            let error = decoded.err().ok_or(KernelError::InvalidIndexHeader)?;
-            let v4 = body.starts_with(b"DIRC\0\0\0\x04");
-            if !v4
-                && !matches!(
-                    error,
-                    KernelError::InvalidPath
-                        | KernelError::InvalidIndexEntry
-                        | KernelError::UnsupportedIndexExtension
-                )
-            {
-                return Err(error.into());
-            }
-            let (state, _) = gix::index::State::from_bytes(
-                data,
-                modified.into(),
-                hash,
-                gix::index::decode::Options::default(),
-            )
-            .map_err(|source| {
-                if error == KernelError::InvalidPath {
-                    Error::InvalidPath(Vec::new())
-                } else if v4 {
-                    Error::from(source)
-                } else {
-                    Error::from(error)
-                }
-            })?;
-            if state.link().is_some() {
-                return Err(Error::UnsupportedCapability("split index"));
-            }
-            if state.is_sparse() {
-                return Err(Error::UnsupportedCapability("sparse index"));
-            }
-            if !v4 {
+            Err(
+                error @ (KernelError::InvalidPath
+                | KernelError::InvalidIndexEntry
+                | KernelError::UnsupportedIndexExtension),
+            ) if body.starts_with(b"DIRC\0\0\0") && matches!(body.get(7), Some(2 | 3)) => {
+                let entries = decode_native_index(body, hash, body[7])?;
                 if error != KernelError::InvalidPath {
                     return Err(error.into());
                 }
-                if !cfg!(unix) {
-                    // Keep the rejected path in the inspection diagnostic.
-                    // Only Unix can admit a name outside the portable subset.
-                    let path_error = state
-                        .entries()
-                        .iter()
-                        .find_map(|entry| validate_path(entry.path(&state)).err());
-                    return Err(path_error.unwrap_or_else(|| Error::InvalidPath(Vec::new())));
-                }
+                (entries, body[7])
             }
-            index::validate_order(&kernel_index_entries(&state)?)?;
-            state
+            Err(error) => return Err(error.into()),
         };
-        state.set_timestamp(modified.into());
-        validate_index_paths(&state)?;
-        Ok(gix::index::File::from_state(state, self.inner.index_path()))
+        validate_index_paths(&entries)?;
+        Ok(IndexState {
+            entries,
+            hash,
+            version,
+            modified,
+        })
     }
 }
 
-/// Read primary object data through a held CommonDir/objects handle. Gitoxide
-/// decodes already-read bytes; only the existing alternate-store boundary
-/// still delegates lookup to the repository ODB.
-pub(crate) struct InspectionObjects<'a> {
-    repo: &'a Repository,
-    objects: Anchor,
-    packs: Option<PackSnapshot>,
+/// The local index snapshot carries only fields retained by the writer.
+pub(crate) struct IndexState {
+    pub entries: Vec<StoredEntry>,
+    pub hash: HashKind,
+    pub version: u8,
+    pub modified: SystemTime,
 }
 
-impl<'a> InspectionObjects<'a> {
-    pub(crate) fn new(repo: &'a Repository, common: &Anchor) -> Result<Self, Error> {
+pub(crate) struct StoredEntry {
+    pub path: Vec<u8>,
+    pub id: ObjectId,
+    pub mode: u32,
+    pub stage: u8,
+    pub assume_valid: bool,
+    pub skip_worktree: bool,
+    pub intent_to_add: bool,
+    pub stat: Stat,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) struct Time {
+    pub secs: u32,
+    pub nsecs: u32,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(crate) struct Stat {
+    pub ctime: Time,
+    pub mtime: Time,
+    pub dev: u32,
+    pub ino: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u32,
+}
+
+impl From<index::Entry<'_>> for StoredEntry {
+    fn from(entry: index::Entry<'_>) -> Self {
+        let [cs, cn, ms, mn, dev, ino, mode, uid, gid, size] = entry.stat;
+        Self {
+            path: entry.path.to_vec(),
+            id: entry.oid.into(),
+            mode,
+            stage: entry.stage,
+            assume_valid: entry.assume_valid,
+            skip_worktree: entry.skip_worktree,
+            intent_to_add: entry.intent_to_add,
+            stat: Stat {
+                ctime: Time {
+                    secs: cs,
+                    nsecs: cn,
+                },
+                mtime: Time {
+                    secs: ms,
+                    nsecs: mn,
+                },
+                dev,
+                ino,
+                uid,
+                gid,
+                size,
+            },
+        }
+    }
+}
+
+impl StoredEntry {
+    pub(crate) fn kernel_entry(&self) -> index::Entry<'_> {
+        let stat = self.stat;
+        index::Entry {
+            stat: [
+                stat.ctime.secs,
+                stat.ctime.nsecs,
+                stat.mtime.secs,
+                stat.mtime.nsecs,
+                stat.dev,
+                stat.ino,
+                self.mode,
+                stat.uid,
+                stat.gid,
+                stat.size,
+            ],
+            oid: self.id.oid(),
+            path: &self.path,
+            stage: self.stage,
+            assume_valid: self.assume_valid,
+            skip_worktree: self.skip_worktree,
+            intent_to_add: self.intent_to_add,
+        }
+    }
+}
+
+const NAME_LEN: u16 = 0x0fff;
+const EXTENDED: u16 = 0x4000;
+const ASSUME_VALID: u16 = 0x8000;
+const SKIP_WORKTREE: u16 = 0x4000;
+const INTENT_TO_ADD: u16 = 0x2000;
+
+fn take<'a>(input: &mut &'a [u8], length: usize) -> Result<&'a [u8], KernelError> {
+    let (bytes, tail) = input
+        .split_at_checked(length)
+        .ok_or(KernelError::Truncated)?;
+    *input = tail;
+    Ok(bytes)
+}
+
+fn read_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], KernelError> {
+    take(input, N)?
+        .try_into()
+        .map_err(|_| KernelError::Truncated)
+}
+
+/// The kernel owns portable v2/v3 entries. Read the native-byte and
+/// prefix-compressed variants here, and identify split/sparse markers even
+/// when Git's placeholder entries fail portable validation.
+fn decode_native_index(
+    mut body: &[u8],
+    hash: HashKind,
+    version: u8,
+) -> Result<Vec<StoredEntry>, Error> {
+    take(&mut body, 8)?;
+    let count = u32::from_be_bytes(read_array(&mut body)?) as usize;
+    if count > body.len() / (40 + hash.byte_len() + 3) {
+        return Err(KernelError::Truncated.into());
+    }
+    let mut entries: Vec<StoredEntry> = Vec::new();
+    for _ in 0..count {
+        let before = body.len();
+        let mut stat = [0; 10];
+        for word in &mut stat {
+            *word = u32::from_be_bytes(read_array(&mut body)?);
+        }
+        let oid = Oid::from_bytes(hash, take(&mut body, hash.byte_len())?)?;
+        let flags = u16::from_be_bytes(read_array(&mut body)?);
+        let extra = if flags & EXTENDED != 0 {
+            let extra = u16::from_be_bytes(read_array(&mut body)?);
+            if version == 2 || extra & !(SKIP_WORKTREE | INTENT_TO_ADD) != 0 {
+                return Err(KernelError::InvalidIndexEntry.into());
+            }
+            extra
+        } else {
+            0
+        };
+        let mut path = if version == 4 {
+            let remove = read_index_varint(&mut body)?;
+            let previous = entries
+                .last()
+                .map_or(&[][..], |entry| entry.path.as_slice());
+            let keep = previous
+                .len()
+                .checked_sub(remove)
+                .ok_or(KernelError::InvalidIndexEntry)?;
+            previous[..keep].to_vec()
+        } else {
+            Vec::new()
+        };
+        let end = body
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or(KernelError::Truncated)?;
+        path.extend_from_slice(take(&mut body, end)?);
+        if usize::from(flags & NAME_LEN) != path.len().min(usize::from(NAME_LEN)) {
+            return Err(KernelError::InvalidIndexEntry.into());
+        }
+        let padding = if version == 4 {
+            1
+        } else {
+            8 - (before - body.len()) % 8
+        };
+        if take(&mut body, padding)?.iter().any(|&byte| byte != 0) {
+            return Err(KernelError::InvalidIndexEntry.into());
+        }
+        let mut entry = StoredEntry::from(index::Entry {
+            stat,
+            oid,
+            path: &[],
+            stage: ((flags >> 12) & 3) as u8,
+            assume_valid: flags & ASSUME_VALID != 0,
+            skip_worktree: extra & SKIP_WORKTREE != 0,
+            intent_to_add: extra & INTENT_TO_ADD != 0,
+        });
+        entry.path = path;
+        entries.push(entry);
+    }
+    while !body.is_empty() {
+        let signature = read_array::<4>(&mut body)?;
+        let size = u32::from_be_bytes(read_array(&mut body)?) as usize;
+        take(&mut body, size)?;
+        match &signature {
+            b"link" => return Err(Error::UnsupportedCapability("split index")),
+            b"sdir" => return Err(Error::UnsupportedCapability("sparse index")),
+            _ if signature[0].is_ascii_uppercase() => {}
+            _ => return Err(KernelError::UnsupportedIndexExtension.into()),
+        }
+    }
+    index::validate_order(
+        &entries
+            .iter()
+            .map(StoredEntry::kernel_entry)
+            .collect::<Vec<_>>(),
+    )?;
+    Ok(entries)
+}
+
+fn read_index_varint(input: &mut &[u8]) -> Result<usize, KernelError> {
+    let [mut byte] = read_array(input)?;
+    let mut value = usize::from(byte & 127);
+    while byte & 128 != 0 {
+        [byte] = read_array(input)?;
+        value = value
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(128))
+            .and_then(|v| v.checked_add(usize::from(byte & 127)))
+            .ok_or(KernelError::Overflow)?;
+    }
+    Ok(value)
+}
+
+#[cfg(unix)]
+pub(crate) fn encode_native_index(
+    entries: &[index::Entry<'_>],
+    version: index::Version,
+) -> Result<Vec<u8>, Error> {
+    index::validate_order(entries)?;
+    let mut bytes = b"DIRC".to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, if version == index::Version::V2 { 2 } else { 3 }]);
+    let count = u32::try_from(entries.len()).map_err(|_| KernelError::Overflow)?;
+    bytes.extend_from_slice(&count.to_be_bytes());
+    for entry in entries {
+        validate_path(entry.path)?;
+        let start = bytes.len();
+        for word in entry.stat {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        bytes.extend_from_slice(entry.oid.as_bytes());
+        let extended = entry.skip_worktree || entry.intent_to_add;
+        let mut flags =
+            entry.path.len().min(usize::from(NAME_LEN)) as u16 | u16::from(entry.stage) << 12;
+        if entry.assume_valid {
+            flags |= ASSUME_VALID;
+        }
+        if extended {
+            flags |= EXTENDED;
+        }
+        bytes.extend_from_slice(&flags.to_be_bytes());
+        if extended {
+            let extra = (u16::from(entry.skip_worktree) * SKIP_WORKTREE)
+                | (u16::from(entry.intent_to_add) * INTENT_TO_ADD);
+            bytes.extend_from_slice(&extra.to_be_bytes());
+        }
+        bytes.extend_from_slice(entry.path);
+        bytes.resize(bytes.len() + 8 - (bytes.len() - start) % 8, 0);
+    }
+    Ok(bytes)
+}
+
+pub(crate) struct InspectionObjects {
+    objects: Anchor,
+    packed: ReadSession<ObjectDatabase>,
+}
+
+impl InspectionObjects {
+    pub(crate) fn new(repo: &Repository, common: &Anchor) -> Result<Self, Error> {
         Ok(Self {
-            repo,
             objects: common.sub(b"objects")?,
-            packs: None,
+            packed: ReadSession::new(ObjectDatabase::open(common, repo.object_hash())?),
         })
     }
 
@@ -233,178 +420,21 @@ impl<'a> InspectionObjects<'a> {
         if let Some(loose) = crate::write::read_inspection_loose(&self.objects, &id)? {
             return Ok(loose);
         }
-        if self.packs.is_none() {
-            self.packs = Some(PackSnapshot::read(&self.objects, id.kind())?);
-        }
-        if let Some(packs) = &mut self.packs
-            && let Some(object) = packs.find(id)?
-        {
-            return Ok(object);
-        }
-        match self.objects.lstat(b"info/alternates")? {
-            None => Err(Error::MissingObject(id)),
-            Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
-                let mut alternate = self.repo.inner.find_object(id)?;
-                Ok((alternate.kind, std::mem::take(&mut alternate.data)))
-            }
-            Some(_) => Err(Error::UnsupportedCapability(
-                "symlink or special alternates file",
-            )),
-        }
+        crate::write::failpoint("inspect.before-pack-read")?;
+        let object = self.packed.read_packed(id.oid())?;
+        Ok((object.kind.into(), object.data))
     }
-}
-
-type PackIndex = pack::index::File<Vec<u8>>;
-type MultiPackIndex = pack::multi_index::File<Vec<u8>>;
-type PackData = pack::data::File<Vec<u8>>;
-
-struct PackSnapshot {
-    directory: Option<Anchor>,
-    indexes: Vec<(Vec<u8>, PackIndex)>,
-    multi: Option<MultiPackIndex>,
-    loaded: Option<(Vec<u8>, PackData)>,
-}
-
-impl PackSnapshot {
-    fn read(objects: &Anchor, hash: gix::hash::Kind) -> Result<Self, Error> {
-        let directory = objects
-            .lstat(b"pack")?
-            .map(|_| objects.sub(b"pack"))
-            .transpose()?;
-        let mut indexes = Vec::new();
-        let mut multi = None;
-        if let Some(directory) = &directory {
-            crate::write::failpoint("inspect.before-pack-read")?;
-            for (name, kind) in directory.read_dir(b"")? {
-                if !name.ends_with(b".idx") && name != b"multi-pack-index" {
-                    continue;
-                }
-                if !matches!(kind, Kind::File { .. }) {
-                    return Err(Error::UnsupportedCapability(
-                        "symlink or special pack index",
-                    ));
-                }
-                let (bytes, label) = pack_bytes(directory, &name)?;
-                if name == b"multi-pack-index" {
-                    multi = Some(MultiPackIndex::from_data(bytes, label, None)?);
-                } else {
-                    let pack = pack_name(&name)?;
-                    indexes.push((pack, PackIndex::from_data(bytes, label, hash)?));
-                }
-            }
-        }
-        Ok(Self {
-            directory,
-            indexes,
-            multi,
-            loaded: None,
-        })
-    }
-
-    fn find(&mut self, id: ObjectId) -> Result<Option<(ObjectKind, Vec<u8>)>, Error> {
-        let mut location = self
-            .indexes
-            .iter()
-            .enumerate()
-            .find_map(|(i, (name, index))| {
-                let position = index.lookup(id)?;
-                Some((name.clone(), index.pack_offset_at_index(position), Some(i)))
-            });
-        if location.is_none()
-            && let Some(multi) = &self.multi
-            && let Some(position) = multi.lookup(id)
-        {
-            let (pack, offset) = multi.pack_id_and_pack_offset_at_index(position)?;
-            let name = multi
-                .index_names()
-                .get(pack as usize)
-                .ok_or(KernelError::InvalidOid)?
-                .as_os_str()
-                .as_encoded_bytes();
-            location = Some((pack_name(name)?, offset, None));
-        }
-        let Some((name, offset, index)) = location else {
-            return Ok(None);
-        };
-        if self
-            .loaded
-            .as_ref()
-            .is_none_or(|(loaded, _)| *loaded != name)
-        {
-            let directory = self.directory.as_ref().ok_or(Error::MissingObject(id))?;
-            let (bytes, label) = pack_bytes(directory, &name)?;
-            self.loaded = Some((name.clone(), PackData::from_data(bytes, label, id.kind())?));
-        }
-        let (_, pack) = self.loaded.as_ref().ok_or(Error::MissingObject(id))?;
-        let index = index.map(|i| &self.indexes[i].1);
-        let base = |base: &gix::hash::oid, _: &mut Vec<u8>| {
-            use pack::data::decode::entry::ResolvedBase;
-            if let Some(index) = index
-                && let Some(position) = index.lookup(base)
-            {
-                return Ok(Some(ResolvedBase::InPack(
-                    pack.entry(index.pack_offset_at_index(position))?,
-                )));
-            }
-            if let Some(multi) = &self.multi
-                && let Some(position) = multi.lookup(base)
-            {
-                let (base_pack, offset) = multi.pack_id_and_pack_offset_at_index(position)?;
-                if let Some(index_name) = multi.index_names().get(base_pack as usize)
-                    && pack_name(index_name.as_os_str().as_encoded_bytes())
-                        .map_err(gix::Error::from_error)?
-                        == name
-                {
-                    return Ok(Some(ResolvedBase::InPack(pack.entry(offset)?)));
-                }
-            }
-            Ok(None)
-        };
-        let mut data = Vec::new();
-        let decoded = pack.decode_entry(
-            pack.entry(offset)?,
-            &mut data,
-            &mut Default::default(),
-            &base,
-            &mut pack::cache::Never,
-        )?;
-        if crate::write::hash_object(id.kind(), decoded.kind, &data)? != id {
-            return Err(gix::error::corruption("packed object hash mismatch")
-                .corrupted_error()
-                .into());
-        }
-        Ok(Some((decoded.kind, data)))
-    }
-}
-
-fn pack_name(index: &[u8]) -> Result<Vec<u8>, Error> {
-    let stem = index
-        .strip_suffix(b".idx")
-        .ok_or_else(|| Error::InvalidPath(index.to_vec()))?;
-    rgit_kernel::path::validate_component(stem).map_err(|_| Error::InvalidPath(index.to_vec()))?;
-    Ok([stem, b".pack"].concat())
-}
-
-fn pack_bytes(directory: &Anchor, name: &[u8]) -> Result<(Vec<u8>, PathBuf), Error> {
-    let (mut file, _) = directory.open_read(name)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let label = directory
-        .display_path()
-        .join(gix::path::from_bstr(BStr::new(name))?);
-    Ok((bytes, label))
 }
 
 /// A file and its child can coexist in different conflict stages only.
-fn validate_index_paths(index: &gix::index::State) -> Result<(), Error> {
+fn validate_index_paths(entries: &[StoredEntry]) -> Result<(), Error> {
     let mut paths = BTreeMap::<&[u8], u8>::new();
-    for entry in index.entries() {
-        let path = entry.path(index);
-        validate_path(path)?;
-        if !matches!(entry.mode.bits(), 0o100644 | 0o100755 | 0o120000 | 0o160000) {
+    for entry in entries {
+        validate_path(&entry.path)?;
+        if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
             return Err(KernelError::InvalidIndexEntry.into());
         }
-        *paths.entry(path).or_default() |= 1 << entry.stage_raw();
+        *paths.entry(&entry.path).or_default() |= 1 << entry.stage;
     }
     for (path, stages) in &paths {
         for (offset, byte) in path.iter().enumerate() {
@@ -412,65 +442,59 @@ fn validate_index_paths(index: &gix::index::State) -> Result<(), Error> {
                 && let Some(parent) = paths.get(&path[..offset])
                 && (stages & parent != 0 || (stages | parent) & 1 != 0)
             {
-                return Err(gix::error::corruption(
+                return Err(store_corrupt(
                     "Index contains a file/directory conflict in one stage",
-                )
-                .corrupted_error()
-                .into());
+                ));
             }
         }
     }
     Ok(())
 }
 
-pub(crate) fn entries(index: &gix::index::State) -> Vec<IndexEntry> {
-    use gix::index::entry::Flags;
+pub(crate) fn entries(index: &IndexState) -> Vec<IndexEntry> {
     index
-        .entries()
+        .entries
         .iter()
         .map(|entry| IndexEntry {
-            path: entry.path(index).to_vec(),
-            mode: entry.mode.bits(),
+            path: entry.path.clone(),
+            mode: entry.mode,
             id: entry.id,
-            stage: entry.stage_raw(),
-            assume_unchanged: entry.flags.contains(Flags::ASSUME_VALID),
-            skip_worktree: entry.flags.contains(Flags::SKIP_WORKTREE),
-            intent_to_add: entry.flags.contains(Flags::INTENT_TO_ADD),
+            stage: entry.stage.into(),
+            assume_unchanged: entry.assume_valid,
+            skip_worktree: entry.skip_worktree,
+            intent_to_add: entry.intent_to_add,
         })
         .collect()
 }
 
-pub(crate) fn kernel_index_entries(
-    state: &gix::index::State,
-) -> Result<Vec<index::Entry<'_>>, Error> {
-    use gix::index::entry::Flags;
-    state
-        .entries()
-        .iter()
-        .map(|entry| {
-            let stat = entry.stat;
-            Ok(index::Entry {
-                stat: [
-                    stat.ctime.secs,
-                    stat.ctime.nsecs,
-                    stat.mtime.secs,
-                    stat.mtime.nsecs,
-                    stat.dev,
-                    stat.ino,
-                    entry.mode.bits(),
-                    stat.uid,
-                    stat.gid,
-                    stat.size,
-                ],
-                oid: kernel_oid(entry.id)?,
-                path: entry.path(state),
-                stage: entry.stage_raw() as u8,
-                assume_valid: entry.flags.contains(Flags::ASSUME_VALID),
-                skip_worktree: entry.flags.contains(Flags::SKIP_WORKTREE),
-                intent_to_add: entry.flags.contains(Flags::INTENT_TO_ADD),
-            })
-        })
-        .collect()
+pub(crate) fn store_corrupt(message: &'static str) -> Error {
+    Error::Other(Box::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message,
+    )))
+}
+
+pub(crate) fn object_link(data: &[u8], prefix: &[u8], hash: HashKind) -> Result<ObjectId, Error> {
+    object_link_line(
+        data.split(|&b| b == b'\n').next().unwrap_or_default(),
+        prefix,
+        hash,
+    )
+}
+
+pub(crate) fn object_link_line(
+    line: &[u8],
+    prefix: &[u8],
+    hash: HashKind,
+) -> Result<ObjectId, Error> {
+    let hex = line
+        .strip_prefix(prefix)
+        .ok_or_else(|| store_corrupt("Malformed object header"))?;
+    let id = ObjectId::from_hex(hex)?;
+    if id.kind() != hash {
+        return Err(KernelError::InvalidOid.into());
+    }
+    Ok(id)
 }
 
 pub(crate) fn validate_path(path: &[u8]) -> Result<(), Error> {
@@ -485,16 +509,34 @@ pub(crate) fn validate_path(path: &[u8]) -> Result<(), Error> {
     // capability check beyond the kernel's portable .git-alias policy.
     #[cfg(windows)]
     for component in path.split(|&byte| byte == b'/') {
-        gix::validate::path::component(
-            BStr::new(component),
-            None,
-            gix::validate::path::component::Options {
-                protect_windows: true,
-                protect_hfs: false,
-                protect_ntfs: false,
-            },
-        )
-        .map_err(|_| Error::InvalidPath(path.to_vec()))?;
+        let stem = component
+            .split(|&byte| byte == b'.')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii_end();
+        let device = [
+            b"CON".as_slice(),
+            b"PRN",
+            b"AUX",
+            b"NUL",
+            b"CONIN$",
+            b"CONOUT$",
+        ]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+            || stem.get(..3).is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT")
+            }) && matches!(
+                &stem[3..],
+                [b'1'..=b'9'] | b"\xc2\xb9" | b"\xc2\xb2" | b"\xc2\xb3"
+            );
+        if device
+            || component
+                .iter()
+                .any(|&byte| byte < 32 || b"<>\"|?*".contains(&byte))
+        {
+            return Err(Error::InvalidPath(path.to_vec()));
+        }
     }
     Ok(())
 }
@@ -529,32 +571,40 @@ fn valid_unix_component(component: &[u8]) -> bool {
     rgit_kernel::path::validate_component(&portable).is_ok()
 }
 
-fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeEntry<'_>>, Error> {
+pub(crate) fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeEntry<'_>>, Error> {
     match tree::decode(data, kind) {
         Ok(entries) => Ok(entries),
         #[cfg(unix)]
         Err(KernelError::InvalidPath) => {
+            let mut rest = data;
             let mut entries = Vec::new();
-            let mut names = std::collections::BTreeSet::new();
-            for entry in gix::objs::TreeRef::from_bytes(
-                data,
-                match kind {
-                    HashKind::Sha1 => gix::hash::Kind::Sha1,
-                    HashKind::Sha256 => gix::hash::Kind::Sha256,
-                },
-            )?
-            .entries
-            {
-                if entry.filename.contains(&b'/') || !valid_unix_component(entry.filename) {
-                    return Err(Error::InvalidPath(entry.filename.to_vec()));
+            let mut names = BTreeSet::new();
+            while !rest.is_empty() {
+                let space = rest
+                    .iter()
+                    .position(|&byte| byte == b' ')
+                    .ok_or(KernelError::InvalidTreeMode)?;
+                let raw_mode = std::str::from_utf8(take(&mut rest, space)?)
+                    .map_err(|_| KernelError::InvalidTreeMode)?;
+                let mode =
+                    u32::from_str_radix(raw_mode, 8).map_err(|_| KernelError::InvalidTreeMode)?;
+                take(&mut rest, 1)?;
+                let nul = rest
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .ok_or(KernelError::Truncated)?;
+                let name = take(&mut rest, nul)?;
+                if !valid_unix_component(name) {
+                    return Err(Error::InvalidPath(name.to_vec()));
                 }
-                let mode = tree_mode(u32::from(entry.mode.value()))?;
+                take(&mut rest, 1)?;
+                let oid = Oid::from_bytes(kind, take(&mut rest, kind.byte_len())?)?;
                 let entry = tree::TreeEntry {
-                    mode,
-                    name: entry.filename,
-                    oid: kernel_oid(entry.oid.to_owned())?,
+                    mode: tree_mode(mode)?,
+                    name,
+                    oid,
                 };
-                if !names.insert(entry.name)
+                if !names.insert(name)
                     || entries
                         .last()
                         .is_some_and(|previous| tree::compare(previous, &entry).is_ge())
@@ -571,37 +621,32 @@ fn decode_tree(data: &[u8], kind: HashKind) -> Result<Vec<tree::TreeEntry<'_>>, 
 
 pub(crate) fn encode_tree(
     entries: &[tree::TreeEntry<'_>],
-    hash: gix::hash::Kind,
+    hash: HashKind,
 ) -> Result<Vec<u8>, Error> {
-    match tree::encode(entries, kernel_hash(hash)?) {
+    match tree::encode(entries, hash) {
         Ok(bytes) => Ok(bytes),
         #[cfg(unix)]
         Err(KernelError::InvalidPath) => {
-            use gix::objs::{
-                WriteTo,
-                tree::{Entry, EntryKind},
-            };
-
-            let mut tree = gix::objs::Tree::empty();
-            for entry in entries {
-                if entry.name.contains(&b'/') || !valid_unix_component(entry.name) {
+            use std::io::Write;
+            let mut bytes = Vec::new();
+            let mut names = BTreeSet::new();
+            for (i, entry) in entries.iter().enumerate() {
+                if !valid_unix_component(entry.name) {
                     return Err(Error::InvalidPath(entry.name.to_vec()));
                 }
-                let mode = match entry.mode {
-                    tree::TreeMode::Tree => EntryKind::Tree,
-                    tree::TreeMode::File => EntryKind::Blob,
-                    tree::TreeMode::Executable => EntryKind::BlobExecutable,
-                    tree::TreeMode::Symlink => EntryKind::Link,
-                    tree::TreeMode::Gitlink => EntryKind::Commit,
-                };
-                tree.entries.push(Entry {
-                    mode: mode.into(),
-                    filename: entry.name.into(),
-                    oid: object_id(entry.oid),
-                });
+                if entry.oid.kind() != hash || entry.oid.as_bytes().iter().all(|&b| b == 0) {
+                    return Err(KernelError::InvalidOid.into());
+                }
+                if !names.insert(entry.name)
+                    || (i > 0 && tree::compare(&entries[i - 1], entry).is_ge())
+                {
+                    return Err(KernelError::InvalidTreeOrder.into());
+                }
+                write!(bytes, "{:o} ", tree_mode_bits(entry.mode))?;
+                bytes.extend_from_slice(entry.name);
+                bytes.push(0);
+                bytes.extend_from_slice(entry.oid.as_bytes());
             }
-            let mut bytes = Vec::new();
-            tree.write_to(&mut bytes)?;
             Ok(bytes)
         }
         Err(error) => Err(error.into()),
@@ -619,29 +664,30 @@ pub(crate) fn tree_mode(mode: u32) -> Result<tree::TreeMode, Error> {
     }
 }
 
-pub(crate) fn kernel_hash(hash: gix::hash::Kind) -> Result<HashKind, Error> {
+pub(crate) fn hash_bytes(hash: HashKind, data: &[u8]) -> Result<ObjectId, Error> {
+    hash_chunks(hash, &[data])
+}
+
+pub(crate) fn hash_chunks(hash: HashKind, chunks: &[&[u8]]) -> Result<ObjectId, Error> {
     match hash {
-        gix::hash::Kind::Sha1 => Ok(HashKind::Sha1),
-        gix::hash::Kind::Sha256 => Ok(HashKind::Sha256),
-        _ => Err(Error::UnsupportedCapability("object hash algorithm")),
+        HashKind::Sha1 => {
+            let mut hasher = sha1dc::Hasher::new();
+            for chunk in chunks {
+                hasher.update(chunk);
+            }
+            let digest = hasher
+                .finalize()
+                .map_err(|_| crate::store::Error::Collision)?;
+            Ok(ObjectId::Sha1(*digest.as_bytes()))
+        }
+        HashKind::Sha256 => {
+            let mut hasher = Sha256::new();
+            for chunk in chunks {
+                hasher.update(chunk);
+            }
+            Ok(ObjectId::Sha256(hasher.finalize().into()))
+        }
     }
-}
-
-pub(crate) fn kernel_oid(id: ObjectId) -> Result<Oid, Error> {
-    Ok(Oid::from_bytes(kernel_hash(id.kind())?, id.as_slice())?)
-}
-
-pub(crate) fn object_id(oid: Oid) -> ObjectId {
-    match oid {
-        Oid::Sha1(bytes) => ObjectId::Sha1(bytes),
-        Oid::Sha256(bytes) => ObjectId::Sha256(bytes),
-    }
-}
-
-pub(crate) fn hash_bytes(hash: gix::hash::Kind, data: &[u8]) -> Result<ObjectId, Error> {
-    let mut hasher = gix::hash::hasher(hash);
-    hasher.update(data);
-    Ok(hasher.try_finalize().map_err(gix::Error::from_error)?)
 }
 
 fn tree_mode_bits(mode: tree::TreeMode) -> u32 {

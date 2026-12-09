@@ -5,6 +5,7 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -230,7 +231,7 @@ def velocity(repo, head, end, profile):
     return commits, added, deleted
 
 
-def report(repo, loccount, list_skipped):
+def report(repo, loccount, list_skipped, output_format):
     root = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
     if repo != root:
         raise ValueError(f"use checkout root {root}")
@@ -253,6 +254,33 @@ def report(repo, loccount, list_skipped):
     commits, added, deleted = velocity(repo, head, end, profile)
     if head != git(repo, "rev-parse", "HEAD").decode().strip() or clean_index(repo, head) != index:
         raise ValueError("checkout changed during measurement")
+
+    if output_format == "json":
+        reasons = sorted(skipped.keys() | {"gitlink", "symlink", "lockfile"})
+        return {
+            "repository": repo.name,
+            "commit": head,
+            "commit_time": datetime.fromtimestamp(end, timezone.utc).isoformat(),
+            "profile": profile,
+            "tracked_entries": len(index),
+            "loccount_inputs": len(paths),
+            "buckets": {
+                label: {"files": counts[label], "sloc": sloc[label]} for label in BUCKETS
+            },
+            "total": {"files": counts.total(), "sloc": sloc.total()},
+            "skipped": {reason: len(skipped[reason]) for reason in reasons},
+            "skipped_paths": {
+                reason: [os.fsdecode(path) for path in sorted(skipped[reason])]
+                for reason in reasons if list_skipped or reason in {"gitlink", "lockfile"}
+            },
+            "diagnostics": len(diagnostics),
+            "velocity": [
+                {"days": days, "commits": commits[days],
+                 "product_added": added[days, PRODUCT], "product_deleted": deleted[days, PRODUCT],
+                 "tests_net": added[days, TESTS] - deleted[days, TESTS]}
+                for days in WINDOWS
+            ],
+        }
 
     print(f"## {repo.name}\n")
     print(f"{head} ({datetime.fromtimestamp(end, timezone.utc).isoformat()})")
@@ -320,6 +348,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", action="append", type=Path, metavar="CHECKOUT",
                         help="checkout root (repeatable, defaults to ~/github/{rgit,gitoxide,git})")
+    parser.add_argument("--rgit", type=Path, metavar="CHECKOUT",
+                        help="report on one rgit checkout without defaulting to other repositories")
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--list-skipped", action="store_true", help="print every skipped path")
     parser.add_argument("--self-test", action="store_true", help="run unit tests without Git or loccount")
     args = parser.parse_args()
@@ -327,31 +358,48 @@ def main():
         return 0 if unittest.main(argv=[sys.argv[0]], exit=False).result.wasSuccessful() else 1
 
     repos = []
-    for path in args.repo or DEFAULT_REPOS:
+    if args.rgit is not None and args.repo:
+        parser.error("--rgit and --repo are mutually exclusive")
+    inputs = [args.rgit] if args.rgit is not None else args.repo or DEFAULT_REPOS
+    for path in inputs:
         repo = path.expanduser().resolve()
         if not repo.is_dir():
             print(f"Skipping missing checkout {repo}", file=sys.stderr)
         elif repo not in repos:
             repos.append(repo)
     if not repos:
-        return 0
+        if args.format == "json":
+            print(json.dumps({"status": "skipped", "reason": "no checkout found"}))
+        return int(args.rgit is not None)
 
     loccount = str(LOC_BIN) if LOC_BIN.is_file() else "loccount"
     try:
         version = run(None, loccount, "-V").stdout.decode().strip()
         if version != "loccount 2.29":
             raise ValueError(f"expected loccount 2.29, found {version}")
+    except FileNotFoundError:
+        if args.format == "json":
+            print(json.dumps({"status": "skipped", "reason": "loccount 2.29 is unavailable"}))
+            return 0
+        print("loccount 2.29 is unavailable", file=sys.stderr)
+        return 1
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
         return 1
-    print(f"{version} (-k -i --no-duplicates --no-gitmodules)\n")
+    if args.format == "markdown":
+        print(f"{version} (-k -i --no-duplicates --no-gitmodules)\n")
+    reports = []
     failed = False
     for repo in repos:
         try:
-            report(repo, loccount, args.list_skipped)
+            result = report(repo, loccount, args.list_skipped, args.format)
+            if args.format == "json":
+                reports.append(result)
         except (OSError, ValueError) as error:
             print(f"{repo}: {error}", file=sys.stderr)
             failed = True
+    if args.format == "json" and not failed:
+        print(json.dumps({"status": "ok", "loccount": version, "reports": reports}, indent=2))
     return int(failed)
 
 

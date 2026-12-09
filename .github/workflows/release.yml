@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    name: Release policy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check-policy.py
+
+  build:
+    name: Package (${{ matrix.target }})
+    needs: policy
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run native conformance
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Build and smoke-test the release binary
+        shell: bash
+        run: |
+          rustup target add "$TARGET"
+          cargo build --release --locked -p rgit-cli --target "$TARGET"
+          executable="target/$TARGET/release/rgit"
+          if [[ "$RUNNER_OS" == Windows ]]; then executable+=".exe"; fi
+          "$executable" --version
+      - name: Archive the binary
+        shell: bash
+        run: |
+          name="rgit-$TARGET"
+          mkdir -p "package/$name" dist
+          cp README.md "package/$name/"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "target/$TARGET/release/rgit.exe" "package/$name/"
+            python -m zipfile -c "dist/$name.zip" "package/$name"
+          else
+            cp "target/$TARGET/release/rgit" "package/$name/"
+            tar -czf "dist/$name.tar.gz" -C package "$name"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  verification:
+    name: Build and inspect Anneal verification bundle
+    needs: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install pinned Anneal release
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          cargo +1.100.1 install --locked --version '=0.2.0-alpha.16' cargo-anneal
+          cargo +1.100.1 anneal setup --clear-old
+      - name: Verify shipped kernel and inspect retained artifacts
+        run: |
+          mkdir -p target/verification
+          cargo anneal verify --request formal/anneal/request.json \
+            --receipt-out target/verification/kernel.json \
+            --artifacts target/verification/artifacts
+          cargo anneal inspect target/verification/kernel.json \
+            --allow-anneal-unstable=mir_ast,mir_semantics,refinement \
+            --unknown-fields deny --verify-artifacts target/verification/artifacts
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          receipt = json.loads(Path("target/verification/kernel.json").read_text())
+          if (receipt.get("schema_version") != 3
+              or receipt.get("status") != "selected_unit_verified"
+              or receipt.get("taint_reasons")):
+              raise SystemExit("Expected an untainted selected-unit Receipt Schema v3")
+          PY
+          git rev-parse HEAD > target/verification/source-commit.txt
+          cp formal/anneal/{request.json,Specs.lean,Proof.lean,README.md} target/verification/
+          mkdir -p dist
+          tar -czf dist/rgit-verification-v3.tar.gz -C target verification
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-verification
+          path: dist/rgit-verification-v3.tar.gz
+          if-no-files-found: error
+
+  assemble:
+    name: Assemble archives, checksums, and dependency inventory
+    needs: [build, verification]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - name: Inventory locked packages and their declared licenses
+        run: |
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/rgit-metadata.json"
+          cp Cargo.lock dist/Cargo.lock
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import tomllib
+
+          dist = Path("dist")
+          metadata = json.loads((Path(os.environ["RUNNER_TEMP"]) / "rgit-metadata.json").read_text())
+          locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          by_lock_key = {(p["name"], p["version"], p["source"]): p
+                         for p in metadata["packages"]}
+          packages = []
+          for entry in locked:
+              package = by_lock_key[(entry["name"], entry["version"], entry.get("source"))]
+              packages.append({
+                  **entry,
+                  "license": package["license"],
+                  "license_file": package["license_file"],
+                  "repository": package["repository"],
+              })
+          inventory = {
+              "commit": os.environ["GITHUB_SHA"],
+              "scope": "Workspace lockfile, including platform and development dependencies",
+              "packages": packages,
+          }
+          (dist / "rgit-sbom.json").write_text(json.dumps(inventory, indent=2) + "\n")
+          rows = ["Package\tVersion\tDeclared license\tLicense file"]
+          for package in packages:
+              rows.append("\t".join((
+                  package["name"], package["version"],
+                  package["license"] or "unspecified", package["license_file"] or "",
+              )))
+          (dist / "LICENSES.tsv").write_text("\n".join(rows) + "\n")
+          PY
+          (cd dist && sha256sum -- *.tar.gz *.zip Cargo.lock LICENSES.tsv rgit-sbom.json > SHA256SUMS.txt)
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rgit-release
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish tagged release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: assemble
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rgit-release
+          path: dist
+      - name: Publish GitHub release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes dist/*

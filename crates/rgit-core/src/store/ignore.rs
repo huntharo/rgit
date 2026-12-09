@@ -1,4 +1,6 @@
 //! Anchored worktree ignore checks, with parent exclusion (gitignore).
+use std::borrow::Cow;
+
 use super::{
     Error, METADATA_LIMIT, Repository,
     glob::{self, Pattern},
@@ -27,39 +29,69 @@ impl Repository {
         {
             return Err(Error::Unsupported("core.excludesFile"));
         }
-        let mut sources = Vec::new();
-        let mut byte_budget = METADATA_LIMIT;
-        if let Some(exclude) = read_optional(self.shared(), b"info/exclude", byte_budget)? {
-            byte_budget -= exclude.len();
-            sources.push((0, exclude));
-        }
-        let mut start = 0usize;
-        let mut budget = glob::budget();
-        let fold = self.settings().ignore_case;
-        for end in glob::parents(path).chain(std::iter::once(path.len())) {
-            let parent = &path[..start.saturating_sub(1)];
-            let name = glob::metadata_path(parent, b".gitignore");
-            if let Some(bytes) = read_optional(worktree, &name, byte_budget)? {
-                byte_budget -= bytes.len();
-                sources.push((start, bytes));
-            }
-            let is_dir = end != path.len() || is_directory;
-            let mut ignored = false;
-            for (base, rules) in sources.iter().rev() {
-                if let Some(decision) =
-                    matching(rules, &path[*base..end], is_dir, fold, &mut budget)?
-                {
-                    ignored = decision;
-                    break;
-                }
-            }
-            if ignored {
-                return Ok(true);
-            }
-            start = end + 1;
-        }
-        Ok(false)
+        let exclude = read_optional(self.shared(), b"info/exclude", METADATA_LIMIT)?;
+        let mut byte_budget = METADATA_LIMIT - exclude.as_ref().map_or(0, Vec::len);
+        evaluate(
+            path,
+            is_directory,
+            self.settings().ignore_case,
+            exclude.map(Cow::Owned),
+            |name| {
+                let bytes = read_optional(worktree, name, byte_budget)?;
+                byte_budget -= bytes.as_ref().map_or(0, Vec::len);
+                Ok(bytes.map(Cow::Owned))
+            },
+        )
     }
+}
+
+pub(crate) fn from_snapshot<'a>(
+    path: &[u8],
+    is_directory: bool,
+    fold: bool,
+    exclude: Option<&'a [u8]>,
+    mut get: impl FnMut(&[u8]) -> Option<&'a [u8]>,
+) -> Result<bool, Error> {
+    evaluate(
+        path,
+        is_directory,
+        fold,
+        exclude.map(Cow::Borrowed),
+        |name| Ok(get(name).map(Cow::Borrowed)),
+    )
+}
+
+fn evaluate<'a>(
+    path: &[u8],
+    is_directory: bool,
+    fold: bool,
+    exclude: Option<Cow<'a, [u8]>>,
+    mut read: impl FnMut(&[u8]) -> Result<Option<Cow<'a, [u8]>>, Error>,
+) -> Result<bool, Error> {
+    let mut sources = Vec::new();
+    if let Some(exclude) = exclude {
+        sources.push((0, exclude));
+    }
+    let mut start = 0usize;
+    let mut budget = glob::budget();
+    for end in glob::parents(path).chain(std::iter::once(path.len())) {
+        let parent = &path[..start.saturating_sub(1)];
+        let name = glob::metadata_path(parent, b".gitignore");
+        if let Some(bytes) = read(&name)? {
+            sources.push((start, bytes));
+        }
+        let is_dir = end != path.len() || is_directory;
+        for (base, rules) in sources.iter().rev() {
+            if let Some(ignored) = matching(rules, &path[*base..end], is_dir, fold, &mut budget)? {
+                if ignored {
+                    return Ok(true);
+                }
+                break;
+            }
+        }
+        start = end + 1;
+    }
+    Ok(false)
 }
 
 fn matching(

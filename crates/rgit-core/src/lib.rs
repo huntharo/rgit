@@ -2,11 +2,153 @@
 //! hook, filter or helper. Mutating operations live in [`write`] and refuse
 //! unsupported repository capabilities before changing any state.
 
-use std::path::Path;
+use std::{fmt, path::Path};
 
-pub use gix::ObjectId;
-pub use gix::bstr::BStr;
-pub use gix::object::Kind as ObjectKind;
+use rgit_kernel::oid::{self, HashKind, Oid, hex_byte};
+
+pub use bstr::BStr;
+
+/// A full SHA-1 or SHA-256 object name.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ObjectId {
+    Sha1([u8; 20]),
+    Sha256([u8; 32]),
+}
+
+impl ObjectId {
+    pub fn from_hex(hex: &[u8]) -> Result<Self, Error> {
+        // Git accepts uppercase hex input as well as its canonical lowercase output.
+        if hex.len() != 40 && hex.len() != 64 {
+            return Err(rgit_kernel::KernelError::InvalidOid.into());
+        }
+        let mut lower = [0; 64];
+        lower[..hex.len()].copy_from_slice(hex);
+        lower[..hex.len()].make_ascii_lowercase();
+        Ok(Oid::from_hex(&lower[..hex.len()])?.into())
+    }
+
+    pub const fn kind(self) -> HashKind {
+        self.oid().kind()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Sha1(bytes) => bytes,
+            Self::Sha256(bytes) => bytes,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+
+    pub fn to_hex(&self) -> impl fmt::Display + '_ {
+        self
+    }
+
+    pub const fn null(kind: HashKind) -> Self {
+        match kind {
+            HashKind::Sha1 => Self::Sha1([0; 20]),
+            HashKind::Sha256 => Self::Sha256([0; 32]),
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        *self == Self::null(self.kind())
+    }
+
+    pub fn empty_tree(kind: HashKind) -> Self {
+        // Digest of the canonical empty tree object, b"tree 0\0".
+        match kind {
+            HashKind::Sha1 => Self::Sha1([
+                0x4b, 0x82, 0x5d, 0xc6, 0x42, 0xcb, 0x6e, 0xb9, 0xa0, 0x60, 0xe5, 0x4b, 0xf8, 0xd6,
+                0x92, 0x88, 0xfb, 0xee, 0x49, 0x04,
+            ]),
+            HashKind::Sha256 => Self::Sha256([
+                0x6e, 0xf1, 0x9b, 0x41, 0x22, 0x5c, 0x53, 0x69, 0xf1, 0xc1, 0x04, 0xd4, 0x5d, 0x8d,
+                0x85, 0xef, 0xa9, 0xb0, 0x57, 0xb5, 0x3b, 0x14, 0xb4, 0xb9, 0xb9, 0x39, 0xdd, 0x74,
+                0xde, 0xcc, 0x53, 0x21,
+            ]),
+        }
+    }
+
+    pub fn is_empty_tree(&self) -> bool {
+        *self == Self::empty_tree(self.kind())
+    }
+
+    pub(crate) const fn oid(self) -> Oid {
+        match self {
+            Self::Sha1(bytes) => Oid::Sha1(bytes),
+            Self::Sha256(bytes) => Oid::Sha256(bytes),
+        }
+    }
+}
+
+impl From<Oid> for ObjectId {
+    fn from(oid: Oid) -> Self {
+        match oid {
+            Oid::Sha1(bytes) => Self::Sha1(bytes),
+            Oid::Sha256(bytes) => Self::Sha256(bytes),
+        }
+    }
+}
+
+impl fmt::Display for ObjectId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut hex = [0; 64];
+        let bytes = self.as_slice();
+        for (pair, &byte) in hex.chunks_exact_mut(2).zip(bytes) {
+            pair.copy_from_slice(&hex_byte(byte));
+        }
+        f.write_str(std::str::from_utf8(&hex[..bytes.len() * 2]).map_err(|_| fmt::Error)?)
+    }
+}
+
+/// The four native Git object types.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ObjectKind {
+    Tree,
+    Blob,
+    Commit,
+    Tag,
+}
+
+impl ObjectKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::Blob => "blob",
+            Self::Commit => "commit",
+            Self::Tag => "tag",
+        }
+    }
+
+    pub(crate) const fn kernel(self) -> oid::ObjectKind {
+        match self {
+            Self::Tree => oid::ObjectKind::Tree,
+            Self::Blob => oid::ObjectKind::Blob,
+            Self::Commit => oid::ObjectKind::Commit,
+            Self::Tag => oid::ObjectKind::Tag,
+        }
+    }
+}
+
+impl From<oid::ObjectKind> for ObjectKind {
+    fn from(kind: oid::ObjectKind) -> Self {
+        match kind {
+            oid::ObjectKind::Tree => Self::Tree,
+            oid::ObjectKind::Blob => Self::Blob,
+            oid::ObjectKind::Commit => Self::Commit,
+            oid::ObjectKind::Tag => Self::Tag,
+        }
+    }
+}
+
+impl fmt::Display for ObjectKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 mod diff;
 pub use diff::DiffEntry;
@@ -22,11 +164,11 @@ pub mod reftable;
 pub mod store;
 pub mod write;
 
-/// Operation errors retain the underlying Gitoxide error as their source.
+/// Operation errors retain their underlying causes.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    Git(gix::Error),
+    Store(Box<store::Error>),
     Kernel(rgit_kernel::KernelError),
     UnexpectedKind {
         expected: ObjectKind,
@@ -61,7 +203,7 @@ pub enum Error {
     /// The index contains conflict stages, so no tree can be written.
     UnmergedIndex,
     NothingToCommit,
-    /// A failure from a Gitoxide sub-crate or another typed source.
+    /// A failure with another typed source.
     Other(Box<dyn std::error::Error + Send + Sync + 'static>),
     /// A test-only failpoint injected this error (feature `failpoints`).
     Injected(&'static str),
@@ -70,7 +212,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Git(error) => write!(f, "{error}"),
+            Self::Store(error) => write!(f, "{error}"),
             Self::Kernel(error) => write!(f, "invalid repository data or operation: {error:?}"),
             Self::UnexpectedKind { expected, actual } => {
                 write!(f, "expected {expected}, found {actual}")
@@ -130,7 +272,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Git(error) => Some(error),
+            Self::Store(error) => Some(error.as_ref()),
             Self::Io(error) => Some(error),
             Self::Other(error) => Some(error.as_ref()),
             _ => None,
@@ -144,9 +286,23 @@ impl From<std::io::Error> for Error {
     }
 }
 
-impl From<gix::Error> for Error {
-    fn from(error: gix::Error) -> Self {
-        Self::Git(error)
+impl From<store::Error> for Error {
+    fn from(error: store::Error) -> Self {
+        match error {
+            store::Error::Filesystem(error) => error,
+            store::Error::Io(error) => Self::Io(error),
+            store::Error::Kernel(error) => Self::Kernel(error),
+            store::Error::MissingObject(id) => Self::MissingObject(id.into()),
+            store::Error::UnexpectedKind { expected, actual } => Self::UnexpectedKind {
+                expected: expected.into(),
+                actual: actual.into(),
+            },
+            store::Error::UnsupportedFormat(version) => Self::UnsupportedFormat(version),
+            store::Error::UnsupportedExtension(name) => {
+                Self::UnsupportedExtension(String::from_utf8_lossy(&name).into_owned())
+            }
+            _ => Self::Store(Box::new(error)),
+        }
     }
 }
 
@@ -161,7 +317,7 @@ impl From<rgit_kernel::KernelError> for Error {
 /// Global configuration, includes and repository-selection environment variables
 /// are deliberately outside the initial compatibility contract.
 pub struct Repository {
-    inner: gix::Repository,
+    inner: store::Repository,
 }
 
 /// An object's uncompressed type and byte length.
@@ -181,15 +337,9 @@ pub struct Reference {
 impl Repository {
     /// Discover a repository at `directory` or an ancestor without changing cwd.
     pub fn discover(directory: impl AsRef<Path>) -> Result<Self, Error> {
-        let inner = gix::discover_opts(
-            directory,
-            Default::default(),
-            gix::open::Options::isolated()
-                .bail_if_untrusted(true)
-                .strict_config(true),
-        )?;
-        validate_format(&inner)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: store::Repository::discover(directory)?,
+        })
     }
 
     pub fn git_dir(&self) -> &Path {
@@ -197,117 +347,119 @@ impl Repository {
     }
 
     pub fn work_dir(&self) -> Option<&Path> {
-        self.inner.workdir()
+        self.inner.work_dir()
+    }
+
+    pub(crate) fn object_hash(&self) -> HashKind {
+        self.inner.format().hash
+    }
+
+    fn config_entry(&self, key: &str) -> Option<(&store::config::Config, &store::config::Entry)> {
+        let (section, name) = key.split_once('.')?;
+        self.inner
+            .worktree_config()
+            .into_iter()
+            .chain(std::iter::once(self.inner.config()))
+            .find_map(|config| {
+                Some((
+                    config,
+                    config.get(section.as_bytes(), None, name.as_bytes())?,
+                ))
+            })
+    }
+
+    pub(crate) fn config_value(&self, key: &str) -> Option<&[u8]> {
+        self.config_entry(key)
+            .map(|(_, entry)| entry.value.as_deref().unwrap_or_default())
     }
 
     /// A repository-local configuration value as raw bytes, if set.
     pub fn config_bytes(&self, key: &str) -> Option<Vec<u8>> {
-        self.inner
-            .config_snapshot()
-            .string(key)
-            .map(|value| value.to_vec())
+        self.config_value(key).map(<[u8]>::to_vec)
+    }
+
+    pub(crate) fn config_bool(&self, key: &str) -> Result<Option<bool>, Error> {
+        self.config_entry(key).map_or(Ok(None), |(config, entry)| {
+            Ok(config.boolean(&entry.section, &entry.name)?)
+        })
     }
 
     pub fn is_bare(&self) -> bool {
-        self.inner.is_bare()
+        self.inner.settings().bare
     }
 
     pub fn resolve(&self, revision: &BStr) -> Result<ObjectId, Error> {
-        Ok(self.inner.rev_parse_single(revision)?.detach())
+        let bytes: &[u8] = revision.as_ref();
+        let (base, path) = bytes
+            .iter()
+            .position(|&byte| byte == b':')
+            .map_or((bytes, None), |offset| {
+                (&bytes[..offset], Some(&bytes[offset + 1..]))
+            });
+        let oid = self.inner.resolve(base)?;
+        let Some(path) = path else {
+            return Ok(oid.into());
+        };
+        let db = self.inner.object_database()?;
+        let (mut oid, mut directory) = db.peel(oid, oid::ObjectKind::Tree)?;
+        if path.is_empty() {
+            return Ok(oid.into());
+        }
+        inspection::validate_path(path)?;
+        let mut parts = path.split(|&byte| byte == b'/').peekable();
+        while let Some(component) = parts.next() {
+            let entry = inspection::decode_tree(&directory.data, self.object_hash())?
+                .into_iter()
+                .find(|entry| entry.name == component)
+                .ok_or_else(|| inspection::store_corrupt("Path is absent from the tree"))?;
+            oid = entry.oid;
+            if parts.peek().is_none() {
+                break;
+            }
+            if entry.mode != rgit_kernel::tree::TreeMode::Tree {
+                return Err(inspection::store_corrupt("Path component is not a tree"));
+            }
+            directory = db.read(oid)?;
+            if directory.kind != oid::ObjectKind::Tree {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual: directory.kind.into(),
+                });
+            }
+        }
+        Ok(oid.into())
     }
 
     pub fn object_info(&self, revision: &BStr) -> Result<ObjectInfo, Error> {
         let id = self.resolve(revision)?;
-        let header = self.inner.find_header(id)?;
+        let (kind, data) =
+            inspection::InspectionObjects::new(self, &self.common_anchor()?)?.read(id)?;
         Ok(ObjectInfo {
-            kind: header.kind(),
-            size: header.size(),
+            kind,
+            size: data.len() as u64,
         })
     }
 
     /// Read raw object data, peeling only when needed to obtain `kind`.
     pub fn object_data(&self, revision: &BStr, kind: ObjectKind) -> Result<Vec<u8>, Error> {
-        let mut id = self.resolve(revision)?;
-        // Decode fallibly instead of using helpers that assume valid commits/tags.
-        // Limit traversal even for corrupt or adversarial object relationships.
-        for _ in 0..64 {
-            let mut object = self.inner.find_object(id)?;
-            if object.kind == kind {
-                return Ok(std::mem::take(&mut object.data));
-            }
-            id = match object.kind {
-                ObjectKind::Commit => object.try_to_commit_ref()?.tree(),
-                ObjectKind::Tag => object.try_to_tag_ref()?.target(),
-                actual => {
-                    return Err(Error::UnexpectedKind {
-                        expected: kind,
-                        actual,
-                    });
-                }
-            };
-        }
-        Err(Error::PeelLimit)
+        let id = self.resolve(revision)?;
+        let (_, object) = self
+            .inner
+            .object_database()?
+            .peel(id.oid(), kind.kernel())?;
+        Ok(object.data)
     }
 
     /// Collect before returning so an iterator error never becomes partial success.
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
-        let platform = self.inner.references()?;
-        let mut result = Vec::new();
-        for reference in platform.all()? {
-            let mut reference = reference?;
-            let name = reference.name().as_bstr().to_vec();
-            let id = reference.follow_to_object()?.detach();
-            // Like `git show-ref`, reject references to absent objects.
-            self.inner.find_header(id)?;
-            result.push(Reference { name, id });
-        }
-        result.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(result)
+        Ok(self
+            .inner
+            .references()?
+            .into_iter()
+            .map(|reference| Reference {
+                name: reference.name,
+                id: reference.oid.into(),
+            })
+            .collect())
     }
-}
-
-fn validate_format(repo: &gix::Repository) -> Result<(), Error> {
-    let snapshot = repo.config_snapshot();
-    let config = snapshot.plumbing();
-    let version = config.integer("core.repositoryformatversion")?.unwrap_or(0);
-    if ![0, 1].contains(&version) {
-        return Err(Error::UnsupportedFormat(version));
-    }
-    for section in config.sections_by_name("extensions").into_iter().flatten() {
-        for name in section.value_names() {
-            let name = name.to_string().to_ascii_lowercase();
-            let historical = ["noop", "preciousobjects", "partialclone", "worktreeconfig"]
-                .contains(&name.as_str());
-            if version == 0 {
-                // Git ignores unknown v0 extensions but rejects known v1-only ones.
-                if [
-                    "objectformat",
-                    "compatobjectformat",
-                    "refstorage",
-                    "relativeworktrees",
-                ]
-                .contains(&name.as_str())
-                {
-                    return Err(Error::UnsupportedExtension(name));
-                }
-                continue;
-            }
-            if name == "refstorage"
-                && section.header().subsection_name().is_none()
-                && config
-                    .string("extensions.refstorage")
-                    .is_some_and(|value| *value == *BStr::new(b"files"))
-            {
-                continue;
-            }
-            if section.header().subsection_name().is_some()
-                || !(historical || ["objectformat", "relativeworktrees"].contains(&name.as_str()))
-            {
-                // No reftable, compatibility object map, or private backend until
-                // it has an explicit implementation and conformance contract.
-                return Err(Error::UnsupportedExtension(name));
-            }
-        }
-    }
-    Ok(())
 }

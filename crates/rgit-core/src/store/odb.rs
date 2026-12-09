@@ -39,7 +39,7 @@ pub struct ObjectDatabase {
 }
 
 impl ObjectDatabase {
-    fn open(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
+    pub(crate) fn open(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
         let objects = shared.sub(b"objects")?;
         if objects.lstat(b"info/alternates")?.is_some() {
             return Err(Error::Unsupported("object alternates"));
@@ -65,27 +65,33 @@ impl ObjectDatabase {
     }
 }
 
-pub(super) struct ReadSession<'a> {
-    db: &'a ObjectDatabase,
-    catalog: Option<Catalog>,
+pub(crate) struct ReadSession<D> {
+    db: D,
+    catalog: Option<Option<Catalog>>,
 }
 
-impl<'a> ReadSession<'a> {
-    pub(super) fn new(db: &'a ObjectDatabase) -> Self {
+impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
+    pub(crate) fn new(db: D) -> Self {
         Self { db, catalog: None }
     }
 
-    pub(super) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
-        if oid.kind() != self.db.kind {
+    pub(crate) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
+        let db = self.db.borrow();
+        if oid.kind() != db.kind {
             return Err(Error::Malformed("object ID for this repository"));
         }
-        if let Some(object) = loose::read(&self.db.objects, oid)? {
+        if let Some(object) = loose::read(&db.objects, oid)? {
             return Ok(object);
         }
+        self.read_packed(oid)
+    }
+
+    pub(crate) fn read_packed(&mut self, oid: Oid) -> Result<Object, Error> {
+        let db = self.db.borrow();
         if self.catalog.is_none() {
-            self.catalog = Catalog::open(&self.db.objects, self.db.kind)?;
+            self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
         }
-        let Some(catalog) = &mut self.catalog else {
+        let Some(Some(catalog)) = &mut self.catalog else {
             return Err(Error::MissingObject(oid));
         };
         let (mut slot, mut entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
@@ -118,7 +124,7 @@ impl<'a> ReadSession<'a> {
                     // lookup pack-local first even if MIDX chose a duplicate.
                     if let Some(base_entry) = catalog.index(slot)?.find(base)? {
                         entry = base_entry;
-                    } else if let Some(object) = loose::read(&self.db.objects, base)? {
+                    } else if let Some(object) = loose::read(&db.objects, base)? {
                         break object;
                     } else {
                         (slot, entry) = catalog.lookup(base)?.ok_or(Error::MissingObject(base))?;
@@ -131,6 +137,49 @@ impl<'a> ReadSession<'a> {
             loose::verify(id, &object)?;
         }
         Ok(object)
+    }
+
+    pub(super) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
+        let db = self.db.borrow();
+        let width = db.kind.byte_len();
+        let mut full = [b'0'; 64];
+        full[..hex.len()].copy_from_slice(hex);
+        let lower = Oid::from_hex(&full[..width * 2])?;
+        let prefix = &lower.as_bytes()[..hex.len().div_ceil(2)];
+        let mut result = None;
+        let mut record = |oid| {
+            if result.is_some_and(|previous| previous != oid) {
+                return Err(Error::Malformed("ambiguous abbreviated object ID"));
+            }
+            result = Some(oid);
+            Ok(())
+        };
+        let fanout = &hex[..2];
+        if db.objects.lstat(fanout)?.is_some() {
+            for (name, kind) in db.objects.read_dir(fanout)? {
+                if name.len() != width * 2 - 2 || !name.starts_with(&hex[2..]) {
+                    continue;
+                }
+                let spelling = [fanout, &name].concat();
+                if let Ok(oid) = Oid::from_hex(&spelling) {
+                    if !matches!(kind, Kind::File { .. }) {
+                        return Err(Error::Malformed("non-regular loose object"));
+                    }
+                    record(oid)?;
+                }
+            }
+        }
+        if self.catalog.is_none() {
+            self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
+        }
+        if let Some(Some(catalog)) = &mut self.catalog {
+            for slot in 0..catalog.slots.len() {
+                for oid in catalog.index(slot)?.with_prefix(prefix, hex.len()) {
+                    record(oid?)?;
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub(super) fn peel(
@@ -163,14 +212,14 @@ impl<'a> ReadSession<'a> {
                     let id = first
                         .strip_prefix(b"tree ")
                         .ok_or(Error::Malformed("commit tree header"))?;
-                    oid = oid_from_hex(self.db.kind, id)?;
+                    oid = oid_from_hex(self.db.borrow().kind, id)?;
                     declared = Some(ObjectKind::Tree);
                 }
                 (ObjectKind::Tag, _) => {
                     let id = first
                         .strip_prefix(b"object ")
                         .ok_or(Error::Malformed("tag target header"))?;
-                    oid = oid_from_hex(self.db.kind, id)?;
+                    oid = oid_from_hex(self.db.borrow().kind, id)?;
                     let kind = match lines.next() {
                         Some(b"type commit") => ObjectKind::Commit,
                         Some(b"type tree") => ObjectKind::Tree,
@@ -193,6 +242,12 @@ impl<'a> ReadSession<'a> {
         }
         Err(Error::Limit("object peeling depth"))
     }
+}
+
+pub(super) fn matches_prefix(bytes: &[u8], prefix: &[u8], digits: usize) -> bool {
+    let whole = digits / 2;
+    bytes.starts_with(&prefix[..whole])
+        && (digits.is_multiple_of(2) || bytes[whole] & 0xf0 == prefix[whole] & 0xf0)
 }
 
 struct Slot {

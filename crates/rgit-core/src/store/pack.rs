@@ -214,6 +214,29 @@ impl Index {
         .transpose()
     }
 
+    pub(super) fn with_prefix(
+        &self,
+        prefix: &[u8],
+        digits: usize,
+    ) -> impl Iterator<Item = Result<Oid, Error>> {
+        let width = self.kind.byte_len();
+        let oids = &self.raw[self.oids.clone()];
+        let mut low = 0;
+        let mut high = self.offsets.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if &oids[mid * width..][..prefix.len()] < prefix {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        oids[low * width..]
+            .chunks_exact(width)
+            .take_while(move |bytes| super::odb::matches_prefix(bytes, prefix, digits))
+            .map(move |bytes| Ok(Oid::from_bytes(self.kind, bytes)?))
+    }
+
     pub(super) fn at(&self, offset: u64) -> Result<Entry, Error> {
         let order = self
             .by_offset

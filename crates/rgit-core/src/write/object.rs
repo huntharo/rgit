@@ -10,25 +10,18 @@
 //! index or reference names it. An entry already present under the object's
 //! name counts as the object only after its content is inflated and hashed.
 //!
-//! Reads on write paths: a loose object is opened only through the objects
-//! anchor (no-follow, non-blocking, regular files only), so a loose file
-//! swapped for a FIFO or symlink is refused rather than waited on or
-//! followed. Packed objects are still read by Gitoxide, by path, after
-//! [`check_object_store`] verified through the anchor that every pack,
-//! index, reverse index, mtimes and multi-pack-index entry is a regular
-//! file; a swap after that check is not covered. For alternates, only the
-//! `objects/info/alternates` file itself is kind-checked: the object
-//! directories it names are read by Gitoxide by path with no check, so
-//! alternate object stores are not covered by descriptor-root identity.
+//! Loose and packed reads use the native anchored object store. Alternate
+//! object directories are refused.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rgit_kernel::oid::{self, ObjectHeader};
+use rgit_kernel::oid::{self, HashKind, ObjectHeader};
+use zlib_rs::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
 
 use crate::fsx::{Anchor, Kind, Root};
-use crate::inspection::kernel_oid;
+use crate::inspection::{hash_chunks, store_corrupt};
 use crate::{Error, ObjectId, ObjectKind, Repository};
 
 impl Repository {
@@ -60,14 +53,14 @@ impl Repository {
         kind: ObjectKind,
         data: &[u8],
     ) -> Result<ObjectId, Error> {
-        let id = hash_object(self.inner.object_hash(), kind, data)?;
+        let id = hash_object(self.object_hash(), kind, data)?;
         let objects = common.sub(b"objects")?;
         let (fanout, name) = loose_names(&id)?;
         if existing_loose(&objects, &id)? {
             return Ok(id);
         }
-        if !id.is_empty_tree() && self.inner.has_object(id) {
-            // Packed (or alternate) objects are already durable.
+        if !id.is_empty_tree() && self.object_is_present_at(common, id)? {
+            // Packed objects are already durable.
             return Ok(id);
         }
         super::failpoint("object.before-fanout")?;
@@ -92,6 +85,26 @@ impl Repository {
         Ok(id)
     }
 
+    pub(crate) fn object_is_present_at(
+        &self,
+        common: &Anchor,
+        id: ObjectId,
+    ) -> Result<bool, Error> {
+        match self.read_object_at(common, id) {
+            Ok(_) => Ok(true),
+            Err(Error::MissingObject(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read_object_at(
+        &self,
+        common: &Anchor,
+        id: ObjectId,
+    ) -> Result<crate::store::odb::Object, Error> {
+        Ok(crate::store::odb::ObjectDatabase::open(common, self.object_hash())?.read(id.oid())?)
+    }
+
     /// Anchor on the common Git directory (objects, shared refs, info/).
     pub(crate) fn common_anchor(&self) -> Result<Anchor, Error> {
         Anchor::open(self.inner.common_dir(), Root::CommonDir)
@@ -106,45 +119,29 @@ impl Repository {
     pub(crate) fn worktree_anchor(&self) -> Result<Anchor, Error> {
         let root = self
             .inner
-            .workdir()
+            .work_dir()
             .ok_or(Error::UnsupportedCapability("worktree required"))?;
         Anchor::open(root, Root::Worktree)
     }
 }
 
 fn object_header(kind: ObjectKind, size: usize) -> ObjectHeader {
-    let kind = match kind {
-        ObjectKind::Blob => oid::ObjectKind::Blob,
-        ObjectKind::Tree => oid::ObjectKind::Tree,
-        ObjectKind::Commit => oid::ObjectKind::Commit,
-        ObjectKind::Tag => oid::ObjectKind::Tag,
-    };
-    ObjectHeader { kind, size }
-}
-
-fn object_kind(kind: oid::ObjectKind) -> ObjectKind {
-    match kind {
-        oid::ObjectKind::Blob => ObjectKind::Blob,
-        oid::ObjectKind::Tree => ObjectKind::Tree,
-        oid::ObjectKind::Commit => ObjectKind::Commit,
-        oid::ObjectKind::Tag => ObjectKind::Tag,
+    ObjectHeader {
+        kind: kind.kernel(),
+        size,
     }
 }
 
 pub(crate) fn hash_object(
-    hash: gix::hash::Kind,
+    hash: HashKind,
     kind: ObjectKind,
     data: &[u8],
 ) -> Result<ObjectId, Error> {
-    let mut hasher = gix::hash::hasher(hash);
-    hasher.update(&object_header(kind, data.len()).encode()?);
-    hasher.update(data);
-    Ok(hasher.try_finalize().map_err(gix::Error::from_error)?)
+    hash_chunks(hash, &[&object_header(kind, data.len()).encode()?, data])
 }
-
 /// `(xx, rest)` of a loose object's name.
 fn loose_names(id: &ObjectId) -> Result<(Vec<u8>, Vec<u8>), Error> {
-    let hex = kernel_oid(*id)?.to_hex()?;
+    let hex = id.oid().to_hex()?;
     Ok((hex[..2].to_vec(), hex[2..].to_vec()))
 }
 
@@ -201,10 +198,6 @@ fn sync_read_only(file: &File) -> Result<(), Error> {
     Ok(())
 }
 
-/// Largest loose object a write path reads fully into memory (commits,
-/// trees); larger objects are refused rather than buffered.
-const LOOSE_READ_LIMIT: u64 = 64 * 1024 * 1024;
-
 /// Open the loose copy of `id` below `objects`, or `None` if there is none
 /// (it may be packed). The entry must be a regular file, both on the no-follow
 /// `lstat` and on the opened (non-blocking) handle.
@@ -231,13 +224,53 @@ fn open_loose(objects: &Anchor, id: &ObjectId) -> Result<Option<File>, Error> {
 }
 
 fn corrupt_loose() -> Error {
-    gix::error::corruption("a loose object file is not a valid object")
-        .corrupted_error()
-        .into()
+    store_corrupt("a loose object file is not a valid object")
 }
 
-/// Kind and size of the loose copy of `id`, from its header only (as
-/// Gitoxide's `find_header` does), or `None` if it is not loose.
+struct LooseReader {
+    reader: BufReader<File>,
+    inflate: Inflate,
+    finished: bool,
+}
+
+impl LooseReader {
+    fn new(file: File) -> Self {
+        Self {
+            reader: BufReader::new(file),
+            inflate: Inflate::new(true, 15),
+            finished: false,
+        }
+    }
+
+    fn read(&mut self, output: &mut [u8]) -> Result<usize, Error> {
+        while !self.finished {
+            let input = self.reader.fill_buf()?;
+            let before_in = self.inflate.total_in();
+            let before_out = self.inflate.total_out();
+            let status = self
+                .inflate
+                .decompress(input, output, InflateFlush::NoFlush)
+                .map_err(crate::store::Error::Inflate)?;
+            let consumed = (self.inflate.total_in() - before_in) as usize;
+            let written = (self.inflate.total_out() - before_out) as usize;
+            self.reader.consume(consumed);
+            if status == Status::StreamEnd {
+                self.finished = true;
+                if !self.reader.fill_buf()?.is_empty() {
+                    return Err(corrupt_loose());
+                }
+            } else if consumed == 0 && written == 0 {
+                return Err(corrupt_loose());
+            }
+            if written != 0 {
+                return Ok(written);
+            }
+        }
+        Ok(0)
+    }
+}
+
+/// Kind and size of the loose copy of `id`, from its header only.
 pub(super) fn loose_header(
     objects: &Anchor,
     id: &ObjectId,
@@ -245,86 +278,58 @@ pub(super) fn loose_header(
     let Some(file) = open_loose(objects, id)? else {
         return Ok(None);
     };
-    let mut reader = std::io::BufReader::new(file);
-    let mut state = gix::zlib::Decompress::new();
-    let mut head = [0u8; 64];
-    let read = gix::zlib::stream::inflate::read(&mut reader, &mut state, &mut head)
-        .map_err(|_| corrupt_loose())?;
-    let (header, _) = ObjectHeader::parse(&head[..read])?;
-    Ok(Some((object_kind(header.kind), header.size as u64)))
-}
-
-/// The loose copy of `id` (kind and content), or `None` if it is not loose.
-/// It is inflated in a streaming fashion up to [`LOOSE_READ_LIMIT`] and must
-/// hash to `id`.
-pub(crate) fn read_loose(
-    objects: &Anchor,
-    id: &ObjectId,
-) -> Result<Option<(ObjectKind, Vec<u8>)>, Error> {
-    read_loose_at(objects, id, Some(LOOSE_READ_LIMIT))
+    let mut reader = LooseReader::new(file);
+    let mut head = [0; 64];
+    let mut len = 0;
+    while len < head.len() {
+        let read = reader.read(&mut head[len..])?;
+        len += read;
+        if read == 0 || head[..len].contains(&0) {
+            break;
+        }
+    }
+    let (header, _) = ObjectHeader::parse(&head[..len])?;
+    Ok(Some((header.kind.into(), header.size as u64)))
 }
 
 pub(crate) fn read_inspection_loose(
     objects: &Anchor,
     id: &ObjectId,
 ) -> Result<Option<(ObjectKind, Vec<u8>)>, Error> {
-    read_loose_at(objects, id, None)
-}
-
-fn read_loose_at(
-    objects: &Anchor,
-    id: &ObjectId,
-    limit: Option<u64>,
-) -> Result<Option<(ObjectKind, Vec<u8>)>, Error> {
     let Some(file) = open_loose(objects, id)? else {
         return Ok(None);
     };
-    let mut reader = std::io::BufReader::new(file);
-    let mut state = gix::zlib::Decompress::new();
-    let mut hasher = gix::hash::hasher(id.kind());
-    let mut chunk = vec![0u8; 64 * 1024];
-    let mut inflated: Vec<u8> = Vec::new();
-    let mut header = None;
+    let mut reader = LooseReader::new(file);
+    let mut chunk = vec![0; 64 * 1024];
+    let mut inflated = Vec::new();
+    let mut expected = None;
     loop {
-        let written = gix::zlib::stream::inflate::read(&mut reader, &mut state, &mut chunk)
-            .map_err(|_| corrupt_loose())?;
+        let written = reader.read(&mut chunk)?;
         if written == 0 {
             break;
         }
-        hasher.update(&chunk[..written]);
         inflated.extend_from_slice(&chunk[..written]);
-        if header.is_none() && (inflated.contains(&0) || inflated.len() >= 64) {
-            let parsed = ObjectHeader::parse(&inflated)?;
-            if limit.is_some_and(|limit| parsed.0.size as u64 > limit) {
-                return Err(Error::UnsupportedCapability(
-                    "loose object larger than the write-path read limit",
-                ));
+        if expected.is_none() && (inflated.contains(&0) || inflated.len() >= 64) {
+            let (header, offset) = ObjectHeader::parse(&inflated)?;
+            expected = header.size.checked_add(offset);
+            if expected.is_none() {
+                return Err(corrupt_loose());
             }
-            header = Some(parsed);
         }
-        if let Some((header, offset)) = header
-            && inflated.len() - offset > header.size
-        {
+        if expected.is_some_and(|size| inflated.len() > size) {
             return Err(corrupt_loose());
         }
     }
     let (header, payload) = oid::parse_loose(&inflated)?;
     let header_len = inflated.len() - payload.len();
-    if hasher.try_finalize().map_err(gix::Error::from_error)? != *id {
+    if hash_chunks(id.kind(), &[&inflated])? != *id {
         return Err(corrupt_loose());
     }
     inflated.drain(..header_len);
-    Ok(Some((object_kind(header.kind), inflated)))
+    Ok(Some((header.kind.into(), inflated)))
 }
 
-/// Before Gitoxide reads the object database by path in a write operation,
-/// verify through the common-directory anchor that `objects/pack` is a real
-/// directory whose pack-related entries are regular files and that
-/// `objects/info/alternates` is a regular file if present. This narrows, but
-/// does not close, the window in which Gitoxide could open a swapped file.
-/// Only the alternates file is checked: the object directories it names are
-/// read by Gitoxide by path with no check, so alternate object stores are
-/// not covered.
+/// Check object directory capabilities before a write workflow begins.
 pub(crate) fn check_object_store(common: &Anchor) -> Result<(), Error> {
     let special = || Error::UnsupportedCapability("symlink or special pack or alternates file");
     match common.lstat(b"objects/pack")? {
@@ -344,7 +349,9 @@ pub(crate) fn check_object_store(common: &Anchor) -> Result<(), Error> {
     }
     match common.lstat(b"objects/info/alternates")? {
         None => Ok(()),
-        Some(meta) if matches!(meta.kind, Kind::File { .. }) => Ok(()),
+        Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
+            Err(Error::UnsupportedCapability("object alternates"))
+        }
         Some(_) => Err(special()),
     }
 }
@@ -377,12 +384,9 @@ fn write_temporary(fan: &Anchor, kind: ObjectKind, data: &[u8]) -> Result<Vec<u8
         }
     };
     let result = (|| -> Result<(), Error> {
-        let mut writer =
-            gix::zlib::stream::deflate::Write::new(file, gix::zlib::Compression::BEST_SPEED);
-        writer.write_all(&object_header(kind, data.len()).encode()?)?;
-        writer.write_all(data)?;
-        writer.flush()?;
-        let file = writer.into_inner();
+        let mut file = file;
+        let header = object_header(kind, data.len()).encode()?;
+        compress_object(&mut file, &header, data)?;
         file.sync_all()?;
         set_read_only(&file)?;
         Ok(())
@@ -392,6 +396,34 @@ fn write_temporary(fan: &Anchor, kind: ObjectKind, data: &[u8]) -> Result<Vec<u8
         return Err(error);
     }
     Ok(name)
+}
+
+fn compress_object(file: &mut File, header: &[u8], data: &[u8]) -> Result<(), Error> {
+    let mut deflate = Deflate::new(1, true, 15);
+    let mut output = vec![0; 64 * 1024];
+    for (mut input, flush) in [
+        (header, DeflateFlush::NoFlush),
+        (data, DeflateFlush::Finish),
+    ] {
+        loop {
+            let before_in = deflate.total_in();
+            let before_out = deflate.total_out();
+            let status = deflate
+                .compress(input, &mut output, flush)
+                .map_err(|error| store_corrupt(error.as_str()))?;
+            let read = (deflate.total_in() - before_in) as usize;
+            let written = (deflate.total_out() - before_out) as usize;
+            file.write_all(&output[..written])?;
+            input = &input[read..];
+            if status == Status::StreamEnd || (input.is_empty() && flush == DeflateFlush::NoFlush) {
+                break;
+            }
+            if read == 0 && written == 0 {
+                return Err(store_corrupt("incomplete zlib object write"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -439,40 +471,52 @@ pub(super) fn verify_loose_object(
     rel: &[u8],
     id: &ObjectId,
 ) -> Result<File, Error> {
-    use std::io::Read;
-    let corrupt = || -> Error {
-        gix::error::corruption("an existing loose object file does not hold the object it names")
-            .corrupted_error()
-            .into()
-    };
-    let (mut file, _) = anchor.open_read(rel)?;
-    let mut compressed = Vec::new();
-    file.read_to_end(&mut compressed)?;
-    let mut input = compressed.as_slice();
-    let mut state = gix::zlib::Decompress::new();
-    let mut hasher = gix::hash::hasher(id.kind());
-    let mut chunk = vec![0u8; 64 * 1024];
-    let mut header = Vec::new();
-    let mut total = 0u64;
+    use sha2::{Digest, Sha256};
+
+    let (file, _) = anchor.open_read(rel)?;
+    let mut reader = LooseReader::new(file);
+    let mut sha1 = (id.kind() == HashKind::Sha1).then(sha1dc::Hasher::new);
+    let mut sha256 = (id.kind() == HashKind::Sha256).then(Sha256::new);
+    let mut chunk = vec![0; 64 * 1024];
+    let mut prefix = Vec::new();
+    let mut total = 0usize;
+    let mut expected = None;
     loop {
-        let written = gix::zlib::stream::inflate::read(&mut input, &mut state, &mut chunk)
-            .map_err(|_| corrupt())?;
+        let written = reader.read(&mut chunk)?;
         if written == 0 {
             break;
         }
-        hasher.update(&chunk[..written]);
-        if header.len() < 64 {
-            let take = (64 - header.len()).min(written);
-            header.extend_from_slice(&chunk[..take]);
+        total = total.checked_add(written).ok_or_else(corrupt_loose)?;
+        let bytes = &chunk[..written];
+        if expected.is_none() {
+            prefix.extend_from_slice(&bytes[..bytes.len().min(64 - prefix.len())]);
+            if prefix.contains(&0) || prefix.len() == 64 {
+                let (header, offset) = ObjectHeader::parse(&prefix)?;
+                expected = Some(header.size.checked_add(offset).ok_or_else(corrupt_loose)?);
+            }
         }
-        total += written as u64;
+        if expected.is_some_and(|size| total > size) {
+            return Err(corrupt_loose());
+        }
+        if let Some(sha1) = &mut sha1 {
+            sha1.update(bytes);
+        }
+        if let Some(sha256) = &mut sha256 {
+            sha256.update(bytes);
+        }
     }
-    let (header, header_len) = ObjectHeader::parse(&header)?;
-    if !input.is_empty() || total - header_len as u64 != header.size as u64 {
-        return Err(corrupt());
+    let actual = match (sha1, sha256) {
+        (Some(hash), _) => ObjectId::Sha1(
+            *hash
+                .finalize()
+                .map_err(|_| crate::store::Error::Collision)?
+                .as_bytes(),
+        ),
+        (_, Some(hash)) => ObjectId::Sha256(hash.finalize().into()),
+        _ => return Err(corrupt_loose()),
+    };
+    if expected != Some(total) || actual != *id {
+        return Err(corrupt_loose());
     }
-    if hasher.try_finalize().map_err(gix::Error::from_error)? != *id {
-        return Err(corrupt());
-    }
-    Ok(file)
+    Ok(reader.reader.into_inner())
 }

@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Check the workspace's dependency and runtime execution policy (Python 3.11+)."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+CRATES = ("rgit-kernel", "rgit-core", "rgit-cli", "rgit-fs-win")
+DEPENDENCIES = {"dependencies", "dev-dependencies", "build-dependencies"}
+TOKEN = re.compile(
+    r'(?P<skip>\s+|//[^\n]*|(?:b|c)?"(?:[^"\\]|\\.)*"|'
+    r"""b?'(?:[^'\\\n]|\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.))')"""
+    r'|(?P<comment>/\*)|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)")'
+    r'|(?P<word>(?:r\#)?\w+|::|.)',
+    re.DOTALL,
+)
+
+
+def load(path):
+    with path.open("rb") as stream:
+        return tomllib.load(stream)
+
+
+def dependency_tables(manifest):
+    yield manifest
+    yield manifest.get("workspace", {})
+    yield from manifest.get("target", {}).values()
+
+
+def gix(name):
+    return name == "gix" or name.startswith("gix-")
+
+
+def check_dependencies(errors):
+    packages = load(ROOT / "Cargo.lock")["package"]
+    for package in packages:
+        for name in [package["name"], *package.get("dependencies", [])]:
+            if gix(name.split()[0]):
+                errors.append(f"Cargo.lock: {package['name']} lists {name}")
+
+    for directory, dirs, files in os.walk(ROOT):
+        dirs[:] = sorted(set(dirs) - {".git", "target"})
+        if "Cargo.toml" not in files:
+            continue
+        path = Path(directory) / "Cargo.toml"
+        label = path.relative_to(ROOT)
+        manifest = load(path)
+        kernel = label.as_posix() == "crates/rgit-kernel/Cargo.toml"
+        for table in dependency_tables(manifest):
+            for key in DEPENDENCIES:
+                for alias, spec in table.get(key, {}).items():
+                    name = spec.get("package", alias) if isinstance(spec, dict) else alias
+                    if gix(alias) or gix(name):
+                        errors.append(f"{label}: forbidden dependency {alias} ({name})")
+                    if kernel:
+                        errors.append(f"{label}: kernel has dependency {alias}")
+        for key in ("patch", "replace"):
+            tables = manifest.get(key, {})
+            if key == "patch":
+                names = (name for registry in tables.values() for name in registry)
+            else:
+                names = iter(tables)
+            for name in names:
+                if gix(name.split(":")[0]):
+                    errors.append(f"{label}: forbidden {key} for {name}")
+    return packages
+
+
+def rust_tokens(source):
+    """Recognize Rust delimiters and words, ignoring comments and literal contents."""
+    pos = 0
+    while pos < len(source):
+        token = TOKEN.match(source, pos)
+        pos = token.end()
+        if token["comment"]:
+            depth = 1
+            while depth:
+                marker = re.search(r"/\*|\*/", source[pos:])
+                if marker is None:
+                    raise ValueError("unterminated Rust block comment")
+                depth += 1 if marker[0] == "/*" else -1
+                pos += marker.end()
+        elif token["raw"]:
+            end = '"' + token["hashes"]
+            pos = source.index(end, pos) + len(end)
+        elif token["word"]:
+            yield token["word"].removeprefix("r#"), token.start()
+        elif token["skip"].strip() and not token["skip"].startswith("//"):
+            yield "<literal>", token.start()
+
+
+def end_group(words, start):
+    closer = {"(": ")", "[": "]", "{": "}"}
+    stack = [closer[words[start]]]
+    for i in range(start + 1, len(words)):
+        if words[i] == stack[-1]:
+            stack.pop()
+            if not stack:
+                return i
+        elif words[i] in closer:
+            stack.append(closer[words[i]])
+    raise ValueError("unterminated Rust token group")
+
+
+def requires_test(predicate):
+    if predicate == ["test"]:
+        return True
+    if predicate[:2] != ["all", "("]:
+        return False
+    i = 2
+    while i < len(predicate) - 1:
+        start = i
+        while predicate[i] not in {",", ")"}:
+            i = end_group(predicate, i) + 1 if predicate[i] == "(" else i + 1
+        if requires_test(predicate[start:i]):
+            return True
+        i += 1
+    return False
+
+
+def test_modules(words):
+    """Only trust inline modules with a cfg predicate that requires test."""
+    for i in range(len(words) - 6):
+        if words[i:i + 4] != ["#", "[", "cfg", "("]:
+            continue
+        end = end_group(words, i + 1)
+        if not requires_test(words[i + 4:end - 1]):
+            continue
+        start = end + 1
+        while words[start:start + 2] == ["#", "["]:
+            start = end_group(words, start + 1) + 1
+        if words[start:start + 1] == ["mod"] and words[start + 2:start + 3] == ["{"]:
+            yield start + 2, end_group(words, start + 2)
+
+
+def check_source(path, boundary, errors):
+    source = path.read_text(encoding="utf-8")
+    try:
+        tokens = list(rust_tokens(source))
+        words = [word for word, _ in tokens]
+        test_spans = list(test_modules(words))
+        for i, word in enumerate(words):
+            if word == "unsafe" and not boundary:
+                message = "unsafe Rust outside the Windows boundary"
+            elif (
+                words[i:i + 3] == ["Command", "::", "new"]
+                or words[i:i + 3] == ["process", "::", "Command"]
+                or (words[i:i + 3] == ["process", "::", "{"]
+                    and "Command" in words[i + 3:end_group(words, i + 2)])
+            ) and not any(start < i < end for start, end in test_spans):
+                message = "process Command in runtime source"
+            else:
+                continue
+            line = source.count("\n", 0, tokens[i][1]) + 1
+            errors.append(f"{path.relative_to(ROOT)}:{line}: {message}")
+    except (ValueError, IndexError) as error:
+        errors.append(f"{path.relative_to(ROOT)}: unable to scan Rust tokens ({error})")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--summary", type=Path, default=os.environ.get("GITHUB_STEP_SUMMARY"))
+    args = parser.parse_args()
+    errors = []
+    packages = check_dependencies(errors)
+    for crate in CRATES:
+        src = ROOT / "crates" / crate / "src"
+        boundary = crate == "rgit-fs-win"
+        if not src.is_dir():
+            errors.append(f"Missing runtime source directory {src.relative_to(ROOT)}")
+        for path in sorted(src.rglob("*.rs")):
+            check_source(path, boundary, errors)
+
+    manifest = load(ROOT / "crates" / "rgit-fs-win" / "Cargo.toml")
+    lint = manifest.get("lints", {}).get("clippy", {}).get("undocumented_unsafe_blocks")
+    if lint != "deny":
+        errors.append("rgit-fs-win must deny clippy::undocumented_unsafe_blocks")
+
+    workspace = sum("source" not in package for package in packages)
+    status = "Failed" if errors else "Passed"
+    lines = [
+        "## Workspace policy",
+        "",
+        f"{status}. Cargo.lock contains {len(packages)} packages "
+        f"({workspace} workspace, {len(packages) - workspace} external).",
+        "",
+    ]
+    if not errors:
+        lines.append("Zero gix dependencies, zero kernel dependencies, no unsafe outside the "
+                     "audited Windows boundary, and no runtime process commands.")
+    else:
+        lines.extend(f"- {error}" for error in sorted(set(errors)))
+    summary = "\n".join(lines) + "\n"
+    print(summary, end="")
+    if args.summary:
+        with args.summary.open("a", encoding="utf-8") as stream:
+            stream.write(summary + "\n")
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

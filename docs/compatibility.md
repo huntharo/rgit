@@ -193,19 +193,16 @@ descriptor from creation to rename or removal. A lock is published or removed
 only while the entry at its name is still the file this process created, and
 the published name must still be reachable from the repository root.
 `.gitignore`, `.gitattributes`, `info/exclude` and `info/attributes` (from the
-common directory only), the index, and loose objects are read through these
-descriptors into memory before Gitoxide uses them.
+common directory only), the index, loose objects and pack metadata are read
+through the native filesystem boundary.
 
 The guarantee is descriptor-root identity, not a sandbox:
 
-- Each root path is resolved by name once, following symbolic links, as C Git
-  does. Replacing a root before rgit opens it is not detected. Repository
-  discovery (Gitoxide) also reads `objects/info/alternates` by path.
-- Pack files, multi-pack indexes and the `objects/info/alternates` file are
-  opened by Gitoxide by path after an anchored kind check; a swap after that
-  check is not covered. The object directories that `alternates` names are
-  read by Gitoxide by path with no check at all: alternate object stores are
-  outside this guarantee.
+- Root paths are resolved by name and may follow symbolic links. Replacing a
+  root before rgit opens it can change the repository selected.
+- Pack indexes and pack contents are opened relative to the object directory
+  anchor. Alternate object databases and incremental multi-pack-index chains
+  are refused.
 - A lock is checked and then renamed or removed by name. A replacement in the
   instant between the check and the operation is not detected, as in C Git;
   the held descriptor only rules out reuse of the lock's inode.
@@ -311,27 +308,22 @@ discovery, bare repositories and linked worktrees. Reftable is required before a
 write-enabled release but is not yet supported by this foundation; a reftable
 repository must fail explicitly. Unknown mandatory extensions also fail.
 
-Discovery uses isolated Gitoxide options: repository-local config is read;
-system/global config, includes and repository-selection environment overrides
-are intentionally not loaded. This is a compatibility difference. An explicit
-`-C` path selects the starting repository; an ownership/trust failure is an error.
-There are no runtime network, credential, hook, pager, editor or remote-helper
-entry points. The status dependency enables filter infrastructure; execution is
-refused by the inspection policy before using it.
+Native discovery loads repository-local configuration and enabled worktree
+configuration. System/global config, includes and repository-selection
+environment overrides are outside discovery. The runtime dependency graph is
+free of Gitoxide. The CLI has no network, credential, hook, pager, editor or
+remote-helper entry points. CI checks the lockfile, manifests and runtime
+source policy.
 
-Gitoxide still brings transport and command utilities as transitive dependencies.
-Their presence is not execution permission; runtime code exposes no transport or
-helper call paths. The dependency surface still needs a broader audit.
+Native revision lookup supports refs, full and unique abbreviated object IDs,
+common parent and peeling suffixes, and paths within a tree. Unix arguments
+and paths retain non-UTF-8 bytes. Windows paths passed through the Git byte
+interface must be representable as UTF-8.
 
-Unix arguments and paths retain non-UTF-8 bytes. Windows paths/arguments that
-cannot be represented by the initial Gitoxide byte interface fail without
-lossy conversion. Full Windows native-path support remains an open requirement.
-
-This is not a hardened parser for arbitrary hostile repositories. Object loading,
-pack/delta resource limits, digest verification and graph traversal still need
-dedicated audits and fuzzing. Object metadata queries use headers, not full blob
-decompression; raw object reads currently buffer data. The 64-step peeling limit
-does not bound total memory or delta work.
+Object inspection verifies decoded content before returning metadata or data.
+Packed reads use the native store's object, index and delta limits. Raw
+content and patches are buffered, and graph queries retain all visited nodes
+and edges within their per-query limits.
 
 ## Required next gates
 
