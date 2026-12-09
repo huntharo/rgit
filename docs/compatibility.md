@@ -64,6 +64,36 @@ JSON output and full Git revision/config compatibility are not implemented.
 Argument errors exit 2; operation errors exit 128. Diagnostic prose differs from
 C Git. A closed output pipe ends without a panic.
 
+## Investigation and interchange (experimental)
+
+| Invocation | Contract |
+| --- | --- |
+| `blame [-L <first>,<last>] [--porcelain\|--line-porcelain] [-s] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
+| `bisect start [<bad> [<good>...]]`, `bisect good\|bad\|skip [<revision>]`, `bisect reset [<commit>]`, `bisect log` | Maintain an interactive files-ref session using C Git's state names. Read and write with SHA-1 or SHA-256. Refuse a dirty index or worktree, concurrent locks, custom terms, path-limited sessions and no-checkout sessions. |
+| `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
+| `shortlog [-s] [-n] [-e] [<revision>]` | Group reachable commits by their stored author name and optionally email. Defaults to HEAD. Sort by name or by descending count, then name. |
+| `bundle create <file> <revisions>...`, `bundle verify\|list-heads\|unbundle <file>` | Exchange v2 SHA-1 and v3 SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Import validates declared prerequisites, checksums, deltas and object links, then installs a full-object pack without updating refs. |
+| `archive [--format=tar\|tar.gz] [--prefix=<dir>/] [-o <file>] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
+| `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
+
+Blame aligns raw byte lines using Myers diff, with deterministic ordering of
+merge parents. Attribution may differ in ambiguous duplicate-line alignments.
+Shortlog uses stored author identities verbatim. Archive reads raw trees.
+Archive support covers tar and tar.gz with regular files and symlinks.
+Archive and bundle output is buffered and bounded. Bundle filters and
+shallow bundle creation are outside this contract.
+
+Bisect scores each candidate by the smaller half of the remaining range,
+counting each reachable commit once. Skipped commits remain in the range but
+are ineligible for checkout. Ties prefer the smaller reachable count, then
+the lower object ID. An ambiguous result exits 2 and lists the remaining
+possibilities. The bisect journal records the previous and desired states
+before checkout. After an interruption, a fresh mutating bisect command
+replays the journal and returns without marking a new commit. After a process
+crash, confirm the previous writer is gone before removing its stale locks.
+The replay compares each state file under its lock and refuses unrelated
+worktree or index values. C Git can resume or reset a completed transition.
+
 ## Index, status and diffs
 
 Index reads verify present checksums and structural ordering; Git's all-zero
@@ -95,8 +125,8 @@ implemented. Status porcelain v2 and long human output are not implemented.
 
 Diffs support text patches, binary change notices, modes and symlink targets.
 Patches preserve raw content bytes. Binary patches, rename/copy detection,
-combined conflict patches, arbitrary revision comparisons, pathspecs and
-submodule content diffs are not implemented. Name output can report conflicts
+combined conflict patches and submodule content diffs are not implemented. See
+[revision diff and literal path filtering](#investigation-and-interchange-experimental). Name output can report conflicts
 as U; requesting an unsupported patch is an error before any stdout is written.
 `--no-ext-diff` and `--no-textconv` are accepted; drivers and textconv are never
 executed. Diff output need not choose the same hunks as C Git; patch tests apply

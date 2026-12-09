@@ -1,0 +1,495 @@
+//! Git bundle headers and validated object interchange.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fs::File,
+    io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write},
+};
+
+use rgit_kernel::{
+    oid::{HashKind, ObjectKind, Oid},
+    refname::validate_refname,
+};
+
+use crate::{
+    BStr, Error, ObjectId, Reference, Repository,
+    inspection::store_corrupt,
+    store::{
+        loose::checksum,
+        odb::{Object, ReadSession},
+        pack::transfer::{IndexedPack, encode_index, full_object_header, index_pack_from},
+    },
+    transport::quarantine::{Quarantine, links},
+    write::{
+        failpoint,
+        object::{check_object_store, compress_object},
+    },
+};
+
+const MAX_HEADER: u64 = 8 * 1024 * 1024;
+const MAX_PACK: u64 = 512 * 1024 * 1024;
+const MAX_OBJECTS: usize = 262_144;
+const MAX_LINKS: usize = 4_000_000;
+
+pub struct BundleHeader {
+    pub prerequisites: Vec<ObjectId>,
+    pub heads: Vec<Reference>,
+    hash: HashKind,
+}
+
+impl BundleHeader {
+    /// Read the header and leave the file positioned at the start of the pack.
+    pub fn read(file: &mut File) -> Result<Self, Error> {
+        let mut reader = BufReader::new(file.take(MAX_HEADER));
+        let header = parse_header(&mut reader)?;
+        let consumed = MAX_HEADER - reader.get_ref().limit() - reader.buffer().len() as u64;
+        file.seek(SeekFrom::Start(consumed))?;
+        Ok(header)
+    }
+}
+
+impl Repository {
+    pub fn create_bundle(&self, revisions: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+        let common = self.common_anchor()?;
+        check_object_store(&common)?;
+        if common.lstat(b"shallow")?.is_some() {
+            return Err(Error::UnsupportedHistory(
+                "creating a bundle from shallow history",
+            ));
+        }
+        let db = self.inner.object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let refs = self.references()?;
+        let mut heads = BTreeMap::new();
+        let mut exclusions = Vec::new();
+        for arg in revisions {
+            match arg.as_slice() {
+                b"--all" | b"--branches" | b"--tags" => {
+                    for reference in &refs {
+                        if arg == b"--all"
+                            || (arg == b"--branches" && reference.name.starts_with(b"refs/heads/"))
+                            || (arg == b"--tags" && reference.name.starts_with(b"refs/tags/"))
+                        {
+                            heads.insert(reference.name.clone(), reference.id.oid());
+                        }
+                    }
+                    if arg == b"--all"
+                        && let Some(id) = self.inner.head_id()?
+                    {
+                        heads.insert(b"HEAD".to_vec(), id);
+                    }
+                }
+                arg if arg.starts_with(b"-") => {
+                    return Err(Error::UnsupportedCapability("bundle revision option"));
+                }
+                arg if arg.starts_with(b"^") => {
+                    exclusions.push(self.commit_id(BStr::new(&arg[1..]))?.oid());
+                }
+                arg => {
+                    let mut name = arg;
+                    if let Some(index) = arg.windows(2).position(|bytes| bytes == b"..") {
+                        let left = &arg[..index];
+                        exclusions.push(self.commit_id(BStr::new(default_head(left)))?.oid());
+                        name = default_head(&arg[index + 2..]);
+                    }
+                    let id = self.resolve(BStr::new(name))?.oid();
+                    let full = if matches!(name, b"HEAD" | b"@") {
+                        b"HEAD".to_vec()
+                    } else {
+                        [
+                            b"".as_slice(),
+                            b"refs/",
+                            b"refs/tags/",
+                            b"refs/heads/",
+                            b"refs/remotes/",
+                        ]
+                        .into_iter()
+                        .map(|prefix| [prefix, name].concat())
+                        .find(|candidate| {
+                            refs.iter()
+                                .any(|entry| entry.name == *candidate && entry.id.oid() == id)
+                        })
+                        .ok_or(Error::UnsupportedCapability("bundle tips must name refs"))?
+                    };
+                    heads.insert(full, id);
+                }
+            }
+        }
+        let hash = self.object_hash();
+        exclusions.sort_unstable();
+        exclusions.dedup();
+        let excluded = closure(hash, &mut reader, exclusions.clone())?;
+        heads.retain(|_, id| !excluded.contains_key(id));
+        if heads.is_empty() {
+            return Err(store_corrupt("Cannot create an empty bundle"));
+        }
+        let pending = heads.values().copied().map(|id| (id, None)).collect();
+        let mut pack = Pack::new();
+        let mut done = BTreeMap::new();
+        walk(
+            hash,
+            &mut reader,
+            pending,
+            &mut done,
+            |id, object| pack.add(id, object),
+            &excluded,
+        )?;
+        // A pack can reuse trees/blobs from any explicitly excluded commit.
+        // Advertise those commits even if they are outside the positive DAG.
+        let mut output = match hash {
+            HashKind::Sha1 => b"# v2 git bundle\n".to_vec(),
+            HashKind::Sha256 => b"# v3 git bundle\n@object-format=sha256\n".to_vec(),
+        };
+        // Retaining the original exclusion roots also covers shared objects
+        // whose prerequisite commit is not an immediate parent of a tip.
+        for id in exclusions {
+            writeln!(output, "-{} prerequisite", ObjectId::from(id))?;
+        }
+        for (name, oid) in heads {
+            write!(output, "{} ", ObjectId::from(oid))?;
+            output.extend_from_slice(&name);
+            output.push(b'\n');
+        }
+        output.push(b'\n');
+        let (bytes, _, _) = pack.finish(hash)?;
+        output.extend_from_slice(&bytes);
+        Ok(output)
+    }
+
+    /// Check the header, prerequisite closure, checksum, deltas and connectivity.
+    pub fn verify_bundle(&self, mut file: File) -> Result<BundleHeader, Error> {
+        let header = BundleHeader::read(&mut file)?;
+        self.decode_bundle(&header, file)?;
+        Ok(header)
+    }
+
+    /// Validate and publish objects through pack quarantine, without updating refs.
+    pub fn unbundle(&self, mut file: File) -> Result<BundleHeader, Error> {
+        let common = self.common_anchor()?;
+        check_object_store(&common)?;
+        let objects = common.sub(b"objects")?;
+        objects.sub(b"pack")?;
+        let header = BundleHeader::read(&mut file)?;
+        let indexed = self.decode_bundle(&header, file)?;
+        let mut full = Pack::new();
+        for (id, object) in indexed.objects {
+            full.add(id, &object)?;
+        }
+        let (bytes, hash, index) = full.finish(header.hash)?;
+        let staging = Quarantine::new(&objects).map_err(boxed)?;
+        let mut destination = staging.create_pack().map_err(boxed)?;
+        destination.write_all(&bytes)?;
+        destination.sync_all()?;
+        drop(destination);
+        staging.stage_index(&index).map_err(boxed)?;
+        failpoint("bundle.before-pack-install")?;
+        staging.install(hash).map_err(boxed)?;
+        Ok(header)
+    }
+
+    fn decode_bundle(&self, header: &BundleHeader, mut file: File) -> Result<IndexedPack, Error> {
+        let hash = self.object_hash();
+        if header.hash != hash {
+            return Err(Error::UnsupportedCapability(
+                "bundle object format differs from repository",
+            ));
+        }
+        if file
+            .metadata()?
+            .len()
+            .saturating_sub(file.stream_position()?)
+            > MAX_PACK
+        {
+            return Err(store_corrupt("Bundle pack size exceeds limit"));
+        }
+        let db = self.inner.object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let prerequisites = closure(
+            hash,
+            &mut reader,
+            header.prerequisites.iter().map(|id| id.oid()).collect(),
+        )?;
+        // Verify the same bytes we decode even if another process can write the
+        // source file. The native pack decoder rereads records for their CRCs.
+        let mut input = Vec::new();
+        file.take(MAX_PACK + 1).read_to_end(&mut input)?;
+        let len = input.len() as u64;
+        if len > MAX_PACK {
+            return Err(store_corrupt("Bundle pack size exceeds limit"));
+        }
+        let indexed = index_pack_from(
+            Cursor::new(input),
+            len,
+            hash,
+            || Ok(()),
+            |id| prerequisites.get(&id).map(|_| reader.read(id)).transpose(),
+        )?;
+        let kind = |id: Oid| {
+            indexed
+                .objects
+                .get(&id)
+                .map(|object| object.kind)
+                .or_else(|| prerequisites.get(&id).copied())
+        };
+        let mut edge_count = 0usize;
+        for object in indexed.objects.values() {
+            let edges = links(hash, object).map_err(boxed)?;
+            edge_count = edge_count.saturating_add(edges.len());
+            if edge_count > MAX_LINKS
+                || edges
+                    .iter()
+                    .any(|&(target, expected)| kind(target) != Some(expected))
+            {
+                return Err(store_corrupt(
+                    "Bundle references missing or mistyped objects",
+                ));
+            }
+        }
+        for head in &header.heads {
+            let kind = kind(head.id.oid()).ok_or(Error::MissingObject(head.id))?;
+            if (head.name == b"HEAD" || head.name.starts_with(b"refs/heads/"))
+                && kind != ObjectKind::Commit
+            {
+                return Err(store_corrupt("Bundle branch does not name a commit"));
+            }
+        }
+        Ok(indexed)
+    }
+}
+
+fn default_head(revision: &[u8]) -> &[u8] {
+    if revision.is_empty() {
+        b"HEAD"
+    } else {
+        revision
+    }
+}
+
+fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
+    let malformed = || store_corrupt("Malformed bundle header");
+    let mut line = Vec::new();
+    read_line(reader, &mut line)?;
+    let v3 = match line.as_slice() {
+        b"# v2 git bundle\n" => false,
+        b"# v3 git bundle\n" => true,
+        _ => return Err(malformed()),
+    };
+    let mut hash = HashKind::Sha1;
+    let mut explicit_hash = false;
+    let mut prerequisites = BTreeSet::new();
+    let mut heads = Vec::new();
+    let mut names = BTreeSet::new();
+    loop {
+        read_line(reader, &mut line)?;
+        let row = &line[..line.len() - 1];
+        if row.is_empty() {
+            break;
+        }
+        if row.starts_with(b"@") {
+            if !v3 || explicit_hash || !heads.is_empty() || !prerequisites.is_empty() {
+                return Err(malformed());
+            }
+            hash = match row {
+                b"@object-format=sha1" => HashKind::Sha1,
+                b"@object-format=sha256" => HashKind::Sha256,
+                _ => return Err(Error::UnsupportedCapability("bundle capability")),
+            };
+            explicit_hash = true;
+            continue;
+        }
+        let prerequisite = row.starts_with(b"-");
+        let row = row.strip_prefix(b"-").unwrap_or(row);
+        let split = hash.byte_len() * 2;
+        if row.get(split) != Some(&b' ') {
+            return Err(malformed());
+        }
+        let id = ObjectId::from_hex(&row[..split])?;
+        if id.is_null() {
+            return Err(malformed());
+        }
+        let name = &row[split + 1..];
+        if prerequisite {
+            if !heads.is_empty() || !prerequisites.insert(id) {
+                return Err(malformed());
+            }
+        } else {
+            if (name != b"HEAD" && validate_refname(name).is_err()) || !names.insert(name.to_vec())
+            {
+                return Err(malformed());
+            }
+            heads.push(Reference {
+                name: name.to_vec(),
+                id,
+            });
+        }
+    }
+    if heads.is_empty() {
+        return Err(malformed());
+    }
+    Ok(BundleHeader {
+        hash,
+        prerequisites: prerequisites.into_iter().collect(),
+        heads,
+    })
+}
+
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<(), Error> {
+    line.clear();
+    reader.take(65_537).read_until(b'\n', line)?;
+    if line.len() > 65_536 || line.last() != Some(&b'\n') || line.contains(&0) {
+        return Err(store_corrupt("Invalid or truncated bundle header line"));
+    }
+    Ok(())
+}
+
+fn closure(
+    hash: HashKind,
+    reader: &mut ReadSession<impl std::borrow::Borrow<crate::store::odb::ObjectDatabase>>,
+    roots: Vec<Oid>,
+) -> Result<BTreeMap<Oid, ObjectKind>, Error> {
+    let pending = roots
+        .into_iter()
+        .map(|id| (id, Some(ObjectKind::Commit)))
+        .collect();
+    let mut closure = BTreeMap::new();
+    walk(
+        hash,
+        reader,
+        pending,
+        &mut closure,
+        |_, _| Ok(()),
+        &BTreeMap::new(),
+    )?;
+    Ok(closure)
+}
+
+fn walk(
+    hash: HashKind,
+    reader: &mut ReadSession<impl std::borrow::Borrow<crate::store::odb::ObjectDatabase>>,
+    mut pending: Vec<(Oid, Option<ObjectKind>)>,
+    seen: &mut BTreeMap<Oid, ObjectKind>,
+    mut visit: impl FnMut(Oid, &Object) -> Result<(), Error>,
+    exclude: &BTreeMap<Oid, ObjectKind>,
+) -> Result<(), Error> {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    while let Some((id, expected)) = pending.pop() {
+        if let Some(&kind) = exclude.get(&id).or_else(|| seen.get(&id)) {
+            if expected.is_some_and(|expected| expected != kind) {
+                return Err(store_corrupt("Bundle object link type mismatch"));
+            }
+            continue;
+        }
+        let object = reader.read(id)?;
+        if expected.is_some_and(|expected| expected != object.kind) {
+            return Err(store_corrupt("Bundle object link type mismatch"));
+        }
+        let edges = links(hash, &object).map_err(boxed)?;
+        count += edges.len();
+        bytes = bytes.saturating_add(object.data.len() as u64);
+        if count > MAX_LINKS || seen.len() >= MAX_OBJECTS || bytes > MAX_PACK {
+            return Err(store_corrupt("Bundle graph exceeds resource limits"));
+        }
+        seen.insert(id, object.kind);
+        visit(id, &object)?;
+        pending.extend(edges.into_iter().map(|(id, kind)| (id, Some(kind))));
+    }
+    Ok(())
+}
+
+struct Pack {
+    bytes: Vec<u8>,
+    entries: BTreeMap<Oid, (u64, u32)>,
+}
+
+impl Pack {
+    fn new() -> Self {
+        Self {
+            bytes: b"PACK\0\0\0\x02\0\0\0\0".to_vec(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, id: Oid, object: &Object) -> Result<(), Error> {
+        if let Entry::Vacant(entry) = self.entries.entry(id) {
+            let start = self.bytes.len();
+            full_object_header(&mut self.bytes, object.kind, object.data.len());
+            compress_object(&mut self.bytes, b"", &object.data)?;
+            if self.bytes.len() as u64 > MAX_PACK - 32 {
+                return Err(store_corrupt("Bundle output pack exceeds size limit"));
+            }
+            entry.insert((start as u64, crc32fast::hash(&self.bytes[start..])));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, hash: HashKind) -> Result<(Vec<u8>, Oid, Vec<u8>), Error> {
+        self.bytes[8..12].copy_from_slice(&(self.entries.len() as u32).to_be_bytes());
+        let id = checksum(hash, self.bytes.as_slice())?;
+        self.bytes.extend_from_slice(id.as_bytes());
+        let index = encode_index(id, &self.entries)?;
+        Ok((self.bytes, id, index))
+    }
+}
+
+fn boxed(error: crate::transport::Error) -> Error {
+    Error::Other(Box::new(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_version_capability_and_oid_width_matrix() {
+        for version in [
+            b"# v2 git bundle\n".as_slice(),
+            b"# v3 git bundle\n",
+            b"# v4 git bundle\n",
+        ] {
+            for capability in [
+                b"".as_slice(),
+                b"@object-format=sha1\n",
+                b"@object-format=sha256\n",
+                b"@filter=blob:none\n",
+            ] {
+                for width in [39, 40, 41, 63, 64, 65] {
+                    let oid = vec![b'f'; width];
+                    let header = [version, capability, &oid, b" refs/heads/main\n\n"].concat();
+                    let accepted = (version[3] == b'2' && capability.is_empty() && width == 40)
+                        || (version[3] == b'3'
+                            && ((capability.is_empty() || capability == b"@object-format=sha1\n")
+                                && width == 40
+                                || capability == b"@object-format=sha256\n" && width == 64));
+                    assert_eq!(
+                        parse_header(&mut header.as_slice()).is_ok(),
+                        accepted,
+                        "{header:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_header_rejects_truncations_and_malformed_ref_records() {
+        let signature = b"# v2 git bundle\n";
+        let oid = [b'1'; 40];
+        let valid = [signature.as_slice(), &oid, b" refs/heads/main\n\n"].concat();
+        for length in 0..valid.len() {
+            assert!(
+                parse_header(&mut &valid[..length]).is_err(),
+                "prefix length {length}"
+            );
+        }
+        for name in [
+            b"refs/heads/main.lock".as_slice(),
+            b"refs/heads/../outside",
+            b"refs/heads/\0name",
+            b"refs/heads/a b",
+        ] {
+            let header = [signature.as_slice(), &oid, b" ", name, b"\n\n"].concat();
+            assert!(parse_header(&mut header.as_slice()).is_err(), "{name:?}");
+        }
+    }
+}

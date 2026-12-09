@@ -1,6 +1,66 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-DAG-370": {
+      "statement": "A bisect score is at least as high as the score of every eligible candidate in the range.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Investigation.bestScore_dominates"
+    },
+    "REQ-DAG-371": {
+      "statement": "Native bisect midpoint selection agrees with the independent transitive-closure model on finite DAGs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/bisect.rs::midpoint_matches_transitive_closure_for_every_five_node_dag"
+    },
+    "REQ-WRITE-370": {
+      "statement": "Replaying a bisect state file converges from either the old or the already published value.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Investigation.replay_accepts_old_or_published"
+    },
+    "REQ-WRITE-371": {
+      "statement": "Replaying a bisect state file refuses an unrelated value.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Investigation.replay_preserves_foreign_state"
+    },
+    "REQ-WRITE-372": {
+      "statement": "Fresh processes replay interrupted bisect transitions across both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::bisect_recovers_each_persisted_transition_in_a_fresh_process"
+    },
+    "REQ-APFS-370": {
+      "statement": "Bisect refuses tracked edits from live shared and final-unmapped APFS mappings across both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::native_apfs_live_and_final_unmap_bisect_refuses_dirty_mapping"
+    },
+    "REQ-FS-370": {
+      "statement": "C Git and rgit interchange native bisect session state and refuse dirty or locked starts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::bisect_interoperates_with_c_git_and_refuses_dirty_or_locked_state"
+    },
+    "REQ-FS-371": {
+      "statement": "Blame, reflog, shortlog and selected revision diff match C Git fixtures across both hashes and both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::blame_reflog_shortlog_and_revision_diff_match_c_git"
+    },
+    "REQ-OBJ-370": {
+      "statement": "C Git and rgit interchange full and incremental bundles across both hashes, with prerequisite enforcement before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::bundles_round_trip_and_require_prerequisite_objects"
+    },
+    "REQ-PATH-370": {
+      "statement": "Native tar archives preserve contents, file modes, symlinks and extended paths under independent extraction.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::archives_extract_modes_symlinks_and_pax_paths"
+    },
     "REQ-APFS-001": {
       "statement": "Status sees mapped changes while a writable shared mapping remains live.",
       "tier": "os_oracle",

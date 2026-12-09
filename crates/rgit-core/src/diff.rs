@@ -21,113 +21,192 @@ pub(crate) struct Version {
     pub(crate) data: Vec<u8>,
 }
 
+/// Endpoints of a diff, independent of presentation and path selection.
+#[derive(Clone, Copy)]
+pub enum DiffSource<'a> {
+    IndexToWorktree,
+    HeadToIndex,
+    TreeToIndex(&'a crate::BStr),
+    TreeToWorktree(&'a crate::BStr),
+    Trees(&'a crate::BStr, &'a crate::BStr),
+}
+
 impl Repository {
     /// Compare HEAD to the index (`cached`) or the index to tracked worktree files.
     /// Rename detection is disabled; conflicts are reported once with code U.
     pub fn diff_entries(&self, cached: bool) -> Result<Vec<DiffEntry>, Error> {
-        Ok(self.diff(cached, false)?.0)
+        Ok(self.diff_selected(index_source(cached), &[], false)?.0)
     }
 
-    /// Render unified patches with three context lines. All data stays in memory;
-    /// neither converted blobs nor refreshed index entries are persisted.
+    /// Render unified patches with three context lines.
     pub fn diff_patch(&self, cached: bool) -> Result<Vec<u8>, Error> {
-        Ok(self.diff(cached, true)?.1)
+        Ok(self.diff_selected(index_source(cached), &[], true)?.1)
     }
 
-    fn diff(&self, cached: bool, patch: bool) -> Result<(Vec<DiffEntry>, Vec<u8>), Error> {
-        self.inspection_execution_policy()?;
-        let git = self.git_dir_anchor()?;
-        let common = self.common_anchor()?;
-        let index = entries(&self.read_index_anchored(&git)?);
-        let head = if cached {
-            self.head_entries(&git, &common)?
-        } else {
-            Vec::new()
+    /// Compare endpoints once, collecting name status and optionally the patch.
+    pub fn diff_selected(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        patch: bool,
+    ) -> Result<(Vec<DiffEntry>, Vec<u8>), Error> {
+        use DiffSource::{HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees};
+
+        validate_literal_paths(paths)?;
+        let selected = |path: &[u8]| {
+            paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|spec| crate::log_show::matches_path(spec, path))
         };
-        let conflicts: BTreeSet<_> = index
+        let common = self.common_anchor()?;
+        let git = self.git_dir_anchor()?;
+        let tree = |rev| {
+            let id = self.resolve(rev)?;
+            self.tree_entries_at(&common, id)
+        };
+        let old;
+        let index;
+        let new;
+        let mut versions = BTreeMap::new();
+        let mut legacy = None;
+        if let Trees(left, right) = source {
+            old = tree(left)?;
+            new = tree(right)?;
+        } else {
+            self.inspection_execution_policy()?;
+            index = entries(&self.read_index_anchored(&git)?);
+            old = match source {
+                IndexToWorktree => index.clone(),
+                HeadToIndex if self.inner.format().reftable => self
+                    .inner
+                    .head_id()?
+                    .map(|oid| self.tree_entries_at(&common, oid.into()))
+                    .transpose()?
+                    .unwrap_or_default(),
+                HeadToIndex => self.head_entries(&git, &common)?,
+                TreeToIndex(rev) | TreeToWorktree(rev) => tree(rev)?,
+                Trees(_, _) => unreachable!("handled before reading the index"),
+            };
+            if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
+                if index
+                    .iter()
+                    .any(|entry| entry.mode == 0o160000 && selected(&entry.path))
+                {
+                    return Err(Error::UnsupportedCapability("submodule worktree status"));
+                }
+                let anchor = self.worktree_anchor()?;
+                let mut worktree =
+                    WorktreeRead::new(self, &anchor, &common, &index, std::iter::empty())?;
+                let mut working = Vec::new();
+                let mut unstaged = Vec::new();
+                for entry in index.iter().filter(|entry| selected(&entry.path)) {
+                    if entry.stage != 0 {
+                        working.push(entry.clone());
+                    } else if let Some((code, version)) = worktree.change(entry)? {
+                        if let Some(version) = version {
+                            let mut current = entry.clone();
+                            current.mode = version.mode;
+                            current.id = version.id;
+                            current.intent_to_add = false;
+                            working.push(current);
+                            if patch {
+                                versions.insert(entry.path.clone(), version);
+                            }
+                        }
+                        unstaged.push((entry.path.clone(), code));
+                    } else if !entry.intent_to_add {
+                        working.push(entry.clone());
+                    }
+                }
+                if matches!(source, IndexToWorktree) {
+                    legacy = Some(unstaged);
+                }
+                new = working;
+            } else {
+                new = index;
+            }
+        }
+        let conflicts: BTreeSet<_> = new
             .iter()
-            .filter(|entry| entry.stage != 0)
+            .filter(|entry| entry.stage != 0 && selected(&entry.path))
             .map(|entry| entry.path.clone())
             .collect();
         if patch && !conflicts.is_empty() {
             return Err(Error::UnsupportedCapability("combined conflict patches"));
         }
-        let indexed: BTreeMap<_, _> = index
-            .iter()
-            .filter(|entry| entry.stage == 0)
-            .map(|entry| (entry.path.as_slice(), entry))
-            .collect();
-        let mut worktree_versions = BTreeMap::new();
-        let changes = if cached {
-            crate::status::staged_changes(&head, &index)
-        } else {
-            if index.iter().any(|entry| entry.mode == 0o160000) {
-                return Err(Error::UnsupportedCapability("submodule worktree status"));
-            }
-            let anchor = self.worktree_anchor()?;
-            let mut worktree =
-                WorktreeRead::new(self, &anchor, &common, &index, std::iter::empty())?;
-            let mut changes = Vec::new();
-            for entry in indexed.values() {
-                if let Some((code, version)) = worktree.change(entry)? {
-                    if patch {
-                        worktree_versions.insert(entry.path.as_slice(), version);
-                    }
-                    changes.push((entry.path.clone(), code));
-                }
-            }
-            changes
-        };
-        let mut changes: Vec<_> = changes
+        let mut changes: Vec<_> = legacy
+            .unwrap_or_else(|| crate::status::staged_changes(&old, &new))
             .into_iter()
+            .filter(|(path, _)| selected(path))
             .chain(conflicts.into_iter().map(|path| (path, b'U')))
             .map(|(path, code)| DiffEntry { path, code })
             .collect();
         changes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut output = Vec::new();
-        if !patch {
+        if !patch || changes.is_empty() {
             return Ok((changes, output));
         }
         let mut objects = InspectionObjects::new(self, &common)?;
-        let head_by_path: BTreeMap<_, _> = head
+        let before: BTreeMap<_, _> = old
             .iter()
+            .filter(|entry| entry.stage == 0)
+            .map(|entry| (entry.path.as_slice(), entry))
+            .collect();
+        let after: BTreeMap<_, _> = new
+            .iter()
+            .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
         for change in &changes {
             let path = change.path.as_slice();
-            let entry = indexed.get(path).copied();
-            let old = if cached {
-                head_by_path.get(path).copied()
-            } else {
-                // Removed ITA files have the stored empty blob as their old
-                // version, allowing the patch to represent the deletion.
-                entry.filter(|entry| !entry.intent_to_add || change.code == b'D')
-            };
-            let old = old
+            let old = before
+                .get(path)
+                // A removed intent-to-add path retains its historical empty-blob patch.
+                .filter(|entry| !entry.intent_to_add || change.code == b'D')
                 .map(|entry| diff_blob(&mut objects, entry))
                 .transpose()?;
-            let new = if cached {
-                entry
-                    .filter(|entry| !entry.intent_to_add)
+            let new = if let Some(version) = versions.remove(path) {
+                Some(version)
+            } else {
+                after
+                    .get(path)
                     .map(|entry| diff_blob(&mut objects, entry))
                     .transpose()?
-            } else {
-                worktree_versions.remove(path).flatten()
             };
-            // A type change is two ordinary patches, which Git can apply. Combining
-            // file and symlink modes into a single patch is ambiguous to consumers.
             if old
                 .as_ref()
                 .zip(new.as_ref())
                 .is_some_and(|(a, b)| a.mode & 0o170000 != b.mode & 0o170000)
             {
-                render_patch(&mut output, &change.path, old.as_ref(), None)?;
-                render_patch(&mut output, &change.path, None, new.as_ref())?;
+                render_patch(&mut output, path, old.as_ref(), None)?;
+                render_patch(&mut output, path, None, new.as_ref())?;
             } else {
-                render_patch(&mut output, &change.path, old.as_ref(), new.as_ref())?;
+                render_patch(&mut output, path, old.as_ref(), new.as_ref())?;
             }
         }
         Ok((changes, output))
+    }
+}
+
+pub(crate) fn validate_literal_paths(paths: &[Vec<u8>]) -> Result<(), Error> {
+    for path in paths {
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        if path.starts_with(b":") {
+            return Err(Error::UnsupportedCapability("pathspec magic"));
+        }
+        if path != b"." {
+            crate::inspection::validate_path(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn index_source(cached: bool) -> DiffSource<'static> {
+    if cached {
+        DiffSource::HeadToIndex
+    } else {
+        DiffSource::IndexToWorktree
     }
 }
 
@@ -234,6 +313,26 @@ impl<'a> WorktreeRead<'a> {
             _ => return Ok(None),
         };
         Ok(Some((code, version)))
+    }
+
+    pub(crate) fn blame_version(&mut self, entry: &IndexEntry) -> Result<Option<Version>, Error> {
+        let attrs = self.snapshot.attributes(&entry.path)?;
+        if [b"filter".as_slice(), b"working-tree-encoding"]
+            .iter()
+            .any(|key| matches!(attrs.get(*key), Some(Attribute::Set | Attribute::Value(_))))
+        {
+            return Err(Error::UnsupportedCapability("blame worktree conversion"));
+        }
+        let version = self.version(entry)?;
+        if version
+            .as_ref()
+            .is_some_and(|version| !matches!(version.mode, 0o100644 | 0o100755))
+        {
+            return Err(Error::UnsupportedCapability(
+                "blame requires a regular file",
+            ));
+        }
+        Ok(version)
     }
 
     fn version(&mut self, entry: &IndexEntry) -> Result<Option<Version>, Error> {

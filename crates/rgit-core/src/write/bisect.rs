@@ -1,0 +1,1049 @@
+//! Files-ref bisect sessions and an idempotent checkout/publication journal.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    io::Write,
+};
+
+use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
+
+use crate::{
+    Error, ObjectId, Repository, UntrackedMode,
+    fsx::{Anchor, Kind},
+    graph::commit_parents,
+    inspection::store_corrupt,
+    shortlog::subject,
+    store::odb::{ObjectDatabase, ReadSession},
+};
+
+use super::{
+    LocalRepository, LockFile,
+    branch::{HEAD, Head, WorkflowError, boxed, direct, log_line, parse_oid, preflight_path, read},
+    failpoint,
+    object::check_object_store,
+    refs::create_ref_dirs,
+    switch::{Checkout, IndexSnapshot, Tree, check_content, indexed, tree_index, validate_names},
+};
+
+const START: &[u8] = b"BISECT_START";
+const NAMES: &[u8] = b"BISECT_NAMES";
+const LOG: &[u8] = b"BISECT_LOG";
+const TERMS: &[u8] = b"BISECT_TERMS";
+const EXPECTED: &[u8] = b"BISECT_EXPECTED_REV";
+const ANCESTORS: &[u8] = b"BISECT_ANCESTORS_OK";
+const JOURNAL: &[u8] = b"rgit-bisect";
+const HEAD_LOG: &[u8] = b"logs/HEAD";
+const REFS: &[u8] = b"refs/bisect";
+const LIMIT: usize = 16 * 1024 * 1024;
+const JOURNAL_LIMIT: usize = LIMIT * 5;
+
+#[derive(Clone, Copy)]
+pub enum BisectMark {
+    Good,
+    Bad,
+    Skip,
+}
+
+pub enum BisectAction<'a> {
+    Start(&'a [Vec<u8>]),
+    Mark(BisectMark, Option<&'a [u8]>),
+    Reset(Option<&'a [u8]>),
+}
+
+pub enum BisectOutcome {
+    Waiting,
+    Testing { id: ObjectId, subject: Vec<u8> },
+    Found { id: ObjectId, subject: Vec<u8> },
+    Ambiguous(Vec<ObjectId>),
+    Reset,
+    Recovered,
+}
+
+impl Repository {
+    pub fn bisect_log(&self) -> Result<Vec<u8>, Error> {
+        let git = self.git_dir_anchor()?;
+        if read(&git, JOURNAL, JOURNAL_LIMIT)?.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "interrupted bisect; run a mutating bisect command to recover",
+            ));
+        }
+        read(&git, LOG, LIMIT)?.ok_or(Error::UnsupportedCapability("no bisect session"))
+    }
+
+    pub fn bisect(&self, action: BisectAction<'_>) -> Result<BisectOutcome, Error> {
+        let root = self
+            .work_dir()
+            .ok_or(Error::UnsupportedCapability("bisect requires a worktree"))?;
+        let local = LocalRepository::discover(root)?;
+        let wt = local.workdir()?;
+        for (ours, reopened) in [
+            (self.git_dir_anchor()?, &local.git),
+            (self.common_anchor()?, &local.common),
+            (self.worktree_anchor()?, wt),
+        ] {
+            if ours.id()? != reopened.id()? {
+                return Err(conflict(b"repository roots"));
+            }
+        }
+        self.inspection_execution_policy()?;
+        local.check_full_history()?;
+        check_object_store(&local.common)?;
+        if super::merge::integration_in_progress(&local.git, local.hash())? {
+            return Err(Error::UnsupportedCapability(
+                "in-progress history integration",
+            ));
+        }
+        for name in [
+            b"MERGE_HEAD".as_slice(),
+            b"CHERRY_PICK_HEAD",
+            b"REVERT_HEAD",
+            b"rebase-apply",
+            b"rebase-merge",
+            b"sequencer",
+            b"BISECT_HEAD",
+        ] {
+            if local.git.lstat(name)?.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "in-progress operation or no-checkout bisect",
+                ));
+            }
+        }
+        let db = local.store.object_database().map_err(boxed)?;
+        let bisect = Bisect {
+            local: &local,
+            db: &db,
+        };
+        let guard = local.worktrees_lock()?;
+        if let Some(journal) = read(&local.git, JOURNAL, JOURNAL_LIMIT)? {
+            let plan = Plan::decode(&journal, local.hash())?;
+            bisect.apply(&plan, true, &guard)?;
+            return Ok(BisectOutcome::Recovered);
+        }
+
+        if !self.status(UntrackedMode::Normal)?.is_empty() {
+            return Err(Error::UnsupportedCapability(
+                "bisect requires a clean worktree and index",
+            ));
+        }
+        let old = local.head()?;
+        let old_id = local
+            .head_oid(&old)?
+            .ok_or(Error::UnsupportedHistory("bisect from unborn HEAD"))?;
+        let (plan, outcome) = bisect.plan(action, old, old_id)?;
+        bisect.apply(&plan, false, &guard)?;
+        Ok(outcome)
+    }
+}
+
+struct Bisect<'a> {
+    local: &'a LocalRepository,
+    db: &'a ObjectDatabase,
+}
+
+impl Bisect<'_> {
+    fn plan(
+        &self,
+        action: BisectAction<'_>,
+        old: Head,
+        old_id: Oid,
+    ) -> Result<(Plan, BisectOutcome), Error> {
+        let git = &self.local.git;
+        let mut observed = BTreeMap::new();
+        for name in [START, NAMES, LOG, TERMS, EXPECTED, ANCESTORS] {
+            observed.insert(name.to_vec(), read(git, name, LIMIT)?);
+        }
+        let mut marks = self.read_marks()?;
+        let start = observed[START].as_deref();
+        let mut target = old.clone();
+        let mut target_id = old_id;
+        let mut next = observed.clone();
+        let mut log = observed[LOG].clone().unwrap_or_default();
+        let mut starting = false;
+        let mut edits = BTreeMap::new();
+        let outcome = if let BisectAction::Reset(revision) = action {
+            if let Some(start) = start {
+                self.validate_session(&observed)?;
+                target = match revision {
+                    Some(revision) => Head::Detached(self.local.resolve_commit(revision)?),
+                    None => self.start_head(start)?,
+                };
+                target_id = self
+                    .local
+                    .head_oid(&target)?
+                    .ok_or(Error::UnsupportedHistory("bisect start branch is missing"))?;
+            } else if revision.is_some() {
+                return Err(Error::UnsupportedCapability("no bisect session"));
+            }
+            for value in next.values_mut() {
+                *value = None;
+            }
+            edits.extend(marks.keys().map(|name| (name.clone(), None)));
+            BisectOutcome::Reset
+        } else {
+            match action {
+                BisectAction::Start(revisions) => {
+                    if start.is_some() || !marks.is_empty() {
+                        return Err(Error::UnsupportedCapability(
+                            "bisect session already active; reset it first",
+                        ));
+                    }
+                    starting = true;
+                    let name = match &old {
+                        Head::Branch(name) => name
+                            .strip_prefix(b"refs/heads/")
+                            .ok_or_else(malformed)?
+                            .to_vec(),
+                        Head::Detached(id) => id.to_hex()?,
+                    };
+                    next.insert(START.to_vec(), Some([name.as_slice(), b"\n"].concat()));
+                    next.insert(NAMES.to_vec(), Some(b"\n".to_vec()));
+                    next.insert(TERMS.to_vec(), Some(b"bad\ngood\n".to_vec()));
+                    log.clear();
+                    for (i, revision) in revisions.iter().enumerate() {
+                        let mark = if i == 0 {
+                            BisectMark::Bad
+                        } else {
+                            BisectMark::Good
+                        };
+                        let id = self.local.resolve_commit(revision)?;
+                        self.record(mark, id, &mut log, &mut edits)?;
+                    }
+                    log.extend_from_slice(b"git bisect start");
+                    for revision in revisions {
+                        log.push(b' ');
+                        shell_quote(&mut log, revision)?;
+                    }
+                    log.push(b'\n');
+                }
+                BisectAction::Mark(mark, revision) => {
+                    self.validate_session(&observed)?;
+                    let id = revision
+                        .map(|rev| self.local.resolve_commit(rev))
+                        .transpose()?
+                        .unwrap_or(old_id);
+                    self.record(mark, id, &mut log, &mut edits)?;
+                    writeln!(log, "git bisect {} {}", word(mark), ObjectId::from(id))?;
+                }
+                BisectAction::Reset(_) => unreachable!("reset handled separately"),
+            }
+            let mut current = marks.clone();
+            for (name, id) in &edits {
+                if let Some(id) = id {
+                    current.insert(name.clone(), *id);
+                }
+            }
+            let result = self.select(&current)?;
+            match &result {
+                BisectOutcome::Testing { id, .. } => {
+                    target = Head::Detached(id.oid());
+                    target_id = id.oid();
+                    next.insert(EXPECTED.to_vec(), Some(direct(id.oid())?));
+                    next.insert(ANCESTORS.to_vec(), Some(Vec::new()));
+                }
+                BisectOutcome::Found { id, subject } => {
+                    write!(log, "# first 'bad' commit: [{id}] ")?;
+                    log.extend_from_slice(subject);
+                    log.push(b'\n');
+                }
+                BisectOutcome::Ambiguous(_) | BisectOutcome::Waiting => {}
+                BisectOutcome::Reset | BisectOutcome::Recovered => {
+                    unreachable!("selection returns bisect progress")
+                }
+            }
+            next.insert(LOG.to_vec(), Some(log));
+            result
+        };
+
+        let mut changes = Vec::new();
+        for (name, after) in next {
+            let before = observed.remove(&name).ok_or_else(malformed)?;
+            if before != after {
+                changes.push(Mutation {
+                    name,
+                    before,
+                    after,
+                });
+            }
+        }
+        for (name, id) in edits {
+            let before = marks.remove(&name).map(direct).transpose()?;
+            let after = id.map(direct).transpose()?;
+            if before != after {
+                changes.push(Mutation {
+                    name,
+                    before,
+                    after,
+                });
+            }
+        }
+        for (name, id) in marks {
+            let bytes = direct(id)?;
+            changes.push(Mutation {
+                name,
+                before: Some(bytes.clone()),
+                after: Some(bytes),
+            });
+        }
+        if target != old || target_id != old_id {
+            preflight_path(git, HEAD_LOG)?;
+            let before = read(git, HEAD_LOG, LIMIT)?;
+            let mut after = before.clone().unwrap_or_default();
+            let signature = self.local.log_identity()?;
+            after.extend_from_slice(&log_line(
+                self.local.hash(),
+                Some(old_id),
+                target_id,
+                &signature,
+                b"checkout: bisect",
+            )?);
+            changes.push(Mutation {
+                name: HEAD_LOG.to_vec(),
+                before,
+                after: Some(after),
+            });
+        }
+        // A start is discoverable before checkout begins. During reset keep
+        // BISECT_START until the original checkout and remaining state are gone.
+        changes.sort_by_key(|edit| match edit.name.as_slice() {
+            START if starting => 0,
+            HEAD_LOG => 2,
+            START => 3,
+            _ => 1,
+        });
+        Ok((
+            Plan {
+                old,
+                old_id,
+                target,
+                target_id,
+                changes,
+            },
+            outcome,
+        ))
+    }
+
+    fn record(
+        &self,
+        mark: BisectMark,
+        id: Oid,
+        log: &mut Vec<u8>,
+        edits: &mut BTreeMap<Vec<u8>, Option<Oid>>,
+    ) -> Result<(), Error> {
+        let name = match mark {
+            BisectMark::Bad => b"refs/bisect/bad".to_vec(),
+            BisectMark::Good | BisectMark::Skip => {
+                format!("refs/bisect/{}-{}", word(mark), ObjectId::from(id)).into_bytes()
+            }
+        };
+        write!(log, "# {}: [{}] ", word(mark), ObjectId::from(id))?;
+        log.extend_from_slice(&self.subject(id)?);
+        log.push(b'\n');
+        edits.insert(name, Some(id));
+        Ok(())
+    }
+
+    fn read_marks(&self) -> Result<BTreeMap<Vec<u8>, Oid>, Error> {
+        let git = &self.local.git;
+        let mut result = BTreeMap::new();
+        if git.lstat(REFS)?.is_none() {
+            return Ok(result);
+        }
+        for (leaf, _) in git.read_dir(REFS)? {
+            let name = [REFS, b"/", &leaf].concat();
+            if leaf.ends_with(b".lock") {
+                return Err(Error::Locked(
+                    git.display_path()
+                        .join(String::from_utf8_lossy(&name).as_ref()),
+                ));
+            }
+            if !valid_mark(self.local.hash(), &name) {
+                return Err(Error::UnsupportedCapability(
+                    "unknown or custom bisect term",
+                ));
+            }
+            let bytes = read(git, &name, 4096)?.ok_or_else(malformed)?;
+            let id = parse_oid(self.local.hash(), bytes.trim_ascii_end())?;
+            if leaf != b"bad" && !leaf.ends_with(&id.to_hex()?) {
+                return Err(malformed());
+            }
+            result.insert(name, id);
+        }
+        Ok(result)
+    }
+
+    fn validate_session(&self, values: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<(), Error> {
+        self.start_head(
+            values[START]
+                .as_deref()
+                .ok_or(Error::UnsupportedCapability("no bisect session"))?,
+        )?;
+        if values[NAMES]
+            .as_deref()
+            .is_some_and(|names| !names.trim_ascii().is_empty())
+            || values[TERMS]
+                .as_deref()
+                .is_some_and(|terms| terms != b"bad\ngood\n")
+        {
+            return Err(Error::UnsupportedCapability(
+                "bisect path limits or custom terms",
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_head(&self, start: &[u8]) -> Result<Head, Error> {
+        let name = start.strip_suffix(b"\n").unwrap_or(start);
+        if let Ok(id) = parse_oid(self.local.hash(), name) {
+            return Ok(Head::Detached(id));
+        }
+        let full = [b"refs/heads/".as_slice(), name].concat();
+        validate_branch_ref(&full)?;
+        Ok(Head::Branch(full))
+    }
+
+    fn subject(&self, id: Oid) -> Result<Vec<u8>, Error> {
+        let object = self.db.read(id)?;
+        if object.kind != ObjectKind::Commit {
+            return Err(malformed());
+        }
+        Ok(subject(crate::log_show::split_message(&object.data)?.1))
+    }
+
+    fn select(&self, marks: &BTreeMap<Vec<u8>, Oid>) -> Result<BisectOutcome, Error> {
+        let good = marks
+            .iter()
+            .filter(|(name, _)| name.starts_with(b"refs/bisect/good-"))
+            .map(|(_, id)| ObjectId::from(*id))
+            .collect::<Vec<_>>();
+        let skips = marks
+            .iter()
+            .filter(|(name, _)| name.starts_with(b"refs/bisect/skip-"))
+            .map(|(_, id)| ObjectId::from(*id))
+            .collect::<HashSet<_>>();
+        let Some(&bad) = marks
+            .get(b"refs/bisect/bad".as_slice())
+            .filter(|_| !good.is_empty())
+        else {
+            return Ok(BisectOutcome::Waiting);
+        };
+        let mut reader = ReadSession::new(self.db);
+        let bad = ObjectId::from(bad);
+        let excluded = graph(&mut reader, good, &HashMap::new())?;
+        if excluded.contains_key(&bad) {
+            return Err(Error::UnsupportedHistory(
+                "bad commit is an ancestor of a good commit",
+            ));
+        }
+        let range = graph(&mut reader, vec![bad], &excluded)?;
+        let (best, _) = midpoint(&range, &skips)?;
+        if let Some(best) = best.filter(|&id| id != bad) {
+            return Ok(BisectOutcome::Testing {
+                id: best,
+                subject: self.subject(best.oid())?,
+            });
+        }
+        if range.len() == 1 && !skips.contains(&bad) {
+            return Ok(BisectOutcome::Found {
+                id: bad,
+                subject: self.subject(bad.oid())?,
+            });
+        }
+        let mut possible: Vec<_> = range.keys().copied().collect();
+        possible.sort_unstable();
+        Ok(BisectOutcome::Ambiguous(possible))
+    }
+
+    fn apply(&self, plan: &Plan, recovery: bool, guard: &LockFile<'_>) -> Result<(), Error> {
+        let local = self.local;
+        let git = &local.git;
+        let wt = local.workdir()?;
+        let current = local.head()?;
+        let id = local.head_oid(&current)?.ok_or_else(malformed)?;
+        if !(current == plan.old && id == plan.old_id
+            || recovery && current == plan.target && id == plan.target_id)
+        {
+            return Err(conflict(HEAD));
+        }
+        let checkout_needed = plan.old != plan.target || plan.old_id != plan.target_id;
+        let snapshot = IndexSnapshot::read(git)?;
+        let old = local.tree(Some(plan.old_id))?;
+        let target = local.tree(Some(plan.target_id))?;
+        let staged = indexed(&snapshot.decode(local)?.entries)?;
+        if !(staged == old || recovery && staged == target) {
+            return Err(conflict(b"index"));
+        }
+        let changed: BTreeSet<_> = old
+            .keys()
+            .chain(target.keys())
+            .filter(|path| old.get(*path) != target.get(*path))
+            .cloned()
+            .collect();
+        validate_names(local, target.keys().map(Vec::as_slice))?;
+        let checkout = if recovery {
+            let mut observed = Tree::new();
+            let trust_mode = local
+                .store
+                .config()
+                .boolean(b"core", b"filemode")?
+                .unwrap_or(!cfg!(windows));
+            for path in &changed {
+                // A file replacing a directory can hide a prior leaf below it.
+                let mut visible = true;
+                for parent in super::branch::parents(path) {
+                    match wt.lstat(parent)? {
+                        Some(meta) if meta.kind == Kind::Dir => {}
+                        None => {
+                            visible = false;
+                            break;
+                        }
+                        Some(_) if old.contains_key(parent) || target.contains_key(parent) => {
+                            visible = false;
+                            break;
+                        }
+                        Some(_) => return Err(conflict(path)),
+                    }
+                }
+                if !visible {
+                    continue;
+                }
+                let Some(meta) = wt.lstat(path)? else {
+                    continue;
+                };
+                if meta.kind == Kind::Dir {
+                    if old.contains_key(path) && target.contains_key(path) {
+                        return Err(conflict(path));
+                    }
+                    continue;
+                }
+                let mut matched = false;
+                for leaf in [old.get(path), target.get(path)].into_iter().flatten() {
+                    if check_content(wt, path, *leaf, self.db, trust_mode)? {
+                        observed.insert(path.clone(), *leaf);
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return Err(conflict(path));
+                }
+            }
+            Checkout::new(
+                local,
+                Some(wt),
+                &observed,
+                &target,
+                &changed,
+                false,
+                self.db,
+            )?
+        } else {
+            let mut checkout =
+                Checkout::new(local, Some(wt), &old, &target, &changed, true, self.db)?;
+            checkout.require_clean_tree(wt, &old, self.db)?;
+            checkout.refuse_untracked_overwrites(&old)?;
+            checkout
+        };
+        let mut journal = LockFile::acquire_at(git, JOURNAL)?;
+        let already = read(git, JOURNAL, JOURNAL_LIMIT)?;
+        if already.is_some() != recovery
+            || (recovery && already.as_deref() != Some(&plan.encode()?))
+        {
+            return Err(conflict(JOURNAL));
+        }
+        let mut head_lock = LockFile::acquire_at(git, HEAD)?;
+        let mut index_lock = LockFile::acquire_at(git, b"index")?;
+        let _packed = LockFile::acquire_at(&local.common, b"packed-refs")?;
+        let mut branch_guards = Vec::new();
+        let branches: BTreeSet<_> = [&plan.old, &plan.target]
+            .into_iter()
+            .filter_map(|head| match head {
+                Head::Branch(name) => Some(name.as_slice()),
+                Head::Detached(_) => None,
+            })
+            .collect();
+        for branch in branches {
+            branch_guards.push(LockFile::acquire_at(&local.common, branch)?);
+        }
+        let mut busy = BTreeMap::new();
+        for name in [START, NAMES, LOG, TERMS, EXPECTED, ANCESTORS] {
+            busy.insert(name.to_vec(), LockFile::acquire_at(git, name)?);
+        }
+        if plan
+            .changes
+            .iter()
+            .any(|edit| edit.name.starts_with(b"refs/bisect/"))
+            && git.lstat(REFS)?.is_none()
+        {
+            create_ref_dirs(git, b"refs/bisect/bad")?;
+        }
+        if plan.changes.iter().any(|edit| edit.name == HEAD_LOG) {
+            create_ref_dirs(git, HEAD_LOG)?;
+        }
+        for edit in &plan.changes {
+            if !busy.contains_key(&edit.name) {
+                busy.insert(edit.name.clone(), LockFile::acquire_at(git, &edit.name)?);
+            }
+            let actual = read(git, &edit.name, LIMIT)?;
+            if actual != edit.before && !(recovery && actual == edit.after) {
+                return Err(conflict(&edit.name));
+            }
+            if let Some(after) = edit.after.as_ref().filter(|_| edit.before != edit.after) {
+                if edit.name.starts_with(b"refs/bisect/") {
+                    let object = parse_oid(local.hash(), after.trim_ascii_end())?;
+                    if object.as_bytes().iter().all(|&byte| byte == 0)
+                        || self.db.read(object)?.kind != ObjectKind::Commit
+                        || (edit.name != b"refs/bisect/bad"
+                            && !edit.name.ends_with(&object.to_hex()?))
+                    {
+                        return Err(malformed());
+                    }
+                    local.sync_object(object)?;
+                }
+                let lock = busy.get_mut(&edit.name).ok_or_else(malformed)?;
+                lock.write_all(after)?;
+                lock.sync_content()?;
+            }
+        }
+        local.check_head(&current, Some(id))?;
+        for (head, expected) in [(&plan.old, plan.old_id), (&plan.target, plan.target_id)] {
+            if local.head_oid(head)? != Some(expected) {
+                return Err(conflict(HEAD));
+            }
+        }
+        if let Head::Branch(branch) = &plan.target {
+            local.require_unused(branch, current == plan.target)?;
+        }
+        snapshot.confirm(git)?;
+        checkout.confirm(wt)?;
+        guard.confirm_ownership()?;
+        if checkout_needed {
+            local.sync_object(plan.target_id)?;
+            head_lock.write_all(&plan.target.encode()?)?;
+            head_lock.sync_content()?;
+            index_lock.write_all(&tree_index(local.hash(), &target)?)?;
+            index_lock.sync_content()?;
+        }
+        for lock in busy
+            .values()
+            .chain(&branch_guards)
+            .chain([&head_lock, &index_lock, &_packed])
+        {
+            lock.confirm_ownership()?;
+        }
+        failpoint("bisect.before-journal")?;
+        if !recovery {
+            journal.write_all(&plan.encode()?)?;
+            journal.commit()?;
+        } else {
+            journal.confirm_ownership()?;
+        }
+        failpoint("bisect.after-journal")?;
+        for edit in plan
+            .changes
+            .iter()
+            .filter(|edit| edit.name == START && edit.before.is_none())
+        {
+            publish(git, &mut busy, edit, recovery)?;
+        }
+        if checkout_needed {
+            checkout.apply(wt, None)?;
+            failpoint("bisect.after-worktree")?;
+            index_lock.publish_synced()?;
+            failpoint("bisect.after-index")?;
+            if let Some(edit) = plan.changes.iter().find(|edit| edit.name == HEAD_LOG) {
+                publish(git, &mut busy, edit, recovery)?;
+            }
+            head_lock.publish_synced()?;
+        }
+        failpoint("bisect.after-head")?;
+        for edit in plan
+            .changes
+            .iter()
+            .filter(|edit| edit.name != HEAD_LOG && (edit.name != START || edit.before.is_some()))
+        {
+            publish(git, &mut busy, edit, recovery)?;
+            failpoint("bisect.after-state-file")?;
+        }
+        failpoint("bisect.before-journal-removal")?;
+        git.unlink(JOURNAL)?;
+        git.sync()
+    }
+}
+
+fn publish(
+    git: &Anchor,
+    locks: &mut BTreeMap<Vec<u8>, LockFile<'_>>,
+    edit: &Mutation,
+    recovery: bool,
+) -> Result<(), Error> {
+    let lock = locks.remove(&edit.name).ok_or_else(malformed)?;
+    lock.confirm_ownership()?;
+    let actual = read(git, &edit.name, LIMIT)?;
+    if actual != edit.before && !(recovery && actual == edit.after) {
+        return Err(conflict(&edit.name));
+    }
+    if actual == edit.after {
+        return Ok(());
+    }
+    if edit.after.is_some() {
+        lock.publish_synced()
+    } else {
+        git.unlink(&edit.name)?;
+        if let Some((parent, _)) = edit
+            .name
+            .iter()
+            .rposition(|&byte| byte == b'/')
+            .map(|i| edit.name.split_at(i))
+        {
+            git.sub(parent)?.sync()
+        } else {
+            git.sync()
+        }
+    }
+}
+
+type Graph = HashMap<ObjectId, Vec<ObjectId>>;
+
+fn graph(
+    reader: &mut ReadSession<&ObjectDatabase>,
+    mut pending: Vec<ObjectId>,
+    exclude: &Graph,
+) -> Result<Graph, Error> {
+    let mut graph = HashMap::new();
+    let mut links = 0;
+    while let Some(id) = pending.pop() {
+        if exclude.contains_key(&id) || graph.contains_key(&id) {
+            continue;
+        }
+        let object = reader.read(id.oid())?;
+        if object.kind != ObjectKind::Commit {
+            return Err(malformed());
+        }
+        let parents = commit_parents(&object.data, id.kind())?
+            .into_iter()
+            .filter(|parent| !exclude.contains_key(parent))
+            .collect::<Vec<_>>();
+        links += parents.len();
+        if graph.len() >= 262_144 || links > 4_000_000 {
+            return Err(Error::UnsupportedHistory("bisect graph exceeds limits"));
+        }
+        pending.extend(&parents);
+        graph.insert(id, parents);
+    }
+    Ok(graph)
+}
+
+/// Count unique ancestors including the commit itself. Linear chains and
+/// single-parent branches reuse the parent's count. Merge nodes walk the union.
+fn midpoint(graph: &Graph, skip: &HashSet<ObjectId>) -> Result<(Option<ObjectId>, usize), Error> {
+    let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
+    let mut indegree = HashMap::new();
+    let mut ready = VecDeque::new();
+    let mut edge_count = 0usize;
+    for (&id, parents) in graph {
+        edge_count += parents.len();
+        for &parent in parents {
+            children.entry(parent).or_default().push(id);
+        }
+        indegree.insert(id, parents.len());
+        if parents.is_empty() {
+            ready.push_back(id);
+        }
+    }
+    let mut counts = HashMap::new();
+    let mut best = None;
+    let mut visited = HashSet::new();
+    let mut pending = Vec::new();
+    let mut work = 0usize;
+    while let Some(id) = ready.pop_front() {
+        let count = match graph[&id].as_slice() {
+            [] => 1,
+            [parent] => 1 + counts[parent],
+            _ => {
+                visited.clear();
+                pending.push(id);
+                while let Some(node) = pending.pop() {
+                    work += 1;
+                    if work > 64_000_000 {
+                        return Err(Error::UnsupportedHistory(
+                            "bisect merge reachability exceeds limits",
+                        ));
+                    }
+                    if visited.insert(node) {
+                        pending.extend(&graph[&node]);
+                    }
+                }
+                visited.len()
+            }
+        };
+        counts.insert(id, count);
+        if !skip.contains(&id) {
+            let key = (
+                count.min(graph.len() - count),
+                std::cmp::Reverse(count),
+                std::cmp::Reverse(id),
+            );
+            if best.is_none_or(|previous| key > previous) {
+                best = Some(key);
+            }
+        }
+        if let Some(children) = children.get(&id) {
+            for child in children {
+                let degree = indegree.get_mut(child).ok_or_else(malformed)?;
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.push_back(*child);
+                }
+            }
+        }
+    }
+    if counts.len() != graph.len() {
+        return Err(Error::GraphCycle);
+    }
+    Ok((
+        best.map(|(_, _, id)| id.0),
+        graph.len() + 2 * edge_count + work,
+    ))
+}
+
+struct Mutation {
+    name: Vec<u8>,
+    before: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
+}
+
+struct Plan {
+    old: Head,
+    old_id: Oid,
+    target: Head,
+    target_id: Oid,
+    changes: Vec<Mutation>,
+}
+
+impl Plan {
+    fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut out = b"rgit-bisect-v1\n".to_vec();
+        for field in [
+            self.old.encode()?,
+            self.old_id.to_hex()?,
+            self.target.encode()?,
+            self.target_id.to_hex()?,
+        ] {
+            field_write(&mut out, Some(&field))?;
+        }
+        for edit in &self.changes {
+            field_write(&mut out, Some(&edit.name))?;
+            field_write(&mut out, edit.before.as_deref())?;
+            field_write(&mut out, edit.after.as_deref())?;
+        }
+        if out.len() > JOURNAL_LIMIT {
+            return Err(malformed());
+        }
+        Ok(out)
+    }
+
+    fn decode(bytes: &[u8], hash: HashKind) -> Result<Self, Error> {
+        let mut fields = bytes
+            .strip_prefix(b"rgit-bisect-v1\n")
+            .ok_or_else(malformed)?;
+        let mut head = || -> Result<(Head, Oid), Error> {
+            let head = field_read(&mut fields)?.ok_or_else(malformed)?;
+            let id = parse_oid(hash, field_read(&mut fields)?.ok_or_else(malformed)?)?;
+            let head = if let Some(branch) = head
+                .strip_prefix(b"ref: ")
+                .and_then(|bytes| bytes.strip_suffix(b"\n"))
+            {
+                validate_branch_ref(branch)?;
+                Head::Branch(branch.to_vec())
+            } else if head == direct(id)? {
+                Head::Detached(id)
+            } else {
+                return Err(malformed());
+            };
+            Ok((head, id))
+        };
+        let (old, old_id) = head()?;
+        let (target, target_id) = head()?;
+        let mut changes = Vec::new();
+        let mut seen = HashSet::new();
+        while !fields.is_empty() {
+            let name = field_read(&mut fields)?.ok_or_else(malformed)?;
+            if !(matches!(
+                name,
+                START | LOG | NAMES | TERMS | EXPECTED | ANCESTORS | HEAD_LOG
+            ) || valid_mark(hash, name))
+                || !seen.insert(name)
+            {
+                return Err(malformed());
+            }
+            let before = field_read(&mut fields)?.map(<[u8]>::to_vec);
+            let after = field_read(&mut fields)?.map(<[u8]>::to_vec);
+            changes.push(Mutation {
+                name: name.to_vec(),
+                before,
+                after,
+            });
+        }
+        Ok(Self {
+            old,
+            old_id,
+            target,
+            target_id,
+            changes,
+        })
+    }
+}
+
+fn field_write(out: &mut Vec<u8>, value: Option<&[u8]>) -> Result<(), Error> {
+    if let Some(value) = value {
+        if value.len() > LIMIT {
+            return Err(malformed());
+        }
+        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        out.extend_from_slice(value);
+    } else {
+        out.extend_from_slice(&u32::MAX.to_be_bytes());
+    }
+    Ok(())
+}
+
+fn field_read<'a>(data: &mut &'a [u8]) -> Result<Option<&'a [u8]>, Error> {
+    let (size, rest) = data.split_at_checked(4).ok_or_else(malformed)?;
+    let len = u32::from_be_bytes(size.try_into().map_err(|_| malformed())?);
+    if len == u32::MAX {
+        *data = rest;
+        return Ok(None);
+    }
+    if len as usize > LIMIT {
+        return Err(malformed());
+    }
+    let (value, rest) = rest.split_at_checked(len as usize).ok_or_else(malformed)?;
+    *data = rest;
+    Ok(Some(value))
+}
+
+fn validate_branch_ref(name: &[u8]) -> Result<(), Error> {
+    if !name.starts_with(b"refs/heads/") || rgit_kernel::refname::validate_refname(name).is_err() {
+        return Err(Error::InvalidRefName(name.to_vec()));
+    }
+    rgit_kernel::path::validate_path(name)?;
+    Ok(())
+}
+
+fn valid_mark(hash: HashKind, name: &[u8]) -> bool {
+    matches!(name, b"refs/bisect/bad")
+        || name
+            .strip_prefix(b"refs/bisect/good-")
+            .or_else(|| name.strip_prefix(b"refs/bisect/skip-"))
+            .is_some_and(|suffix| parse_oid(hash, suffix).is_ok())
+}
+
+fn word(mark: BisectMark) -> &'static str {
+    match mark {
+        BisectMark::Good => "good",
+        BisectMark::Bad => "bad",
+        BisectMark::Skip => "skip",
+    }
+}
+
+fn shell_quote(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    if bytes.iter().any(|byte| b"\0\r\n".contains(byte)) {
+        return Err(malformed());
+    }
+    out.push(b'\'');
+    for &byte in bytes {
+        if byte == b'\'' {
+            out.extend_from_slice(b"'\\''");
+        } else {
+            out.push(byte);
+        }
+    }
+    out.push(b'\'');
+    Ok(())
+}
+
+fn malformed() -> Error {
+    store_corrupt("Malformed bisect session")
+}
+
+fn conflict(name: &[u8]) -> Error {
+    WorkflowError::Conflict(name.to_vec()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: usize) -> ObjectId {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        ObjectId::Sha256(bytes)
+    }
+
+    #[test]
+    fn midpoint_matches_transitive_closure_for_every_five_node_dag() -> Result<(), Error> {
+        const N: usize = 5;
+        let edges: Vec<_> = (0..N)
+            .flat_map(|child| (0..child).map(move |parent| (child, parent)))
+            .collect();
+        for bits in 0..(1 << edges.len()) {
+            let mut graph: Graph = (0..N).map(|node| (id(node), Vec::new())).collect();
+            let mut reachable = [[false; N]; N];
+            for (node, row) in reachable.iter_mut().enumerate() {
+                row[node] = true;
+            }
+            for (i, &(child, parent)) in edges.iter().enumerate() {
+                if bits & (1 << i) != 0 {
+                    graph
+                        .get_mut(&id(child))
+                        .ok_or_else(malformed)?
+                        .push(id(parent));
+                    reachable[child][parent] = true;
+                }
+            }
+            for via in 0..N {
+                for child in 0..N {
+                    for parent in 0..N {
+                        reachable[child][parent] |= reachable[child][via] && reachable[via][parent];
+                    }
+                }
+            }
+            for excluded in [0, 1, 0b10101, 0b11111] {
+                let skip: HashSet<_> = (0..N)
+                    .filter(|&node| excluded & (1 << node) != 0)
+                    .map(id)
+                    .collect();
+                let mut options: Vec<_> = reachable
+                    .iter()
+                    .enumerate()
+                    .filter(|(node, _)| excluded & (1 << node) == 0)
+                    .map(|(node, row)| {
+                        let ancestors = row.iter().filter(|&&connected| connected).count();
+                        (N - ancestors.min(N - ancestors), ancestors, node)
+                    })
+                    .collect();
+                options.sort_unstable();
+                assert_eq!(
+                    midpoint(&graph, &skip)?.0,
+                    options.first().map(|(_, _, node)| id(*node)),
+                    "DAG edge mask {bits:010b}, skipped {excluded:05b}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn midpoint_work_scales_linearly_on_single_parent_history() -> Result<(), Error> {
+        for len in [512, 1024, 2048] {
+            let graph = (0..len)
+                .map(|i| (id(i), if i == 0 { vec![] } else { vec![id(i - 1)] }))
+                .collect();
+            assert_eq!(
+                midpoint(&graph, &HashSet::new())?,
+                (Some(id(len / 2 - 1)), 3 * len - 2)
+            );
+        }
+        Ok(())
+    }
+}

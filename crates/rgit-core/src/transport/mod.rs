@@ -2,7 +2,7 @@
 
 mod client;
 mod push;
-mod quarantine;
+pub(crate) mod quarantine;
 pub use push::{PushOutcome, PushRef, PushStatus, push};
 pub(crate) use quarantine::links as object_links;
 mod transfer;

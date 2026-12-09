@@ -3,6 +3,7 @@ import RgitSpec.Dag
 import RgitSpec.PathSafety
 import RgitSpec.Index
 import RgitSpec.Daily
+import RgitSpec.Investigation
 import RgitSpec.WriteLifecycle
 import RgitSpec.Reftable
 import RgitSpec.Transport

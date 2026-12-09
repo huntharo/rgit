@@ -12,9 +12,10 @@ use rgit_core::write::{
     LocalRepository, MergePolicy, ObjectFormat, ResetMode, Signature, SwitchTarget, Worktree,
     WorktreeTarget,
 };
-use rgit_core::{BStr, GraphLimits, ObjectKind, Repository, UntrackedMode};
+use rgit_core::{BStr, DiffSource, GraphLimits, ObjectKind, Repository, UntrackedMode};
 
 mod daily;
+mod investigation;
 mod maintenance;
 mod pretty;
 
@@ -223,6 +224,24 @@ enum Command {
         #[arg(short = 'u', long, default_value = "normal", num_args = 0..=1, default_missing_value = "all")]
         untracked_files: String,
     },
+    /// Trace lines to the commits that introduced them.
+    Blame(investigation::BlameArgs),
+    /// Search history for the first bad commit.
+    Bisect {
+        #[command(subcommand)]
+        command: investigation::BisectCommand,
+    },
+    /// Show a reference's updates, newest first.
+    Reflog(investigation::ReflogArgs),
+    /// Summarize commits by author.
+    Shortlog(investigation::ShortlogArgs),
+    /// Exchange native Git bundles.
+    Bundle {
+        #[command(subcommand)]
+        command: investigation::BundleCommand,
+    },
+    /// Export a committed tree as tar or gzip-compressed tar.
+    Archive(investigation::ArchiveArgs),
     /// Show staged or unstaged changes, without invoking external diff drivers.
     Diff {
         #[arg(long, alias = "staged")]
@@ -243,6 +262,10 @@ enum Command {
         no_ext_diff: bool,
         #[arg(long)]
         no_textconv: bool,
+        #[arg(num_args = 0..=2)]
+        revisions: Vec<OsString>,
+        #[arg(last = true)]
+        paths: Vec<OsString>,
     },
     /// List index paths and optionally their object IDs, modes and stages.
     LsFiles {
@@ -424,7 +447,12 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         out.flush()?;
         return Ok(code);
     }
+    if let Some(code) = investigation::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
     let repo = match cli.command {
+        Command::Diff { .. } => Repository::discover_history(&directory)?,
         Command::Merge { .. }
         | Command::CherryPick(_)
         | Command::Revert(_)
@@ -438,6 +466,12 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         return Ok(code);
     }
     match cli.command {
+        Command::Blame(_)
+        | Command::Bisect { .. }
+        | Command::Reflog(_)
+        | Command::Shortlog(_)
+        | Command::Bundle { .. }
+        | Command::Archive(_) => unreachable!("investigation command was handled above"),
         Command::Repack(_)
         | Command::Gc
         | Command::CommitGraph { .. }
@@ -701,13 +735,23 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
             quiet,
             exit_code,
             nul,
+            revisions,
+            paths,
             ..
         } => {
-            let entries = repo.diff_entries(cached)?;
+            let source = match (cached, &revisions[..]) {
+                (false, []) => DiffSource::IndexToWorktree,
+                (true, []) => DiffSource::HeadToIndex,
+                (true, [rev]) => DiffSource::TreeToIndex(os_bytes(rev)?),
+                (false, [rev]) => DiffSource::TreeToWorktree(os_bytes(rev)?),
+                (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
+                _ => return Err("diff --cached accepts at most one revision".into()),
+            };
+            let paths = investigation::paths(&repo, &directory, &paths)?;
+            let patch = !(quiet || name_only || name_status);
+            let (entries, mut output) = repo.diff_selected(source, &paths, patch)?;
             let different = !entries.is_empty();
             if !quiet {
-                // Finish decoding and formatting before emitting any bytes.
-                let mut output = Vec::new();
                 if name_only || name_status {
                     for entry in entries {
                         if name_status {
@@ -715,8 +759,6 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                         }
                         write_entry_path(&mut output, &entry.path, nul, false)?;
                     }
-                } else {
-                    output = repo.diff_patch(cached)?;
                 }
                 out.write_all(&output)?;
             }

@@ -13,6 +13,7 @@
 //! - Shared files are replaced only via `<path>.lock` then rename; a file is
 //!   never rewritten in place. A held lock refuses the operation.
 
+mod bisect;
 mod branch;
 mod commit;
 mod config;
@@ -35,6 +36,7 @@ mod tag;
 mod worktree;
 
 pub use crate::fsx::Hardening as FilesystemHardening;
+pub use bisect::{BisectAction, BisectMark, BisectOutcome};
 pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
 pub use commit::{AmendRequest, CommitOutcome, CommitRequest, Signature};
 pub use index::{AddOutcome, AddRefusal};
@@ -67,4 +69,33 @@ pub(crate) use sys::{open_leaf_nofollow, rename_noreplace};
 /// runtime fallback between them.
 pub fn filesystem_hardening() -> FilesystemHardening {
     crate::fsx::HARDENING
+}
+
+/// Publish a user-selected archive or bundle file atomically.
+pub fn publish_interchange_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), crate::Error> {
+    use crate::fsx::{Anchor, Kind, Root};
+
+    let leaf = path.file_name().ok_or(crate::Error::UnsupportedCapability(
+        "interchange output must name a file",
+    ))?;
+    let name = branch::native_bytes(leaf)?;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let directory = Anchor::open(parent, Root::Worktree)?;
+    let previous = directory.lstat(&name)?;
+    if previous.is_some_and(|meta| !matches!(meta.kind, Kind::File { .. })) {
+        return Err(crate::Error::InvalidPath(name));
+    }
+    let mut lock = LockFile::acquire_at(&directory, &name)?;
+    if directory.lstat(&name)? != previous {
+        return Err(branch::WorkflowError::Conflict(name).into());
+    }
+    lock.write_all(bytes)?;
+    lock.sync_content()?;
+    if directory.lstat(&name)? != previous {
+        return Err(branch::WorkflowError::Conflict(name).into());
+    }
+    lock.publish_synced()
 }
