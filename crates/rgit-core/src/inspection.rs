@@ -300,11 +300,15 @@ fn decode_native_index(
         } else {
             Vec::new()
         };
-        let end = body
-            .iter()
-            .position(|&byte| byte == 0)
-            .ok_or(KernelError::Truncated)?;
-        path.extend_from_slice(take(&mut body, end)?);
+        let short = flags & NAME_LEN;
+        let suffix_len = if version != 4 && short != NAME_LEN {
+            usize::from(short)
+        } else {
+            body.iter()
+                .position(|&byte| byte == 0)
+                .ok_or(KernelError::Truncated)?
+        };
+        path.extend_from_slice(take(&mut body, suffix_len)?);
         if usize::from(flags & NAME_LEN) != path.len().min(usize::from(NAME_LEN)) {
             return Err(KernelError::InvalidIndexEntry.into());
         }
