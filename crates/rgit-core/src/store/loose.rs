@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{BufRead, Read};
 
 use rgit_kernel::oid::{ObjectHeader, parse_loose};
 use sha2::{Digest, Sha256};
@@ -74,20 +74,31 @@ pub(super) fn verify(oid: Oid, object: &Object) -> Result<(), Error> {
 
 /// Inflate exactly one complete zlib stream. The bounded scratch buffer also
 /// gives zlib space to finish its trailer when output lands on the limit.
-pub(super) fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(super) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let output = inflate_stream(&mut input, limit)?;
+    if !input.is_empty() {
+        return Err(Error::Malformed("trailing zlib data"));
+    }
+    Ok(output)
+}
+
+/// Inflate one stream, leaving any later pack entries unread.
+pub(super) fn inflate_stream(input: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Error> {
     let mut stream = Inflate::new(true, 15);
     let mut output = Vec::new();
     let mut scratch = [0; 32 * 1024];
-    let mut consumed = 0;
     loop {
         let available = (limit - output.len() + 1).min(scratch.len());
+        let before = stream.total_in();
         let status = stream
             .decompress(
-                &input[consumed..],
+                input.fill_buf()?,
                 &mut scratch[..available],
                 InflateFlush::NoFlush,
             )
             .map_err(Error::Inflate)?;
+        let read = (stream.total_in() - before) as usize;
+        input.consume(read);
         let written = stream.total_out() as usize - output.len();
         if written > limit - output.len() {
             return Err(Error::Limit("inflated object size"));
@@ -96,16 +107,11 @@ pub(super) fn inflate(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
             .try_reserve(written)
             .map_err(|_| Error::Limit("inflated object allocation"))?;
         output.extend_from_slice(&scratch[..written]);
-        let next = stream.total_in() as usize;
         if status == Status::StreamEnd {
-            if next != input.len() {
-                return Err(Error::Malformed("trailing zlib data"));
-            }
             return Ok(output);
         }
-        if consumed == next && written == 0 {
+        if read == 0 && written == 0 {
             return Err(Error::Malformed("truncated zlib stream"));
         }
-        consumed = next;
     }
 }

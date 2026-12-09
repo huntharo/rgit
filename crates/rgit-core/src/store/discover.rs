@@ -38,7 +38,18 @@ impl Repository {
         if fsx::HARDENING != Hardening::Anchored {
             return Err(Error::Unsupported("anchored repository reads"));
         }
-        let start = start.as_ref().canonicalize()?;
+        let original = start.as_ref();
+        // Preserve the caller's spelling in paths and diagnostics. Resolve
+        // parent components before walking ancestors, since a parent above a
+        // symlink must be determined by the filesystem.
+        let start = if original
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            original.canonicalize()?
+        } else {
+            std::path::absolute(original)?
+        };
         for path in start.ancestors() {
             let candidate = Anchor::open(path, Root::Worktree)?;
             match candidate.lstat(b".git")?.map(|meta| meta.kind) {

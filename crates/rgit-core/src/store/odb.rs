@@ -105,7 +105,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             let (kind, data) = catalog.read(slot, entry)?;
             if let pack::Kind::Object(kind) = kind {
                 let object = Object { kind, data };
-                loose::verify(entry.oid, &object)?;
+                if let Some(oid) = entry.oid {
+                    loose::verify(oid, &object)?;
+                }
                 break object;
             }
             if deltas.len() == DELTA_LIMIT {
@@ -118,11 +120,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             deltas.push((entry.oid, data));
             match kind {
                 pack::Kind::Object(_) => return Err(Error::Malformed("delta kind")),
-                pack::Kind::Offset(offset) => entry = catalog.index(slot)?.at(offset)?,
+                pack::Kind::Offset(offset) => entry = catalog.at(slot, offset, None)?,
                 pack::Kind::Reference(base) => {
                     // A closed pack normally contains its base. Keep this
                     // lookup pack-local first even if MIDX chose a duplicate.
-                    if let Some(base_entry) = catalog.index(slot)?.find(base)? {
+                    if let Some(base_entry) = catalog
+                        .index(slot)?
+                        .map(|index| index.find(base))
+                        .transpose()?
+                        .flatten()
+                    {
                         entry = base_entry;
                     } else if let Some(object) = loose::read(&db.objects, base)? {
                         break object;
@@ -134,7 +141,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         };
         for (id, delta) in deltas.into_iter().rev() {
             object.data = pack::apply_delta(&object.data, &delta)?;
-            loose::verify(id, &object)?;
+            if let Some(id) = id {
+                loose::verify(id, &object)?;
+            }
         }
         Ok(object)
     }
@@ -173,9 +182,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
         }
         if let Some(Some(catalog)) = &mut self.catalog {
-            for slot in 0..catalog.slots.len() {
-                for oid in catalog.index(slot)?.with_prefix(prefix, hex.len()) {
+            if let Some(midx) = &catalog.midx {
+                for oid in midx.with_prefix(db.kind, prefix, hex.len()) {
                     record(oid?)?;
+                }
+            }
+            for slot in 0..catalog.slots.len() {
+                if let Some(index) = catalog.index(slot)? {
+                    for oid in index.with_prefix(prefix, hex.len()) {
+                        record(oid?)?;
+                    }
                 }
             }
         }
@@ -244,14 +260,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 }
 
-pub(super) fn matches_prefix(bytes: &[u8], prefix: &[u8], digits: usize) -> bool {
-    let whole = digits / 2;
-    bytes.starts_with(&prefix[..whole])
-        && (digits.is_multiple_of(2) || bytes[whole] & 0xf0 == prefix[whole] & 0xf0)
-}
-
 struct Slot {
     idx_name: Vec<u8>,
+    has_index: bool,
     index: Option<Index>,
     pack: Option<Pack>,
 }
@@ -294,20 +305,28 @@ impl Catalog {
                 }
             }
         }
-        for name in &names {
-            if on_disk.remove(name).is_none() {
+        let mut slots = Vec::new();
+        for name in names.drain(..) {
+            if !valid_idx(&name, hash) {
                 return Err(Error::Malformed("multi-pack-index pack name"));
             }
-        }
-        names.extend(on_disk.into_keys());
-        let slots = names
-            .into_iter()
-            .map(|idx_name| Slot {
-                idx_name,
+            let has_index = on_disk.remove(&name).is_some();
+            slots.push(Slot {
+                idx_name: name,
+                has_index,
                 index: None,
                 pack: None,
-            })
-            .collect();
+            });
+        }
+        slots.extend(on_disk.into_keys().map(|idx_name| Slot {
+            idx_name,
+            has_index: true,
+            index: None,
+            pack: None,
+        }));
+        if slots.len() > PACK_LIMIT {
+            return Err(Error::Limit("pack count"));
+        }
         Ok(Some(Self {
             pack_dir,
             hash,
@@ -317,12 +336,12 @@ impl Catalog {
         }))
     }
 
-    fn index(&mut self, slot: usize) -> Result<&Index, Error> {
+    fn index(&mut self, slot: usize) -> Result<Option<&Index>, Error> {
         let slot = self
             .slots
             .get_mut(slot)
             .ok_or(Error::Malformed("pack index slot"))?;
-        if slot.index.is_none() {
+        if slot.has_index && slot.index.is_none() {
             let raw = read_optional(
                 &self.pack_dir,
                 &slot.idx_name,
@@ -332,23 +351,31 @@ impl Catalog {
             self.index_budget -= raw.len();
             slot.index = Some(Index::parse(self.hash, raw)?);
         }
-        slot.index
-            .as_ref()
-            .ok_or(Error::Malformed("pack index slot"))
+        Ok(slot.index.as_ref())
     }
 
-    fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, Error> {
-        if let Some((slot, offset)) = self.midx.as_ref().and_then(|midx| midx.find(oid)) {
-            let entry = self.index(slot)?.at(offset)?;
-            if entry.oid != oid {
+    fn at(&mut self, slot: usize, offset: u64, oid: Option<Oid>) -> Result<Entry, Error> {
+        if let Some(index) = self.index(slot)? {
+            let entry = index.at(offset)?;
+            if oid.is_some() && entry.oid != oid {
                 return Err(Error::Malformed(
                     "multi-pack-index does not match pack index",
                 ));
             }
-            return Ok(Some((slot, entry)));
+            Ok(entry)
+        } else {
+            Ok(Entry::from_offset(offset, oid))
+        }
+    }
+
+    fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, Error> {
+        if let Some((slot, offset)) = self.midx.as_ref().and_then(|midx| midx.find(oid)) {
+            return Ok(Some((slot, self.at(slot, offset, Some(oid))?)));
         }
         for slot in 0..self.slots.len() {
-            if let Some(entry) = self.index(slot)?.find(oid)? {
+            if let Some(index) = self.index(slot)?
+                && let Some(entry) = index.find(oid)?
+            {
                 return Ok(Some((slot, entry)));
             }
         }
@@ -367,11 +394,12 @@ impl Catalog {
                 .ok_or(Error::Malformed("pack index name"))?
                 .to_vec();
             name.extend_from_slice(b".pack");
-            let index = slot
-                .index
-                .as_ref()
-                .ok_or(Error::Malformed("pack index slot"))?;
-            slot.pack = Some(Pack::open(&self.pack_dir, &name, index)?);
+            slot.pack = Some(Pack::open(
+                &self.pack_dir,
+                &name,
+                self.hash,
+                slot.index.as_ref(),
+            )?);
         }
         slot.pack
             .as_mut()
