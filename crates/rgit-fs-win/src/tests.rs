@@ -88,12 +88,12 @@ fn relative_operations_preserve_identity_and_no_replace() -> io::Result<()> {
     let our_id = file_id(lock.file())?;
     assert_ne!(our_id, id);
     assert_eq!(
-        dest.rename(&lock, target_name, false)
+        dest.rename(&lock, target_name, RenameMode::New)
             .err()
             .map(|error| error.kind()),
         Some(io::ErrorKind::AlreadyExists),
     );
-    dest.rename(&lock, target_name, true)?;
+    dest.rename(&lock, target_name, RenameMode::Replace)?;
     let (published, _) = dest.open_entry(target_name, Open::Metadata)?;
     assert_eq!(file_id(&published)?, our_id);
     assert_eq!(file_id(&target)?, id);
@@ -105,7 +105,7 @@ fn relative_operations_preserve_identity_and_no_replace() -> io::Result<()> {
     assert!(dest.names()?.is_empty());
 
     let source = root.open_rename_source(source_name)?;
-    dest.rename(&source, target_name, false)?;
+    dest.rename(&source, target_name, RenameMode::New)?;
     assert_eq!(dest.names()?, [OsStr::new("target")]);
     Ok(())
 }

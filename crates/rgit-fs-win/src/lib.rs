@@ -32,6 +32,8 @@ pub use reparse::read_symlink;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
 const MAX_LEAF: usize = 255;
+// FileRenameInformationEx uses the same flag values as FILE_RENAME_INFO.
+const IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0040;
 
 pub struct Directory {
     file: File,
@@ -54,6 +56,14 @@ pub enum Open {
     Create,
     Append,
     Delete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RenameMode {
+    New,
+    Replace,
+    /// Permit atomic replacement of a read-only generated file.
+    ReplaceReadOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,14 +208,27 @@ impl Directory {
     }
 
     /// Rename the open source itself, holding the destination directory.
-    pub fn rename(&self, source: &RenameSource, name: &OsStr, replace: bool) -> io::Result<()> {
-        let flags = if replace {
+    pub fn rename(&self, source: &RenameSource, name: &OsStr, mode: RenameMode) -> io::Result<()> {
+        let replacing = mode != RenameMode::New;
+        let mut flags = if replacing {
             FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
         } else {
             0
         };
+        if mode == RenameMode::ReplaceReadOnly {
+            // A Git-generated pack index may carry the read-only attribute.
+            // Replace the name without modifying the old file's attributes.
+            match self.open_entry(name, Open::Metadata) {
+                Ok((target, _)) if target.metadata()?.permissions().readonly() => {
+                    flags |= IGNORE_READONLY_ATTRIBUTE;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         let (info, bytes) = NameInformation::new(self, name, flags)?;
-        if replace {
+        if replacing {
             // The preceding publisher may still have its deny-delete lock
             // handle open on the destination after renaming it into place.
             return retry_namespace(|| rename_entry(source, &info, bytes), namespace_busy);

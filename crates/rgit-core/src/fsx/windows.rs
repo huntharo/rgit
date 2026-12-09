@@ -8,7 +8,7 @@ use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use rgit_fs_win::{Directory, Open, RenameSource};
+use rgit_fs_win::{Directory, Open, RenameMode, RenameSource};
 
 use super::{FileId, Kind, Meta};
 use crate::Error;
@@ -272,30 +272,30 @@ impl Dir {
                 "rename of a Windows reparse point",
             ));
         }
-        target.rename(&source, to, false)
+        target.rename(&source, to, RenameMode::New)
     }
 
     pub(crate) fn rename_replace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
         let from = self.parent(from)?;
         let source = from.dir().open_rename_source(&from.leaf)?;
         require_regular(kind(source.file())?)?;
-        self.rename(&source, to, true)
+        self.rename(&source, to, RenameMode::Replace)
     }
 
     pub(crate) fn rename_lock(
         &self,
         file: &RenameSource,
         to: &[u8],
-        replace: bool,
+        mode: RenameMode,
     ) -> Result<(), Error> {
-        self.rename(file, to, replace)
+        self.rename(file, to, mode)
     }
 
-    fn rename(&self, file: &RenameSource, to: &[u8], replace: bool) -> Result<(), Error> {
+    fn rename(&self, file: &RenameSource, to: &[u8], mode: RenameMode) -> Result<(), Error> {
         let destination = self.parent(to)?;
         destination
             .dir()
-            .rename(file, &destination.leaf, replace)
+            .rename(file, &destination.leaf, mode)
             .map_err(|error| {
                 destination.mutation_error(error, "handle-relative rename with POSIX semantics")
             })

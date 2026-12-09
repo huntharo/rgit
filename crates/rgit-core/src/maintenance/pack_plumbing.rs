@@ -368,7 +368,7 @@ pub fn index_pack_file(
     check_file(&pack_dir, pack_name, Some(old_pack))?;
     check_file(&dir, name, old_index)?;
     failpoint("pack-plumbing.before-index")?;
-    lock.publish_synced()?;
+    lock.publish_replacing_readonly()?;
     Ok(result.hash.into())
 }
 
@@ -528,7 +528,7 @@ fn publish_pair_at(
     }
     check_file(idx_dir, idx_name, old_index)?;
     failpoint("pack-plumbing.before-index")?;
-    idx_lock.publish_synced()
+    idx_lock.publish_replacing_readonly()
 }
 
 fn pack_files(pack: &Anchor) -> Result<BTreeMap<Vec<u8>, crate::fsx::Meta>, Error> {

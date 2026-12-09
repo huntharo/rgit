@@ -186,9 +186,9 @@ impl Anchor {
         &self,
         file: &rgit_fs_win::RenameSource,
         to: &[u8],
-        replace: bool,
+        mode: rgit_fs_win::RenameMode,
     ) -> Result<(), Error> {
-        self.inner.rename_lock(file, to, replace)
+        self.inner.rename_lock(file, to, mode)
     }
 
     #[cfg(windows)]

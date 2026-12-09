@@ -621,7 +621,32 @@ fn standalone_indexing_and_garbage_counts_match_c_git() -> Result {
     assert!(pack.status.success());
 
     fs::write(root.join("outside.pack"), &pack.stdout)?;
-    same(&root, &["index-pack", "--strict", "outside.pack"])?;
+    let args = ["index-pack", "--strict", "outside.pack"];
+    let expected = git(&root, &args)?;
+    let index = root.join("outside.idx");
+    let expected_index = fs::read(&index)?;
+    let refreshed = ok(&mut native(&root), &args)?;
+    assert_eq!(refreshed.stdout, expected.stdout);
+    assert_eq!(fs::read(&index)?, expected_index);
+
+    let stale = root.join("stale.idx");
+    fs::write(&stale, b"stale index")?;
+    // Use a read-only destination whose contents differ from the new index.
+    // Hold a second name to ensure replacement never changes the old inode.
+    let output = root.join("output.idx");
+    fs::hard_link(&stale, &output)?;
+    let mut permissions = fs::metadata(&stale)?.permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&stale, permissions)?;
+    let actual = ok(
+        &mut native(&root),
+        &["index-pack", "--strict", "-o", "output.idx", "outside.pack"],
+    )?;
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(fs::read(&output)?, expected_index);
+    assert_eq!(fs::read(&stale)?, b"stale index");
+    assert!(fs::metadata(&stale)?.permissions().readonly());
+    assert_eq!(fs::read(root.join("outside.pack"))?, pack.stdout);
     same(&root, &["verify-pack", "-v", "outside.idx"])?;
     let custom = stream(
         native(&repo),

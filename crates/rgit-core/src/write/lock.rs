@@ -30,6 +30,13 @@ pub(crate) struct LockFile<'a> {
     released: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    New,
+    Replace,
+    ReplaceReadOnly,
+}
+
 enum LockHandle {
     File(File),
     #[cfg(windows)]
@@ -267,15 +274,21 @@ impl<'a> LockFile<'a> {
     /// Rename an already synced lock and sync its parent. Keep the
     /// reachability and ownership rechecks adjacent to the publication.
     pub(crate) fn publish_synced(self) -> Result<(), Error> {
-        self.publish(true)
+        self.publish(Publication::Replace)
+    }
+
+    /// Publish a generated file over a prior read-only copy. Windows needs
+    /// an explicit rename flag to match Unix's replacement behavior.
+    pub(crate) fn publish_replacing_readonly(self) -> Result<(), Error> {
+        self.publish(Publication::ReplaceReadOnly)
     }
 
     pub(crate) fn commit_new(self) -> Result<(), Error> {
         self.sync_content()?;
-        self.publish(false)
+        self.publish(Publication::New)
     }
 
-    fn publish(mut self, replace: bool) -> Result<(), Error> {
+    fn publish(mut self, publication: Publication) -> Result<(), Error> {
         super::failpoint("lock.before-rename")?;
         // Check identity while our descriptor is still open, so the inode
         // cannot have been freed and reused by a replacement lock.
@@ -302,7 +315,7 @@ impl<'a> LockFile<'a> {
             } => {
                 let target_display = display(root, target_rel);
                 #[cfg(not(windows))]
-                if replace {
+                if publication != Publication::New {
                     dir.get().rename_replace(_lock, target)?;
                 } else {
                     dir.get().rename_noreplace(_lock, target)?;
@@ -314,7 +327,11 @@ impl<'a> LockFile<'a> {
                         .ok_or(Error::Injected("lock reused"))?
                         .native()?,
                     target,
-                    replace,
+                    match publication {
+                        Publication::New => rgit_fs_win::RenameMode::New,
+                        Publication::Replace => rgit_fs_win::RenameMode::Replace,
+                        Publication::ReplaceReadOnly => rgit_fs_win::RenameMode::ReplaceReadOnly,
+                    },
                 )?;
                 self.released = true;
                 #[cfg(test)]
@@ -352,7 +369,7 @@ impl<'a> LockFile<'a> {
                 // rename. Unix keeps the descriptor open across the rename.
                 #[cfg(windows)]
                 drop(self.file.take());
-                if replace {
+                if publication != Publication::New {
                     std::fs::rename(lock_path, target)?;
                 } else {
                     super::rename_noreplace(lock_path, target)?;
