@@ -475,7 +475,15 @@ fn check_name(name: &[u8]) -> Result<(), Error> {
 fn check_key(key: &[u8], kind: BlockKind, header: Header) -> Result<(), Error> {
     match kind {
         BlockKind::Ref => check_name(key),
-        BlockKind::Log => header.check_update(split_log_key(key)?.1),
+        BlockKind::Log => {
+            // Reflog deletion and rewriting use the key of an older record.
+            // The table interval orders publications, while the key orders
+            // entries within a reflog.
+            if split_log_key(key)?.1 > header.max {
+                return Err(Error::UpdateRange);
+            }
+            Ok(())
+        }
         BlockKind::Object if !(2..=31.min(header.hash.width())).contains(&key.len()) => {
             Err(Error::Key)
         }
@@ -867,7 +875,7 @@ pub fn merge(tables: &[&Table]) -> Result<Option<Table>, Error> {
             if !matches!(entry.record, Record::Log(_)) {
                 return Err(Error::BlockType);
             }
-            table.header.check_update(split_log_key(&entry.key)?.1)?;
+            check_key(&entry.key, BlockKind::Log, table.header)?;
             logs.insert(entry.key.as_slice(), entry);
         }
     }

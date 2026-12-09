@@ -311,6 +311,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ustar_pax_member_sizes_and_checksums_follow_the_field_boundaries() -> Result<(), Error> {
+        for count in [10, 100, 1_000] {
+            let mut tar = Tar {
+                time: 1,
+                bytes: Vec::new(),
+            };
+            let mut expected_blocks = 0;
+            for n in 0..count {
+                let (path, link, kind) = match n % 5 {
+                    0 => (vec![b'a'; 100], vec![], b'0'),
+                    1 => (vec![b'a'; 101], vec![], b'0'),
+                    2 => (
+                        [vec![b'a'; 155], vec![b'/'], vec![b'b'; 100]].concat(),
+                        vec![],
+                        b'0',
+                    ),
+                    3 => (b"link".to_vec(), vec![b'a'; 100], b'2'),
+                    _ => (b"link".to_vec(), vec![b'a'; 101], b'2'),
+                };
+                let start = tar.bytes.len();
+                tar.entry(&path, kind, 0o755, &link, b"")?;
+                let extended = matches!(n % 5, 1 | 4);
+                expected_blocks += if extended { 3 } else { 1 };
+                let header = &tar.bytes[start..start + BLOCK];
+                assert_eq!(header[156], if extended { b'x' } else { kind });
+                assert_eq!(&header[257..265], b"ustar\x0000");
+                let want: u64 = header
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &byte)| u64::from(if (148..156).contains(&i) { b' ' } else { byte }))
+                    .sum();
+                let octal = std::str::from_utf8(&header[148..154])
+                    .map_err(|_| store_corrupt("checksum digits"))?;
+                assert_eq!(u64::from_str_radix(octal, 8).ok(), Some(want));
+                if extended {
+                    assert_eq!(tar.bytes[start + 2 * BLOCK + 156], kind);
+                }
+            }
+            eprintln!("{count} members: {} bytes emitted", tar.bytes.len());
+            assert_eq!(expected_blocks, count * 9 / 5);
+            assert_eq!(tar.bytes.len(), count * 9 / 5 * BLOCK);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pax_records_are_self_delimiting_at_decimal_boundaries() -> Result<(), Error> {
         for size in [0, 1, 8, 9, 10, 87, 88, 89, 90, 989, 990, 999, 1000] {
             let mut bytes = Vec::new();

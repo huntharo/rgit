@@ -15,7 +15,7 @@ pub fn mail_header(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     if bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err(invalid());
     }
-    if bytes.is_ascii() {
+    if bytes.is_ascii() && !bytes.windows(2).any(|pair| pair == b"=?") {
         return Ok(bytes.to_vec());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
@@ -318,4 +318,45 @@ fn rfc_date(bytes: &[u8]) -> Result<(i64, i32), Error> {
 
 fn invalid() -> Error {
     store_corrupt("Malformed patch mail")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mbox_header_folding_and_encoding_matrix() -> Result<(), Error> {
+        let separator =
+            |oid: &[u8]| [b"From ".as_slice(), oid, b" Mon Sep 17 00:00:00 2001\n"].concat();
+        let prefix = b"From: Test <test@example.invalid>\nDate: Thu, 1 Jan 2026 00:00:00 +0000\nSubject: [PATCH] ";
+        let patch =
+            b"\n\ndiff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n";
+        for width in [40, 64] {
+            let envelope = separator(&vec![b'1'; width]);
+            for (subject, expected) in [
+                (b"plain".as_slice(), Some(b"plain\n".as_slice())),
+                (b"plain\n continued", Some(b"plain continued\n")),
+                (
+                    b"=?UTF-8?Q?first_word?=\n\t=?US-ASCII?B?IHNlY29uZA==?=",
+                    Some(b"first word second\n"),
+                ),
+                (b"=?UTF-8?Q?bad=ZZ?=", None),
+                (b"=?UTF-8?B?bad!base64?=", None),
+                (b"=?UTF-8?X?unknown?=", None),
+                (b"=?ISO-8859-1?Q?unsupported?=", None),
+            ] {
+                let input = [envelope.as_slice(), prefix, subject, patch].concat();
+                let parsed = read_mbox(&input);
+                if let Some(expected) = expected {
+                    let mails = parsed?;
+                    assert_eq!(mails.len(), 1);
+                    assert_eq!(mails[0].message, expected);
+                    assert_eq!(mails[0].files[0].edit(b"old\n", b"file")?, b"new\n");
+                } else {
+                    assert!(parsed.is_err(), "{subject:?}");
+                }
+            }
+        }
+        Ok(())
+    }
 }

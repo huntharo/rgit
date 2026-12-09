@@ -85,6 +85,15 @@ impl Repository {
         path: &[u8],
         range: Option<RangeInclusive<usize>>,
     ) -> Result<Blame, Error> {
+        Ok(self.blame_with_work(revision, path, range)?.0)
+    }
+
+    fn blame_with_work(
+        &self,
+        revision: Option<&BStr>,
+        path: &[u8],
+        range: Option<RangeInclusive<usize>>,
+    ) -> Result<(Blame, usize), Error> {
         use std::collections::hash_map::Entry;
 
         validate_path(path)?;
@@ -284,7 +293,7 @@ impl Repository {
                 text: tip_file.line(i).to_vec(),
             });
         }
-        Ok(blame)
+        Ok((blame, steps))
     }
 }
 
@@ -480,4 +489,64 @@ fn line_matches(old: &File, new: &File) -> Result<Vec<Option<usize>>, Error> {
         }
     }
     Ok(mapping)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::Path, process::Command};
+
+    fn git(root: &Path, args: &[&str]) -> Result<(), Error> {
+        let output = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("missing-config"))
+            .env("GIT_CONFIG_COUNT", "0")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn blame_line_tracking_scales_with_the_number_of_claims() -> Result<(), Error> {
+        for count in [10, 100, 1_000] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            git(root, &["init", "-q", "-b", "main"])?;
+            let source = (0..count)
+                .map(|n| format!("original {n:04}\n"))
+                .collect::<String>();
+            let split = source.len() / 2;
+            let edited = format!("{}new line\n{}", &source[..split], &source[split..]);
+            fs::write(root.join("file"), source)?;
+            git(root, &["add", "file"])?;
+            git(root, &["commit", "-qm", "original"])?;
+            fs::write(root.join("file"), edited)?;
+            git(root, &["commit", "-qam", "insert"])?;
+            let repo = Repository::discover(root)?;
+            let (blame, visits) = repo.blame_with_work(Some(BStr::new(b"HEAD")), b"file", None)?;
+            assert_eq!(blame.lines.len(), count + 1);
+            let inserted = &blame.lines[count / 2];
+            assert_eq!(inserted.text, b"new line\n");
+            assert!(!blame.origins[inserted.origin].boundary);
+            assert_eq!(
+                blame
+                    .lines
+                    .iter()
+                    .filter(|line| blame.origins[line.origin].boundary)
+                    .count(),
+                count
+            );
+            eprintln!("{count} retained lines: {visits} claim visits");
+            assert_eq!(visits, 2 * count + 1);
+        }
+        Ok(())
+    }
 }

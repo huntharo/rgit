@@ -472,23 +472,17 @@ fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Resu
         } else {
             fields.insert(0, b"update".to_vec());
         }
-        repo.edit_refs(&[ref_edit(repo, &fields)?], &log, || Ok(true))?;
+        repo.edit_refs(&[ref_edit(repo, &fields, false)?], &log, || Ok(true))?;
         Ok(())
     }
 }
 
-fn ref_edit(repo: &Repository, fields: &[Vec<u8>]) -> Result<RefEdit> {
+fn ref_edit(repo: &Repository, fields: &[Vec<u8>], nul: bool) -> Result<RefEdit> {
     let invalid = || "invalid update-ref command";
     let [verb, name, args @ ..] = fields else {
         return Err(invalid().into());
     };
-    let oid = |raw: &[u8]| -> Result<ObjectId> {
-        if let Ok(id) = ObjectId::from_hex(raw) {
-            Ok(id)
-        } else {
-            Ok(repo.resolve(BStr::new(raw))?)
-        }
-    };
+    let oid = |raw: &[u8]| repo.parse_ref_edit_oid(BStr::new(raw));
     let expect = |raw: Option<&Vec<u8>>| -> Result<RefExpectation> {
         match raw.map(Vec::as_slice) {
             None => Ok(RefExpectation::Any),
@@ -505,15 +499,15 @@ fn ref_edit(repo: &Repository, fields: &[Vec<u8>]) -> Result<RefEdit> {
     };
     let (action, expected) = match (verb.as_slice(), args) {
         (b"update", [new, old @ ..]) if old.len() <= 1 => {
-            let new = oid(new)?;
-            (
-                if new.is_null() {
-                    RefAction::Delete
-                } else {
-                    RefAction::Set(new)
-                },
-                expect(old.first())?,
-            )
+            let new = if nul && new.is_empty() {
+                None
+            } else {
+                Some(oid(new)?)
+            };
+            let action = new
+                .filter(|id| !id.is_null())
+                .map_or(RefAction::Delete, RefAction::Set);
+            (action, expect(old.first())?)
         }
         (b"create", [new]) => (RefAction::Set(oid(new)?), RefExpectation::MustNotExist),
         (b"delete", old) if old.len() <= 1 => (RefAction::Delete, expect(old.first())?),
@@ -648,7 +642,7 @@ fn update_stream(
                 "abort: ok"
             }
             _ => {
-                edits.push(ref_edit(repo, &fields)?);
+                edits.push(ref_edit(repo, &fields, nul)?);
                 continue;
             }
         };
