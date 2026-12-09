@@ -60,7 +60,7 @@ jobs:
         run: |
           name="rgit-$TARGET"
           mkdir -p "package/$name" dist
-          cp README.md "package/$name/"
+          cp README.md THIRD_PARTY_LICENSES "package/$name/"
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp "target/$TARGET/release/rgit.exe" "package/$name/"
             python -m zipfile -c "dist/$name.zip" "package/$name"

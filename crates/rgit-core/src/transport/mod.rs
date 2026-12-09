@@ -170,7 +170,7 @@ pub struct Options {
     pub directory: Option<PathBuf>,
     /// Exact HTTPS origin, including an explicit port when present in the URL.
     pub http_credential_origin: Option<String>,
-    /// Explicit DER trust anchors. An empty list selects the Mozilla roots.
+    /// Explicit DER trust anchors. An empty list uses the platform trust store.
     pub https_roots: Vec<Vec<u8>>,
     pub ssh_credential: Option<SshCredential>,
     pub ssh_runner: Option<Box<dyn SshRunner>>,
