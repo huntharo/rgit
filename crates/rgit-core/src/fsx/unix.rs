@@ -1,8 +1,9 @@
 //! OWNER: WP1. Descriptor-relative backend for Unix (decision 0004).
 //!
 //! A [`Dir`] holds an open directory descriptor. Every relative path is
-//! resolved one component at a time with `openat(O_NOFOLLOW|O_DIRECTORY)`
-//! from that descriptor, and the final component is operated on with the
+//! resolved from that descriptor using Linux openat2 with constrained
+//! resolution or one component at a time with openat(O_NOFOLLOW|O_DIRECTORY).
+//! The final component is operated on with the
 //! `*at` call relative to its parent's descriptor without following it. A
 //! path is never re-joined into an ambient pathname for I/O, so swapping an
 //! ancestor directory for a symlink after the anchor was opened cannot
@@ -59,6 +60,37 @@ fn shown(base: &Path, rel: &[u8]) -> PathBuf {
 
 fn io(error: Errno) -> Error {
     Error::Io(error.into())
+}
+
+#[cfg(target_os = "linux")]
+fn open_beneath(
+    base: BorrowedFd<'_>,
+    name: &[u8],
+    flags: OFlags,
+    mode: Mode,
+) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::ResolveFlags;
+    rustix::fs::openat2(
+        base,
+        name,
+        flags,
+        mode,
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
+    )
+}
+
+fn open_leaf(
+    base: BorrowedFd<'_>,
+    name: &[u8],
+    flags: OFlags,
+    mode: Mode,
+) -> rustix::io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    match open_beneath(base, name, flags, mode) {
+        Err(Errno::NOSYS) => {}
+        result => return result,
+    }
+    rustix::fs::openat(base, name, flags, mode)
 }
 
 /// The descriptor of an entry's parent directory plus its final name.
@@ -123,8 +155,29 @@ impl Dir {
         &self.path
     }
 
-    /// Open each of `parts` as a directory, never following a symlink.
+    /// Open the validated relative ancestry without following a symlink.
     fn descend(&self, parts: &[&[u8]]) -> Result<Option<OwnedFd>, Error> {
+        #[cfg(target_os = "linux")]
+        if !parts.is_empty() {
+            let name = parts.join(&b'/');
+            // openat2 accepts at most PATH_MAX bytes including NUL. Longer
+            // names can still be walked under the same no-follow policy.
+            if name.len() < 4096 {
+                match open_beneath(self.fd.as_fd(), &name, DIRECTORY, Mode::empty()) {
+                    Ok(fd) => return Ok(Some(fd)),
+                    Err(Errno::NOSYS) => {}
+                    // The component walk classifies a symlink in a directory
+                    // position as ENOTDIR. Keep that classification for callers
+                    // such as reflog preflight that distinguish it from other I/O.
+                    Err(Errno::LOOP) => return Err(io(Errno::NOTDIR)),
+                    Err(error) => return Err(io(error)),
+                }
+            }
+        }
+        self.descend_componentwise(parts)
+    }
+
+    fn descend_componentwise(&self, parts: &[&[u8]]) -> Result<Option<OwnedFd>, Error> {
         let mut current: Option<OwnedFd> = None;
         for part in parts {
             let base = current.as_ref().map_or(self.fd.as_fd(), |fd| fd.as_fd());
@@ -174,7 +227,7 @@ impl Dir {
 
     pub(crate) fn open_read(&self, rel: &[u8]) -> Result<(File, Meta), Error> {
         let parent = self.parent(rel)?;
-        let fd = rustix::fs::openat(
+        let fd = open_leaf(
             parent.fd(),
             parent.name,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -224,7 +277,7 @@ impl Dir {
 
     pub(crate) fn create_new(&self, rel: &[u8], mode: u32) -> Result<File, Error> {
         let parent = self.parent(rel)?;
-        match rustix::fs::openat(
+        match open_leaf(
             parent.fd(),
             parent.name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -244,10 +297,10 @@ impl Dir {
         let flags =
             OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let mut created = false;
-        let fd = match rustix::fs::openat(parent.fd(), parent.name, flags, Mode::empty()) {
+        let fd = match open_leaf(parent.fd(), parent.name, flags, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => {
-                match rustix::fs::openat(
+                match open_leaf(
                     parent.fd(),
                     parent.name,
                     flags | OFlags::CREATE | OFlags::EXCL,
@@ -259,8 +312,7 @@ impl Dir {
                     }
                     // Created concurrently: append to it like any other.
                     Err(Errno::EXIST) => {
-                        rustix::fs::openat(parent.fd(), parent.name, flags, Mode::empty())
-                            .map_err(io)?
+                        open_leaf(parent.fd(), parent.name, flags, Mode::empty()).map_err(io)?
                     }
                     Err(error) => return Err(io(error)),
                 }
@@ -368,6 +420,25 @@ impl Dir {
         rustix::fs::unlinkat(parent.fd(), parent.name, AtFlags::empty()).map_err(io)
     }
 
+    /// Try the clonefile family on this source and destination volume. A
+    /// successful clone creates a new name atomically. The caller owns its
+    /// sync and publication and can copy bytes when cloning is unavailable.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn try_clone_new_file(&self, source: &File, to: &[u8]) -> Result<bool, Error> {
+        let dest = self.parent(to)?;
+        match rustix::fs::fclonefileat(
+            source,
+            dest.fd(),
+            dest.name,
+            rustix::fs::CloneFlags::NOFOLLOW,
+        ) {
+            Ok(()) => Ok(true),
+            Err(Errno::EXIST) => Err(Error::AlreadyExists(shown(&self.path, to))),
+            Err(error) if clone_unavailable(error) => Ok(false),
+            Err(error) => Err(io(error)),
+        }
+    }
+
     pub(crate) fn sync(&self) -> Result<(), Error> {
         rustix::fs::fsync(&self.fd).map_err(io)
     }
@@ -383,6 +454,39 @@ pub(crate) fn file_id(file: &File) -> Result<FileId, Error> {
     Ok(meta_of(&rustix::fs::fstat(file).map_err(io)?).id)
 }
 
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        not(any(target_arch = "sparc", target_arch = "sparc64"))
+    )
+))]
+fn clone_unavailable(error: Errno) -> bool {
+    [
+        Errno::XDEV,
+        Errno::NOTSUP,
+        Errno::OPNOTSUPP,
+        Errno::NOSYS,
+        Errno::NOTTY,
+    ]
+    .contains(&error)
+}
+
+/// Try cloning from an open regular source into the caller's new private,
+/// writable file. The destination must be empty and unpublished. A result
+/// of false means those files cannot be cloned and the caller can copy.
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "sparc", target_arch = "sparc64"))
+))]
+pub(crate) fn try_clone_file_data(source: &File, destination: &File) -> Result<bool, Error> {
+    match rustix::fs::ioctl_ficlone(destination, source) {
+        Ok(()) => Ok(true),
+        Err(error) if clone_unavailable(error) => Ok(false),
+        Err(error) => Err(io(error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +496,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn component_walk_preserves_no_follow_when_openat2_is_unavailable() -> Result<(), Error> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("original"))?;
+        std::os::unix::fs::symlink("original", root.path().join("link"))?;
+        let dir = Dir::open(root.path())?;
+        assert!(dir.descend_componentwise(&[b"original"])?.is_some());
+        assert!(dir.descend_componentwise(&[b"link"]).is_err());
+        assert!(dir.sub(b"link").is_err());
+        Ok(())
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            not(any(target_arch = "sparc", target_arch = "sparc64"))
+        )
+    ))]
+    #[test]
+    fn clone_capability_preserves_source_when_destination_changes() -> Result<(), Error> {
+        use std::io::Write;
+        let root = tempfile::tempdir()?;
+        let anchor = super::super::Anchor::open(root.path(), super::super::Root::Worktree)?;
+        std::fs::write(root.path().join("source"), b"original bytes")?;
+        let (source, _) = anchor.open_read(b"source")?;
+        #[cfg(target_os = "macos")]
+        let cloned = anchor.try_clone_new_file(&source, b"destination")?;
+        #[cfg(target_os = "linux")]
+        let cloned = {
+            let dest = anchor.create_new(b"destination", 0o600)?;
+            super::super::try_clone_file_data(&source, &dest)?
+        };
+        if !cloned {
+            eprintln!("SKIP: this test volume does not support CoW file cloning");
+            return Ok(());
+        }
+        assert_eq!(
+            std::fs::read(root.path().join("destination"))?,
+            b"original bytes"
+        );
+        let mut dest = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.path().join("destination"))?;
+        dest.write_all(b"modified")?;
+        assert_eq!(
+            std::fs::read(root.path().join("source"))?,
+            b"original bytes"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(matches!(
+            anchor.try_clone_new_file(&source, b"destination"),
+            Err(Error::AlreadyExists(_))
+        ));
+        Ok(())
     }
 
     #[test]

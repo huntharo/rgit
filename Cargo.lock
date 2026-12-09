@@ -1500,10 +1500,18 @@ name = "rgit-core"
 version = "0.1.0"
 dependencies = [
  "gix",
+ "rgit-fs-win",
  "rustix",
  "similar",
  "tempfile",
- "winapi-util",
+]
+
+[[package]]
+name = "rgit-fs-win"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows-sys",
 ]
 
 [[package]]
