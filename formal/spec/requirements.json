@@ -1,6 +1,78 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-DAG-416": {
+      "statement": "Range-diff skips unchanged subtrees independently of their width.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/range_diff.rs::range_diff_tree_reads_ignore_unchanged_subtree_width"
+    },
+    "REQ-DAG-417": {
+      "statement": "Explicit two-dot range validation and empty traversals agree with C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::range_diff_distinguishes_empty_traversal_from_invalid_two_dot_ranges"
+    },
+    "REQ-DAG-418": {
+      "statement": "All-match and inverted commit-message selection agree with C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::all_match_and_inverted_grep_agree_with_c_git"
+    },
+    "REQ-FS-416": {
+      "statement": "Pickaxe-all retains nonmatching file changes in commits with a matching text or binary change.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::pickaxe_all_keeps_nonmatching_files_in_selected_commits"
+    },
+    "REQ-OBJ-416": {
+      "statement": "Verbatim patch IDs preserve whitespace and missing-newline markers in a multi-commit stream.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::patch_id_verbatim_preserves_whitespace_in_a_multi_patch_stream"
+    },
+    "REQ-IDX-416": {
+      "statement": "Index-info streams publish stage records atomically and reject a malformed batch without publishing its prefix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::index_info_stream_publishes_the_same_stages_as_c_git"
+    },
+    "REQ-IDX-417": {
+      "statement": "Index refresh updates cached stat data for clean files and preserves staged content while reporting dirty paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::refresh_updates_stat_data_without_staging_dirty_content"
+    },
+    "REQ-IDX-418": {
+      "statement": "The update-index compare-and-swap preserves an independently published C Git index and converges on retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::index_compare_and_swap_preserves_a_competing_c_git_update"
+    },
+    "REQ-FS-417": {
+      "statement": "Plumbing raw diffs and diff-tree exit statuses agree with C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::explicit_raw_output_and_diff_tree_status_match_c_git"
+    },
+    "REQ-FS-418": {
+      "statement": "Plumbing diff statistics match C Git for textual and binary changes in trees, the index and the worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::plumbing_diff_summaries_match_c_git"
+    },
+    "REQ-WRITE-416": {
+      "statement": "Recovery of a resolved autosquash conflict agrees with C Git when stopped before or after publication of the replacement commit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::interrupted_conflict_resolution_can_continue_or_abort_autosquash"
+    },
+    "REQ-WRITE-417": {
+      "statement": "Unsupported fixup modes preserve HEAD, the index and the worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::unsupported_fixup_modes_leave_publication_untouched"
+    },
     "REQ-DAG-410": {
       "statement": "Rejected commits do not consume the skip or output limit.",
       "tier": "lean_spec",

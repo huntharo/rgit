@@ -2,8 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
-use crate::fsx::{Anchor, Kind};
-use crate::inspection::{InspectionObjects, entries};
+use crate::fsx::{Anchor, Kind, Meta};
+use crate::inspection::{InspectionObjects, Stat, Time, entries};
 use crate::log_show::{CommitDiff, HistoryDiff};
 use crate::rename::{self, Rename};
 use crate::store::attributes::Attribute;
@@ -289,7 +289,7 @@ pub(crate) fn detect_renames(
     )
 }
 
-fn rename_stat_path(before: &[u8], after: &[u8]) -> Vec<u8> {
+pub(crate) fn rename_stat_path(before: &[u8], after: &[u8]) -> Vec<u8> {
     let prefix = before
         .iter()
         .zip(after)
@@ -472,6 +472,16 @@ impl<'a> WorktreeRead<'a> {
     }
 
     pub(crate) fn version(&mut self, entry: &IndexEntry) -> Result<Option<Version>, Error> {
+        Ok(self
+            .version_with_stat(entry, false)?
+            .map(|(version, _)| version))
+    }
+
+    pub(crate) fn version_with_stat(
+        &mut self,
+        entry: &IndexEntry,
+        refresh: bool,
+    ) -> Result<Option<(Version, Stat)>, Error> {
         let path = &entry.path;
         if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
             return Ok(None);
@@ -481,6 +491,7 @@ impl<'a> WorktreeRead<'a> {
         };
         crate::write::failpoint("inspect.before-leaf-open")?;
         let changed = || Error::UnsupportedCapability("tracked path changed while opening");
+        let mut stat = Stat::default();
         let (mode, data) = match meta.kind {
             Kind::Dir => return Ok(None),
             Kind::Symlink => {
@@ -488,14 +499,17 @@ impl<'a> WorktreeRead<'a> {
                 if self.anchor.lstat(path)? != Some(meta) {
                     return Err(changed());
                 }
+                if refresh {
+                    stat = refresh_stat(meta);
+                }
                 (0o120000, target)
             }
             Kind::File { .. } => {
                 let (mut file, opened) = self.anchor.open_read(path)?;
-                if opened.id != meta.id {
+                if opened.id != meta.id || refresh && opened != meta {
                     return Err(changed());
                 }
-                if entry.mode == 0o120000 && !self.symlinks {
+                let (mode, data) = if entry.mode == 0o120000 && !self.symlinks {
                     let mut data = Vec::new();
                     file.read_to_end(&mut data)?;
                     (0o120000, data)
@@ -506,8 +520,22 @@ impl<'a> WorktreeRead<'a> {
                         entry.mode == 0o100755
                     };
                     let mode = if executable { 0o100755 } else { 0o100644 };
-                    (mode, self.convert(file, entry)?)
+                    (mode, self.convert(&mut file, entry)?)
+                };
+                if refresh {
+                    if self.anchor.lstat(path)? != Some(meta) {
+                        return Err(changed());
+                    }
+                    stat = refresh_stat(meta);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let metadata = file.metadata()?;
+                        stat.uid = metadata.uid();
+                        stat.gid = metadata.gid();
+                    }
                 }
+                (mode, data)
             }
             Kind::Other => {
                 return Err(Error::UnsupportedCapability(
@@ -516,10 +544,10 @@ impl<'a> WorktreeRead<'a> {
             }
         };
         let id = hash_object(self.repo.object_hash(), ObjectKind::Blob, &data)?;
-        Ok(Some(Version { mode, data, id }))
+        Ok(Some((Version { mode, data, id }, stat)))
     }
 
-    fn convert(&mut self, mut file: std::fs::File, entry: &IndexEntry) -> Result<Vec<u8>, Error> {
+    fn convert(&mut self, mut file: impl Read, entry: &IndexEntry) -> Result<Vec<u8>, Error> {
         let attrs = self.snapshot.attributes(&entry.path)?;
         let attr = |name: &[u8]| attrs.get(name).unwrap_or(&Attribute::Unspecified);
         if matches!(attr(b"working-tree-encoding"), Attribute::Value(encoding) if !encoding.eq_ignore_ascii_case(b"utf-8") && !encoding.eq_ignore_ascii_case(b"utf8"))
@@ -567,6 +595,24 @@ impl<'a> WorktreeRead<'a> {
         normalized.extend_from_slice(input);
         Ok(normalized)
     }
+}
+
+fn refresh_stat(meta: Meta) -> Stat {
+    let time = |(secs, nsecs)| Time {
+        secs: secs as u32,
+        nsecs,
+    };
+    let mut stat = Stat {
+        ctime: time(meta.ctime),
+        mtime: time(meta.mtime),
+        size: meta.len as u32,
+        ..Stat::default()
+    };
+    if cfg!(unix) {
+        stat.dev = meta.id.volume as u32;
+        stat.ino = meta.id.index as u32;
+    }
+    stat
 }
 
 fn has_crlf(data: &[u8]) -> bool {

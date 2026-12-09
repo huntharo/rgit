@@ -172,7 +172,7 @@ mod tests {
             allow_empty: false,
         };
         let mut commits = Vec::new();
-        for i in 0..64 {
+        for i in 0..1000 {
             let blob = repo.write_blob(format!("{i:04}\n").as_bytes())?;
             let tree = repo.mktree(
                 format!("100644 blob {blob}\ttest\n").as_bytes(),
@@ -182,7 +182,7 @@ mod tests {
             let parents: Vec<_> = commits.last().copied().into_iter().collect();
             commits.push(repo.commit_tree(tree, &parents, &request)?);
         }
-        for count in [16, 32, 64] {
+        for count in [10, 100, 1000] {
             let mut walk = QueryWalk::new(&repo, GraphLimits::default())?;
             let rows = walk.ordered(commits[count - 1])?;
             let mut signatures = Signatures {

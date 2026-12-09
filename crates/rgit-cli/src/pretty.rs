@@ -435,7 +435,13 @@ pub fn diff(out: &mut impl Write, changes: &CommitDiff) -> Result<()> {
     let num_width = changes
         .stats
         .iter()
-        .map(|stat| (stat.insertions + stat.deletions).to_string().len())
+        .map(|stat| {
+            if stat.binary_sizes.is_some() {
+                3
+            } else {
+                (stat.insertions + stat.deletions).to_string().len()
+            }
+        })
         .max()
         .unwrap_or(1);
     for (path, stat) in paths.iter().zip(&changes.stats) {

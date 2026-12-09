@@ -127,6 +127,7 @@ pub struct HistoryOptions<'a> {
     pub diff: HistoryDiff,
     pub graph: bool,
     pub pickaxe: Option<&'a [u8]>,
+    pub pickaxe_all: bool,
     pub follow: bool,
     pub decorate: Decorate,
 }
@@ -210,6 +211,7 @@ impl Repository {
                 diff,
                 graph: topo,
                 pickaxe: None,
+                pickaxe_all: false,
                 follow: false,
                 decorate: Decorate::No,
             },

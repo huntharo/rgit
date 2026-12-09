@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 
+use crate::history_filter::{TreeChanges, render_history_diff};
 use crate::inspection::InspectionObjects;
 use crate::log_show::{Commit, HistoryDiff};
 use crate::rev_list::RevListOptions;
@@ -36,11 +37,24 @@ struct Patch {
 impl Repository {
     pub fn range_diff(&self, args: &[Vec<u8>]) -> Result<Vec<RangePair>, Error> {
         let (left, right) = ranges(args)?;
-        let common = self.common_anchor()?;
-        let mut objects = InspectionObjects::new(self, &common)?;
+        let mut trees = TreeChanges::new(self)?;
         let mut bytes_left = PATCH_BUDGET;
         let mut get = |range: &[u8]| -> Result<Vec<Patch>, Error> {
-            let range = expand_range(self, &mut objects, range)?;
+            if args.len() == 2
+                && let Some(at) = range.windows(2).position(|pair| pair == b"..")
+            {
+                let endpoint = |name: &[u8]| {
+                    self.commit_id(BStr::new(if name.is_empty() {
+                        b"HEAD".as_slice()
+                    } else {
+                        name
+                    }))
+                };
+                if endpoint(&range[..at])? == endpoint(&range[at + 2..])? {
+                    return Err(Error::InvalidRangeDiff);
+                }
+            }
+            let range = expand_range(self, &mut trees.objects, range)?;
             let revisions = range.iter().map(BStr::new).collect::<Vec<_>>();
             let selected = self.rev_list(
                 &revisions,
@@ -62,18 +76,24 @@ impl Repository {
                 .enumerate()
                 .map(|(index, selected)| {
                     let id = selected.id;
-                    let (_, data) = objects.read(id)?;
+                    let (_, data) = trees.objects.read(id)?;
                     let commit = Commit::parse(&data, self.object_hash())?;
-                    let raw = self
-                        .compare_trees(
-                            &common,
-                            commit.parents.first().copied(),
-                            commit.tree,
-                            &[],
-                            HistoryDiff::Patch,
-                        )?
-                        .patch;
-                    let (text, paths) = normalize(&commit, &raw);
+                    let parent_tree = commit
+                        .parents
+                        .first()
+                        .map(|&parent| {
+                            let (_, data) = trees.objects.read(parent)?;
+                            Ok::<_, Error>(Commit::parse(&data, self.object_hash())?.tree)
+                        })
+                        .transpose()?;
+                    let changes = trees.between(parent_tree, commit.tree, &[])?;
+                    let (diff, _) = render_history_diff(
+                        &mut trees.objects,
+                        changes,
+                        &BTreeMap::new(),
+                        HistoryDiff::Patch,
+                    )?;
+                    let (text, paths) = normalize(&commit, &diff.patch);
                     bytes_left = bytes_left
                         .checked_sub(text.len())
                         .ok_or(Error::UnsupportedCapability("range-diff patch byte limit"))?;
@@ -468,14 +488,62 @@ mod tests {
     }
 
     #[test]
+    fn range_diff_tree_reads_ignore_unchanged_subtree_width() -> Result<(), Error> {
+        use crate::inspection::DECODED_TREE_ROWS;
+        use crate::write::{CommitRequest, InitOptions, Signature};
+
+        let root = tempfile::tempdir()?;
+        let repo = crate::write::init(root.path(), &InitOptions::default())?;
+        let signature = Signature {
+            name: b"Oracle".to_vec(),
+            email: b"oracle@example.invalid".to_vec(),
+            seconds: 1_000_000_000,
+            offset_minutes: 0,
+        };
+        let mut request = CommitRequest {
+            message: b"base\n".to_vec(),
+            author: signature.clone(),
+            committer: signature,
+            allow_empty: false,
+        };
+        let before = repo.write_blob(b"before\n")?;
+        let after = repo.write_blob(b"after\n")?;
+        let mut counts = Vec::new();
+        for width in [10, 100, 1000] {
+            let static_rows = (0..width)
+                .map(|i| format!("100644 blob {before}\t{i:04}\n"))
+                .collect::<String>();
+            let unchanged = repo.mktree(static_rows.as_bytes(), false, false)?;
+            let tree = |id| {
+                repo.mktree(
+                    format!("040000 tree {unchanged}\tstatic\n100644 blob {id}\tedit\n").as_bytes(),
+                    false,
+                    false,
+                )
+            };
+            request.message = b"base\n".to_vec();
+            let base = repo.commit_tree(tree(before)?, &[], &request)?;
+            request.message = b"change\n".to_vec();
+            let tip = repo.commit_tree(tree(after)?, &[base], &request)?;
+            let range = format!("{base}..{tip}").into_bytes();
+            DECODED_TREE_ROWS.set(0);
+            let pairs = repo.range_diff(&[range.clone(), range])?;
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(pairs[0].status, b'=');
+            counts.push(DECODED_TREE_ROWS.get());
+        }
+        assert_eq!(counts, [8, 8, 8], "tree rows for widths 10/100/1000");
+        Ok(())
+    }
+
+    #[test]
     fn patch_candidate_work_is_bounded_under_deliberate_key_collisions() {
-        let probes = [128, 256, 512].map(|size| {
+        let probes = [10, 100, 1000].map(|size| {
             let (pairs, work) = match_patches(&series(size, b'L'), &series(size, b'R'));
             assert!(pairs.iter().enumerate().all(|(i, &pair)| pair == Some(i)));
             assert!(work <= size * MATCH_WINDOW * 2);
             work
         });
-        assert!(probes[0] > 128);
-        assert!(probes[2] <= 5 * probes[0], "{probes:?}");
+        assert_eq!(probes, [96, 1536, 15936]);
     }
 }

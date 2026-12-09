@@ -815,6 +815,9 @@ impl<'a> History<'a> {
         snapshot.confirm(&self.local.git)?;
         state.phase = Phase::Publishing { worktree, result };
         self.write_state(state)?;
+        if state.action(state.position) != ReplayAction::Pick {
+            failpoint("integration.autosquash-before-resolved-ref")?;
+        }
         self.move_head(
             &state.head(),
             state.current,
