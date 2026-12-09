@@ -13,6 +13,50 @@ fn validates_one_native_leaf() {
 }
 
 #[test]
+fn namespace_retries_stop_on_success_and_preserve_permanent_errors() -> io::Result<()> {
+    for code in [
+        ERROR_ACCESS_DENIED,
+        ERROR_SHARING_VIOLATION,
+        ERROR_DELETE_PENDING,
+    ] {
+        let mut attempts = 0;
+        retry_namespace(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(io::Error::from_raw_os_error(code as i32))
+                } else {
+                    Ok(())
+                }
+            },
+            namespace_busy,
+        )?;
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            deletion_deferred(&io::Error::from_raw_os_error(code as i32)),
+            code != ERROR_ACCESS_DENIED
+        );
+    }
+    for (code, limit) in [(ERROR_ACCESS_DENIED, 9), (ERROR_FILE_EXISTS, 1)] {
+        let mut attempts = 0;
+        let result = retry_namespace(
+            || {
+                attempts += 1;
+                Err::<(), _>(io::Error::from_raw_os_error(code as i32))
+            },
+            namespace_busy,
+        );
+        assert_eq!(
+            result.err().and_then(|error| error.raw_os_error()),
+            Some(code as i32)
+        );
+        assert_eq!(attempts, limit);
+    }
+    assert!(nt_result(STATUS_DELETE_PENDING).is_err_and(|error| deletion_pending(&error)));
+    Ok(())
+}
+
+#[test]
 fn relative_operations_preserve_identity_and_no_replace() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = Directory::open_root(temp.path())?;

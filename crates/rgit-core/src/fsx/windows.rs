@@ -210,9 +210,14 @@ impl Dir {
         };
         let mut entries = Vec::new();
         for name in dir.names()? {
-            match dir.open_entry(&name, Open::Metadata) {
+            match rgit_fs_win::retry_namespace(
+                || dir.open_entry(&name, Open::Metadata),
+                rgit_fs_win::namespace_busy,
+            ) {
                 Ok((file, _)) => entries.push((name.as_encoded_bytes().to_vec(), kind(&file)?)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || rgit_fs_win::deletion_pending(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }
