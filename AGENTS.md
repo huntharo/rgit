@@ -17,4 +17,12 @@
 - Follow [ADR-0005](docs/decisions/0005-zero-gix-verified-architecture.md). Keep `rgit-kernel` Sans-I/O, free of external dependencies, `#![no_std]` with `alloc`, and `#![forbid(unsafe_code)]`. Use Anneal Profile v2-admitted MIR and typed errors. Keep repository orchestration in `rgit-core`, filesystem effects handle-anchored in `rgit-core/src/fsx/`, and CLI presentation in `rgit-cli`.
 - Apply the [formal verification SOP](docs/formal-verification.md) to affected requirements. Update Lean traceability, inspect untainted v3 receipts, run Rust anti-vacuity mutations for changed proofs, and keep native boundary oracles current.
 
+## Engineering audit & accounting skills
+
+Use the project skills under `.agents/skills/` (symlinked at `.claude/skills`) to keep quality high as features land:
+- `loc-accounting`: clean-room `loccount 2.29` snapshots for `rgit`, `gitoxide`, and `git` (saved under ignored `.local/loc-accounting/`).
+- `model-based-bug-hunt` & `dst-state-machine-audit`: seeded MBT/oracles and deterministic crash/interleaving simulation (`--features failpoints`).
+- `boundary-mutation-policy-audit`: exhaustive policy matrices, `formal/anneal/check_mutations.py`, and scoped `cargo-mutants` in `.local/`.
+- `rgit-parity-audit`, `rgit-scaling-audit`, & `runtime-tripwires-and-fanout-budgets`: multi-axis parity (SHA-1/SHA-256, files/reftable, loose/pack/MIDX, Linux/macOS/Windows, C Git), `O(n²)` cliff detection, and 10×/100× deterministic work budgets.
+
 When drafting or editing PR titles and descriptions for huntharo, apply `~/.codex/pr-style.md` when available and the repository PR template. Use GitHub attachments for screenshots/videos; do not create commits solely to host media.
