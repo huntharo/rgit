@@ -1,6 +1,12 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-WRITE-495": {
+      "statement": "Interrupted publication of a manually resolved merge retains the post-commit notification kind.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::resumed_merge_publication_keeps_the_manual_completion_hook"
+    },
     "REQ-WRITE-492": {
       "statement": "Automatic and manually completed merges run their distinct hook sequences and keep HEAD unchanged on hook rejection.",
       "tier": "os_oracle",

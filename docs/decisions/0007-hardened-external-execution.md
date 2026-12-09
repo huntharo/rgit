@@ -106,7 +106,8 @@ an interruption at that boundary leaves the merge available to continue or
 abort. Hook edits to MERGE_MSG and the staged index feed the existing merge
 publication checks. Successful automatic merges and fast-forwards run
 post-merge. Manually completing a stopped merge follows the commit hook
-sequence instead.
+sequence instead. The journal retains the notification kind across an
+interruption before the manually resolved merge is published.
 
 The rebase journal records rewrite results together with completed replay
 steps. Fixups and squashes map their original commits to the final folded

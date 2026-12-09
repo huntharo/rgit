@@ -386,7 +386,6 @@ impl Repository {
             .ok_or(Error::UnsupportedCapability(
                 "no matching rgit integration in progress",
             ))?;
-        let mut manual_merge = false;
         let outcome = match action {
             HistoryAction::Abort => {
                 history.abort(&state)?;
@@ -406,8 +405,8 @@ impl Repository {
             HistoryAction::Skip => return Err(Error::UnsupportedCapability("merge --skip")),
             HistoryAction::Continue => {
                 if matches!(state.phase, Phase::Stopped(_)) {
-                    manual_merge = kind == HistoryKind::Merge;
-                    let message = if manual_merge && history.hooks.is_some() {
+                    state.manual_merge_commit = kind == HistoryKind::Merge;
+                    let message = if state.manual_merge_commit && history.hooks.is_some() {
                         Some(history.manual_merge_message(&state, &request.message)?)
                     } else {
                         None
@@ -419,11 +418,7 @@ impl Repository {
         };
         drop(guard);
         if matches!(outcome, HistoryOutcome::Complete) {
-            if manual_merge {
-                post_commit(history.hooks.as_ref());
-            } else {
-                history.notify_completion(&state)?;
-            }
+            history.notify_completion(&state)?;
         }
         Ok(outcome)
     }
@@ -474,6 +469,7 @@ impl Repository {
         }
         let message = history.merge_message(&state, &request.message)?;
         let message = self.commit_hook_message(hooks, &message, false, true, None)?;
+        state.manual_merge_commit = true;
         let commit = history.commit_resolution(&mut state, signer, Some(&message))?;
         history.finish(&state)?;
         Ok(Some((commit, message)))
@@ -498,6 +494,7 @@ impl State {
             phase: Phase::Ready,
             fast_forward: false,
             no_fast_forward: false,
+            manual_merge_commit: false,
             label: Vec::new(),
             message: Vec::new(),
         }
@@ -1092,6 +1089,9 @@ impl<'a> History<'a> {
         snapshot.confirm(&self.local.git)?;
         state.phase = Phase::Publishing { worktree, result };
         self.write_state(state)?;
+        if state.manual_merge_commit {
+            failpoint("integration.manual-merge-before-ref")?;
+        }
         if state.action(state.position) != ReplayAction::Pick {
             failpoint("integration.autosquash-before-resolved-ref")?;
         }
@@ -1552,6 +1552,7 @@ impl<'a> History<'a> {
             return Ok(());
         };
         match state.kind {
+            HistoryKind::Merge if state.manual_merge_commit => post_commit(Some(options)),
             HistoryKind::Merge => {
                 let _ = hooks::gate(options.runner, Hook::PostMerge, HookCall::new(&[b"0"]));
             }

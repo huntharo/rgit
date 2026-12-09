@@ -590,3 +590,52 @@ fn rebase_post_rewrite_retains_committed_mappings_after_interruption() -> Result
     ok(both(&repo, false).args(["fsck", "--strict"]))?;
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn resumed_merge_publication_keeps_the_manual_completion_hook() -> Result {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("resume");
+    initialize(&repo, "sha1", "files")?;
+    change(&repo, "file", b"base\n", "base")?;
+    ok(both(&repo, false).args(["checkout", "-b", "side"]))?;
+    change(&repo, "file", b"side\n", "side")?;
+    ok(both(&repo, false).args(["checkout", "group/main"]))?;
+    change(&repo, "file", b"main\n", "main")?;
+    let old = head(&repo)?;
+    let hooks = repo.join(".git/hooks");
+    script(&hooks.join("post-commit"), "echo commit >> deliveries")?;
+    script(&hooks.join("post-merge"), "echo merge >> deliveries")?;
+
+    assert_eq!(
+        both(&repo, true)
+            .args(["merge", "side"])
+            .output()?
+            .status
+            .code(),
+        Some(1)
+    );
+    fs::write(repo.join("file"), b"resolved\n")?;
+    ok(both(&repo, false).args(["add", "file"]))?;
+    let interrupted = both(&repo, true)
+        .args(["merge", "--continue"])
+        .env(
+            "RGIT_FAILPOINT",
+            "integration.manual-merge-before-ref:error",
+        )
+        .output()?;
+    assert_eq!(interrupted.status.code(), Some(128), "{interrupted:?}");
+    assert!(
+        String::from_utf8_lossy(&interrupted.stderr)
+            .contains("integration.manual-merge-before-ref")
+    );
+    assert_eq!(head(&repo)?, old);
+    assert!(!repo.join("deliveries").exists());
+
+    ok(both(&repo, true).args(["merge", "--continue"]))?;
+    assert_eq!(fs::read(repo.join("deliveries"))?, b"commit\n");
+    assert_ne!(head(&repo)?, old);
+    assert!(!repo.join(".git/MERGE_HEAD").exists());
+    ok(both(&repo, false).args(["fsck", "--strict"]))?;
+    Ok(())
+}

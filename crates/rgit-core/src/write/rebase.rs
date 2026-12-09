@@ -82,6 +82,7 @@ pub(super) struct State {
     pub phase: Phase,
     pub fast_forward: bool,
     pub no_fast_forward: bool,
+    pub manual_merge_commit: bool,
     pub label: Vec<u8>,
     pub message: Vec<u8>,
 }
@@ -119,7 +120,9 @@ impl State {
                 "{} {} {}\n",
                 self.position,
                 self.todo.len(),
-                u8::from(self.fast_forward) + 2 * u8::from(self.no_fast_forward)
+                u8::from(self.fast_forward)
+                    + 2 * u8::from(self.no_fast_forward)
+                    + 4 * u8::from(self.manual_merge_commit)
             )
             .as_bytes(),
         );
@@ -247,10 +250,12 @@ impl State {
             .split(|&byte| byte == b' ');
         let position = number(fields.next().ok_or_else(invalid)?)?;
         let count = number(fields.next().ok_or_else(invalid)?)?;
-        let (fast_forward, no_fast_forward) = match fields.next() {
-            Some(b"0") => (false, false),
-            Some(b"1") => (true, false),
-            Some(b"2") => (false, true),
+        let (fast_forward, no_fast_forward, manual_merge_commit) = match fields.next() {
+            Some(b"0") => (false, false, false),
+            Some(b"1") => (true, false, false),
+            Some(b"2") => (false, true, false),
+            Some(b"4") if kind == HistoryKind::Merge => (false, false, true),
+            Some(b"6") if kind == HistoryKind::Merge => (false, true, true),
             _ => return Err(invalid().into()),
         };
         if count > MAX_COMMITS || position > count || fields.next().is_some() {
@@ -375,6 +380,9 @@ impl State {
             || (kind == HistoryKind::Rebase && (count == 0 || Some(todo[0]) != onto))
             || (kind == HistoryKind::Merge && count != 1)
             || (position == count && phase != Phase::Ready)
+            || (manual_merge_commit
+                && !matches!(phase, Phase::Publishing { .. })
+                && position != count)
         {
             return Err(invalid().into());
         }
@@ -394,6 +402,7 @@ impl State {
             phase,
             fast_forward,
             no_fast_forward,
+            manual_merge_commit,
             label,
             message,
         })
@@ -481,6 +490,7 @@ mod tests {
                 },
                 fast_forward: false,
                 no_fast_forward: false,
+                manual_merge_commit: false,
                 actions: Vec::new(),
                 root_replay: false,
                 keep_empty: false,
