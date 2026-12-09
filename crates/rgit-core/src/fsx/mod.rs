@@ -92,6 +92,9 @@ pub(crate) struct Meta {
     pub(crate) ctime: (i64, u32),
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use unix::current_owner;
+
 /// An open directory within one policy root.
 #[derive(Clone)]
 pub(crate) struct Anchor {
@@ -118,6 +121,16 @@ impl Anchor {
     /// Diagnostic path of this anchor; never used for I/O.
     pub(crate) fn display_path(&self) -> &Path {
         self.inner.display_path()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn owned_by(&self, uid: u32) -> Result<bool, Error> {
+        self.inner.owned_by(uid)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn owned_by_current_user(&self) -> Result<bool, Error> {
+        self.inner.owned_by_current_user()
     }
 
     /// Descend to a subdirectory without following symlinks. A missing,

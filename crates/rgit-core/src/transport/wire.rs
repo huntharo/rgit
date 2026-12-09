@@ -10,8 +10,8 @@ use rgit_kernel::{
 };
 
 use super::{
-    Cancellation, Error, RemoteRef, RemoteRefs,
-    client::{Connection, Service},
+    Cancellation, Error, RemoteRef, RemoteRefs, SshService as Service,
+    client::Connection,
     shallow::{Boundaries, Depth},
 };
 

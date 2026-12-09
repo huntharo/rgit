@@ -1,4 +1,4 @@
-//! Execution policy over raw inputs. Approval grants only an in-process transport.
+//! Execution policy over raw inputs. Approval grants only a transport to the validated endpoint.
 
 use alloc::vec::Vec;
 
@@ -20,6 +20,7 @@ pub enum Refusal {
     CredentialHelper,
     Signing,
     ExternalSsh,
+    UntrustedRepository,
     ConfigInclude,
     NetworkOverride,
     Allocation,

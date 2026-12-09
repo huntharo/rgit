@@ -207,6 +207,64 @@ impl Directory {
         file_id(&self.file)
     }
 
+    pub fn owned_by_current_user(&self) -> io::Result<bool> {
+        use windows_sys::Win32::Security::{
+            EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetTokenInformation,
+            OWNER_SECURITY_INFORMATION, TOKEN_USER, TokenUser,
+        };
+
+        // SAFETY: Reopen the held directory itself, requesting access to its owner.
+        let handle = unsafe {
+            ReOpenFile(
+                self.file.as_raw_handle(),
+                READ_CONTROL,
+                SHARE_ALL,
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: A successful ReOpenFile returned a new owned handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        // Aligned storage for an owner-only self-relative descriptor and a
+        // TOKEN_USER, each with one SID (at most 68 bytes).
+        let mut descriptor = [0_usize; 32];
+        let mut token = [0_usize; 32];
+        let mut length = 0;
+        let mut owner = null_mut();
+        let mut defaulted = 0;
+        // SAFETY: Both queries receive aligned, writable buffers with their
+        // full sizes. -4 is the read-only current process token pseudohandle.
+        // The returned SID pointers live in those buffers through EqualSid.
+        unsafe {
+            if GetKernelObjectSecurity(
+                handle.as_raw_handle(),
+                OWNER_SECURITY_INFORMATION,
+                descriptor.as_mut_ptr().cast(),
+                size_of_val(&descriptor) as u32,
+                &mut length,
+            ) == 0
+                || GetSecurityDescriptorOwner(
+                    descriptor.as_mut_ptr().cast(),
+                    &mut owner,
+                    &mut defaulted,
+                ) == 0
+                || GetTokenInformation(
+                    (-4_isize) as HANDLE,
+                    TokenUser,
+                    token.as_mut_ptr().cast(),
+                    size_of_val(&token) as u32,
+                    &mut length,
+                ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let user = &*token.as_ptr().cast::<TOKEN_USER>();
+            Ok(!owner.is_null() && EqualSid(owner, user.User.Sid) != 0)
+        }
+    }
+
     /// Rename the open source itself, holding the destination directory.
     pub fn rename(&self, source: &RenameSource, name: &OsStr, mode: RenameMode) -> io::Result<()> {
         let replacing = mode != RenameMode::New;

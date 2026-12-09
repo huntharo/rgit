@@ -20,6 +20,7 @@ use rgit_core::{BStr, GraphLimits, Repository, UntrackedMode};
 mod daily;
 mod diff_cli;
 mod ergonomics_cli;
+mod external_ssh;
 mod history_cli;
 mod investigation;
 mod log_graph;
@@ -49,6 +50,9 @@ struct Cli {
     /// Run as if started in this directory (one -C is supported).
     #[arg(short = 'C', default_value = ".", global = true)]
     directory: PathBuf,
+    /// Set a protected SSH configuration value (key=value).
+    #[arg(short = 'c', value_name = "KEY=VALUE")]
+    ssh_config: Vec<OsString>,
     #[command(subcommand)]
     command: Command,
 }
@@ -576,7 +580,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     if let Some(code) = run_local(&cli.command, &directory, out, err)? {
         return Ok(code);
     }
-    if let Some(code) = run_transport(&cli.command, &directory, out)? {
+    if let Some(code) = run_transport(&cli.command, &directory, &cli.ssh_config, out)? {
         return Ok(code);
     }
     if let Some(code) = daily::run(&cli.command, &directory, out)? {
@@ -1406,7 +1410,12 @@ fn os_bytes(value: &std::ffi::OsStr) -> Result<&BStr> {
     ))
 }
 
-fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+fn run_transport(
+    command: &Command,
+    dir: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let code = match command {
         Command::Workflow(WorkflowCommand::LsRemote { remote }) => {
             let repo = match transport::TransportRepository::discover(dir) {
@@ -1418,8 +1427,11 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
                 }
                 Err(error) => return Err(error.into()),
             };
-            let refs =
-                transport::ls_remote(repo.as_ref(), os_bytes(remote)?, &transport_options(dir)?)?;
+            let refs = transport::ls_remote(
+                repo.as_ref(),
+                os_bytes(remote)?,
+                &transport_options(dir, Some(overrides))?,
+            )?;
             for reference in refs.refs {
                 if let Some(id) = reference.id {
                     write!(out, "{id}\t")?;
@@ -1463,7 +1475,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
                         .transpose()?
                         .map(AsRef::as_ref),
                 },
-                &transport_options(dir)?,
+                &transport_options(dir, Some(overrides))?,
             )?;
             0
         }
@@ -1485,7 +1497,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
                     depth: *depth,
                     unshallow: *unshallow,
                 },
-                &transport_options(dir)?,
+                &transport_options(dir, Some(overrides))?,
             )?;
             print_fetch(out, result)?;
             0
@@ -1493,7 +1505,11 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
         Command::Daily(daily::DailyCommand::Remote(args)) => match &args.command {
             Some(daily::RemoteCommand::Prune { name }) => {
                 let repo = transport::TransportRepository::discover(dir)?;
-                let names = transport::prune(&repo, os_bytes(name)?, &transport_options(dir)?)?;
+                let names = transport::prune(
+                    &repo,
+                    os_bytes(name)?,
+                    &transport_options(dir, Some(overrides))?,
+                )?;
                 for name in names {
                     write_transport_line(out, b"pruned ", &name, b"")?;
                 }
@@ -1501,7 +1517,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             }
             Some(daily::RemoteCommand::Update { prune, names }) => {
                 let repo = transport::TransportRepository::discover(dir)?;
-                let options = transport_options(dir)?;
+                let options = transport_options(dir, Some(overrides))?;
                 let names = if names.is_empty() {
                     transport::remote_names(&repo)
                 } else {
@@ -1559,7 +1575,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
                     .map(AsRef::as_ref),
                 policy,
                 &request,
-                &transport_options(dir)?,
+                &transport_options(dir, Some(overrides))?,
             )?;
             return print_history(out, result).map(Some);
         }
@@ -1622,7 +1638,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
                     tags: *tags,
                     leases: &leases,
                 },
-                &transport_options(dir)?,
+                &transport_options(dir, Some(overrides))?,
             )?;
             let mut failed = false;
             for (name, status) in result.refs {
@@ -1687,7 +1703,7 @@ fn write_tag_differences(out: &mut impl Write, tags: &[TagDifference]) -> Result
     Ok(())
 }
 
-fn transport_options(directory: &Path) -> Result<Options> {
+fn transport_options(directory: &Path, overrides: Option<&[OsString]>) -> Result<Options> {
     fn unicode(key: &str) -> Result<Option<String>> {
         match std::env::var(key) {
             Ok(value) => Ok(Some(value)),
@@ -1727,11 +1743,19 @@ fn transport_options(directory: &Path) -> Result<Options> {
         (None, None) => None,
         (None, Some(_)) => return Err("SSH identity file is required".into()),
     };
+    let ssh_runner = overrides
+        .filter(|_| ssh_credential.is_none())
+        .map(|overrides| {
+            Box::new(external_ssh::ExternalSsh {
+                overrides: overrides.to_vec(),
+            }) as Box<dyn transport::SshRunner>
+        });
     Ok(Options {
         directory: Some(directory.to_owned()),
         http_credential,
         http_credential_origin: unicode("RGIT_HTTP_CREDENTIAL_ORIGIN")?,
         ssh_credential,
+        ssh_runner,
         ..Options::default()
     })
 }
