@@ -17,6 +17,20 @@ use crate::{
     worktree_prefix, write_entry_path,
 };
 
+#[derive(Subcommand)]
+pub(crate) enum ObjectCommand {
+    /// Read object metadata and contents.
+    CatFile(Box<CatFile>),
+    HashObject(Box<HashObject>),
+    #[command(name = "mktree")]
+    MkTree(Box<MkTree>),
+    CommitTree(Box<CommitTree>),
+    UpdateRef(Box<UpdateRef>),
+    ForEachRef(Box<ForEachRef>),
+    Grep(Box<Grep>),
+    Notes(Box<Notes>),
+}
+
 #[derive(Args)]
 pub struct HashObject {
     #[arg(short = 'w')]
@@ -131,9 +145,12 @@ enum NotesCommand {
 }
 
 pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+    let Command::Object(command) = command else {
+        return Ok(None);
+    };
     match command {
-        Command::HashObject(args) => hash_object(directory, args, out)?,
-        Command::MkTree(args) => {
+        ObjectCommand::HashObject(args) => hash_object(directory, args, out)?,
+        ObjectCommand::MkTree(args) => {
             let repo = Repository::discover_scripting(directory)?;
             writeln!(
                 out,
@@ -141,7 +158,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 repo.mktree(&stdin_bytes()?, args.nul, args.missing)?
             )?;
         }
-        Command::CommitTree(args) => {
+        ObjectCommand::CommitTree(args) => {
             let repo = Repository::discover_scripting(directory)?;
             let tree = exact_oid(&repo, os_bytes(&args.tree)?.as_ref(), ObjectKind::Tree)?;
             let parents = bytes(&args.parents)?
@@ -154,8 +171,10 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             }
             writeln!(out, "{}", repo.commit_tree(tree, &parents, &request)?)?;
         }
-        Command::CatFile(args) => cat_file(&Repository::discover_scripting(directory)?, args, out)?,
-        Command::ForEachRef(args) => crate::ref_format::run(
+        ObjectCommand::CatFile(args) => {
+            cat_file(&Repository::discover_scripting(directory)?, args, out)?
+        }
+        ObjectCommand::ForEachRef(args) => crate::ref_format::run(
             &Repository::discover_scripting(directory)?,
             &args.format,
             &args.sort,
@@ -163,12 +182,13 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             &bytes(&args.patterns)?,
             out,
         )?,
-        Command::UpdateRef(args) => {
+        ObjectCommand::UpdateRef(args) => {
             update_ref(&Repository::discover_scripting(directory)?, args, out)?
         }
-        Command::Notes(args) => notes(&Repository::discover_scripting(directory)?, args, out)?,
-        Command::Grep(args) => return grep(directory, args, out).map(Some),
-        _ => return Ok(None),
+        ObjectCommand::Notes(args) => {
+            notes(&Repository::discover_scripting(directory)?, args, out)?
+        }
+        ObjectCommand::Grep(args) => return grep(directory, args, out).map(Some),
     }
     Ok(Some(0))
 }

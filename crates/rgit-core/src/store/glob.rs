@@ -40,6 +40,8 @@ impl<'a> Pattern<'a> {
             path.rsplit(|&b| b == b'/').next().unwrap_or(path)
         };
         let cost = (path.len() + 1).saturating_mul(self.bytes.len());
+        #[cfg(test)]
+        METADATA_WORK.with(|work| work.set(work.get() + cost));
         *budget = budget
             .checked_sub(cost)
             .ok_or(Error::Limit("pattern matching work"))?;
@@ -281,4 +283,130 @@ pub(super) fn metadata_path(parent: &[u8], name: &[u8]) -> Vec<u8> {
     } else {
         [parent, b"/", name].concat()
     }
+}
+
+/// Partition a source by path shape. Rule numbers are in source order.
+/// Directory-only literals participate only when the caller names a directory.
+#[derive(Default)]
+pub(crate) struct RuleIndex {
+    exact: std::collections::BTreeMap<Vec<u8>, [Vec<usize>; 2]>,
+    basename: std::collections::BTreeMap<Vec<u8>, [Vec<usize>; 2]>,
+    pub(super) wildcards: Vec<usize>,
+}
+
+impl RuleIndex {
+    pub(super) fn insert(&mut self, body: &[u8], number: usize, fold: bool) {
+        let pattern = Pattern::new(body);
+        if pattern.bytes.is_empty() {
+            return;
+        }
+        if pattern
+            .bytes
+            .iter()
+            .any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+        {
+            self.wildcards.push(number);
+            return;
+        }
+        let map = if pattern.anchored {
+            &mut self.exact
+        } else {
+            &mut self.basename
+        };
+        let key = if fold {
+            pattern.bytes.to_ascii_lowercase()
+        } else {
+            pattern.bytes.to_vec()
+        };
+        map.entry(key).or_default()[usize::from(pattern.directory)].push(number);
+    }
+
+    pub(super) fn literals(
+        &self,
+        path: &[u8],
+        directory: bool,
+        fold: bool,
+    ) -> impl Iterator<Item = &[usize]> {
+        use std::borrow::Cow;
+        let path = if fold {
+            Cow::Owned(path.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(path)
+        };
+        let basename = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        #[cfg(test)]
+        METADATA_WORK.with(|work| work.set(work.get() + path.len() + basename.len()));
+        [self.exact.get(path.as_ref()), self.basename.get(basename)]
+            .into_iter()
+            .flatten()
+            .flat_map(move |buckets| buckets[..=usize::from(directory)].iter().map(Vec::as_slice))
+    }
+}
+
+type Cached<T> = Option<(usize, std::sync::Arc<T>)>;
+
+/// An operation observes each source once while it is cached. Bound the number
+/// of cached misses as well as the total input bytes retained by batch queries.
+pub(crate) struct RuleCache<T> {
+    files: std::collections::BTreeMap<Vec<u8>, Cached<T>>,
+    bytes: usize,
+}
+
+impl<T> Default for RuleCache<T> {
+    fn default() -> Self {
+        Self {
+            files: Default::default(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<T> RuleCache<T> {
+    pub(super) fn read(
+        &mut self,
+        name: &[u8],
+        byte_budget: &mut usize,
+        load: impl FnOnce(usize) -> Result<Option<Vec<u8>>, Error>,
+        compile: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<std::sync::Arc<T>>, Error> {
+        if let Some(cached) = self.files.get(name) {
+            return cached
+                .as_ref()
+                .map(|(len, value)| {
+                    charge_metadata(byte_budget, *len)?;
+                    Ok(value.clone())
+                })
+                .transpose();
+        }
+        let value = load(*byte_budget)?
+            .map(|bytes| {
+                charge_metadata(byte_budget, bytes.len())?;
+                Ok::<_, Error>((bytes.len(), std::sync::Arc::new(compile(&bytes))))
+            })
+            .transpose()?;
+        let len = value.as_ref().map_or(0, |(len, _)| *len);
+        if self.bytes + len > 2 * super::METADATA_LIMIT || self.files.len() >= 4096 {
+            // Retain repository-wide sources when walking many directories.
+            // Otherwise a large root source could be compiled once per group.
+            self.files
+                .retain(|name, _| !name.contains(&b'/') || name.starts_with(b"info/"));
+            self.bytes = self.files.values().flatten().map(|(len, _)| len).sum();
+        }
+        self.bytes += len;
+        let result = value.as_ref().map(|(_, value)| value.clone());
+        self.files.insert(name.to_vec(), value);
+        Ok(result)
+    }
+}
+
+fn charge_metadata(budget: &mut usize, len: usize) -> Result<(), Error> {
+    *budget = budget
+        .checked_sub(len)
+        .ok_or(Error::Limit("worktree metadata bytes"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static METADATA_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

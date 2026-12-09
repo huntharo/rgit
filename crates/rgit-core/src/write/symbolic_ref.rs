@@ -45,13 +45,24 @@ impl Repository {
         Ok(target)
     }
 
+    /// Whether a revision's shorthand matches more than one ref.
+    pub fn ambiguous_revision_shorthand(&self, revision: &[u8]) -> Result<bool, Error> {
+        Ok(self.inner.ambiguous_shorthand(revision)?)
+    }
+
     pub fn revision_short_ref(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.revision_short_ref_with_mode(name, true)
+    }
+
+    /// Abbreviate a ref, optionally requiring every shorthand candidate to be unique.
+    pub fn revision_short_ref_with_mode(
+        &self,
+        name: &[u8],
+        strict: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
         let name = if name == b"@" { HEAD } else { name };
         self.resolve(crate::BStr::new(name))?;
-        if let Some(short) = self.inner.reference_short_name(name)? {
-            return Ok(Some(short));
-        }
-        Ok(None)
+        Ok(self.inner.reference_short_name(name, strict)?)
     }
 
     pub fn edit_symbolic_ref(

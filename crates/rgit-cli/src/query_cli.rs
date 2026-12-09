@@ -17,6 +17,25 @@ use crate::{
     write_entry_path, write_path,
 };
 
+#[derive(Subcommand)]
+pub(crate) enum MetadataCommand {
+    /// Resolve revisions and report repository paths and formats.
+    RevParse(Box<OrderedArgs>),
+    /// Describe a commit using the nearest reachable tag.
+    Describe(Box<Describe>),
+    /// Read, set or delete a symbolic reference.
+    SymbolicRef(Box<SymbolicRef>),
+    /// Diagnose ignore rules for paths.
+    CheckIgnore(Box<CheckIgnore>),
+    /// Diagnose attributes for paths.
+    CheckAttr(Box<OrderedArgs>),
+    /// Inspect indexed submodules.
+    Submodule {
+        #[command(subcommand)]
+        action: Submodule,
+    },
+}
+
 #[derive(Args)]
 pub struct Describe {
     #[arg(long)]
@@ -116,7 +135,7 @@ pub enum Submodule {
 pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
     let discover = || Repository::discover_queries(directory);
     let code = match command {
-        Command::Describe(args) => {
+        Command::Metadata(MetadataCommand::Describe(args)) => {
             let repo = discover()?;
             let opts = DescribeOptions {
                 tags: args.tags,
@@ -139,13 +158,21 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             0
         }
         Command::RevList(args) => rev_list(&discover()?, out, args)?,
-        Command::RevParse(args) => rev_parse(&discover()?, directory, out, &args.args)?,
-        Command::SymbolicRef(args) => symbolic_ref(&discover()?, out, args)?,
-        Command::CheckIgnore(args) => check_ignore(&discover()?, directory, out, args)?,
-        Command::CheckAttr(args) => check_attr(&discover()?, directory, out, &args.args)?,
-        Command::Submodule {
+        Command::Metadata(MetadataCommand::RevParse(args)) => {
+            rev_parse(&discover()?, directory, out, &args.args)?
+        }
+        Command::Metadata(MetadataCommand::SymbolicRef(args)) => {
+            symbolic_ref(&discover()?, out, args)?
+        }
+        Command::Metadata(MetadataCommand::CheckIgnore(args)) => {
+            check_ignore(&discover()?, directory, out, args)?
+        }
+        Command::Metadata(MetadataCommand::CheckAttr(args)) => {
+            check_attr(&discover()?, directory, out, &args.args)?
+        }
+        Command::Metadata(MetadataCommand::Submodule {
             action: Submodule::Status { recursive },
-        } => {
+        }) => {
             let repo = discover()?;
             for row in repo.submodule_status(*recursive)? {
                 let state = match row.state {
@@ -238,6 +265,12 @@ fn rev_list(repo: &Repository, out: &mut impl Write, args: &RevList) -> Result<u
     Ok(0)
 }
 
+#[derive(Clone, Copy)]
+enum PathFormat {
+    Relative,
+    Absolute,
+}
+
 fn rev_parse(
     repo: &Repository,
     directory: &Path,
@@ -252,7 +285,8 @@ fn rev_parse(
     let mut verify = false;
     let mut quiet = false;
     let mut short = None;
-    let mut symbolic = false;
+    let mut symbolic = None;
+    let mut path_format = None;
     let mut candidates = Vec::new();
     let mut flags = true;
     for arg in args {
@@ -271,19 +305,41 @@ fn rev_parse(
                 short = Some(None);
                 false
             }
-            (true, b"--abbrev-ref" | b"--abbrev-ref=strict" | b"--abbrev-ref=loose") => {
-                symbolic = true;
+            (true, b"--abbrev-ref") => {
+                symbolic = Some(warn_ambiguous_refs(repo));
+                false
+            }
+            (true, b"--abbrev-ref=strict" | b"--abbrev-ref=loose") => {
+                symbolic = Some(raw == b"--abbrev-ref=strict");
                 false
             }
             (true, b"--end-of-options") => {
                 flags = false;
                 false
             }
+            (true, b"--path-format=absolute") => {
+                path_format = Some(PathFormat::Absolute);
+                false
+            }
+            (true, b"--path-format=relative") => {
+                path_format = Some(PathFormat::Relative);
+                false
+            }
+            (true, b"--path-format") => return Err("--path-format requires an argument".into()),
+            (true, raw) if raw.starts_with(b"--path-format=") => {
+                return Err(format!(
+                    "unknown argument to --path-format: {}",
+                    BStr::new(&raw[14..])
+                )
+                .into());
+            }
             (true, b"--show-toplevel") => {
-                write_path(
-                    out,
-                    worktree.ok_or("this operation must be run in a work tree")?,
-                )?;
+                let path = worktree.ok_or("this operation must be run in a work tree")?;
+                if matches!(path_format, Some(PathFormat::Relative)) {
+                    write_query_path(out, directory, path, true, true)?;
+                } else {
+                    write_path(out, path)?;
+                }
                 false
             }
             (true, b"--absolute-git-dir") => {
@@ -291,7 +347,15 @@ fn rev_parse(
                 false
             }
             (true, b"--git-dir") => {
-                if git == directory {
+                if let Some(format) = path_format {
+                    write_query_path(
+                        out,
+                        directory,
+                        &git,
+                        matches!(format, PathFormat::Relative),
+                        false,
+                    )?;
+                } else if git == directory {
                     writeln!(out, ".")?;
                 } else if worktree == Some(directory) && git == directory.join(".git") {
                     writeln!(out, ".git")?;
@@ -301,15 +365,21 @@ fn rev_parse(
                 false
             }
             (true, b"--git-common-dir") => {
-                let relative = if worktree.is_some_and(|root| common.starts_with(root)) {
-                    relative_path(directory, &common)
-                } else if common == directory {
-                    PathBuf::from(".")
-                } else {
-                    common.clone()
+                let relative = match path_format {
+                    Some(PathFormat::Relative) => true,
+                    Some(PathFormat::Absolute) => false,
+                    None => {
+                        worktree.is_some_and(|root| common.starts_with(root)) || common == directory
+                    }
                 };
-                out.write_all(&git_path_bytes(&relative)?)?;
-                writeln!(out)?;
+                if path_format.is_some() {
+                    write_query_path(out, directory, &common, relative, false)?;
+                } else if relative {
+                    out.write_all(&git_path_bytes(&relative_path(directory, &common))?)?;
+                    writeln!(out)?;
+                } else {
+                    write_path(out, &common)?;
+                }
                 false
             }
             (true, b"--show-prefix") => {
@@ -369,13 +439,13 @@ fn rev_parse(
             if verify {
                 candidates.push(raw);
             } else {
-                revision(repo, out, raw, symbolic, None)?;
+                revision(repo, out, raw, symbolic, quiet, None)?;
             }
         }
     }
     if verify {
         if let [raw] = candidates.as_slice() {
-            if let Err(error) = revision(repo, out, raw, symbolic, short) {
+            if let Err(error) = revision(repo, out, raw, symbolic, quiet, short) {
                 if quiet {
                     return Ok(1);
                 }
@@ -395,11 +465,28 @@ fn revision(
     repo: &Repository,
     out: &mut impl Write,
     raw: &[u8],
-    symbolic: bool,
+    symbolic: Option<bool>,
+    quiet: bool,
     short: Option<Option<usize>>,
 ) -> Result<()> {
-    if symbolic {
-        if let Some(name) = repo.revision_short_ref(raw)? {
+    let name = raw
+        .split(|&byte| matches!(byte, b'^' | b'~'))
+        .next()
+        .unwrap_or(raw);
+    if warn_ambiguous_refs(repo)
+        && (!quiet || symbolic.is_some())
+        && repo.ambiguous_revision_shorthand(name)?
+    {
+        if !quiet {
+            eprintln!("warning: refname '{}' is ambiguous.", BStr::new(name));
+        }
+        if symbolic.is_some() && name == raw {
+            eprintln!("error: refname '{}' is ambiguous", BStr::new(name));
+            return Ok(());
+        }
+    }
+    if let Some(strict) = symbolic {
+        if let Some(name) = repo.revision_short_ref_with_mode(raw, strict)? {
             out.write_all(&name)?;
             writeln!(out)?;
         }
@@ -411,6 +498,36 @@ fn revision(
             writeln!(out, "{id}")?;
         }
     }
+    Ok(())
+}
+
+fn warn_ambiguous_refs(repo: &Repository) -> bool {
+    repo.config_bytes("core.warnambiguousrefs")
+        .is_none_or(|value| {
+            ![b"false".as_slice(), b"no", b"off", b"0", b""]
+                .iter()
+                .any(|word| value.eq_ignore_ascii_case(word))
+        })
+}
+
+fn write_query_path(
+    out: &mut impl Write,
+    from: &Path,
+    to: &Path,
+    relative: bool,
+    trailing_slash: bool,
+) -> Result<()> {
+    let path = if relative {
+        relative_path(from, to)
+    } else {
+        to.to_path_buf()
+    };
+    let bytes = git_path_bytes(&path)?;
+    out.write_all(&bytes)?;
+    if (trailing_slash || relative && path == Path::new(".")) && !bytes.ends_with(b"/") {
+        out.write_all(b"/")?;
+    }
+    writeln!(out)?;
     Ok(())
 }
 
@@ -600,7 +717,15 @@ fn check_attr(
     };
     let mut query = repo.metadata_query(true)?;
     paths(path_args, stdin, nul, |arg| {
-        let path = normalize(repo, &prefix, arg)?;
+        let relative = if arg.is_empty() { b"." } else { arg };
+        let mut path = normalize(repo, &prefix, relative)?;
+        let last = relative
+            .rsplit(|&byte| byte == b'/' || cfg!(windows) && byte == b'\\')
+            .next()
+            .unwrap_or_default();
+        if matches!(last, b"" | b"." | b"..") && path != b"." && !path.ends_with(b"/") {
+            path.push(b'/');
+        }
         for (name, value) in query.check_attributes(&path, &names, all)? {
             field(out, arg, if nul { 0 } else { b':' })?;
             if !nul {
@@ -623,15 +748,26 @@ fn check_attr(
 }
 
 fn normalize(repo: &Repository, prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
-    let root = repo
-        .work_dir()
-        .map(|root| os_bytes(root.as_os_str()))
-        .transpose()?;
-    if path.starts_with(b"/") {
-        let root: &[u8] = root.ok_or("absolute path without a worktree")?.as_ref();
-        let relative = path
-            .strip_prefix(root)
-            .and_then(|tail| tail.strip_prefix(b"/"))
+    #[cfg(windows)]
+    let normalized: Vec<u8> = path
+        .iter()
+        .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+        .collect();
+    #[cfg(windows)]
+    let path = normalized.as_slice();
+    if path.starts_with(b"/") || cfg!(windows) && path.get(1) == Some(&b':') {
+        let root = git_path_bytes(repo.work_dir().ok_or("absolute path without a worktree")?)?;
+        let (prefix, relative) = path
+            .split_at_checked(root.len())
+            .ok_or("pathname is outside the repository")?;
+        if prefix != root.as_ref() && !(cfg!(windows) && prefix.eq_ignore_ascii_case(&root)) {
+            return Err("pathname is outside the repository".into());
+        }
+        if relative.iter().all(|&byte| byte == b'/') {
+            return Ok(b".".to_vec());
+        }
+        let relative = relative
+            .strip_prefix(b"/")
             .ok_or("pathname is outside the repository")?;
         repo_relative(&[], BStr::new(relative))
     } else {

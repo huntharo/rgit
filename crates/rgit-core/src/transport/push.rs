@@ -256,15 +256,14 @@ pub fn push_with(
     };
     let mut edits = BTreeMap::new();
     for (dest, &new) in &specs {
-        if statuses.contains_key(dest) {
-            continue;
-        }
-        let status = match acks.refs.remove(dest) {
-            Some(Some(reason)) => PushStatus::Rejected(reason),
-            Some(None) if acks.unpacked => PushStatus::Accepted,
-            _ => PushStatus::Unacknowledged,
-        };
-        if status == PushStatus::Accepted
+        let status = statuses
+            .remove(dest)
+            .unwrap_or_else(|| match acks.refs.remove(dest) {
+                Some(Some(reason)) => PushStatus::Rejected(reason),
+                Some(None) if acks.unpacked => PushStatus::Accepted,
+                _ => PushStatus::Unacknowledged,
+            });
+        if matches!(status, PushStatus::Accepted | PushStatus::UpToDate)
             && let Some(name) = tracking_name(dest)
         {
             let old = local.get(&name).copied();
@@ -352,16 +351,14 @@ fn plan_updates(
             .copied()
             .unwrap_or(ObjectId::null(hash));
         let lease = leases.get(name).copied();
-        let status = if lease.is_some_and(|lease| lease != old) {
+        let status = if new == old && !new.is_null() {
+            Some(PushStatus::UpToDate)
+        } else if lease.is_some_and(|lease| lease != old) {
             Some(PushStatus::Rejected(b"stale info".to_vec()))
         } else if new.is_null() && !advertisement.delete_refs {
             Some(PushStatus::Rejected(
                 b"remote does not support deletion".to_vec(),
             ))
-        } else if new.is_null() && old.is_null() {
-            Some(PushStatus::Rejected(b"remote ref does not exist".to_vec()))
-        } else if new == old {
-            Some(PushStatus::UpToDate)
         } else if !old.is_null() && !new.is_null() && !force && lease.is_none() {
             non_fast_forward(repo, name, old, new)?.map(PushStatus::Rejected)
         } else {

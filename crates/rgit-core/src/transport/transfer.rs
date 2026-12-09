@@ -590,6 +590,15 @@ pub fn clone_with(
             depth,
         },
     )?;
+    if !clone.bare
+        && head.is_some_and(|reference| reference.id.is_some())
+        && let Some(default) = default_branch
+        && (!single || branch == Some(default))
+        && let Some(short) = default.strip_prefix(b"refs/heads/")
+    {
+        let target = [&tracking[..], short].concat();
+        repo.edit_symbolic_ref(b"refs/remotes/origin/HEAD", Some(&target), None)?;
+    }
     let git = repo.inner.git_anchor();
     if branch.is_none()
         && let Some(head) = checkout_id
