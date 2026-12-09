@@ -1390,10 +1390,11 @@ fn readonly_inspection_confines_concurrent_path_swaps() -> Result {
             );
         }
 
-        let decoy = Fixture::new(hash)?;
-        fs::write(decoy.repo().join("outside-only"), DECOYS[0])?;
-        git(&decoy.repo(), &["add", "outside-only"])?;
-        git(&decoy.repo(), &["commit", "-m", "outside"])?;
+        let mut decoy = Fixture::new(hash)?;
+        decoy.s.driver = Driver::CGit;
+        decoy.s.model.write(0, b"outside-only", DECOYS[0])?;
+        decoy.s.add(0, &[b"outside-only"])?;
+        decoy.s.commit(0, &["outside"])?;
         let outside = record(&decoy.repo())?;
         for (args, point) in [
             (&["ls-files", "--stage"][..], "inspect.before-index-read"),
