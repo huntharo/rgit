@@ -1,0 +1,338 @@
+//! Local files references and revision lookup.
+use std::collections::{BTreeMap, BTreeSet};
+
+use rgit_kernel::refname::validate_refname;
+
+use crate::fsx::{Anchor, Kind};
+
+use super::{
+    Error, HashKind, ObjectKind, Oid, Repository, odb::ReadSession, oid_from_hex, read_optional,
+};
+
+const REF_LIMIT: usize = 4096;
+const SYMREF_LIMIT: usize = 64;
+const REF_COUNT_LIMIT: usize = 100_000;
+const PACKED_REFS_LIMIT: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reference {
+    pub name: Vec<u8>,
+    pub oid: Oid,
+    /// Cached peeled ID recorded in the packed-refs file, if still applicable.
+    pub peeled: Option<Oid>,
+}
+
+#[derive(Clone, Copy)]
+struct PackedRef {
+    oid: Oid,
+    peeled: Option<Oid>,
+}
+
+enum Value {
+    Direct(PackedRef),
+    Symbolic(Vec<u8>),
+}
+
+impl Repository {
+    pub fn references(&self) -> Result<Vec<Reference>, Error> {
+        let refs = Files::open(self)?;
+        let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
+        collect(
+            self.shared(),
+            b"refs",
+            &mut names,
+            false,
+            self.common.is_some(),
+        )?;
+        if self.common.is_some() {
+            for prefix in [
+                b"refs/bisect".as_slice(),
+                b"refs/worktree",
+                b"refs/rewritten",
+            ] {
+                collect(&self.git, prefix, &mut names, true, false)?;
+            }
+        }
+
+        let db = self.object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let mut result = Vec::new();
+        for name in names {
+            let target = refs
+                .follow(&name)?
+                .ok_or_else(|| Error::MissingRef(name.clone()))?;
+            if let Some(peeled) = target.peeled {
+                let (actual, _) = reader.peel(target.oid, None)?;
+                if peeled != actual || peeled == target.oid {
+                    return Err(Error::Malformed("packed reference peeled ID"));
+                }
+            } else {
+                reader.read(target.oid)?;
+            }
+            result.push(Reference {
+                name,
+                oid: target.oid,
+                peeled: target.peeled,
+            });
+        }
+        Ok(result)
+    }
+
+    /// Resolve a full object ID, HEAD, or a ref using Git's usual short-name
+    /// search order. Supports the brace peeling suffixes on these names.
+    pub fn resolve(&self, revision: &[u8]) -> Result<Oid, Error> {
+        if revision.len() > REF_LIMIT {
+            return Err(Error::Limit("revision name"));
+        }
+        let refs = Files::open(self)?;
+        let db = self.object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let end = revision
+            .iter()
+            .position(|&b| b == b'^')
+            .unwrap_or(revision.len());
+        let (name, suffixes) = revision.split_at(end);
+        let mut oid = if name.len() == self.format().hash.byte_len() * 2
+            && name.iter().all(u8::is_ascii_hexdigit)
+        {
+            oid_from_hex(self.format().hash, &name.to_ascii_lowercase())?
+        } else {
+            refs.resolve_name(name)?
+        };
+        if suffixes.is_empty() {
+            reader.read(oid)?;
+            return Ok(oid);
+        }
+        let mut suffixes = suffixes;
+        for _ in 0..SYMREF_LIMIT {
+            let end = suffixes
+                .iter()
+                .position(|&b| b == b'}')
+                .ok_or(Error::Unsupported("revision syntax"))?;
+            let expected = match &suffixes[..=end] {
+                b"^{}" => None,
+                b"^{object}" => {
+                    reader.read(oid)?;
+                    suffixes = &suffixes[end + 1..];
+                    if suffixes.is_empty() {
+                        return Ok(oid);
+                    }
+                    continue;
+                }
+                b"^{commit}" => Some(ObjectKind::Commit),
+                b"^{tree}" => Some(ObjectKind::Tree),
+                b"^{blob}" => Some(ObjectKind::Blob),
+                b"^{tag}" => Some(ObjectKind::Tag),
+                _ => return Err(Error::Unsupported("revision syntax")),
+            };
+            (oid, _) = reader.peel(oid, expected)?;
+            suffixes = &suffixes[end + 1..];
+            if suffixes.is_empty() {
+                return Ok(oid);
+            }
+        }
+        Err(Error::Limit("revision peeling"))
+    }
+}
+
+struct Files<'a> {
+    repo: &'a Repository,
+    packed: BTreeMap<Vec<u8>, PackedRef>,
+    kind: HashKind,
+}
+
+impl<'a> Files<'a> {
+    fn open(repo: &'a Repository) -> Result<Self, Error> {
+        let kind = repo.format().hash;
+        let packed = read_optional(repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)?
+            .map(|bytes| parse_packed(&bytes, kind))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self { repo, packed, kind })
+    }
+
+    fn value(&self, name: &[u8]) -> Result<Option<Value>, Error> {
+        let local = name == b"HEAD" || is_per_worktree(name);
+        let root = if local {
+            &self.repo.git
+        } else {
+            self.repo.shared()
+        };
+        // A directory where a ref could live is normal, as is an absent
+        // parent. Other entries still go through the no-follow open.
+        if root.lstat(name)?.is_some_and(|meta| meta.kind == Kind::Dir) {
+            return Ok(self.packed.get(name).copied().map(Value::Direct));
+        }
+        let Some(bytes) = read_optional(root, name, REF_LIMIT)? else {
+            return Ok(self.packed.get(name).copied().map(Value::Direct));
+        };
+        let bytes = bytes.trim_ascii_end();
+        if let Some(symref) = bytes.strip_prefix(b"ref:") {
+            let symref = symref.trim_ascii_start();
+            validate_name(symref)?;
+            Ok(Some(Value::Symbolic(symref.to_vec())))
+        } else {
+            let oid = oid_from_hex(self.kind, bytes)?;
+            Ok(Some(Value::Direct(PackedRef { oid, peeled: None })))
+        }
+    }
+
+    fn follow(&self, name: &[u8]) -> Result<Option<PackedRef>, Error> {
+        let mut name = name.to_vec();
+        let mut seen = BTreeSet::new();
+        for _ in 0..=SYMREF_LIMIT {
+            if !seen.insert(name.clone()) {
+                return Err(Error::RefCycle);
+            }
+            match self.value(&name)? {
+                Some(Value::Direct(data)) => return Ok(Some(data)),
+                None if seen.len() == 1 => return Ok(None),
+                None => return Err(Error::MissingRef(name)),
+                Some(Value::Symbolic(target)) => name = target,
+            }
+        }
+        Err(Error::Limit("symbolic reference depth"))
+    }
+
+    fn resolve_name(&self, name: &[u8]) -> Result<Oid, Error> {
+        if name == b"HEAD" || name.starts_with(b"refs/") {
+            validate_name(name)?;
+            return self
+                .follow(name)?
+                .map(|reference| reference.oid)
+                .ok_or_else(|| Error::MissingRef(name.to_vec()));
+        }
+        for prefix in [
+            b"refs/".as_slice(),
+            b"refs/tags/",
+            b"refs/heads/",
+            b"refs/remotes/",
+        ] {
+            let full = [prefix, name].concat();
+            validate_name(&full)?;
+            if let Some(reference) = self.follow(&full)? {
+                return Ok(reference.oid);
+            }
+        }
+        let full = [b"refs/remotes/".as_slice(), name, b"/HEAD"].concat();
+        validate_name(&full)?;
+        self.follow(&full)?
+            .map(|reference| reference.oid)
+            .ok_or_else(|| Error::MissingRef(name.to_vec()))
+    }
+}
+
+fn validate_name(name: &[u8]) -> Result<(), Error> {
+    if name == b"HEAD" {
+        return Ok(());
+    }
+    if name.len() > REF_LIMIT
+        || !name.starts_with(b"refs/")
+        || validate_refname(name).is_err()
+        || rgit_kernel::path::validate_path(name).is_err()
+    {
+        return Err(Error::InvalidRef(name.to_vec()));
+    }
+    Ok(())
+}
+
+fn is_per_worktree(name: &[u8]) -> bool {
+    [
+        b"refs/bisect/".as_slice(),
+        b"refs/worktree/",
+        b"refs/rewritten/",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+fn collect(
+    anchor: &Anchor,
+    prefix: &[u8],
+    names: &mut BTreeSet<Vec<u8>>,
+    optional: bool,
+    skip_per_worktree: bool,
+) -> Result<(), Error> {
+    if optional && anchor.lstat(prefix)?.is_none() {
+        return Ok(());
+    }
+    let mut pending = vec![prefix.to_vec()];
+    let mut count = 0;
+    while let Some(parent) = pending.pop() {
+        for (leaf, kind) in anchor.read_dir(&parent)? {
+            count += 1;
+            if names.len() >= REF_COUNT_LIMIT || count > REF_COUNT_LIMIT {
+                return Err(Error::Limit("reference count"));
+            }
+            // Ref updates publish through *.lock files.
+            if leaf.starts_with(b".") || leaf.ends_with(b".lock") {
+                continue;
+            }
+            let name = [parent.as_slice(), b"/", &leaf].concat();
+            if skip_per_worktree
+                && (is_per_worktree(&name)
+                    || matches!(
+                        name.as_slice(),
+                        b"refs/bisect" | b"refs/worktree" | b"refs/rewritten"
+                    ))
+            {
+                continue;
+            }
+            validate_name(&name)?;
+            if kind == Kind::Dir {
+                pending.push(name);
+            } else {
+                names.insert(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_packed(bytes: &[u8], kind: HashKind) -> Result<BTreeMap<Vec<u8>, PackedRef>, Error> {
+    let mut references = BTreeMap::new();
+    let mut previous = None;
+    for line in bytes.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(peeled) = line.strip_prefix(b"^") {
+            let name = previous
+                .take()
+                .ok_or(Error::Malformed("packed-refs peeled line"))?;
+            let value: &mut PackedRef = references
+                .get_mut(name)
+                .ok_or(Error::Malformed("packed-refs peeled line"))?;
+            value.peeled = Some(oid_from_hex(kind, peeled)?);
+        } else if line.is_empty() || line.starts_with(b"#") {
+            previous = None;
+        } else {
+            let end = kind.byte_len() * 2;
+            let (id, tail) = line
+                .split_at_checked(end)
+                .ok_or(Error::Malformed("packed reference"))?;
+            let name = tail
+                .strip_prefix(b" ")
+                .ok_or(Error::Malformed("packed reference"))?;
+            validate_name(name)?;
+            if name == b"HEAD" || is_per_worktree(name) {
+                return Err(Error::Malformed("packed per-worktree reference"));
+            }
+            if references.len() == REF_COUNT_LIMIT {
+                return Err(Error::Limit("packed reference count"));
+            }
+            if references
+                .insert(
+                    name.to_vec(),
+                    PackedRef {
+                        oid: oid_from_hex(kind, id)?,
+                        peeled: None,
+                    },
+                )
+                .is_some()
+            {
+                return Err(Error::Malformed("duplicate packed reference"));
+            }
+            previous = Some(name);
+        }
+    }
+    Ok(references)
+}

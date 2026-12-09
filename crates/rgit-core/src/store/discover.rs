@@ -1,0 +1,231 @@
+//! Repository roots from the gitrepository-layout and git-worktree formats.
+
+use std::path::{Path, PathBuf};
+
+use crate::fsx::{self, Anchor, Hardening, Kind, Root};
+
+use super::{
+    Error, METADATA_LIMIT,
+    config::{Config, Format},
+    read_optional,
+};
+
+const POINTER_LIMIT: usize = 64 * 1024;
+
+pub struct Repository {
+    pub(super) git: Anchor,
+    pub(super) common: Option<Anchor>,
+    pub(super) worktree: Option<Anchor>,
+    config: Config,
+    worktree_config: Option<Config>,
+    format: Format,
+    settings: Settings,
+}
+
+/// Repository and worktree settings from the local configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub bare: bool,
+    pub symlinks: bool,
+    pub precompose_unicode: bool,
+    pub ignore_case: bool,
+}
+
+impl Repository {
+    /// Discover from a directory and its ancestors without reading process
+    /// configuration, repository-selection variables, or config includes.
+    pub fn discover(start: impl AsRef<Path>) -> Result<Self, Error> {
+        if fsx::HARDENING != Hardening::Anchored {
+            return Err(Error::Unsupported("anchored repository reads"));
+        }
+        let start = start.as_ref().canonicalize()?;
+        for path in start.ancestors() {
+            let candidate = Anchor::open(path, Root::Worktree)?;
+            match candidate.lstat(b".git")?.map(|meta| meta.kind) {
+                Some(Kind::Dir) => {
+                    let git = candidate.sub(b".git")?;
+                    return Self::open(git, Some(candidate));
+                }
+                Some(Kind::File { .. }) => {
+                    let pointer = read_optional(&candidate, b".git", POINTER_LIMIT)?
+                        .ok_or(Error::Malformed("gitdir file"))?;
+                    let pointer = pointer
+                        .strip_prefix(b"gitdir: ")
+                        .ok_or(Error::Malformed("gitdir file"))?;
+                    let target = resolve_path(path, pointer)?.canonicalize()?;
+                    let git = Anchor::open(&target, Root::GitDir)?;
+                    return Self::open(git, Some(candidate));
+                }
+                Some(_) => return Err(Error::Unsupported("non-regular .git entry")),
+                None => {}
+            }
+            if candidate.lstat(b"HEAD")?.is_some()
+                && (candidate.lstat(b"commondir")?.is_some()
+                    || (candidate.lstat(b"objects")?.is_some()
+                        && candidate.lstat(b"refs")?.is_some()))
+            {
+                let git = Anchor::open(path, Root::GitDir)?;
+                return Self::open(git, None);
+            }
+        }
+        Err(Error::NotRepository(start))
+    }
+
+    fn open(git: Anchor, worktree: Option<Anchor>) -> Result<Self, Error> {
+        let common = read_optional(&git, b"commondir", POINTER_LIMIT)?
+            .map(|pointer| {
+                let path = resolve_path(git.display_path(), &pointer)?.canonicalize()?;
+                Anchor::open(&path, Root::CommonDir).map_err(Error::from)
+            })
+            .transpose()?;
+        let shared = common.as_ref().unwrap_or(&git);
+        let config =
+            Config::parse(read_optional(shared, b"config", METADATA_LIMIT)?.unwrap_or_default())?;
+        let format = config.format()?;
+        let worktree_config = if format.worktree_config {
+            read_optional(&git, b"config.worktree", METADATA_LIMIT)?
+                .map(Config::parse)
+                .transpose()?
+        } else {
+            None
+        };
+        let boolean = |key| {
+            if let Some(value) = worktree_config
+                .as_ref()
+                .map(|c| c.boolean(b"core", key))
+                .transpose()?
+                .flatten()
+            {
+                return Ok::<_, Error>(Some(value));
+            }
+            config.boolean(b"core", key)
+        };
+        let worktree_setting = worktree_config
+            .as_ref()
+            .and_then(|c| c.get(b"core", None, b"worktree"))
+            .or_else(|| config.get(b"core", None, b"worktree"));
+        if worktree_setting.is_some() {
+            return Err(Error::Unsupported("core.worktree"));
+        }
+
+        // The backward link is the .git file of a linked checkout. Discovery
+        // from that checkout already holds its root, even if it was moved.
+        let worktree = if common.is_some() && worktree.is_none() {
+            let backlink = read_optional(&git, b"gitdir", POINTER_LIMIT)?
+                .ok_or(Error::Malformed("linked worktree gitdir backlink"))?;
+            let file = resolve_path(git.display_path(), &backlink)?;
+            if file.file_name().is_none_or(|name| name != ".git") {
+                return Err(Error::Malformed("linked worktree gitdir backlink"));
+            }
+            let parent = file
+                .parent()
+                .ok_or(Error::Malformed("linked worktree gitdir backlink"))?
+                .canonicalize()?;
+            let root = Anchor::open(&parent, Root::Worktree)?;
+            let pointer = read_optional(&root, b".git", POINTER_LIMIT)?
+                .ok_or(Error::Malformed("linked worktree gitdir backlink"))?;
+            let target = resolve_path(
+                &parent,
+                pointer
+                    .strip_prefix(b"gitdir: ")
+                    .ok_or(Error::Malformed("gitdir file"))?,
+            )?;
+            if Anchor::open(&target, Root::GitDir)?.id()? != git.id()? {
+                return Err(Error::Malformed("linked worktree gitdir backlink"));
+            }
+            Some(root)
+        } else {
+            worktree
+        };
+        let bare = if common.is_some() {
+            // A linked worktree of a bare repository inherits core.bare
+            // from the common config but is itself a working checkout.
+            worktree_config
+                .as_ref()
+                .map(|c| c.boolean(b"core", b"bare"))
+                .transpose()?
+                .flatten()
+                .unwrap_or(false)
+        } else {
+            boolean(b"bare")?.unwrap_or(worktree.is_none())
+        };
+        let settings = Settings {
+            bare,
+            symlinks: boolean(b"symlinks")?.unwrap_or(true),
+            precompose_unicode: boolean(b"precomposeunicode")?.unwrap_or(false),
+            ignore_case: boolean(b"ignorecase")?.unwrap_or(false),
+        };
+
+        shared.sub(b"objects")?;
+        shared.sub(b"refs")?;
+        read_optional(&git, b"HEAD", POINTER_LIMIT)?.ok_or(Error::Malformed("HEAD"))?;
+        Ok(Self {
+            git,
+            common,
+            worktree: worktree.filter(|_| !settings.bare),
+            config,
+            worktree_config,
+            format,
+            settings,
+        })
+    }
+
+    pub(super) fn shared(&self) -> &Anchor {
+        self.common.as_ref().unwrap_or(&self.git)
+    }
+
+    pub fn git_dir(&self) -> &Path {
+        self.git.display_path()
+    }
+
+    pub fn common_dir(&self) -> &Path {
+        self.shared().display_path()
+    }
+
+    pub fn work_dir(&self) -> Option<&Path> {
+        self.worktree.as_ref().map(Anchor::display_path)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn worktree_config(&self) -> Option<&Config> {
+        self.worktree_config.as_ref()
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+}
+
+fn resolve_path(base: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {
+    let bytes = bytes.trim_ascii_end();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(Error::Malformed("repository path pointer"));
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(bytes))
+    };
+    #[cfg(not(unix))]
+    let path = Path::new(
+        std::str::from_utf8(bytes).map_err(|_| Error::Malformed("repository path encoding"))?,
+    );
+
+    if !path.is_absolute()
+        && (path.has_root()
+            || matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ))
+    {
+        return Err(Error::Malformed("relative repository path pointer"));
+    }
+    Ok(base.join(path))
+}
