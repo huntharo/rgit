@@ -494,8 +494,16 @@ impl Checkout {
                     plan.remove.insert(path.clone());
                 }
                 if require_clean {
-                    plan.clean
-                        .insert(path.clone(), content(db, leaf, &mut loaded)?);
+                    let expected = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid))
+                    {
+                        Change {
+                            data: data.clone(),
+                            leaf,
+                        }
+                    } else {
+                        content(db, leaf, &mut loaded)?
+                    };
+                    plan.clean.insert(path.clone(), expected);
                 }
             }
         }

@@ -12,12 +12,15 @@ use rgit_core::write::{
     LocalRepository, MergePolicy, ObjectFormat, ResetMode, Signature, SwitchTarget, Worktree,
     WorktreeTarget,
 };
-use rgit_core::{BStr, DiffSource, GraphLimits, ObjectKind, Repository, UntrackedMode};
+use rgit_core::{BStr, DiffSource, GraphLimits, Repository, UntrackedMode};
 
 mod daily;
 mod investigation;
 mod maintenance;
+mod patch_cli;
+mod plumbing_cli;
 mod pretty;
+mod ref_format;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -203,12 +206,19 @@ enum Command {
     Fsck(maintenance::Fsck),
     Clean(maintenance::Clean),
     RevParse(RevParse),
-    /// Read object metadata or raw bytes: -t, -s, blob, tree, commit, tag.
-    CatFile {
-        #[arg(allow_hyphen_values = true)]
-        mode: String,
-        object: OsString,
-    },
+    /// Read object metadata and contents.
+    CatFile(plumbing_cli::CatFile),
+    HashObject(plumbing_cli::HashObject),
+    #[command(name = "mktree")]
+    MkTree(plumbing_cli::MkTree),
+    CommitTree(plumbing_cli::CommitTree),
+    UpdateRef(plumbing_cli::UpdateRef),
+    ForEachRef(plumbing_cli::ForEachRef),
+    Grep(plumbing_cli::Grep),
+    Notes(plumbing_cli::Notes),
+    Apply(patch_cli::Apply),
+    FormatPatch(patch_cli::FormatPatch),
+    Am(patch_cli::Am),
     /// List references and their object IDs, without peeling tags.
     ShowRef,
     /// Inspect staged and unstaged changes without refreshing the index.
@@ -451,6 +461,14 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         out.flush()?;
         return Ok(code);
     }
+    if let Some(code) = plumbing_cli::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
+    if let Some(code) = patch_cli::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
     let repo = match cli.command {
         Command::Diff { .. } => Repository::discover_history(&directory)?,
         Command::Merge { .. }
@@ -466,12 +484,24 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         return Ok(code);
     }
     match cli.command {
+        Command::Apply(_) | Command::FormatPatch(_) | Command::Am(_) => {
+            unreachable!("patch command was handled above")
+        }
         Command::Blame(_)
         | Command::Bisect { .. }
         | Command::Reflog(_)
         | Command::Shortlog(_)
         | Command::Bundle { .. }
         | Command::Archive(_) => unreachable!("investigation command was handled above"),
+        Command::CatFile(_)
+        | Command::HashObject(_)
+        | Command::MkTree(_)
+        | Command::CommitTree(_)
+        | Command::UpdateRef(_)
+        | Command::ForEachRef(_)
+        | Command::Grep(_)
+        | Command::Notes(_) => unreachable!("plumbing command was handled above"),
+
         Command::Repack(_)
         | Command::Gc
         | Command::CommitGraph { .. }
@@ -674,23 +704,6 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                 writeln!(out, "{}", repo.is_bare())?;
             } else if let Some(revision) = query.verify {
                 writeln!(out, "{}", repo.resolve(os_bytes(&revision)?)?)?;
-            }
-        }
-        Command::CatFile { mode, object } => {
-            let revision = os_bytes(&object)?;
-            match mode.as_str() {
-                "-t" => writeln!(out, "{}", repo.object_info(revision)?.kind)?,
-                "-s" => writeln!(out, "{}", repo.object_info(revision)?.size)?,
-                "blob" | "tree" | "commit" | "tag" => {
-                    let kind = match mode.as_str() {
-                        "blob" => ObjectKind::Blob,
-                        "tree" => ObjectKind::Tree,
-                        "commit" => ObjectKind::Commit,
-                        _ => ObjectKind::Tag,
-                    };
-                    out.write_all(&repo.object_data(revision, kind)?)?;
-                }
-                _ => return Err(format!("unsupported cat-file mode: {mode}").into()),
             }
         }
         Command::ShowRef => {

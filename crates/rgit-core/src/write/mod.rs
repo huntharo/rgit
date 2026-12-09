@@ -13,6 +13,10 @@
 //! - Shared files are replaced only via `<path>.lock` then rename; a file is
 //!   never rewritten in place. A held lock refuses the operation.
 
+mod am;
+pub use am::AmAction;
+mod apply;
+pub use apply::ApplyTarget;
 mod bisect;
 mod branch;
 mod commit;
@@ -22,7 +26,10 @@ mod index;
 pub(crate) mod init;
 mod lock;
 mod merge;
+mod notes;
+pub use notes::NoteEdit;
 pub(crate) mod object;
+mod plumbing_write;
 mod rebase;
 mod refs;
 mod remote;
@@ -33,6 +40,7 @@ mod stash;
 mod switch;
 mod sys;
 mod tag;
+mod update_ref;
 mod worktree;
 
 pub use crate::fsx::Hardening as FilesystemHardening;
@@ -54,6 +62,7 @@ pub use remote::RemoteUrls;
 pub use reset::ResetMode;
 pub use stash::SavedStash;
 pub use switch::SwitchTarget;
+pub use update_ref::{RefAction, RefEdit};
 pub use worktree::{Worktree, WorktreeTarget};
 
 pub(crate) use failpoint::hit as failpoint;

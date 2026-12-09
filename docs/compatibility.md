@@ -59,8 +59,8 @@ execution is prohibited.
 | `rgit push <remote-or-url> <source>:<refs/heads/name-or-refs/tags/name> ...` | Send explicit branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
 
 `-C` accepts one directory. Each rev-parse invocation accepts one query. Other
-commands/options fail explicitly. `cat-file -p`, batch mode, show-ref filtering,
-JSON output and full Git revision/config compatibility are not implemented.
+commands/options fail explicitly. Show-ref filtering, JSON output and full Git
+revision/config compatibility are outside this contract.
 Argument errors exit 2; operation errors exit 128. Diagnostic prose differs from
 C Git. A closed output pipe ends without a panic.
 
@@ -93,6 +93,49 @@ replays the journal and returns without marking a new commit. After a process
 crash, confirm the previous writer is gone before removing its stale locks.
 The replay compares each state file under its lock and refuses unrelated
 worktree or index values. C Git can resume or reset a completed transition.
+
+## Patch exchange, search, notes and plumbing (experimental)
+
+| Invocation | Contract |
+| --- | --- |
+| `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path and content bytes. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. |
+| `format-patch [-o <dir>\|--stdout] [-n <count>] [<base>..<tip>\|<revision>]` | Emit deterministic UTF-8 patch mail for linear history, with per-commit diffstats. By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
+| `am [--continue\|--skip\|--abort] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages. Files refs, SHA-1 and SHA-256, and a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. |
+| `grep [-n] [-i] [-l\|-c] [-F] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked regular worktree files or committed trees. Exit 0 on matches, 1 on no match, and 128 on a search error. Skip files containing NUL. Case folding and character classes are ASCII. |
+| `notes [--ref <ref>] [list [<object>]\|show [<object>]\|add [-f] -m <message> [<object>]\|append -m <message> [<object>]\|remove [<object>]]` | Read flat or hexadecimal fanout notes trees and write standard notes commits. New notes use two-digit directory fanout. Defaults to HEAD and `refs/notes/commits`. |
+| `hash-object [-w] [-t <type>] (--stdin\|<file>...)` | Hash raw object bytes and optionally store a loose object. Uses the repository hash, or SHA-1 outside a repository. |
+| `mktree [--missing] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
+| `update-ref [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands are `update`, `create`, `delete`, and `verify`. `start`, `prepare`, `commit`, and `abort` delimit explicit transactions. |
+| `for-each-ref [--count=<n>] [--sort=<key>] [--format=<format>] [<patterns>...]` | List refs with prefix or glob filtering and byte or numeric sorting. Formats include object ID, type, size, full or short refname, subject, author and committer names and emails, and dates. |
+| `cat-file -p <object>` and `cat-file --batch\|--batch-check` | Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited expression, including a `missing` response for an unresolved name. |
+
+Apply checks all patches before publishing the first worktree or index change.
+Read-only checks and reports leave repository files untouched. Mutating apply
+stores the old and new worktree blobs and journals their IDs and any index
+transition. A fresh mutating apply replays a pending journal before reading
+another patch. Recovery accepts only the old or already-published value at
+each destination. The operator must confirm the old process is gone before
+clearing its stale locks. See [ADR 0003](decisions/0003-local-write-lifecycle.md).
+
+Mailbox replay records the expected commit before applying its checkout and
+updating the ref. Replay recognizes an already-published commit and advances
+past it. Its state is private to rgit under `rebase-apply`. Patch mail exchange
+covers C Git's Git-style mbox output. Multipart messages, binary and copy
+patches, merge commits, empty commits, and nonidentity checkout conversions
+are outside this slice. Reports and patch rendering can differ in whitespace
+and hunk selection.
+
+Basic grep expressions support literals, dot, brackets and ASCII classes,
+anchors, and repetition with `*`. Grouping, backreferences, and regex
+alternation are outside this slice. Paths after `--` are literal paths or
+directory prefixes. Search and patch context matching have fixed work budgets.
+
+Files-ref batches prepare all checks and acquire publication locks before
+committing. Each files-ref rename remains separately visible to readers and
+a crash between renames may expose a prefix of the batch. A reftable batch
+publishes through one stack-list rename. Symbolic HEAD targets the current
+branch, and other symbolic ref mutations are outside this slice. The
+plumbing commands use raw object bytes and bypass checkout conversion.
 
 ## Index, status and diffs
 
