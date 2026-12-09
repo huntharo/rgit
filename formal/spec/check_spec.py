@@ -12,7 +12,7 @@ import sys
 SPEC = Path(__file__).resolve().parent
 REPO = SPEC.parent.parent
 LEDGER = "formal/spec/requirements.json"
-FAMILIES = {"OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT"}
+FAMILIES = {"OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE"}
 REQUIREMENT = re.compile(r"REQ-([A-Z]+)-[0-9]{3}")
 THEOREM = re.compile(r"RgitSpec\.(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*")
 RUST_SYMBOL = re.compile(r"(crates/(?:[\w-]+/)+[\w-]+\.rs)::([A-Za-z_][A-Za-z0-9_]*)")

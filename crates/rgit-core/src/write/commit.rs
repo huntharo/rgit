@@ -95,7 +95,11 @@ impl Repository {
 
     /// Store planned trees bottom-up; each is synced (an existing loose copy
     /// too) by `write_loose_object`.
-    fn write_planned_trees(&self, common: &Anchor, plan: &TreePlan) -> Result<(), Error> {
+    pub(super) fn write_planned_trees(
+        &self,
+        common: &Anchor,
+        plan: &TreePlan,
+    ) -> Result<(), Error> {
         for (expected, data) in &plan.objects {
             let id = self.write_loose_object_at(common, ObjectKind::Tree, data)?;
             if id != *expected {
@@ -109,6 +113,14 @@ impl Repository {
     /// branch), publishing via compare-and-swap against the HEAD target read
     /// before writing objects.
     pub fn commit(&self, request: &CommitRequest) -> Result<CommitOutcome, Error> {
+        if let Some(outcome) = self.commit_integration_merge(request)? {
+            return Ok(outcome);
+        }
+        if self.inner.format().reftable {
+            return Err(Error::UnsupportedCapability(
+                "standalone commit with reftable",
+            ));
+        }
         if self.is_bare() {
             return Err(Error::UnsupportedCapability("commit in a bare repository"));
         }
@@ -245,7 +257,7 @@ impl Repository {
     }
 
     /// Settings that would make C Git produce a different commit object.
-    fn refuse_unsupported_commit_config(&self) -> Result<(), Error> {
+    pub(super) fn refuse_unsupported_commit_config(&self) -> Result<(), Error> {
         if self.config_bool("commit.gpgSign")?.unwrap_or(false) {
             return Err(Error::UnsupportedCapability(
                 "commit signing (commit.gpgSign)",
@@ -264,7 +276,7 @@ impl Repository {
     /// Build nested trees from index-ordered `(path, mode, id)` entries in
     /// memory, without recursion (paths may be arbitrarily deep). Trees are
     /// listed bottom-up, each distinct tree once.
-    fn plan_trees(&self, files: &[(&[u8], u32, ObjectId)]) -> Result<TreePlan, Error> {
+    pub(super) fn plan_trees(&self, files: &[(&[u8], u32, ObjectId)]) -> Result<TreePlan, Error> {
         let mut plan = TreePlan {
             root: ObjectId::empty_tree(self.object_hash()),
             objects: Vec::new(),
@@ -365,8 +377,8 @@ impl Repository {
 }
 
 /// Tree objects computed from the index, bottom-up, not yet written.
-struct TreePlan {
-    root: ObjectId,
+pub(super) struct TreePlan {
+    pub(super) root: ObjectId,
     objects: Vec<(ObjectId, Vec<u8>)>,
     seen: HashSet<ObjectId>,
 }

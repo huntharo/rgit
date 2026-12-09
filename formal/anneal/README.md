@@ -1,13 +1,17 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It proves these six properties for all 256 inputs to each byte function.
+It proves these ten properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
 | --- | --- |
 | `dag::reached_from_both` | Exactly the bytes with residue three modulo four mark reachability from both tips. |
+| `merge::binary_byte` | NUL is the only byte that marks a blob prefix as binary. |
+| `merge::select_entry` | The three equality bits select ours, theirs, or divergent-entry processing. |
 | `oid::hex_byte` | The byte's base-16 digits select its two lowercase ASCII characters. |
+| `pktline::hex_digit` | ASCII hexadecimal digits decode to their numerical value. All other bytes return the invalid sentinel. |
+| `transport::url_byte_allowed` | Visible ASCII other than backslash is allowed. |
 | `path::fold_ascii` | ASCII capitals become lowercase. All other bytes are preserved. |
 | `refname::forbidden_byte` | The result identifies exactly ASCII controls, space, and the punctuation forbidden anywhere in a Git ref. |
 | `reftable::varint_continues` | The upper half of the byte alphabet carries the continuation flag. |
@@ -18,7 +22,9 @@ preconditions. The proof runs Anneal's symbolic executor over the captured
 bodies. Lean kernel reduction checks its return and value obligations at each
 byte, and the bundled soundness theorem establishes the corresponding MIR
 behavior. The full validators, codecs, DAG traversal, write planner and I/O
-lifecycle are outside this selected unit. Cargo tests cover the kernel modules
+lifecycle are outside this selected unit. Merge's entry-mode reconciliation,
+line alignment, conflict rendering, and filesystem recovery are exercised
+by model theorems, kernel tests and native C Git oracles. Cargo tests cover the kernel modules
 and compare the format and ref behavior with C Git's public commands.
 
 On Ubuntu 24.04 x86-64, run the same sequence as the workflow.

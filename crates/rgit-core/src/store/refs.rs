@@ -243,6 +243,20 @@ impl<'a> RefView<'a> {
                 let Record::Ref { value, .. } = entry.record else {
                     return Err(Error::Malformed("reftable entry kind"));
                 };
+                // C Git records these pseudorefs in the reftable stack.
+                // They are read by their workflows and omitted from ref DWIM.
+                if matches!(
+                    entry.key.as_slice(),
+                    b"ORIG_HEAD"
+                        | b"AUTO_MERGE"
+                        | b"CHERRY_PICK_HEAD"
+                        | b"REVERT_HEAD"
+                        | b"REBASE_HEAD"
+                        | b"MERGE_HEAD"
+                        | b"MERGE_AUTOSTASH"
+                ) {
+                    continue;
+                }
                 validate_name(&entry.key)?;
                 let value = match value {
                     RefValue::Deletion => continue,

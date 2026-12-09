@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 
 pub mod dag;
 pub mod index;
+pub mod merge;
 pub mod oid;
 pub mod path;
 pub mod pktline;

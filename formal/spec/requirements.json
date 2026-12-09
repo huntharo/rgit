@@ -346,6 +346,74 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::fetch_cas_and_crash_visibility_have_independent_git_observers"
+    },
+    "REQ-MERGE-001": {
+      "statement": "Equal entries select a single stage-zero result.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.entry_agreement"
+    },
+    "REQ-MERGE-002": {
+      "statement": "When ours is unchanged from the base, select theirs.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.entry_ours_unchanged"
+    },
+    "REQ-MERGE-003": {
+      "statement": "When theirs is unchanged from the base, select ours.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.entry_theirs_unchanged"
+    },
+    "REQ-MERGE-004": {
+      "statement": "Divergent entry resolution preserves each input for conflict processing.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.divergent_entries_preserve_inputs"
+    },
+    "REQ-MERGE-005": {
+      "statement": "Rendering disjoint base-ordered edits preserves their unchanged gap.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.disjoint_preserves_gap"
+    },
+    "REQ-MERGE-006": {
+      "statement": "A blob starting with NUL is classified as binary.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.zero_prefix_is_binary"
+    },
+    "REQ-MERGE-007": {
+      "statement": "For each relation-mask byte, choose the specified entry action without changing caller memory.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/merge.rs::select_entry",
+      "notes": "Anneal Profile v2 selected_unit in formal/anneal/request.json."
+    },
+    "REQ-MERGE-008": {
+      "statement": "For every input byte, detect NUL without changing caller memory.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/merge.rs::binary_byte",
+      "notes": "Anneal Profile v2 selected_unit in formal/anneal/request.json."
+    },
+    "REQ-MERGE-009": {
+      "statement": "A fresh process can abort after stopped merge or rebase publication without losing the original tip, and preserves the interrupted writer's lock until it is explicitly removed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history.rs::interrupted_merge_and_rebase_recover_from_fresh_processes"
+    },
+    "REQ-MERGE-010": {
+      "statement": "Integration refuses mapped tracked changes both while the mapping is live and after the final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history.rs::native_apfs_live_and_final_unmap_dirty_integration_refusal"
+    },
+    "REQ-MERGE-011": {
+      "statement": "A stopped merge leaves C Git-readable conflict stages and supports C Git continue and abort.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history.rs::conflict_index_markers_and_cross_tool_recovery_match_c_git"
     }
   }
 }

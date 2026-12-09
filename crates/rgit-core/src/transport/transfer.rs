@@ -40,6 +40,15 @@ pub fn fetch(
     remote: &[u8],
     options: &Options,
 ) -> Result<FetchOutcome, Error> {
+    fetch_with_heads(repo, remote, options, None).map(|(outcome, _)| outcome)
+}
+
+fn fetch_with_heads(
+    repo: &super::TransportRepository,
+    remote: &[u8],
+    options: &Options,
+    branch: Option<&[u8]>,
+) -> Result<(FetchOutcome, Option<ObjectId>), Error> {
     let repo = &repo.0;
     let (url, remote_name) = approve(Some(repo), remote, false)?;
     let root = preflight(repo)?;
@@ -56,12 +65,16 @@ pub fn fetch(
             "remote object format differs from local repository",
         ));
     }
+    let mut integration_target = None;
     for reference in &announced.refs {
         let Some(new) = reference.id else {
             continue;
         };
-        let name = if let Some(branch) = reference.name.strip_prefix(b"refs/heads/") {
-            [&tracking[..], branch].concat()
+        let name = if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
+            if Some(short) == branch {
+                integration_target = Some(new);
+            }
+            [&tracking[..], short].concat()
         } else if reference.name.starts_with(b"refs/tags/") && !local.contains_key(&reference.name)
         {
             reference.name.clone()
@@ -82,13 +95,78 @@ pub fn fetch(
             );
         }
     }
+    if branch.is_some() && integration_target.is_none() {
+        return Err(Error::Protocol("remote branch not advertised"));
+    }
     let tags = tag_differences(&local, &announced.refs);
     let updates: Vec<_> = updates.into_values().collect();
     receive(repo, &mut connection, &root, &announced, &refs, &updates)?;
-    Ok(FetchOutcome {
-        updated: updates.into_iter().map(|update| update.name).collect(),
-        tags,
-    })
+    Ok((
+        FetchOutcome {
+            updated: updates.into_iter().map(|update| update.name).collect(),
+            tags,
+        },
+        integration_target,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullPolicy {
+    FastForwardOnly,
+    Merge,
+    Rebase,
+}
+
+pub fn pull(
+    repo: &super::TransportRepository,
+    remote: Option<&[u8]>,
+    branch: Option<&[u8]>,
+    policy: PullPolicy,
+    request: &crate::write::CommitRequest,
+    options: &Options,
+) -> Result<crate::write::HistoryOutcome, Error> {
+    use crate::write::MergePolicy;
+
+    repo.0.preflight_integration(request)?;
+    let local = repo.0.integration_branch()?;
+    let setting = |key| {
+        local.as_deref().and_then(|name| {
+            [repo.0.inner.worktree_config(), Some(repo.0.inner.config())]
+                .into_iter()
+                .flatten()
+                .find_map(|config| config.get(b"branch", Some(name), key)?.value.as_deref())
+        })
+    };
+    let configured_remote = setting(b"remote");
+    let remote = remote.or(configured_remote).unwrap_or(b"origin");
+    let branch = branch
+        .or_else(|| {
+            (configured_remote == Some(remote))
+                .then(|| setting(b"merge"))
+                .flatten()
+        })
+        .or(local.as_deref())
+        .ok_or(Error::Protocol(
+            "pull requires a remote branch with detached HEAD",
+        ))?;
+    let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
+    let name = [b"refs/heads/".as_slice(), short].concat();
+    rgit_kernel::refname::validate_refname(&name).map_err(crate::Error::from)?;
+    let (_, target) = fetch_with_heads(repo, remote, options, Some(short))?;
+    let target = target
+        .ok_or(Error::Protocol("remote branch not advertised"))?
+        .to_string();
+    let result = match policy {
+        PullPolicy::FastForwardOnly => {
+            repo.0
+                .merge(target.as_bytes(), MergePolicy::FastForwardOnly, request)
+        }
+        PullPolicy::Merge => repo
+            .0
+            .merge(target.as_bytes(), MergePolicy::FastForward, request),
+        PullPolicy::Rebase => repo.0.rebase(target.as_bytes(), None, request),
+    };
+    Ok(result?)
 }
 
 pub fn clone(

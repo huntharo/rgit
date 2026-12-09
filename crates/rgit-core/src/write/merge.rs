@@ -1,0 +1,1481 @@
+//! Checkout, ref publication, and restartable history integration.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rgit_kernel::{
+    merge::{self, BlobPlan, EntryPlan, Stages},
+    oid::{ObjectKind as KernelKind, Oid},
+};
+
+use crate::{Error, ObjectId, ObjectKind, Repository, fsx::Anchor, store::odb::ObjectDatabase};
+
+use super::{
+    CommitOutcome, CommitRequest, LockFile, Signature,
+    branch::{
+        HEAD, Head, LocalRepository, WorkflowError, boxed, direct, headers, join, parse_oid,
+        preflight_path, publish_logged, read, read_commit,
+    },
+    commit::validate_signature,
+    failpoint,
+    object::{check_object_store, hash_object},
+    rebase::{JOURNAL, LIMIT, Phase, State, linear_commits, single_parent},
+    refs::{create_ref_dirs, format_signature},
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed, validate_names},
+};
+
+type Blobs = BTreeMap<Oid, Vec<u8>>;
+const ORIG: &[u8] = b"ORIG_HEAD";
+const MESSAGE: &[u8] = b"MERGE_MSG";
+const MODE: &[u8] = b"MERGE_MODE";
+const REBASE: &[u8] = b"rebase-merge";
+const REBASE_FILES: &[&[u8]] = &[
+    b"head-name",
+    b"orig-head",
+    b"onto",
+    b"msgnum",
+    b"end",
+    b"stopped-sha",
+    b"message",
+    b"git-rebase-todo",
+    b"done",
+    b"interactive",
+    b"author-script",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryKind {
+    Merge,
+    CherryPick,
+    Revert,
+    Rebase,
+}
+
+impl HistoryKind {
+    pub(super) fn name(self) -> &'static [u8] {
+        match self {
+            Self::Merge => b"merge",
+            Self::CherryPick => b"cherry-pick",
+            Self::Revert => b"revert",
+            Self::Rebase => b"rebase",
+        }
+    }
+
+    pub(super) fn parse(value: &[u8]) -> Option<Self> {
+        [Self::Merge, Self::CherryPick, Self::Revert, Self::Rebase]
+            .into_iter()
+            .find(|kind| kind.name() == value)
+    }
+
+    fn marker(self) -> &'static [u8] {
+        match self {
+            Self::Merge => b"MERGE_HEAD",
+            Self::CherryPick => b"CHERRY_PICK_HEAD",
+            Self::Revert => b"REVERT_HEAD",
+            Self::Rebase => b"REBASE_HEAD",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergePolicy {
+    FastForward,
+    NoFastForward,
+    FastForwardOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryAction {
+    Continue,
+    Skip,
+    Abort,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HistoryOutcome {
+    UpToDate,
+    Complete,
+    Conflicted(Vec<Vec<u8>>),
+}
+
+impl Repository {
+    /// Open a files-ref or standalone reftable repository for integration.
+    pub fn discover_integration(path: &std::path::Path) -> Result<Self, Error> {
+        let inner = crate::store::Repository::discover_transport(path)?;
+        if inner.format().reftable {
+            inner.transport_reftable()?;
+        }
+        Ok(Self { inner })
+    }
+
+    pub(crate) fn preflight_integration(&self, request: &CommitRequest) -> Result<(), Error> {
+        History::open(self, request)?.start().map(|_| ())
+    }
+
+    pub(crate) fn integration_branch(&self) -> Result<Option<Vec<u8>>, Error> {
+        let dir = self.work_dir().ok_or(Error::UnsupportedCapability(
+            "integration requires a worktree",
+        ))?;
+        match LocalRepository::open(crate::store::Repository::discover_transport(dir)?)?.head()? {
+            Head::Branch(name) => Ok(Some(name[b"refs/heads/".len()..].to_vec())),
+            Head::Detached(_) => Ok(None),
+        }
+    }
+
+    pub fn merge(
+        &self,
+        target: &[u8],
+        policy: MergePolicy,
+        request: &CommitRequest,
+    ) -> Result<HistoryOutcome, Error> {
+        let history = History::open(self, request)?;
+        let (head, old) = history.start()?;
+        let target_oid = history.local.resolve_commit(target)?;
+        let base = history.base(old, target_oid)?;
+        if base == target_oid {
+            return Ok(HistoryOutcome::UpToDate);
+        }
+        let fast_forward = base == old && policy != MergePolicy::NoFastForward;
+        if !fast_forward && policy == MergePolicy::FastForwardOnly {
+            return Err(Error::UnsupportedHistory("merge is not a fast-forward"));
+        }
+        let mut state = State::new(HistoryKind::Merge, head, old, vec![target_oid]);
+        state.fast_forward = fast_forward;
+        state.no_fast_forward = policy == MergePolicy::NoFastForward;
+        state.label = target.to_vec();
+        if state.label.contains(&b'\n') {
+            return Err(Error::UnsupportedCapability("newline in merge target"));
+        }
+        state.message = if request.message.is_empty() {
+            [b"Merge branch '", target, b"'\n"].concat()
+        } else {
+            request.message.clone()
+        };
+        history.begin(&mut state)
+    }
+
+    pub fn replay(
+        &self,
+        kind: HistoryKind,
+        revisions: &[&[u8]],
+        request: &CommitRequest,
+    ) -> Result<HistoryOutcome, Error> {
+        if !matches!(kind, HistoryKind::CherryPick | HistoryKind::Revert) || revisions.is_empty() {
+            return Err(Error::UnsupportedCapability(
+                "replay requires cherry-pick or revert commits",
+            ));
+        }
+        let history = History::open(self, request)?;
+        let (head, old) = history.start()?;
+        let todo = revisions
+            .iter()
+            .map(|name| history.local.resolve_commit(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        for &commit in &todo {
+            replay_change(&history.db, kind, commit)?;
+        }
+        history.begin(&mut State::new(kind, head, old, todo))
+    }
+
+    pub fn rebase(
+        &self,
+        upstream: &[u8],
+        onto: Option<&[u8]>,
+        request: &CommitRequest,
+    ) -> Result<HistoryOutcome, Error> {
+        let history = History::open(self, request)?;
+        let (head, old) = history.start()?;
+        let upstream = history.local.resolve_commit(upstream)?;
+        let onto = onto
+            .map(|name| history.local.resolve_commit(name))
+            .transpose()?
+            .unwrap_or(upstream);
+        let base = history.base(old, upstream)?;
+        if onto == base {
+            return Ok(HistoryOutcome::UpToDate);
+        }
+        let mut todo = vec![onto];
+        todo.extend(linear_commits(&history.db, old, Some(base))?);
+        for &commit in &todo[1..] {
+            replay_change(&history.db, HistoryKind::Rebase, commit)?;
+        }
+        let mut state = State::new(HistoryKind::Rebase, head, old, todo);
+        state.onto = Some(onto);
+        history.begin(&mut state)
+    }
+
+    pub fn recover_history(
+        &self,
+        kind: HistoryKind,
+        action: HistoryAction,
+        request: &CommitRequest,
+    ) -> Result<HistoryOutcome, Error> {
+        let history = History::open(self, request)?;
+        let _guard = history.local.worktrees_lock()?;
+        let mut state = State::load(&history.local.git, history.local.hash())?
+            .filter(|state| state.kind == kind)
+            .ok_or(Error::UnsupportedCapability(
+                "no matching rgit integration in progress",
+            ))?;
+        match action {
+            HistoryAction::Abort => {
+                history.abort(&state)?;
+                Ok(HistoryOutcome::Complete)
+            }
+            HistoryAction::Skip if kind != HistoryKind::Merge => {
+                if !matches!(state.phase, Phase::Stopped(_)) {
+                    return Err(Error::UnsupportedCapability(
+                        "skip requires a stopped replay",
+                    ));
+                }
+                history.restore(&state, state.current)?;
+                history.advance(&mut state, None)?;
+                history.run(&mut state)
+            }
+            HistoryAction::Skip => Err(Error::UnsupportedCapability("merge --skip")),
+            HistoryAction::Continue => {
+                if matches!(state.phase, Phase::Stopped(_)) {
+                    history.commit_resolution(&mut state)?;
+                }
+                history.run(&mut state)
+            }
+        }
+    }
+
+    /// The default message for committing a stopped merge without an editor.
+    pub fn integration_merge_message(&self) -> Result<Option<Vec<u8>>, Error> {
+        let git = self.git_dir_anchor()?;
+        if let Some(state) = State::load(&git, self.object_hash())?
+            && state.kind == HistoryKind::Merge
+            && matches!(state.phase, Phase::Stopped(_))
+            && !externally_finished(&git, &state)?
+        {
+            return read(&git, MESSAGE, LIMIT);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn commit_integration_merge(
+        &self,
+        request: &CommitRequest,
+    ) -> Result<Option<CommitOutcome>, Error> {
+        let git = self.git_dir_anchor()?;
+        let Some(mut state) = State::load(&git, self.object_hash())? else {
+            return Ok(None);
+        };
+        if externally_finished(&git, &state)? {
+            let history = History::open(self, request)?;
+            let _guard = history.local.worktrees_lock()?;
+            history.clean_external_merge(&state)?;
+            return Ok(None);
+        }
+        if state.kind != HistoryKind::Merge || !matches!(state.phase, Phase::Stopped(_)) {
+            return Err(Error::UnsupportedCapability(
+                "commit during integration; use --continue or --abort",
+            ));
+        }
+        let history = History::open(self, request)?;
+        let _guard = history.local.worktrees_lock()?;
+        if State::load(&git, self.object_hash())?
+            .as_ref()
+            .map(State::encode)
+            .transpose()?
+            != Some(state.encode()?)
+        {
+            return Err(WorkflowError::Conflict(JOURNAL.to_vec()).into());
+        }
+        let commit = history.commit_resolution(&mut state)?;
+        history.finish(&state)?;
+        Ok(Some(commit))
+    }
+}
+
+impl State {
+    fn new(kind: HistoryKind, original_head: Head, original: Oid, todo: Vec<Oid>) -> Self {
+        Self {
+            kind,
+            original_head,
+            original,
+            current: original,
+            onto: None,
+            todo,
+            position: 0,
+            phase: Phase::Ready,
+            fast_forward: false,
+            no_fast_forward: false,
+            label: Vec::new(),
+            message: Vec::new(),
+        }
+    }
+
+    fn head(&self) -> Head {
+        if (self.kind == HistoryKind::Rebase && self.position != 0)
+            || matches!(self.original_head, Head::Detached(_))
+        {
+            Head::Detached(self.current)
+        } else {
+            self.original_head.clone()
+        }
+    }
+}
+
+struct History<'a> {
+    repo: &'a Repository,
+    local: LocalRepository,
+    db: ObjectDatabase,
+    request: &'a CommitRequest,
+}
+
+impl<'a> History<'a> {
+    fn open(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
+        repo.inspection_execution_policy()?;
+        repo.refuse_unsupported_commit_config()?;
+        validate_signature(&request.author)?;
+        validate_signature(&request.committer)?;
+        if request.message.contains(&0) {
+            return Err(WorkflowError::Malformed("integration message").into());
+        }
+        let worktree = repo.work_dir().ok_or(Error::UnsupportedCapability(
+            "integration requires a worktree",
+        ))?;
+        let local = LocalRepository::open(crate::store::Repository::discover_transport(worktree)?)?;
+        for (selected, held) in [
+            (repo.git_dir_anchor()?, &local.git),
+            (repo.common_anchor()?, &local.common),
+            (repo.worktree_anchor()?, local.workdir()?),
+        ] {
+            if selected.id()? != held.id()? {
+                return Err(WorkflowError::Conflict(b"repository roots".to_vec()).into());
+            }
+        }
+        local.check_full_history()?;
+        check_object_store(&local.common)?;
+        let db = ObjectDatabase::open(&local.common, local.hash()).map_err(boxed)?;
+        Ok(Self {
+            repo,
+            local,
+            db,
+            request,
+        })
+    }
+
+    fn start(&self) -> Result<(Head, Oid), Error> {
+        self.no_operation()?;
+        let head = self.local.head()?;
+        let id = self
+            .local
+            .head_oid(&head)?
+            .ok_or(Error::UnsupportedHistory("unborn HEAD"))?;
+        let index = IndexSnapshot::read(&self.local.git)?;
+        let tree = self.local.tree(Some(id))?;
+        self.clean(&tree, &index)?;
+        Ok((head, id))
+    }
+
+    fn no_operation(&self) -> Result<(), Error> {
+        self.local.preflight()?;
+        if let Some(stack) = self.local.store.transport_reftable().map_err(boxed)? {
+            for name in [
+                b"CHERRY_PICK_HEAD".as_slice(),
+                b"REVERT_HEAD",
+                b"REBASE_HEAD",
+                b"MERGE_AUTOSTASH",
+            ] {
+                if stack.reference(name).map_err(boxed)?.is_some() {
+                    return Err(Error::UnsupportedCapability(
+                        "in-progress repository operation",
+                    ));
+                }
+            }
+        }
+        if let Some(state) = State::load(&self.local.git, self.local.hash())?
+            && !externally_finished(&self.local.git, &state)?
+        {
+            return Err(Error::UnsupportedCapability(
+                "in-progress repository operation",
+            ));
+        }
+        for name in [MODE, MESSAGE, b"REBASE_HEAD", b"BISECT_LOG"] {
+            if self.local.git.lstat(name)?.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "in-progress repository operation",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn clean_external_merge(&self, state: &State) -> Result<(), Error> {
+        let git = &self.local.git;
+        if !externally_finished(git, state)?
+            || State::load(git, self.local.hash())?
+                .as_ref()
+                .map(State::encode)
+                .transpose()?
+                != Some(state.encode()?)
+        {
+            return Err(WorkflowError::Conflict(JOURNAL.to_vec()).into());
+        }
+        let snapshot = IndexSnapshot::read(git)?;
+        indexed(&snapshot.decode(&self.local)?.entries)?;
+        remove_file(git, JOURNAL)
+    }
+
+    fn clean(&self, tree: &Tree, index: &IndexSnapshot) -> Result<(), Error> {
+        let staged = indexed(&index.decode(&self.local)?.entries)?;
+        if &staged != tree {
+            return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
+        }
+        let mut checkout = Checkout::new(
+            &self.local,
+            None,
+            tree,
+            tree,
+            &BTreeSet::new(),
+            false,
+            &self.db,
+        )?;
+        checkout.require_clean_tree(self.local.workdir()?, tree, &self.db)
+    }
+
+    fn base(&self, left: Oid, right: Oid) -> Result<Oid, Error> {
+        match self
+            .repo
+            .integration_bases(left.into(), right.into())?
+            .as_slice()
+        {
+            [base] => Ok(base.oid()),
+            [] => Err(Error::UnsupportedHistory("unrelated integration histories")),
+            _ => Err(Error::UnsupportedHistory("multiple best merge bases")),
+        }
+    }
+
+    fn begin(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
+        let _guard = self.local.worktrees_lock()?;
+        self.no_operation()?;
+        self.local
+            .check_head(&state.original_head, Some(state.original))?;
+        // Prepare the first checkout before creating any state or objects.
+        let plan = self.prepare(state)?;
+        if !self.local.store.format().reftable {
+            preflight_path(&self.local.git, b"logs/HEAD")?;
+            if let Head::Branch(name) = &state.original_head {
+                preflight_path(&self.local.common, name)?;
+                preflight_path(&self.local.common, &join(b"logs", name))?;
+            }
+        }
+        for name in [ORIG, JOURNAL, state.kind.marker(), MODE, MESSAGE] {
+            preflight_path(&self.local.git, name)?;
+        }
+        if let Some(previous) = State::load(&self.local.git, self.local.hash())? {
+            self.clean_external_merge(&previous)?;
+        }
+        self.install(state, plan, true)?;
+        self.run(state)
+    }
+
+    fn run(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
+        loop {
+            match state.phase {
+                Phase::Applying(_) => {
+                    return Err(Error::UnsupportedCapability(
+                        "interrupted checkout; use --abort",
+                    ));
+                }
+                Phase::Stopped(_) => return Ok(HistoryOutcome::Conflicted(self.conflicts()?)),
+                Phase::Publishing { result, .. } => {
+                    let expected = state.head();
+                    let next = self.result_head(state, result);
+                    let head = self.local.head()?;
+                    let id = self.local.head_oid(&head)?;
+                    if head != next || id != Some(result) {
+                        self.move_head(&expected, state.current, &next, result, None)?;
+                    }
+                    failpoint("integration.after-ref")?;
+                    self.advance(state, Some(result))?;
+                }
+                Phase::Ready if state.position == state.todo.len() => {
+                    self.finish(state)?;
+                    return Ok(HistoryOutcome::Complete);
+                }
+                Phase::Ready => {
+                    let plan = self.prepare(state)?;
+                    self.install(state, plan, false)?;
+                }
+            }
+        }
+    }
+
+    fn result_head(&self, state: &State, result: Oid) -> Head {
+        match state.head() {
+            Head::Branch(name) if state.kind != HistoryKind::Rebase => Head::Branch(name),
+            _ => Head::Detached(result),
+        }
+    }
+
+    fn prepare(&self, state: &State) -> Result<Prepared, Error> {
+        self.local.check_head(&state.head(), Some(state.current))?;
+        let snapshot = IndexSnapshot::read(&self.local.git)?;
+        let ours = self.local.tree(Some(state.current))?;
+        if indexed(&snapshot.decode(&self.local)?.entries)? != ours {
+            return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
+        }
+        let target = state.todo[state.position];
+        let moving =
+            state.fast_forward || (state.kind == HistoryKind::Rebase && state.position == 0);
+        let (plan, request, second) = if moving {
+            (
+                IntegrationPlan::clean(self.local.tree(Some(target))?),
+                None,
+                None,
+            )
+        } else {
+            let (base, theirs, request, second) = if state.kind == HistoryKind::Merge {
+                let mut request = self.request.clone();
+                request.message = state.message.clone();
+                (
+                    Some(self.base(state.current, target)?),
+                    Some(target),
+                    request,
+                    Some(target),
+                )
+            } else {
+                let change = replay_change(&self.db, state.kind, target)?;
+                (
+                    change.base,
+                    change.theirs,
+                    change.request(self.request),
+                    None,
+                )
+            };
+            let base = self.local.tree(base)?;
+            let theirs = self.local.tree(theirs)?;
+            let theirs_label = if state.kind == HistoryKind::Merge {
+                state.label.clone()
+            } else {
+                replay_label(&self.db, state.kind, target)?
+            };
+            (
+                IntegrationPlan::build(self, &base, &ours, &theirs, &theirs_label)?,
+                Some(request),
+                second,
+            )
+        };
+        validate_names(&self.local, plan.worktree.keys().map(Vec::as_slice))?;
+        let bytes = plan.index(self.local.hash())?;
+        let paths = changed_paths(&ours, &plan.worktree);
+        let wt = self.local.workdir()?;
+        let mut checkout = Checkout::with_blobs(
+            &self.local,
+            Some(wt),
+            &ours,
+            &plan.worktree,
+            &paths,
+            true,
+            (&self.db, &plan.blobs),
+        )?;
+        checkout.require_clean_tree(wt, &ours, &self.db)?;
+        Ok(Prepared {
+            checkout,
+            snapshot,
+            bytes,
+            plan,
+            target,
+            request,
+            second,
+        })
+    }
+
+    fn install(&self, state: &mut State, prepared: Prepared, starting: bool) -> Result<(), Error> {
+        let wt = self.local.workdir()?;
+        let Prepared {
+            checkout,
+            snapshot,
+            bytes,
+            plan,
+            target,
+            request,
+            second,
+        } = prepared;
+        let conflict = !plan.stages.is_empty();
+        let mut index_lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        let head_lock = LockFile::acquire_at(&self.local.git, HEAD)?;
+        let expected = state.head();
+        let packed_guard = (!self.local.store.format().reftable)
+            .then(|| LockFile::acquire_at(&self.local.common, b"packed-refs"))
+            .transpose()?;
+        let branch_lock = match &expected {
+            Head::Branch(name) if !self.local.store.format().reftable => {
+                create_ref_dirs(&self.local.common, name)?;
+                Some(self.local.lock_branch(name, Some(state.current))?)
+            }
+            _ => None,
+        };
+        snapshot.confirm(&self.local.git)?;
+        checkout.confirm(wt)?;
+        self.local.check_head(&expected, Some(state.current))?;
+        if starting {
+            self.write_state(state)?;
+            self.write_original(state.original)?;
+            self.start_rebase_markers(state)?;
+        }
+        for (&oid, data) in &plan.blobs {
+            let written =
+                self.repo
+                    .write_loose_object_at(&self.local.common, ObjectKind::Blob, data)?;
+            if written.oid() != oid {
+                return Err(WorkflowError::Malformed("merge blob hash").into());
+            }
+        }
+        for stages in plan.stages.values() {
+            for leaf in [stages.base, stages.ours, stages.theirs]
+                .into_iter()
+                .flatten()
+            {
+                self.local.sync_object(leaf.oid)?;
+            }
+        }
+        let worktree = self.write_tree(&plan.worktree)?;
+        let result = if conflict {
+            None
+        } else if let Some(request) = &request {
+            Some(
+                if worktree == tree_id(&self.db, state.current)? && second.is_none() {
+                    state.current
+                } else {
+                    self.write_commit(state, worktree, second, request)?
+                        .id
+                        .oid()
+                },
+            )
+        } else {
+            Some(target)
+        };
+        index_lock.write_all(&bytes)?;
+        index_lock.sync_content()?;
+        state.phase = Phase::Applying(worktree);
+        self.write_state(state)?;
+        if conflict {
+            self.stop_markers(
+                state,
+                &request
+                    .ok_or(WorkflowError::Malformed("conflict message"))?
+                    .message,
+            )?;
+        }
+        head_lock.confirm_ownership()?;
+        index_lock.confirm_ownership()?;
+        for lock in [&branch_lock, &packed_guard].into_iter().flatten() {
+            lock.confirm_ownership()?;
+        }
+        snapshot.confirm(&self.local.git)?;
+        self.local.check_head(&expected, Some(state.current))?;
+        failpoint("integration.before-checkout")?;
+        checkout.apply(wt, None)?;
+        index_lock.publish_synced()?;
+        state.phase = result.map_or(Phase::Stopped(worktree), |result| Phase::Publishing {
+            worktree,
+            result,
+        });
+        self.write_state(state)?;
+        drop(branch_lock);
+        drop(packed_guard);
+        drop(head_lock);
+        failpoint(if conflict {
+            "integration.stopped"
+        } else {
+            "integration.after-index"
+        })
+    }
+
+    fn conflicts(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let snap = IndexSnapshot::read(&self.local.git)?;
+        Ok(snap
+            .decode(&self.local)?
+            .entries
+            .into_iter()
+            .filter(|entry| entry.stage != 0)
+            .map(|entry| entry.path.to_vec())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+
+    fn commit_resolution(&self, state: &mut State) -> Result<CommitOutcome, Error> {
+        let Phase::Stopped(worktree) = state.phase else {
+            return Err(WorkflowError::Malformed("integration phase").into());
+        };
+        self.local.check_head(&state.head(), Some(state.current))?;
+        if read(&self.local.git, state.kind.marker(), LIMIT)?
+            != Some(direct(state.todo[state.position])?)
+        {
+            return Err(WorkflowError::Conflict(state.kind.marker().to_vec()).into());
+        }
+        let lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        let snapshot = IndexSnapshot::read(&self.local.git)?;
+        let tree = indexed(&snapshot.decode(&self.local)?.entries)?;
+        let mut request = if state.kind == HistoryKind::Merge {
+            self.request.clone()
+        } else {
+            replay_change(&self.db, state.kind, state.todo[state.position])?.request(self.request)
+        };
+        if state.kind != HistoryKind::Merge || request.message.is_empty() {
+            request.message = read(&self.local.git, MESSAGE, LIMIT)?
+                .ok_or(WorkflowError::Malformed("MERGE_MSG"))?;
+        }
+        let second = (state.kind == HistoryKind::Merge).then(|| state.todo[state.position]);
+        for leaf in tree.values() {
+            blob(&self.db, leaf.oid)?;
+            self.local.sync_object(leaf.oid)?;
+        }
+        validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
+        let id = self.write_tree(&tree)?;
+        let outcome = self.write_commit(state, id, second, &request)?;
+        let result = outcome.id.oid();
+        lock.confirm_ownership()?;
+        snapshot.confirm(&self.local.git)?;
+        state.phase = Phase::Publishing { worktree, result };
+        self.write_state(state)?;
+        self.move_head(
+            &state.head(),
+            state.current,
+            &self.result_head(state, result),
+            result,
+            None,
+        )?;
+        self.advance(state, Some(result))?;
+        Ok(outcome)
+    }
+
+    fn write_tree(&self, tree: &Tree) -> Result<Oid, Error> {
+        let entries: Vec<_> = tree
+            .iter()
+            .map(|(path, leaf)| (path.as_slice(), leaf.mode, ObjectId::from(leaf.oid)))
+            .collect();
+        let plan = self.repo.plan_trees(&entries)?;
+        self.repo.write_planned_trees(&self.local.common, &plan)?;
+        Ok(plan.root.oid())
+    }
+
+    fn write_commit(
+        &self,
+        state: &State,
+        tree: Oid,
+        second: Option<Oid>,
+        request: &CommitRequest,
+    ) -> Result<CommitOutcome, Error> {
+        self.local.sync_object(state.current)?;
+        let mut data = [
+            b"tree ".as_slice(),
+            &direct(tree)?,
+            b"parent ",
+            &direct(state.current)?,
+        ]
+        .concat();
+        if let Some(id) = second {
+            self.local.sync_object(id)?;
+            data.extend_from_slice(b"parent ");
+            data.extend_from_slice(&direct(id)?);
+        }
+        data.extend_from_slice(b"author ");
+        data.extend_from_slice(&format_signature(&request.author));
+        data.extend_from_slice(b"\ncommitter ");
+        data.extend_from_slice(&format_signature(&request.committer));
+        data.extend_from_slice(b"\n\n");
+        data.extend_from_slice(&request.message);
+        let id = self
+            .repo
+            .write_loose_object_at(&self.local.common, ObjectKind::Commit, &data)?;
+        let reference = match state.head() {
+            Head::Branch(name) => name,
+            Head::Detached(_) => HEAD.to_vec(),
+        };
+        Ok(CommitOutcome {
+            id,
+            tree: tree.into(),
+            reference,
+            parent: Some(state.current.into()),
+        })
+    }
+
+    fn move_head(
+        &self,
+        expected: &Head,
+        old: Oid,
+        next: &Head,
+        new: Oid,
+        branch_base: Option<Oid>,
+    ) -> Result<(), Error> {
+        use crate::reftable::{Change, LogChange, LogUpdate, RefValue};
+
+        self.local.sync_object(new)?;
+        let git = &self.local.git;
+        let common = &self.local.common;
+        let mut head_lock = LockFile::acquire_at(git, HEAD)?;
+        self.local.check_head(expected, Some(old))?;
+        let signature = &self.request.committer;
+        let message = b"rgit history integration";
+        let branch = match (expected, next) {
+            (Head::Branch(name), _) | (_, Head::Branch(name)) => Some(name),
+            _ => None,
+        };
+        let branch_old = branch_base.unwrap_or(old);
+
+        if let Some(stack) = self.local.store.transport_reftable().map_err(boxed)? {
+            let value = |head: &Head| match head {
+                Head::Branch(name) => RefValue::Symbolic(name.clone()),
+                Head::Detached(id) => RefValue::Direct(id.as_bytes().to_vec()),
+            };
+            let mut changes = vec![Change {
+                name: HEAD.to_vec(),
+                expected: Some(value(expected)),
+                value: value(next),
+            }];
+            let log = |name: Vec<u8>, previous: Oid| LogChange {
+                name,
+                value: Some(LogUpdate {
+                    old: previous.as_bytes().to_vec(),
+                    new: new.as_bytes().to_vec(),
+                    name: signature.name.clone(),
+                    email: signature.email.clone(),
+                    seconds: u64::try_from(signature.seconds).unwrap_or_default(),
+                    offset_hhmm: ((signature.offset_minutes / 60) * 100
+                        + signature.offset_minutes % 60) as i16,
+                    message: message.to_vec(),
+                }),
+            };
+            let mut logs = vec![log(HEAD.to_vec(), old)];
+            if let Some(name) = branch {
+                let attached = matches!(next, Head::Branch(_));
+                changes.push(Change {
+                    name: name.clone(),
+                    expected: Some(RefValue::Direct(branch_old.as_bytes().to_vec())),
+                    value: RefValue::Direct(
+                        if attached { new } else { branch_old }.as_bytes().to_vec(),
+                    ),
+                });
+                if attached {
+                    logs.push(log(name.clone(), branch_old));
+                }
+            }
+            head_lock.confirm_ownership()?;
+            stack.update(&changes, &logs).map_err(boxed)?;
+            return Ok(());
+        }
+
+        let packed = LockFile::acquire_at(common, b"packed-refs")?;
+        create_ref_dirs(git, b"logs/HEAD")?;
+        let mut branch_lock = if let Some(name) = branch {
+            create_ref_dirs(common, name)?;
+            create_ref_dirs(common, &join(b"logs", name))?;
+            let actual = self.local.direct_ref(name)?;
+            let expectation = if branch_base.is_some() && actual == Some(new) {
+                new
+            } else {
+                branch_old
+            };
+            Some(self.local.lock_branch(name, Some(expectation))?)
+        } else {
+            None
+        };
+        self.local.check_head(expected, Some(old))?;
+        if let Some(name) = branch
+            && matches!(next, Head::Branch(_))
+            && self.local.direct_ref(name)? != Some(new)
+            && let Some(mut lock) = branch_lock.take()
+        {
+            lock.write_all(&direct(new)?)?;
+            lock.sync_content()?;
+            head_lock.confirm_ownership()?;
+            packed.confirm_ownership()?;
+            lock.confirm_ownership()?;
+            self.local
+                .append_log(common, name, Some(branch_old), new, signature, message)?;
+            if expected == next {
+                self.local
+                    .append_log(git, HEAD, Some(old), new, signature, message)?;
+            }
+            publish_logged(lock)?;
+        }
+        if expected != next {
+            head_lock.write_all(&next.encode()?)?;
+            head_lock.sync_content()?;
+            head_lock.confirm_ownership()?;
+            self.local
+                .append_log(git, HEAD, Some(old), new, signature, message)?;
+            publish_logged(head_lock)?;
+        }
+        Ok(())
+    }
+
+    fn stop_markers(&self, state: &State, message: &[u8]) -> Result<(), Error> {
+        let git = &self.local.git;
+        let commit = state.todo[state.position];
+        write_file(git, MESSAGE, message)?;
+        if state.kind == HistoryKind::Merge {
+            write_file(git, MODE, if state.fast_forward { b"" } else { b"no-ff" })?;
+        }
+        if state.kind == HistoryKind::Rebase {
+            let dir = git.sub(REBASE)?;
+            write_file(&dir, b"msgnum", format!("{}\n", state.position).as_bytes())?;
+            write_file(&dir, b"stopped-sha", &direct(commit)?)?;
+            write_file(&dir, b"message", message)?;
+            self.rebase_todo(state, &dir)?;
+        }
+        write_file(git, state.kind.marker(), &direct(commit)?)
+    }
+
+    fn rebase_todo(&self, state: &State, dir: &Anchor) -> Result<(), Error> {
+        let mut todo = Vec::new();
+        let mut done = Vec::new();
+        for (position, &commit) in state.todo.iter().enumerate().skip(1) {
+            let output = if position <= state.position {
+                &mut done
+            } else {
+                &mut todo
+            };
+            output.extend_from_slice(b"pick ");
+            output.extend_from_slice(&commit.to_hex()?);
+            output.push(b' ');
+            output.extend_from_slice(&subject(&read_commit(&self.db, commit)?.data));
+            output.push(b'\n');
+        }
+        write_file(dir, b"git-rebase-todo", &todo)?;
+        write_file(dir, b"done", &done)
+    }
+
+    fn start_rebase_markers(&self, state: &State) -> Result<(), Error> {
+        let Some(onto) = state.onto else {
+            return Ok(());
+        };
+        let git = &self.local.git;
+        if !git.mkdir(REBASE)? {
+            return Err(WorkflowError::Conflict(REBASE.to_vec()).into());
+        }
+        git.sync()?;
+        let dir = git.sub(REBASE)?;
+        let name = match &state.original_head {
+            Head::Branch(name) => name.as_slice(),
+            Head::Detached(_) => b"detached HEAD",
+        };
+        write_file(&dir, b"head-name", &[name, b"\n"].concat())?;
+        write_file(&dir, b"orig-head", &direct(state.original)?)?;
+        write_file(&dir, b"onto", &direct(onto)?)?;
+        write_file(&dir, b"msgnum", b"0\n")?;
+        write_file(
+            &dir,
+            b"end",
+            format!("{}\n", state.todo.len() - 1).as_bytes(),
+        )?;
+        write_file(&dir, b"interactive", b"")?;
+        self.rebase_todo(state, &dir)
+    }
+
+    fn write_original(&self, original: Oid) -> Result<(), Error> {
+        if let Some(stack) = self.local.store.transport_reftable().map_err(boxed)? {
+            use crate::reftable::{Change, RefValue};
+            let expected = stack.reference(ORIG).map_err(boxed)?;
+            stack
+                .update(
+                    &[Change {
+                        name: ORIG.to_vec(),
+                        expected,
+                        value: RefValue::Direct(original.as_bytes().to_vec()),
+                    }],
+                    &[],
+                )
+                .map_err(boxed)?;
+        }
+        write_file(&self.local.git, ORIG, &direct(original)?)
+    }
+
+    fn write_state(&self, state: &State) -> Result<(), Error> {
+        write_file(&self.local.git, JOURNAL, &state.encode()?)
+    }
+
+    fn advance(&self, state: &mut State, result: Option<Oid>) -> Result<(), Error> {
+        self.clear_stop(state.kind)?;
+        state.position += 1;
+        if let Some(result) = result {
+            state.current = result;
+        }
+        state.phase = Phase::Ready;
+        self.write_state(state)
+    }
+
+    fn clear_stop(&self, kind: HistoryKind) -> Result<(), Error> {
+        for name in [kind.marker(), MESSAGE, MODE] {
+            remove_file(&self.local.git, name)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self, state: &State) -> Result<(), Error> {
+        if state.kind == HistoryKind::Rebase && matches!(state.original_head, Head::Branch(_)) {
+            let head = self.local.head()?;
+            if head != state.original_head || self.local.head_oid(&head)? != Some(state.current) {
+                self.move_head(
+                    &state.head(),
+                    state.current,
+                    &state.original_head,
+                    state.current,
+                    Some(state.original),
+                )?;
+            }
+        }
+        self.clear_state(state)
+    }
+
+    fn clear_state(&self, state: &State) -> Result<(), Error> {
+        self.clear_stop(state.kind)?;
+        let git = &self.local.git;
+        if state.kind == HistoryKind::Rebase && git.lstat(REBASE)?.is_some() {
+            let dir = git.sub(REBASE)?;
+            for &name in REBASE_FILES {
+                remove_file(&dir, name)?;
+            }
+            git.rmdir(REBASE)?;
+            git.sync()?;
+        }
+        remove_file(git, JOURNAL)
+    }
+
+    fn restore(&self, state: &State, destination: Oid) -> Result<(), Error> {
+        let wt = self.local.workdir()?;
+        let git = &self.local.git;
+        let snapshot = IndexSnapshot::read(git)?;
+        let target = self.local.tree(Some(destination))?;
+        let mut source = self.local.tree(Some(state.current))?;
+        let planned = match state.phase {
+            Phase::Ready => None,
+            Phase::Applying(tree)
+            | Phase::Stopped(tree)
+            | Phase::Publishing { worktree: tree, .. } => Some(tree),
+        };
+        if let Some(tree) = planned {
+            source.extend(self.local.tree_at(tree, &self.db)?);
+        }
+        for entry in snapshot.decode(&self.local)?.entries {
+            source.insert(
+                entry.path.to_vec(),
+                Leaf {
+                    mode: entry.stat[6],
+                    oid: entry.oid,
+                },
+            );
+        }
+        let paths = source.keys().chain(target.keys()).cloned().collect();
+        let checkout = Checkout::new(
+            &self.local,
+            Some(wt),
+            &source,
+            &target,
+            &paths,
+            false,
+            &self.db,
+        )?;
+        let bytes = super::switch::tree_index(self.local.hash(), &target)?;
+        let head = self.local.head()?;
+        let old = self.local.head_oid(&head)?;
+        let head_lock = LockFile::acquire_at(git, HEAD)?;
+        let mut lock = LockFile::acquire_at(git, b"index")?;
+        snapshot.confirm(git)?;
+        self.local.check_head(&head, old)?;
+        lock.write_all(&bytes)?;
+        lock.sync_content()?;
+        head_lock.confirm_ownership()?;
+        lock.confirm_ownership()?;
+        checkout.apply(wt, None)?;
+        lock.publish_synced()
+    }
+
+    fn abort(&self, state: &State) -> Result<(), Error> {
+        let head = self.local.head()?;
+        let id = self
+            .local
+            .head_oid(&head)?
+            .ok_or(Error::UnsupportedHistory("unborn HEAD during abort"))?;
+        let expected = state.head();
+        let publishing = match state.phase {
+            Phase::Publishing { result, .. } => {
+                head == self.result_head(state, result) && id == result
+            }
+            _ => false,
+        };
+        let restored = head == state.original_head && id == state.original;
+        if !(restored || publishing || (head == expected && id == state.current)) {
+            return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+        }
+        self.restore(state, state.original)?;
+        if !restored {
+            let base = if state.kind == HistoryKind::Rebase
+                && matches!(state.original_head, Head::Branch(_))
+            {
+                Some(state.original)
+            } else {
+                None
+            };
+            self.move_head(&head, id, &state.original_head, state.original, base)?;
+        }
+        self.clear_state(state)
+    }
+}
+
+struct Prepared {
+    checkout: Checkout,
+    snapshot: IndexSnapshot,
+    bytes: Vec<u8>,
+    plan: IntegrationPlan,
+    target: Oid,
+    request: Option<CommitRequest>,
+    second: Option<Oid>,
+}
+
+struct IntegrationPlan {
+    worktree: Tree,
+    stages: BTreeMap<Vec<u8>, Stages>,
+    blobs: Blobs,
+}
+
+impl IntegrationPlan {
+    fn clean(worktree: Tree) -> Self {
+        Self {
+            worktree,
+            stages: BTreeMap::new(),
+            blobs: BTreeMap::new(),
+        }
+    }
+
+    fn build(
+        history: &History<'_>,
+        base: &Tree,
+        ours: &Tree,
+        theirs: &Tree,
+        label: &[u8],
+    ) -> Result<Self, Error> {
+        let mut plan = Self::clean(Tree::new());
+        let paths: BTreeSet<_> = base
+            .keys()
+            .chain(ours.keys())
+            .chain(theirs.keys())
+            .collect();
+        for path in &paths {
+            let stages = Stages {
+                base: base.get(*path).copied(),
+                ours: ours.get(*path).copied(),
+                theirs: theirs.get(*path).copied(),
+            };
+            let result = match merge::resolve_entry(stages) {
+                EntryPlan::Resolved(leaf) => leaf,
+                EntryPlan::Unmerged(_) => {
+                    plan.stages.insert((*path).clone(), stages);
+                    stages.ours.or(stages.theirs)
+                }
+                EntryPlan::MergeBlob { mode, .. } => {
+                    let [base, ours, theirs] = [stages.base, stages.ours, stages.theirs]
+                        .map(|leaf| leaf.map(|leaf| blob(&history.db, leaf.oid)).transpose());
+                    let (base, ours, theirs) = (
+                        base?.unwrap_or_default(),
+                        ours?.unwrap_or_default(),
+                        theirs?.unwrap_or_default(),
+                    );
+                    let bytes = match merge::merge_blob(&base, &ours, &theirs, b"HEAD", label)
+                        .map_err(|_| WorkflowError::Limit("three-way line matrix"))?
+                    {
+                        BlobPlan::Clean(data) => Some(data),
+                        BlobPlan::Conflict(data) => {
+                            plan.stages.insert((*path).clone(), stages);
+                            Some(data)
+                        }
+                        BlobPlan::BinaryConflict => {
+                            plan.stages.insert((*path).clone(), stages);
+                            None
+                        }
+                    };
+                    if let Some(data) = bytes {
+                        let oid = hash_object(history.local.hash(), ObjectKind::Blob, &data)?.oid();
+                        plan.blobs.insert(oid, data);
+                        Some(Leaf { oid, mode })
+                    } else {
+                        stages.ours
+                    }
+                }
+            };
+            if let Some(leaf) = result {
+                plan.worktree.insert((*path).clone(), leaf);
+            }
+        }
+        // A directory and a file cannot occupy the same path. Keep the
+        // descendants and put the obstructing file at a conflict sibling.
+        let collisions: Vec<_> =
+            merge::file_directory_conflicts(plan.worktree.keys().map(Vec::as_slice))
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect();
+        for path in collisions {
+            let leaf = plan
+                .worktree
+                .remove(&path)
+                .ok_or(WorkflowError::Malformed("file/directory plan"))?;
+            let tag = if ours.contains_key(&path) {
+                b"HEAD".to_vec()
+            } else {
+                label
+                    .iter()
+                    .map(|&byte| if byte == b'/' { b'_' } else { byte })
+                    .collect()
+            };
+            let stem = [path.as_slice(), b"~", &tag].concat();
+            let mut sibling = stem.clone();
+            let mut count = 0;
+            let wt = history.local.workdir()?;
+            while paths.iter().any(|candidate| {
+                candidate.as_slice() == sibling || super::branch::is_parent(&sibling, candidate)
+            }) || plan.worktree.contains_key(&sibling)
+                || wt.lstat(&sibling)?.is_some()
+            {
+                count += 1;
+                if count > 1000 {
+                    return Err(WorkflowError::Limit("file/directory conflict names").into());
+                }
+                sibling = [stem.as_slice(), format!("_{count}").as_bytes()].concat();
+            }
+            let stages = plan.stages.remove(&path).unwrap_or(Stages {
+                base: base.get(&path).copied(),
+                ours: ours.get(&path).copied(),
+                theirs: theirs.get(&path).copied(),
+            });
+            plan.worktree.insert(sibling.clone(), leaf);
+            plan.stages.insert(sibling, stages);
+        }
+        Ok(plan)
+    }
+
+    fn index(&self, hash: rgit_kernel::oid::HashKind) -> Result<Vec<u8>, Error> {
+        let mut entries = Vec::new();
+        for (path, leaf) in &self.worktree {
+            if let Some(stages) = self.stages.get(path) {
+                for (stage, leaf) in [(1, stages.base), (2, stages.ours), (3, stages.theirs)] {
+                    if let Some(leaf) = leaf {
+                        entries.push(rgit_kernel::index::Entry {
+                            stage,
+                            ..entry(path, leaf)
+                        });
+                    }
+                }
+            } else {
+                entries.push(entry(path, *leaf));
+            }
+        }
+        encode_index(hash, &entries)
+    }
+}
+
+struct ReplayChange {
+    base: Option<Oid>,
+    theirs: Option<Oid>,
+    raw_author: Option<Signature>,
+    message: Vec<u8>,
+}
+
+impl ReplayChange {
+    fn request(self, request: &CommitRequest) -> CommitRequest {
+        CommitRequest {
+            message: self.message,
+            author: self.raw_author.unwrap_or_else(|| request.author.clone()),
+            committer: request.committer.clone(),
+            allow_empty: true,
+        }
+    }
+}
+
+fn replay_change(
+    db: &ObjectDatabase,
+    kind: HistoryKind,
+    target: Oid,
+) -> Result<ReplayChange, Error> {
+    let parent = single_parent(db, target)?;
+    let data = read_commit(db, target)?.data;
+    if kind == HistoryKind::Revert {
+        let title = subject(&data);
+        let message = [
+            b"Revert \"".as_slice(),
+            title.as_slice(),
+            b"\"\n\nThis reverts commit ",
+            &target.to_hex()?,
+            b".\n",
+        ]
+        .concat();
+        return Ok(ReplayChange {
+            base: Some(target),
+            theirs: parent,
+            raw_author: None,
+            message,
+        });
+    }
+    let author = headers(&data, b"author ")
+        .next()
+        .ok_or(WorkflowError::Malformed("commit author"))?;
+    let raw_author = parse_signature(author)?;
+    Ok(ReplayChange {
+        base: parent,
+        theirs: Some(target),
+        raw_author: Some(raw_author),
+        message: commit_message(&data).to_vec(),
+    })
+}
+
+fn parse_signature(raw: &[u8]) -> Result<Signature, Error> {
+    let invalid = || WorkflowError::Malformed("replayed author");
+    let end = raw.iter().rposition(|&b| b == b'>').ok_or_else(invalid)?;
+    let start = raw[..end]
+        .iter()
+        .rposition(|&b| b == b'<')
+        .ok_or_else(invalid)?;
+    let name = raw[..start].trim_ascii_end().to_vec();
+    let email = raw[start + 1..end].to_vec();
+    let mut fields = raw[end + 1..].trim_ascii().split(|&b| b == b' ');
+    let seconds = std::str::from_utf8(fields.next().ok_or_else(invalid)?)
+        .map_err(boxed)?
+        .parse()
+        .map_err(boxed)?;
+    let zone = fields.next().ok_or_else(invalid)?;
+    if zone.len() != 5
+        || !matches!(zone[0], b'+' | b'-')
+        || !zone[1..].iter().all(u8::is_ascii_digit)
+        || fields.next().is_some()
+    {
+        return Err(invalid().into());
+    }
+    let component = |a: u8, b: u8| i32::from(a - b'0') * 10 + i32::from(b - b'0');
+    let offset = component(zone[1], zone[2]) * 60 + component(zone[3], zone[4]);
+    let signature = Signature {
+        name,
+        email,
+        seconds,
+        offset_minutes: if zone[0] == b'-' { -offset } else { offset },
+    };
+    validate_signature(&signature)?;
+    Ok(signature)
+}
+
+fn replay_label(db: &ObjectDatabase, kind: HistoryKind, id: Oid) -> Result<Vec<u8>, Error> {
+    let object = read_commit(db, id)?;
+    let hex = id.to_hex()?;
+    let subject = subject(&object.data);
+    let prefix: &[u8] = if kind == HistoryKind::Revert {
+        b"parent of "
+    } else {
+        b""
+    };
+    Ok([prefix, &hex[..7], b" (", &subject, b")"].concat())
+}
+
+fn subject(data: &[u8]) -> Vec<u8> {
+    commit_message(data)
+        .split(|&byte| byte == b'\n')
+        .skip_while(|line| line.trim_ascii().is_empty())
+        .take_while(|line| !line.trim_ascii().is_empty())
+        .map(|line| line.trim_ascii())
+        .collect::<Vec<_>>()
+        .join(&b' ')
+}
+
+fn commit_message(data: &[u8]) -> &[u8] {
+    data.windows(2)
+        .position(|pair| pair == b"\n\n")
+        .map_or(b"", |i| &data[i + 2..])
+}
+
+fn tree_id(db: &ObjectDatabase, commit: Oid) -> Result<Oid, Error> {
+    let object = read_commit(db, commit)?;
+    let tree = headers(&object.data, b"tree ")
+        .next()
+        .ok_or(WorkflowError::Malformed("commit tree"))?;
+    parse_oid(commit.kind(), tree)
+}
+
+fn blob(db: &ObjectDatabase, id: Oid) -> Result<Vec<u8>, Error> {
+    let object = db.read(id).map_err(boxed)?;
+    if object.kind != KernelKind::Blob {
+        return Err(WorkflowError::Malformed("merge blob type").into());
+    }
+    Ok(object.data)
+}
+
+fn changed_paths(source: &Tree, target: &Tree) -> BTreeSet<Vec<u8>> {
+    source
+        .keys()
+        .chain(target.keys())
+        .filter(|path| source.get(*path) != target.get(*path))
+        .cloned()
+        .collect()
+}
+
+fn write_file(root: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
+    let previous = read(root, name, LIMIT)?;
+    let mut lock = LockFile::acquire_at(root, name)?;
+    if read(root, name, LIMIT)? != previous {
+        return Err(WorkflowError::Conflict(name.to_vec()).into());
+    }
+    lock.write_all(bytes)?;
+    lock.commit()
+}
+
+fn remove_file(root: &Anchor, name: &[u8]) -> Result<(), Error> {
+    if let Some(previous) = read(root, name, LIMIT)? {
+        let lock = LockFile::acquire_at(root, name)?;
+        if read(root, name, LIMIT)? != Some(previous) {
+            return Err(WorkflowError::Conflict(name.to_vec()).into());
+        }
+        lock.confirm_ownership()?;
+        root.unlink(name)?;
+        root.sync()?;
+    }
+    Ok(())
+}
+
+fn externally_finished(git: &Anchor, state: &State) -> Result<bool, Error> {
+    Ok(state.kind == HistoryKind::Merge
+        && matches!(state.phase, Phase::Stopped(_))
+        && git.lstat(state.kind.marker())?.is_none()
+        && git.lstat(MODE)?.is_none()
+        && git.lstat(MESSAGE)?.is_none())
+}
+
+pub(super) fn can_stage_resolution(repo: &Repository, git: &Anchor) -> Result<bool, Error> {
+    for path in [b"rebase-apply".as_slice(), b"BISECT_LOG"] {
+        if git.lstat(path)?.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "add during rebase-apply or bisect",
+            ));
+        }
+    }
+    if let Some(state) = State::load(git, repo.object_hash())? {
+        if externally_finished(git, &state)? {
+            return Ok(false);
+        }
+        if matches!(state.phase, Phase::Stopped(_)) {
+            let expected = direct(state.todo[state.position])?;
+            if read(git, state.kind.marker(), LIMIT)? == Some(expected) {
+                return Ok(true);
+            }
+        }
+        return Err(Error::UnsupportedCapability(
+            "add during an interrupted integration",
+        ));
+    }
+    for path in [
+        b"rebase-merge".as_slice(),
+        b"CHERRY_PICK_HEAD",
+        b"MERGE_HEAD",
+        b"REVERT_HEAD",
+        b"sequencer",
+    ] {
+        if git.lstat(path)?.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "add during an external integration",
+            ));
+        }
+    }
+    Ok(false)
+}

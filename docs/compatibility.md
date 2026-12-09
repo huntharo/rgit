@@ -30,6 +30,11 @@ execution is prohibited.
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit -C <directory> add [--] <path>...` | Stage literal files or directories relative to `-C` (`.` for all). No pathspec magic or globbing. Silent on success. |
 | `rgit -C <directory> commit [-q] -m <message>... [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
+| `rgit -C <directory> merge [--no-ff\|--ff-only] [-m <message>] <revision>` | Integrate one commit. The default fast-forwards when possible and otherwise creates a two-parent merge. |
+| `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
+| `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
+| `rgit -C <directory> rebase [--onto <target>] <upstream>` | Replay the current branch's linear commits on a new base. Accepts `--continue`, `--skip`, and `--abort`. |
+| `rgit -C <directory> pull --ff-only\|--no-rebase\|--rebase [<remote-or-url> [<branch>]]` | Fetch the advertised remote branch using the connected transport and integrate its exact fetched commit under the requested policy. |
 | `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
 | `rgit clone [--bare] [--no-checkout] <url> [<directory>]` | Discover the hash and default branch, fetch branch and tag closure, and publish a new directory. The parent directory must already exist. |
 | `rgit fetch [<remote-or-url>]` | Refresh branch tracking refs and import missing tags. Leaves the current branch, index and worktree in place. |
@@ -113,7 +118,8 @@ unchanged). This follows the objects-before-names rule.
   than 2/3, `feature.manyFiles`, split index, sparse checkout or sparse index;
   with `core.symlinks=false` (the C Git default on Windows), a path that is or
   is tracked as a symbolic link; in-progress merge, cherry-pick, revert, rebase or
-  sequencer state.
+  sequencer state started by another implementation. See [History
+  integration](#history-integration-experimental) for rgit's stopped operations.
 - Paths: globs and `:` magic, absolute paths and paths leaving the worktree,
   pathspecs matching nothing, explicitly named ignored paths and any pathspec
   under an ignored directory (C Git stages tracked content there but exits 1;
@@ -148,7 +154,8 @@ Differences from C Git:
   identities like C Git (leading/trailing whitespace and `,:;<>"'\`; inner
   `<`, `>` and newlines removed), so identical inputs produce identical commit
   IDs; tests compare them byte for byte. It never runs hooks or editors,
-  cannot amend, and refuses during merge, rebase or sequencer operations.
+  cannot amend, and during rgit history integration it can only finalize a
+  stopped merge with a fully resolved index.
   Identity comes from `GIT_{AUTHOR,COMMITTER}_{NAME,EMAIL}` or
   repository-local `user.*` only. Without `GIT_*_DATE` both timestamps use one
   reading of the current time with a `+0000` offset (no local time zone).
@@ -168,7 +175,8 @@ Differences from C Git:
 - `add` refuses absolute paths even inside the worktree, and `path/` must name a
   directory. A conflicted path is refused even without in-progress operation
   state (for example after a conflicting `git stash pop`), where C Git would
-  resolve it. Any skip-worktree, assume-unchanged or gitlink entry under the
+  resolve it. `add` can replace conflict stages during a stopped rgit history
+  operation. Any skip-worktree, assume-unchanged or gitlink entry under the
   pathspec refuses the whole call.
 - An empty directory left where a reference must be created (for example
   `refs/heads/a/` after `refs/heads/a/b` was deleted) is a conflict; C Git
@@ -278,6 +286,65 @@ the write path: bytes written through a closed-descriptor `MAP_SHARED` mapping,
 with mtime and ctime preserved, are staged and committed by a fresh `rgit add`
 and `rgit commit`. Same-second edits after `add` remain visible to `status` and
 the next `add`. Crash durability on power loss is not tested.
+
+## History integration (experimental)
+
+Integration supports SHA-1 and SHA-256 worktrees using files refs or a
+standalone reftable stack. It requires an existing HEAD and an index matching
+its tree. It compares all tracked file contents before checkout, including
+unmodified index entries and same-size APFS mapped writes. Unrelated
+untracked files are permitted. An untracked or ignored path that would be
+overwritten is refused. Changed files keep their native path bytes within
+the checkout path policy. Rebase detaches HEAD for replay, then publishes the
+new branch tip and reattaches HEAD after the last step.
+
+A conflict exits 1 and leaves stage 1 (base), 2 (ours), and 3 (theirs) for
+the sides present. Non-overlapping text edits are combined. Overlapping text
+edits can leave `<<<<<<<`, `=======`, and `>>>>>>>` markers. The first
+8,000 bytes of each input are checked for NUL. A binary conflict preserves
+the current side on disk. Modify/delete, add/add, conflicting file modes and
+file/directory conflicts retain their unmerged index entries. A file that
+obstructs a merged directory is relocated to a conflict sibling. Hunk
+selection and conflict names may differ from C Git. Stage the resolution
+with `add`, which removes the conflict stages for the selected path.
+
+Both ref backends keep `ORIG_HEAD`, with a reftable record in a reftable
+repository. A stopped merge records `MERGE_HEAD`, `MERGE_MSG`, and
+`MERGE_MODE`. Pick and revert record `CHERRY_PICK_HEAD` or `REVERT_HEAD`
+and `MERGE_MSG`. Rebase records `rebase-merge/{head-name,orig-head,onto,msgnum,end}`,
+its todo and completed picks, and, on conflict, `REBASE_HEAD`,
+`rebase-merge/stopped-sha`, and the message. C Git can finish or abort a
+stopped rgit merge. rgit recovery commands are for operations rgit started.
+
+The per-worktree `rgit-integration` journal records the original HEAD, the
+expected current tip, the current replay position, and the prepared
+worktree tree or pending commit before checkout or reference publication.
+Objects are durable before indexes or refs name them. Index and ref writes
+compare expected state under their publication locks. An interrupted
+checkout can leave complete files from different phases. After identifying
+and clearing only the interrupted process's stale locks, use the original
+command's `--abort` to restore the checkout, index and original HEAD. A
+stopped conflict can instead be resolved and continued. If the ref moved
+before the progress record was updated, `--continue` recognizes the
+already published commit. Handled failures retain recovery metadata. These
+are process-recovery guarantees under the [write lifecycle](decisions/0003-local-write-lifecycle.md).
+
+Pull checks the local starting state before fetch, uses the same approved
+endpoint and pack quarantine as fetch, and integrates the commit advertised
+for the selected branch. It uses the current branch's configured remote and
+merge branch when omitted, with `origin` and the current branch name as
+defaults. A valid fetch can remain published after integration refuses a
+non-fast-forward or stops on conflicts.
+
+The supported history is bounded to one best merge base, linear replay
+of at most 10,000 commits, and a text edit matrix of at most 16 million cells.
+Octopus merges, rename detection, interactive rebase, replay of merge
+commits, revision ranges for pick/revert, autostash, custom merge drivers
+and conflict styles, hooks, and checkout conversions are excluded. Clone,
+fetch and pull retain the transport capability exclusions. Replayed
+commits whose trees equal the current tree are dropped. Status and diff
+retain their command-specific contracts above, including the combined
+conflict patch exclusion.
 
 ## Connected commands (experimental)
 

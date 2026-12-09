@@ -5,11 +5,11 @@ use std::process::ExitCode;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use rgit_core::transport::{
-    self, HttpCredential, Options, PushRef, PushStatus, SshCredential, TagDifference,
+    self, HttpCredential, Options, PullPolicy, PushRef, PushStatus, SshCredential, TagDifference,
 };
 use rgit_core::write::{
-    CommitRequest, InitOptions, LocalRepository, ObjectFormat, ResetMode, Signature, SwitchTarget,
-    Worktree, WorktreeTarget,
+    CommitRequest, HistoryAction, HistoryKind, HistoryOutcome, InitOptions, LocalRepository,
+    MergePolicy, ObjectFormat, ResetMode, Signature, SwitchTarget, Worktree, WorktreeTarget,
 };
 use rgit_core::{BStr, GraphLimits, ObjectKind, Repository, UntrackedMode};
 
@@ -50,6 +50,48 @@ enum Command {
         #[arg(default_value = "origin")]
         remote: OsString,
     },
+    /// Fetch a remote branch, then integrate it with an explicit policy.
+    #[command(group(ArgGroup::new("pull_policy").required(true).args(["ff_only", "no_rebase", "rebase"])))]
+    Pull {
+        #[arg(long)]
+        ff_only: bool,
+        #[arg(long)]
+        no_rebase: bool,
+        #[arg(long)]
+        rebase: bool,
+        remote: Option<OsString>,
+        #[arg(requires = "remote")]
+        branch: Option<OsString>,
+    },
+    /// Integrate one commit or resume a stopped merge.
+    #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort"])))]
+    #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff"])))]
+    Merge {
+        #[arg(long, requires = "target")]
+        ff_only: bool,
+        #[arg(long, requires = "target")]
+        no_ff: bool,
+        #[arg(short = 'm', long = "message", conflicts_with = "abort")]
+        messages: Vec<OsString>,
+        #[arg(long = "continue")]
+        resume: bool,
+        #[arg(long)]
+        abort: bool,
+        target: Option<OsString>,
+    },
+    /// Apply commits in the order given.
+    CherryPick(ReplayArgs),
+    /// Reverse commits in the order given.
+    Revert(ReplayArgs),
+    /// Replay a linear range of commits onto another base.
+    #[command(group(ArgGroup::new("rebase_action").required(true).args(["upstream", "resume", "skip", "abort"])))]
+    Rebase {
+        #[command(flatten)]
+        recovery: RecoveryArgs,
+        #[arg(long, requires = "upstream")]
+        onto: Option<OsString>,
+        upstream: Option<OsString>,
+    },
     /// Push explicit source:destination mappings.
     Push {
         remote: OsString,
@@ -77,7 +119,7 @@ enum Command {
     },
     /// Record the index as a new commit on HEAD (experimental; no hooks).
     Commit {
-        #[arg(short = 'm', long = "message", required = true, value_name = "MSG")]
+        #[arg(short = 'm', long = "message", value_name = "MSG")]
         messages: Vec<OsString>,
         #[arg(long)]
         allow_empty: bool,
@@ -201,6 +243,38 @@ enum Command {
     },
 }
 
+#[derive(Args)]
+#[command(group(ArgGroup::new("replay_action").required(true).args(["revisions", "resume", "skip", "abort"])))]
+struct ReplayArgs {
+    #[command(flatten)]
+    recovery: RecoveryArgs,
+    revisions: Vec<OsString>,
+}
+
+#[derive(Args)]
+struct RecoveryArgs {
+    #[arg(long = "continue")]
+    resume: bool,
+    #[arg(long)]
+    skip: bool,
+    #[arg(long)]
+    abort: bool,
+}
+
+impl RecoveryArgs {
+    fn action(self) -> Option<HistoryAction> {
+        if self.abort {
+            Some(HistoryAction::Abort)
+        } else if self.skip {
+            Some(HistoryAction::Skip)
+        } else if self.resume {
+            Some(HistoryAction::Continue)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum WorktreeCommand {
     /// Create a linked worktree, trying copy-on-write on eligible filesystems.
@@ -309,17 +383,87 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
     if let Some(code) = run_transport(&cli.command, &directory, out)? {
         return Ok(code);
     }
-    let repo = Repository::discover(&directory)?;
+    let repo = match cli.command {
+        Command::Merge { .. }
+        | Command::CherryPick(_)
+        | Command::Revert(_)
+        | Command::Rebase { .. }
+        | Command::Add { .. }
+        | Command::Commit { .. } => Repository::discover_integration(&directory)?,
+        _ => Repository::discover(&directory)?,
+    };
     match cli.command {
         Command::Init { .. }
         | Command::LsRemote { .. }
         | Command::Clone { .. }
         | Command::Fetch { .. }
+        | Command::Pull { .. }
         | Command::Push { .. }
         | Command::Branch { .. }
         | Command::Switch { .. }
         | Command::Reset { .. }
         | Command::Worktree { .. } => unreachable!("handled before discovery"),
+        Command::Merge {
+            ff_only,
+            no_ff,
+            messages,
+            resume,
+            abort,
+            target,
+        } => {
+            let request = integration_request(&repo, &messages)?;
+            let result = if let Some(target) = target {
+                let policy = if ff_only {
+                    MergePolicy::FastForwardOnly
+                } else if no_ff {
+                    MergePolicy::NoFastForward
+                } else {
+                    MergePolicy::FastForward
+                };
+                repo.merge(os_bytes(&target)?, policy, &request)?
+            } else {
+                let recovery = RecoveryArgs {
+                    resume,
+                    skip: false,
+                    abort,
+                };
+                repo.recover_history(
+                    HistoryKind::Merge,
+                    recovery
+                        .action()
+                        .ok_or("merge requires a target or recovery action")?,
+                    &request,
+                )?
+            };
+            return print_history(out, result);
+        }
+        Command::CherryPick(args) => {
+            return run_replay(out, &repo, HistoryKind::CherryPick, args);
+        }
+        Command::Revert(args) => {
+            return run_replay(out, &repo, HistoryKind::Revert, args);
+        }
+        Command::Rebase {
+            recovery,
+            onto,
+            upstream,
+        } => {
+            let request = integration_request(&repo, &[])?;
+            let result = if let Some(action) = recovery.action() {
+                repo.recover_history(HistoryKind::Rebase, action, &request)?
+            } else {
+                let upstream = upstream.as_deref().ok_or("rebase requires an upstream")?;
+                repo.rebase(
+                    os_bytes(upstream)?,
+                    onto.as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                    &request,
+                )?
+            };
+            return print_history(out, result);
+        }
         Command::Add { paths } => {
             let prefix = worktree_prefix(&repo, &directory)?;
             let paths = paths
@@ -380,7 +524,12 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                     raw.push(b'\n');
                 }
             }
-            let message = stripspace(&raw);
+            let message = if messages.is_empty() {
+                repo.integration_merge_message()?
+                    .ok_or("commit requires -m outside a stopped merge")?
+            } else {
+                stripspace(&raw)
+            };
             if message.is_empty() {
                 return Err("aborting commit due to empty commit message".into());
             }
@@ -567,6 +716,63 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
     }
     out.flush()?;
     Ok(0)
+}
+
+fn integration_request(repo: &Repository, messages: &[OsString]) -> Result<CommitRequest> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?;
+    let parts = messages
+        .iter()
+        .map(|part| os_bytes(part).map(AsRef::as_ref))
+        .collect::<Result<Vec<&[u8]>>>()?;
+    Ok(CommitRequest {
+        message: stripspace(&parts.join(b"\n\n".as_slice())),
+        author: identity(repo, "AUTHOR", now)?,
+        committer: identity(repo, "COMMITTER", now)?,
+        allow_empty: false,
+    })
+}
+
+fn run_replay(
+    out: &mut impl Write,
+    repo: &Repository,
+    kind: HistoryKind,
+    args: ReplayArgs,
+) -> Result<u8> {
+    let request = integration_request(repo, &[])?;
+    let result = if let Some(action) = args.recovery.action() {
+        repo.recover_history(kind, action, &request)?
+    } else {
+        let revisions = args
+            .revisions
+            .iter()
+            .map(|name| os_bytes(name).map(AsRef::as_ref))
+            .collect::<Result<Vec<&[u8]>>>()?;
+        repo.replay(kind, &revisions, &request)?
+    };
+    print_history(out, result)
+}
+
+fn print_history(out: &mut impl Write, outcome: HistoryOutcome) -> Result<u8> {
+    let code = match outcome {
+        HistoryOutcome::Complete => 0,
+        HistoryOutcome::UpToDate => {
+            writeln!(out, "Already up to date.")?;
+            0
+        }
+        HistoryOutcome::Conflicted(paths) => {
+            for path in paths {
+                out.write_all(b"CONFLICT ")?;
+                write_entry_path(out, &path, false, false)?;
+                writeln!(out)?;
+            }
+            1
+        }
+    };
+    out.flush()?;
+    Ok(code)
 }
 
 fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
@@ -1122,6 +1328,40 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             }
             write_tag_differences(out, &result.tags)?;
             0
+        }
+        Command::Pull {
+            ff_only,
+            rebase,
+            remote,
+            branch,
+            ..
+        } => {
+            let request = integration_request(&Repository::discover_integration(dir)?, &[])?;
+            let repo = transport::TransportRepository::discover(dir)?;
+            let policy = if *ff_only {
+                PullPolicy::FastForwardOnly
+            } else if *rebase {
+                PullPolicy::Rebase
+            } else {
+                PullPolicy::Merge
+            };
+            let result = transport::pull(
+                &repo,
+                remote
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                branch
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                policy,
+                &request,
+                &transport_options()?,
+            )?;
+            return print_history(out, result).map(Some);
         }
         Command::Push { remote, refspecs } => {
             let repo = transport::TransportRepository::discover(dir)?;

@@ -147,6 +147,7 @@ struct AddConfig {
     precompose: bool,
     autocrlf: bool,
     safecrlf_die: bool,
+    resolve_conflicts: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -196,7 +197,7 @@ impl Repository {
         if self.work_dir().is_none() {
             return Err(Error::UnsupportedCapability("add in a bare repository"));
         }
-        let config = self.add_preflight_config()?;
+        let mut config = self.add_preflight_config()?;
         let mut pathspecs = Vec::with_capacity(paths.len());
         for path in paths {
             pathspecs.push(normalize_pathspec(path)?);
@@ -212,21 +213,7 @@ impl Repository {
             common: self.common_anchor()?,
         };
         super::object::check_object_store(&anchors.common)?;
-        // Check operation markers through the Git directory anchor.
-        for marker in [
-            &b"rebase-apply"[..],
-            b"rebase-merge",
-            b"CHERRY_PICK_HEAD",
-            b"MERGE_HEAD",
-            b"BISECT_LOG",
-            b"REVERT_HEAD",
-        ] {
-            if anchors.git.lstat(marker)?.is_some() {
-                return Err(Error::UnsupportedCapability(
-                    "add during an in-progress merge, rebase, cherry-pick or similar operation",
-                ));
-            }
-        }
+        config.resolve_conflicts = super::merge::can_stage_resolution(self, &anchors.git)?;
         for _ in 0..2 {
             if let Some(outcome) = self.add_attempt(&anchors, &pathspecs, config)? {
                 return Ok(outcome);
@@ -272,6 +259,7 @@ impl Repository {
             precompose: flag("core.precomposeUnicode", false)?,
             autocrlf,
             safecrlf_die,
+            resolve_conflicts: false,
         })
     }
 
@@ -501,7 +489,7 @@ impl Repository {
                 let Some(slot) = tracked.get(&victim) else {
                     continue;
                 };
-                check_replaceable(&state, &victim, *slot)?;
+                check_replaceable(&state, &victim, *slot, config.resolve_conflicts)?;
                 changes.entry(victim).or_insert(Change::Remove);
             }
         }
@@ -513,6 +501,13 @@ impl Repository {
                 .get(path)
                 .and_then(|slot| slot.stage0)
                 .map(|position| &state.entries[position]);
+            if tracked.get(path).is_some_and(|slot| slot.conflicted) {
+                match change {
+                    Change::Remove => outcome.removed.push(path.clone()),
+                    Change::Stage { .. } => outcome.staged.push(path.clone()),
+                }
+                return true;
+            }
             match (change, existing) {
                 (Change::Remove, None) => false,
                 (Change::Remove, Some(_)) => {
@@ -573,8 +568,13 @@ struct AddAnchors {
     common: Anchor,
 }
 
-fn check_replaceable(state: &IndexState, path: &[u8], slot: Tracked) -> Result<(), Error> {
-    if slot.conflicted {
+fn check_replaceable(
+    state: &IndexState,
+    path: &[u8],
+    slot: Tracked,
+    resolve_conflicts: bool,
+) -> Result<(), Error> {
+    if slot.conflicted && !resolve_conflicts {
         return Err(Error::UnmergedIndex);
     }
     if let Some(position) = slot.stage0 {
@@ -647,7 +647,7 @@ fn apply_changes(state: &mut IndexState, changes: &BTreeMap<Vec<u8>, Change>, ha
     }
     state
         .entries
-        .retain(|entry| entry.stage != 0 || !changes.contains_key(&entry.path));
+        .retain(|entry| !changes.contains_key(&entry.path));
     for (path, change) in changes {
         if let Change::Stage { mode, id, stat, .. } = change {
             state.entries.push(StoredEntry {
@@ -804,7 +804,7 @@ impl Expander<'_> {
             .map(|(path, slot)| (path.clone(), *slot));
         for (path, slot) in exact.into_iter().chain(under) {
             any_tracked = true;
-            check_replaceable(self.state, &path, slot)?;
+            check_replaceable(self.state, &path, slot, self.config.resolve_conflicts)?;
             self.selected.insert(path);
         }
 

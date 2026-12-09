@@ -19,7 +19,9 @@ mod failpoint;
 mod index;
 pub(crate) mod init;
 mod lock;
+mod merge;
 pub(crate) mod object;
+mod rebase;
 mod refs;
 mod reset;
 mod switch;
@@ -35,6 +37,7 @@ pub use lock::{
     LockPublishedUnreachableError, LockPublishedUnsyncedError, ObservedTarget,
     RenameOutcomeUncertainError,
 };
+pub use merge::{HistoryAction, HistoryKind, HistoryOutcome, MergePolicy};
 pub use refs::{
     RefExpectation, RefLog, RefLoggedNotPublishedError, RefPublishedUnreachableError,
     RefPublishedUnsyncedError, RefUpdate, ReflogAppendError,

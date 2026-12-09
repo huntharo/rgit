@@ -151,6 +151,17 @@ impl Stack {
         Err(Error::ChangedStack)
     }
 
+    pub(crate) fn reference(&self, name: &[u8]) -> Result<Option<RefValue>, Error> {
+        Ok(self.snapshot()?.and_then(|table| {
+            table.refs.into_iter().find_map(|entry| match entry.record {
+                Record::Ref { value, .. } if entry.key == name && value != RefValue::Deletion => {
+                    Some(value)
+                }
+                _ => None,
+            })
+        }))
+    }
+
     /// Append a transaction and compact the geometric suffix in the same
     /// publication when its input tables are available for compaction.
     /// Returns the acknowledged update index.
@@ -385,7 +396,9 @@ impl Stack {
 }
 
 fn validate_name(name: &[u8]) -> Result<(), Error> {
-    if name == b"HEAD" || rgit_kernel::refname::validate_refname(name).is_ok() {
+    if matches!(name, b"HEAD" | b"ORIG_HEAD")
+        || rgit_kernel::refname::validate_refname(name).is_ok()
+    {
         Ok(())
     } else {
         Err(Error::InvalidBatch)
