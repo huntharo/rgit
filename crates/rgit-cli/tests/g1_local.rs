@@ -589,10 +589,12 @@ import ctypes, fcntl, os, runpy, shutil, struct, sys
 src, dst, copied, helper = sys.argv[1:]
 StatFS = runpy.run_path(helper)['StatFS']
 libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
-libc.statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(StatFS)]
-libc.statfs.restype = ctypes.c_int
+# Intel exports the matching 64-bit layout under a versioned symbol.
+statfs = getattr(libc, "statfs$INODE64", libc.statfs)
+statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(StatFS)]
+statfs.restype = ctypes.c_int
 info = StatFS()
-assert libc.statfs(os.fsencode(src), ctypes.byref(info)) == 0
+assert statfs(os.fsencode(src), ctypes.byref(info)) == 0
 if bytes(info.fstypename) != b'apfs':
     print(f'SKIP physical CoW on {bytes(info.fstypename)!r}')
     sys.exit(0)

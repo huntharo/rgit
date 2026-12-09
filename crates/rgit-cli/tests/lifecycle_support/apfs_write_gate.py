@@ -68,10 +68,12 @@ def main():
     assert sys.platform == "darwin"
     assert phase in ("live", "final-unmap")
     libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-    libc.statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(StatFS)]
-    libc.statfs.restype = ctypes.c_int
+    # Intel exports the matching 64-bit layout under a versioned symbol.
+    statfs = getattr(libc, "statfs$INODE64", libc.statfs)
+    statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(StatFS)]
+    statfs.restype = ctypes.c_int
     info = StatFS()
-    check(libc.statfs(os.fsencode(root), ctypes.byref(info)), "statfs")
+    check(statfs(os.fsencode(root), ctypes.byref(info)), "statfs")
     filesystem = bytes(info.fstypename).decode("ascii")
     if filesystem != "apfs":
         print(f"STATUS SKIP native APFS {phase} write gate: filesystem is {filesystem}")
