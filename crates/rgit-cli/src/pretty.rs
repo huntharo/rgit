@@ -260,7 +260,7 @@ fn person(out: &mut impl Write, label: &[u8], person: &Person<'_>) -> Result<()>
     Ok(())
 }
 
-fn subject(message: &[u8]) -> Vec<u8> {
+pub(crate) fn subject(message: &[u8]) -> Vec<u8> {
     message
         .split(|&byte| byte == b'\n')
         .skip_while(|line| line.trim_ascii().is_empty())
@@ -341,7 +341,7 @@ fn template(
     Ok(())
 }
 
-fn date(person: &Person<'_>, iso: bool) -> String {
+pub(crate) fn date(person: &Person<'_>, iso: bool) -> String {
     let zone = person.zone.as_bytes();
     let offset = person.zone[1..].parse::<i64>().unwrap_or_default();
     let offset = (offset / 100 * 60 + offset % 100) * if zone[0] == b'-' { -60 } else { 60 };

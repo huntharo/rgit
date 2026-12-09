@@ -150,14 +150,19 @@ impl fmt::Display for ObjectKind {
     }
 }
 
+pub mod archive;
+pub mod blame;
+pub mod bundle;
 mod diff;
-pub use diff::DiffEntry;
+pub use diff::{DiffEntry, DiffSource};
 
 mod graph;
 pub use graph::GraphLimits;
 mod inspection;
 pub mod log_show;
 pub mod maintenance;
+pub mod reflog;
+pub mod shortlog;
 pub use inspection::IndexEntry;
 mod status;
 pub use status::{StatusEntry, UntrackedMode};

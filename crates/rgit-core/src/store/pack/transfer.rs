@@ -33,13 +33,23 @@ struct Record {
 pub(crate) fn index_pack(
     file: File,
     hash: HashKind,
-    mut check: impl FnMut() -> std::io::Result<()>,
+    check: impl FnMut() -> std::io::Result<()>,
 ) -> Result<IndexedPack, Error> {
-    let mut file = BufReader::new(file);
-    let end = file
-        .get_ref()
-        .metadata()?
-        .len()
+    let len = file.metadata()?.len();
+    index_pack_from(file, len, hash, check, |_| Ok(None))
+}
+
+/// Index a pack from a stable stream, permitting only caller-authorized
+/// external REF_DELTA bases. A thin result must be thickened before publication.
+pub(crate) fn index_pack_from(
+    input: impl Read + Seek,
+    len: u64,
+    hash: HashKind,
+    mut check: impl FnMut() -> std::io::Result<()>,
+    mut external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
+) -> Result<IndexedPack, Error> {
+    let mut file = BufReader::new(input);
+    let end = len
         .checked_sub(hash.byte_len() as u64)
         .filter(|&len| len >= PACK_HEADER)
         .ok_or(Error::Malformed("pack trailer"))?;
@@ -105,6 +115,8 @@ pub(crate) fn index_pack(
     let mut objects = BTreeMap::<Oid, Object>::new();
     let mut depths = BTreeMap::new();
     let mut missing: Vec<_> = (0..count).collect();
+    let mut external_objects = BTreeMap::new();
+    let mut external_size = 0usize;
     for _ in 0..=MAX_DEPTH {
         if missing.is_empty() {
             break;
@@ -125,7 +137,26 @@ pub(crate) fn index_pack(
                         .ok_or(Error::Malformed("delta base offset"))?;
                     rows[*index]
                 }
-                Kind::Reference(base) => depths.get(base).map(|&depth| (*base, depth)),
+                Kind::Reference(base) => {
+                    if let Some(&depth) = depths.get(base) {
+                        Some((*base, depth))
+                    } else {
+                        use std::collections::btree_map::Entry;
+                        let cached = match external_objects.entry(*base) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let object = external(*base)?;
+                                external_size = external_size
+                                    .saturating_add(object.as_ref().map_or(0, |o| o.data.len()));
+                                if external_size > MAX_INFLATED {
+                                    return Err(Error::Limit("external pack delta bases"));
+                                }
+                                entry.insert(object)
+                            }
+                        };
+                        cached.as_ref().map(|_| (*base, 0))
+                    }
+                }
             };
             if !matches!(kind, Kind::Object(_)) && base.is_none() {
                 pending.push(row);
@@ -143,6 +174,7 @@ pub(crate) fn index_pack(
                 (_, Some((oid, depth))) if depth < MAX_DEPTH => {
                     let object = objects
                         .get(&oid)
+                        .or_else(|| external_objects.get(&oid).and_then(Option::as_ref))
                         .ok_or(Error::Malformed("missing delta base"))?;
                     let inflated = apply_delta(&object.data, data)?;
                     stored -= data.len();

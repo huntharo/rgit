@@ -80,18 +80,18 @@ impl Drop for PrivateDir<'_> {
     }
 }
 
-pub(super) struct Quarantine<'a> {
+pub(crate) struct Quarantine<'a> {
     directory: PrivateDir<'a>,
 }
 
 impl<'a> Quarantine<'a> {
-    pub(super) fn new(objects: &'a Anchor) -> Result<Self, Error> {
+    pub(crate) fn new(objects: &'a Anchor) -> Result<Self, Error> {
         Ok(Self {
             directory: PrivateDir::new(objects, ".rgit-quarantine-")?,
         })
     }
 
-    pub(super) fn create_pack(&self) -> Result<File, Error> {
+    pub(crate) fn create_pack(&self) -> Result<File, Error> {
         self.directory.confirm()?;
         Ok(self
             .directory
@@ -122,17 +122,23 @@ impl<'a> Quarantine<'a> {
             }
         })?;
         validate_objects(hash, refs, &objects, cancel)?;
-        let mut file = self
-            .directory
-            .parent
-            .create_new(&self.directory.entry(b"index"), 0o600)?;
-        file.write_all(&index)?;
-        file.sync_all()?;
+        self.stage_index(&index)?;
         failpoint("transport.pack-validated")?;
         Ok(pack_hash)
     }
 
-    pub(super) fn install(&self, hash: Oid) -> Result<(), Error> {
+    pub(crate) fn stage_index(&self, index: &[u8]) -> Result<(), Error> {
+        self.directory.confirm()?;
+        let mut file = self
+            .directory
+            .parent
+            .create_new(&self.directory.entry(b"index"), 0o600)?;
+        file.write_all(index)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn install(&self, hash: Oid) -> Result<(), Error> {
         self.directory.confirm()?;
         let root = self.directory.parent;
         let pack_name = format!("pack/pack-{}.pack", ObjectId::from(hash)).into_bytes();

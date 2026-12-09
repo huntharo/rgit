@@ -1,0 +1,331 @@
+//! Encode an archive directly from validated Git tree and blob objects.
+
+use std::io::Write;
+
+use rgit_kernel::tree::TreeMode;
+use zlib_rs::{Deflate, DeflateFlush, Status};
+
+use crate::{
+    BStr, Error, ObjectId, ObjectKind, Repository,
+    diff::validate_literal_paths,
+    inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
+    log_show::{Commit, matches_path},
+};
+
+const BLOCK: usize = 512;
+const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub enum ArchiveFormat {
+    Tar,
+    TarGz,
+}
+
+impl Repository {
+    pub fn archive(
+        &self,
+        revision: &BStr,
+        prefix: &[u8],
+        paths: &[Vec<u8>],
+        format: ArchiveFormat,
+    ) -> Result<Vec<u8>, Error> {
+        validate_literal_paths(paths)?;
+        if !prefix.is_empty() {
+            validate_path(
+                prefix
+                    .strip_suffix(b"/")
+                    .ok_or(Error::UnsupportedCapability(
+                        "archive prefix must end in a slash",
+                    ))?,
+            )?;
+        }
+        let common = self.common_anchor()?;
+        let id = self.resolve(revision)?;
+        let db = self.inner.object_database()?;
+        let (id, root) = db.peel_tags(id.oid())?;
+        let (tree, time, comment) = match ObjectKind::from(root.kind) {
+            ObjectKind::Tree => (ObjectId::from(id), 0, None),
+            ObjectKind::Commit => {
+                let commit = Commit::parse(&root.data, self.object_hash())?;
+                (
+                    commit.tree,
+                    commit.committer.seconds,
+                    Some(ObjectId::from(id).to_string()),
+                )
+            }
+            actual => {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual,
+                });
+            }
+        };
+
+        let mut archive = Tar {
+            bytes: Vec::new(),
+            time,
+        };
+        if let Some(id) = comment {
+            let mut pax = Vec::new();
+            pax_record(&mut pax, b"comment", id.as_bytes())?;
+            archive.member(b"pax_global_header", b'g', 0o644, b"", &pax)?;
+        }
+        if !prefix.is_empty() {
+            archive.entry(prefix, b'5', 0o755, b"", b"")?;
+        }
+        let mut objects = InspectionObjects::new(self, &common)?;
+        let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0)];
+        let mut matched = vec![false; paths.len()];
+        let mut visited = 0usize;
+        while let Some((path, mode, id, depth)) = pending.pop() {
+            visited += 1;
+            if depth > 256 || visited > 1_000_000 {
+                return Err(store_corrupt("Archive tree traversal limit exceeded"));
+            }
+            if !path.is_empty() {
+                validate_path(&path)?;
+            }
+            let mut selected = paths.is_empty() || path.is_empty();
+            for (spec, matched) in paths.iter().zip(&mut matched) {
+                let base = spec.strip_suffix(b"/").unwrap_or(spec);
+                let contains =
+                    matches_path(spec, &path) || (mode == TreeMode::Tree && base == path);
+                *matched |= contains;
+                selected |= contains || (mode == TreeMode::Tree && matches_path(&path, base));
+            }
+            if !selected {
+                continue;
+            }
+            let name = [prefix, &path].concat();
+            match mode {
+                TreeMode::Tree => {
+                    if !path.is_empty() {
+                        archive.entry(&[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
+                    }
+                    let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
+                    for entry in decode_tree(&data, self.object_hash())?.into_iter().rev() {
+                        let child = if path.is_empty() {
+                            entry.name.to_vec()
+                        } else {
+                            [path.as_slice(), b"/", entry.name].concat()
+                        };
+                        pending.push((child, entry.mode, entry.oid.into(), depth + 1));
+                    }
+                }
+                TreeMode::File | TreeMode::Executable => {
+                    let data = read_kind(&mut objects, id, ObjectKind::Blob)?;
+                    let permissions = if mode == TreeMode::Executable {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    archive.entry(&name, b'0', permissions, b"", &data)?;
+                }
+                TreeMode::Symlink => {
+                    let target = read_kind(&mut objects, id, ObjectKind::Blob)?;
+                    if target.is_empty() || target.contains(&0) {
+                        return Err(store_corrupt("Invalid archived symlink target"));
+                    }
+                    archive.entry(&name, b'2', 0o777, &target, b"")?;
+                }
+                TreeMode::Gitlink => {
+                    return Err(Error::UnsupportedCapability("archiving gitlinks"));
+                }
+            }
+        }
+        if let Some((path, _)) = paths.iter().zip(matched).find(|(_, matched)| !matched) {
+            return Err(Error::InvalidPath(path.clone()));
+        }
+        archive.bytes.resize(archive.bytes.len() + BLOCK * 2, 0);
+        match format {
+            ArchiveFormat::Tar => Ok(archive.bytes),
+            ArchiveFormat::TarGz => gzip(&archive.bytes),
+        }
+    }
+}
+
+fn read_kind(
+    objects: &mut InspectionObjects,
+    id: ObjectId,
+    expected: ObjectKind,
+) -> Result<Vec<u8>, Error> {
+    let (actual, data) = objects.read(id)?;
+    if actual != expected {
+        return Err(Error::UnexpectedKind { expected, actual });
+    }
+    Ok(data)
+}
+
+struct Tar {
+    time: i64,
+    bytes: Vec<u8>,
+}
+
+impl Tar {
+    fn entry(
+        &mut self,
+        path: &[u8],
+        kind: u8,
+        mode: u32,
+        link: &[u8],
+        data: &[u8],
+    ) -> Result<(), Error> {
+        let mut pax = Vec::new();
+        let binary_path = std::str::from_utf8(path).is_err();
+        let binary_link = std::str::from_utf8(link).is_err();
+        if binary_path || binary_link {
+            pax_record(&mut pax, b"hdrcharset", b"BINARY")?;
+        }
+        let path = if ustar_path(path).is_none() || binary_path {
+            pax_record(&mut pax, b"path", path)?;
+            b"PaxEntry"
+        } else {
+            path
+        };
+        let link = if link.len() > 100 || binary_link {
+            pax_record(&mut pax, b"linkpath", link)?;
+            b"PaxLink"
+        } else {
+            link
+        };
+        if !(0..=0o77777777777).contains(&self.time) {
+            pax_record(&mut pax, b"mtime", self.time.to_string().as_bytes())?;
+        }
+        if !pax.is_empty() {
+            self.member(b"PaxHeaders/entry", b'x', 0o644, b"", &pax)?;
+        }
+        self.member(path, kind, mode, link, data)
+    }
+
+    fn member(
+        &mut self,
+        path: &[u8],
+        kind: u8,
+        mode: u32,
+        link: &[u8],
+        data: &[u8],
+    ) -> Result<(), Error> {
+        let (prefix, name) = ustar_path(path).ok_or_else(|| store_corrupt("Invalid ustar name"))?;
+        let mut header = [0u8; BLOCK];
+        header[..name.len()].copy_from_slice(name);
+        header[345..345 + prefix.len()].copy_from_slice(prefix);
+        header[157..157 + link.len()].copy_from_slice(link);
+        octal(&mut header[100..108], u64::from(mode))?;
+        octal(&mut header[108..116], 0)?;
+        octal(&mut header[116..124], 0)?;
+        octal(&mut header[124..136], data.len() as u64)?;
+        let time = if (0..=0o77777777777).contains(&self.time) {
+            self.time as u64
+        } else {
+            0
+        };
+        octal(&mut header[136..148], time)?;
+        header[148..156].fill(b' ');
+        header[156] = kind;
+        header[257..265].copy_from_slice(b"ustar\0\x30\x30");
+        let checksum = header.iter().map(|&byte| u64::from(byte)).sum();
+        octal(&mut header[148..155], checksum)?;
+        let end = self
+            .bytes
+            .len()
+            .saturating_add(BLOCK)
+            .saturating_add(data.len().next_multiple_of(BLOCK));
+        if end > MAX_ARCHIVE - BLOCK * 2 {
+            return Err(store_corrupt("Archive exceeds output limit"));
+        }
+        self.bytes.extend_from_slice(&header);
+        self.bytes.extend_from_slice(data);
+        self.bytes.resize(end, 0);
+        Ok(())
+    }
+}
+
+fn ustar_path(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    if path.len() <= 100 {
+        return Some((b"", path));
+    }
+    path.iter()
+        .enumerate()
+        .rev()
+        .find(|&(i, &b)| {
+            b == b'/' && (1..=155).contains(&i) && (1..=100).contains(&(path.len() - i - 1))
+        })
+        .map(|(i, _)| (&path[..i], &path[i + 1..]))
+}
+
+fn octal(field: &mut [u8], value: u64) -> Result<(), Error> {
+    let digits = format!("{value:o}");
+    let end = field.len() - 1;
+    let start = end
+        .checked_sub(digits.len())
+        .ok_or_else(|| store_corrupt("Tar numeric field overflow"))?;
+    field[..start].fill(b'0');
+    field[start..end].copy_from_slice(digits.as_bytes());
+    field[end] = 0;
+    Ok(())
+}
+
+fn pax_record(bytes: &mut Vec<u8>, key: &[u8], value: &[u8]) -> Result<(), Error> {
+    let fixed = key.len() + value.len() + 3;
+    let mut length = fixed + 1;
+    while fixed + length.to_string().len() != length {
+        length = fixed + length.to_string().len();
+    }
+    write!(bytes, "{length} ")?;
+    bytes.extend_from_slice(key);
+    bytes.push(b'=');
+    bytes.extend_from_slice(value);
+    bytes.push(b'\n');
+    Ok(())
+}
+
+fn gzip(mut input: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut output = b"\x1f\x8b\x08\0\0\0\0\0\0\xff".to_vec();
+    let crc = crc32fast::hash(input);
+    let size = input.len() as u32;
+    let mut block = [0; 32 * 1024];
+    let mut stream = Deflate::new(6, false, 15);
+    loop {
+        let before = (stream.total_in(), stream.total_out());
+        let status = stream
+            .compress(input, &mut block, DeflateFlush::Finish)
+            .map_err(|error| store_corrupt(error.as_str()))?;
+        let read = (stream.total_in() - before.0) as usize;
+        let written = (stream.total_out() - before.1) as usize;
+        input = &input[read..];
+        output.extend_from_slice(&block[..written]);
+        if status == Status::StreamEnd {
+            break;
+        }
+        if read == 0 && written == 0 {
+            return Err(store_corrupt("Incomplete gzip stream"));
+        }
+    }
+    output.extend_from_slice(&crc.to_le_bytes());
+    output.extend_from_slice(&size.to_le_bytes());
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pax_records_are_self_delimiting_at_decimal_boundaries() -> Result<(), Error> {
+        for size in [0, 1, 8, 9, 10, 87, 88, 89, 90, 989, 990, 999, 1000] {
+            let mut bytes = Vec::new();
+            pax_record(&mut bytes, b"path", &vec![b'x'; size])?;
+            let end = bytes
+                .iter()
+                .position(|&b| b == b' ')
+                .ok_or_else(|| store_corrupt("missing separator"))?;
+            assert_eq!(
+                std::str::from_utf8(&bytes[..end])
+                    .ok()
+                    .and_then(|s| s.parse().ok()),
+                Some(bytes.len())
+            );
+        }
+        Ok(())
+    }
+}
