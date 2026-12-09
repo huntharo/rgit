@@ -159,7 +159,7 @@ pub(super) fn append(config: &Config, mut bytes: Vec<u8>) -> Edit {
     (end..end, bytes)
 }
 
-pub(super) fn header(section: &[u8], subsection: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+pub(crate) fn header(section: &[u8], subsection: Option<&[u8]>) -> Result<Vec<u8>, Error> {
     let mut out = vec![b'['];
     out.extend_from_slice(section);
     if let Some(subsection) = subsection {
@@ -170,7 +170,7 @@ pub(super) fn header(section: &[u8], subsection: Option<&[u8]>) -> Result<Vec<u8
     Ok(out)
 }
 
-pub(super) fn assignment(name: &[u8], value: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn assignment(name: &[u8], value: &[u8]) -> Result<Vec<u8>, Error> {
     Ok([name, b" = ", &quote(value, true)?].concat())
 }
 

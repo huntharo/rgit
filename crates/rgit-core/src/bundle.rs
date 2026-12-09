@@ -1,7 +1,7 @@
 //! Git bundle headers and validated object interchange.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write},
 };
@@ -17,13 +17,13 @@ use crate::{
     store::{
         loose::checksum,
         odb::{Object, ReadSession},
-        pack::transfer::{IndexedPack, encode_index, full_object_header, index_pack_from},
+        pack::{
+            transfer::{IndexedPack, encode_index, index_pack_from},
+            write::{HEADER, PackWriter},
+        },
     },
     transport::quarantine::{Quarantine, links},
-    write::{
-        failpoint,
-        object::{check_object_store, compress_object},
-    },
+    write::{failpoint, object::check_object_store},
 };
 
 const MAX_HEADER: u64 = 8 * 1024 * 1024;
@@ -397,38 +397,32 @@ fn walk(
     Ok(())
 }
 
-struct Pack {
-    bytes: Vec<u8>,
-    entries: BTreeMap<Oid, (u64, u32)>,
-}
+struct Pack(PackWriter<Vec<u8>>);
 
 impl Pack {
     fn new() -> Self {
-        Self {
-            bytes: b"PACK\0\0\0\x02\0\0\0\0".to_vec(),
-            entries: BTreeMap::new(),
-        }
+        let mut bytes = HEADER.to_vec();
+        bytes.extend_from_slice(&[0; 4]);
+        Self(PackWriter::new(bytes, MAX_PACK - 32))
     }
 
     fn add(&mut self, id: Oid, object: &Object) -> Result<(), Error> {
-        if let Entry::Vacant(entry) = self.entries.entry(id) {
-            let start = self.bytes.len();
-            full_object_header(&mut self.bytes, object.kind, object.data.len());
-            compress_object(&mut self.bytes, b"", &object.data)?;
-            if self.bytes.len() as u64 > MAX_PACK - 32 {
-                return Err(store_corrupt("Bundle output pack exceeds size limit"));
-            }
-            entry.insert((start as u64, crc32fast::hash(&self.bytes[start..])));
-        }
-        Ok(())
+        self.0.add(
+            id,
+            Object {
+                kind: object.kind,
+                data: object.data.clone(),
+            },
+        )
     }
 
-    fn finish(mut self, hash: HashKind) -> Result<(Vec<u8>, Oid, Vec<u8>), Error> {
-        self.bytes[8..12].copy_from_slice(&(self.entries.len() as u32).to_be_bytes());
-        let id = checksum(hash, self.bytes.as_slice())?;
-        self.bytes.extend_from_slice(id.as_bytes());
-        let index = encode_index(id, &self.entries)?;
-        Ok((self.bytes, id, index))
+    fn finish(self, hash: HashKind) -> Result<(Vec<u8>, Oid, Vec<u8>), Error> {
+        let (mut bytes, _, entries) = self.0.finish()?;
+        bytes[8..12].copy_from_slice(&(entries.len() as u32).to_be_bytes());
+        let id = checksum(hash, bytes.as_slice())?;
+        bytes.extend_from_slice(id.as_bytes());
+        let index = encode_index(id, &entries)?;
+        Ok((bytes, id, index))
     }
 }
 

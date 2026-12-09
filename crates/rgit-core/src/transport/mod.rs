@@ -1,12 +1,17 @@
 //! In-process Smart Git transport. Only approved endpoints reach a client.
 
 mod client;
+mod local;
 mod push;
 pub(crate) mod quarantine;
-pub use push::{PushOutcome, PushRef, PushStatus, push};
+mod shallow;
+pub use push::{Lease, PushOptions, PushOutcome, PushRef, PushStatus, push, push_with};
 pub(crate) use quarantine::links as object_links;
 mod transfer;
-pub use transfer::{FetchOutcome, PullPolicy, TagDifference, clone, fetch, pull};
+pub use transfer::{
+    CloneOptions, FetchOptions, FetchOutcome, PullPolicy, TagDifference, clone, clone_with, fetch,
+    fetch_with, prune, pull, remote_names,
+};
 mod wire;
 
 use std::{
@@ -153,6 +158,8 @@ pub struct SshCredential {
 pub struct Options {
     pub cancellation: Cancellation,
     pub http_credential: Option<HttpCredential>,
+    /// Base directory for relative local transport paths.
+    pub directory: Option<PathBuf>,
     /// Exact HTTPS origin, including an explicit port when present in the URL.
     pub http_credential_origin: Option<String>,
     /// Explicit DER trust anchors. An empty list selects the Mozilla roots.
@@ -184,6 +191,45 @@ impl TransportRepository {
     }
 }
 
+/// Infer a destination name from a local path or an approved network URL.
+pub fn clone_name(remote: &[u8], bare: bool) -> Result<std::ffi::OsString, Error> {
+    let name = if let Some(path) = local::path(remote)? {
+        path.file_name()
+            .ok_or(Error::Protocol(
+                "clone requires a destination for this path",
+            ))?
+            .as_encoded_bytes()
+            .to_vec()
+    } else {
+        let remote = remote.strip_suffix(b"/").unwrap_or(remote);
+        remote
+            .rsplit(|&byte| byte == b'/')
+            .next()
+            .unwrap_or_default()
+            .to_vec()
+    };
+    let stem = name.strip_suffix(b".git").unwrap_or(&name);
+    if stem.is_empty() || matches!(stem, b"." | b"..") {
+        return Err(Error::Protocol("clone requires an explicit destination"));
+    }
+    let name = if bare {
+        [stem, b".git"].concat()
+    } else {
+        stem.to_vec()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(std::ffi::OsString::from_vec(name))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(String::from_utf8(name)
+            .map_err(|_| Refusal::InvalidUrl)?
+            .into())
+    }
+}
+
 pub fn ls_remote(
     repository: Option<&TransportRepository>,
     remote: &[u8],
@@ -191,8 +237,7 @@ pub fn ls_remote(
 ) -> Result<RemoteRefs, Error> {
     let outcome = (|| {
         let (url, _) = approve(repository.map(|repo| &repo.0), remote, false)?;
-        let mut connection = client::Connection::new(&url, options)?;
-        wire::ls_refs(&mut connection)
+        local::Peer::open(&url, options)?.list()
     })();
     options.cancellation.finish(outcome)
 }
@@ -224,26 +269,18 @@ fn approve(
         return Err(Refusal::NetworkOverride.into());
     }
     let Some(repo) = repo else {
-        policy::scheme(remote)?;
+        local::path(remote)?;
         return Ok((remote.to_vec(), None));
     };
 
-    let configs = std::iter::once(repo.inner.config()).chain(repo.inner.worktree_config());
+    check_configuration(repo)?;
     let mut general = Vec::new();
     let mut pushing = Vec::new();
     let mut url = None;
     let mut push_url = None;
-    for entry in configs.flat_map(crate::store::config::Config::entries) {
+    for entry in configuration(repo) {
         let value = entry.value.as_deref().unwrap_or_default();
-        let disabled = entry.value.is_some()
-            && (value.is_empty()
-                || [b"no".as_slice(), b"off", b"false", b"0"]
-                    .iter()
-                    .any(|v| value.eq_ignore_ascii_case(v)));
         let name = (entry.section.as_ref(), entry.name.as_slice());
-        if let Some(reason) = policy::config_refusal(name.0, name.1, disabled) {
-            return Err(reason.into());
-        }
         if name.0 == b"remote" && entry.subsection.as_deref() == Some(remote) {
             match name.1 {
                 b"url" => url = Some(value),
@@ -264,21 +301,11 @@ fn approve(
         }
     }
     if push {
-        let common = repo.common_anchor()?;
-        if let Some(meta) = common.lstat(b"hooks")? {
-            if meta.kind != Kind::Dir {
-                return Err(Refusal::Hooks.into());
-            }
-            for (name, kind) in common.read_dir(b"hooks")? {
-                if name == b"pre-push" && kind != Kind::Dir {
-                    return Err(Refusal::Hooks.into());
-                }
-            }
-        }
+        check_hooks(repo, &[b"pre-push"])?;
     }
     let explicit_push = push && push_url.is_some();
     let raw = if explicit_push { push_url } else { url }.unwrap_or(remote);
-    if matches!(policy::scheme(raw), Err(Refusal::RemoteHelper)) {
+    if local::is_helper(raw) {
         return Err(Refusal::RemoteHelper.into());
     }
     let mut rewritten = None;
@@ -289,6 +316,42 @@ fn approve(
         rewritten = policy::rewrite(raw, &general)?;
     }
     let endpoint = rewritten.as_deref().unwrap_or(raw);
-    policy::scheme(endpoint)?;
+    local::path(endpoint)?;
     Ok((endpoint.to_vec(), url.or(push_url).map(|_| remote.to_vec())))
+}
+
+fn configuration(repo: &Repository) -> impl Iterator<Item = &crate::store::config::Entry> {
+    std::iter::once(repo.inner.config())
+        .chain(repo.inner.worktree_config())
+        .flat_map(crate::store::config::Config::entries)
+}
+
+fn check_configuration(repo: &Repository) -> Result<(), Error> {
+    for entry in configuration(repo) {
+        let disabled = entry.value.as_deref().is_some_and(|value| {
+            value.is_empty()
+                || [b"no".as_slice(), b"off", b"false", b"0"]
+                    .iter()
+                    .any(|v| value.eq_ignore_ascii_case(v))
+        });
+        if let Some(reason) = policy::config_refusal(&entry.section, &entry.name, disabled) {
+            return Err(reason.into());
+        }
+    }
+    Ok(())
+}
+
+fn check_hooks(repo: &Repository, hooks: &[&[u8]]) -> Result<(), Error> {
+    let common = repo.inner.shared();
+    if let Some(meta) = common.lstat(b"hooks")? {
+        if meta.kind != Kind::Dir {
+            return Err(Refusal::Hooks.into());
+        }
+        for (name, kind) in common.read_dir(b"hooks")? {
+            if hooks.contains(&name.as_slice()) && kind != Kind::Dir {
+                return Err(Refusal::Hooks.into());
+            }
+        }
+    }
+    Ok(())
 }

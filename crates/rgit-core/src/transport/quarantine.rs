@@ -15,13 +15,13 @@ use crate::{
     graph::commit_parents,
     inspection::decode_tree,
     store::{
-        odb::Object,
+        odb::{Object, ObjectDatabase, ReadSession},
         pack::transfer::{IndexedPack, index_pack},
     },
     write::{LockFile, failpoint, init::remove_tree, object::unique_suffix},
 };
 
-use super::{Cancellation, Error, RemoteRef, wire};
+use super::{Cancellation, Error, RemoteRef, local::scoped_links, shallow::Boundaries, wire};
 
 pub(super) struct PrivateDir<'a> {
     parent: &'a Anchor,
@@ -99,12 +99,12 @@ impl<'a> Quarantine<'a> {
             .create_new(&self.directory.entry(b"pack"), 0o600)?)
     }
 
-    pub(super) fn validate(
+    pub(super) fn validate<'r>(
         &self,
         hash: HashKind,
-        refs: &[&RemoteRef],
+        validation: Validation<'_, 'r>,
         cancel: &Cancellation,
-    ) -> Result<Oid, Error> {
+    ) -> Result<(Oid, Vec<&'r RemoteRef>), Error> {
         self.directory.confirm()?;
         let (file, _) = self
             .directory
@@ -121,10 +121,20 @@ impl<'a> Quarantine<'a> {
                 Ok(())
             }
         })?;
-        validate_objects(hash, refs, &objects, cancel)?;
+        let followed: Vec<_> = validation
+            .optional
+            .iter()
+            .copied()
+            .filter(|reference| {
+                reference
+                    .id
+                    .is_some_and(|id| objects.contains_key(&id.oid()))
+            })
+            .collect();
+        validate_objects(hash, &validation, &objects, &followed, cancel)?;
         self.stage_index(&index)?;
         failpoint("transport.pack-validated")?;
-        Ok(pack_hash)
+        Ok((pack_hash, followed))
     }
 
     pub(crate) fn stage_index(&self, index: &[u8]) -> Result<(), Error> {
@@ -139,6 +149,14 @@ impl<'a> Quarantine<'a> {
     }
 
     pub(crate) fn install(&self, hash: Oid) -> Result<(), Error> {
+        self.install_with(hash, || Ok(()))
+    }
+
+    pub(super) fn install_with(
+        &self,
+        hash: Oid,
+        before_index: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         self.directory.confirm()?;
         let root = self.directory.parent;
         let pack_name = format!("pack/pack-{}.pack", ObjectId::from(hash)).into_bytes();
@@ -154,7 +172,8 @@ impl<'a> Quarantine<'a> {
             if !pack_exists {
                 return Err(Error::Protocol("existing pack index has no pack"));
             }
-            return compare(root, &index, &index_name);
+            compare(root, &index, &index_name)?;
+            return before_index();
         }
         let (mut staged_index, _) = root.open_read(&index)?;
         let mut bytes = Vec::new();
@@ -170,6 +189,7 @@ impl<'a> Quarantine<'a> {
         let result = (|| {
             root.sub(b"pack")?.sync()?;
             failpoint("transport.pack-before-index")?;
+            before_index()?;
             lock.publish_synced()?;
             Ok(())
         })();
@@ -258,49 +278,92 @@ pub(crate) fn links(hash: HashKind, object: &Object) -> Result<Vec<(Oid, ObjectK
     Ok(edges)
 }
 
+pub(super) struct Validation<'a, 'r> {
+    pub required: &'a [&'r RemoteRef],
+    pub optional: &'a [&'r RemoteRef],
+    pub boundaries: &'a Boundaries,
+    pub previous: &'a Boundaries,
+    pub destination: Option<&'a ObjectDatabase>,
+}
+
 fn validate_objects(
     hash: HashKind,
-    refs: &[&RemoteRef],
+    validation: &Validation<'_, '_>,
     objects: &BTreeMap<Oid, Object>,
+    followed: &[&RemoteRef],
     cancel: &Cancellation,
 ) -> Result<(), Error> {
-    let mut graph = BTreeMap::new();
+    type Edges = Vec<(Oid, ObjectKind)>;
+    let mut graph: BTreeMap<Oid, (ObjectKind, Edges)> = BTreeMap::new();
+    let mut existing = validation.destination.map(ReadSession::new);
+    let mut pending = Vec::new();
     let mut edge_count = 0usize;
-    for (&oid, object) in objects {
-        cancel.check()?;
-        let edges = links(hash, object)?;
+    let mut check_edges = |oid, object: &Object, pending: &mut Vec<_>| {
+        let edges = scoped_links(hash, oid, object, validation.boundaries)?;
         edge_count += edges.len();
         if edge_count > 4_000_000 {
             return Err(Error::Protocol("pack connectivity exceeds link limit"));
         }
-        for &(target, kind) in &edges {
-            if objects
-                .get(&target)
-                .is_none_or(|object| object.kind != kind)
-            {
-                return Err(Error::Protocol(
-                    "pack object points to a missing or mistyped object",
-                ));
-            }
-        }
-        graph.insert(oid, edges);
+        pending.extend(edges.iter().map(|&(target, kind)| (target, Some(kind))));
+        Ok(edges)
+    };
+    for (&oid, object) in objects {
+        cancel.check()?;
+        let edges = check_edges(oid, object, &mut pending)?;
+        graph.insert(oid, (object.kind, edges));
     }
-    for reference in refs {
+    pending.extend(
+        validation
+            .boundaries
+            .symmetric_difference(validation.previous)
+            .map(|&oid| (oid, Some(ObjectKind::Commit))),
+    );
+    pending.extend(
+        validation
+            .required
+            .iter()
+            .filter_map(|reference| reference.id)
+            .map(|id| (id.oid(), None)),
+    );
+    while let Some((oid, expected)) = pending.pop() {
+        cancel.check()?;
+        let kind = if let Some(&(kind, _)) = graph.get(&oid) {
+            kind
+        } else if let Some(reader) = &mut existing {
+            if graph.len() >= 1_000_000 {
+                return Err(Error::Protocol("pack connectivity exceeds object limit"));
+            }
+            let object = reader.read(oid)?;
+            let edges = check_edges(oid, &object, &mut pending)?;
+            graph.insert(oid, (object.kind, edges));
+            object.kind
+        } else {
+            return Err(Error::Protocol(
+                "pack object points to a missing or mistyped object",
+            ));
+        };
+        if expected.is_some_and(|expected| expected != kind) {
+            return Err(Error::Protocol(
+                "pack object points to a missing or mistyped object",
+            ));
+        }
+    }
+    for reference in validation.required.iter().chain(followed).copied() {
         let Some(id) = reference.id else {
             continue;
         };
         let mut oid = id.oid();
         let mut seen = BTreeSet::new();
         loop {
-            let object = objects
+            let (kind, edges) = graph
                 .get(&oid)
                 .ok_or(crate::Error::MissingObject(oid.into()))?;
             if (reference.name == b"HEAD" || reference.name.starts_with(b"refs/heads/"))
-                && object.kind != ObjectKind::Commit
+                && *kind != ObjectKind::Commit
             {
                 return Err(Error::Protocol("branch reference does not name a commit"));
             }
-            if object.kind != ObjectKind::Tag {
+            if *kind != ObjectKind::Tag {
                 if reference.peeled.is_some_and(|target| target.oid() != oid) {
                     return Err(Error::Protocol("advertised tag peel does not match pack"));
                 }
@@ -309,11 +372,7 @@ fn validate_objects(
             if !seen.insert(oid) || seen.len() > 64 {
                 return Err(Error::Protocol("tag peeling cycle or depth limit"));
             }
-            oid = graph
-                .get(&oid)
-                .and_then(|edges| edges.first())
-                .ok_or(Error::Protocol("tag has no target"))?
-                .0;
+            oid = edges.first().ok_or(Error::Protocol("tag has no target"))?.0;
         }
     }
     let mut done = BTreeSet::new();
@@ -330,19 +389,22 @@ fn validate_objects(
                     return Err(Error::Protocol("cyclic pack connectivity"));
                 }
                 stack.push((oid, true));
-                stack.extend(graph[&oid].iter().map(|&(target, _)| (target, false)));
+                stack.extend(graph[&oid].1.iter().map(|&(target, _)| (target, false)));
             }
         }
     }
     Ok(())
 }
 
+pub(super) fn check_store(repo: &Repository) -> Result<(), Error> {
+    Ok(crate::write::object::check_object_store(
+        repo.inner.shared(),
+    )?)
+}
+
 pub(super) fn preflight(repo: &Repository) -> Result<Anchor, Error> {
-    let common = repo.common_anchor()?;
-    crate::write::object::check_object_store(&common)?;
-    if common.lstat(b"shallow")?.is_some() {
-        return Err(Error::Protocol("shallow repositories are unsupported"));
-    }
+    let common = repo.inner.shared();
+    check_store(repo)?;
     let objects = common.sub(b"objects")?;
     objects.sub(b"pack")?;
     Ok(objects)

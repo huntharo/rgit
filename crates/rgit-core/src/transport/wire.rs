@@ -12,9 +12,10 @@ use rgit_kernel::{
 use super::{
     Cancellation, Error, RemoteRef, RemoteRefs,
     client::{Connection, Service},
+    shallow::{Boundaries, Depth},
 };
 
-const MAX_REFS: usize = 65_536;
+pub(super) const MAX_REFS: usize = 65_536;
 const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PACK: usize = 512 * 1024 * 1024;
 
@@ -112,6 +113,7 @@ struct Capabilities {
     ls_refs: bool,
     unborn: bool,
     fetch: bool,
+    shallow: bool,
 }
 
 fn capabilities(
@@ -132,6 +134,7 @@ fn capabilities(
         ls_refs: false,
         unborn: false,
         fetch: false,
+        shallow: false,
     };
     let mut keys = BTreeSet::new();
     for line in &lines[1..] {
@@ -146,7 +149,10 @@ fn capabilities(
                 result.ls_refs = true;
                 result.unborn = value.split(|&b| b == b' ').any(|item| item == b"unborn");
             }
-            b"fetch" => result.fetch = true,
+            b"fetch" => {
+                result.fetch = true;
+                result.shallow = value.split(|&b| b == b' ').any(|item| item == b"shallow");
+            }
             b"object-format" => {
                 result.hash = hash_kind(value)?;
                 result.advertise_hash = true;
@@ -257,6 +263,9 @@ fn fetch_request(
     cap: &Capabilities,
     hash: HashKind,
     wants: &BTreeSet<Oid>,
+    previous: &Boundaries,
+    depth: Depth,
+    include_tag: bool,
 ) -> Result<Vec<u8>, Error> {
     if !cap.fetch || cap.hash != hash {
         return Err(Error::Protocol(
@@ -268,6 +277,24 @@ fn fetch_request(
     // validated in isolation before publication.
     pktline::append(&mut request, b"no-progress\n")?;
     pktline::append(&mut request, b"ofs-delta\n")?;
+    if include_tag {
+        pktline::append(&mut request, b"include-tag\n")?;
+    }
+    if (depth != Depth::Keep || !previous.is_empty()) && !cap.shallow {
+        return Err(Error::Protocol("remote does not support shallow fetch"));
+    }
+    for oid in previous {
+        let hex = oid.to_hex().map_err(crate::Error::from)?;
+        pktline::append(&mut request, &[b"shallow ", hex.as_slice(), b"\n"].concat())?;
+    }
+    let limit = match depth {
+        Depth::Keep => None,
+        Depth::Limit(limit) => Some(limit.get()),
+        Depth::Complete => Some(i32::MAX as u32),
+    };
+    if let Some(limit) = limit {
+        pktline::append(&mut request, format!("deepen {limit}\n").as_bytes())?;
+    }
     for oid in wants {
         let hex = oid.to_hex().map_err(crate::Error::from)?;
         pktline::append(&mut request, &[b"want ", hex.as_slice(), b"\n"].concat())?;
@@ -281,39 +308,73 @@ pub(super) fn fetch(
     conn: &mut Connection<'_>,
     hash: HashKind,
     wants: &BTreeSet<Oid>,
+    previous: &Boundaries,
+    depth: Depth,
+    include_tag: bool,
     out: &mut impl Write,
-) -> Result<(), Error> {
+) -> Result<Boundaries, Error> {
     let mut reader = Reader::new(conn.cancel());
     match conn {
         Connection::Http(http) => {
             let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
-            let request = fetch_request(&cap, hash, wants)?;
+            let request = fetch_request(&cap, hash, wants, previous, depth, include_tag)?;
             let mut response = http.request(Service::Upload, Some(&request))?;
-            fetch_response(&mut reader, &mut response, out)?;
+            let next = fetch_response(&mut reader, &mut response, out, &cap, previous)?;
             http_end(&mut response)?;
+            Ok(next)
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
             let cap = capabilities(&mut reader, stream, false)?;
-            stream.write_all(&fetch_request(&cap, hash, wants)?)?;
-            fetch_response(&mut reader, stream, out)?;
+            stream.write_all(&fetch_request(
+                &cap,
+                hash,
+                wants,
+                previous,
+                depth,
+                include_tag,
+            )?)?;
+            let next = fetch_response(&mut reader, stream, out, &cap, previous)?;
             stream.write_all(b"0000")?;
-            Ok(())
-        })?,
+            Ok(next)
+        }),
     }
-    Ok(())
 }
 
 fn fetch_response(
     reader: &mut Reader<'_>,
     input: &mut (impl Read + ?Sized),
     out: &mut impl Write,
-) -> Result<(), Error> {
-    // A request containing done and no haves receives only the packfile
-    // section. No shallow, wanted-refs or URI capabilities were requested.
-    if !matches!(
-        reader.packet(input)?,
-        Packet::Data(b"packfile\n" | b"packfile")
-    ) {
+    cap: &Capabilities,
+    previous: &Boundaries,
+) -> Result<Boundaries, Error> {
+    let mut next = previous.clone();
+    let mut section = reader.packet(input)?;
+    if matches!(section, Packet::Data(b"shallow-info\n" | b"shallow-info")) && cap.shallow {
+        let mut seen = BTreeSet::new();
+        loop {
+            let data = match reader.packet(input)? {
+                Packet::Delimiter => break,
+                Packet::Data(data) => data.strip_suffix(b"\n").unwrap_or(data),
+                _ => return Err(Error::Protocol("incomplete shallow-info section")),
+            };
+            let (hex, add) = if let Some(hex) = data.strip_prefix(b"shallow ") {
+                (hex, true)
+            } else if let Some(hex) = data.strip_prefix(b"unshallow ") {
+                (hex, false)
+            } else {
+                return Err(Error::Protocol("invalid shallow-info record"));
+            };
+            let oid = id(cap.hash, hex)?;
+            if !seen.insert(oid) || seen.len() > MAX_REFS || (!add && !next.remove(&oid)) {
+                return Err(Error::Protocol("invalid or excessive shallow-info records"));
+            }
+            if add {
+                next.insert(oid);
+            }
+        }
+        section = reader.packet(input)?;
+    }
+    if !matches!(section, Packet::Data(b"packfile\n" | b"packfile")) {
         return Err(Error::Protocol("expected Git v2 packfile section"));
     }
     let mut total = 0;
@@ -338,7 +399,7 @@ fn fetch_response(
                     _ => return Err(Error::Protocol("invalid pack sideband")),
                 }
             }
-            Packet::Flush if total != 0 => return Ok(()),
+            Packet::Flush if total != 0 => return Ok(next),
             _ => return Err(Error::Protocol("incomplete Git pack response")),
         }
     }
@@ -363,7 +424,9 @@ fn http_end(input: &mut impl Read) -> Result<(), Error> {
 pub(super) struct ReceiveAdvertisement {
     pub(super) hash: HashKind,
     pub(super) refs: Vec<RemoteRef>,
-    hash_advertised: bool,
+    pub(super) hash_advertised: bool,
+    pub(super) delete_refs: bool,
+    pub(super) ofs_delta: bool,
 }
 
 pub(super) struct ReceiveUpdate {
@@ -396,6 +459,8 @@ fn receive_advertisement(
     let mut hash_advertised = false;
     let mut hash = HashKind::Sha1;
     let mut report = false;
+    let mut delete_refs = false;
+    let mut ofs_delta = false;
     for cap in capabilities.split(|&byte| byte == b' ') {
         if let Some(value) = cap.strip_prefix(b"object-format=") {
             if hash_advertised {
@@ -405,12 +470,18 @@ fn receive_advertisement(
             hash_advertised = true;
         }
         report |= cap == b"report-status";
+        delete_refs |= cap == b"delete-refs";
+        ofs_delta |= cap == b"ofs-delta";
     }
     if !report {
         return Err(Error::Protocol("receive-pack requires report-status"));
     }
     let mut refs = BTreeMap::new();
     for line in lines {
+        if let Some(hex) = line.strip_prefix(b"shallow ") {
+            id(hash, hex)?;
+            continue;
+        }
         let space = line
             .iter()
             .position(|&byte| byte == b' ')
@@ -443,11 +514,14 @@ fn receive_advertisement(
         hash,
         refs: refs.into_values().collect(),
         hash_advertised,
+        delete_refs,
+        ofs_delta,
     })
 }
 
 pub(super) fn push<T>(
     connection: &mut Connection<'_>,
+    boundaries: &Boundaries,
     prepare: impl FnOnce(&ReceiveAdvertisement) -> Result<(Vec<ReceiveUpdate>, Vec<u8>, T), Error>,
 ) -> Result<(Acknowledgments, T), Error> {
     let mut reader = Reader::new(connection.cancel());
@@ -456,7 +530,8 @@ pub(super) fn push<T>(
             let mut discovery = http.request(Service::Receive, None)?;
             let advertisement = receive_advertisement(&mut reader, &mut discovery, true)?;
             http_end(&mut discovery)?;
-            let (updates, request, report, data) = prepare_push(&advertisement, prepare)?;
+            let (updates, request, report, data) =
+                prepare_push(&advertisement, boundaries, prepare)?;
             if updates.is_empty() {
                 return Ok((report, data));
             }
@@ -467,7 +542,8 @@ pub(super) fn push<T>(
         }
         Connection::Ssh(ssh) => ssh.session(Service::Receive, |stream| {
             let advertisement = receive_advertisement(&mut reader, stream, false)?;
-            let (updates, request, report, data) = prepare_push(&advertisement, prepare)?;
+            let (updates, request, report, data) =
+                prepare_push(&advertisement, boundaries, prepare)?;
             stream.write_all(&request)?;
             if updates.is_empty() {
                 return Ok((report, data));
@@ -488,16 +564,26 @@ type PreparedPush<T> = (Vec<ReceiveUpdate>, Vec<u8>, Acknowledgments, T);
 
 fn prepare_push<T>(
     advertisement: &ReceiveAdvertisement,
+    boundaries: &Boundaries,
     prepare: impl FnOnce(&ReceiveAdvertisement) -> Result<(Vec<ReceiveUpdate>, Vec<u8>, T), Error>,
 ) -> Result<PreparedPush<T>, Error> {
     let (updates, pack, data) = prepare(advertisement)?;
     let mut request = Vec::new();
+    if !pack.is_empty() {
+        for id in boundaries {
+            let hex = id.to_hex().map_err(crate::Error::from)?;
+            pktline::append(&mut request, &[b"shallow ", hex.as_slice(), b"\n"].concat())?;
+        }
+    }
     for (index, update) in updates.iter().enumerate() {
         let old = update.old.to_hex().map_err(crate::Error::from)?;
         let new = update.new.to_hex().map_err(crate::Error::from)?;
         let mut line = [&old[..], b" ", &new, b" ", &update.name].concat();
         if index == 0 {
             line.extend_from_slice(b"\0report-status");
+            if advertisement.ofs_delta {
+                line.extend_from_slice(b" ofs-delta");
+            }
             if advertisement.hash_advertised {
                 line.extend_from_slice(b" object-format=");
                 line.extend_from_slice(format_name(advertisement.hash));

@@ -1,11 +1,13 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use rgit_core::transport::{
-    self, HttpCredential, Options, PullPolicy, PushRef, PushStatus, SshCredential, TagDifference,
+    self, CloneOptions, FetchOptions, HttpCredential, Lease, Options, PullPolicy, PushOptions,
+    PushRef, PushStatus, SshCredential, TagDifference,
 };
 use rgit_core::write::{
     AmendRequest, CommitRequest, HistoryAction, HistoryKind, HistoryOutcome, InitOptions,
@@ -41,22 +43,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List references advertised by a Smart Git server.
+    /// List references advertised by a repository.
     LsRemote {
         #[arg(default_value = "origin")]
         remote: OsString,
     },
-    /// Clone into a new directory over Smart HTTP, HTTPS or SSH.
+    /// Clone into a new directory.
     Clone {
         #[arg(long)]
         bare: bool,
         #[arg(short = 'n', long)]
         no_checkout: bool,
+        #[arg(long)]
+        depth: Option<NonZeroU32>,
+        #[arg(long)]
+        single_branch: bool,
+        #[arg(short = 'b', long)]
+        branch: Option<OsString>,
         remote: OsString,
         target: Option<PathBuf>,
     },
     /// Fetch branches and tags without updating the worktree.
     Fetch {
+        #[arg(long)]
+        prune: bool,
+        #[arg(long)]
+        tags: bool,
+        #[arg(long, conflicts_with = "unshallow")]
+        depth: Option<NonZeroU32>,
+        #[arg(long)]
+        unshallow: bool,
         #[arg(default_value = "origin")]
         remote: OsString,
     },
@@ -102,10 +118,17 @@ enum Command {
         onto: Option<OsString>,
         upstream: Option<OsString>,
     },
-    /// Push explicit source:destination mappings.
+    /// Push branch or tag updates.
     Push {
-        remote: OsString,
-        #[arg(required = true)]
+        #[arg(long)]
+        force: bool,
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        force_with_lease: Vec<OsString>,
+        #[arg(long)]
+        delete: bool,
+        #[arg(long, conflicts_with = "delete")]
+        tags: bool,
+        remote: Option<OsString>,
         refspecs: Vec<OsString>,
     },
     /// Create an empty repository (experimental; never reinitializes).
@@ -392,7 +415,7 @@ enum WorktreeCommand {
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("query").required(true).multiple(false)
-    .args(["show_toplevel", "absolute_git_dir", "is_bare_repository", "verify"])))]
+    .args(["show_toplevel", "absolute_git_dir", "is_bare_repository", "is_shallow_repository", "verify"])))]
 struct RevParse {
     #[arg(long)]
     show_toplevel: bool,
@@ -400,6 +423,8 @@ struct RevParse {
     absolute_git_dir: bool,
     #[arg(long)]
     is_bare_repository: bool,
+    #[arg(long)]
+    is_shallow_repository: bool,
     #[arg(long, value_name = "REVISION")]
     verify: Option<OsString>,
 }
@@ -546,6 +571,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         return Ok(code);
     }
     let repo = match cli.command {
+        Command::RevParse(ref query) if query.is_shallow_repository => {
+            Repository::discover_history(&directory)?
+        }
         Command::Diff { .. } | Command::Status { .. } | Command::ShowRef | Command::Refs { .. } => {
             Repository::discover_history(&directory)?
         }
@@ -780,6 +808,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                 write_path(out, repo.git_dir())?;
             } else if query.is_bare_repository {
                 writeln!(out, "{}", repo.is_bare())?;
+            } else if query.is_shallow_repository {
+                writeln!(out, "{}", repo.is_shallow()?)?;
             } else if let Some(revision) = query.verify {
                 writeln!(out, "{}", repo.resolve(os_bytes(&revision)?)?)?;
             }
@@ -1549,7 +1579,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
                 Err(error) => return Err(error.into()),
             };
             let refs =
-                transport::ls_remote(repo.as_ref(), os_bytes(remote)?, &transport_options()?)?;
+                transport::ls_remote(repo.as_ref(), os_bytes(remote)?, &transport_options(dir)?)?;
             for reference in refs.refs {
                 if let Some(id) = reference.id {
                     write!(out, "{id}\t")?;
@@ -1569,39 +1599,93 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             target,
             bare,
             no_checkout,
+            depth,
+            single_branch,
+            branch,
         } => {
             let raw = os_bytes(remote)?;
-            let target = match target {
-                Some(path) => dir.join(path),
-                None => {
-                    let trimmed = raw.strip_suffix(b"/").unwrap_or(raw);
-                    let basename = trimmed
-                        .rsplit(|byte| *byte == b'/')
-                        .next()
-                        .unwrap_or_default();
-                    let basename = if *bare {
-                        basename
-                    } else {
-                        basename.strip_suffix(b".git").unwrap_or(basename)
-                    };
-                    if basename.is_empty() || matches!(basename, b"." | b"..") {
-                        return Err("clone requires a destination for this URL".into());
-                    }
-                    dir.join(native_path(basename)?)
-                }
-            };
-            transport::clone(raw, &target, *bare, !*no_checkout, &transport_options()?)?;
+            let target = dir.join(match target {
+                Some(path) => path.clone(),
+                None => PathBuf::from(transport::clone_name(raw, *bare)?),
+            });
+            transport::clone_with(
+                raw,
+                &target,
+                CloneOptions {
+                    bare: *bare,
+                    checkout: !*no_checkout,
+                    depth: *depth,
+                    single_branch: *single_branch,
+                    branch: branch
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                },
+                &transport_options(dir)?,
+            )?;
             0
         }
-        Command::Fetch { remote } => {
+        Command::Fetch {
+            remote,
+            prune,
+            tags,
+            depth,
+            unshallow,
+        } => {
             let repo = transport::TransportRepository::discover(dir)?;
-            let result = transport::fetch(&repo, os_bytes(remote)?, &transport_options()?)?;
-            for name in result.updated {
-                write_transport_line(out, b"updated ", &name, b"")?;
-            }
-            write_tag_differences(out, &result.tags)?;
+            let result = transport::fetch_with(
+                &repo,
+                os_bytes(remote)?,
+                FetchOptions {
+                    prune: *prune,
+                    tags: *tags,
+                    depth: *depth,
+                    unshallow: *unshallow,
+                },
+                &transport_options(dir)?,
+            )?;
+            print_fetch(out, result)?;
             0
         }
+        Command::Remote(args) => match &args.command {
+            Some(daily::RemoteCommand::Prune { name }) => {
+                let repo = transport::TransportRepository::discover(dir)?;
+                let names = transport::prune(&repo, os_bytes(name)?, &transport_options(dir)?)?;
+                for name in names {
+                    write_transport_line(out, b"pruned ", &name, b"")?;
+                }
+                0
+            }
+            Some(daily::RemoteCommand::Update { prune, names }) => {
+                let repo = transport::TransportRepository::discover(dir)?;
+                let options = transport_options(dir)?;
+                let names = if names.is_empty() {
+                    transport::remote_names(&repo)
+                } else {
+                    names
+                        .iter()
+                        .map(|name| os_bytes(name).map(|bytes| bytes.to_vec()))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                for name in names {
+                    print_fetch(
+                        out,
+                        transport::fetch_with(
+                            &repo,
+                            &name,
+                            FetchOptions {
+                                prune: *prune,
+                                ..FetchOptions::default()
+                            },
+                            &options,
+                        )?,
+                    )?;
+                }
+                0
+            }
+            _ => return Ok(None),
+        },
         Command::Pull {
             ff_only,
             rebase,
@@ -1632,27 +1716,70 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
                     .map(AsRef::as_ref),
                 policy,
                 &request,
-                &transport_options()?,
+                &transport_options(dir)?,
             )?;
             return print_history(out, result).map(Some);
         }
-        Command::Push { remote, refspecs } => {
+        Command::Push {
+            remote,
+            refspecs,
+            force,
+            force_with_lease,
+            delete,
+            tags,
+        } => {
             let repo = transport::TransportRepository::discover(dir)?;
+            if *delete && (remote.is_none() || refspecs.is_empty()) {
+                return Err("push --delete requires a remote and at least one ref".into());
+            }
             let mut mappings = Vec::with_capacity(refspecs.len());
             for argument in refspecs {
-                let raw = os_bytes(argument)?;
+                let raw: &[u8] = os_bytes(argument)?;
                 let mut fields = raw.splitn(2, |byte| *byte == b':');
-                let source = fields.next().unwrap_or_default();
-                let destination = fields
-                    .next()
-                    .ok_or("push requires source:destination mappings")?;
+                let first = fields.next().unwrap_or_default();
+                let second = fields.next();
+                let (source, destination) = if *delete {
+                    if second.is_some() {
+                        return Err("push --delete accepts ref names".into());
+                    }
+                    (b"".as_slice(), first)
+                } else {
+                    (first, second.unwrap_or(first))
+                };
                 mappings.push(PushRef {
                     source,
                     destination,
                 });
             }
-            let result =
-                transport::push(&repo, os_bytes(remote)?, &mappings, &transport_options()?)?;
+            let mut leases = Vec::new();
+            for lease in force_with_lease {
+                let value = os_bytes(lease)?;
+                if value.is_empty() {
+                    leases.push(Lease::Tracking);
+                } else {
+                    let mut fields = value.splitn(2, |&byte| byte == b':');
+                    let name = fields.next().unwrap_or_default();
+                    leases.push(Lease::Ref {
+                        name,
+                        expected: fields.next(),
+                    });
+                }
+            }
+            let result = transport::push_with(
+                &repo,
+                remote
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                &mappings,
+                PushOptions {
+                    force: *force,
+                    tags: *tags,
+                    leases: &leases,
+                },
+                &transport_options(dir)?,
+            )?;
             let mut failed = false;
             for (name, status) in result.refs {
                 match status {
@@ -1683,6 +1810,13 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
     Ok(Some(code))
 }
 
+fn print_fetch(out: &mut impl Write, result: transport::FetchOutcome) -> Result<()> {
+    for name in result.updated {
+        write_transport_line(out, b"updated ", &name, b"")?;
+    }
+    write_tag_differences(out, &result.tags)
+}
+
 fn write_transport_line(
     out: &mut impl Write,
     prefix: &[u8],
@@ -1709,7 +1843,7 @@ fn write_tag_differences(out: &mut impl Write, tags: &[TagDifference]) -> Result
     Ok(())
 }
 
-fn transport_options() -> Result<Options> {
+fn transport_options(directory: &Path) -> Result<Options> {
     fn unicode(key: &str) -> Result<Option<String>> {
         match std::env::var(key) {
             Ok(value) => Ok(Some(value)),
@@ -1750,6 +1884,7 @@ fn transport_options() -> Result<Options> {
         (None, Some(_)) => return Err("SSH identity file is required".into()),
     };
     Ok(Options {
+        directory: Some(directory.to_owned()),
         http_credential,
         http_credential_origin: unicode("RGIT_HTTP_CREDENTIAL_ORIGIN")?,
         ssh_credential,

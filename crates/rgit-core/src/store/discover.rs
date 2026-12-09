@@ -58,35 +58,60 @@ impl Repository {
             std::path::absolute(original)?
         };
         for path in start.ancestors() {
-            let candidate = Anchor::open(path, Root::Worktree)?;
-            match candidate.lstat(b".git")?.map(|meta| meta.kind) {
-                Some(Kind::Dir) => {
-                    let git = candidate.sub(b".git")?;
-                    return Self::open(git, Some(candidate), transport);
-                }
-                Some(Kind::File { .. }) => {
-                    let pointer = read_optional(&candidate, b".git", POINTER_LIMIT)?
-                        .ok_or(Error::Malformed("gitdir file"))?;
-                    let pointer = pointer
-                        .strip_prefix(b"gitdir: ")
-                        .ok_or(Error::Malformed("gitdir file"))?;
-                    let target = resolve_path(path, pointer)?.canonicalize()?;
-                    let git = Anchor::open(&target, Root::GitDir)?;
-                    return Self::open(git, Some(candidate), transport);
-                }
-                Some(_) => return Err(Error::Unsupported("non-regular .git entry")),
-                None => {}
-            }
-            if candidate.lstat(b"HEAD")?.is_some()
-                && (candidate.lstat(b"commondir")?.is_some()
-                    || (candidate.lstat(b"objects")?.is_some()
-                        && candidate.lstat(b"refs")?.is_some()))
-            {
-                let git = Anchor::open(path, Root::GitDir)?;
-                return Self::open(git, None, transport);
+            if let Some(repo) = Self::candidate(path, transport, false)? {
+                return Ok(repo);
             }
         }
         Err(Error::NotRepository(start))
+    }
+
+    /// Open exactly the approved endpoint, without walking to an ancestor repository.
+    pub(crate) fn open_transport(path: &Path) -> Result<Self, Error> {
+        if fsx::HARDENING != Hardening::Anchored {
+            return Err(Error::Unsupported("anchored repository reads"));
+        }
+        let path = path.canonicalize()?;
+        Self::candidate(&path, true, true)?.ok_or(Error::NotRepository(path))
+    }
+
+    fn candidate(path: &Path, transport: bool, standalone: bool) -> Result<Option<Self>, Error> {
+        let candidate = Anchor::open(path, Root::Worktree)?;
+        match candidate.lstat(b".git")?.map(|meta| meta.kind) {
+            Some(Kind::Dir) => {
+                let git = candidate.sub(b".git")?;
+                if standalone && git.lstat(b"commondir")?.is_some() {
+                    return Err(Error::Unsupported("local transport repository pointer"));
+                }
+                return Self::open(git, Some(candidate), transport).map(Some);
+            }
+            Some(Kind::File { .. }) => {
+                if standalone {
+                    return Err(Error::Unsupported("local transport repository pointer"));
+                }
+                let pointer = read_optional(&candidate, b".git", POINTER_LIMIT)?
+                    .ok_or(Error::Malformed("gitdir file"))?;
+                let pointer = pointer
+                    .strip_prefix(b"gitdir: ")
+                    .ok_or(Error::Malformed("gitdir file"))?;
+                let target = resolve_path(path, pointer)?.canonicalize()?;
+                let git = Anchor::open(&target, Root::GitDir)?;
+                return Self::open(git, Some(candidate), transport).map(Some);
+            }
+            Some(_) => return Err(Error::Unsupported("non-regular .git entry")),
+            None => {}
+        }
+        if candidate.lstat(b"HEAD")?.is_some()
+            && (candidate.lstat(b"commondir")?.is_some()
+                || (candidate.lstat(b"objects")?.is_some()
+                    && (candidate.lstat(b"refs")?.is_some()
+                        || candidate.lstat(b"reftable")?.is_some())))
+        {
+            if standalone && candidate.lstat(b"commondir")?.is_some() {
+                return Err(Error::Unsupported("local transport repository pointer"));
+            }
+            return Self::open(candidate, None, transport).map(Some);
+        }
+        Ok(None)
     }
 
     fn open(git: Anchor, worktree: Option<Anchor>, transport: bool) -> Result<Self, Error> {
@@ -206,8 +231,12 @@ impl Repository {
         Ok(Some(stack))
     }
 
-    pub(super) fn shared(&self) -> &Anchor {
+    pub(crate) fn shared(&self) -> &Anchor {
         self.common.as_ref().unwrap_or(&self.git)
+    }
+
+    pub(crate) fn git_anchor(&self) -> &Anchor {
+        &self.git
     }
 
     pub fn git_dir(&self) -> &Path {

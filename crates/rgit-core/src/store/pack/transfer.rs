@@ -257,17 +257,17 @@ pub(crate) fn encode_index(
 }
 
 /// Append one full-object pack header. Delta encoders have separate headers.
-pub(crate) fn full_object_header(
-    pack: &mut Vec<u8>,
-    kind: super::super::ObjectKind,
-    mut size: usize,
-) {
+pub(crate) fn full_object_header(pack: &mut Vec<u8>, kind: super::super::ObjectKind, size: usize) {
     let kind = match kind {
         super::super::ObjectKind::Commit => 1,
         super::super::ObjectKind::Tree => 2,
         super::super::ObjectKind::Blob => 3,
         super::super::ObjectKind::Tag => 4,
     };
+    object_header(pack, kind, size);
+}
+
+pub(super) fn object_header(pack: &mut Vec<u8>, kind: u8, mut size: usize) {
     let mut byte = (kind << 4) | (size & 15) as u8;
     size >>= 4;
     while size > 0 {

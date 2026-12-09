@@ -1031,3 +1031,50 @@ fn pull_explicit_policies_use_quarantined_smart_http_fetch() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn smart_http_shallow_fetch_interoperates_with_c_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let source = fixture(hash)?;
+        for revision in ["second", "third", "fourth"] {
+            git(source.path(), &["commit", "--allow-empty", "-m", revision])?;
+        }
+        git(source.path(), &["clone", "--bare", ".", "server.git"])?;
+        let receiver = source.path().join("server.git");
+        git(&receiver, &["config", "http.receivepack", "true"])?;
+        let server = Server::new(source.path())?;
+        assert_rgit(
+            source.path(),
+            &["clone", "--depth=1", &server.url, "shallow"],
+        )?;
+        let local = source.path().join("shallow");
+        assert_eq!(
+            git(&local, &["rev-list", "--count", "HEAD"])?.stdout,
+            b"1\n"
+        );
+        assert_rgit(&local, &["fetch", "--depth=2"])?;
+        assert_eq!(
+            git(&local, &["rev-list", "--count", "HEAD"])?.stdout,
+            b"2\n"
+        );
+        git(&local, &["fsck", "--strict"])?;
+        assert_rgit(&local, &["push", "origin", "main:temporary"])?;
+        assert_eq!(
+            git(&receiver, &["rev-parse", "temporary"])?.stdout,
+            git(&local, &["rev-parse", "HEAD"])?.stdout
+        );
+        assert_rgit(&local, &["push", "--delete", "origin", "temporary"])?;
+        assert_rgit(&local, &["fetch", "--unshallow"])?;
+        assert_eq!(
+            git(&local, &["rev-list", "--count", "HEAD"])?.stdout,
+            b"4\n"
+        );
+        assert_eq!(
+            git(&local, &["rev-parse", "--is-shallow-repository"])?.stdout,
+            b"false\n"
+        );
+        git(&local, &["fsck", "--strict"])?;
+        server.finish();
+    }
+    Ok(())
+}

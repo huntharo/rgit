@@ -131,6 +131,13 @@ impl Repository {
         })
     }
 
+    /// Report whether there are shallow commit boundaries in the repository.
+    pub fn is_shallow(&self) -> Result<bool, Error> {
+        Ok(!self
+            .read_shallow_boundaries(self.inner.shared(), GraphLimits::default())?
+            .is_empty())
+    }
+
     pub(crate) fn history_boundaries(
         &self,
         common: &crate::fsx::Anchor,
@@ -145,6 +152,14 @@ impl Repository {
         {
             return Err(Error::UnsupportedHistory("commit grafts"));
         }
+        self.read_shallow_boundaries(common, limits)
+    }
+
+    fn read_shallow_boundaries(
+        &self,
+        common: &crate::fsx::Anchor,
+        limits: GraphLimits,
+    ) -> Result<HashSet<ObjectId>, Error> {
         let file = match common.open_read(b"shallow") {
             Ok((file, _)) => file,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {

@@ -1109,118 +1109,248 @@ impl std::error::Error for RefLoggedNotPublishedError {
 }
 
 impl Repository {
-    /// Stage the complete files-ref batch, then publish its prerequisite pack
-    /// while every destination's expected value is still protected by a lock.
+    /// Protect expected ref values and publish transfer prerequisites before refs.
     pub(crate) fn publish_transport_refs(
         &self,
-        updates: &[RefUpdate],
+        edits: &[super::RefEdit],
+        protect_head: bool,
         publish_objects: impl FnOnce() -> Result<(), crate::transport::Error>,
     ) -> Result<(), crate::transport::Error> {
-        if let Some(stack) = self.inner.transport_reftable()? {
-            use crate::reftable::{Change, RefValue};
-            let changes = updates
-                .iter()
-                .map(|update| {
-                    let expected = match update.expected {
-                        RefExpectation::MustNotExist => None,
-                        RefExpectation::MustEqual(oid) => {
-                            Some(RefValue::Direct(oid.as_bytes().to_vec()))
-                        }
-                        RefExpectation::Any => {
-                            return Err(crate::transport::Error::Protocol(
-                                "reftable update requires expected value",
-                            ));
-                        }
-                    };
-                    Ok(Change {
-                        name: update.name.clone(),
-                        expected,
-                        value: RefValue::Direct(update.new.as_bytes().to_vec()),
-                    })
+        use super::{RefAction, branch::Packed};
+        use crate::transport::Error as TransportError;
+
+        if edits.is_empty() {
+            return publish_objects();
+        }
+        let protect = |head: Option<&[u8]>| -> Result<(), TransportError> {
+            if let Some(branch) = head
+                && edits.iter().any(|edit| {
+                    protect_head
+                        && edit.name == branch
+                        && (!self.is_bare() || matches!(edit.action, RefAction::Delete))
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut prerequisite_error = None;
-            let publication = stack.update_with(&changes, &[], || {
-                if let Err(error) = publish_objects() {
-                    prerequisite_error = Some(error);
-                    return Err(crate::reftable::Error::Filesystem(
-                        Error::UnsupportedCapability("failed to publish transfer objects"),
-                    ));
+            {
+                return Err(TransportError::Protocol(
+                    "push would change the checked-out branch",
+                ));
+            }
+            Ok(())
+        };
+        let mut previous: Option<&[u8]> = None;
+        for edit in edits {
+            let name = edit.name.as_slice();
+            if previous.is_some_and(|old| old >= name)
+                || !name.starts_with(b"refs/")
+                || is_per_worktree(name)
+                || matches!(edit.expected, RefExpectation::Any)
+            {
+                return Err(TransportError::Protocol(
+                    "invalid transport ref transaction",
+                ));
+            }
+            previous = Some(name);
+            self.ref_location(name)?;
+            if let RefAction::Set(id) = edit.action {
+                self.check_object_id(id)?;
+            }
+        }
+        let expected_id = |expected| match expected {
+            RefExpectation::MustEqual(id) => Some(id),
+            RefExpectation::MustNotExist | RefExpectation::Any => None,
+        };
+        let conflict = |edit: &super::RefEdit, actual| Error::RefConflict {
+            name: edit.name.clone(),
+            expected: expected_id(edit.expected),
+            actual,
+        };
+        if let Some(stack) = self.inner.transport_reftable()? {
+            use crate::reftable::{Change, Record, RefValue};
+            let mut refs = BTreeMap::new();
+            if let Some(table) = stack.snapshot().map_err(super::branch::boxed)? {
+                for entry in table.refs {
+                    if let Record::Ref { value, .. } = entry.record
+                        && value != RefValue::Deletion
+                    {
+                        refs.insert(entry.key, value);
+                    }
                 }
-                Ok(())
-            });
+            }
+            let head = refs.get(b"HEAD".as_slice());
+            protect(head.and_then(|value| match value {
+                RefValue::Symbolic(target) => Some(target.as_slice()),
+                _ => None,
+            }))?;
+            let checks: Vec<_> = protect_head
+                .then(|| (b"HEAD".to_vec(), head.cloned()))
+                .into_iter()
+                .collect();
+            let mut changes = Vec::new();
+            for edit in edits {
+                let expected = refs.remove(&edit.name);
+                let actual = match &expected {
+                    Some(RefValue::Direct(id) | RefValue::Peeled(id, _)) => Some(
+                        rgit_kernel::oid::Oid::from_bytes(self.object_hash(), id)
+                            .map_err(Error::from)?
+                            .into(),
+                    ),
+                    Some(RefValue::Symbolic(_)) => {
+                        return Err(TransportError::Protocol("symbolic transport destination"));
+                    }
+                    Some(RefValue::Deletion) | None => None,
+                };
+                if actual != expected_id(edit.expected) {
+                    return Err(conflict(edit, actual).into());
+                }
+                let value = match edit.action {
+                    RefAction::Set(id) => RefValue::Direct(id.as_bytes().to_vec()),
+                    RefAction::Delete => RefValue::Deletion,
+                    RefAction::Verify => {
+                        return Err(TransportError::Protocol("unexpected transport verify"));
+                    }
+                };
+                changes.push(Change {
+                    name: edit.name.clone(),
+                    expected,
+                    value,
+                });
+            }
+            let mut prerequisite_error = None;
+            let publication = stack.update_scripting(
+                &changes,
+                &[],
+                &checks,
+                self.inner.settings().ignore_case,
+                || {
+                    let result = super::failpoint("transport.refs-locked")
+                        .map_err(TransportError::from)
+                        .and_then(|()| publish_objects());
+                    if let Err(error) = result {
+                        prerequisite_error = Some(error);
+                        return Err(crate::reftable::Error::Filesystem(
+                            Error::UnsupportedCapability("failed to publish transfer prerequisite"),
+                        ));
+                    }
+                    Ok(())
+                },
+            );
             if let Some(error) = prerequisite_error {
                 return Err(error);
             }
-            publication.map_err(|error| Error::Other(Box::new(error)))?;
+            publication.map_err(super::branch::boxed)?;
             return Ok(());
         }
-        let anchor = self.common_anchor()?;
+        let git = self.inner.git_anchor();
+        let anchor = self.inner.shared();
         let mut created = Vec::new();
         let operation = (|| {
-            let mut locks = Vec::with_capacity(updates.len());
-            let mut previous: Option<&[u8]> = None;
-            for update in updates {
-                let name = update.name.as_slice();
-                if previous.is_some_and(|old| old >= name)
-                    || !name.starts_with(b"refs/")
-                    || is_per_worktree(name)
-                    || matches!(update.expected, RefExpectation::Any)
-                    || update.log.is_some()
-                {
-                    return Err(crate::transport::Error::Protocol(
-                        "invalid transport ref transaction",
-                    ));
-                }
-                previous = Some(name);
-                self.ref_location(name)?;
-                self.check_object_id(update.new)?;
+            let head_lock = protect_head
+                .then(|| LockFile::acquire_at(git, b"HEAD"))
+                .transpose()?;
+            if head_lock.is_some() {
+                let target = read_loose(git, b"HEAD", self.object_hash())?;
+                protect(match &target {
+                    Some(Loose::Symbolic(target)) => Some(target),
+                    _ => None,
+                })?;
+            }
+            let mut packed_lock = LockFile::acquire_at(anchor, b"packed-refs")?;
+            let hash = self.object_hash();
+            let packed = Packed::parse(
+                crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?
+                    .unwrap_or_default(),
+                hash,
+            )?;
+            let mut staged = Vec::with_capacity(edits.len());
+            let mut deletes = std::collections::BTreeSet::new();
+            for edit in edits {
+                let name = edit.name.as_slice();
                 for (index, &byte) in name.iter().enumerate() {
                     if byte == b'/' && anchor.mkdir(&name[..index])? {
                         let dir = name[..index].to_vec();
                         let identity = anchor.sub(&dir)?.id()?;
-                        sync_parent_dir(&anchor, &dir)?;
+                        sync_parent_dir(anchor, &dir)?;
                         created.push((dir, identity));
                     }
                 }
-                let mut lock = LockFile::acquire_at(&anchor, name)?;
-                lock.write_all(format!("{}\n", update.new).as_bytes())?;
-                lock.sync_content()?;
-                locks.push(lock);
-            }
-            let packed_lock = LockFile::acquire_at(&anchor, b"packed-refs")?;
-            let hash = self.object_hash();
-            let packed = packed_refs(&anchor, hash)?;
-            for (update, lock) in updates.iter().zip(&locks) {
-                let name = &update.name;
-                let actual = match read_loose(&anchor, name, hash)? {
+                let mut lock = LockFile::acquire_at(anchor, name)?;
+                let actual = match read_loose(anchor, name, hash)? {
                     Some(Loose::Direct(id)) => Some(id),
                     Some(Loose::Symbolic(_)) => {
-                        return Err(
-                            Error::UnsupportedCapability("symbolic transport destination").into(),
-                        );
+                        return Err(TransportError::Protocol("symbolic transport destination"));
                     }
-                    None => packed.lookup(name),
+                    None => packed.value(name).map(ObjectId::from),
                 };
-                let expected = match update.expected {
-                    RefExpectation::MustEqual(id) => Some(id),
-                    _ => None,
-                };
-                if actual != expected {
-                    return Err(Error::RefConflict {
-                        name: name.clone(),
-                        expected,
-                        actual,
-                    }
-                    .into());
+                if actual != expected_id(edit.expected) {
+                    return Err(conflict(edit, actual).into());
                 }
-                lock.confirm_ownership()?;
+                let log = [b"logs/", name].concat();
+                let log_meta = if matches!(edit.action, RefAction::Delete) {
+                    anchor.lstat(&log)?
+                } else {
+                    None
+                };
+                let log_lock = match edit.action {
+                    RefAction::Set(id) => {
+                        lock.write_all(format!("{id}\n").as_bytes())?;
+                        lock.sync_content()?;
+                        None
+                    }
+                    RefAction::Delete => {
+                        deletes.insert(name);
+                        if log_meta.is_some() {
+                            super::branch::preflight_path(anchor, &log)?;
+                            Some(LockFile::acquire_at(anchor, &log)?)
+                        } else {
+                            None
+                        }
+                    }
+                    RefAction::Verify => {
+                        return Err(TransportError::Protocol("unexpected transport verify"));
+                    }
+                };
+                staged.push((edit, lock, anchor.lstat(name)?, log, log_meta, log_lock));
+            }
+            let packed_bytes = packed.without_refs(&deletes);
+            if let Some(bytes) = &packed_bytes {
+                packed_lock.write_all(bytes)?;
+                packed_lock.sync_content()?;
             }
             packed_lock.confirm_ownership()?;
+            if let Some(lock) = &head_lock {
+                lock.confirm_ownership()?;
+            }
+            for (_, lock, _, _, _, log_lock) in &staged {
+                lock.confirm_ownership()?;
+                if let Some(lock) = log_lock {
+                    lock.confirm_ownership()?;
+                }
+            }
             super::failpoint("transport.refs-locked")?;
             publish_objects()?;
-            for lock in locks {
-                lock.publish_synced()?;
+            if packed_bytes.is_some() {
+                packed_lock.publish_synced()?;
+            }
+            for (edit, lock, original, log, log_meta, log_lock) in staged {
+                if matches!(edit.action, RefAction::Set(_)) {
+                    lock.publish_synced()?;
+                    continue;
+                }
+                lock.confirm_ownership()?;
+                if anchor.lstat(&edit.name)? != original {
+                    return Err(conflict(edit, None).into());
+                }
+                if original.is_some() {
+                    anchor.unlink(&edit.name)?;
+                    sync_parent_dir(anchor, &edit.name)?;
+                }
+                if let Some(log_lock) = log_lock {
+                    log_lock.confirm_ownership()?;
+                    if anchor.lstat(&log)? != log_meta {
+                        return Err(conflict(edit, None).into());
+                    }
+                    anchor.unlink(&log)?;
+                    sync_parent_dir(anchor, &log)?;
+                }
             }
             Ok(())
         })();
@@ -1230,7 +1360,6 @@ impl Repository {
                     .lstat(&dir)
                     .is_ok_and(|meta| meta.is_some_and(|meta| meta.id == identity))
                 {
-                    // rmdir only removes our directory if it is still empty.
                     let _ = anchor.rmdir(&dir);
                 }
             }
