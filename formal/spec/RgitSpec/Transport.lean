@@ -102,4 +102,29 @@ theorem delta_base_precedes_entry_and_bounds_depth (base entry depth : Nat)
   simp [deltaBaseAllowed] at h
   omega
 
+/-- Only protected configuration contributes a directory allowance. -/
+def mayUseLocalCommand (owned protectedDirectory : Bool) : Bool :=
+  owned || protectedDirectory
+
+theorem local_command_requires_repository_trust (owned allowed : Bool)
+    (h : mayUseLocalCommand owned allowed = true) : owned = true ∨ allowed = true := by
+  cases owned <;> cases allowed <;> simp_all [mayUseLocalCommand]
+
+def hasLiteralHead (argument : List Nat) : Bool :=
+  match argument with
+  | [] => false
+  | first :: _ => first != 45
+
+theorem target_first_not_option (argument : List Nat)
+    (h : hasLiteralHead argument = true) :
+    ∃ first rest, argument = first :: rest ∧ first ≠ 45 := by
+  cases argument with
+  | nil => simp [hasLiteralHead] at h
+  | cons first rest => exact ⟨first, rest, rfl, by simpa [hasLiteralHead] using h⟩
+
+def quoteFragment (byte : Nat) : List Nat :=
+  if byte = 39 then [39, 92, 39, 39] else [byte]
+
+theorem quote_fragment_for_apostrophe : quoteFragment 39 = [39, 92, 39, 39] := rfl
+
 end RgitSpec.Transport

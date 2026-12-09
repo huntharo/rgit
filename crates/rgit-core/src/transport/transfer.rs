@@ -66,10 +66,10 @@ pub fn prune(
     remote: &[u8],
     options: &Options,
 ) -> Result<Vec<Vec<u8>>, Error> {
-    let (url, named) = approve(Some(&repo.0), remote, false)?;
+    let (url, named) = approve(Some(&repo.0), remote, false, options)?;
     let name = named.ok_or(Error::Protocol("prune requires a configured remote"))?;
     let specs = tracking_specs(&repo.0, &name)?;
-    let announced = Peer::open(&url, options)?.list()?;
+    let announced = Peer::open(&url, options, Some(&repo.0))?.list()?;
     if announced.object_format != repo.0.object_hash() {
         return Err(Error::Protocol(
             "remote object format differs from local repository",
@@ -100,7 +100,7 @@ fn fetch_with_heads(
     branch: Option<&[u8]>,
 ) -> Result<(FetchOutcome, Option<ObjectId>), Error> {
     let repo = &repo.0;
-    let (url, remote_name) = approve(Some(repo), remote, false)?;
+    let (url, remote_name) = approve(Some(repo), remote, false, options)?;
     let root = preflight(repo)?;
     let local = local_refs(repo)?;
     let specs = remote_name
@@ -119,7 +119,7 @@ fn fetch_with_heads(
         }
     };
     validate_depth(depth)?;
-    let mut peer = Peer::open(&url, options)?;
+    let mut peer = Peer::open(&url, options, Some(repo))?;
     let announced = peer.list()?;
     let mut refs = Vec::new();
     let mut optional_tags = Vec::new();
@@ -413,7 +413,7 @@ pub fn clone_with(
     clone: CloneOptions<'_>,
     options: &Options,
 ) -> Result<Repository, Error> {
-    let (url, _) = approve(None, remote, false)?;
+    let (url, _) = approve(None, remote, false, options)?;
     let depth = clone.depth.map_or(Depth::Keep, Depth::Limit);
     validate_depth(depth)?;
     let single = clone.single_branch || clone.depth.is_some();
@@ -431,7 +431,7 @@ pub fn clone_with(
         return Err(crate::Error::AlreadyExists(destination).into());
     }
 
-    let mut peer = Peer::open(&url, options)?;
+    let mut peer = Peer::open(&url, options, None)?;
     let announced = peer.list()?;
     let head = announced
         .refs
@@ -802,8 +802,8 @@ pub(crate) fn clone_submodule(
     target: Option<ObjectId>,
     options: &Options,
 ) -> Result<(Repository, ObjectId), Error> {
-    let (approved, _) = approve(Some(parent), url, false)?;
-    let mut peer = Peer::open(&approved, options)?;
+    let (approved, _) = approve(Some(parent), url, false, options)?;
+    let mut peer = Peer::open(&approved, options, Some(parent))?;
     let refs = peer.list()?;
     if refs.object_format != parent.object_hash() {
         return Err(Error::Protocol(
@@ -904,11 +904,11 @@ pub(crate) fn fetch_submodule(
     target: Option<ObjectId>,
     options: &Options,
 ) -> Result<ObjectId, Error> {
-    let (url, named) = approve(Some(repo), b"origin", false)?;
+    let (url, named) = approve(Some(repo), b"origin", false, options)?;
     if named.is_none() {
         return Err(Error::Protocol("submodule origin is missing"));
     }
-    let mut peer = Peer::open(&url, options)?;
+    let mut peer = Peer::open(&url, options, Some(repo))?;
     let announced = peer.list()?;
     if announced.object_format != repo.object_hash() {
         return Err(Error::Protocol("submodule remote changed object format"));

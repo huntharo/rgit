@@ -9,6 +9,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATES = ("rgit-kernel", "rgit-core", "rgit-cli", "rgit-fs-win")
+SSH_LAUNCHER = Path("crates/rgit-cli/src/external_ssh.rs")
 DEPENDENCIES = {"dependencies", "dev-dependencies", "build-dependencies"}
 TOKEN = re.compile(
     r'(?P<skip>\s+|//[^\n]*|(?:b|c)?"(?:[^"\\]|\\.)*"|'
@@ -142,16 +143,26 @@ def check_source(path, boundary, errors):
         tokens = list(rust_tokens(source))
         words = [word for word, _ in tokens]
         test_spans = list(test_modules(words))
+        ssh_launcher = path.relative_to(ROOT) == SSH_LAUNCHER
         for i, word in enumerate(words):
             if word == "unsafe" and not boundary:
                 message = "unsafe Rust outside the Windows boundary"
+            elif ssh_launcher and words[i:i + 2] == ["Command", "as"]:
+                message = "SSH launcher must not alias the audited process constructor"
             elif (
                 words[i:i + 3] == ["Command", "::", "new"]
                 or words[i:i + 3] == ["process", "::", "Command"]
                 or (words[i:i + 3] == ["process", "::", "{"]
                     and "Command" in words[i + 3:end_group(words, i + 2)])
             ) and not any(start < i < end for start, end in test_spans):
-                message = "process Command in runtime source"
+                if ssh_launcher:
+                    if words[i:i + 3] != ["Command", "::", "new"]:
+                        continue
+                    if words[i + 3:i + 11] == ["(", "ssh_program", "(", "&", "program", ")", "?", ")"]:
+                        continue
+                    message = "SSH launcher must use its audited executable check"
+                else:
+                    message = "process Command in runtime source"
             else:
                 continue
             line = source.count("\n", 0, tokens[i][1]) + 1
@@ -189,8 +200,8 @@ def main():
         "",
     ]
     if not errors:
-        lines.append("Zero gix dependencies, zero kernel dependencies, no unsafe outside the "
-                     "audited Windows boundary, and no runtime process commands.")
+        lines.append("Zero gix dependencies, zero kernel dependencies, no unsafe outside the audited Windows boundary, "
+                     "and runtime process creation restricted to the SSH launcher.")
     else:
         lines.extend(f"- {error}" for error in sorted(set(errors)))
     summary = "\n".join(lines) + "\n"

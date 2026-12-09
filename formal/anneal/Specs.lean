@@ -51,6 +51,15 @@ def sshsigPadding (n : Nat) : Val := .bool (n % 4 == 0)
 /-- A URL byte is visible ASCII with backslash excluded. -/
 def urlByte (n : Nat) : Val := .bool (decide (32 < n ∧ n < 127 ∧ n ≠ 92))
 
+def sshNameByte (n : Nat) : Val :=
+  .bool ([45, 46, 95].contains n || decide (48 ≤ n ∧ n ≤ 57 ∨ 65 ≤ n ∧ n ≤ 90 ∨ 97 ≤ n ∧ n ≤ 122))
+
+def sshFirstByte (n : Nat) : Val := .bool (n != 45)
+
+def sshPathByte (n : Nat) : Val := .bool (decide (32 ≤ n ∧ n ≠ 127))
+
+def sshQuoteByte (n : Nat) : Val := .bool (n == 39)
+
 /-- Only the NUL byte marks a blob's inspected prefix as binary. -/
 def mergeBinary (n : Nat) : Val := .bool (n == 0)
 
@@ -100,7 +109,11 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::reftable::varint_digit" base128Digit ∧
     returnsByteFunction p "rust-path-v1::sshsig::version_byte" sshsigVersion ∧
     returnsByteFunction p "rust-path-v1::sshsig::padding_bits" sshsigPadding ∧
-    returnsByteFunction p "rust-path-v1::transport::url_byte_allowed" urlByte⟩
+    returnsByteFunction p "rust-path-v1::transport::url_byte_allowed" urlByte ∧
+    returnsByteFunction p "rust-path-v1::ssh_argv::name_byte" sshNameByte ∧
+    returnsByteFunction p "rust-path-v1::ssh_argv::first_byte_allowed" sshFirstByte ∧
+    returnsByteFunction p "rust-path-v1::ssh_argv::path_byte" sshPathByte ∧
+    returnsByteFunction p "rust-path-v1::ssh_argv::quote_byte" sshQuoteByte⟩
 
 end Specs
 

@@ -1326,6 +1326,70 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::native_apfs_live_and_final_unmap_signed_objects_and_worktree_lifecycle"
+    },
+    "REQ-TRANSPORT-025": {
+      "statement": "SSH host and user names admit only ASCII letters, digits, hyphen, dot and underscore.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/ssh_argv.rs::name_byte",
+      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI."
+    },
+    "REQ-TRANSPORT-026": {
+      "statement": "A leading hyphen is refused in each SSH destination atom and repository path.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/ssh_argv.rs::first_byte_allowed",
+      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI."
+    },
+    "REQ-TRANSPORT-027": {
+      "statement": "SSH repository paths exclude ASCII control bytes and DEL.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/ssh_argv.rs::path_byte",
+      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI."
+    },
+    "REQ-TRANSPORT-028": {
+      "statement": "The apostrophe is the only byte that needs escaping inside a POSIX single-quoted word.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/ssh_argv.rs::quote_byte",
+      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI."
+    },
+    "REQ-TRANSPORT-029": {
+      "statement": "A repository-local executable setting requires repository ownership or a protected directory allowance.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.local_command_requires_repository_trust"
+    },
+    "REQ-TRANSPORT-030": {
+      "statement": "An admitted SSH destination atom or repository path is nonempty and does not begin with an option prefix.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.target_first_not_option"
+    },
+    "REQ-TRANSPORT-031": {
+      "statement": "The POSIX shell fragment for a literal apostrophe closes quotes, escapes the apostrophe, and reopens quotes.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.quote_fragment_for_apostrophe"
+    },
+    "REQ-TRANSPORT-032": {
+      "statement": "The external SSH boundary matches C Git services across SHA-1, SHA-256, files and reftable with exact client argv and protocol environment.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::external_ssh_parity_and_exact_arguments"
+    },
+    "REQ-TRANSPORT-033": {
+      "statement": "Malformed SSH endpoints and rewrites into refused targets cannot start an SSH process.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::refused_destinations_and_rewrites_never_spawn"
+    },
+    "REQ-TRANSPORT-034": {
+      "statement": "A crashed external SSH fetch preserves tracking refs before publication and supports a retry after removal of its abandoned locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::external_fetch_crash_preserves_tracking_ref_and_retries"
     }
   }
 }

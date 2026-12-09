@@ -102,7 +102,7 @@ pub fn push_with(
         .or_else(|| config(b"remote", None, b"pushdefault"))
         .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"remote")))
         .unwrap_or(b"origin");
-    let (url, named) = approve(Some(repo), remote, true)?;
+    let (url, named) = approve(Some(repo), remote, true, options)?;
     super::quarantine::check_store(repo)?;
     let tracking = named
         .as_deref()
@@ -229,7 +229,7 @@ pub fn push_with(
             ),
         ))
     };
-    let transfer = match Peer::open(&url, options)? {
+    let transfer = match Peer::open(&url, options, Some(repo))? {
         Peer::Network(mut connection) => wire::push(&mut connection, &boundaries, |remote| {
             let (updates, outcomes) = prepare(remote)?;
             let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, cancel)?;

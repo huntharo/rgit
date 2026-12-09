@@ -1,49 +1,30 @@
-use std::{
-    io::{self, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{io::Read, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use puressh::{
-    client::{Client, Config, Transport},
-    key::PrivateKey,
-    known_hosts::KnownHosts,
-};
 use rgit_kernel::transport::{Refusal, Scheme, scheme};
 use ureq::http::{Uri, header};
 
-use super::{Cancellation, Error, HttpCredential, Options};
+use super::{
+    Cancellation, Error, HttpCredential, Options, Repository, SshService as Service, ssh::Ssh,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
-
-#[derive(Clone, Copy)]
-pub(super) enum Service {
-    Upload,
-    Receive,
-}
-
-impl Service {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Upload => "git-upload-pack",
-            Self::Receive => "git-receive-pack",
-        }
-    }
-}
 
 pub(super) enum Connection<'a> {
     Http(Http<'a>),
     Ssh(Ssh<'a>),
 }
 
-pub(super) trait Stream: Read + Write {}
-impl<T: Read + Write> Stream for T {}
-
 impl<'a> Connection<'a> {
-    pub(super) fn new(url: &[u8], options: &'a Options) -> Result<Self, Error> {
+    pub(super) fn new(
+        url: &[u8],
+        options: &'a Options,
+        repo: Option<&Repository>,
+    ) -> Result<Self, Error> {
         options.cancellation.check()?;
+        if super::ssh::is_ssh(url) {
+            return Ok(Self::Ssh(Ssh::new(url, options, repo)?));
+        }
         let mode = scheme(url)?;
         let text = std::str::from_utf8(url).map_err(|_| Refusal::InvalidUrl)?;
         let uri: Uri = text.parse().map_err(|_| Refusal::InvalidUrl)?;
@@ -70,31 +51,7 @@ impl<'a> Connection<'a> {
                 }
                 Ok(Self::Http(Http::new(uri, options, mode)?))
             }
-            Scheme::Ssh => {
-                let (user, host_port) = authority
-                    .as_str()
-                    .split_once('@')
-                    .ok_or(Refusal::InvalidUrl)?;
-                if user.is_empty()
-                    || !user
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                    || host_port.contains('@')
-                    || explicit_http_port
-                    || !path
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
-                {
-                    return Err(Refusal::InvalidUrl.into());
-                }
-                Ok(Self::Ssh(Ssh {
-                    host: authority.host().trim_matches(['[', ']']).to_owned(),
-                    port: authority.port_u16().unwrap_or(22),
-                    user: user.to_owned(),
-                    path: path.to_owned(),
-                    options,
-                }))
-            }
+            Scheme::Ssh => Err(Refusal::InvalidUrl.into()),
         }
     }
 
@@ -280,142 +237,5 @@ impl<'a> Http<'a> {
             return Ok(response.into_body().into_reader());
         }
         Err(Error::Protocol("too many Smart Git redirects"))
-    }
-}
-
-pub(super) struct Ssh<'a> {
-    host: String,
-    port: u16,
-    user: String,
-    path: String,
-    options: &'a Options,
-}
-
-impl Ssh<'_> {
-    pub(super) fn session<T>(
-        &self,
-        service: Service,
-        use_stream: impl FnOnce(&mut dyn Stream) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let credential = self.options.ssh_credential.as_ref().ok_or(Error::Protocol(
-            "SSH requires an explicit identity and known_hosts file",
-        ))?;
-        let known =
-            KnownHosts::from_bytes(&read_credential(&credential.known_hosts, 4 * 1024 * 1024)?);
-        let key_bytes = read_credential(&credential.identity_file, 128 * 1024)?;
-        let pem =
-            std::str::from_utf8(&key_bytes).map_err(|_| Error::Protocol("invalid SSH key file"))?;
-        let key = PrivateKey::parse_openssh_pem(pem, None)?;
-        let config = Config::with_known_hosts(Arc::new(Mutex::new(known)));
-        let mut socket = None;
-        let mut failure = None;
-        let until = Instant::now() + TIMEOUT;
-        for addr in (self.host.as_str(), self.port).to_socket_addrs()?.take(16) {
-            self.options.cancellation.check()?;
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match TcpStream::connect_timeout(&addr, remaining) {
-                Ok(stream) => {
-                    socket = Some(stream);
-                    break;
-                }
-                Err(error) => failure = Some(error),
-            }
-        }
-        let socket = socket.ok_or_else(|| {
-            failure.unwrap_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "SSH address unavailable")
-            })
-        })?;
-        socket.set_read_timeout(Some(Duration::from_millis(250)))?;
-        socket.set_write_timeout(Some(Duration::from_millis(250)))?;
-        let transport = CheckedSocket {
-            socket,
-            cancel: self.options.cancellation.clone(),
-            until: Instant::now() + Duration::from_secs(600),
-        };
-        let mut client = Client::connect_via(Box::new(transport), &self.host, self.port, config)?;
-        client.authenticate_publickey(&self.user, key.into_host_key()?)?;
-        if matches!(service, Service::Upload) {
-            client.set_session_env(vec![("GIT_PROTOCOL".into(), "version=2".into())]);
-        }
-        let command = format!("{} '{}'", service.name(), self.path);
-        let mut channel = client.exec_stream(&command)?;
-        use_stream(&mut channel)
-    }
-}
-
-fn read_credential(path: &std::path::Path, limit: u64) -> Result<Vec<u8>, Error> {
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(Error::Protocol(
-            "SSH credential path must be a regular file",
-        ));
-    }
-    let mut data = Vec::new();
-    file.take(limit + 1).read_to_end(&mut data)?;
-    if data.len() as u64 > limit {
-        return Err(Error::Protocol("SSH credential file exceeds size limit"));
-    }
-    Ok(data)
-}
-
-struct CheckedSocket {
-    socket: TcpStream,
-    cancel: Cancellation,
-    until: Instant,
-}
-
-impl CheckedSocket {
-    fn poll<T>(
-        &mut self,
-        mut action: impl FnMut(&mut TcpStream) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let deadline = self.until.min(Instant::now() + TIMEOUT);
-        loop {
-            if self.cancel.is_cancelled() {
-                return Err(io::Error::other("SSH transport cancelled"));
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "SSH transport timed out",
-                ));
-            }
-            match action(&mut self.socket) {
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                result => return result,
-            }
-        }
-    }
-}
-
-impl Read for CheckedSocket {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.poll(|socket| socket.read(buffer))
-    }
-}
-
-impl Write for CheckedSocket {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.poll(|socket| socket.write(buffer))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
-    }
-}
-
-impl Transport for CheckedSocket {
-    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.socket.set_read_timeout(Some(
-            timeout.unwrap_or(TIMEOUT).min(Duration::from_millis(250)),
-        ))
     }
 }

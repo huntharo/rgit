@@ -297,6 +297,30 @@ private theorem urlByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.b
       Specs.returns (entryProgForBody Captured.program 16) q (Specs.urlByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
+private theorem sshNameCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_17 q) :
+    WellFormedV2 (entryProgForBody Captured.program 17) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 17) q (Specs.sshNameByte n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem sshFirstCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_18 q) :
+    WellFormedV2 (entryProgForBody Captured.program 18) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 18) q (Specs.sshFirstByte n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem sshPathCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_19 q) :
+    WellFormedV2 (entryProgForBody Captured.program 19) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 19) q (Specs.sshPathByte n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem sshQuoteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_20 q) :
+    WellFormedV2 (entryProgForBody Captured.program 20) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 20) q (Specs.sshQuoteByte n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
   · intro id body hFound
@@ -369,7 +393,23 @@ public theorem verify : Expected.claim := by
       have hEq : Captured.body_16 = body := Option.some.inj hFound
       subst body
       exact ⟨hFound, rfl, fun q hv _ => (urlByteCorrect q hv).1⟩
-    | _ + 17, hFound => cases hFound
+    | 17, hFound =>
+      have hEq : Captured.body_17 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (sshNameCorrect q hv).1⟩
+    | 18, hFound =>
+      have hEq : Captured.body_18 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (sshFirstCorrect q hv).1⟩
+    | 19, hFound =>
+      have hEq : Captured.body_19 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (sshPathCorrect q hv).1⟩
+    | 20, hFound =>
+      have hEq : Captured.body_20 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (sshQuoteCorrect q hv).1⟩
+    | _ + 21, hFound => cases hFound
   · exact ⟨⟨0, Captured.body_0, rfl, rfl, fun q h => (edgeCorrect q h).2⟩,
       ⟨1, Captured.body_1, rfl, rfl, fun q h => (dagCorrect q h).2⟩,
       ⟨2, Captured.body_2, rfl, rfl, fun q h => (mergeChoiceCorrect q h).2⟩,
@@ -386,6 +426,10 @@ public theorem verify : Expected.claim := by
       ⟨13, Captured.body_13, rfl, rfl, fun q h => (digitCorrect q h).2⟩,
       ⟨14, Captured.body_14, rfl, rfl, fun q h => (sshsigVersionCorrect q h).2⟩,
       ⟨15, Captured.body_15, rfl, rfl, fun q h => (sshsigPaddingCorrect q h).2⟩,
-      ⟨16, Captured.body_16, rfl, rfl, fun q h => (urlByteCorrect q h).2⟩⟩
+      ⟨16, Captured.body_16, rfl, rfl, fun q h => (urlByteCorrect q h).2⟩,
+      ⟨17, Captured.body_17, rfl, rfl, fun q h => (sshNameCorrect q h).2⟩,
+      ⟨18, Captured.body_18, rfl, rfl, fun q h => (sshFirstCorrect q h).2⟩,
+      ⟨19, Captured.body_19, rfl, rfl, fun q h => (sshPathCorrect q h).2⟩,
+      ⟨20, Captured.body_20, rfl, rfl, fun q h => (sshQuoteCorrect q h).2⟩⟩
 
 end Proof

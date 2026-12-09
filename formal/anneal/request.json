@@ -18,6 +18,7 @@
       "src/pktline.rs",
       "src/refname.rs",
       "src/reftable.rs",
+      "src/ssh_argv.rs",
       "src/sshsig.rs",
       "src/transport.rs",
       "src/tree.rs",
@@ -43,7 +44,11 @@
       "reftable::varint_digit",
       "sshsig::version_byte",
       "sshsig::padding_bits",
-      "transport::url_byte_allowed"
+      "transport::url_byte_allowed",
+      "ssh_argv::name_byte",
+      "ssh_argv::first_byte_allowed",
+      "ssh_argv::path_byte",
+      "ssh_argv::quote_byte"
     ]
   },
   "proof": {

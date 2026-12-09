@@ -594,7 +594,7 @@ fn resolve_url(repo: &Repository, raw: &[u8], relative_to_origin: bool) -> Resul
         raw.to_vec()
     };
     validate_url(&url)?;
-    transport::approve_submodule_remote(Some(repo), &url, false).map_err(boxed)?;
+    transport::approve_submodule_remote(repo, &url).map_err(boxed)?;
     Ok(url)
 }
 

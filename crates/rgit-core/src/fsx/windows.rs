@@ -347,6 +347,10 @@ impl Dir {
         Ok(())
     }
 
+    pub(super) fn owned_by_current_user(&self) -> Result<bool, Error> {
+        Ok(self.held.owned_by_current_user()?)
+    }
+
     pub(crate) fn id(&self) -> Result<FileId, Error> {
         let (volume, index) = self.held.identity()?;
         Ok(FileId { volume, index })

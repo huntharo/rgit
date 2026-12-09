@@ -1,4 +1,4 @@
-//! In-process Smart Git transport. Only approved endpoints reach a client.
+//! Smart Git transport. Only approved endpoints reach a client.
 
 mod client;
 mod local;
@@ -8,14 +8,19 @@ mod shallow;
 pub use push::{Lease, PushOptions, PushOutcome, PushRef, PushStatus, push, push_with};
 pub(crate) use quarantine::links as object_links;
 mod transfer;
-pub(crate) use approve as approve_submodule_remote;
+pub(crate) fn approve_submodule_remote(repo: &Repository, url: &[u8]) -> Result<(), Error> {
+    approve(Some(repo), url, false, &Options::default()).map(|_| ())
+}
 pub(crate) use local::path as submodule_remote_path;
 pub use transfer::{
     CloneOptions, FetchOptions, FetchOutcome, PullPolicy, TagDifference, clone, clone_with, fetch,
     fetch_with, prune, pull, remote_names,
 };
 pub(crate) use transfer::{clone_submodule, fetch_submodule};
+mod ssh;
 mod wire;
+pub use rgit_kernel::ssh_argv::Variant as SshVariant;
+pub use ssh::{SshConfig, SshRunner, SshService, SshSession, SshSettings, SshTarget};
 
 use std::{
     fmt, io,
@@ -168,6 +173,7 @@ pub struct Options {
     /// Explicit DER trust anchors. An empty list selects the Mozilla roots.
     pub https_roots: Vec<Vec<u8>>,
     pub ssh_credential: Option<SshCredential>,
+    pub ssh_runner: Option<Box<dyn SshRunner>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,6 +209,8 @@ pub fn clone_name(remote: &[u8], bare: bool) -> Result<std::ffi::OsString, Error
             ))?
             .as_encoded_bytes()
             .to_vec()
+    } else if ssh::is_ssh(remote) {
+        ssh::SshTarget::parse(remote)?.clone_stem()
     } else {
         let remote = remote.strip_suffix(b"/").unwrap_or(remote);
         remote
@@ -239,8 +247,9 @@ pub fn ls_remote(
     options: &Options,
 ) -> Result<RemoteRefs, Error> {
     let outcome = (|| {
-        let (url, _) = approve(repository.map(|repo| &repo.0), remote, false)?;
-        local::Peer::open(&url, options)?.list()
+        let repo = repository.map(|repo| &repo.0);
+        let (url, _) = approve(repo, remote, false, options)?;
+        local::Peer::open(&url, options, repo)?.list()
     })();
     options.cancellation.finish(outcome)
 }
@@ -249,34 +258,13 @@ pub(crate) fn approve(
     repo: Option<&Repository>,
     remote: &[u8],
     push: bool,
+    options: &Options,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
-    if [
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_SSH_VARIANT",
-        "GIT_PROXY_COMMAND",
-    ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some())
-    {
-        return Err(Refusal::ExternalSsh.into());
-    }
-    if [
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_SSL_NO_VERIFY",
-    ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some())
-    {
-        return Err(Refusal::NetworkOverride.into());
-    }
     let Some(repo) = repo else {
-        local::path(remote)?;
+        check_endpoint(remote, options)?;
         return Ok((remote.to_vec(), None));
     };
 
-    check_configuration(repo)?;
     let mut general = Vec::new();
     let mut pushing = Vec::new();
     let mut url = None;
@@ -319,8 +307,30 @@ pub(crate) fn approve(
         rewritten = policy::rewrite(raw, &general)?;
     }
     let endpoint = rewritten.as_deref().unwrap_or(raw);
-    local::path(endpoint)?;
+    let external_ssh = check_endpoint(endpoint, options)?;
+    check_configuration(repo, external_ssh)?;
     Ok((endpoint.to_vec(), url.or(push_url).map(|_| remote.to_vec())))
+}
+
+fn check_endpoint(url: &[u8], options: &Options) -> Result<bool, Error> {
+    let is_network = local::path(url)?.is_none();
+    let external_ssh = is_network && ssh::is_ssh(url) && options.ssh_runner.is_some();
+    if std::env::var_os("GIT_PROXY_COMMAND").is_some()
+        || (!external_ssh
+            && ["GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some()))
+    {
+        return Err(Refusal::ExternalSsh.into());
+    }
+    if ["GIT_CONFIG_PARAMETERS", "GIT_SSL_NO_VERIFY"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+        || (!external_ssh && std::env::var_os("GIT_CONFIG_COUNT").is_some())
+    {
+        return Err(Refusal::NetworkOverride.into());
+    }
+    Ok(external_ssh)
 }
 
 fn configuration(repo: &Repository) -> impl Iterator<Item = &crate::store::config::Entry> {
@@ -329,7 +339,7 @@ fn configuration(repo: &Repository) -> impl Iterator<Item = &crate::store::confi
         .flat_map(crate::store::config::Config::entries)
 }
 
-fn check_configuration(repo: &Repository) -> Result<(), Error> {
+fn check_configuration(repo: &Repository, external_ssh: bool) -> Result<(), Error> {
     for entry in configuration(repo) {
         let disabled = entry.value.as_deref().is_some_and(|value| {
             value.is_empty()
@@ -337,7 +347,9 @@ fn check_configuration(repo: &Repository) -> Result<(), Error> {
                     .iter()
                     .any(|v| value.eq_ignore_ascii_case(v))
         });
-        if let Some(reason) = policy::config_refusal(&entry.section, &entry.name, disabled) {
+        if let Some(reason) = policy::config_refusal(&entry.section, &entry.name, disabled)
+            && !(reason == Refusal::ExternalSsh && external_ssh && entry.subsection.is_none())
+        {
             return Err(reason.into());
         }
     }
