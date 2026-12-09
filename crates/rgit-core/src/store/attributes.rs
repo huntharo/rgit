@@ -167,17 +167,30 @@ fn parents(path: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
     std::iter::once((0, 0)).chain(glob::parents(path).map(|end| (end, end + 1)))
 }
 
-/// Evaluate a compiled metadata snapshot without reopening files by name.
+/// Evaluate a path from the attribute bytes in a tree snapshot.
 pub(crate) fn from_snapshot<'a>(
     path: &[u8],
     fold: bool,
-    info: Option<&'a AttributeRules>,
-    mut get: impl FnMut(&[u8]) -> Option<&'a AttributeRules>,
+    info: Option<&'a [u8]>,
+    mut get: impl FnMut(&[u8]) -> Option<&'a [u8]>,
+) -> Result<Attributes, Error> {
+    let info = info.map(|bytes| AttributeRules::new(bytes, fold, true));
+    from_compiled_snapshot(path, fold, info, |name, macros_allowed| {
+        get(name).map(|bytes| AttributeRules::new(bytes, fold, macros_allowed))
+    })
+}
+
+/// Evaluate a compiled metadata snapshot without reopening files by name.
+pub(crate) fn from_compiled_snapshot<T: Borrow<AttributeRules>>(
+    path: &[u8],
+    fold: bool,
+    info: Option<T>,
+    mut get: impl FnMut(&[u8], bool) -> Option<T>,
 ) -> Result<Attributes, Error> {
     let mut sources = Vec::new();
     for (parent, start) in parents(path) {
         let name = glob::metadata_path(&path[..parent], b".gitattributes");
-        if let Some(rules) = get(&name) {
+        if let Some(rules) = get(&name, parent == 0) {
             sources.push((start, rules));
         }
     }

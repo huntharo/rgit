@@ -1416,11 +1416,11 @@ impl MetadataSnapshot {
 
     pub(crate) fn attributes(&self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
         self.check(path, false)?;
-        Ok(crate::store::attributes::from_snapshot(
+        Ok(crate::store::attributes::from_compiled_snapshot(
             path,
             self.fold,
             self.info_attributes.as_ref(),
-            |name| self.attributes.get(name),
+            |name, _| self.attributes.get(name),
         )?)
     }
 
