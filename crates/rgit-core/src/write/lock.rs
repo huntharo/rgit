@@ -1,34 +1,13 @@
 //! Git-compatible `<path>.lock` files with atomic publication.
 //!
-//! Two forms share one protocol (exclusive create, write, sync, verify the
-//! lock is still ours while it is held, rename over the target, sync the
-//! directory):
+//! The anchored form holds the parent directory from exclusive creation to
+//! publication or cleanup. Unix uses the lock leaf relative to that directory
+//! after checking its identity. Windows opens the lock with DELETE access
+//! and denies delete sharing, then renames or deletes the held file itself.
 //!
-//! - [`LockFile::acquire_at`] (decision 0004): on Unix, `<rel>.lock` is
-//!   created, checked, renamed and removed through an [`Anchor`], never
-//!   through an ambient path. Identity is the `(dev, ino)` of the held
-//!   descriptor, compared with an anchored `lstat` while the descriptor is
-//!   still open, so the inode cannot be reused by a replacement. Elsewhere
-//!   (Windows) the legacy backend is selected deliberately and `acquire_at`
-//!   is exactly the path form below; it makes no anchoring claim.
-//! - [`LockFile::acquire`]: the path form, kept while non-anchored callers
-//!   remain and as the Windows implementation.
-//!
-//! The ownership check before the rename (and before the unlink in `Drop`)
-//! and the rename/unlink itself are check-then-act by name: a replacement in
-//! that instant is not detected. That is inherent to rename and unlink by
-//! name, as in C Git; the held descriptor only rules out the inode-reuse
-//! variant (a replacement reusing our freed inode number).
-//!
-//! Errors from an anchored [`LockFile::commit`] are typed so callers can
-//! tell them apart without string matching: an error after the rename is
-//! always one of the post-publication types ([`LockPublishedUnsyncedError`],
-//! [`LockPublishedUnreachableError`]) inside [`Error::Other`], and
-//! [`after_publication`] says so; every other error happened before the
-//! rename and published nothing. The Windows path form adds one typed
-//! post-rename outcome, [`RenameOutcomeUncertainError`], which
-//! [`after_publication`] also recognises; its other post-rename errors stay
-//! untyped.
+//! A post-publication error reports a failed sync or a target observation
+//! which could not confirm the new file is still visible from the root.
+//! Publication is never rolled back.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -53,9 +32,9 @@ pub(crate) struct LockFile<'a> {
 
 enum Location<'a> {
     /// The path form. On Unix it is unused once every caller is anchored.
-    #[cfg_attr(unix, allow(dead_code))]
+    #[cfg_attr(any(unix, windows), allow(dead_code))]
     Path { target: PathBuf, lock_path: PathBuf },
-    /// Constructed on Unix only (the anchored backend). The whole lifecycle
+    /// The whole anchored lifecycle
     /// (create, identity check, rename, remove, directory sync) runs on one
     /// held parent directory, by leaf name, so a parent swapped after acquire
     /// cannot split it across directories.
@@ -63,7 +42,7 @@ enum Location<'a> {
     /// `root` and the full names are kept to verify that the held parent is
     /// still the directory reached from the root anchor (descriptor-root
     /// identity) before and after the rename.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     Anchored {
         root: &'a Anchor,
         dir: Held<'a>,
@@ -81,7 +60,7 @@ enum Location<'a> {
 
 /// The directory that holds a lock: the caller's anchor when the lock is
 /// directly below it, otherwise an owned anchor on the parent directory.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 enum Held<'a> {
     Root(&'a Anchor),
     Parent(Anchor),
@@ -97,15 +76,15 @@ impl Held<'_> {
 }
 
 impl<'a> LockFile<'a> {
-    /// Anchored form (decision 0004). On Unix: exclusively create
+    /// Anchored form (decision 0004): exclusively create
     /// `<rel>.lock` inside `anchor` without following symlinks (an existing
     /// entry of any kind yields [`Error::Locked`]); commit renames it over
-    /// `rel` through the anchor. Elsewhere: the path form, unchanged.
+    /// `rel` through the anchor. Platforms without anchoring use the path form.
     pub(crate) fn acquire_at(anchor: &'a Anchor, rel: &[u8]) -> Result<Self, Error> {
         if rel.is_empty() || rel.ends_with(b"/") {
             return Err(Error::InvalidPath(rel.to_vec()));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             // Hold the parent directory for the whole lifecycle.
             let (dir, leaf) = match rel.iter().rposition(|&byte| byte == b'/') {
@@ -114,7 +93,16 @@ impl<'a> LockFile<'a> {
             };
             let mut lock = leaf.to_vec();
             lock.extend_from_slice(b".lock");
-            let file = match dir.get().create_new(&lock, 0o666) {
+            // Resolve parent identity before creating any lock name.
+            let parent = match (&dir, rel.iter().rposition(|&byte| byte == b'/')) {
+                (Held::Parent(held), Some(slash)) => Some((rel[..slash].to_vec(), held.id()?)),
+                _ => None,
+            };
+            #[cfg(unix)]
+            let created = dir.get().create_new(&lock, 0o666);
+            #[cfg(windows)]
+            let created = dir.get().create_lock(&lock);
+            let file = match created {
                 Ok(file) => file,
                 Err(Error::AlreadyExists(_)) => {
                     return Err(Error::Locked(display(dir.get(), &lock)));
@@ -124,12 +112,13 @@ impl<'a> LockFile<'a> {
                 }
                 Err(error) => return Err(error),
             };
-            let identity = Identity::of_file(&file)?;
-            // The held parent's own identity, compared before the rename with
-            // what the root reaches at the parent's name.
-            let parent = match (&dir, rel.iter().rposition(|&byte| byte == b'/')) {
-                (Held::Parent(held), Some(slash)) => Some((rel[..slash].to_vec(), held.id()?)),
-                _ => None,
+            let identity = match Identity::of_file(&file) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    #[cfg(windows)]
+                    let _ = crate::fsx::delete_lock(&file);
+                    return Err(error);
+                }
             };
             let lock = Self {
                 location: Location::Anchored {
@@ -147,7 +136,7 @@ impl<'a> LockFile<'a> {
             super::failpoint("lock.acquired")?;
             Ok(lock)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let rel_path = std::path::PathBuf::from(
                 std::str::from_utf8(rel).map_err(|_| Error::InvalidPath(rel.to_vec()))?,
@@ -158,8 +147,8 @@ impl<'a> LockFile<'a> {
 
     /// Path form: create `<target>.lock` with `O_CREAT|O_EXCL`; an existing
     /// lock (or any entry, including a symlink, at that path) yields
-    /// [`Error::Locked`]. On Unix it is unused once every caller is anchored.
-    #[cfg_attr(unix, allow(dead_code))]
+    /// [`Error::Locked`]. Used on platforms without anchoring and by tests.
+    #[cfg_attr(any(unix, windows), allow(dead_code))]
     pub(crate) fn acquire(target: &Path) -> Result<Self, Error> {
         let mut lock_name = target
             .file_name()
@@ -245,27 +234,40 @@ impl<'a> LockFile<'a> {
                 root,
                 dir,
                 target,
-                lock,
+                lock: _lock,
                 target_rel,
                 ..
             } => {
-                // The descriptor stays open across the rename; the rename and
-                // the sync act on the held parent directory.
                 let target_display = display(root, target_rel);
-                dir.get().rename_replace(lock, target)?;
+                #[cfg(not(windows))]
+                dir.get().rename_replace(_lock, target)?;
+                #[cfg(windows)]
+                dir.get().rename_lock(
+                    self.file.as_ref().ok_or(Error::Injected("lock reused"))?,
+                    target,
+                )?;
                 self.released = true;
-                drop(self.file.take());
                 #[cfg(test)]
                 tests::after_rename_hook();
-                // Published inside the held directory; is it reachable at the
-                // name from the root?
-                let observed = root.lstat(target_rel).ok().flatten();
-                if observed.and_then(|meta| Identity::of_id(meta.id)) != Some(self.identity) {
-                    return Err(Error::Other(Box::new(LockPublishedUnreachableError {
-                        target: target_display,
-                        observed: observed.map(|meta| (meta.id.volume, meta.id.index)),
-                    })));
+                #[cfg(not(windows))]
+                {
+                    let observed = root.lstat(target_rel).ok().flatten();
+                    if observed.and_then(|meta| Identity::of_id(meta.id)) != Some(self.identity) {
+                        return Err(Error::Other(Box::new(LockPublishedUnreachableError {
+                            target: target_display,
+                            observed: observed.map(|meta| (meta.id.volume, meta.id.index)),
+                        })));
+                    }
                 }
+                #[cfg(windows)]
+                {
+                    super::failpoint("lock.renamed-unverified")
+                        .map_err(|source| unsynced(target_display.clone(), source))?;
+                    if let Some(observed) = observe_anchored(root, target_rel, self.identity) {
+                        return Err(uncertain(target_display, self.identity, observed));
+                    }
+                }
+                drop(self.file.take());
                 let synced = super::failpoint("lock.after-rename").and_then(|()| dir.get().sync());
                 synced.map_err(|source| unsynced(target_display, source))
             }
@@ -342,6 +344,13 @@ impl<'a> LockFile<'a> {
 impl Drop for LockFile<'_> {
     fn drop(&mut self) {
         if self.released {
+            return;
+        }
+        #[cfg(windows)]
+        if let Location::Anchored { .. } = &self.location {
+            if let Some(file) = self.file.take() {
+                let _ = crate::fsx::delete_lock(&file);
+            }
             return;
         }
         // Decided while our descriptor is open.
@@ -501,13 +510,6 @@ impl Identity {
         (self.device, u128::from(self.inode))
     }
 
-    // Windows (legacy path backend): `(volume serial, file index)` of the
-    // handle, through `fsx::file_id`. `acquire` opens the lock without
-    // FILE_SHARE_DELETE, so no other process can delete or rename it while
-    // our handle is open, and the pre-rename check compares real identities.
-    // The handle must be closed before `MoveFileExW` (it needs DELETE access
-    // to the source), so a replacement in that window is NOT prevented; the
-    // post-rename observation only detects some of its outcomes.
     #[cfg(not(unix))]
     fn of_file(file: &File) -> Result<Self, Error> {
         Ok(Self {
@@ -558,11 +560,41 @@ const OBSERVED_CONTENT_LIMIT: u64 = 64 * 1024;
 fn observe_after_rename(target: &Path, ours: Identity) -> Result<(), Error> {
     match observe(target, ours) {
         None => Ok(()),
-        Some(observed) => Err(Error::Other(Box::new(RenameOutcomeUncertainError {
-            target: target.to_owned(),
-            ours: ours.parts(),
-            observed,
-        }))),
+        Some(observed) => Err(uncertain(target.to_owned(), ours, observed)),
+    }
+}
+
+fn uncertain(target: PathBuf, ours: Identity, observed: ObservedTarget) -> Error {
+    Error::Other(Box::new(RenameOutcomeUncertainError {
+        target,
+        ours: ours.parts(),
+        observed,
+    }))
+}
+
+#[cfg(windows)]
+fn observe_anchored(root: &Anchor, target: &[u8], ours: Identity) -> Option<ObservedTarget> {
+    match root.open_observation(target) {
+        Ok((file, metadata)) => {
+            let id = Identity { id: metadata.id };
+            if id == ours {
+                None
+            } else if matches!(metadata.kind, crate::fsx::Kind::File { .. }) {
+                Some(read_observed(&file, id))
+            } else {
+                Some(ObservedTarget::NotRegular { id: id.parts() })
+            }
+        }
+        Err(error) => classify_open_failure(
+            into_io(error),
+            || {
+                root.lstat(target)
+                    .map_err(into_io)?
+                    .map(|meta| Identity { id: meta.id })
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+            },
+            ours,
+        ),
     }
 }
 
@@ -749,19 +781,10 @@ impl std::fmt::Display for ObservedTarget {
     }
 }
 
-/// A path-form lock rename returned success, but the target could not be
-/// confirmed to still have the identity of the lock file this writer created:
-/// either a different identity was observed there, or the target was absent,
-/// or it could not be observed at all ([`ObservedTarget::Unavailable`], where
-/// the identity may be unknown). The outcome is UNCERTAIN:
-/// the value may have been published by us and then replaced by another
-/// (possibly legitimate) writer, or the rename may have published a file
-/// that replaced our lock in the close-before-rename window. It does not mean
-/// "unchanged" and does not prove foreign publication. The observed target
-/// state ([`ObservedTarget`]) is reported; nothing is rolled back. This
-/// detects some replacement outcomes only; it does not close the window (see
-/// the Windows handle-rename proposal, PWR-197). Returned inside
-/// [`Error::Other`].
+/// A Windows lock rename succeeded, but the target could not be confirmed
+/// to still have the lock's identity. The target may already have been
+/// replaced, moved, or become unavailable. The error reports what can be
+/// observed through the root and no publication is rolled back.
 #[derive(Debug)]
 pub struct RenameOutcomeUncertainError {
     target: PathBuf,
@@ -817,8 +840,7 @@ impl std::fmt::Display for RenameOutcomeUncertainError {
         write!(
             f,
             "rename to {} returned success, but {finding}; \
-             it may have been published by us and then replaced, or the rename published \
-             another file (observed: {})",
+             the publication outcome is uncertain (observed: {})",
             self.target.display(),
             self.observed
         )
@@ -1274,9 +1296,8 @@ mod tests {
         Ok(())
     }
 
-    /// Windows legacy lock: while held, no process (including us) can delete
-    /// or rename it; its identity is the real (volume serial, file index);
-    /// publication observes our file at the target.
+    /// An external path operation cannot remove a held lock. Publication
+    /// renames the same open file to the target relative to its parent.
     #[cfg(windows)]
     #[test]
     fn windows_held_lock_cannot_be_deleted_or_renamed() -> Result<(), Error> {
@@ -1284,7 +1305,8 @@ mod tests {
         let target = dir.join("HEAD");
         std::fs::write(&target, b"old")?;
         let lock_path = dir.join("HEAD.lock");
-        let mut lock = LockFile::acquire(&target)?;
+        let root = Anchor::open(&dir, crate::fsx::Root::GitDir)?;
+        let mut lock = LockFile::acquire_at(&root, b"HEAD")?;
         assert!(std::fs::remove_file(&lock_path).is_err());
         assert!(std::fs::rename(&lock_path, dir.join("moved")).is_err());
         assert!(lock_path.exists());

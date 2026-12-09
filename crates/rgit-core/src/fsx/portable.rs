@@ -1,5 +1,5 @@
 //! Legacy backend: path-based and NOT anchored. Selected at compile time on
-//! platforms without an anchored backend (Windows today); it preserves the
+//! platforms without an anchored backend (other than Unix and Windows); it preserves the
 //! pre-hardening behaviour exactly and makes no anchoring claim.
 
 use std::fs::{self, File, OpenOptions};

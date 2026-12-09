@@ -28,22 +28,22 @@ mod fs_hardening_support;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Duration;
 
 #[cfg(unix)]
 use fs_hardening_support::inode;
-use fs_hardening_support::{Expect, Recorded, assert_untouched, case, record, swap_for_link};
+use fs_hardening_support::{Recorded, assert_untouched, case, record, swap_for_link};
 use lifecycle_support::Scenario;
 use lifecycle_support::crash::Paused;
 use lifecycle_support::driver::{Driver, ok};
 use lifecycle_support::model::{Hash, Model};
 use lifecycle_support::observe;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use lifecycle_support::proc::finish;
 use lifecycle_support::proc::{Preserve, Result, Snap, assert_preserved, describe, git, snapshot};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const BOUND: Duration = Duration::from_secs(20);
 
 type Body = Box<dyn FnOnce() -> Result>;
@@ -159,11 +159,6 @@ fn judge(
                 &format!("{context} (refused: {})", stderr.trim()),
             )?;
             observe::fsck(&fx.repo())?;
-            if cfg!(windows) && stderr.to_lowercase().contains("unsupported") {
-                eprintln!(
-                    "NOTE: {context}: refused as unsupported on this platform, state unchanged"
-                );
-            }
             Ok(())
         }
         Some(0) => observe::assert_state(expected).map_err(|e| {
@@ -202,12 +197,7 @@ fn worktree_ancestor_swap(hash: Hash, swapped: &str, spec: &str) -> Result {
         &mut fx.s.driver.add_cmd(&fx.repo(), &[spec]),
         "add.before-leaf-open",
     )?;
-    let Some(mut swap) =
-        swap_for_link(&fx.repo().join(swapped), &target, "worktree ancestor swap")?
-    else {
-        drop(paused);
-        return Ok(());
-    };
+    let mut swap = swap_for_link(&fx.repo().join(swapped), &target)?;
     let output = release(paused)?;
     swap.restore()?;
     judge(
@@ -260,10 +250,7 @@ fn objects_fanout_swap(hash: Hash, commit: bool, strict_cleanup: bool) -> Result
     let before = snapshot(&fx.repo())?;
     let paused = Paused::spawn(&mut command, "object.before-publish")?;
     let fanout = fanout_with_temporary(&fx.git_dir())?;
-    let Some(mut swap) = swap_for_link(&fanout, &target, "objects fan-out swap")? else {
-        drop(paused);
-        return Ok(());
-    };
+    let mut swap = swap_for_link(&fanout, &target)?;
     let output = release(paused)?;
     swap.restore()?;
     // A refused writer must remove its own temporary object from the
@@ -327,10 +314,7 @@ fn git_dir_swap_during_commit(
         &mut fx.s.driver.commit_cmd(&fx.repo(), &["swap"], when, &[]),
         "commit.ref-locked",
     )?;
-    let Some(mut swap) = swap_for_link(&fx.git_dir().join(rel), &target, "git dir swap")? else {
-        drop(paused);
-        return Ok(());
-    };
+    let mut swap = swap_for_link(&fx.git_dir().join(rel), &target)?;
     let output = release(paused)?;
     // A refusal must not have published anywhere: with the original
     // refs/heads still moved aside, its `main` keeps the OLD bytes and no ref
@@ -435,11 +419,7 @@ fn refs_heads_swap_after_append(hash: Hash, point: &str) -> Result {
         &mut fx.s.driver.commit_cmd(&fx.repo(), &["swap"], when, &[]),
         point,
     )?;
-    let Some(mut swap) = swap_for_link(&git_dir.join("refs/heads"), &target, "git dir swap")?
-    else {
-        drop(paused);
-        return Ok(());
-    };
+    let mut swap = swap_for_link(&git_dir.join("refs/heads"), &target)?;
     let output = release(paused)?;
     let context = format!("commit with refs/heads swapped at {point}");
     // Judged while the original directory is still moved aside.
@@ -492,15 +472,7 @@ fn refs_heads_swap_after_append(hash: Hash, point: &str) -> Result {
     }
     let orphans = observe::locks(&git_dir)?;
     if !orphans.is_empty() {
-        if fs_hardening_support::anchored() {
-            return Err(
-                format!("{context}: refused writer orphaned its own locks {orphans:?}").into(),
-            );
-        }
-        eprintln!("NOTE: {context}: orphaned own locks {orphans:?} (backend is not Anchored)");
-        for lock in &orphans {
-            fs::remove_file(lock)?;
-        }
+        return Err(format!("{context}: refused writer orphaned its own locks {orphans:?}").into());
     }
     observe::fsck(&fx.repo())?;
     no_decoy_objects(&fx)
@@ -541,10 +513,7 @@ fn info_dir_swap_during_add(hash: Hash) -> Result {
         &mut fx.s.driver.add_cmd(&fx.repo(), &["dir/sub/new"]),
         "add.before-leaf-open",
     )?;
-    let Some(mut swap) = swap_for_link(&fx.git_dir().join("info"), &target, "info swap")? else {
-        drop(paused);
-        return Ok(());
-    };
+    let mut swap = swap_for_link(&fx.git_dir().join("info"), &target)?;
     let output = release(paused)?;
     swap.restore()?;
     judge(
@@ -563,7 +532,7 @@ fn info_dir_swap_during_add(hash: Hash) -> Result {
 /// Replace `.git/info/<name>` before the writer starts. A FIFO must not
 /// block; a symlink's outside target must not be read: completion has to
 /// stage `dir/sub/new` even though the decoy exclude would ignore it.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn info_file_replaced(hash: Hash, name: &str, fifo: bool, spec: &str) -> Result {
     let mut fx = Fixture::new(hash)?;
     fx.s.model.write(0, b"dir/sub/new", b"real new\n")?;
@@ -580,9 +549,15 @@ fn info_file_replaced(hash: Hash, name: &str, fifo: bool, spec: &str) -> Result 
     };
     let decoy = fx.decoy(&format!("info-{name}"), decoy_bytes)?;
     if fifo {
+        #[cfg(unix)]
         fs_hardening_support::mkfifo(&path)?;
+        #[cfg(windows)]
+        return Err("Windows does not support FIFO fixtures".into());
     } else {
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&decoy, &path)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&decoy, &path)?;
     }
     let outside = record(&fx.outside)?;
     let before = snapshot(&fx.repo())?;
@@ -869,30 +844,16 @@ fn head_lock_replaced_after_append(hash: Hash, as_symlink: bool) -> Result {
 #[test]
 fn backend_selection_is_asserted() {
     use rgit_core::write::{FilesystemHardening, filesystem_hardening};
-    let selected = filesystem_hardening();
-    if cfg!(unix) {
-        if fs_hardening_support::REQUIRE_ANCHORED_ON_UNIX {
-            assert_eq!(
-                selected,
-                FilesystemHardening::Anchored,
-                "Unix acceptance requires the anchored backend"
-            );
-            eprintln!("PASS: Unix selects the anchored backend");
-        } else if selected == FilesystemHardening::Anchored {
-            eprintln!("NOTE: Unix selects Anchored; flip REQUIRE_ANCHORED_ON_UNIX to enforce it");
-        } else {
-            eprintln!(
-                "SKIP: Unix backend is {selected:?}, not Anchored (REQUIRE_ANCHORED_ON_UNIX=false until integration)"
-            );
-        }
+    let expected = if cfg!(any(unix, windows)) {
+        FilesystemHardening::Anchored
     } else {
-        assert_eq!(selected, FilesystemHardening::LegacyPath);
-        eprintln!("NOTE: Windows uses the legacy path backend; anchored guarantees not claimed");
-    }
+        FilesystemHardening::LegacyPath
+    };
+    assert_eq!(filesystem_hardening(), expected);
 }
 
 // ---------------------------------------------------------------------------
-// Future WP1 pause points (gated by WP1_FS_FAILPOINTS).
+// Directory traversal pause points.
 
 /// Swap a subdirectory while `add dir` is walking (before descending).
 fn directory_walk_swap(hash: Hash) -> Result {
@@ -909,10 +870,7 @@ fn directory_walk_swap(hash: Hash) -> Result {
         &mut fx.s.driver.add_cmd(&fx.repo(), &["dir"]),
         "add.before-descend",
     )?;
-    let Some(mut swap) = swap_for_link(&fx.repo().join("dir/sub"), &target, "walk swap")? else {
-        drop(paused);
-        return Ok(());
-    };
+    let mut swap = swap_for_link(&fx.repo().join("dir/sub"), &target)?;
     let output = release(paused)?;
     swap.restore()?;
     judge(
@@ -939,11 +897,7 @@ fn objects_dir_swap_before_fanout(hash: Hash) -> Result {
         &mut fx.s.driver.add_cmd(&fx.repo(), &["dir/sub/new"]),
         "object.before-fanout",
     )?;
-    let Some(mut swap) = swap_for_link(&fx.git_dir().join("objects"), &target, "objects swap")?
-    else {
-        drop(paused);
-        return Ok(());
-    };
+    let mut swap = swap_for_link(&fx.git_dir().join("objects"), &target)?;
     let output = release(paused)?;
     swap.restore()?;
     judge(
@@ -975,11 +929,7 @@ fn refs_dir_swap_before_dir(hash: Hash) -> Result {
         &mut fx.s.driver.commit_cmd(&fx.repo(), &["nested"], when, &[]),
         "refs.before-dir",
     )?;
-    let Some(mut swap) = swap_for_link(&fx.git_dir().join("refs/heads"), &target, "refs swap")?
-    else {
-        drop(paused);
-        return Ok(());
-    };
+    let mut swap = swap_for_link(&fx.git_dir().join("refs/heads"), &target)?;
     let output = release(paused)?;
     swap.restore()?;
     judge(
@@ -1065,9 +1015,6 @@ fn oracle_detects_outside_writes_decoy_objects_and_unconfined_completion() -> Re
 // Test entry points (rgit only; each case prints PASS / SKIP / NOTE).
 
 fn worktree_ancestors(_: Driver) -> Result {
-    if legacy_windows("worktree_ancestors") {
-        return Ok(());
-    }
     let mut failures = Vec::new();
     for hash in Hash::ALL {
         for (swapped, spec) in [
@@ -1079,9 +1026,7 @@ fn worktree_ancestors(_: Driver) -> Result {
             ("dir/sub", "."),
         ] {
             let name = format!("A1 {} add {spec} / swap {swapped}", hash.name());
-            if let Err(e) = case(&name, expect_for(&name), || {
-                worktree_ancestor_swap(hash, swapped, spec)
-            }) {
+            if let Err(e) = case(&name, || worktree_ancestor_swap(hash, swapped, spec)) {
                 failures.push(e.to_string());
             }
         }
@@ -1090,9 +1035,6 @@ fn worktree_ancestors(_: Driver) -> Result {
 }
 
 fn git_dir_parts(_: Driver) -> Result {
-    if legacy_windows("git_dir_parts") {
-        return Ok(());
-    }
     let mut failures = Vec::new();
     for hash in Hash::ALL {
         let h = hash.name();
@@ -1161,7 +1103,7 @@ fn git_dir_parts(_: Driver) -> Result {
             ),
         ];
         for (name, body) in cases.drain(..) {
-            if let Err(e) = case(&name, expect_for(&name), body) {
+            if let Err(e) = case(&name, body) {
                 failures.push(e.to_string());
             }
         }
@@ -1179,15 +1121,13 @@ fn info_metadata(_: Driver) -> Result {
                 for spec in ["dir/sub/new", "."] {
                     let kind = if fifo { "fifo" } else { "symlink" };
                     let label = format!("A3 {h} info/{name} as {kind} / add {spec}");
-                    if let Err(e) = case(&label, expect_for(&label), || {
-                        info_file_replaced(hash, name, fifo, spec)
-                    }) {
+                    if let Err(e) = case(&label, || info_file_replaced(hash, name, fifo, spec)) {
                         failures.push(e.to_string());
                     }
                 }
             }
             let label = format!("A3 {h} info/{name} swapped to fifo while paused");
-            if let Err(e) = case(&label, expect_for(&label), || {
+            if let Err(e) = case(&label, || {
                 info_file_swapped_to_fifo_while_paused(hash, name)
             }) {
                 failures.push(e.to_string());
@@ -1197,7 +1137,18 @@ fn info_metadata(_: Driver) -> Result {
     fail_if_any(failures)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn info_metadata(_: Driver) -> Result {
+    for hash in Hash::ALL {
+        for name in ["exclude", "attributes"] {
+            let label = format!("A3 {} info/{name} as symlink", hash.name());
+            case(&label, || info_file_replaced(hash, name, false, "."))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn info_metadata(_: Driver) -> Result {
     eprintln!(
         "SKIP: A3 info/exclude and info/attributes as FIFO/symlink: needs Unix FIFOs and unprivileged symlinks"
@@ -1218,7 +1169,7 @@ fn lock_identity(_: Driver) -> Result {
             for as_symlink in [false, true] {
                 let kind = if as_symlink { "symlink" } else { "file" };
                 let label = format!("A4 {h} {lock} recreated as {kind}");
-                if let Err(e) = case(&label, expect_for(&label), || {
+                if let Err(e) = case(&label, || {
                     lock_recreated(hash, commit, lock, as_symlink, false)
                 }) {
                     failures.push(e.to_string());
@@ -1226,7 +1177,7 @@ fn lock_identity(_: Driver) -> Result {
                 if lock == "HEAD.lock" {
                     let label =
                         format!("A4 {h} {lock} recreated as {kind} before append / refusal-only");
-                    if let Err(e) = case(&label, expect_for(&label), || {
+                    if let Err(e) = case(&label, || {
                         lock_recreated(hash, commit, lock, as_symlink, true)
                     }) {
                         failures.push(e.to_string());
@@ -1234,9 +1185,9 @@ fn lock_identity(_: Driver) -> Result {
                     let label = format!(
                         "A4 {h} {lock} recreated as {kind} after append / logged-not-published"
                     );
-                    if let Err(e) = case(&label, expect_for(&label), || {
-                        head_lock_replaced_after_append(hash, as_symlink)
-                    }) {
+                    if let Err(e) =
+                        case(&label, || head_lock_replaced_after_append(hash, as_symlink))
+                    {
                         failures.push(e.to_string());
                     }
                 }
@@ -1248,8 +1199,55 @@ fn lock_identity(_: Driver) -> Result {
 
 #[cfg(windows)]
 fn lock_identity(_: Driver) -> Result {
-    legacy_windows("A4 lock identity");
+    for hash in Hash::ALL {
+        for lock_rel in ["index.lock", "HEAD.lock", "refs/heads/main.lock"] {
+            let label = format!(
+                "A4 {} denies removal or replacement of held {lock_rel}",
+                hash.name()
+            );
+            case(&label, || deny_lock_swap(hash, lock_rel))?;
+        }
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn deny_lock_swap(hash: Hash, lock_rel: &str) -> Result {
+    let mut fx = Fixture::new(hash)?;
+    fx.s.model.write(0, b"top", b"top v2\n")?;
+    let (mut command, point) = if lock_rel == "index.lock" {
+        let command = fx.s.driver.add_cmd(&fx.repo(), &["top"]);
+        fx.s.model.stage(0, &[b"top"])?;
+        (command, "lock.before-rename")
+    } else {
+        fx.s.add(0, &[b"top"])?;
+        let when = fx.s.model.tick();
+        let command = fx.s.driver.commit_cmd(&fx.repo(), &["held"], when, &[]);
+        fx.s.model.commit(0, &["held"], when);
+        (command, "commit.ref-locked")
+    };
+    let lock = fx.git_dir().join(lock_rel);
+    let foreign = fx.decoy("foreign-lock", b"foreign writer\n")?;
+    let outside = record(&fx.outside)?;
+    let paused = Paused::spawn(&mut command, point)?;
+    assert!(lock.is_file(), "{point} did not hold {lock_rel}");
+    assert!(fs::remove_file(&lock).is_err(), "removed held {lock_rel}");
+    assert!(
+        fs::rename(&lock, lock.with_extension("moved")).is_err(),
+        "renamed held {lock_rel}"
+    );
+    assert!(
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .is_err()
+    );
+    ok(&release(paused)?, "publishing the held lock")?;
+    assert!(!lock.exists(), "own lock was left behind");
+    assert_eq!(fs::read(foreign)?, b"foreign writer\n");
+    assert_untouched(&fx.outside, &outside, lock_rel)?;
+    observe::assert_state(&fx.s.model)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1258,72 +1256,31 @@ fn lock_identity(_: Driver) -> Result {
     Ok(())
 }
 
-fn future_pause_points(_: Driver) -> Result {
-    if legacy_windows("future_pause_points") {
-        return Ok(());
-    }
+fn traversal_pause_points(_: Driver) -> Result {
     let mut failures = Vec::new();
     for hash in Hash::ALL {
         let h = hash.name();
-        let cases: Vec<(String, &'static str, Body)> = vec![
+        let cases: Vec<(String, Body)> = vec![
             (
                 format!("A1 {h} add dir / swap dir/sub mid-walk"),
-                "add.before-descend",
                 Box::new(move || directory_walk_swap(hash)),
             ),
             (
                 format!("A2 {h} add / swap objects before fan-out"),
-                "object.before-fanout",
                 Box::new(move || objects_dir_swap_before_fanout(hash)),
             ),
             (
                 format!("A2 {h} commit / swap refs/heads before dir"),
-                "refs.before-dir",
                 Box::new(move || refs_dir_swap_before_dir(hash)),
             ),
         ];
-        for (name, point, body) in cases {
-            if let Err(e) = case(&name, Expect::NeedsFailpoint(point), body) {
+        for (name, body) in cases {
+            if let Err(e) = case(&name, body) {
                 failures.push(e.to_string());
             }
         }
     }
     fail_if_any(failures)
-}
-
-/// Windows writes run on the explicitly selected legacy path backend
-/// (`fsx::HARDENING == LegacyPath`, decision 0004): anchored guarantees are
-/// not claimed there, so the adversarial cases only say so.
-fn legacy_windows(scenario: &str) -> bool {
-    if cfg!(windows) {
-        eprintln!(
-            "NOTE: {scenario}: Windows uses the legacy path backend; anchored guarantees not claimed"
-        );
-        return true;
-    }
-    false
-}
-
-/// Cases the baseline (path-based) backend is known not to guarantee; see
-/// the scenario matrix in the report. Everything else is enforced now.
-fn expect_for(name: &str) -> Expect {
-    // Baseline evidence (path-based backend): a refused writer's cleanup
-    // goes through the swapped link, so its own temporary object or locks
-    // stay orphaned in the original directory. The decoy itself is
-    // untouched in both cases (enforced now by the non-strict variants).
-    // A branch commit whose HEAD.lock guard was replaced must refuse (WP1
-    // re-verifies HEAD.lock ownership in refs.rs); the baseline completes.
-    const AFTER_ANCHORING: [&str; 4] = [
-        "own temporary removed",
-        "own locks removed",
-        "refusal-only",
-        "logged-not-published",
-    ];
-    if AFTER_ANCHORING.iter().any(|pattern| name.contains(pattern)) {
-        Expect::AfterAnchoring
-    } else {
-        Expect::Now
-    }
 }
 
 fn fail_if_any(failures: Vec<String>) -> Result {
@@ -1344,5 +1301,5 @@ rgit_only!(
     git_dir_parts,
     info_metadata,
     lock_identity,
-    future_pause_points
+    traversal_pause_points
 );

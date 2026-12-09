@@ -4,7 +4,7 @@
 //! and adds: an outside-the-policy-root decoy tree recorded with inodes, the
 //! directory swap used by every scenario (move the original aside, put a
 //! symlink or junction to the decoy in its place, restore afterwards), and
-//! the two switches that gate cases on work not yet integrated.
+//! strict reporting for each required case.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,80 +12,11 @@ use std::path::{Path, PathBuf};
 
 use crate::lifecycle_support::proc::{Result, Snap, snapshot};
 
-/// Whether this build's write operations use the anchored backend, as the
-/// library reports it (decision 0004, acceptance 6): selection is asserted,
-/// never assumed. Cases whose guarantee needs anchoring are enforced exactly
-/// when this is true; otherwise they still run and a failure prints an
-/// explicit `SKIP: ... requires the anchored backend` line carrying the
-/// baseline failure as evidence.
-pub fn anchored() -> bool {
-    use rgit_core::write::{FilesystemHardening, filesystem_hardening};
-    filesystem_hardening() == FilesystemHardening::Anchored
-}
-
-/// THE integration switch for acceptance 6 on Unix. While false, the
-/// selection test prints an explicit SKIP if Unix is not yet Anchored; flip
-/// to true at integration and the test FAILS unless Unix selects Anchored.
-pub const REQUIRE_ANCHORED_ON_UNIX: bool = true;
-
-/// THE failpoint switch for pause points WP1 may add (`add.before-descend`,
-/// `object.before-fanout`, `refs.before-dir`). While false, those cases print
-/// an explicit SKIP; flip to true once the names exist in the binary.
-pub const WP1_FS_FAILPOINTS: bool = true;
-
-/// What a case may currently be held to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Expect {
-    /// Must pass on every backend, including the baseline.
-    Now,
-    /// Guaranteed only by the anchored backend (enforced when `anchored()`).
-    AfterAnchoring,
-    /// Needs a WP1 pause point that does not exist yet (WP1_FS_FAILPOINTS).
-    NeedsFailpoint(&'static str),
-}
-
-/// Run one case under its expectation, printing exactly one result line:
-/// `PASS`, `SKIP` (gated, with the reason or the baseline failure) or
-/// `NOTE` (gated case that already passes). Returns the error only when the
-/// case is enforced.
-pub fn case(name: &str, expect: Expect, body: impl FnOnce() -> Result) -> Result {
-    if let Expect::NeedsFailpoint(point) = expect
-        && !WP1_FS_FAILPOINTS
-    {
-        eprintln!("SKIP: {name}: needs WP1 failpoint `{point}` (WP1_FS_FAILPOINTS=false)");
-        return Ok(());
-    }
-    let result = body();
-    let gated = expect == Expect::AfterAnchoring && !anchored();
-    match (result, gated) {
-        (Ok(()), false) => {
-            eprintln!("PASS: {name}");
-            Ok(())
-        }
-        (Ok(()), true) => {
-            eprintln!(
-                "NOTE: {name}: already holds on the baseline backend (backend is not Anchored)"
-            );
-            Ok(())
-        }
-        (Err(error), true) => {
-            eprintln!(
-                "SKIP: {name}: requires the anchored backend (backend is not Anchored); baseline failure: {}",
-                first_line(&error.to_string())
-            );
-            Ok(())
-        }
-        (Err(error), false) => Err(format!("{name}: {error}").into()),
-    }
-}
-
-fn first_line(text: &str) -> String {
-    text.lines()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(400)
-        .collect()
+/// Run a required scenario and preserve its name in any failure.
+pub fn case(name: &str, body: impl FnOnce() -> Result) -> Result {
+    body().map_err(|error| format!("{name}: {error}"))?;
+    eprintln!("PASS: {name}");
+    Ok(())
 }
 
 /// Inode (Unix) of an entry, not following a final symlink; 0 elsewhere
@@ -171,26 +102,25 @@ impl Drop for Swapped {
     }
 }
 
-/// Move `path` aside and replace it with a directory link to `target`.
-/// `Ok(None)` (after an explicit SKIP line) where links cannot be created
-/// without privileges.
-pub fn swap_for_link(path: &Path, target: &Path, context: &str) -> Result<Option<Swapped>> {
+/// Move the original aside and install a directory symlink or junction.
+pub fn swap_for_link(path: &Path, target: &Path) -> Result<Swapped> {
     let mut name = path.file_name().ok_or("no file name")?.to_os_string();
     name.push(".fsx-original");
     let original = path.with_file_name(name);
     fs::rename(path, &original)?;
-    match link_dir(target, path) {
-        Ok(()) => Ok(Some(Swapped {
-            path: path.to_path_buf(),
-            original,
-            restored: false,
-        })),
-        Err(error) => {
-            fs::rename(&original, path)?;
-            eprintln!("SKIP: {context}: cannot create a directory link here: {error}");
-            Ok(None)
-        }
+    if let Err(error) = link_dir(target, path) {
+        fs::rename(&original, path)?;
+        return Err(format!(
+            "cannot replace {} with a directory link: {error}",
+            path.display()
+        )
+        .into());
     }
+    Ok(Swapped {
+        path: path.to_path_buf(),
+        original,
+        restored: false,
+    })
 }
 
 #[cfg(unix)]

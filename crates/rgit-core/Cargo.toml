@@ -20,9 +20,7 @@ similar.workspace = true
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
-# Safe GetFileInformationByHandle for stable (volume serial, file index)
-# identity; already in the dependency tree through gix-fs.
-winapi-util = "=0.1.11"
+rgit-fs-win = { path = "../rgit-fs-win" }
 
 [dev-dependencies]
 tempfile.workspace = true
