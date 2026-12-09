@@ -123,7 +123,10 @@ impl Fixture {
         self.git(&["config", "gpg.format", "ssh"])?;
         self.git(&["config", "user.signingKey", "signing-key"])?;
         self.git(&["config", "gpg.ssh.allowedSignersFile", "allowed-signers"])?;
-        self.allowed(r#"namespaces="git",valid-after="20230101Z",valid-before="20240101Z""#)
+        // Use complete UTC timestamps for the OpenSSH versions in release CI.
+        self.allowed(
+            r#"namespaces="git",valid-after="20230101000000Z",valid-before="20240101000000Z""#,
+        )
     }
 
     fn allowed(&self, options: &str) -> Result {
@@ -276,8 +279,8 @@ fn ssh_signing_round_trips_with_git_across_object_and_reference_formats() -> Res
             for options in [
                 "namespaces=\"file\"",
                 "namespaces=\"*,!git\"",
-                "valid-before=\"20230101Z\"",
-                "valid-after=\"20240101Z\"",
+                "valid-before=\"20230101000000Z\"",
+                "valid-after=\"20240101000000Z\"",
                 "valid-after=\"20231114221320Z\",valid-before=\"20231114221320Z\"",
                 "cert-authority",
             ] {

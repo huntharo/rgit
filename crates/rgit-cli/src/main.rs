@@ -134,8 +134,29 @@ enum Command {
         left: OsString,
         right: OsString,
     },
+    /// Reuse recorded conflict resolutions.
+    Rerere(Box<RerereArgs>),
     /// List reachable commits and objects.
     RevList(Box<history_cli::RevList>),
+}
+
+#[derive(Args)]
+struct RerereArgs {
+    #[command(subcommand)]
+    action: Option<RerereCommand>,
+}
+
+#[derive(Subcommand)]
+enum RerereCommand {
+    Status,
+    Diff,
+    Remaining,
+    Clear,
+    Forget {
+        #[arg(required = true)]
+        paths: Vec<OsString>,
+    },
+    Gc,
 }
 
 #[derive(Subcommand)]
@@ -600,7 +621,8 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         Command::Status(_) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
             Repository::discover_history(&directory)?
         }
-        Command::Workflow(WorkflowCommand::Merge(_))
+        Command::Rerere(_)
+        | Command::Workflow(WorkflowCommand::Merge(_))
         | Command::Workflow(WorkflowCommand::CherryPick(_))
         | Command::Workflow(WorkflowCommand::Revert(_))
         | Command::Workflow(WorkflowCommand::Rebase(_))
@@ -648,6 +670,23 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         | Command::History(_)
         | Command::Daily(_)
         | Command::Signing(_) => unreachable!("handled before discovery"),
+        Command::Rerere(args) => {
+            use rgit_core::write::RerereAction;
+            let paths;
+            let action = match args.action {
+                None => RerereAction::Run,
+                Some(RerereCommand::Status) => RerereAction::Status,
+                Some(RerereCommand::Diff) => RerereAction::Diff,
+                Some(RerereCommand::Remaining) => RerereAction::Remaining,
+                Some(RerereCommand::Clear) => RerereAction::Clear,
+                Some(RerereCommand::Forget { paths: supplied }) => {
+                    paths = investigation::paths(&repo, &directory, &supplied)?;
+                    RerereAction::Forget(&paths)
+                }
+                Some(RerereCommand::Gc) => RerereAction::Gc,
+            };
+            out.write_all(&repo.rerere(action)?)?;
+        }
         Command::Workflow(WorkflowCommand::Merge(args)) => {
             let MergeArgs {
                 ff_only,

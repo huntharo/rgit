@@ -88,6 +88,10 @@ pub struct RevList {
     count: bool,
     #[arg(long)]
     objects: bool,
+    #[arg(long, conflicts_with = "no_use_bitmap_index")]
+    use_bitmap_index: bool,
+    #[arg(long)]
+    no_use_bitmap_index: bool,
     revisions: Vec<OsString>,
 }
 
@@ -364,6 +368,16 @@ pub(crate) fn rev_list(
     };
     let revisions = operands(&args.revisions)?;
     let limits = GraphLimits::default();
+    if args.count
+        && (args.objects || args.use_bitmap_index)
+        && !args.no_use_bitmap_index
+        && !args.left_right
+        && filters.is_none()
+        && let Some(count) = repo.bitmap_object_count(&revisions, &options)?
+    {
+        writeln!(out, "{count}")?;
+        return Ok(0);
+    }
     let result = if let Some(filters) = filters {
         repo.rev_list_filtered(&revisions, &options, limits, filters)?
     } else {

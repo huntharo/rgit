@@ -57,6 +57,7 @@ pub enum IndexEdit<'a> {
 pub struct UpdateIndexOptions {
     pub add: bool,
     pub remove: bool,
+    pub version: Option<u8>,
 }
 
 pub enum RefreshIssue {
@@ -185,7 +186,7 @@ impl Repository {
                 local.sync_object(row.id.oid())?;
             }
         }
-        let bytes = index_bytes(self, &next)?;
+        let bytes = index_bytes(self, state.version, &next)?;
         let checkout = if update_worktree {
             self.inspection_execution_policy()?;
             let wt = local.workdir()?;
@@ -293,7 +294,7 @@ impl Repository {
                 .iter()
                 .map(StoredEntry::kernel_entry)
                 .collect::<Vec<_>>();
-            let bytes = encode_index(self.object_hash(), &entries)?;
+            let bytes = encode_index(self.object_hash(), state.version, &entries)?;
             publish_update(&anchors.git, &snapshot, &bytes)?;
         }
         Ok(issues)
@@ -335,8 +336,14 @@ impl Repository {
         edits: &[IndexEdit<'_>],
         options: UpdateIndexOptions,
     ) -> Result<(), Error> {
-        if edits.is_empty() {
+        if edits.is_empty() && options.version.is_none() {
             return Ok(());
+        }
+        if options
+            .version
+            .is_some_and(|version| !matches!(version, 2..=4))
+        {
+            return Err(Error::UnsupportedCapability("index version"));
         }
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
@@ -479,7 +486,7 @@ impl Repository {
                 .filter(|row| row.stage == 0)
                 .map(|row| row.path.as_slice()),
         )?;
-        let bytes = index_bytes(self, &rows)?;
+        let bytes = index_bytes(self, options.version.unwrap_or(state.version), &rows)?;
         if !blobs.is_empty() {
             check_object_store(&anchors.common)?;
         }
@@ -555,32 +562,13 @@ pub(super) fn snapshot(
     repo: &Repository,
     git: &Anchor,
 ) -> Result<(IndexSnapshot, IndexState), Error> {
-    for key in [
-        "core.splitindex",
-        "core.sparsecheckout",
-        "index.sparse",
-        "feature.manyfiles",
-    ] {
+    for key in ["core.splitindex", "core.sparsecheckout", "index.sparse"] {
         if repo.config_bool(key)? == Some(true) {
-            return Err(Error::UnsupportedCapability(
-                "split, sparse or version 4 index",
-            ));
+            return Err(Error::UnsupportedCapability("split or sparse index"));
         }
     }
-    if repo
-        .config_value("index.version")
-        .is_some_and(|version| !matches!(version, b"2" | b"3"))
-    {
-        return Err(Error::UnsupportedCapability("index version"));
-    }
     let snapshot = IndexSnapshot::read(git)?;
-    if snapshot
-        .bytes()
-        .is_some_and(|bytes| bytes.starts_with(b"DIRC\0\0\0\x04"))
-    {
-        return Err(Error::UnsupportedCapability("version 4 index"));
-    }
-    let state = match snapshot.bytes() {
+    let mut state = match snapshot.bytes() {
         Some(bytes) => repo.decode_index(bytes, SystemTime::UNIX_EPOCH)?,
         None => IndexState {
             entries: Vec::new(),
@@ -589,6 +577,7 @@ pub(super) fn snapshot(
             modified: SystemTime::UNIX_EPOCH,
         },
     };
+    state.version = repo.index_write_version(snapshot.bytes())?;
     Ok((snapshot, state))
 }
 
@@ -743,13 +732,13 @@ fn read_rows(
     Ok(rows)
 }
 
-fn index_bytes(repo: &Repository, rows: &IndexRows) -> Result<Vec<u8>, Error> {
+fn index_bytes(repo: &Repository, version: u8, rows: &IndexRows) -> Result<Vec<u8>, Error> {
     validate_index_paths(rows.values())?;
     let entries = rows
         .values()
         .map(StoredEntry::kernel_entry)
         .collect::<Vec<_>>();
-    encode_index(repo.object_hash(), &entries)
+    encode_index(repo.object_hash(), version, &entries)
 }
 
 fn prepare<'a>(

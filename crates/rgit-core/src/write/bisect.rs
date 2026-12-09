@@ -790,7 +790,7 @@ impl Bisect<'_> {
                 head_lock.write_all(&plan.target.encode()?)?;
                 head_lock.sync_content()?;
             }
-            index_lock.write_all(&tree_index(local.hash(), &target)?)?;
+            index_lock.write_all(&tree_index(local, snapshot.bytes(), &target)?)?;
             index_lock.sync_content()?;
         }
         for lock in busy

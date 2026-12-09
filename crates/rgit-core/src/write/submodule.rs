@@ -1061,7 +1061,7 @@ fn project(
             return Err(changed(path));
         }
     }
-    let bytes = tree_index(local.hash(), &target)?;
+    let bytes = tree_index(&local, snapshot.bytes(), &target)?;
     local.sync_object(id.oid())?;
     let mut index = LockFile::acquire_at(git, b"index")?;
     snapshot.confirm(git)?;

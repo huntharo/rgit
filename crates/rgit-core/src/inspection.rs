@@ -96,40 +96,50 @@ impl Repository {
         data: &[u8],
         modified: SystemTime,
     ) -> Result<IndexState, Error> {
-        let hash = self.object_hash();
-        let (body, stored) = index::split_checksum(data, hash)?;
-        if stored.as_bytes().iter().any(|&byte| byte != 0) {
-            index::verify_checksum(stored, hash_bytes(hash, body)?.oid())?;
-        }
-        let (entries, version) = match index::decode(data, hash) {
-            Ok(decoded) => (
-                decoded.entries.into_iter().map(StoredEntry::from).collect(),
-                2,
-            ),
-            Err(KernelError::InvalidIndexHeader) if body.starts_with(b"DIRC\0\0\0\x04") => {
-                (decode_native_index(body, hash, 4)?, 4)
-            }
-            Err(
-                error @ (KernelError::InvalidPath
-                | KernelError::InvalidIndexEntry
-                | KernelError::UnsupportedIndexExtension),
-            ) if body.starts_with(b"DIRC\0\0\0") && matches!(body.get(7), Some(2 | 3)) => {
-                let entries = decode_native_index(body, hash, body[7])?;
-                if error != KernelError::InvalidPath {
-                    return Err(error.into());
-                }
-                (entries, body[7])
-            }
-            Err(error) => return Err(error.into()),
-        };
-        validate_index_paths(entries.iter())?;
-        Ok(IndexState {
-            entries,
-            hash,
-            version,
-            modified,
-        })
+        decode_index(data, self.object_hash(), modified)
     }
+}
+
+pub(crate) fn decode_index(
+    data: &[u8],
+    hash: HashKind,
+    modified: SystemTime,
+) -> Result<IndexState, Error> {
+    let (body, stored) = index::split_checksum(data, hash)?;
+    if stored.as_bytes().iter().any(|&byte| byte != 0) {
+        index::verify_checksum(stored, hash_bytes(hash, body)?.oid())?;
+    }
+    let (entries, version) = match index::decode(data, hash) {
+        Ok(decoded) => (
+            decoded.entries.into_iter().map(StoredEntry::from).collect(),
+            match decoded.version {
+                index::Version::V2 => 2,
+                index::Version::V3 => 3,
+            },
+        ),
+        Err(KernelError::InvalidIndexHeader) if body.starts_with(b"DIRC\0\0\0\x04") => {
+            (decode_native_index(body, hash, 4)?, 4)
+        }
+        Err(
+            error @ (KernelError::InvalidPath
+            | KernelError::InvalidIndexEntry
+            | KernelError::UnsupportedIndexExtension),
+        ) if body.starts_with(b"DIRC\0\0\0") && matches!(body.get(7), Some(2 | 3)) => {
+            let entries = decode_native_index(body, hash, body[7])?;
+            if error != KernelError::InvalidPath {
+                return Err(error.into());
+            }
+            (entries, body[7])
+        }
+        Err(error) => return Err(error.into()),
+    };
+    validate_index_paths(entries.iter())?;
+    Ok(IndexState {
+        entries,
+        hash,
+        version,
+        modified,
+    })
 }
 
 /// The local index snapshot carries only fields retained by the writer.
@@ -331,6 +341,12 @@ fn decode_native_index(
             _ => return Err(KernelError::UnsupportedIndexExtension.into()),
         }
     }
+    if entries
+        .iter()
+        .any(|entry| !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000))
+    {
+        return Err(KernelError::InvalidIndexEntry.into());
+    }
     index::validate_order(
         &entries
             .iter()
@@ -354,24 +370,43 @@ fn read_index_varint(input: &mut &[u8]) -> Result<usize, KernelError> {
     Ok(value)
 }
 
-#[cfg(unix)]
+fn write_index_varint(mut value: usize, bytes: &mut Vec<u8>) {
+    let mut encoded = [0; usize::BITS.div_ceil(7) as usize];
+    let mut position = encoded.len() - 1;
+    encoded[position] = (value & 127) as u8;
+    while value >= 128 {
+        value = (value >> 7) - 1;
+        position -= 1;
+        encoded[position] = (value & 127) as u8 | 128;
+    }
+    bytes.extend_from_slice(&encoded[position..]);
+}
+
 pub(crate) fn encode_native_index(
     entries: &[index::Entry<'_>],
-    version: index::Version,
+    version: u8,
+    hash: HashKind,
 ) -> Result<Vec<u8>, Error> {
     index::validate_order(entries)?;
     let mut bytes = b"DIRC".to_vec();
-    bytes.extend_from_slice(&[0, 0, 0, if version == index::Version::V2 { 2 } else { 3 }]);
+    bytes.extend_from_slice(&u32::from(version).to_be_bytes());
     let count = u32::try_from(entries.len()).map_err(|_| KernelError::Overflow)?;
     bytes.extend_from_slice(&count.to_be_bytes());
+    let mut previous: &[u8] = b"";
     for entry in entries {
         validate_path(entry.path)?;
+        let extended = entry.skip_worktree || entry.intent_to_add;
+        if !matches!(entry.stat[6], 0o100644 | 0o100755 | 0o120000 | 0o160000)
+            || (version == 2 && extended)
+            || entry.oid.kind() != hash
+        {
+            return Err(KernelError::InvalidIndexEntry.into());
+        }
         let start = bytes.len();
         for word in entry.stat {
             bytes.extend_from_slice(&word.to_be_bytes());
         }
         bytes.extend_from_slice(entry.oid.as_bytes());
-        let extended = entry.skip_worktree || entry.intent_to_add;
         let mut flags =
             entry.path.len().min(usize::from(NAME_LEN)) as u16 | u16::from(entry.stage) << 12;
         if entry.assume_valid {
@@ -386,8 +421,32 @@ pub(crate) fn encode_native_index(
                 | (u16::from(entry.intent_to_add) * INTENT_TO_ADD);
             bytes.extend_from_slice(&extra.to_be_bytes());
         }
-        bytes.extend_from_slice(entry.path);
-        bytes.resize(bytes.len() + 8 - (bytes.len() - start) % 8, 0);
+        if version == 4 {
+            let common = previous
+                .iter()
+                .zip(entry.path)
+                .take_while(|(a, b)| a == b)
+                .count();
+            write_index_varint(previous.len() - common, &mut bytes);
+            bytes.extend_from_slice(&entry.path[common..]);
+            bytes.push(0);
+            previous = entry.path;
+        } else {
+            bytes.extend_from_slice(entry.path);
+            bytes.resize(bytes.len() + 8 - (bytes.len() - start) % 8, 0);
+        }
+    }
+    if version == 4 && count != 0 {
+        let entries_end = u32::try_from(bytes.len()).map_err(|_| KernelError::Overflow)?;
+        let extension_header = b"IEOT\0\0\0\x0c";
+        bytes.extend_from_slice(extension_header);
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&12u32.to_be_bytes());
+        bytes.extend_from_slice(&count.to_be_bytes());
+        bytes.extend_from_slice(b"EOIE");
+        bytes.extend_from_slice(&((4 + hash.byte_len()) as u32).to_be_bytes());
+        bytes.extend_from_slice(&entries_end.to_be_bytes());
+        bytes.extend_from_slice(hash_bytes(hash, extension_header)?.as_slice());
     }
     Ok(bytes)
 }

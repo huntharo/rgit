@@ -247,6 +247,10 @@ impl Index {
         })
     }
 
+    pub(super) fn pack_hash(&self) -> Oid {
+        self.pack_hash
+    }
+
     pub(super) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
         self.raw[self.oids.clone()]
             .chunks_exact(self.kind.byte_len())

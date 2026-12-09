@@ -77,6 +77,7 @@ pub(crate) struct CommitNode {
 #[cfg(test)]
 thread_local! {
     pub(crate) static REACHABILITY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMMITS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) struct QueryWalk {
@@ -112,6 +113,8 @@ impl QueryWalk {
                         limit: self.limits.max_commits,
                     });
                 }
+                #[cfg(test)]
+                COMMITS_DECODED.with(|work| work.set(work.get() + 1));
                 let (actual, data) = self.objects.read(id)?;
                 if actual != ObjectKind::Commit {
                     return Err(Error::UnexpectedKind {
@@ -343,6 +346,69 @@ impl Repository {
         Ok(refs)
     }
 
+    /// Count complete reachability using a bitmap when every selected root
+    /// is represented. Other queries retain the ordinary revision walk.
+    pub fn bitmap_object_count(
+        &self,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+    ) -> Result<Option<usize>, Error> {
+        if !options.objects
+            || options.first_parent
+            || options.merges
+            || options.no_merges
+            || options.skip != 0
+            || options.max_count.is_some()
+            || options.cherry != PatchEquivalence::Ignore
+        {
+            return Ok(None);
+        }
+        let common = self.common_anchor()?;
+        let Some(bitmaps) = crate::store::bitmap::BitmapFiles::open(&common.sub(b"objects")?)?
+        else {
+            return Ok(None);
+        };
+        if !self
+            .history_boundaries(&common, GraphLimits::default())?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let mut positive = Vec::new();
+        let mut negative = Vec::new();
+        for revision in revisions {
+            let raw: &[u8] = revision.as_ref();
+            if raw.contains(&b':') {
+                return Ok(None);
+            }
+            if let Some(split) = raw.windows(2).position(|window| window == b"..") {
+                if raw.get(split + 2) == Some(&b'.') {
+                    return Ok(None);
+                }
+                let resolve = |name: &[u8]| {
+                    self.resolve(BStr::new(if name.is_empty() {
+                        b"HEAD".as_slice()
+                    } else {
+                        name
+                    }))
+                };
+                negative.push(resolve(&raw[..split])?.oid());
+                positive.push(resolve(&raw[split + 2..])?.oid());
+            } else if let Some(excluded) = raw.strip_prefix(b"^") {
+                negative.push(self.resolve(BStr::new(excluded))?.oid());
+            } else {
+                positive.push(self.resolve(revision)?.oid());
+            }
+        }
+        positive.extend(
+            self.history_refs(options)?
+                .into_iter()
+                .map(|(id, _)| id.oid()),
+        );
+        let database = self.inner.object_database()?;
+        Ok(bitmaps.count(&database, self.object_hash(), &positive, &negative)?)
+    }
+
     pub fn rev_list(
         &self,
         revisions: &[&BStr],
@@ -562,6 +628,34 @@ mod tests {
             .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         assert_eq!(ids.len(), count);
         Ok((repo, ids))
+    }
+
+    #[test]
+    fn bitmap_object_counts_do_not_decode_commits_at_each_scale()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for commits in [32, 64, 128] {
+            let root = tempfile::tempdir()?;
+            let (repo, _) = merge_chain(root.path(), commits)?;
+            repo.repack(crate::maintenance::RepackOptions {
+                all: true,
+                delete: true,
+                write_bitmap: true,
+                ..Default::default()
+            })?;
+            let options = RevListOptions {
+                all: true,
+                objects: true,
+                ..Default::default()
+            };
+            COMMITS_DECODED.with(|work| work.set(0));
+            let expected = repo.rev_list(&[], &options, GraphLimits::default())?;
+            let count = expected.commits.len() + expected.objects.len();
+            assert_eq!(COMMITS_DECODED.with(std::cell::Cell::get), commits);
+            COMMITS_DECODED.with(|work| work.set(0));
+            assert_eq!(repo.bitmap_object_count(&[], &options)?, Some(count));
+            assert_eq!(COMMITS_DECODED.with(std::cell::Cell::get), 0);
+        }
+        Ok(())
     }
 
     #[test]

@@ -6,8 +6,11 @@ use std::{
 
 use rgit_kernel::commit_graph::{append_chunks, fanout, hash_version};
 
+use crate::fsx::Anchor;
+
 use super::{
     Error, HashKind, Oid,
+    bitmap::Layout,
     odb::PackInventory,
     pack::{
         LARGE, PACK_HEADER, find_oid, object_count, oids_with_prefix, validate_oids, verify_index,
@@ -15,16 +18,17 @@ use super::{
     },
 };
 
-pub(super) struct Midx {
+pub(crate) struct Midx {
     raw: Vec<u8>,
     fanout: Range<usize>,
     oids: Range<usize>,
     locations: Vec<(usize, u64)>,
+    reverse: Option<Range<usize>>,
     pub(super) names: Vec<Vec<u8>>,
 }
 
 impl Midx {
-    pub(super) fn parse(kind: HashKind, raw: Vec<u8>, pack_limit: usize) -> Result<Self, Error> {
+    pub(crate) fn parse(kind: HashKind, raw: Vec<u8>, pack_limit: usize) -> Result<Self, Error> {
         let body = verify_index(kind, &raw)?;
         let &[
             b'M',
@@ -128,13 +132,68 @@ impl Midx {
         if used_large.contains(&false) {
             return Err(Error::Malformed("unused multi-pack-index large offset"));
         }
+        let reverse = chunks.get(&u32::from_be_bytes(*b"RIDX")).cloned();
         Ok(Self {
             raw,
             fanout,
             oids,
             locations,
+            reverse,
             names,
         })
+    }
+
+    pub(crate) fn bitmap_layout(
+        &self,
+        hash: HashKind,
+        pack: &Anchor,
+        checksum: Oid,
+    ) -> Result<Option<Layout>, Error> {
+        let external;
+        let reverse = if let Some(range) = &self.reverse {
+            &self.raw[range.clone()]
+        } else {
+            let name = format!("multi-pack-index-{}.rev", crate::ObjectId::from(checksum));
+            let Some(raw) = super::read_optional(pack, name.as_bytes(), 32 * 1024 * 1024)? else {
+                return Ok(None);
+            };
+            external = raw;
+            let data = verify_index(hash, &external)?;
+            let (header, body) = data
+                .split_at_checked(12)
+                .ok_or(Error::Malformed("MIDX reverse index"))?;
+            let end = body
+                .len()
+                .checked_sub(hash.byte_len())
+                .ok_or(Error::Malformed("MIDX reverse index"))?;
+            if &header[..8] != b"RIDX\0\0\0\x01"
+                || word(header, 8)? != u32::from(hash_version(hash))
+                || &body[end..] != checksum.as_bytes()
+            {
+                return Err(Error::Malformed("MIDX reverse index"));
+            }
+            &body[..end]
+        };
+        if reverse.len() != self.locations.len() * 4 {
+            return Err(Error::Malformed("MIDX reverse index length"));
+        }
+        let mut seen = vec![false; self.locations.len()];
+        let mut order = Vec::with_capacity(seen.len());
+        for entry in reverse.chunks_exact(4) {
+            let row = word(entry, 0)? as usize;
+            let slot = seen
+                .get_mut(row)
+                .ok_or(Error::Malformed("MIDX reverse index position"))?;
+            if std::mem::replace(slot, true) {
+                return Err(Error::Malformed("duplicate MIDX reverse index position"));
+            }
+            order.push(row);
+        }
+        let ids = self.raw[self.oids.clone()]
+            .chunks_exact(hash.byte_len())
+            .map(|id| Oid::from_bytes(hash, id))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Layout::midx(ids, order)))
     }
 
     pub(super) fn with_prefix<'a>(
@@ -193,21 +252,38 @@ fn parse_names(
 }
 
 pub(crate) fn encode(hash: HashKind, packs: &PackInventory) -> Result<Vec<u8>, Error> {
-    encode_version(hash, packs, 1)
+    encode_version(hash, packs, 1, None)
 }
 
 pub(crate) fn encode_v2(hash: HashKind, packs: &PackInventory) -> Result<Vec<u8>, Error> {
-    encode_version(hash, packs, 2)
+    encode_version(hash, packs, 2, None)
 }
 
-fn encode_version(hash: HashKind, packs: &PackInventory, version: u8) -> Result<Vec<u8>, Error> {
+pub(crate) fn encode_bitmapped(
+    hash: HashKind,
+    packs: &PackInventory,
+    preferred: &[u8],
+) -> Result<Vec<u8>, Error> {
+    encode_version(hash, packs, 1, Some(preferred))
+}
+
+fn encode_version(
+    hash: HashKind,
+    packs: &PackInventory,
+    version: u8,
+    preferred: Option<&[u8]>,
+) -> Result<Vec<u8>, Error> {
     let mut locations = BTreeMap::new();
     let mut names = Vec::new();
     for ((name, rows), slot) in packs.iter().zip(0u32..) {
         names.extend_from_slice(name);
         names.push(0);
         for (&oid, &offset) in rows {
-            locations.entry(oid).or_insert((slot, offset));
+            if preferred == Some(name.as_slice()) {
+                locations.insert(oid, (slot, offset));
+            } else {
+                locations.entry(oid).or_insert((slot, offset));
+            }
         }
     }
     names.resize(names.len().next_multiple_of(4), 0);
@@ -240,6 +316,31 @@ fn encode_version(hash: HashKind, packs: &PackInventory, version: u8) -> Result<
     ];
     if use_large {
         chunks.push((*b"LOFF", large.as_slice()));
+    }
+    let mut reverse = Vec::new();
+    let mut bitmapped = Vec::new();
+    if let Some(preferred) = preferred {
+        let preferred = packs
+            .keys()
+            .position(|name| name == preferred)
+            .ok_or(Error::Malformed("preferred bitmap pack"))? as u32;
+        let mut order: Vec<_> = locations.values().copied().enumerate().collect();
+        order.sort_unstable_by_key(|&(_, (slot, offset))| (slot != preferred, slot, offset));
+        let mut ranges = vec![(0u32, 0u32); packs.len()];
+        for (position, (row, (slot, _))) in order.into_iter().enumerate() {
+            reverse.extend_from_slice(&(row as u32).to_be_bytes());
+            let (start, count) = &mut ranges[slot as usize];
+            if *count == 0 {
+                *start = position as u32;
+            }
+            *count += 1;
+        }
+        for (start, count) in ranges {
+            bitmapped.extend_from_slice(&start.to_be_bytes());
+            bitmapped.extend_from_slice(&count.to_be_bytes());
+        }
+        chunks.push((*b"RIDX", reverse.as_slice()));
+        chunks.push((*b"BTMP", bitmapped.as_slice()));
     }
     let mut out = vec![
         b'M',
