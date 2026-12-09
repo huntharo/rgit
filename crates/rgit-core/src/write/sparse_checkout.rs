@@ -22,6 +22,7 @@ const LIMIT: usize = 8 * 1024 * 1024;
 const INDEX_LIMIT: usize = 128 * 1024 * 1024;
 const ROOT_RULES: &[u8] = b"/*\n!/*/\n";
 
+#[derive(Clone, Copy)]
 pub enum SparseAction<'a> {
     Init(Option<bool>),
     Set(Option<bool>, &'a [Vec<u8>]),
@@ -176,6 +177,22 @@ impl Repository {
         } else {
             Vec::new()
         };
+        if projection.cone
+            && let SparseAction::Set(_, names) | SparseAction::Add(names) = action
+        {
+            for name in names {
+                let position =
+                    entries.partition_point(|entry| entry.path.as_slice() < name.as_slice());
+                if entries
+                    .get(position)
+                    .is_some_and(|entry| &entry.path == name)
+                {
+                    return Err(Error::UnsupportedCapability(
+                        "cone selection names an indexed file",
+                    ));
+                }
+            }
+        }
         validate_names(&repo, entries.iter().map(|entry| entry.path.as_slice()))?;
         let db = repo.store.object_database()?;
         let mut source = BTreeMap::new();
@@ -410,11 +427,7 @@ fn plan_projection(
         }
         SparseAction::Init(mode) => {
             let mode = mode.unwrap_or(cone);
-            let bytes = if enabled && mode == cone {
-                old
-            } else {
-                ROOT_RULES
-            };
+            let bytes = if enabled { old } else { ROOT_RULES };
             (true, mode, bytes.to_vec())
         }
         SparseAction::Set(mode, items) => {
@@ -629,7 +642,7 @@ mod tests {
 
     #[test]
     fn cone_projection_work_is_bounded_by_path_depth() -> Result<(), Error> {
-        for count in [32, 64, 128] {
+        for count in [10, 100, 1000] {
             let selections: Vec<_> = (0..count)
                 .map(|i| format!("project{i}/src").into_bytes())
                 .collect();
@@ -656,6 +669,10 @@ mod tests {
                 }
             }
             assert_eq!(count * 12 - budget, count * 11);
+            eprintln!(
+                "{count} cone selections used {} membership probes",
+                count * 11
+            );
         }
         Ok(())
     }

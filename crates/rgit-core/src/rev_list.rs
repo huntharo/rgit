@@ -322,8 +322,8 @@ impl Repository {
                 } else {
                     right
                 }))?;
-                add(right, b"", Side::Right, false)?;
                 add(left, b"", Side::Left, !symmetric)?;
+                add(right, b"", Side::Right, false)?;
             } else if let Some(exclude) = raw.strip_prefix(b"^") {
                 add(
                     self.resolve(BStr::new(exclude))?,
@@ -404,47 +404,88 @@ impl Repository {
 }
 
 #[cfg(test)]
+pub(crate) use tests::merge_chain;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::write::{CommitRequest, InitOptions, Signature};
+    use crate::write::InitOptions;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    pub(crate) fn merge_chain(
+        root: &Path,
+        count: usize,
+    ) -> Result<(Repository, Vec<ObjectId>), Box<dyn std::error::Error>> {
+        let repo = crate::write::init(root, &InitOptions::default())?;
+        let mut input = tempfile::tempfile()?;
+        for i in 1..=count {
+            let time = 1_000_000_000 + i;
+            write!(
+                input,
+                "commit refs/heads/main\nmark :{i}\ncommitter Test <test@example.invalid> {time} +0000\ndata 2\nx\n",
+            )?;
+            if i > 1 {
+                writeln!(input, "from :{}", i - 1)?;
+            }
+            if i > 2 {
+                writeln!(input, "merge :{}", i - 2)?;
+            }
+            writeln!(input)?;
+        }
+        use std::io::Seek;
+        input.rewind()?;
+        let result = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+            .env("GIT_CONFIG_COUNT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .args(["fast-import", "--quiet", "--export-marks=marks"])
+            .stdin(Stdio::from(input))
+            .output()?;
+        assert!(result.status.success(), "{result:?}");
+        let ids = std::fs::read_to_string(root.join("marks"))?
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let (mark, oid) = line.split_once(' ').ok_or("invalid fast-import marks")?;
+                assert_eq!(mark, format!(":{}", i + 1));
+                Ok(ObjectId::from_hex(oid.as_bytes())?)
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+        assert_eq!(ids.len(), count);
+        Ok((repo, ids))
+    }
 
     #[test]
     fn revision_walk_decodes_each_commit_once_for_shared_ancestry()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let repo = crate::write::init(root.path(), &InitOptions::default())?;
-        let tree = repo.mktree(b"", false, false)?;
-        let signature = Signature {
-            name: b"Test".to_vec(),
-            email: b"test@example.invalid".to_vec(),
-            seconds: 1_000_000_000,
-            offset_minutes: 0,
-        };
-        let mut parents = Vec::new();
-        for i in 1..=128 {
-            let id = repo.commit_tree(
-                tree,
-                &parents,
-                &CommitRequest {
-                    message: format!("{i}\n").into_bytes(),
-                    author: signature.clone(),
-                    committer: signature.clone(),
-                    allow_empty: false,
-                },
-            )?;
-            parents.insert(0, id);
-            parents.truncate(2);
-            if matches!(i, 32 | 64 | 128) {
-                let limits = GraphLimits {
-                    max_commits: i,
-                    max_parent_links: 2 * i,
-                };
-                let mut walk = QueryWalk::new(&repo, limits)?;
-                assert_eq!(walk.reachable(parents.iter().copied())?.len(), i);
-                assert_eq!(walk.ordered(id)?.len(), i);
-                assert_eq!(walk.nodes.len(), i);
-                assert_eq!(walk.edges, 2 * i - 3);
-            }
+        let (repo, ids) = merge_chain(root.path(), 1000)?;
+        for size in [10, 100, 1000] {
+            let limits = GraphLimits {
+                max_commits: size,
+                max_parent_links: 2 * size,
+            };
+            let mut walk = QueryWalk::new(&repo, limits)?;
+            assert_eq!(
+                walk.reachable(ids[size - 2..size].iter().copied())?.len(),
+                size
+            );
+            assert_eq!(walk.ordered(ids[size - 1])?.len(), size);
+            assert_eq!(walk.nodes.len(), size);
+            assert_eq!(walk.edges, 2 * size - 3);
+            eprintln!(
+                "{size} commits used {} decodes and {} parent links",
+                walk.nodes.len(),
+                walk.edges
+            );
         }
         Ok(())
     }

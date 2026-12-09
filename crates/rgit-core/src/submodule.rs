@@ -1,5 +1,5 @@
 //! Inspect gitlinks in the index without running helpers or opening a remote.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::describe::DescribeOptions;
@@ -98,10 +98,14 @@ impl Repository {
                 });
                 continue;
             }
-            if !modules.contains(&entry.path) {
-                return Err(store_corrupt("No .gitmodules mapping for gitlink"));
-            }
-            let child = open_child(&wt, &common, &entry.path)?;
+            let name = modules
+                .get(&entry.path)
+                .ok_or_else(|| store_corrupt("No .gitmodules mapping for gitlink"))?;
+            let child = if self.submodule_active(name, &entry.path)? {
+                open_child(&wt, &common, &entry.path)?
+            } else {
+                None
+            };
             let head = child
                 .as_ref()
                 .map(|repo| repo.inner.head_id())
@@ -145,6 +149,58 @@ impl Repository {
         Ok(())
     }
 
+    fn submodule_active(&self, name: &[u8], path: &[u8]) -> Result<bool, Error> {
+        let configs = self
+            .inner
+            .worktree_config()
+            .into_iter()
+            .chain(std::iter::once(self.inner.config()));
+        if let Some(entry) = configs
+            .clone()
+            .find_map(|config| config.get(b"submodule", Some(name), b"active"))
+        {
+            let Some(value) = entry.value.as_deref() else {
+                return Ok(true);
+            };
+            return match value.to_ascii_lowercase().as_slice() {
+                b"true" | b"yes" | b"on" => Ok(true),
+                b"" | b"false" | b"no" | b"off" => Ok(false),
+                _ => std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .map(|value| value != 0)
+                    .ok_or_else(|| store_corrupt("Invalid submodule active Boolean")),
+            };
+        }
+        let mut selected = None;
+        for entry in configs.clone().flat_map(Config::entries).filter(|entry| {
+            entry.section.as_ref() == b"submodule"
+                && entry.subsection.is_none()
+                && entry.name == b"active"
+        }) {
+            let pattern = entry.value.as_deref().unwrap_or_default();
+            let pattern = pattern.strip_suffix(b"/").unwrap_or(pattern);
+            if !matches!(pattern, b"" | b".")
+                && (pattern.starts_with(b":")
+                    || pattern.iter().any(|byte| b"*?[]\\".contains(byte))
+                    || rgit_kernel::path::validate_path(pattern).is_err())
+            {
+                return Err(Error::UnsupportedCapability("submodule.active pathspec"));
+            }
+            let matches = matches!(pattern, b"" | b".")
+                || path == pattern
+                || path
+                    .strip_prefix(pattern)
+                    .is_some_and(|rest| rest.starts_with(b"/"));
+            selected = Some(selected.unwrap_or(false) || matches);
+        }
+        Ok(selected.unwrap_or_else(|| {
+            configs
+                .clone()
+                .any(|config| config.get(b"submodule", Some(name), b"url").is_some())
+        }))
+    }
+
     fn submodule_description(&self, id: ObjectId) -> Result<Vec<u8>, Error> {
         let hex = id.to_string();
         let opts = DescribeOptions {
@@ -176,7 +232,7 @@ impl Repository {
     }
 }
 
-fn module_paths(bytes: Vec<u8>) -> Result<BTreeSet<Vec<u8>>, Error> {
+fn module_paths(bytes: Vec<u8>) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
     let config = Config::parse(bytes)?;
     let mut paths = BTreeMap::new();
     for entry in config.entries() {
@@ -204,9 +260,9 @@ fn module_paths(bytes: Vec<u8>) -> Result<BTreeSet<Vec<u8>>, Error> {
             _ => {}
         }
     }
-    let mut unique = BTreeSet::new();
-    for path in paths.into_values() {
-        if !unique.insert(path.to_vec()) {
+    let mut unique = BTreeMap::new();
+    for (name, path) in paths {
+        if unique.insert(path.to_vec(), name.to_vec()).is_some() {
             return Err(store_corrupt("Duplicate submodule path"));
         }
     }
