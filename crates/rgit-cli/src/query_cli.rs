@@ -17,6 +17,25 @@ use crate::{
     write_entry_path, write_path,
 };
 
+#[derive(Subcommand)]
+pub(crate) enum MetadataCommand {
+    /// Resolve revisions and report repository paths and formats.
+    RevParse(Box<OrderedArgs>),
+    /// Describe a commit using the nearest reachable tag.
+    Describe(Box<Describe>),
+    /// Read, set or delete a symbolic reference.
+    SymbolicRef(Box<SymbolicRef>),
+    /// Diagnose ignore rules for paths.
+    CheckIgnore(Box<CheckIgnore>),
+    /// Diagnose attributes for paths.
+    CheckAttr(Box<OrderedArgs>),
+    /// Inspect indexed submodules.
+    Submodule {
+        #[command(subcommand)]
+        action: Submodule,
+    },
+}
+
 #[derive(Args)]
 pub struct Describe {
     #[arg(long)]
@@ -116,7 +135,7 @@ pub enum Submodule {
 pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
     let discover = || Repository::discover_queries(directory);
     let code = match command {
-        Command::Describe(args) => {
+        Command::Metadata(MetadataCommand::Describe(args)) => {
             let repo = discover()?;
             let opts = DescribeOptions {
                 tags: args.tags,
@@ -139,13 +158,21 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             0
         }
         Command::RevList(args) => rev_list(&discover()?, out, args)?,
-        Command::RevParse(args) => rev_parse(&discover()?, directory, out, &args.args)?,
-        Command::SymbolicRef(args) => symbolic_ref(&discover()?, out, args)?,
-        Command::CheckIgnore(args) => check_ignore(&discover()?, directory, out, args)?,
-        Command::CheckAttr(args) => check_attr(&discover()?, directory, out, &args.args)?,
-        Command::Submodule {
+        Command::Metadata(MetadataCommand::RevParse(args)) => {
+            rev_parse(&discover()?, directory, out, &args.args)?
+        }
+        Command::Metadata(MetadataCommand::SymbolicRef(args)) => {
+            symbolic_ref(&discover()?, out, args)?
+        }
+        Command::Metadata(MetadataCommand::CheckIgnore(args)) => {
+            check_ignore(&discover()?, directory, out, args)?
+        }
+        Command::Metadata(MetadataCommand::CheckAttr(args)) => {
+            check_attr(&discover()?, directory, out, &args.args)?
+        }
+        Command::Metadata(MetadataCommand::Submodule {
             action: Submodule::Status { recursive },
-        } => {
+        }) => {
             let repo = discover()?;
             for row in repo.submodule_status(*recursive)? {
                 let state = match row.state {
