@@ -164,6 +164,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ewah_checks_literal_extent_and_final_run_word_position() -> Result<(), Error> {
+        // Two RLWs. The first emits one zero-run word and then a literal.
+        // The second emits a literal with only two addressable bits.
+        let mut wire = Vec::new();
+        wire.extend(130u32.to_be_bytes());
+        wire.extend(4u32.to_be_bytes());
+        for word in [(1u64 << 33) | 2, (1 << 63) | 1, 1 << 33, 3] {
+            wire.extend(word.to_be_bytes());
+        }
+        wire.extend(2u32.to_be_bytes());
+        let mut input = wire.as_slice();
+        let mut bits = Bits::new(130);
+        Ewah::parse(&mut input, 130)?.xor_into(130, &mut bits)?;
+        assert!(input.is_empty());
+        let set: Vec<_> = (0..130).filter(|&i| bits.has(i)).collect();
+        assert_eq!(set, [64, 127, 128, 129]);
+
+        for end in 0..wire.len() {
+            assert!(Ewah::parse(&mut &wire[..end], 130).is_err(), "length {end}");
+        }
+        for tail in [0u32, 1, 3, 4, u32::MAX] {
+            let mut changed = wire.clone();
+            changed[40..].copy_from_slice(&tail.to_be_bytes());
+            assert!(
+                Ewah::parse(&mut changed.as_slice(), 130).is_err(),
+                "RLW {tail}"
+            );
+        }
+        assert!(Ewah::parse(&mut wire.as_slice(), 129).is_err());
+        for padding in 2..64 {
+            let mut changed = wire.clone();
+            changed[32..40].copy_from_slice(&(3u64 | 1 << padding).to_be_bytes());
+            assert!(
+                Ewah::parse(&mut changed.as_slice(), 130).is_err(),
+                "padding {padding}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bitmap_operations_match_a_seeded_boolean_oracle() -> Result<(), Error> {
         let mut seed = 407u64;
         let mut random = || {

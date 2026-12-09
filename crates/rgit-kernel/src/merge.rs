@@ -120,6 +120,18 @@ pub fn merge_blob(
     ours_label: &[u8],
     theirs_label: &[u8],
 ) -> Result<BlobPlan, MergeError> {
+    merge_blob_with_marker_width(base, ours, theirs, ours_label, theirs_label, 7)
+}
+
+pub fn merge_blob_with_marker_width(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    ours_label: &[u8],
+    theirs_label: &[u8],
+    marker_width: usize,
+) -> Result<BlobPlan, MergeError> {
+    let marker_width = marker_width.clamp(1, 1024);
     if ours == theirs || theirs == base {
         return Ok(BlobPlan::Clean(ours.to_vec()));
     }
@@ -178,11 +190,11 @@ pub fn merge_blob(
                     let prefix = common_prefix(&left, &right);
                     let suffix = common_suffix(&left[prefix..], &right[prefix..]);
                     append(&mut output, &left[..prefix]);
-                    marker(&mut output, b"<<<<<<<", ours_label);
+                    marker(&mut output, b'<', marker_width, ours_label);
                     append(&mut output, &left[prefix..left.len() - suffix]);
-                    marker(&mut output, b"=======", b"");
+                    marker(&mut output, b'=', marker_width, b"");
                     append(&mut output, &right[prefix..right.len() - suffix]);
-                    marker(&mut output, b">>>>>>>", theirs_label);
+                    marker(&mut output, b'>', marker_width, theirs_label);
                     append(&mut output, &left[left.len() - suffix..]);
                 }
                 position = end;
@@ -334,11 +346,11 @@ fn append(output: &mut Vec<u8>, lines: &[&[u8]]) {
     }
 }
 
-fn marker(output: &mut Vec<u8>, marker: &[u8], label: &[u8]) {
+fn marker(output: &mut Vec<u8>, marker: u8, width: usize, label: &[u8]) {
     if !output.is_empty() && !output.ends_with(b"\n") {
         output.push(b'\n');
     }
-    output.extend_from_slice(marker);
+    output.resize(output.len() + width, marker);
     if !label.is_empty() {
         output.push(b' ');
         output.extend_from_slice(label);

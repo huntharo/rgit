@@ -676,3 +676,43 @@ fn standalone_indexing_and_garbage_counts_match_c_git() -> Result {
     assert_eq!(actual.stdout, expected.stdout);
     Ok(())
 }
+
+#[test]
+fn rebase_onto_omits_patches_already_applied_upstream() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let oracle = tempfile::tempdir()?;
+            let trial = tempfile::tempdir()?;
+            let expected = dunce::canonicalize(oracle.path())?;
+            let actual = dunce::canonicalize(trial.path())?;
+            if !init(&expected, hash, backend)? {
+                continue;
+            }
+            assert!(init(&actual, hash, backend)?);
+            for root in [&expected, &actual] {
+                commit(root, "base", b"base\n", "base")?;
+                git(root, &["switch", "-qc", "upstream"])?;
+                commit(root, "shared", b"same patch\n", "upstream patch")?;
+                git(root, &["switch", "-qc", "topic", "main"])?;
+                commit(root, "shared", b"same patch\n", "topic copy of patch")?;
+                commit(root, "topic", b"topic only\n", "topic only")?;
+                git(root, &["switch", "-qc", "destination", "main"])?;
+                commit(root, "destination", b"destination\n", "destination")?;
+            }
+            let args = ["rebase", "--onto", "destination", "upstream", "topic"];
+            git(&expected, &args)?;
+            ok(&mut native(&actual), &args)?;
+            let snapshot = |root: &Path| {
+                git(root, &["log", "--format=%s", "destination..topic"]).map(|out| out.stdout)
+            };
+            assert_eq!(snapshot(&expected)?, b"topic only\n");
+            assert_eq!(snapshot(&actual)?, snapshot(&expected)?, "{hash}/{backend}");
+            assert_eq!(
+                rev(&actual, "topic^{tree}")?,
+                rev(&expected, "topic^{tree}")?
+            );
+            git(&actual, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}

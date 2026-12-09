@@ -292,13 +292,9 @@ impl Repository {
                     new: new.as_ref(),
                     rename: change.rename.as_ref(),
                 };
-                let result = report_pair(&mut report, &pair, display, change.code, request)?;
-                // Name and raw output report original pairs for -w and
-                // -b. Blank-line suppression drops the pair entirely.
-                if !result.visible && request.content.ignore_blank_lines {
-                    continue;
-                }
-                stat = result.stat;
+                // Path and raw rows describe the original pair. Content options
+                // affect patches, statistics, checks and the difference bit.
+                stat = report_pair(&mut report, &pair, display, change.code, request)?;
             } else {
                 report.different = true;
             }
@@ -335,18 +331,13 @@ pub(crate) struct DiffPair<'a> {
     pub(crate) rename: Option<&'a Rename>,
 }
 
-pub(crate) struct PairResult {
-    pub(crate) visible: bool,
-    pub(crate) stat: Option<crate::log_show::FileStat>,
-}
-
 pub(crate) fn report_pair(
     report: &mut DiffReport,
     pair: &DiffPair<'_>,
     display: Vec<u8>,
     status: u8,
     request: &DiffRequest<'_>,
-) -> Result<PairResult, Error> {
+) -> Result<Option<crate::log_show::FileStat>, Error> {
     let old = pair.old.map_or(&[][..], |version| version.data.as_slice());
     let new = pair.new.map_or(&[][..], |version| version.data.as_slice());
     let binary = is_binary(old, new);
@@ -417,7 +408,7 @@ pub(crate) fn report_pair(
             });
         }
     }
-    Ok(PairResult { visible, stat })
+    Ok(stat)
 }
 
 pub(crate) fn detect_renames(

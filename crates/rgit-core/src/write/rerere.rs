@@ -43,6 +43,12 @@ struct Record {
     variant: usize,
 }
 
+struct Forget {
+    record: Record,
+    post: Option<Meta>,
+    preimage: Option<Vec<u8>>,
+}
+
 type Records = BTreeMap<Vec<u8>, Record>;
 type Conflicts<'a> = BTreeMap<&'a [u8], [Option<&'a StoredEntry>; 3]>;
 
@@ -447,10 +453,11 @@ impl Repository {
         }
         let cache = local.common.sub(CACHE)?;
         let _cache_guard = LockFile::acquire_at(&local.common, b"rr-cache")?;
+        let mut forget = Vec::new();
         match action {
             RerereAction::Run => self.rerere_update(&local, &cache, &mut records)?,
             RerereAction::Forget(paths) => {
-                self.rerere_forget(&local, &cache, &mut records, paths)?
+                forget = self.rerere_forget(&local, &cache, &mut records, paths)?;
             }
             RerereAction::Clear => {
                 for record in records.values() {
@@ -486,6 +493,20 @@ impl Repository {
             track_lock.sync_content()?;
             failpoint("rerere.before-tracking")?;
             track_lock.publish_synced()?;
+        }
+        // The tracking row makes a retry find the variant even after its
+        // postimage is gone. Before the row exists, keep the old pair usable.
+        for edit in forget {
+            let dir = directory(&cache, edit.record.id, false)?
+                .ok_or(WorkflowError::Malformed("missing rerere directory"))?;
+            if let Some(meta) = edit.post {
+                remove(&dir, &name(b"postimage", edit.record.variant), meta)?;
+            }
+            if let Some(image) = edit.preimage {
+                let path = name(b"preimage", edit.record.variant);
+                let old = read(&dir, &path, LIMIT)?;
+                publish(&dir, &path, old.as_deref(), &image)?;
+            }
         }
         Ok(Vec::new())
     }
@@ -530,7 +551,7 @@ impl Repository {
                     }
                     let dir = directory(cache, id, true)?
                         .ok_or(Error::Injected("rerere cache directory"))?;
-                    if let Some(resolution) = replay(&dir, &normalized)? {
+                    if let Some((_, resolution)) = replay(&dir, &normalized)? {
                         failpoint("rerere.before-worktree")?;
                         let oid = hash_object(local.hash(), ObjectKind::Blob, &resolution)?.oid();
                         super::switch::replace_regular(wt, &path, meta, &data, (resolution, oid))?;
@@ -578,10 +599,13 @@ impl Repository {
         cache: &Anchor,
         records: &mut Records,
         paths: &[Vec<u8>],
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Forget>, Error> {
         let index = self.read_index_anchored(&local.git)?;
         let db = local.store.object_database()?;
         let mut attributes = self.metadata_query(true)?;
+        let mut forget = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut staged_bytes = 0usize;
         for (path, stages) in conflict_paths(&index.entries) {
             if !paths.iter().any(|spec| {
                 spec == b"."
@@ -606,12 +630,13 @@ impl Repository {
                 let (Some(ours), Some(theirs)) = (ours?, theirs?) else {
                     continue;
                 };
-                match merge::merge_blob(
+                match merge::merge_blob_with_marker_width(
                     &base?.unwrap_or_default(),
                     &ours,
                     &theirs,
                     b"HEAD",
                     b"other",
+                    width,
                 )
                 .map_err(|_| WorkflowError::Limit("rerere conflict reconstruction"))?
                 {
@@ -622,21 +647,38 @@ impl Repository {
             let Conflict::Text(id, normalized) = normalize(local.hash(), &input, width)? else {
                 continue;
             };
-            if let Some(dir) = directory(cache, id, false)? {
-                for variant in variants(&dir)? {
-                    let stored = images(&dir, variant)?;
-                    if stored.pre.as_deref() == Some(&normalized) && stored.post.is_some() {
-                        let post = name(b"postimage", variant);
-                        if let Some(meta) = dir.lstat(&post)? {
-                            remove(&dir, &post, meta)?;
-                            records.insert(path.to_vec(), Record { id, variant });
-                        }
-                        break;
+            let Some(dir) = directory(cache, id, false)? else {
+                continue;
+            };
+            let variant = match replay(&dir, &normalized)? {
+                Some((variant, _)) => variant,
+                None => match records.get(path).filter(|record| record.id == id) {
+                    Some(record) if dir.lstat(&name(b"postimage", record.variant))?.is_none() => {
+                        record.variant
                     }
-                }
+                    Some(_) => continue,
+                    None => continue,
+                },
+            };
+            let pre = read(&dir, &name(b"preimage", variant), LIMIT)?;
+            let post = dir.lstat(&name(b"postimage", variant))?;
+            let record = Record { id, variant };
+            records.insert(path.to_vec(), record);
+            if !seen.insert((id, variant)) {
+                continue;
             }
+            let preimage = (pre.as_deref() != Some(normalized.as_slice())).then_some(normalized);
+            staged_bytes = staged_bytes.saturating_add(preimage.as_ref().map_or(0, Vec::len));
+            if staged_bytes > LIMIT {
+                return Err(WorkflowError::Limit("rerere forget preimages").into());
+            }
+            forget.push(Forget {
+                record,
+                post,
+                preimage,
+            });
         }
-        Ok(())
+        Ok(forget)
     }
 
     fn rerere_gc(&self, cache: &Anchor, records: &Records) -> Result<(), Error> {
@@ -706,7 +748,7 @@ fn paths_output<'a>(paths: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
         .collect()
 }
 
-fn replay(dir: &Anchor, current: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+fn replay(dir: &Anchor, current: &[u8]) -> Result<Option<(usize, Vec<u8>)>, Error> {
     for variant in variants(dir)? {
         let Images {
             pre: Some(pre),
@@ -718,7 +760,7 @@ fn replay(dir: &Anchor, current: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         if let BlobPlan::Clean(data) = merge::merge_blob(&pre, current, &post, b"", b"")
             .map_err(|_| WorkflowError::Limit("rerere resolution merge"))?
         {
-            return Ok(Some(data));
+            return Ok(Some((variant, data)));
         }
     }
     Ok(None)

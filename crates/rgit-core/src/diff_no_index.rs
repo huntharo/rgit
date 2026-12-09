@@ -99,10 +99,7 @@ pub fn diff_no_index(
             rename: display_rename.as_ref(),
         };
         let display = rename_stat_path(&from, &to);
-        let result = report_pair(&mut report, &pair, display, status, request)?;
-        if !result.visible && request.content.ignore_blank_lines {
-            continue;
-        }
+        let stat = report_pair(&mut report, &pair, display, status, request)?;
         selected |= matches;
         let (status_path, other_path) = match status {
             b'R' | b'A' => (&to, &from),
@@ -129,7 +126,7 @@ pub fn diff_no_index(
                 new: after.as_ref().map(endpoint),
                 status,
                 similarity: rename.map(|rename| rename.score),
-                stat: result.stat,
+                stat,
             });
         }
     }

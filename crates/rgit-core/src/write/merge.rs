@@ -268,8 +268,22 @@ impl Repository {
         let mut todo = Vec::new();
         let mut actions = Vec::new();
         let mut up_to_date = base.is_some() && onto == base;
-        if !up_to_date || options.autosquash {
-            let commits = linear_commits(&history.db, old, base)?;
+        let comparable_upstream = upstream.filter(|&id| Some(id) != base && Some(old) != base);
+        if !up_to_date || options.autosquash || comparable_upstream.is_some() {
+            let mut commits = linear_commits(&history.db, old, base)?;
+            if let Some(upstream) = comparable_upstream
+                && !commits.is_empty()
+            {
+                let equivalent: BTreeSet<_> = self
+                    .cherry_between(upstream.into(), old.into(), None, false)?
+                    .into_iter()
+                    .filter(|commit| commit.equivalent)
+                    .map(|commit| commit.id.oid())
+                    .collect();
+                let before = commits.len();
+                commits.retain(|id| !equivalent.contains(id));
+                up_to_date &= commits.len() == before;
+            }
             if root_replay {
                 onto = commits.first().copied();
             }

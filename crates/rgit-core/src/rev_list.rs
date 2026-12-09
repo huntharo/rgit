@@ -323,11 +323,6 @@ impl Repository {
         options: &RevListOptions,
     ) -> Result<Vec<(ObjectId, Vec<u8>)>, Error> {
         let mut refs = Vec::new();
-        if options.all
-            && let Some(head) = self.inner.head_id()?
-        {
-            refs.push((head.into(), Vec::new()));
-        }
         if options.has_ref_selectors() {
             let select = |name: &[u8]| {
                 options.all
@@ -342,6 +337,13 @@ impl Repository {
                     .unwrap_or(&reference.name);
                 refs.push((reference.oid.into(), name.to_vec()));
             }
+        }
+        // A named ref is the source of an attached tip. Keep HEAD as the
+        // source only when it contributes a distinct detached commit.
+        if options.all
+            && let Some(head) = self.inner.head_id()?
+        {
+            refs.push((head.into(), Vec::new()));
         }
         Ok(refs)
     }

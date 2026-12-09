@@ -42,6 +42,16 @@ impl Repository {
         };
         let head = self.commit_id(head.unwrap_or_else(|| BStr::new(b"HEAD")))?;
         let limit = limit.map(|rev| self.commit_id(rev)).transpose()?;
+        self.cherry_between(upstream, head, limit, verbose)
+    }
+
+    pub(crate) fn cherry_between(
+        &self,
+        upstream: ObjectId,
+        head: ObjectId,
+        limit: Option<ObjectId>,
+        verbose: bool,
+    ) -> Result<Vec<CherryCommit>, Error> {
         let mut walk = QueryWalk::new(self, GraphLimits::default())?;
         let head_history = walk.reachable([head])?;
         let mut excluded = walk.reachable([upstream])?;
