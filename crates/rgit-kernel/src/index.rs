@@ -1,0 +1,297 @@
+//! Git index versions 2 and 3. The caller computes the repository hash.
+
+use crate::oid::{HashKind, Oid};
+use crate::{KernelError, buffer, path};
+use alloc::vec::Vec;
+
+const HEADER_LEN: usize = 12;
+const STAT_WORDS: usize = 10;
+const EXTENDED: u16 = 0x4000;
+const ASSUME_VALID: u16 = 0x8000;
+const NAME_MASK: u16 = 0x0fff;
+const SKIP_WORKTREE: u16 = 0x4000;
+const INTENT_TO_ADD: u16 = 0x2000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Version {
+    V2,
+    V3,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Entry<'a> {
+    /// Big-endian words in wire order: ctime, mtime, dev, ino, mode, uid, gid, size.
+    /// Both time fields occupy two words. The mode is at index six.
+    pub stat: [u32; STAT_WORDS],
+    pub oid: Oid,
+    pub stage: u8,
+    pub assume_valid: bool,
+    pub skip_worktree: bool,
+    pub intent_to_add: bool,
+    pub path: &'a [u8],
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Index<'a> {
+    pub version: Version,
+    pub entries: Vec<Entry<'a>>,
+    /// Validated extension framing. The caller decides which optional data to retain.
+    pub extensions: &'a [u8],
+    /// Stored digest, including the all-zero omission marker.
+    pub checksum: Oid,
+}
+
+/// Return the bytes covered by the checksum and the stored checksum.
+pub fn split_checksum(bytes: &[u8], kind: HashKind) -> Result<(&[u8], Oid), KernelError> {
+    let length = bytes
+        .len()
+        .checked_sub(kind.byte_len())
+        .ok_or(KernelError::Truncated)?;
+    let (body, digest) = bytes.split_at(length);
+    Ok((body, Oid::from_bytes(kind, digest)?))
+}
+
+/// Compare an externally computed hash against the stored value.
+pub fn verify_checksum(stored: Oid, computed: Oid) -> Result<(), KernelError> {
+    if stored.kind() == computed.kind() && (stored == computed || is_zero(stored.as_bytes())) {
+        return Ok(());
+    }
+    Err(KernelError::InvalidIndexChecksum)
+}
+
+fn is_zero(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() && bytes[index] == 0 {
+        index += 1;
+    }
+    index == bytes.len()
+}
+
+fn validate_entry(entry: &Entry<'_>, version: Version, kind: HashKind) -> Result<(), KernelError> {
+    path::validate_path(entry.path)?;
+    if entry.oid.kind() != kind {
+        return Err(KernelError::InvalidOid);
+    }
+    if entry.stage > 3
+        || !matches!(entry.stat[6], 0o100644 | 0o100755 | 0o120000 | 0o160000)
+        || (version == Version::V2 && (entry.skip_worktree || entry.intent_to_add))
+    {
+        return Err(KernelError::InvalidIndexEntry);
+    }
+    Ok(())
+}
+
+fn validate_pair(previous: &Entry<'_>, next: &Entry<'_>) -> Result<(), KernelError> {
+    if previous.path > next.path
+        || (previous.path == next.path && (previous.stage == 0 || previous.stage >= next.stage))
+    {
+        return Err(KernelError::InvalidIndexOrder);
+    }
+    Ok(())
+}
+
+pub fn validate_order(entries: &[Entry<'_>]) -> Result<(), KernelError> {
+    let mut offset = 0;
+    while offset < entries.len() {
+        if entries[offset].stage > 3 {
+            return Err(KernelError::InvalidIndexEntry);
+        }
+        if offset != 0 {
+            validate_pair(&entries[offset - 1], &entries[offset])?;
+        }
+        offset += 1;
+    }
+    Ok(())
+}
+
+fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Result<&'a [u8], KernelError> {
+    let (head, tail) = bytes
+        .split_at_checked(length)
+        .ok_or(KernelError::Truncated)?;
+    *bytes = tail;
+    Ok(head)
+}
+
+fn word(bytes: &mut &[u8]) -> Result<u32, KernelError> {
+    let data = take(bytes, 4)?
+        .try_into()
+        .map_err(|_| KernelError::Truncated)?;
+    Ok(u32::from_be_bytes(data))
+}
+
+fn halfword(bytes: &mut &[u8]) -> Result<u16, KernelError> {
+    let data = take(bytes, 2)?
+        .try_into()
+        .map_err(|_| KernelError::Truncated)?;
+    Ok(u16::from_be_bytes(data))
+}
+
+fn entry_size(path_len: usize, extended: bool, kind: HashKind) -> Result<usize, KernelError> {
+    let fixed = STAT_WORDS * 4 + kind.byte_len() + 2 + if extended { 2 } else { 0 };
+    // Padding includes the mandatory NUL, even if the path ends on an eight-byte boundary.
+    let unpadded = path_len.checked_add(fixed).ok_or(KernelError::Overflow)?;
+    let padding = 8 - unpadded % 8;
+    unpadded.checked_add(padding).ok_or(KernelError::Overflow)
+}
+
+fn decode_entry<'a>(
+    bytes: &mut &'a [u8],
+    version: Version,
+    kind: HashKind,
+) -> Result<Entry<'a>, KernelError> {
+    let before = bytes.len();
+    let mut stat = [0; STAT_WORDS];
+    let mut offset = 0;
+    while offset < stat.len() {
+        stat[offset] = word(bytes)?;
+        offset += 1;
+    }
+    let oid = Oid::from_bytes(kind, take(bytes, kind.byte_len())?)?;
+    let flags = halfword(bytes)?;
+    let extended = flags & EXTENDED != 0;
+    let extra = if extended {
+        if version == Version::V2 {
+            return Err(KernelError::InvalidIndexEntry);
+        }
+        let extra = halfword(bytes)?;
+        if extra & !(SKIP_WORKTREE | INTENT_TO_ADD) != 0 {
+            return Err(KernelError::InvalidIndexEntry);
+        }
+        extra
+    } else {
+        0
+    };
+    let short_len = usize::from(flags & NAME_MASK);
+    let mut length = short_len;
+    if short_len == usize::from(NAME_MASK) {
+        while length < bytes.len() && bytes[length] != 0 {
+            length += 1;
+        }
+    }
+    let path = take(bytes, length)?;
+    let remaining = entry_size(length, extended, kind)? - (before - bytes.len());
+    if !is_zero(take(bytes, remaining)?) {
+        return Err(KernelError::InvalidIndexEntry);
+    }
+    let entry = Entry {
+        stat,
+        oid,
+        path,
+        stage: ((flags >> 12) & 3) as u8,
+        assume_valid: flags & ASSUME_VALID != 0,
+        skip_worktree: extra & SKIP_WORKTREE != 0,
+        intent_to_add: extra & INTENT_TO_ADD != 0,
+    };
+    validate_entry(&entry, version, kind)?;
+    Ok(entry)
+}
+
+/// Decode the index and expose its checksum for external verification.
+/// Optional extensions are framed and retained as bytes. Required extensions
+/// (including split and sparse indexes) are refused.
+pub fn decode(bytes: &[u8], kind: HashKind) -> Result<Index<'_>, KernelError> {
+    let (mut body, checksum) = split_checksum(bytes, kind)?;
+    if take(&mut body, 4)? != b"DIRC" {
+        return Err(KernelError::InvalidIndexHeader);
+    }
+    let version = match word(&mut body)? {
+        2 => Version::V2,
+        3 => Version::V3,
+        _ => return Err(KernelError::InvalidIndexHeader),
+    };
+    let count = word(&mut body)? as usize;
+    if count > body.len() / entry_size(1, false, kind)? {
+        return Err(KernelError::Truncated);
+    }
+    let mut entries = buffer(count)?;
+    while entries.len() < count {
+        let entry = decode_entry(&mut body, version, kind)?;
+        if let Some(previous) = entries.last() {
+            validate_pair(previous, &entry)?;
+        }
+        entries.push(entry);
+    }
+    let extensions = body;
+    while !body.is_empty() {
+        let signature = take(&mut body, 4)?;
+        if !signature[0].is_ascii_uppercase() {
+            return Err(KernelError::UnsupportedIndexExtension);
+        }
+        let size = word(&mut body)? as usize;
+        take(&mut body, size)?;
+    }
+    Ok(Index {
+        version,
+        entries,
+        extensions,
+        checksum,
+    })
+}
+
+/// Encode canonical entries without extensions or a trailer. Hash these bytes
+/// and append that digest's raw bytes to produce a complete index file.
+pub fn encode_body(
+    entries: &[Entry<'_>],
+    version: Version,
+    kind: HashKind,
+) -> Result<Vec<u8>, KernelError> {
+    validate_order(entries)?;
+    let count = u32::try_from(entries.len()).map_err(|_| KernelError::Overflow)?;
+    let mut size = HEADER_LEN;
+    let mut offset = 0;
+    while offset < entries.len() {
+        let entry = &entries[offset];
+        validate_entry(entry, version, kind)?;
+        let length = entry_size(
+            entry.path.len(),
+            entry.skip_worktree || entry.intent_to_add,
+            kind,
+        )?;
+        size = size.checked_add(length).ok_or(KernelError::Overflow)?;
+        offset += 1;
+    }
+
+    let mut output = buffer(size)?;
+    output.extend_from_slice(b"DIRC");
+    let version: u32 = match version {
+        Version::V2 => 2,
+        Version::V3 => 3,
+    };
+    output.extend_from_slice(&version.to_be_bytes());
+    output.extend_from_slice(&count.to_be_bytes());
+    offset = 0;
+    while offset < entries.len() {
+        let entry = &entries[offset];
+        let start = output.len();
+        let mut stat = 0;
+        while stat < STAT_WORDS {
+            output.extend_from_slice(&entry.stat[stat].to_be_bytes());
+            stat += 1;
+        }
+        output.extend_from_slice(entry.oid.as_bytes());
+        let extended = entry.skip_worktree || entry.intent_to_add;
+        let mut flags = entry.path.len().min(usize::from(NAME_MASK)) as u16;
+        flags |= u16::from(entry.stage) << 12;
+        if entry.assume_valid {
+            flags |= ASSUME_VALID;
+        }
+        if extended {
+            flags |= EXTENDED;
+        }
+        output.extend_from_slice(&flags.to_be_bytes());
+        if extended {
+            let mut extra = 0u16;
+            if entry.skip_worktree {
+                extra |= SKIP_WORKTREE;
+            }
+            if entry.intent_to_add {
+                extra |= INTENT_TO_ADD;
+            }
+            output.extend_from_slice(&extra.to_be_bytes());
+        }
+        output.extend_from_slice(entry.path);
+        output.resize(start + entry_size(entry.path.len(), extended, kind)?, 0);
+        offset += 1;
+    }
+    Ok(output)
+}
