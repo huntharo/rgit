@@ -1,0 +1,653 @@
+//! Index plumbing plans changes against a snapshot and publishes under index.lock.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
+
+use crate::diff::{Version, WorktreeRead};
+use crate::diff_plumbing::tree_snapshot;
+use crate::fsx::Anchor;
+use crate::inspection::{
+    IndexState, InspectionObjects, StoredEntry, entries, validate_index_paths, validate_path,
+};
+use crate::{BStr, Error, IndexEntry, ObjectId, ObjectKind, Repository};
+use rgit_kernel::merge::{EntryPlan, Stages, file_directory_conflicts, resolve_entry};
+
+use super::{
+    LocalRepository, LockFile,
+    branch::{WorkflowError, join},
+    failpoint,
+    object::check_object_store,
+    refs::RefAnchors,
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, validate_names},
+};
+
+pub enum ReadTreeMode<'a> {
+    Replace,
+    Empty,
+    Reset,
+    Merge,
+    Prefix(&'a [u8]),
+}
+
+pub enum IndexEdit<'a> {
+    Worktree {
+        path: &'a [u8],
+        executable: Option<bool>,
+    },
+    Remove(&'a [u8]),
+    Cache {
+        path: &'a [u8],
+        mode: u32,
+        id: ObjectId,
+    },
+    Flags {
+        path: &'a [u8],
+        skip_worktree: Option<bool>,
+        assume_unchanged: Option<bool>,
+    },
+}
+
+#[derive(Default)]
+pub struct UpdateIndexOptions {
+    pub add: bool,
+    pub remove: bool,
+}
+
+type IndexRows = BTreeMap<(Vec<u8>, u8), StoredEntry>;
+
+impl Repository {
+    /// Write the index, or a subtree selected relative to the repository root.
+    pub fn write_tree(&self, missing_ok: bool, prefix: Option<&[u8]>) -> Result<ObjectId, Error> {
+        let anchors = RefAnchors::open(self)?;
+        check_object_store(&anchors.common)?;
+        let (_, state) = snapshot(self, &anchors.git)?;
+        if state.entries.iter().any(|row| row.stage != 0) {
+            return Err(Error::UnmergedIndex);
+        }
+        let prefix = prefix
+            .filter(|path| !path.is_empty())
+            .map(tree_prefix)
+            .transpose()?
+            .map(|path| [path, b"/"].concat());
+        let mut files = Vec::new();
+        let mut checked = BTreeSet::new();
+        for row in &state.entries {
+            if row.intent_to_add {
+                continue;
+            }
+            let path = match &prefix {
+                Some(prefix) => match row.path.strip_prefix(prefix.as_slice()) {
+                    Some(path) if !path.is_empty() => path,
+                    _ => continue,
+                },
+                None => &row.path,
+            };
+            if row.mode != 0o160000 && checked.insert(row.id) && !missing_ok {
+                self.require_kind(&anchors, row.id, ObjectKind::Blob)?;
+            }
+            files.push((path, row.mode, row.id));
+        }
+        if prefix.is_some() && files.is_empty() {
+            return Err(
+                WorkflowError::Malformed("write-tree prefix does not name a directory").into(),
+            );
+        }
+        let plan = Self::plan_trees(self.object_hash(), &files)?;
+        self.write_planned_trees(&anchors.common, &plan)?;
+        Ok(plan.root)
+    }
+
+    /// Replace, combine, or extend the index. Checkout uses the same anchored
+    /// file plan and preimage checks as switch.
+    pub fn read_tree(
+        &self,
+        mode: ReadTreeMode<'_>,
+        revisions: &[Vec<u8>],
+        update_worktree: bool,
+    ) -> Result<(), Error> {
+        let valid_count = match mode {
+            ReadTreeMode::Empty => revisions.is_empty(),
+            ReadTreeMode::Merge => (1..=3).contains(&revisions.len()),
+            _ => revisions.len() == 1,
+        };
+        if !valid_count
+            || (update_worktree && matches!(mode, ReadTreeMode::Replace | ReadTreeMode::Empty))
+        {
+            return Err(WorkflowError::Malformed("read-tree operands").into());
+        }
+        let anchors = RefAnchors::open(self)?;
+        let local = local(self, &anchors)?;
+        let (snapshot, state) = snapshot(self, &anchors.git)?;
+        if matches!(mode, ReadTreeMode::Merge | ReadTreeMode::Prefix(_))
+            && state.entries.iter().any(|row| row.stage != 0)
+        {
+            return Err(Error::UnmergedIndex);
+        }
+        let mut before = stage_zero(state.entries.iter());
+        if update_worktree && matches!(mode, ReadTreeMode::Reset) {
+            for row in state.entries.iter().filter(|row| row.stage != 0) {
+                let leaf = Leaf {
+                    oid: row.id.oid(),
+                    mode: row.mode,
+                };
+                before.entry(row.path.clone()).or_insert(leaf);
+            }
+        }
+        let mut objects = InspectionObjects::new(self, &anchors.common)?;
+        let trees = revisions
+            .iter()
+            .map(|rev| {
+                let id = self.resolve(BStr::new(rev))?;
+                let (root, _) = self
+                    .inner
+                    .object_database()?
+                    .peel(id.oid(), ObjectKind::Tree.kernel())?;
+                local.sync_object(root)?;
+                tree_snapshot(self, &mut objects, root.into(), true, &[]).map(to_tree)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut next = read_rows(&mode, &before, &trees, snapshot.bytes().is_none())?;
+        for row in &state.entries {
+            let key = (row.path.clone(), row.stage);
+            if row.stage == 0
+                && !matches!(
+                    mode,
+                    ReadTreeMode::Replace | ReadTreeMode::Reset | ReadTreeMode::Empty
+                )
+                && next
+                    .get(&key)
+                    .is_some_and(|new| new.id == row.id && new.mode == row.mode)
+            {
+                next.insert(key, StoredEntry::from(row.kernel_entry()));
+            }
+        }
+        validate_names(
+            &local,
+            next.values()
+                .filter(|row| row.stage == 0)
+                .map(|row| row.path.as_slice()),
+        )?;
+        let mut verified = BTreeSet::new();
+        for row in next.values() {
+            if row.mode != 0o160000 && !row.intent_to_add && verified.insert(row.id) {
+                self.require_kind(&anchors, row.id, ObjectKind::Blob)?;
+                local.sync_object(row.id.oid())?;
+            }
+        }
+        let bytes = index_bytes(self, &next)?;
+        let checkout = if update_worktree {
+            self.inspection_execution_policy()?;
+            let wt = local.workdir()?;
+            let mut after = stage_zero(next.values());
+            for row in next.values().filter(|row| row.stage != 0) {
+                if let Some(ours) = before.get(&row.path) {
+                    after.insert(row.path.clone(), *ours);
+                }
+            }
+            let mut affected = before
+                .keys()
+                .chain(after.keys())
+                .filter(|path| before.get(*path) != after.get(*path))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let reset = matches!(mode, ReadTreeMode::Reset);
+            if reset {
+                affected.extend(after.keys().cloned());
+            }
+            if affected.iter().any(|path| {
+                before
+                    .get(path)
+                    .into_iter()
+                    .chain(after.get(path))
+                    .any(|leaf| leaf.mode == 0o160000)
+            }) || state.entries.iter().any(|row| {
+                affected.contains(&row.path)
+                    && (row.assume_valid || row.skip_worktree || row.intent_to_add)
+            }) {
+                return Err(Error::UnsupportedCapability(
+                    "checkout of special index entries",
+                ));
+            }
+            let db = local.store.object_database()?;
+            let plan = Checkout::new(&local, Some(wt), &before, &after, &affected, !reset, &db)?;
+            if !reset {
+                plan.refuse_untracked_overwrites(&before)?;
+            }
+            Some((wt, plan))
+        } else {
+            None
+        };
+
+        failpoint("read-tree.before-lock")?;
+        let lock = prepare(&anchors.git, &snapshot, &bytes)?;
+        failpoint("read-tree.before-worktree")?;
+        confirm(&anchors.git, &snapshot, &lock)?;
+        if let Some((wt, checkout)) = checkout {
+            checkout.apply(wt, None)?;
+            let finish = || {
+                failpoint("read-tree.after-worktree")?;
+                confirm(&anchors.git, &snapshot, &lock)?;
+                lock.publish_synced()
+            };
+            finish().map_err(|source| WorkflowError::Interrupted {
+                stage: "read-tree worktree publication began; repeat read-tree --reset -u with the desired tree to recover",
+                source,
+            }.into())
+        } else {
+            lock.publish_synced()
+        }
+    }
+
+    /// Apply one batch of literal index edits, installing blobs before the
+    /// complete index becomes visible.
+    pub fn update_index(
+        &self,
+        edits: &[IndexEdit<'_>],
+        options: UpdateIndexOptions,
+    ) -> Result<(), Error> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let anchors = RefAnchors::open(self)?;
+        let local = local(self, &anchors)?;
+        let (snapshot, state) = snapshot(self, &anchors.git)?;
+        let mut inspected = entries(&state);
+        let mut working = BTreeSet::new();
+        for edit in edits {
+            let path = match edit {
+                IndexEdit::Worktree { path, .. } => {
+                    working.insert(*path);
+                    *path
+                }
+                IndexEdit::Cache { path, .. }
+                | IndexEdit::Flags { path, .. }
+                | IndexEdit::Remove(path) => *path,
+            };
+            validate_path(path)?;
+        }
+        for path in working {
+            inspected.push(worktree_entry(path, None, self.object_hash()));
+        }
+        let mut reader = if edits
+            .iter()
+            .any(|edit| matches!(edit, IndexEdit::Worktree { .. }))
+        {
+            self.inspection_execution_policy()?;
+            Some(WorktreeRead::new(
+                self,
+                local.workdir()?,
+                &anchors.common,
+                &inspected,
+                [],
+            )?)
+        } else {
+            None
+        };
+        let mut rows: IndexRows = state
+            .entries
+            .into_iter()
+            .map(|row| ((row.path.clone(), row.stage), row))
+            .collect();
+        let mut blobs = BTreeMap::new();
+        let mut existing = BTreeSet::new();
+        for edit in edits {
+            match *edit {
+                IndexEdit::Remove(path) => remove_path(&mut rows, path),
+                IndexEdit::Flags {
+                    path,
+                    skip_worktree,
+                    assume_unchanged,
+                } => {
+                    let row = rows
+                        .get_mut(&(path.to_vec(), 0))
+                        .ok_or_else(|| WorkflowError::ChangedPath(path.to_vec()))?;
+                    if let Some(skip) = skip_worktree {
+                        row.skip_worktree = skip;
+                    }
+                    if let Some(assume) = assume_unchanged {
+                        row.assume_valid = assume;
+                    }
+                }
+                IndexEdit::Cache { path, mode, id } => {
+                    if !matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000)
+                        || id.kind() != self.object_hash()
+                        || id.is_null()
+                    {
+                        return Err(WorkflowError::Malformed("cacheinfo mode or object ID").into());
+                    }
+                    if mode != 0o160000 && !blobs.contains_key(&id) && existing.insert(id) {
+                        self.require_kind(&anchors, id, ObjectKind::Blob)?;
+                        local.sync_object(id.oid())?;
+                    }
+                    insert(
+                        &mut rows,
+                        path,
+                        Leaf {
+                            mode,
+                            oid: id.oid(),
+                        },
+                        options.add,
+                    )?;
+                }
+                IndexEdit::Worktree { path, executable } => {
+                    let previous = rows.get(&(path.to_vec(), 0));
+                    if previous.is_some_and(|row| row.skip_worktree) {
+                        continue;
+                    }
+                    if previous.is_some_and(|row| row.mode == 0o160000) {
+                        return Err(Error::UnsupportedCapability(
+                            "update-index worktree gitlink",
+                        ));
+                    }
+                    let reader = reader
+                        .as_mut()
+                        .ok_or(Error::Injected("update-index worktree reader"))?;
+                    let input = worktree_entry(path, previous, self.object_hash());
+                    match reader.version(&input)? {
+                        Some(Version { mut mode, data, id }) => {
+                            if let Some(executable) = executable {
+                                if !matches!(mode, 0o100644 | 0o100755) {
+                                    return Err(Error::UnsupportedCapability(
+                                        "chmod on non-regular index path",
+                                    ));
+                                }
+                                mode = if executable { 0o100755 } else { 0o100644 };
+                            }
+                            insert(
+                                &mut rows,
+                                path,
+                                Leaf {
+                                    mode,
+                                    oid: id.oid(),
+                                },
+                                options.add,
+                            )?;
+                            blobs.insert(id, data);
+                        }
+                        None if options.remove => remove_path(&mut rows, path),
+                        None => return Err(WorkflowError::ChangedPath(path.to_vec()).into()),
+                    }
+                }
+            }
+        }
+        validate_names(
+            &local,
+            rows.values()
+                .filter(|row| row.stage == 0)
+                .map(|row| row.path.as_slice()),
+        )?;
+        let bytes = index_bytes(self, &rows)?;
+        if !blobs.is_empty() {
+            check_object_store(&anchors.common)?;
+        }
+        let named: BTreeSet<_> = rows.values().map(|row| row.id).collect();
+        for (id, data) in blobs {
+            if named.contains(&id)
+                && self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)? != id
+            {
+                return Err(Error::Injected("update-index blob hash mismatch"));
+            }
+        }
+        failpoint("update-index.before-lock")?;
+        let lock = prepare(&anchors.git, &snapshot, &bytes)?;
+        failpoint("update-index.before-publish")?;
+        confirm(&anchors.git, &snapshot, &lock)?;
+        lock.publish_synced()
+    }
+}
+
+fn local(repo: &Repository, anchors: &RefAnchors) -> Result<LocalRepository, Error> {
+    let local = LocalRepository::from_store(crate::store::Repository::discover_transport(
+        repo.work_dir().unwrap_or_else(|| repo.git_dir()),
+    )?)?;
+    if anchors.git.id()? != local.git.id()? || anchors.common.id()? != local.common.id()? {
+        return Err(WorkflowError::Conflict(b"repository roots".to_vec()).into());
+    }
+    Ok(local)
+}
+
+fn snapshot(repo: &Repository, git: &Anchor) -> Result<(IndexSnapshot, IndexState), Error> {
+    for key in [
+        "core.splitindex",
+        "core.sparsecheckout",
+        "index.sparse",
+        "feature.manyfiles",
+    ] {
+        if repo.config_bool(key)? == Some(true) {
+            return Err(Error::UnsupportedCapability(
+                "split, sparse or version 4 index",
+            ));
+        }
+    }
+    if repo
+        .config_value("index.version")
+        .is_some_and(|version| !matches!(version, b"2" | b"3"))
+    {
+        return Err(Error::UnsupportedCapability("index version"));
+    }
+    let snapshot = IndexSnapshot::read(git)?;
+    if snapshot
+        .bytes()
+        .is_some_and(|bytes| bytes.starts_with(b"DIRC\0\0\0\x04"))
+    {
+        return Err(Error::UnsupportedCapability("version 4 index"));
+    }
+    let state = match snapshot.bytes() {
+        Some(bytes) => repo.decode_index(bytes, SystemTime::UNIX_EPOCH)?,
+        None => IndexState {
+            entries: Vec::new(),
+            hash: repo.object_hash(),
+            version: 2,
+            modified: SystemTime::UNIX_EPOCH,
+        },
+    };
+    Ok((snapshot, state))
+}
+
+fn tree_prefix(prefix: &[u8]) -> Result<&[u8], Error> {
+    let prefix = prefix.strip_suffix(b"/").unwrap_or(prefix);
+    validate_path(prefix)?;
+    Ok(prefix)
+}
+
+fn stage_zero<'a>(rows: impl Iterator<Item = &'a StoredEntry>) -> Tree {
+    rows.filter(|row| row.stage == 0)
+        .map(|row| {
+            (
+                row.path.clone(),
+                Leaf {
+                    mode: row.mode,
+                    oid: row.id.oid(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn to_tree(rows: Vec<IndexEntry>) -> Tree {
+    rows.into_iter()
+        .map(|row| {
+            (
+                row.path,
+                Leaf {
+                    mode: row.mode,
+                    oid: row.id.oid(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn add_stage(rows: &mut IndexRows, path: &[u8], leaf: Leaf, stage: u8) {
+    rows.insert(
+        (path.to_vec(), stage),
+        StoredEntry::from(rgit_kernel::index::Entry {
+            stage,
+            ..entry(path, leaf)
+        }),
+    );
+}
+
+fn read_rows(
+    mode: &ReadTreeMode<'_>,
+    before: &Tree,
+    trees: &[Tree],
+    absent: bool,
+) -> Result<IndexRows, Error> {
+    let mut rows = BTreeMap::new();
+    match (mode, trees) {
+        (ReadTreeMode::Empty, []) => {}
+        (ReadTreeMode::Prefix(prefix), [tree]) => {
+            let prefix = tree_prefix(prefix)?;
+            for (path, &leaf) in before {
+                add_stage(&mut rows, path, leaf, 0);
+            }
+            for (path, &leaf) in tree {
+                let path = join(prefix, path);
+                if before.contains_key(&path) {
+                    return Err(WorkflowError::ChangedPath(path).into());
+                }
+                add_stage(&mut rows, &path, leaf, 0);
+            }
+        }
+        (ReadTreeMode::Merge, [old, new]) => {
+            let paths: BTreeSet<_> = before.keys().chain(old.keys()).chain(new.keys()).collect();
+            for path in paths {
+                let (index, old, new) = (before.get(path), old.get(path), new.get(path));
+                let result = if index == new || old == new && !absent {
+                    index
+                } else if index == old || absent {
+                    new
+                } else {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                };
+                if let Some(&leaf) = result {
+                    add_stage(&mut rows, path, leaf, 0);
+                }
+            }
+        }
+        (ReadTreeMode::Merge, [base, ours, theirs]) => {
+            let paths: BTreeSet<_> = before
+                .keys()
+                .chain(base.keys())
+                .chain(ours.keys())
+                .chain(theirs.keys())
+                .collect();
+            for path in paths {
+                let stages = Stages {
+                    base: base.get(path).copied(),
+                    ours: ours.get(path).copied(),
+                    theirs: theirs.get(path).copied(),
+                };
+                if before
+                    .get(path)
+                    .is_some_and(|leaf| Some(*leaf) != stages.ours)
+                {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+                // read-tree performs only trivial whole-entry resolutions.
+                let trivial = stages.ours == stages.theirs
+                    || stages.base == stages.ours
+                    || stages.base == stages.theirs;
+                if trivial && let EntryPlan::Resolved(leaf) = resolve_entry(stages) {
+                    if let Some(leaf) = leaf {
+                        add_stage(&mut rows, path, leaf, 0);
+                    }
+                } else {
+                    for (stage, leaf) in [(1, stages.base), (2, stages.ours), (3, stages.theirs)] {
+                        if let Some(leaf) = leaf {
+                            add_stage(&mut rows, path, leaf, stage);
+                        }
+                    }
+                }
+            }
+            let clashes = file_directory_conflicts(rows.values().map(|row| row.path.as_slice()))
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect::<BTreeSet<_>>();
+            if !clashes.is_empty() {
+                let paths = base
+                    .keys()
+                    .chain(ours.keys())
+                    .chain(theirs.keys())
+                    .collect::<BTreeSet<_>>();
+                for path in paths {
+                    let blocked = clashes.contains(path)
+                        || super::branch::parents(path).any(|parent| clashes.contains(parent));
+                    if blocked {
+                        remove_path(&mut rows, path);
+                        for (stage, tree) in [(1, base), (2, ours), (3, theirs)] {
+                            if let Some(&leaf) = tree.get(path) {
+                                add_stage(&mut rows, path, leaf, stage);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (_, [tree]) => {
+            for (path, &leaf) in tree {
+                add_stage(&mut rows, path, leaf, 0);
+            }
+        }
+        _ => return Err(WorkflowError::Malformed("read-tree operands").into()),
+    }
+    Ok(rows)
+}
+
+fn index_bytes(repo: &Repository, rows: &IndexRows) -> Result<Vec<u8>, Error> {
+    validate_index_paths(rows.values())?;
+    let entries = rows
+        .values()
+        .map(StoredEntry::kernel_entry)
+        .collect::<Vec<_>>();
+    encode_index(repo.object_hash(), &entries)
+}
+
+fn prepare<'a>(
+    git: &'a Anchor,
+    snapshot: &IndexSnapshot,
+    bytes: &[u8],
+) -> Result<LockFile<'a>, Error> {
+    let mut lock = LockFile::acquire_at(git, b"index")?;
+    snapshot.confirm(git)?;
+    lock.write_all(bytes)?;
+    lock.sync_content()?;
+    Ok(lock)
+}
+
+fn confirm(git: &Anchor, snapshot: &IndexSnapshot, lock: &LockFile<'_>) -> Result<(), Error> {
+    snapshot.confirm(git)?;
+    lock.confirm_ownership()
+}
+
+fn remove_path(rows: &mut IndexRows, path: &[u8]) {
+    for stage in 0..=3 {
+        rows.remove(&(path.to_vec(), stage));
+    }
+}
+
+fn insert(rows: &mut IndexRows, path: &[u8], leaf: Leaf, add: bool) -> Result<(), Error> {
+    if !add && !(0..=3).any(|stage| rows.contains_key(&(path.to_vec(), stage))) {
+        return Err(WorkflowError::ChangedPath(path.to_vec()).into());
+    }
+    remove_path(rows, path);
+    add_stage(rows, path, leaf, 0);
+    Ok(())
+}
+
+fn worktree_entry(
+    path: &[u8],
+    previous: Option<&StoredEntry>,
+    hash: rgit_kernel::oid::HashKind,
+) -> IndexEntry {
+    IndexEntry {
+        path: path.to_vec(),
+        mode: previous.map_or(0o100644, |row| row.mode),
+        id: previous.map_or(ObjectId::null(hash), |row| row.id),
+        stage: 0,
+        assume_unchanged: false,
+        skip_worktree: false,
+        intent_to_add: previous.is_none_or(|row| row.intent_to_add),
+    }
+}

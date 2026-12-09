@@ -138,7 +138,7 @@ impl Repository {
             }
             Err(error) => return Err(error.into()),
         };
-        validate_index_paths(&entries)?;
+        validate_index_paths(entries.iter())?;
         Ok(IndexState {
             entries,
             hash,
@@ -435,7 +435,9 @@ impl InspectionObjects {
 }
 
 /// A file and its child can coexist in different conflict stages only.
-fn validate_index_paths(entries: &[StoredEntry]) -> Result<(), Error> {
+pub(crate) fn validate_index_paths<'a>(
+    entries: impl Iterator<Item = &'a StoredEntry>,
+) -> Result<(), Error> {
     let mut paths = BTreeMap::<&[u8], u8>::new();
     for entry in entries {
         validate_path(&entry.path)?;
@@ -698,7 +700,7 @@ pub(crate) fn hash_chunks(hash: HashKind, chunks: &[&[u8]]) -> Result<ObjectId, 
     }
 }
 
-fn tree_mode_bits(mode: tree::TreeMode) -> u32 {
+pub(crate) fn tree_mode_bits(mode: tree::TreeMode) -> u32 {
     match mode {
         tree::TreeMode::Tree => 0o040000,
         tree::TreeMode::File => 0o100644,
