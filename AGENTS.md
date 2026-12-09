@@ -8,8 +8,15 @@
 - Repository mutations follow `docs/decisions/0003-local-write-lifecycle.md`: refuse unsupported capabilities before the first write, write objects before names, publish only through lock-then-rename with compare-and-swap under the lock, and never remove another writer's lock. Each new write workflow needs the independent lifecycle oracle, failpoint recovery tests and native live/final-unmap APFS gates (Linear PWR-174) before it merges.
 - Library operations return errors, preserve their causes and never exit or change process-global cwd.
 - Add meaningful independent conformance or regression coverage when changing repository semantics. Record platform skips honestly.
-- Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked`.
+- Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` under the local CPU checkout and parallelism caps in [`docs/local-cpu-checkout.md`](docs/local-cpu-checkout.md).
 - Keep PRs/MRs scoped. Record compatibility differences and decisions in `docs/`.
+
+## Local CPU checkout, Rust parallelism & warm worktrees
+
+Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo mutants`, or benchmarks, reserve CPUs via PwrAgent Resources and cap Cargo parallelism as [`docs/local-cpu-checkout.md`](docs/local-cpu-checkout.md) specifies:
+- Call `resource_checkout_discover`, request `units` (**4** for focused single-crate/single-test checks; up to **`min(8, capacity - 2)`** for full-workspace builds/tests on a shared multi-project host; full `capacity` only for exclusive benchmarks), wait via `resource_checkout_wait` if queued (never sleep/poll), and always `release` on exit (even on failure). In Code Mode, prefer `resource_checkout_acquire` with `try`/`finally` `releaseAction`.
+- Enforce the granted count `N` directly in the command environment: `RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N cargo ...` (or `4` if checkout tools are unavailable). Leave `codegen-units` and `RUSTFLAGS` untouched so Cargo fingerprints stay warm.
+- Reuse existing warm worktrees (via `move_thread_workspace`) instead of creating fresh worktrees that recompile all 149 packages from scratch. Squash-merge warm-worktree PRs **without `--delete-branch`** to preserve their `target/` cache, and prune stale `target/` bloat when idle between waves.
 
 ## Clean-room development and verification
 
