@@ -225,6 +225,25 @@ impl<'a> LockFile<'a> {
         Ok(())
     }
 
+    pub(super) fn sync_content(&self) -> Result<(), Error> {
+        let mut file = self
+            .file
+            .as_ref()
+            .ok_or(Error::Injected("lock reused"))?
+            .file();
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn confirm_ownership(&self) -> Result<(), Error> {
+        if self.still_ours() && self.parent_reachable_from_root() {
+            Ok(())
+        } else {
+            Err(Error::Locked(self.lock_display()))
+        }
+    }
+
     /// Flush and sync the lock content, rename it over the target, then sync
     /// the containing directory where the platform supports it.
     ///
@@ -240,14 +259,15 @@ impl<'a> LockFile<'a> {
     /// Windows a target that cannot be confirmed to still have our identity
     /// after the rename is [`RenameOutcomeUncertainError`], also a
     /// post-publication type.
-    pub(crate) fn commit(mut self) -> Result<(), Error> {
-        let mut file = self
-            .file
-            .as_ref()
-            .ok_or(Error::Injected("lock reused"))?
-            .file();
-        file.flush()?;
-        file.sync_all()?;
+    #[allow(dead_code)] // Combined entry point for workflows without a separate sync effect.
+    pub(crate) fn commit(self) -> Result<(), Error> {
+        self.sync_content()?;
+        self.publish_synced()
+    }
+
+    /// Rename an already synced lock and sync its parent. Keep the
+    /// reachability and ownership rechecks adjacent to the publication.
+    pub(super) fn publish_synced(mut self) -> Result<(), Error> {
         super::failpoint("lock.before-rename")?;
         // Check identity while our descriptor is still open, so the inode
         // cannot have been freed and reused by a replacement lock.
@@ -356,18 +376,6 @@ impl<'a> LockFile<'a> {
             }),
             _ => true,
         }
-    }
-
-    /// Identity of the lock file this writer created, read (`fstat`) from its
-    /// held descriptor. Used to re-validate a guard lock that is never renamed
-    /// (`HEAD.lock` while a branch is updated) against an anchored `lstat`.
-    pub(crate) fn held_id(&self) -> Result<crate::fsx::FileId, Error> {
-        crate::fsx::file_id(
-            self.file
-                .as_ref()
-                .ok_or(Error::Injected("lock reused"))?
-                .file(),
-        )
     }
 
     fn still_ours(&self) -> bool {
@@ -529,12 +537,8 @@ struct Identity {
 impl Identity {
     #[cfg(unix)]
     fn of_file(file: &File) -> Result<Self, Error> {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata()?;
-        Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
+        Self::of_id(crate::fsx::file_id(file)?)
+            .ok_or(Error::UnsupportedCapability("lock file identity"))
     }
 
     /// Identity from an anchored `lstat`.

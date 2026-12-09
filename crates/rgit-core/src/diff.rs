@@ -1,9 +1,15 @@
 //! Read-only index/tree/worktree comparisons and byte-preserving patches.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 
-use crate::{BStr, Error, IndexEntry, ObjectId, ObjectKind, Repository, UntrackedMode};
+use gix::attrs::{Search, search::MetadataCollection};
+use gix::filter::plumbing as filter;
+use gix::index::entry::Mode;
+
+use crate::fsx::{Anchor, Kind};
+use crate::inspection::{InspectionObjects, entries};
+use crate::write::{MetadataSnapshot, hash_object, read_info_metadata};
+use crate::{BStr, Error, IndexEntry, ObjectId, ObjectKind, Repository};
 
 /// A changed path and its Git name-status code (A, D, M, T, or U).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,100 +18,104 @@ pub struct DiffEntry {
     pub code: u8,
 }
 
-struct Version {
+pub(crate) struct Version {
     mode: u32,
     id: ObjectId,
     data: Vec<u8>,
 }
 
-type WorktreeFilters<'repo> = Option<(
-    gix::filter::Pipeline<'repo>,
-    gix::worktree::IndexPersistedOrInMemory,
-)>;
-
 impl Repository {
     /// Compare HEAD to the index (`cached`) or the index to tracked worktree files.
     /// Rename detection is disabled; conflicts are reported once with code U.
     pub fn diff_entries(&self, cached: bool) -> Result<Vec<DiffEntry>, Error> {
-        self.inspection_execution_policy()?;
-        let index = self.index_entries()?;
-        let conflicts: BTreeSet<_> = index
-            .iter()
-            .filter(|entry| entry.stage != 0)
-            .map(|entry| entry.path.clone())
-            .collect();
-        let mut changes: BTreeMap<Vec<u8>, u8> = if cached {
-            let head = self.diff_head_entries()?;
-            crate::status::staged_changes(&head, &index)
-                .into_iter()
-                .collect()
-        } else {
-            self.diff_worktree_preflight(&index)?;
-            let mut changes = BTreeMap::new();
-            for candidate in self.status(UntrackedMode::None)? {
-                if candidate.worktree == b' ' || conflicts.contains(&candidate.path) {
-                    continue;
-                }
-                changes.insert(candidate.path, candidate.worktree);
-            }
-            changes
-        };
-        for path in conflicts {
-            changes.insert(path, b'U');
-        }
-        Ok(changes
-            .into_iter()
-            .map(|(path, code)| DiffEntry { path, code })
-            .collect())
+        Ok(self.diff(cached, false)?.0)
     }
 
     /// Render unified patches with three context lines. All data stays in memory;
     /// neither converted blobs nor refreshed index entries are persisted.
     pub fn diff_patch(&self, cached: bool) -> Result<Vec<u8>, Error> {
-        let changes = self.diff_entries(cached)?;
-        if changes.iter().any(|entry| entry.code == b'U') {
+        Ok(self.diff(cached, true)?.1)
+    }
+
+    fn diff(&self, cached: bool, patch: bool) -> Result<(Vec<DiffEntry>, Vec<u8>), Error> {
+        self.inspection_execution_policy()?;
+        let git = self.git_dir_anchor()?;
+        let common = self.common_anchor()?;
+        let index = entries(&*self.read_index_anchored(&git)?);
+        let head = if cached {
+            self.head_entries(&git, &common)?
+        } else {
+            Vec::new()
+        };
+        let conflicts: BTreeSet<_> = index
+            .iter()
+            .filter(|entry| entry.stage != 0)
+            .map(|entry| entry.path.clone())
+            .collect();
+        if patch && !conflicts.is_empty() {
             return Err(Error::UnsupportedCapability("combined conflict patches"));
         }
-        let index = self.index_entries()?;
-        let index_by_path: BTreeMap<_, _> = index
+        let indexed: BTreeMap<_, _> = index
             .iter()
             .filter(|entry| entry.stage == 0)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        let head = if cached {
-            self.diff_head_entries()?
+        let mut worktree_versions = BTreeMap::new();
+        let changes = if cached {
+            crate::status::staged_changes(&head, &index)
         } else {
-            Vec::new()
+            if index.iter().any(|entry| entry.mode == 0o160000) {
+                return Err(Error::UnsupportedCapability("submodule worktree status"));
+            }
+            let anchor = self.worktree_anchor()?;
+            let mut worktree =
+                WorktreeRead::new(self, &anchor, &common, &index, std::iter::empty())?;
+            let mut changes = Vec::new();
+            for entry in indexed.values() {
+                if let Some((code, version)) = worktree.change(entry)? {
+                    if patch {
+                        worktree_versions.insert(entry.path.as_slice(), version);
+                    }
+                    changes.push((entry.path.clone(), code));
+                }
+            }
+            changes
         };
+        let mut changes: Vec<_> = changes
+            .into_iter()
+            .chain(conflicts.into_iter().map(|path| (path, b'U')))
+            .map(|(path, code)| DiffEntry { path, code })
+            .collect();
+        changes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let mut output = Vec::new();
+        if !patch {
+            return Ok((changes, output));
+        }
+        let mut objects = InspectionObjects::new(self, &common)?;
         let head_by_path: BTreeMap<_, _> = head
             .iter()
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        // Initialize lazily: staged diffs never access worktree content or filters.
-        let mut filters = None;
-        let mut output = Vec::new();
-        for change in changes {
-            let indexed = index_by_path.get(change.path.as_slice()).copied();
+        for change in &changes {
+            let path = change.path.as_slice();
+            let entry = indexed.get(path).copied();
             let old = if cached {
-                head_by_path.get(change.path.as_slice()).copied()
+                head_by_path.get(path).copied()
             } else {
                 // Removed ITA files have the stored empty blob as their old
-                // version. Otherwise there would be no version on either side
-                // and the deletion header would disappear from the patch.
-                indexed.filter(|entry| !entry.intent_to_add || change.code == b'D')
+                // version, allowing the patch to represent the deletion.
+                entry.filter(|entry| !entry.intent_to_add || change.code == b'D')
             };
-            let old = old.map(|entry| self.diff_blob(entry)).transpose()?;
+            let old = old
+                .map(|entry| diff_blob(&mut objects, entry))
+                .transpose()?;
             let new = if cached {
-                indexed
+                entry
                     .filter(|entry| !entry.intent_to_add)
-                    .map(|entry| self.diff_blob(entry))
+                    .map(|entry| diff_blob(&mut objects, entry))
                     .transpose()?
-            } else if change.code == b'D' {
-                None
             } else {
-                let entry =
-                    indexed.ok_or(Error::UnsupportedCapability("diff without index entry"))?;
-                self.diff_worktree_version(entry, &mut filters)?
+                worktree_versions.remove(path).flatten()
             };
             // A type change is two ordinary patches, which Git can apply. Combining
             // file and symlink modes into a single patch is ambiguous to consumers.
@@ -120,243 +130,279 @@ impl Repository {
                 render_patch(&mut output, &change.path, old.as_ref(), new.as_ref())?;
             }
         }
-        Ok(output)
+        Ok((changes, output))
     }
+}
 
-    fn diff_head_entries(&self) -> Result<Vec<IndexEntry>, Error> {
-        let id = self.inner.head_tree_id_or_empty()?.detach();
-        self.tree_entries(BStr::new(id.to_string().as_bytes()))
+fn diff_blob(objects: &mut InspectionObjects<'_>, entry: &IndexEntry) -> Result<Version, Error> {
+    if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000) {
+        return Err(Error::UnsupportedCapability(
+            "submodule or unknown-mode patches",
+        ));
     }
+    let (actual, data) = objects.read(entry.id)?;
+    if actual != ObjectKind::Blob {
+        return Err(Error::UnexpectedKind {
+            expected: ObjectKind::Blob,
+            actual,
+        });
+    }
+    Ok(Version {
+        mode: entry.mode,
+        id: entry.id,
+        data,
+    })
+}
 
-    fn diff_blob(&self, entry: &IndexEntry) -> Result<Version, Error> {
-        if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000) {
-            return Err(Error::UnsupportedCapability(
-                "submodule or unknown-mode patches",
-            ));
+pub(crate) struct WorktreeRead<'a> {
+    anchor: &'a Anchor,
+    repo: &'a Repository,
+    objects: InspectionObjects<'a>,
+    snapshot: MetadataSnapshot,
+    stack: gix::worktree::Stack,
+    pipeline: filter::Pipeline,
+    info_attributes: Option<Vec<u8>>,
+    attribute_rules: Option<AttributeRules>,
+    pub(crate) ignorecase: bool,
+    filemode: bool,
+    symlinks: bool,
+}
+
+struct AttributeRules {
+    parent: Vec<u8>,
+    search: Search,
+    collection: MetadataCollection,
+}
+
+impl<'a> WorktreeRead<'a> {
+    pub(crate) fn new(
+        repo: &'a Repository,
+        anchor: &'a Anchor,
+        common: &'a Anchor,
+        entries: &[IndexEntry],
+        directories: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, Error> {
+        let mut objects = InspectionObjects::new(repo, common)?;
+        crate::write::failpoint("inspect.before-info-read")?;
+        let (exclude, attributes) = read_info_metadata(common)?;
+        let hash = repo.inner.object_hash();
+        let mut snapshot = MetadataSnapshot::new(hash);
+        snapshot.read_directory(anchor, b"")?;
+        for entry in entries {
+            crate::status::tracked_parents(anchor, &entry.path, |directory| {
+                snapshot.read_directory(anchor, directory).map(drop)
+            })?;
         }
-        let mut object = self.inner.find_object(entry.id)?;
-        if object.kind != ObjectKind::Blob {
-            return Err(Error::UnexpectedKind {
-                expected: ObjectKind::Blob,
-                actual: object.kind,
-            });
+        for directory in directories {
+            snapshot.read_directory(anchor, directory)?;
         }
-        Ok(Version {
-            mode: entry.mode,
-            id: entry.id,
-            data: std::mem::take(&mut object.data),
-        })
-    }
-
-    /// Resolve conservative stat-size candidates using the same canonical bytes
-    /// as patches. In particular, EOL and ident expansion can change disk size.
-    pub(crate) fn canonical_worktree_change<'repo>(
-        &'repo self,
-        entry: &IndexEntry,
-        filters: &mut WorktreeFilters<'repo>,
-    ) -> Result<Option<u8>, Error> {
-        let old = if entry.intent_to_add {
-            None
-        } else {
-            Some(self.diff_blob(entry)?)
-        };
-        let new = self.diff_worktree_version(entry, filters)?;
-        Ok(match (old.as_ref(), new.as_ref()) {
-            (None, Some(_)) => Some(b'A'),
-            (Some(_), None) => Some(b'D'),
-            (Some(a), Some(b)) if a.mode & 0o170000 != b.mode & 0o170000 => Some(b'T'),
-            (Some(a), Some(b)) if a.mode != b.mode || a.data != b.data => Some(b'M'),
-            _ => None,
-        })
-    }
-
-    fn diff_worktree_version<'repo>(
-        &'repo self,
-        entry: &IndexEntry,
-        filters: &mut WorktreeFilters<'repo>,
-    ) -> Result<Option<Version>, Error> {
-        let root = self.work_dir().ok_or(Error::UnsupportedCapability(
-            "worktree diff in bare repositories",
-        ))?;
-        let relative = native_path(&entry.path)?;
-        let path = root.join(&relative);
-        if !safe_parents(root, &relative)? {
-            return Ok(None);
-        }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let (mode, data) = if meta.file_type().is_symlink() {
-            (0o120000, path_bytes(&std::fs::read_link(&path)?)?)
-        } else if meta.is_dir() {
-            return Ok(None);
-        } else if meta.is_file() {
-            let config = self.inner.config_snapshot();
-            let symlinks = config.plumbing().boolean("core.symlinks")?.unwrap_or(true);
-            if entry.mode == 0o120000 && !symlinks {
-                (0o120000, std::fs::read(&path)?)
-            } else {
-                let filemode = config.plumbing().boolean("core.filemode")?.unwrap_or(true);
-                let mode = if filemode {
-                    regular_mode(&meta)
-                } else if entry.mode == 0o100755 {
-                    0o100755
-                } else {
-                    0o100644
-                };
-                if filters.is_none() {
-                    *filters = Some(self.inner.filter_pipeline(None)?);
-                }
-                let (pipeline, index) = filters
-                    .as_mut()
-                    .ok_or(Error::UnsupportedCapability("missing conversion pipeline"))?;
-                let mut data = Vec::new();
-                pipeline
-                    .convert_to_git(std::fs::File::open(&path)?, &relative, index)?
-                    .read_to_end(&mut data)?;
-                (mode, data)
+        // A missing worktree .gitattributes can be supplied by the index.
+        for entry in entries.iter().filter(|entry| {
+            entry.stage == 0
+                && !entry.intent_to_add
+                && entry.mode & 0o170000 == 0o100000
+                && entry.path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
+        }) {
+            if snapshot.bytes(&entry.path).is_none()
+                && crate::status::tracked_parents(anchor, &entry.path, |_| Ok(()))?
+            {
+                let blob = diff_blob(&mut objects, entry)?;
+                snapshot.insert(entry.path.clone(), blob.data)?;
             }
-        } else {
-            return Err(Error::UnsupportedCapability(
-                "special worktree files in diff",
-            ));
-        };
-        let id = gix::objs::compute_hash(self.inner.object_hash(), ObjectKind::Blob, &data)?;
-        Ok(Some(Version { mode, id, data }))
+        }
+        let config = repo.inner.config_snapshot();
+        let config = config.plumbing();
+        let ignorecase = config.boolean("core.ignorecase")?.unwrap_or(false);
+        let precious = config.boolean("gitoxide.parsePrecious")?.unwrap_or(false);
+        let stack = snapshot.stack(
+            anchor.display_path(),
+            ignorecase,
+            exclude.as_deref(),
+            precious,
+        )?;
+        let mut options = gix::filter::Pipeline::options(&repo.inner)?;
+        options.drivers.clear();
+        let pipeline = filter::Pipeline::new(Default::default(), hash, options);
+        Ok(Self {
+            anchor,
+            repo,
+            objects,
+            snapshot,
+            stack,
+            pipeline,
+            info_attributes: attributes,
+            attribute_rules: None,
+            ignorecase,
+            filemode: config.boolean("core.filemode")?.unwrap_or(true),
+            symlinks: config.boolean("core.symlinks")?.unwrap_or(true),
+        })
     }
 
-    fn diff_worktree_preflight(&self, entries: &[IndexEntry]) -> Result<(), Error> {
-        let root = self.work_dir().ok_or(Error::UnsupportedCapability(
-            "worktree diff in bare repositories",
-        ))?;
-        let config = self.inner.config_snapshot();
-        for key in ["core.attributesfile", "core.excludesfile"] {
-            if config.plumbing().string(key).is_some() {
+    pub(crate) fn is_ignored(&mut self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
+        self.snapshot.check(path, false)?;
+        let mode = if is_dir { Mode::DIR } else { Mode::FILE };
+        Ok(self
+            .stack
+            .at_entry(BStr::new(path), Some(mode), &self.snapshot)?
+            .is_excluded())
+    }
+
+    pub(crate) fn change(
+        &mut self,
+        entry: &IndexEntry,
+    ) -> Result<Option<(u8, Option<Version>)>, Error> {
+        if entry.assume_unchanged || entry.skip_worktree {
+            return Ok(None);
+        }
+        let version = self.version(entry)?;
+        let code = match &version {
+            None => b'D',
+            Some(_) if entry.intent_to_add => b'A',
+            Some(new) if entry.mode & 0o170000 != new.mode & 0o170000 => b'T',
+            Some(new) if entry.id != new.id || entry.mode != new.mode => b'M',
+            _ => return Ok(None),
+        };
+        Ok(Some((code, version)))
+    }
+
+    fn version(&mut self, entry: &IndexEntry) -> Result<Option<Version>, Error> {
+        let path = &entry.path;
+        if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
+            return Ok(None);
+        }
+        let Some(meta) = self.anchor.lstat(path)? else {
+            return Ok(None);
+        };
+        crate::write::failpoint("inspect.before-leaf-open")?;
+        let changed = || Error::UnsupportedCapability("tracked path changed while opening");
+        let (mode, data) = match meta.kind {
+            Kind::Dir => return Ok(None),
+            Kind::Symlink => {
+                let target = self.anchor.read_link(path)?;
+                if self.anchor.lstat(path)? != Some(meta) {
+                    return Err(changed());
+                }
+                (0o120000, target)
+            }
+            Kind::File { .. } => {
+                let (mut file, opened) = self.anchor.open_read(path)?;
+                if opened.id != meta.id {
+                    return Err(changed());
+                }
+                if entry.mode == 0o120000 && !self.symlinks {
+                    let mut data = Vec::new();
+                    file.read_to_end(&mut data)?;
+                    (0o120000, data)
+                } else {
+                    let executable = if self.filemode {
+                        opened.kind == (Kind::File { executable: true })
+                    } else {
+                        entry.mode == 0o100755
+                    };
+                    let mode = if executable { 0o100755 } else { 0o100644 };
+                    (mode, self.convert(file, entry)?)
+                }
+            }
+            Kind::Other => {
                 return Err(Error::UnsupportedCapability(
-                    "custom attributes or excludes files in worktree diff",
+                    "special tracked worktree file",
                 ));
             }
-        }
-        for git_dir in [self.git_dir(), self.inner.common_dir()] {
-            check_metadata_file(&git_dir.join("info"), "attributes")?;
-            check_metadata_file(&git_dir.join("info"), "exclude")?;
-        }
-        for name in [".gitattributes", ".gitignore"] {
-            check_metadata_file(root, name)?;
-        }
-        for entry in entries {
-            let relative = native_path(&entry.path)?;
-            if !safe_parents(root, &relative)? {
-                continue;
-            }
-            let mut directory = root.to_path_buf();
-            if let Some(parent) = relative.parent() {
-                for component in parent.components() {
-                    directory.push(component);
-                    if !directory.is_dir() {
-                        break;
-                    }
-                    for name in [".gitattributes", ".gitignore"] {
-                        check_metadata_file(&directory, name)?;
-                    }
-                }
-            }
-            match std::fs::symlink_metadata(root.join(relative)) {
-                Ok(meta) if !(meta.is_file() || meta.is_dir() || meta.file_type().is_symlink()) => {
-                    return Err(Error::UnsupportedCapability(
-                        "special worktree files in diff",
-                    ));
-                }
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error.into());
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        };
+        let id = hash_object(self.repo.inner.object_hash(), ObjectKind::Blob, &data)?;
+        Ok(Some(Version { mode, data, id }))
     }
-}
 
-fn safe_parents(root: &Path, relative: &Path) -> Result<bool, Error> {
-    let mut path = root.to_path_buf();
-    if let Some(parent) = relative.parent() {
-        for component in parent.components() {
-            path.push(component);
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(Error::UnsupportedCapability(
-                        "symlink parents in worktree diff",
-                    ));
-                }
-                Ok(meta) if !meta.is_dir() => return Ok(false),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error.into()),
-                _ => {}
+    fn convert(&mut self, file: std::fs::File, entry: &IndexEntry) -> Result<Vec<u8>, Error> {
+        self.snapshot.check(&entry.path, false)?;
+        let relative = BStr::new(&entry.path);
+        if let Some(info) = self.info_attributes.as_deref() {
+            let parent = entry
+                .path
+                .iter()
+                .rposition(|&byte| byte == b'/')
+                .map_or(&[][..], |offset| &entry.path[..offset]);
+            if self
+                .attribute_rules
+                .as_ref()
+                .is_none_or(|rules| rules.parent != parent)
+            {
+                self.attribute_rules = Some(self.attribute_rules_for(parent, info)?);
             }
         }
+        let platform = self.stack.at_entry(relative, None, &self.snapshot)?;
+        let mut attributes = |path: &BStr, out: &mut gix::attrs::search::Outcome| {
+            if let Some(rules) = &self.attribute_rules {
+                let case = if self.ignorecase {
+                    gix::glob::pattern::Case::Fold
+                } else {
+                    gix::glob::pattern::Case::Sensitive
+                };
+                out.initialize(&rules.collection);
+                rules
+                    .search
+                    .pattern_matching_relative_path(path, case, None, out);
+            } else {
+                platform.matching_attributes(out);
+            }
+        };
+        let mut index_object = |out: &mut Vec<u8>| {
+            let blob = diff_blob(&mut self.objects, entry).map_err(gix::Error::from_error)?;
+            *out = blob.data;
+            Ok(Some(()))
+        };
+        let mut bytes = Vec::new();
+        self.pipeline
+            .convert_to_git(
+                file,
+                gix::path::from_bstr(relative)?.as_ref(),
+                &mut attributes,
+                &mut index_object,
+            )?
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
-    Ok(true)
-}
-
-fn check_metadata_file(directory: &Path, name: &str) -> Result<(), Error> {
-    match std::fs::symlink_metadata(directory) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(Error::UnsupportedCapability(
-                "symlink metadata directories in diff",
-            ));
+    // The info file has precedence over every per-directory attributes
+    // file. The normal stack takes it by pathname, so build these rules from
+    // the same anchored snapshots when the higher-priority file exists.
+    fn attribute_rules_for(&self, parent: &[u8], info: &[u8]) -> Result<AttributeRules, Error> {
+        let mut search = Search::default();
+        let mut collection = MetadataCollection::default();
+        let dirs = std::iter::once(&parent[..0])
+            .chain(
+                parent
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &byte)| (byte == b'/').then_some(&parent[..i])),
+            )
+            .chain((!parent.is_empty()).then_some(parent));
+        let root = self.anchor.display_path();
+        for directory in dirs {
+            let path = crate::status::join(directory, b".gitattributes");
+            if let Some(data) = self.snapshot.bytes(&path) {
+                let label = root.join(gix::path::from_bstr(BStr::new(&path))?);
+                search.add_patterns_buffer(
+                    data,
+                    label,
+                    Some(root),
+                    &mut collection,
+                    directory.is_empty(),
+                )?;
+            }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-        _ => {}
+        search.add_patterns_buffer(
+            info,
+            root.join("info-attributes"),
+            Some(root),
+            &mut collection,
+            true,
+        )?;
+        Ok(AttributeRules {
+            parent: parent.to_vec(),
+            search,
+            collection,
+        })
     }
-    match std::fs::symlink_metadata(directory.join(name)) {
-        Ok(meta) if !meta.is_file() => Err(Error::UnsupportedCapability(
-            "non-regular metadata files in diff",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        _ => Ok(()),
-    }
-}
-
-#[cfg(unix)]
-fn native_path(bytes: &[u8]) -> Result<PathBuf, Error> {
-    use std::os::unix::ffi::OsStrExt;
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
-}
-#[cfg(not(unix))]
-fn native_path(bytes: &[u8]) -> Result<PathBuf, Error> {
-    Ok(PathBuf::from(
-        std::str::from_utf8(bytes).map_err(|_| Error::InvalidPath(bytes.to_vec()))?,
-    ))
-}
-#[cfg(unix)]
-fn path_bytes(path: &Path) -> Result<Vec<u8>, Error> {
-    use std::os::unix::ffi::OsStrExt;
-    Ok(path.as_os_str().as_bytes().to_vec())
-}
-#[cfg(not(unix))]
-fn path_bytes(path: &Path) -> Result<Vec<u8>, Error> {
-    Ok(path
-        .to_str()
-        .ok_or(Error::UnsupportedCapability("non-UTF-8 symlink target"))?
-        .as_bytes()
-        .to_vec())
-}
-#[cfg(unix)]
-fn regular_mode(meta: &std::fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    if meta.permissions().mode() & 0o100 != 0 {
-        0o100755
-    } else {
-        0o100644
-    }
-}
-#[cfg(not(unix))]
-fn regular_mode(_: &std::fs::Metadata) -> u32 {
-    0o100644
 }
 
 fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {

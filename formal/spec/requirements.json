@@ -85,14 +85,16 @@
     "REQ-FS-005": {
       "statement": "Windows links and renames use held directory handles and preserve lock identity through publication.",
       "tier": "os_oracle",
-      "status": "specified",
-      "notes": "PWR-197 tracks the handle-relative primitives and native NTFS evidence."
+      "status": "tested",
+      "rust_symbol": "crates/rgit-fs-win/src/tests.rs::relative_operations_preserve_identity_and_no_replace",
+      "notes": "Native Windows oracle exercises handle-relative link and lock rename with identity preservation."
     },
     "REQ-FS-006": {
       "statement": "Read-only commands use anchored traversal under concurrent path swaps.",
       "tier": "os_oracle",
-      "status": "specified",
-      "notes": "PWR-196 tracks the migration from read-only preflight to anchored I/O."
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fs_hardening.rs::readonly_inspection_confines_concurrent_path_swaps",
+      "notes": "Native symlink and junction swaps at tracked, untracked, index, tree, pack, and common metadata read boundaries. Alternate stores retain the transitional Gitoxide boundary."
     },
     "REQ-FS-007": {
       "statement": "Inspection preserves native index and tree path bytes.",

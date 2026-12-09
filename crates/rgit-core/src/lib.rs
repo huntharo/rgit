@@ -25,6 +25,7 @@ pub mod write;
 #[non_exhaustive]
 pub enum Error {
     Git(gix::Error),
+    Kernel(rgit_kernel::KernelError),
     UnexpectedKind {
         expected: ObjectKind,
         actual: ObjectKind,
@@ -68,6 +69,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Git(error) => write!(f, "{error}"),
+            Self::Kernel(error) => write!(f, "invalid repository data or operation: {error:?}"),
             Self::UnexpectedKind { expected, actual } => {
                 write!(f, "expected {expected}, found {actual}")
             }
@@ -143,6 +145,12 @@ impl From<std::io::Error> for Error {
 impl From<gix::Error> for Error {
     fn from(error: gix::Error) -> Self {
         Self::Git(error)
+    }
+}
+
+impl From<rgit_kernel::KernelError> for Error {
+    fn from(error: rgit_kernel::KernelError) -> Self {
+        Self::Kernel(error)
     }
 }
 

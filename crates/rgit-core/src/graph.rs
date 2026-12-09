@@ -1,9 +1,10 @@
 //! Ancestry comes only from parent edges, never dates or generation metadata.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use gix::bstr::ByteSlice;
+use rgit_kernel::{KernelError, dag::Dag};
 
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
@@ -24,16 +25,11 @@ impl Default for GraphLimits {
     }
 }
 
-struct Node {
-    id: ObjectId,
-    parents: Vec<usize>,
-}
-
 struct Graph {
-    nodes: Vec<Node>,
+    nodes: Vec<ObjectId>,
     roots: Vec<usize>,
-    /// Children precede parents; computed without recursion or timestamps.
-    order: Vec<usize>,
+    offsets: Vec<usize>,
+    parents: Vec<usize>,
 }
 
 impl Repository {
@@ -46,7 +42,7 @@ impl Repository {
     ) -> Result<Vec<ObjectId>, Error> {
         let roots = [self.commit_id(left)?, self.commit_id(right)?];
         let graph = self.commit_graph(&roots, limits)?;
-        Ok(graph.merge_bases())
+        graph.merge_bases()
     }
 
     pub fn is_ancestor(
@@ -57,13 +53,14 @@ impl Repository {
     ) -> Result<bool, Error> {
         let roots = [self.commit_id(ancestor)?, self.commit_id(descendant)?];
         let graph = self.commit_graph(&roots, limits)?;
-        Ok(graph.merge_bases().contains(&roots[0]))
+        Ok(graph.dag()?.is_ancestor(graph.roots[0], graph.roots[1])?)
     }
 
     /// Count unique reachable commits, treating shallow commits as roots.
     pub fn ancestor_count(&self, revision: &BStr, limits: GraphLimits) -> Result<usize, Error> {
         let root = self.commit_id(revision)?;
-        Ok(self.commit_graph(&[root], limits)?.nodes.len())
+        let graph = self.commit_graph(&[root], limits)?;
+        Ok(graph.dag()?.reachable_count(graph.roots[0])?)
     }
 
     fn commit_id(&self, revision: &BStr) -> Result<ObjectId, Error> {
@@ -161,58 +158,42 @@ impl Graph {
         for &id in roots {
             root_indices.push(Self::intern(id, limits, &mut nodes, &mut indices)?);
         }
-        let mut links = 0usize;
+        let mut edges = Vec::new();
+        let mut offsets = vec![0];
         let mut next = 0;
         while next < nodes.len() {
-            let parent_ids = parents(nodes[next].id)?;
-            if parent_ids.len() > limits.max_parent_links.saturating_sub(links) {
+            let parent_ids = parents(nodes[next])?;
+            if parent_ids.len() > limits.max_parent_links.saturating_sub(edges.len()) {
                 return Err(Error::GraphLimit {
                     resource: "parent links",
                     limit: limits.max_parent_links,
                 });
             }
-            links += parent_ids.len();
             for id in parent_ids {
-                let parent = Self::intern(id, limits, &mut nodes, &mut indices)?;
-                nodes[next].parents.push(parent);
+                edges.push(Self::intern(id, limits, &mut nodes, &mut indices)?);
             }
+            offsets.push(edges.len());
             next += 1;
-        }
-        let mut children = vec![0usize; nodes.len()];
-        for node in &nodes {
-            for &parent in &node.parents {
-                children[parent] += 1;
-            }
-        }
-        let mut ready: VecDeque<_> = children
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &count)| (count == 0).then_some(index))
-            .collect();
-        let mut order = Vec::with_capacity(nodes.len());
-        while let Some(index) = ready.pop_front() {
-            order.push(index);
-            for &parent in &nodes[index].parents {
-                children[parent] -= 1;
-                if children[parent] == 0 {
-                    ready.push_back(parent);
-                }
-            }
-        }
-        if order.len() != nodes.len() {
-            return Err(Error::GraphCycle);
         }
         Ok(Self {
             nodes,
             roots: root_indices,
-            order,
+            offsets,
+            parents: edges,
+        })
+    }
+
+    fn dag(&self) -> Result<Dag<'_>, Error> {
+        Dag::new(&self.offsets, &self.parents).map_err(|error| match error {
+            KernelError::Cycle => Error::GraphCycle,
+            other => other.into(),
         })
     }
 
     fn intern(
         id: ObjectId,
         limits: GraphLimits,
-        nodes: &mut Vec<Node>,
+        nodes: &mut Vec<ObjectId>,
         indices: &mut HashMap<ObjectId, usize>,
     ) -> Result<usize, Error> {
         if let Some(&index) = indices.get(&id) {
@@ -225,33 +206,20 @@ impl Graph {
             });
         }
         let index = nodes.len();
-        nodes.push(Node {
-            id,
-            parents: Vec::new(),
-        });
+        nodes.push(id);
         indices.insert(id, index);
         Ok(index)
     }
 
-    fn merge_bases(&self) -> Vec<ObjectId> {
-        let mut paint = vec![0u8; self.nodes.len()];
-        for (side, &index) in self.roots.iter().enumerate() {
-            paint[index] |= 1 << side;
-        }
-        let mut covered = vec![false; self.nodes.len()];
-        let mut result = Vec::new();
-        for &index in &self.order {
-            let common = paint[index] == 3;
-            if common && !covered[index] {
-                result.push(self.nodes[index].id);
-            }
-            for &parent in &self.nodes[index].parents {
-                paint[parent] |= paint[index];
-                covered[parent] |= common || covered[index];
-            }
-        }
-        result.sort();
-        result
+    fn merge_bases(&self) -> Result<Vec<ObjectId>, Error> {
+        let mut result: Vec<_> = self
+            .dag()?
+            .merge_base_all(self.roots[0], self.roots[1])?
+            .into_iter()
+            .map(|index| self.nodes[index])
+            .collect();
+        result.sort_unstable();
+        Ok(result)
     }
 }
 
@@ -293,7 +261,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            Graph::load(&[a], GraphLimits::default(), |_| Ok(vec![a])),
+            Graph::load(&[a], GraphLimits::default(), |_| Ok(vec![a]))?.dag(),
             Err(Error::GraphCycle)
         ));
         Ok(())
