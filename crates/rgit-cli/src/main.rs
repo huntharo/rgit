@@ -771,14 +771,21 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                 abort,
                 target,
             } = *args;
-            use rgit_core::write::{Hook, HookCall, HookRunner};
-            let hooks = external_git::Hooks::new(
-                &repo,
-                &directory,
-                &cli.config_overrides,
-                &[Hook::PostMerge],
-            )?;
             let request = integration_request(&repo, &messages)?;
+            let runner = if abort {
+                None
+            } else {
+                Some(external_git::Hooks::new(
+                    &repo,
+                    &directory,
+                    &cli.config_overrides,
+                    &MERGE_HOOKS,
+                )?)
+            };
+            let hooks = runner
+                .as_ref()
+                .filter(|runner| runner.any())
+                .map(|runner| rgit_core::write::CommitHooks { runner, no_verify });
             let result = if let Some(target) = target {
                 let policy = if ff_only {
                     MergePolicy::FastForwardOnly
@@ -787,52 +794,22 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                 } else {
                     MergePolicy::FastForward
                 };
-                repo.merge(os_bytes(&target)?, policy, &request)?
+                repo.merge_with_hooks(os_bytes(&target)?, policy, &request, hooks)?
             } else {
                 let recovery = RecoveryArgs {
                     resume,
                     skip: false,
                     abort,
                 };
-                if resume && let Some(default_message) = repo.integration_merge_message()? {
-                    let runner = external_git::Hooks::new(
-                        &repo,
-                        &directory,
-                        &cli.config_overrides,
-                        &COMMIT_HOOKS,
-                    )?;
-                    if runner.any() {
-                        let request = CommitRequest {
-                            message: if request.message.is_empty() {
-                                default_message
-                            } else {
-                                request.message
-                            },
-                            ..request
-                        };
-                        repo.commit_with_hooks(
-                            &request,
-                            false,
-                            rgit_core::signing::Signing::Config,
-                            Some(rgit_core::write::CommitHooks {
-                                runner: &runner,
-                                no_verify,
-                            }),
-                        )?;
-                        return Ok(0);
-                    }
-                }
-                repo.recover_history(
+                repo.recover_history_with_hooks(
                     HistoryKind::Merge,
                     recovery
                         .action()
                         .ok_or("merge requires a target or recovery action")?,
                     &request,
+                    hooks,
                 )?
             };
-            if !abort && matches!(result, HistoryOutcome::Complete) {
-                let _ = hooks.run(Hook::PostMerge, HookCall::new(&[b"0"]));
-            }
             return print_history(out, result);
         }
         Command::Workflow(WorkflowCommand::CherryPick(args)) => {
@@ -843,8 +820,25 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         }
         Command::Workflow(WorkflowCommand::Rebase(args)) => {
             let request = integration_request(&repo, &[])?;
-            let result = if let Some(action) = args.recovery.action() {
-                repo.recover_history(HistoryKind::Rebase, action, &request)?
+            let action = args.recovery.action();
+            let runner = if matches!(action, Some(HistoryAction::Abort)) {
+                None
+            } else {
+                Some(external_git::Hooks::new(
+                    &repo,
+                    &directory,
+                    &cli.config_overrides,
+                    &[rgit_core::write::Hook::PostRewrite],
+                )?)
+            };
+            let hooks = runner.as_ref().filter(|runner| runner.any()).map(|runner| {
+                rgit_core::write::CommitHooks {
+                    runner,
+                    no_verify: false,
+                }
+            });
+            let result = if let Some(action) = action {
+                repo.recover_history_with_hooks(HistoryKind::Rebase, action, &request, hooks)?
             } else {
                 fn arg(arg: &Option<OsString>) -> Result<Option<&[u8]>> {
                     Ok(arg.as_deref().map(os_bytes).transpose()?.map(AsRef::as_ref))
@@ -854,7 +848,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                 } else {
                     (arg(&args.upstream_or_branch)?, arg(&args.branch)?)
                 };
-                repo.rebase_with_options(
+                repo.rebase_with_hooks(
                     RebaseOptions {
                         upstream,
                         branch,
@@ -865,6 +859,7 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                         update_refs: args.update_refs,
                     },
                     &request,
+                    hooks,
                 )?
             };
             return print_history(out, result);
@@ -1155,6 +1150,18 @@ const COMMIT_HOOKS: [rgit_core::write::Hook; 5] = {
         Hook::CommitMsg,
         Hook::PostCommit,
         Hook::PostRewrite,
+    ]
+};
+
+const MERGE_HOOKS: [rgit_core::write::Hook; 6] = {
+    use rgit_core::write::Hook;
+    [
+        Hook::PreMergeCommit,
+        Hook::PreCommit,
+        Hook::PrepareCommitMsg,
+        Hook::CommitMsg,
+        Hook::PostCommit,
+        Hook::PostMerge,
     ]
 };
 
@@ -1763,7 +1770,17 @@ fn run_transport(
             } else {
                 PullPolicy::Merge
             };
-            let result = transport::pull(
+            let names: &[rgit_core::write::Hook] = if *rebase {
+                &[rgit_core::write::Hook::PostRewrite]
+            } else {
+                &MERGE_HOOKS
+            };
+            let runner = external_git::Hooks::new(&integration, dir, overrides, names)?;
+            let hooks = runner.any().then_some(rgit_core::write::CommitHooks {
+                runner: &runner,
+                no_verify: false,
+            });
+            let result = transport::pull_with_hooks(
                 &repo,
                 remote
                     .as_deref()
@@ -1778,6 +1795,7 @@ fn run_transport(
                 policy,
                 &request,
                 &transport_options(dir, Some(overrides))?,
+                hooks,
             )?;
             return print_history(out, result).map(Some);
         }

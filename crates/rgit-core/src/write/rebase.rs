@@ -75,6 +75,9 @@ pub(super) struct State {
     pub root_replay: bool,
     pub keep_empty: bool,
     pub updates: BTreeMap<Oid, RefUpdates>,
+    // One result per completed step, with null for the onto step, a skip,
+    // or an empty commit dropped by replay. None denotes a legacy journal.
+    pub rewrites: Option<Vec<Option<Oid>>>,
     pub position: usize,
     pub phase: Phase,
     pub fast_forward: bool,
@@ -91,8 +94,13 @@ impl State {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let advanced = self.root_replay || self.keep_empty || !self.updates.is_empty();
-        let mut raw = if advanced {
+        let advanced = self.root_replay
+            || self.keep_empty
+            || !self.updates.is_empty()
+            || self.rewrites.is_some();
+        let mut raw = if self.rewrites.is_some() {
+            b"rgit integration 4\n".to_vec()
+        } else if advanced {
             b"rgit integration 3\n".to_vec()
         } else if self.actions.is_empty() {
             b"rgit integration 1\n".to_vec()
@@ -159,6 +167,15 @@ impl State {
                 }
             }
         }
+        if let Some(rewrites) = &self.rewrites {
+            if self.kind != HistoryKind::Rebase || rewrites.len() != self.position {
+                return Err(WorkflowError::Malformed("rebase rewrite journal").into());
+            }
+            for &id in rewrites {
+                raw.extend_from_slice(&hex(id)?);
+                raw.push(b'\n');
+            }
+        }
         raw.extend_from_slice(&self.label);
         raw.push(b'\n');
         raw.extend_from_slice(&self.message);
@@ -168,6 +185,38 @@ impl State {
         Ok(raw)
     }
 
+    pub fn rewrite_input(&self) -> Result<Vec<u8>, Error> {
+        let Some(rewrites) = &self.rewrites else {
+            return Ok(Vec::new());
+        };
+        let mut input = Vec::new();
+        let mut first = usize::from(!self.root_replay);
+        while first < rewrites.len() {
+            let mut end = first + 1;
+            while end < rewrites.len()
+                && self
+                    .actions
+                    .get(end)
+                    .is_some_and(|&action| action != ReplayAction::Pick)
+            {
+                end += 1;
+            }
+            if let Some(new) = rewrites[first..end].iter().rev().flatten().next() {
+                let new = new.to_hex()?;
+                for (index, slot) in rewrites.iter().enumerate().take(end).skip(first) {
+                    if slot.is_some() {
+                        input.extend_from_slice(&self.todo[index].to_hex()?);
+                        input.push(b' ');
+                        input.extend_from_slice(&new);
+                        input.push(b'\n');
+                    }
+                }
+            }
+            first = end;
+        }
+        Ok(input)
+    }
+
     fn decode(raw: &[u8], hash: HashKind) -> Result<Self, Error> {
         let invalid = || WorkflowError::Malformed("integration journal");
         let mut chunks = raw.split(|&byte| byte == b'\n');
@@ -175,6 +224,7 @@ impl State {
             Some(b"rgit integration 1") => 1,
             Some(b"rgit integration 2") => 2,
             Some(b"rgit integration 3") => 3,
+            Some(b"rgit integration 4") => 4,
             _ => return Err(invalid().into()),
         };
         let kind = HistoryKind::parse(chunks.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -236,7 +286,7 @@ impl State {
             Vec::new()
         };
         let mut updates = BTreeMap::<Oid, RefUpdates>::new();
-        let (root_replay, keep_empty) = if version == 3 {
+        let (root_replay, keep_empty) = if version >= 3 {
             let mut flags = chunks
                 .next()
                 .ok_or_else(invalid)?
@@ -306,6 +356,19 @@ impl State {
         if !root_replay && !actions.is_empty() && actions.get(1) != Some(&ReplayAction::Pick) {
             return Err(invalid().into());
         }
+        let rewrites = if version >= 4 {
+            let mut rewrites = Vec::with_capacity(position);
+            for step in 0..position {
+                let rewritten = optional_oid(hash, chunks.next().ok_or_else(invalid)?)?;
+                if step == 0 && !root_replay && rewritten.is_some() {
+                    return Err(invalid().into());
+                }
+                rewrites.push(rewritten);
+            }
+            Some(rewrites)
+        } else {
+            None
+        };
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
         if (kind == HistoryKind::Rebase) != onto.is_some()
@@ -326,6 +389,7 @@ impl State {
             root_replay,
             keep_empty,
             updates,
+            rewrites,
             position,
             phase,
             fast_forward,
@@ -421,6 +485,7 @@ mod tests {
                 root_replay: false,
                 keep_empty: false,
                 updates: BTreeMap::new(),
+                rewrites: None,
                 label: Vec::new(),
                 message: Vec::new(),
             };

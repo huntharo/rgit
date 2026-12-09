@@ -359,19 +359,11 @@ impl Repository {
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let signer = self.commit_signer(signing)?;
         if !all
-            && hooks.is_none()
-            && let Some(outcome) = self.commit_integration_merge(request, signer.as_ref())?
+            && let Some(outcome) =
+                self.commit_integration_merge(request, signer.as_ref(), hooks.as_ref())?
         {
-            return Ok((outcome, request.message.clone()));
-        }
-        if !all && hooks.is_some() && self.integration_merge_message()?.is_some() {
-            let mut request = request.clone();
-            request.message =
-                self.commit_hook_message(hooks.as_ref(), &request.message, false, true, None)?;
-            if let Some(outcome) = self.commit_integration_merge(&request, signer.as_ref())? {
-                post_commit(hooks.as_ref());
-                return Ok((outcome, request.message));
-            }
+            post_commit(hooks.as_ref());
+            return Ok(outcome);
         }
         self.commit_index(
             Some(&request.message),
@@ -765,7 +757,7 @@ impl Repository {
         ))
     }
 
-    fn commit_hook_message(
+    pub(super) fn commit_hook_message(
         &self,
         options: Option<&CommitHooks<'_>>,
         message: &[u8],
@@ -793,15 +785,8 @@ impl Repository {
         let name = b"COMMIT_EDITMSG";
         let git = self.inner.git_anchor();
         hooks::write_message(git, name, message)?;
-        let absolute = self.git_dir().join("COMMIT_EDITMSG");
-        let path = if self
-            .work_dir()
-            .is_some_and(|root| self.git_dir() == root.join(".git"))
-        {
-            b".git/COMMIT_EDITMSG".as_slice()
-        } else {
-            absolute.as_os_str().as_encoded_bytes()
-        };
+        let path = hooks::message_path(self, "COMMIT_EDITMSG");
+        let path = path.as_os_str().as_encoded_bytes();
         if prepare {
             if reused_message {
                 run(Hook::PrepareCommitMsg, &[path, b"commit", b"HEAD"])?;
@@ -1044,7 +1029,7 @@ fn invalid_input(message: &'static str) -> Error {
     )))
 }
 
-fn post_commit(options: Option<&CommitHooks<'_>>) {
+pub(super) fn post_commit(options: Option<&CommitHooks<'_>>) {
     if let Some(options) = options {
         let mut call = HookCall::new(&[]);
         call.no_editor = true;

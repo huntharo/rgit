@@ -1031,11 +1031,15 @@ conditions are `gitdir:`, `gitdir/i:`, `onbranch:`, and
 
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,
-post-commit, pre-push, post-checkout, post-merge, amend post-rewrite,
-applypatch-msg, and pre-applypatch. Commit and push bypass their verifiable
-hooks with `--no-verify` or `-n`. These flags also bypass mail hooks for
-`am`. A continued merge can run commit hooks. Automatic merge commit
-hooks and rebase post-rewrite are outside this implementation. Hooks
+post-commit, pre-push, post-checkout, post-merge, post-rewrite,
+applypatch-msg, and pre-applypatch. Commit, merge, and push bypass their
+verifiable hooks with `--no-verify` or `-n`. These flags also bypass mail
+hooks for `am`. An automatic merge commit runs pre-merge-commit and the
+message hooks against the staged merge. A rejected hook leaves a stopped
+merge with the original HEAD. A successful fast-forward or automatic merge
+runs post-merge. Finishing a stopped merge runs the commit hooks and
+post-commit. Rebase sends the old and new commit IDs to post-rewrite
+once it has published its branch and cleared the journal. Hooks
 that replace the temporary index during `commit -a` are refused.
 Windows native programs use executable files with the `.exe` extension.
 

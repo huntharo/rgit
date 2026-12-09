@@ -1,6 +1,24 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-WRITE-492": {
+      "statement": "Automatic and manually completed merges run their distinct hook sequences and keep HEAD unchanged on hook rejection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::merge_hooks_match_git_for_automatic_and_manual_publication"
+    },
+    "REQ-WRITE-493": {
+      "statement": "Rebase reports each rewritten commit and uses the final folded result for squash and fixup groups.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::rebase_post_rewrite_matches_git_for_picks_and_folds"
+    },
+    "REQ-WRITE-494": {
+      "statement": "A completed rewrite survives a process abort at journal publication and appears once in the final post-rewrite input.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::rebase_post_rewrite_retains_committed_mappings_after_interruption"
+    },
     "REQ-FS-405": {
       "statement": "Config scopes, precedence and conditional includes agree with C Git across both object formats and ref stores.",
       "tier": "os_oracle",

@@ -389,3 +389,204 @@ fn applypatch_hooks_can_edit_and_reject_a_staged_patch() -> Result {
     ok(both(&receiver, false).args(["fsck", "--strict"]))?;
     Ok(())
 }
+
+fn change(repo: &Path, leaf: &str, value: &[u8], message: &str) -> Result {
+    fs::write(repo.join(leaf), value)?;
+    ok(both(repo, false).args(["add", leaf]))?;
+    ok(both(repo, false).args(["commit", "-m", message]))?;
+    Ok(())
+}
+
+fn head(repo: &Path) -> Result<String> {
+    Ok(
+        String::from_utf8(ok(both(repo, false).args(["rev-parse", "HEAD"]))?.stdout)?
+            .trim()
+            .to_owned(),
+    )
+}
+
+#[test]
+fn merge_hooks_match_git_for_automatic_and_manual_publication() -> Result {
+    let temp = tempfile::tempdir()?;
+    for hash in ["sha1", "sha256"] {
+        for storage in ["files", "reftable"] {
+            for scenario in ["automatic", "no-verify", "rejected", "ff"] {
+                let mut traces = Vec::new();
+                for rgit in [false, true] {
+                    let repo = temp
+                        .path()
+                        .join(format!("{hash}-{storage}-{scenario}-{rgit}"));
+                    initialize(&repo, hash, storage)?;
+                    change(&repo, "base", b"base\n", "base")?;
+                    ok(both(&repo, false).args(["checkout", "-b", "side"]))?;
+                    change(&repo, "side", b"side\n", "side")?;
+                    ok(both(&repo, false).args(["checkout", "group/main"]))?;
+                    if scenario != "ff" {
+                        change(&repo, "main", b"main\n", "main")?;
+                    }
+                    let old = head(&repo)?;
+                    let capture = r#"printf '%s|%s|%s\n' "$*" "$(git diff --cached --name-only)" "$GIT_INDEX_FILE" >> trace"#;
+                    let hooks = repo.join(".git/hooks");
+                    for name in [
+                        "pre-merge-commit",
+                        "pre-commit",
+                        "prepare-commit-msg",
+                        "commit-msg",
+                        "post-commit",
+                        "post-merge",
+                    ] {
+                        let capture = format!("printf '{name}|' >> trace\n{capture}");
+                        let behavior = match name {
+                            "prepare-commit-msg" => r#"printf 'message from prepare\n' > "$1""#,
+                            "commit-msg" => "test ! -f reject",
+                            _ => "true",
+                        };
+                        script(&hooks.join(name), &format!("{capture}\n{behavior}"))?;
+                    }
+                    let mut cmd = both(&repo, rgit);
+                    cmd.env("GIT_EDITOR", ":")
+                        .args(["merge", "-m", "merge", "side"]);
+                    match scenario {
+                        "rejected" => {
+                            fs::write(repo.join("reject"), b"")?;
+                            assert!(!cmd.output()?.status.success());
+                            assert_eq!(head(&repo)?, old);
+                            assert!(repo.join(".git/MERGE_HEAD").is_file());
+                            assert_eq!(
+                                ok(both(&repo, false).args(["diff", "--cached", "--name-only"]))?
+                                    .stdout,
+                                b"side\n"
+                            );
+                            fs::remove_file(repo.join("reject"))?;
+                            ok(both(&repo, rgit)
+                                .env("GIT_EDITOR", ":")
+                                .args(["merge", "--continue"]))?;
+                        }
+                        "no-verify" => {
+                            ok(cmd.arg("--no-verify"))?;
+                        }
+                        _ => {
+                            ok(&mut cmd)?;
+                        }
+                    }
+                    assert_ne!(head(&repo)?, old);
+                    assert!(!repo.join(".git/MERGE_HEAD").exists());
+                    let subject = if scenario == "ff" {
+                        b"side\n".as_slice()
+                    } else {
+                        b"message from prepare\n"
+                    };
+                    assert_eq!(
+                        ok(both(&repo, false).args(["log", "-1", "--format=%s"]))?.stdout,
+                        subject
+                    );
+                    ok(both(&repo, false).args(["fsck", "--strict"]))?;
+                    traces.push(fs::read_to_string(repo.join("trace"))?);
+                }
+                assert_eq!(traces[1], traces[0], "{hash}/{storage}/{scenario}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rebase_post_rewrite_matches_git_for_picks_and_folds() -> Result {
+    let temp = tempfile::tempdir()?;
+    for hash in ["sha1", "sha256"] {
+        for storage in ["files", "reftable"] {
+            let mut outputs = Vec::new();
+            for rgit in [false, true] {
+                let repo = temp.path().join(format!("{hash}-{storage}-{rgit}"));
+                initialize(&repo, hash, storage)?;
+                change(&repo, "base", b"base\n", "base")?;
+                ok(both(&repo, false).args(["checkout", "-b", "side"]))?;
+                change(&repo, "side", b"side\n", "topic A")?;
+                let first = head(&repo)?;
+                change(&repo, "second", b"another\n", "topic B")?;
+                let second = head(&repo)?;
+                change(&repo, "side", b"side\nfixup\n", "fixup! topic A")?;
+                let fold = head(&repo)?;
+                ok(both(&repo, false).args(["checkout", "group/main"]))?;
+                change(&repo, "main", b"main\n", "main")?;
+                ok(both(&repo, false).args(["checkout", "side"]))?;
+                script(
+                    &repo.join(".git/hooks/post-rewrite"),
+                    r#"printf '%s\n' "$*" > rewrite-kind
+git symbolic-ref HEAD > rewrite-head
+cat > rewrites"#,
+                )?;
+                ok(both(&repo, rgit).args(["rebase", "--autosquash", "group/main"]))?;
+                assert_eq!(fs::read(repo.join("rewrite-kind"))?, b"rebase\n");
+                assert_eq!(fs::read(repo.join("rewrite-head"))?, b"refs/heads/side\n");
+                assert!(!repo.join(".git/rebase-merge").exists());
+                let final_chain =
+                    ok(both(&repo, false).args(["rev-list", "--reverse", "group/main..HEAD"]))?
+                        .stdout;
+                let final_chain = std::str::from_utf8(&final_chain)?
+                    .lines()
+                    .collect::<Vec<_>>();
+                assert_eq!(final_chain.len(), 2);
+                let raw = fs::read_to_string(repo.join("rewrites"))?;
+                assert_eq!(
+                    raw,
+                    format!(
+                        "{first} {}\n{fold} {}\n{second} {}\n",
+                        final_chain[0], final_chain[0], final_chain[1]
+                    )
+                );
+                outputs.push(raw);
+            }
+            assert_eq!(outputs[1], outputs[0], "{hash}/{storage}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn rebase_post_rewrite_retains_committed_mappings_after_interruption() -> Result {
+    use std::os::unix::process::ExitStatusExt;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("resume");
+    initialize(&repo, "sha256", "reftable")?;
+    change(&repo, "base", b"base\n", "base")?;
+    ok(both(&repo, false).args(["checkout", "-b", "side"]))?;
+    change(&repo, "first", b"first\n", "first")?;
+    let first = head(&repo)?;
+    change(&repo, "last", b"last\n", "last")?;
+    let last = head(&repo)?;
+    ok(both(&repo, false).args(["checkout", "group/main"]))?;
+    change(&repo, "main", b"main\n", "main")?;
+    ok(both(&repo, false).args(["checkout", "side"]))?;
+    script(
+        &repo.join(".git/hooks/post-rewrite"),
+        "printf '%s\\n' \"$1\" >> deliveries; cat >> deliveries",
+    )?;
+
+    let cut = both(&repo, true)
+        .args(["rebase", "group/main"])
+        .env("RGIT_FAILPOINT", "integration.rewrite-recorded")
+        .output()?;
+    assert_eq!(cut.status.signal(), Some(6), "{cut:?}");
+    assert!(!repo.join("deliveries").exists());
+    let rewritten_first = head(&repo)?;
+    assert_ne!(rewritten_first, first);
+    // The subprocess is dead. Clear the lock that the abort left behind.
+    fs::remove_file(repo.join(".git/worktrees.rgit.lock"))?;
+    ok(both(&repo, true).args(["rebase", "--continue"]))?;
+    let rewritten_last = head(&repo)?;
+    assert_ne!(rewritten_last, last);
+    let expect = format!("rebase\n{first} {rewritten_first}\n{last} {rewritten_last}\n");
+    assert_eq!(fs::read_to_string(repo.join("deliveries"))?, expect);
+    assert!(
+        !both(&repo, true)
+            .args(["rebase", "--continue"])
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(repo.join("deliveries"))?, expect);
+    ok(both(&repo, false).args(["fsck", "--strict"]))?;
+    Ok(())
+}

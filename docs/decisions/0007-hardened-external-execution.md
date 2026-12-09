@@ -100,6 +100,24 @@ original HEAD for mailbox recovery. Post-commit, post-merge, and
 post-rewrite results cannot undo publication. Post-checkout returns its
 status to the caller after the checkout succeeds.
 
+A clean automatic merge with message hooks stages its index and writes its
+merge markers before running the hooks, without moving HEAD. A rejection or
+an interruption at that boundary leaves the merge available to continue or
+abort. Hook edits to MERGE_MSG and the staged index feed the existing merge
+publication checks. Successful automatic merges and fast-forwards run
+post-merge. Manually completing a stopped merge follows the commit hook
+sequence instead.
+
+The rebase journal records rewrite results together with completed replay
+steps. Fixups and squashes map their original commits to the final folded
+commit. The `integration.rewrite-recorded` failpoint stops after the
+updated journal is durable. On completion, the engine clears the journal
+and releases its repository guard before sending the rewrite list to the
+hook. Post hooks are best effort: a process interruption after journal
+retirement can miss the notification, and recovery does not repeat a
+notification after retirement. Older journals have no historical rewrite
+list.
+
 Credential helpers run only after a Smart HTTP 401. The request is sent
 over stdin and the response is bounded to 64 KiB. Helper-produced Basic
 credentials stay on the origin selected by the transport. With plain HTTP

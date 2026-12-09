@@ -332,6 +332,18 @@ pub fn pull(
     request: &crate::write::CommitRequest,
     options: &Options,
 ) -> Result<crate::write::HistoryOutcome, Error> {
+    pull_with_hooks(repo, remote, branch, policy, request, options, None)
+}
+
+pub fn pull_with_hooks(
+    repo: &super::TransportRepository,
+    remote: Option<&[u8]>,
+    branch: Option<&[u8]>,
+    policy: PullPolicy,
+    request: &crate::write::CommitRequest,
+    options: &Options,
+    hooks: Option<crate::write::CommitHooks<'_>>,
+) -> Result<crate::write::HistoryOutcome, Error> {
     use crate::write::MergePolicy;
 
     repo.0.preflight_integration(request)?;
@@ -365,14 +377,24 @@ pub fn pull(
         .ok_or(Error::Protocol("remote branch not advertised"))?
         .to_string();
     let result = match policy {
-        PullPolicy::FastForwardOnly => {
+        PullPolicy::FastForwardOnly => repo.0.merge_with_hooks(
+            target.as_bytes(),
+            MergePolicy::FastForwardOnly,
+            request,
+            hooks,
+        ),
+        PullPolicy::Merge => {
             repo.0
-                .merge(target.as_bytes(), MergePolicy::FastForwardOnly, request)
+                .merge_with_hooks(target.as_bytes(), MergePolicy::FastForward, request, hooks)
         }
-        PullPolicy::Merge => repo
-            .0
-            .merge(target.as_bytes(), MergePolicy::FastForward, request),
-        PullPolicy::Rebase => repo.0.rebase(target.as_bytes(), None, request),
+        PullPolicy::Rebase => repo.0.rebase_with_hooks(
+            crate::write::RebaseOptions {
+                upstream: Some(target.as_bytes()),
+                ..Default::default()
+            },
+            request,
+            hooks,
+        ),
     };
     Ok(result?)
 }

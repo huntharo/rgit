@@ -109,6 +109,9 @@ pub struct RebaseOptions<'a> {
     pub update_refs: bool,
 }
 
+use super::hooks::{self, Hook, HookCall};
+use super::{CommitHooks, commit::post_commit};
+
 impl Repository {
     /// Open a files-ref or standalone reftable repository for integration.
     pub fn discover_integration(path: &std::path::Path) -> Result<Self, Error> {
@@ -141,7 +144,18 @@ impl Repository {
         policy: MergePolicy,
         request: &CommitRequest,
     ) -> Result<HistoryOutcome, Error> {
-        let history = History::open(self, request)?;
+        self.merge_with_hooks(target, policy, request, None)
+    }
+
+    pub fn merge_with_hooks(
+        &self,
+        target: &[u8],
+        policy: MergePolicy,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<HistoryOutcome, Error> {
+        let mut history = History::open(self, request)?;
+        history.hooks = hooks;
         let (head, old) = history.start()?;
         let target_oid = history.local.resolve_commit(target)?;
         let base = history.base(old, target_oid)?;
@@ -222,12 +236,22 @@ impl Repository {
         options: RebaseOptions<'_>,
         request: &CommitRequest,
     ) -> Result<HistoryOutcome, Error> {
+        self.rebase_with_hooks(options, request, None)
+    }
+
+    pub fn rebase_with_hooks(
+        &self,
+        options: RebaseOptions<'_>,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<HistoryOutcome, Error> {
         if options.root == options.upstream.is_some() {
             return Err(Error::UnsupportedCapability(
                 "rebase requires --root or an upstream",
             ));
         }
-        let history = History::open(self, request)?;
+        let mut history = History::open(self, request)?;
+        history.hooks = hooks;
         let (previous, previous_tip) = history.start()?;
         let branch = options
             .branch
@@ -315,6 +339,7 @@ impl Repository {
         }
         let mut state = State::new(HistoryKind::Rebase, head, old, todo);
         state.onto = onto;
+        state.rewrites = Some(Vec::new());
         state.root_replay = root_replay;
         state.keep_empty = options.keep_empty;
         state.actions = actions;
@@ -343,17 +368,29 @@ impl Repository {
         action: HistoryAction,
         request: &CommitRequest,
     ) -> Result<HistoryOutcome, Error> {
-        let history = History::open(self, request)?;
-        let _guard = history.local.worktrees_lock()?;
+        self.recover_history_with_hooks(kind, action, request, None)
+    }
+
+    pub fn recover_history_with_hooks(
+        &self,
+        kind: HistoryKind,
+        action: HistoryAction,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<HistoryOutcome, Error> {
+        let mut history = History::open(self, request)?;
+        history.hooks = hooks;
+        let guard = history.local.worktrees_lock()?;
         let mut state = State::load(&history.local.git, history.local.hash())?
             .filter(|state| state.kind == kind)
             .ok_or(Error::UnsupportedCapability(
                 "no matching rgit integration in progress",
             ))?;
-        match action {
+        let mut manual_merge = false;
+        let outcome = match action {
             HistoryAction::Abort => {
                 history.abort(&state)?;
-                Ok(HistoryOutcome::Complete)
+                return Ok(HistoryOutcome::Complete);
             }
             HistoryAction::Skip if kind != HistoryKind::Merge => {
                 if !matches!(state.phase, Phase::Stopped(_)) {
@@ -364,16 +401,31 @@ impl Repository {
                 history.restore(&state, state.current)?;
                 self.rerere_clear()?;
                 history.advance(&mut state, None)?;
-                history.run(&mut state)
+                history.run(&mut state)?
             }
-            HistoryAction::Skip => Err(Error::UnsupportedCapability("merge --skip")),
+            HistoryAction::Skip => return Err(Error::UnsupportedCapability("merge --skip")),
             HistoryAction::Continue => {
                 if matches!(state.phase, Phase::Stopped(_)) {
-                    history.commit_resolution(&mut state, None)?;
+                    manual_merge = kind == HistoryKind::Merge;
+                    let message = if manual_merge && history.hooks.is_some() {
+                        Some(history.manual_merge_message(&state, &request.message)?)
+                    } else {
+                        None
+                    };
+                    history.commit_resolution(&mut state, None, message.as_deref())?;
                 }
-                history.run(&mut state)
+                history.run(&mut state)?
+            }
+        };
+        drop(guard);
+        if matches!(outcome, HistoryOutcome::Complete) {
+            if manual_merge {
+                post_commit(history.hooks.as_ref());
+            } else {
+                history.notify_completion(&state)?;
             }
         }
+        Ok(outcome)
     }
 
     /// The default message for committing a stopped merge without an editor.
@@ -393,7 +445,8 @@ impl Repository {
         &self,
         request: &CommitRequest,
         signer: Option<&crate::signing::Signer>,
-    ) -> Result<Option<CommitOutcome>, Error> {
+        hooks: Option<&CommitHooks<'_>>,
+    ) -> Result<Option<(CommitOutcome, Vec<u8>)>, Error> {
         let git = self.git_dir_anchor()?;
         let Some(mut state) = State::load(&git, self.object_hash())? else {
             return Ok(None);
@@ -419,9 +472,11 @@ impl Repository {
         {
             return Err(WorkflowError::Conflict(JOURNAL.to_vec()).into());
         }
-        let commit = history.commit_resolution(&mut state, signer)?;
+        let message = history.merge_message(&state, &request.message)?;
+        let message = self.commit_hook_message(hooks, &message, false, true, None)?;
+        let commit = history.commit_resolution(&mut state, signer, Some(&message))?;
         history.finish(&state)?;
-        Ok(Some(commit))
+        Ok(Some((commit, message)))
     }
 }
 
@@ -438,6 +493,7 @@ impl State {
             root_replay: false,
             keep_empty: false,
             updates: BTreeMap::new(),
+            rewrites: None,
             position: 0,
             phase: Phase::Ready,
             fast_forward: false,
@@ -474,6 +530,7 @@ struct History<'a> {
     local: LocalRepository,
     db: ObjectDatabase,
     request: &'a CommitRequest,
+    hooks: Option<CommitHooks<'a>>,
 }
 
 impl<'a> History<'a> {
@@ -512,6 +569,7 @@ impl<'a> History<'a> {
             local,
             db,
             request,
+            hooks: None,
         })
     }
 
@@ -615,7 +673,7 @@ impl<'a> History<'a> {
     }
 
     fn begin(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
-        let _guard = self.local.worktrees_lock()?;
+        let guard = self.local.worktrees_lock()?;
         self.no_operation()?;
         self.local
             .check_head(&state.original_head, Some(state.original))?;
@@ -626,7 +684,12 @@ impl<'a> History<'a> {
             self.clean_external_merge(&previous)?;
         }
         self.install(state, plan, true)?;
-        self.run(state)
+        let outcome = self.run(state)?;
+        drop(guard);
+        if matches!(outcome, HistoryOutcome::Complete) {
+            self.notify_completion(state)?;
+        }
+        Ok(outcome)
     }
 
     fn run(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
@@ -799,6 +862,16 @@ impl<'a> History<'a> {
             second,
         } = prepared;
         let conflict = !plan.stages.is_empty();
+        let merge_hooks = if !conflict && second.is_some() {
+            self.hooks.as_ref().filter(|options| {
+                options.runner.enabled(Hook::PrepareCommitMsg)
+                    || (!options.no_verify
+                        && (options.runner.enabled(Hook::PreMergeCommit)
+                            || options.runner.enabled(Hook::CommitMsg)))
+            })
+        } else {
+            None
+        };
         let mut index_lock = LockFile::acquire_at(&self.local.git, b"index")?;
         let head_lock = LockFile::acquire_at(&self.local.git, HEAD)?;
         let expected = state.head();
@@ -837,7 +910,7 @@ impl<'a> History<'a> {
             }
         }
         let worktree = self.write_tree(&plan.worktree)?;
-        let result = if conflict {
+        let result = if conflict || merge_hooks.is_some() {
             None
         } else if let Some(request) = &request {
             Some(
@@ -861,7 +934,7 @@ impl<'a> History<'a> {
         index_lock.sync_content()?;
         state.phase = Phase::Applying(worktree);
         self.write_state(state)?;
-        if conflict {
+        if conflict || merge_hooks.is_some() {
             self.stop_markers(
                 state,
                 &request
@@ -894,7 +967,12 @@ impl<'a> History<'a> {
             "integration.stopped"
         } else {
             "integration.after-index"
-        })
+        })?;
+        if let Some(options) = merge_hooks {
+            let message = self.automatic_merge_message(options)?;
+            self.commit_resolution(state, None, Some(&message))?;
+        }
+        Ok(())
     }
 
     fn keeps_empty(&self, state: &State, target: Oid) -> Result<bool, Error> {
@@ -922,10 +1000,51 @@ impl<'a> History<'a> {
             .collect())
     }
 
+    fn merge_message(&self, state: &State, supplied: &[u8]) -> Result<Vec<u8>, Error> {
+        // Validate stages before calling commit hooks for a manual resolution.
+        self.local.check_head(&state.head(), Some(state.current))?;
+        let snapshot = IndexSnapshot::read(&self.local.git)?;
+        indexed(&snapshot.decode(&self.local)?.entries)?;
+        if supplied.is_empty() {
+            hooks::read_message(&self.local.git, MESSAGE)
+        } else {
+            Ok(supplied.to_vec())
+        }
+    }
+
+    fn manual_merge_message(&self, state: &State, supplied: &[u8]) -> Result<Vec<u8>, Error> {
+        let message = self.merge_message(state, supplied)?;
+        self.repo
+            .commit_hook_message(self.hooks.as_ref(), &message, false, true, None)
+    }
+
+    fn automatic_merge_message(&self, options: &CommitHooks<'_>) -> Result<Vec<u8>, Error> {
+        let run = |hook, args: &[&[u8]]| {
+            let mut call = HookCall::new(args);
+            call.no_editor = true;
+            hooks::gate(options.runner, hook, call)
+        };
+        if !options.no_verify {
+            run(Hook::PreMergeCommit, &[])?;
+        }
+        let path = hooks::message_path(self.repo, "MERGE_MSG");
+        let path = path.as_os_str().as_encoded_bytes();
+        run(Hook::PrepareCommitMsg, &[path, b"merge"])?;
+        if !options.no_verify {
+            run(Hook::CommitMsg, &[path])?;
+        }
+        let edited = hooks::read_message(&self.local.git, MESSAGE)?;
+        if edited.trim_ascii().is_empty() {
+            return Err(WorkflowError::Malformed("empty merge message after hook").into());
+        }
+        Ok(edited)
+    }
+
     fn commit_resolution(
         &self,
         state: &mut State,
         signer: Option<&crate::signing::Signer>,
+        message: Option<&[u8]>,
     ) -> Result<CommitOutcome, Error> {
         let Phase::Stopped(worktree) = state.phase else {
             return Err(WorkflowError::Malformed("integration phase").into());
@@ -948,7 +1067,9 @@ impl<'a> History<'a> {
                 replay_change(&self.db, state.kind, state.todo[state.position])?,
             )?
         };
-        if state.kind != HistoryKind::Merge || request.message.is_empty() {
+        if let Some(message) = message {
+            request.message = message.to_vec();
+        } else if state.kind != HistoryKind::Merge || request.message.is_empty() {
             request.message = read(&self.local.git, MESSAGE, LIMIT)?
                 .ok_or(WorkflowError::Malformed("MERGE_MSG"))?;
         }
@@ -1267,6 +1388,13 @@ impl<'a> History<'a> {
 
     fn advance(&self, state: &mut State, result: Option<Oid>) -> Result<(), Error> {
         self.clear_stop(state.kind)?;
+        let rewritten = result.filter(|&id| {
+            (state.position != 0 || state.root_replay)
+                && (id != state.current || state.replaying_root())
+        });
+        if let Some(rewrites) = &mut state.rewrites {
+            rewrites.push(rewritten);
+        }
         if let Some(result) = result {
             state.current = result;
         }
@@ -1287,7 +1415,11 @@ impl<'a> History<'a> {
         }
         state.position = next;
         state.phase = Phase::Ready;
-        self.write_state(state)
+        self.write_state(state)?;
+        if state.rewrites.is_some() && rewritten.is_some() {
+            failpoint("integration.rewrite-recorded")?;
+        }
+        Ok(())
     }
 
     fn clear_stop(&self, kind: HistoryKind) -> Result<(), Error> {
@@ -1413,6 +1545,27 @@ impl<'a> History<'a> {
             }
         }
         self.clear_state(state)
+    }
+
+    fn notify_completion(&self, state: &State) -> Result<(), Error> {
+        let Some(options) = &self.hooks else {
+            return Ok(());
+        };
+        match state.kind {
+            HistoryKind::Merge => {
+                let _ = hooks::gate(options.runner, Hook::PostMerge, HookCall::new(&[b"0"]));
+            }
+            HistoryKind::Rebase if options.runner.enabled(Hook::PostRewrite) => {
+                let input = state.rewrite_input()?;
+                if !input.is_empty() {
+                    let mut call = HookCall::new(&[b"rebase"]);
+                    call.input = &input;
+                    let _ = hooks::gate(options.runner, Hook::PostRewrite, call);
+                }
+            }
+            HistoryKind::Rebase | HistoryKind::CherryPick | HistoryKind::Revert => {}
+        }
+        Ok(())
     }
 
     fn clear_state(&self, state: &State) -> Result<(), Error> {

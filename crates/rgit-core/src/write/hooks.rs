@@ -8,6 +8,7 @@ use crate::{Error, ObjectId, Repository, fsx::Anchor};
 #[derive(Clone, Copy)]
 pub enum Hook {
     PreCommit,
+    PreMergeCommit,
     PrepareCommitMsg,
     CommitMsg,
     PostCommit,
@@ -23,6 +24,7 @@ impl Hook {
     pub fn name(self) -> &'static str {
         match self {
             Self::PreCommit => "pre-commit",
+            Self::PreMergeCommit => "pre-merge-commit",
             Self::PrepareCommitMsg => "prepare-commit-msg",
             Self::CommitMsg => "commit-msg",
             Self::PostCommit => "post-commit",
@@ -96,5 +98,16 @@ impl Repository {
             .head_reference()?
             .1
             .map_or_else(|| ObjectId::null(self.object_hash()), Into::into))
+    }
+}
+
+pub(super) fn message_path(repo: &Repository, name: &str) -> std::path::PathBuf {
+    if repo
+        .work_dir()
+        .is_some_and(|root| repo.git_dir() == root.join(".git"))
+    {
+        std::path::Path::new(".git").join(name)
+    } else {
+        repo.git_dir().join(name)
     }
 }
