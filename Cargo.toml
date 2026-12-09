@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rgit-core", "crates/rgit-cli", "crates/rgit-fs-win"]
+members = ["crates/rgit-core", "crates/rgit-cli", "crates/rgit-kernel", "crates/rgit-fs-win"]
 resolver = "3"
 
 [workspace.package]

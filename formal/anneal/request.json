@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/rgit-kernel",
+    "crate_root": "src/lib.rs",
+    "crate_name": "rgit_kernel",
+    "edition": "2024",
+    "target": "x86_64-unknown-linux-gnu",
+    "source_files": [
+      "src/lib.rs",
+      "src/dag.rs",
+      "src/index.rs",
+      "src/oid.rs",
+      "src/path.rs",
+      "src/refname.rs",
+      "src/tree.rs",
+      "src/write_plan.rs"
+    ]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "dag::reached_from_both",
+      "oid::hex_byte",
+      "path::fold_ascii",
+      "refname::forbidden_byte"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "specification": "Specs.specs",
+    "sources": [
+      { "module": "Specs", "path": "Specs.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}
