@@ -1,5 +1,9 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::diff::WorktreeRead;
+use crate::fsx::{Anchor, Kind};
+use crate::inspection::{entries, validate_path};
 use crate::{Error, IndexEntry, Repository};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -18,30 +22,28 @@ pub struct StatusEntry {
 }
 
 impl Repository {
-    /// Compare content rather than trusting stat or fsmonitor validity. Never
-    /// write the index changes offered by Gitoxide's status iterator.
+    /// Compare anchored worktree content without trusting stat-cache matches.
     pub fn status(&self, untracked: UntrackedMode) -> Result<Vec<StatusEntry>, Error> {
-        use gix::status::index_worktree::iter::Summary;
-        if self.inner.workdir().is_none() {
-            return Err(Error::UnsupportedCapability("status in bare repositories"));
-        }
         self.inspection_execution_policy()?;
-        let entries = self.index_entries()?;
-        self.preflight_status_paths(&entries)?;
+        let wt = self.worktree_anchor()?;
+        let git = self.git_dir_anchor()?;
+        let common = self.common_anchor()?;
+        let entries = entries(&*self.read_index_anchored(&git)?);
         if entries.iter().any(|entry| entry.mode == 0o160000) {
             return Err(Error::UnsupportedCapability("submodule worktree status"));
         }
-        let head_id = self.inner.head_tree_id_or_empty()?.detach();
-        let head = self.tree_entries(crate::BStr::new(head_id.to_string().as_bytes()))?;
+        let head = self.head_entries(&git, &common)?;
         let staged = staged_changes(&head, &entries);
-        let indexed_paths: BTreeSet<_> =
-            entries.iter().map(|entry| entry.path.as_slice()).collect();
-        let entries_by_path: BTreeMap<_, _> = entries
-            .iter()
-            .filter(|entry| entry.stage == 0)
-            .map(|entry| (entry.path.as_slice(), entry))
-            .collect();
-        let mut filters = None;
+        let walk = walk_worktree(&wt)?;
+        let mut worktree = WorktreeRead::new(
+            self,
+            &wt,
+            &common,
+            &entries,
+            walk.iter()
+                .filter(|item| item.kind == Kind::Dir && !item.nested)
+                .map(|item| item.path.as_slice()),
+        )?;
         let mut result: BTreeMap<Vec<u8>, StatusEntry> = staged
             .into_iter()
             .map(|(path, code)| {
@@ -80,80 +82,19 @@ impl Repository {
                 },
             );
         }
-        let mut index = self.read_index()?;
-        // Git emits tracked changes before the separately sorted untracked
-        // group. A staged deletion can also be recreated as an untracked path.
-        let mut untracked_paths = BTreeSet::new();
-        // Every filesystem mtime represented by gix's unsigned seconds is at or
-        // after this timestamp. Even a stat match must take the racy-content
-        // comparison path. Explicit user opt-outs remain effective.
-        index.set_timestamp(std::time::UNIX_EPOCH.into());
-        for entry in index.entries_mut() {
-            entry.flags.remove(
-                gix::index::entry::Flags::UPTODATE | gix::index::entry::Flags::FSMONITOR_VALID,
-            );
-        }
-        let mode = match untracked {
-            UntrackedMode::None => gix::status::UntrackedFiles::None,
-            UntrackedMode::Normal => gix::status::UntrackedFiles::Collapsed,
-            UntrackedMode::All => gix::status::UntrackedFiles::Files,
-        };
-        let iter = self
-            .inner
-            .status(gix::progress::Discard)?
-            .index(index.into())
-            .untracked_files(mode)
-            .index_worktree_submodules(None)
-            .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
-            .into_iter(Vec::<gix::bstr::BString>::new())?;
-        for item in iter {
-            let item = item?;
-            let gix::status::Item::IndexWorktree(item) = item else {
+        for indexed in entries.iter().filter(|entry| entry.stage == 0) {
+            let Some((code, _)) = worktree.change(indexed)? else {
                 continue;
             };
-            let Some(summary) = item.summary() else {
-                continue;
-            };
-            let mut path = item.rela_path().to_vec();
-            if matches!(summary, Summary::Added) {
-                // Some directory walkers classify paths without stage two as
-                // untracked. Any conflict stage still makes the path tracked.
-                if indexed_paths.contains(path.as_slice()) {
-                    continue;
-                }
-                if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } = &item
-                    && entry.disk_kind.is_some_and(|kind| kind.is_dir())
-                {
-                    path.push(b'/');
-                }
-                untracked_paths.insert(path);
-                continue;
-            }
-            let mut code = match summary {
-                Summary::Removed => b'D',
-                Summary::TypeChange => b'T',
-                Summary::Modified => b'M',
-                Summary::IntentToAdd => b'A',
-                Summary::Conflict => continue,
-                _ => return Err(Error::UnsupportedCapability("worktree rewrite status")),
-            };
-            if matches!(code, b'M' | b'T') {
-                let indexed = entries_by_path
-                    .get(path.as_slice())
-                    .ok_or(Error::UnsupportedCapability("status without index entry"))?;
-                let Some(canonical_code) = self.canonical_worktree_change(indexed, &mut filters)?
-                else {
-                    continue;
-                };
-                code = canonical_code;
-            }
-            let entry = result.entry(path.clone()).or_insert(StatusEntry {
-                path,
+            let path = &indexed.path;
+            let entry = result.entry(path.clone()).or_insert_with(|| StatusEntry {
+                path: path.clone(),
                 index: b' ',
                 worktree: b' ',
             });
             entry.worktree = code;
         }
+        let untracked_paths = untracked_paths(&mut worktree, &entries, untracked, &walk)?;
         Ok(result
             .into_values()
             .chain(untracked_paths.into_iter().map(|path| StatusEntry {
@@ -190,111 +131,152 @@ impl Repository {
         }
         Ok(())
     }
+}
 
-    fn preflight_status_paths(&self, entries: &[IndexEntry]) -> Result<(), Error> {
-        use std::fs;
-        let root = self
-            .inner
-            .workdir()
-            .ok_or(Error::UnsupportedCapability("worktree required"))?;
-        for entry in entries {
-            crate::inspection::validate_path(&entry.path)?;
-            let mut path = root.to_owned();
-            let parts: Vec<_> = entry.path.split(|&byte| byte == b'/').collect();
-            for (index, part) in parts.iter().enumerate() {
-                path.push(gix::path::from_bstr(crate::BStr::new(part))?);
-                let metadata = match fs::symlink_metadata(&path) {
-                    Ok(value) => value,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                if index + 1 < parts.len() && metadata.is_symlink() {
-                    return Err(Error::UnsupportedCapability("symlinked tracked parent"));
-                }
-                if !(metadata.is_file() || metadata.is_dir() || metadata.is_symlink()) {
-                    return Err(Error::UnsupportedCapability(
-                        "special tracked worktree file",
-                    ));
-                }
-                // A nested .git marker suppresses the untracked directory walk,
-                // but tracked paths still consult attributes in these parents.
-                if index + 1 < parts.len() && metadata.is_dir() {
-                    for name in [".gitattributes", ".gitignore"] {
-                        regular_metadata_file(&path.join(name))?;
-                    }
-                }
-            }
-        }
-        let info_dir = self.inner.common_dir().join("info");
-        match fs::symlink_metadata(&info_dir) {
-            Ok(metadata) if metadata.is_symlink() || !metadata.is_dir() => {
+struct WalkEntry {
+    path: Vec<u8>,
+    parent: Option<usize>,
+    kind: Kind,
+    nested: bool,
+}
+
+/// Record anchored directory observations once. Ignored directories are
+/// included so their metadata is checked, but nested repositories are opaque.
+fn walk_worktree(anchor: &Anchor) -> Result<Vec<WalkEntry>, Error> {
+    let mut entries = Vec::new();
+    let mut pending = vec![None];
+    while let Some(parent) = pending.pop() {
+        let directory = parent.map_or(&[][..], |index: usize| {
+            let item: &WalkEntry = &entries[index];
+            item.path.as_slice()
+        });
+        for (name, kind) in anchor.read_dir(directory)? {
+            if entries.len() >= 1_000_000 {
                 return Err(Error::UnsupportedCapability(
-                    "symlink or special repository info directory",
+                    "worktree inspection entry limit",
                 ));
             }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
+            if name.eq_ignore_ascii_case(b".git") {
+                continue;
+            }
+            // The parent path is owned by the walk and stays byte-exact.
+            let directory = parent.map_or(&[][..], |index| entries[index].path.as_slice());
+            let path = join(directory, &name);
+            validate_path(&path)?;
+            let nested = kind == Kind::Dir && anchor.lstat(&join(&path, b".git"))?.is_some();
+            if kind == Kind::Dir && !nested {
+                crate::write::failpoint("inspect.before-untracked-descend")?;
+                pending.push(Some(entries.len()));
+            }
+            entries.push(WalkEntry {
+                path,
+                parent,
+                kind,
+                nested,
+            });
         }
-        for metadata in [
-            self.inner.common_dir().join("info/attributes"),
-            self.inner.common_dir().join("info/exclude"),
-        ] {
-            regular_metadata_file(&metadata)?;
-        }
-        // Metadata loaders can follow symlinks or block on special files. Inspect
-        // directory entries without following links before allowing the walk.
-        // This conservative scan includes ignored directories; it reads no file
-        // content and never descends into another repository or a symlink.
-        let mut pending = vec![root.to_owned()];
-        let mut seen = 0usize;
-        while let Some(directory) = pending.pop() {
-            for child in fs::read_dir(directory)? {
-                let child = child?;
-                seen += 1;
-                if seen > 1_000_000 {
-                    return Err(Error::UnsupportedCapability(
-                        "worktree metadata preflight entry limit",
-                    ));
-                }
-                let name = child.file_name();
-                if name == ".git" {
-                    continue;
-                }
-                if name == ".gitattributes" || name == ".gitignore" {
-                    regular_metadata_file(&child.path())?;
-                }
-                if child.file_type()?.is_dir() {
-                    let nested = child.path().join(".git");
-                    match fs::symlink_metadata(nested) {
-                        Ok(_) => continue,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            pending.push(child.path())
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
+    }
+    Ok(entries)
+}
+
+fn untracked_paths(
+    worktree: &mut WorktreeRead<'_>,
+    entries: &[IndexEntry],
+    mode: UntrackedMode,
+    walk: &[WalkEntry],
+) -> Result<BTreeSet<Vec<u8>>, Error> {
+    let mut untracked = BTreeSet::new();
+    if matches!(mode, UntrackedMode::None) {
+        return Ok(untracked);
+    }
+    let ignorecase = worktree.ignorecase;
+    let indexed: BTreeSet<_> = entries
+        .iter()
+        .map(|entry| untracked_key(&entry.path, ignorecase))
+        .collect();
+    let mut states = Vec::with_capacity(walk.len());
+    for (index, item) in walk.iter().enumerate() {
+        let (parent_ignored, mut collapsed) = item.parent.map_or((false, None), |i| states[i]);
+        let is_dir = item.kind == Kind::Dir;
+        let ignored = parent_ignored || worktree.is_ignored(&item.path, is_dir)?;
+        if is_dir && collapsed.is_none() && matches!(mode, UntrackedMode::Normal) {
+            let mut prefix = untracked_key(&item.path, ignorecase).into_owned();
+            prefix.push(b'/');
+            if !indexed
+                .range::<[u8], _>((
+                    std::ops::Bound::Included(prefix.as_slice()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some_and(|candidate| candidate.starts_with(&prefix))
+            {
+                collapsed = Some(index);
             }
         }
-        Ok(())
+        states.push((ignored, collapsed));
+        let observable = item.nested || matches!(item.kind, Kind::File { .. } | Kind::Symlink);
+        if !ignored
+            && observable
+            && !indexed.contains(untracked_key(&item.path, ignorecase).as_ref())
+        {
+            let mut path = collapsed.map_or(&item.path, |i| &walk[i].path).clone();
+            if collapsed.is_some() || item.nested {
+                path.push(b'/');
+            }
+            untracked.insert(path);
+        }
+    }
+    Ok(untracked)
+}
+
+fn untracked_key(path: &[u8], ignorecase: bool) -> Cow<'_, [u8]> {
+    if ignorecase {
+        Cow::Owned(
+            path.iter()
+                .copied()
+                .map(rgit_kernel::path::fold_ascii)
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(path)
     }
 }
 
-fn regular_metadata_file(path: &std::path::Path) -> Result<(), Error> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(metadata) if metadata.is_file() && metadata.len() <= 8 * 1024 * 1024 => Ok(()),
-        Ok(_) => Err(Error::UnsupportedCapability(
-            "symlink, special or oversized attribute/ignore file",
-        )),
+pub(crate) fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    if parent.is_empty() {
+        name.to_vec()
+    } else {
+        [parent, b"/", name].concat()
     }
+}
+
+/// Inspect each parent from the held root. A tracked path behind a link is
+/// refused, while a missing parent or one replaced by a file is a deletion.
+pub(crate) fn tracked_parents(
+    anchor: &Anchor,
+    path: &[u8],
+    mut visit: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    validate_path(path)?;
+    for (offset, &byte) in path.iter().enumerate() {
+        if byte != b'/' {
+            continue;
+        }
+        let parent = &path[..offset];
+        match anchor.lstat(parent)?.map(|meta| meta.kind) {
+            Some(Kind::Dir) => visit(parent)?,
+            Some(Kind::Symlink) => {
+                return Err(Error::UnsupportedCapability("symlinked tracked parent"));
+            }
+            Some(Kind::Other) => {
+                return Err(Error::UnsupportedCapability(
+                    "special tracked worktree file",
+                ));
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn staged_changes(head: &[IndexEntry], index: &[IndexEntry]) -> Vec<(Vec<u8>, u8)> {

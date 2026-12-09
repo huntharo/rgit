@@ -908,16 +908,30 @@ fn racy_same_second_edit(driver: Driver) -> Result {
     }
     for hash in Hash::ALL {
         let mut s = Scenario::init(driver, hash, "main")?;
+        git(&s.root(), &["config", "core.trustctime", "false"])?;
         let path = s.root().join("racy");
+        let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let set_mtime = |path: &std::path::Path| -> Result {
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(timestamp)?;
+            assert_eq!(fs::metadata(path)?.modified()?, timestamp);
+            Ok(())
+        };
         s.model.write(0, b"racy", b"version-1\n")?;
+        // Stage the exact timestamp we will restore. Delaying add across a
+        // wall-clock boundary cannot put the index in a different second.
+        set_mtime(&path)?;
         s.add(0, &[b"racy"])?;
-        let staged = fs::metadata(&path)?.modified()?;
+        let index = s.root().join(".git/index");
+        set_mtime(&index)?;
         s.model.write(0, b"racy", b"version-2\n")?;
-        fs::File::options()
-            .write(true)
-            .open(&path)?
-            .set_modified(staged)?;
-        assert_eq!(fs::metadata(&path)?.modified()?, staged);
+        set_mtime(&path)?;
+        assert_eq!(
+            fs::metadata(&path)?.modified()?,
+            fs::metadata(&index)?.modified()?
+        );
         let status = lifecycle_support::proc::run(driver.command(&s.root()).args([
             "status",
             "--porcelain=v1",

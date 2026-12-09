@@ -288,46 +288,102 @@ impl Repository {
         pathspecs: &[Vec<u8>],
         config: AddConfig,
     ) -> Result<Option<AddOutcome>, Error> {
-        let index_path = self.inner.index_path();
+        use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication, Target};
+
         let Some(prepared) = self.prepare_add(anchors, pathspecs, config)? else {
             return Ok(None);
         };
+        let hash = prepared.state.object_hash();
+        let kind = crate::inspection::kernel_hash(hash)?;
+        let expected = prepared
+            .snapshot
+            .as_ref()
+            .map(|bytes| {
+                crate::inspection::hash_bytes(hash, bytes).and_then(crate::inspection::kernel_oid)
+            })
+            .transpose()?;
+        let mut actions = Vec::new();
+        let mut paths = BTreeMap::new();
         for (path, id, symlink) in &prepared.blobs {
-            if self.object_is_durable(&anchors.common, id)? {
-                continue;
-            }
-            let (data, _, _) = read_worktree(&anchors.worktree, path, *symlink)?;
-            let written = self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)?;
-            if written != *id {
-                return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
+            let oid = crate::inspection::kernel_oid(*id)?;
+            if paths.insert(oid, (path, *symlink)).is_none() {
+                actions.push(ObjectAction::Install(oid));
             }
         }
-        super::failpoint("add.objects-written")?;
-        let mut lock = super::LockFile::acquire_at(&anchors.git, b"index")?;
-        if read_index_bytes(&anchors.git)?.map(|(bytes, _)| bytes) != prepared.snapshot {
-            return Ok(None);
+        let effects = write_plan::plan(true, kind, &actions, Publication::Index { expected })?;
+        let mut contents = None;
+        let mut lock = None;
+        let invalid_plan = || Error::from(rgit_kernel::KernelError::InvalidWritePlan);
+        for effect in effects {
+            match effect {
+                Effect::Preflight => {
+                    if prepared.changed {
+                        contents = Some(encode_index(&prepared.state)?);
+                    }
+                }
+                Effect::InstallObject(oid) => {
+                    let id = crate::inspection::object_id(oid);
+                    if self.object_is_durable(&anchors.common, &id)? {
+                        continue;
+                    }
+                    let &(path, symlink) = paths.get(&oid).ok_or_else(invalid_plan)?;
+                    let (data, _, _) = read_worktree(&anchors.worktree, path, symlink)?;
+                    let written =
+                        self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)?;
+                    if written != id {
+                        return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
+                    }
+                }
+                Effect::RequireDurableObject(_) => {
+                    // Installation or the already-present check above
+                    // synced the loose object and its fan-out directory.
+                }
+                Effect::AcquireTargetLock(Target::Index) => {
+                    super::failpoint("add.objects-written")?;
+                    lock = Some(super::LockFile::acquire_at(&anchors.git, b"index")?);
+                }
+                Effect::CompareUnderLock {
+                    target: Target::Index,
+                    expected,
+                } => {
+                    let current = read_index_bytes(&anchors.git)?.map(|(bytes, _)| bytes);
+                    let actual = current
+                        .as_ref()
+                        .map(|bytes| {
+                            crate::inspection::hash_bytes(hash, bytes)
+                                .and_then(crate::inspection::kernel_oid)
+                        })
+                        .transpose()?;
+                    if actual != expected || current != prepared.snapshot {
+                        return Ok(None);
+                    }
+                    if !prepared.changed {
+                        return Ok(Some(prepared.outcome));
+                    }
+                }
+                Effect::WriteAndSyncLock {
+                    target: Target::Index,
+                    ..
+                } => {
+                    let lock = lock.as_mut().ok_or_else(invalid_plan)?;
+                    lock.write_all(contents.as_deref().ok_or_else(invalid_plan)?)?;
+                    lock.sync_content()?;
+                    super::failpoint("add.index-locked")?;
+                }
+                Effect::ConfirmLockOwnership(Target::Index) => {
+                    lock.as_ref()
+                        .ok_or_else(invalid_plan)?
+                        .confirm_ownership()?;
+                }
+                Effect::RenameOwnedLock(Target::Index) => {
+                    lock.take().ok_or_else(invalid_plan)?.publish_synced()?;
+                }
+                Effect::SyncTargetDirectory(Target::Index) => {
+                    // The lock performs directory sync as part of publication.
+                }
+                _ => return Err(invalid_plan()),
+            }
         }
-        if !prepared.changed {
-            return Ok(Some(prepared.outcome));
-        }
-        let file = gix::index::File::from_state(prepared.state, index_path.clone());
-        let mut bytes = Vec::new();
-        file.write_to(
-            &mut bytes,
-            gix::index::write::Options {
-                extensions: gix::index::write::Extensions::Given {
-                    tree_cache: true,
-                    end_of_index_entry: false,
-                },
-                skip_hash: false,
-            },
-        )?;
-        lock.write_all(&bytes)?;
-        super::failpoint("add.index-locked")?;
-        // Post-publication errors (`lock::after_publication`) pass through
-        // unchanged: their text says the index was written, and `?` ends the
-        // operation instead of retrying. Any other error is pre-rename.
-        lock.commit()?;
         Ok(Some(prepared.outcome))
     }
 
@@ -352,18 +408,7 @@ impl Repository {
         // Like C Git, info/ is read from the common directory only. A
         // symlinked or special info/ is refused rather than read through
         // (or silently treated as absent).
-        let (info_exclude, info_attributes) = match anchors.common.lstat(b"info")? {
-            None => (None, None),
-            Some(meta) if meta.kind == Kind::Dir => (
-                read_metadata_leaf(&anchors.common, b"info/exclude")?,
-                read_metadata_leaf(&anchors.common, b"info/attributes")?,
-            ),
-            Some(_) => {
-                return Err(Error::UnsupportedCapability(
-                    "symlink or special .git/info directory",
-                ));
-            }
-        };
+        let (info_exclude, info_attributes) = read_info_metadata(&anchors.common)?;
 
         let mut tracked: BTreeMap<Vec<u8>, Tracked> = BTreeMap::new();
         for (position, entry) in state.entries().iter().enumerate() {
@@ -506,7 +551,6 @@ impl Repository {
 
         // Classify and drop no-op restages.
         let mut outcome = AddOutcome::default();
-        let mut invalidate = Vec::new();
         changes.retain(|path, change| {
             let existing = tracked
                 .get(path)
@@ -516,7 +560,6 @@ impl Repository {
                 (Change::Remove, None) => false,
                 (Change::Remove, Some(_)) => {
                     outcome.removed.push(path.clone());
-                    invalidate.push(path.clone());
                     true
                 }
                 (Change::Stage { mode, id, stat, .. }, Some(entry))
@@ -528,7 +571,6 @@ impl Repository {
                 }
                 (Change::Stage { .. }, _) => {
                     outcome.staged.push(path.clone());
-                    invalidate.push(path.clone());
                     true
                 }
             }
@@ -547,8 +589,7 @@ impl Repository {
             .collect();
         let changed = !changes.is_empty();
         if changed {
-            apply_changes(&mut state, &changes, &invalidate, snapshot.is_some());
-            state.verify_entries()?;
+            apply_changes(&mut state, &changes, snapshot.is_some());
         }
         Ok(Some(Prepared {
             snapshot,
@@ -596,10 +637,52 @@ fn check_replaceable(state: &gix::index::State, path: &[u8], slot: Tracked) -> R
     Ok(())
 }
 
+fn encode_index(state: &gix::index::State) -> Result<Vec<u8>, Error> {
+    use rgit_kernel::index;
+
+    let hash = state.object_hash();
+    let entries = crate::inspection::kernel_index_entries(state)?;
+    let version = if entries
+        .iter()
+        .any(|entry| entry.skip_worktree || entry.intent_to_add)
+    {
+        index::Version::V3
+    } else {
+        index::Version::V2
+    };
+    let mut bytes =
+        match index::encode_body(&entries, version, crate::inspection::kernel_hash(hash)?) {
+            Ok(bytes) => bytes,
+            // The kernel codec admits only the portable path subset. Keep
+            // existing Unix index paths writable after anchored validation.
+            #[cfg(unix)]
+            Err(rgit_kernel::KernelError::InvalidPath) => {
+                for entry in &entries {
+                    crate::inspection::validate_path(entry.path)?;
+                }
+                let mut bytes = Vec::new();
+                state.write_to(
+                    &mut bytes,
+                    gix::index::write::Options {
+                        extensions: gix::index::write::Extensions::Given {
+                            tree_cache: false,
+                            end_of_index_entry: false,
+                        },
+                        skip_hash: false,
+                    },
+                )?;
+                bytes
+            }
+            Err(error) => return Err(error.into()),
+        };
+    let digest = crate::inspection::hash_bytes(hash, &bytes)?;
+    bytes.extend_from_slice(digest.as_slice());
+    Ok(bytes)
+}
+
 fn apply_changes(
     state: &mut gix::index::State,
     changes: &BTreeMap<Vec<u8>, Change>,
-    invalidate: &[Vec<u8>],
     had_index: bool,
 ) {
     // Racy-git: entries we keep but did not restage, modified in the same
@@ -624,32 +707,6 @@ fn apply_changes(
         }
     }
     state.sort_entries();
-    // gix-index cannot write resolve-undo data; it is dropped like other
-    // caches (untracked cache, fsmonitor) that the writer does not emit.
-    state.remove_resolve_undo();
-    if let Some(tree) = state.tree_mut() {
-        for path in invalidate {
-            invalidate_tree(tree, path);
-        }
-    }
-}
-
-/// Git's `cache_tree_invalidate_path`: mark every tree on the way invalid
-/// and drop a subtree that a changed leaf now replaces.
-fn invalidate_tree(tree: &mut gix::index::extension::Tree, path: &[u8]) {
-    tree.num_entries = None;
-    match path.iter().position(|byte| *byte == b'/') {
-        None => tree.children.retain(|child| child.name.as_slice() != path),
-        Some(slash) => {
-            if let Some(child) = tree
-                .children
-                .iter_mut()
-                .find(|child| child.name.as_slice() == &path[..slash])
-            {
-                invalidate_tree(child, &path[slash + 1..]);
-            }
-        }
-    }
 }
 
 /// With `core.ignorecase`/`core.precomposeUnicode`, refuse a new path whose
@@ -1279,7 +1336,7 @@ const METADATA_LIMIT: u64 = 8 * 1024 * 1024;
 /// in-memory object source, so a later swap of a metadata file cannot affect
 /// or block the lookup. A lookup in a directory that was not pre-read is an
 /// error rather than a silent "no patterns".
-struct MetadataSnapshot {
+pub(crate) struct MetadataSnapshot {
     hash: gix::hash::Kind,
     scanned: HashSet<Vec<u8>>,
     files: BTreeMap<Vec<u8>, ObjectId>,
@@ -1287,7 +1344,7 @@ struct MetadataSnapshot {
 }
 
 impl MetadataSnapshot {
-    fn new(hash: gix::hash::Kind) -> Self {
+    pub(crate) fn new(hash: gix::hash::Kind) -> Self {
         Self {
             hash,
             scanned: HashSet::new(),
@@ -1387,7 +1444,7 @@ impl MetadataSnapshot {
         Ok(true)
     }
 
-    fn read_directory(&mut self, wt: &Anchor, directory: &[u8]) -> Result<(), Error> {
+    pub(crate) fn read_directory(&mut self, wt: &Anchor, directory: &[u8]) -> Result<(), Error> {
         if !self.scanned.insert(directory.to_vec()) {
             return Ok(());
         }
@@ -1401,17 +1458,24 @@ impl MetadataSnapshot {
         Ok(())
     }
 
-    fn insert(&mut self, relative: Vec<u8>, bytes: Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn insert(&mut self, relative: Vec<u8>, bytes: Vec<u8>) -> Result<(), Error> {
         let id = gix::objs::compute_hash(self.hash, ObjectKind::Blob, &bytes)?;
         self.files.insert(relative, id);
         self.blobs.insert(id, bytes);
         Ok(())
     }
 
+    pub(crate) fn bytes(&self, path: &[u8]) -> Option<&[u8]> {
+        self.files
+            .get(path)
+            .and_then(|id| self.blobs.get(id))
+            .map(Vec::as_slice)
+    }
+
     /// Gitoxide loads `info/attributes` right after the root `.gitattributes`
     /// as a never-popped list. Appending it to the root list reproduces that
     /// precedence exactly while serving it from memory.
-    fn add_info_attributes(&mut self, info: &[u8]) -> Result<(), Error> {
+    pub(crate) fn add_info_attributes(&mut self, info: &[u8]) -> Result<(), Error> {
         let mut root = self
             .files
             .get(&b".gitattributes"[..])
@@ -1428,7 +1492,7 @@ impl MetadataSnapshot {
     /// The attribute and ignore stack over this snapshot: per-directory files
     /// through id mappings, `info/exclude` as an in-memory global list. No
     /// file is opened by Gitoxide; `root` only labels the virtual stack.
-    fn stack(
+    pub(crate) fn stack(
         &self,
         root: &Path,
         ignorecase: bool,
@@ -1475,7 +1539,7 @@ impl MetadataSnapshot {
     }
 
     /// Every directory a lookup of `path` consults must have been pre-read.
-    fn check(&self, path: &[u8], is_dir: bool) -> Result<(), Error> {
+    pub(crate) fn check(&self, path: &[u8], is_dir: bool) -> Result<(), Error> {
         let mut directories = vec![&path[..0]];
         for (offset, byte) in path.iter().enumerate() {
             if *byte == b'/' {
@@ -1531,6 +1595,21 @@ impl gix::objs::Find for MetadataSnapshot {
             object_hash: self.hash,
             data: buffer.as_slice(),
         }))
+    }
+}
+
+type InfoMetadata = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+pub(crate) fn read_info_metadata(common: &Anchor) -> Result<InfoMetadata, Error> {
+    match common.lstat(b"info")? {
+        None => Ok((None, None)),
+        Some(meta) if meta.kind == Kind::Dir => Ok((
+            read_metadata_leaf(common, b"info/exclude")?,
+            read_metadata_leaf(common, b"info/attributes")?,
+        )),
+        Some(_) => Err(Error::UnsupportedCapability(
+            "symlink or special .git/info directory",
+        )),
     }
 }
 
@@ -1594,7 +1673,8 @@ fn read_index_bytes(git: &Anchor) -> Result<Option<(Vec<u8>, std::time::SystemTi
 impl Repository {
     /// The index as read through the Git directory anchor (an absent index
     /// is empty); never opened by path.
-    pub(super) fn read_index_anchored(&self, git: &Anchor) -> Result<gix::index::File, Error> {
+    pub(crate) fn read_index_anchored(&self, git: &Anchor) -> Result<gix::index::File, Error> {
+        super::failpoint("inspect.before-index-read")?;
         let read = read_index_bytes(git)?;
         self.decode_read_index(read.as_ref())
     }

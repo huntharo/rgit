@@ -1344,3 +1344,145 @@ rgit_only!(
     lock_identity,
     traversal_pause_points
 );
+
+/// REQ-FS-006. Pause the read-only public entry points before a handle-relative
+/// operation, then substitute a symlink (Unix) or a junction (Windows).
+#[cfg(any(unix, windows))]
+#[test]
+fn readonly_inspection_confines_concurrent_path_swaps() -> Result {
+    use rgit_core::write::{FilesystemHardening, filesystem_hardening};
+    assert_eq!(filesystem_hardening(), FilesystemHardening::Anchored);
+
+    for hash in Hash::ALL {
+        let mut fx = Fixture::new(hash)?;
+        fx.s.model.write(0, b"dir/sub/file", b"real v2\n")?;
+        // An unconfined status would miss the tracked change and report the
+        // invented file. An unconfined diff would compare the wrong content.
+        fx.decoy("redirect/sub/file", b"real v1\n")?;
+        fx.decoy("redirect/sub/outside-only", DECOYS[1])?;
+        let baseline = snapshot(&fx.repo())?;
+        for (args, point) in [
+            (
+                &["status", "--porcelain", "-uall"][..],
+                "inspect.before-leaf-open",
+            ),
+            (&["diff"][..], "inspect.before-leaf-open"),
+            (
+                &["status", "--porcelain", "-uall"][..],
+                "inspect.before-untracked-descend",
+            ),
+        ] {
+            let expected =
+                lifecycle_support::proc::run(fx.s.driver.command(&fx.repo()).args(args))?;
+            ok(&expected, "read-only positive control")?;
+            assert!(!expected.stdout.is_empty());
+            let outside = record(&fx.outside)?;
+            let paused = Paused::spawn(fx.s.driver.command(&fx.repo()).args(args), point)?;
+            let mut swap = swap_for_link(&fx.repo().join("dir"), &fx.outside.join("redirect"))?;
+            let actual = release(paused)?;
+            swap.restore()?;
+            assert_read_confined(&expected, &actual, point)?;
+            assert_untouched(&fx.outside, &outside, point)?;
+            assert_eq!(snapshot(&fx.repo())?, baseline);
+            eprintln!(
+                "anchored {hash:?} {args:?} at {point}: {:?}",
+                actual.status.code()
+            );
+        }
+
+        let mut decoy = Fixture::new(hash)?;
+        decoy.s.driver = Driver::CGit;
+        decoy.s.model.write(0, b"outside-only", DECOYS[0])?;
+        decoy.s.add(0, &[b"outside-only"])?;
+        decoy.s.commit(0, &["outside"])?;
+        let outside = record(&decoy.repo())?;
+        for (args, point) in [
+            (&["ls-files", "--stage"][..], "inspect.before-index-read"),
+            (&["ls-tree", "-r", "HEAD"][..], "inspect.before-tree-read"),
+        ] {
+            let expected =
+                lifecycle_support::proc::run(fx.s.driver.command(&fx.repo()).args(args))?;
+            ok(&expected, "Git-directory read positive control")?;
+            let paused = Paused::spawn(fx.s.driver.command(&fx.repo()).args(args), point)?;
+            let swap = swap_held_parent(&fx.git_dir(), &decoy.git_dir())?;
+            let actual = release(paused)?;
+            if let Some(mut swap) = swap {
+                swap.restore()?;
+            }
+            assert_read_confined(&expected, &actual, point)?;
+            assert_untouched(&decoy.repo(), &outside, point)?;
+            assert_eq!(snapshot(&fx.repo())?, baseline);
+            eprintln!(
+                "anchored {hash:?} {args:?} at {point}: {:?}",
+                actual.status.code()
+            );
+        }
+
+        let info = fx.git_dir().join("info");
+        assert!(info.is_dir());
+        fx.decoy("metadata/exclude", b"outside-only\n")?;
+        let outside = record(&fx.outside)?;
+        let args = ["status", "--porcelain", "-uall"];
+        let paused = Paused::spawn(
+            fx.s.driver.command(&fx.repo()).args(args),
+            "inspect.before-info-read",
+        )?;
+        let mut swap = swap_for_link(&info, &fx.outside.join("metadata"))?;
+        let actual = release(paused)?;
+        swap.restore()?;
+        assert_eq!(actual.status.code(), Some(128), "{}", describe(&actual));
+        assert!(actual.stdout.is_empty());
+        assert_untouched(&fx.outside, &outside, "CommonDir info swap")?;
+        assert_eq!(snapshot(&fx.repo())?, baseline);
+
+        // The primary pack reader must keep the held pack directory through
+        // index lookup and data decoding, including after a junction swap.
+        for repo in [fx.repo(), decoy.repo()] {
+            git(&repo, &["repack", "-ad"])?;
+            git(&repo, &["prune-packed"])?;
+            git(&repo, &["multi-pack-index", "write"])?;
+            let head = git(&repo, &["rev-parse", "HEAD"])?;
+            let head = std::str::from_utf8(&head)?.trim();
+            assert!(
+                !repo
+                    .join(".git/objects")
+                    .join(&head[..2])
+                    .join(&head[2..])
+                    .exists()
+            );
+        }
+        let baseline = snapshot(&fx.repo())?;
+        let outside = record(&decoy.repo())?;
+        for args in [&["ls-tree", "-r", "HEAD"][..], &["diff"][..]] {
+            let expected =
+                lifecycle_support::proc::run(fx.s.driver.command(&fx.repo()).args(args))?;
+            ok(&expected, "packed read positive control")?;
+            assert!(!expected.stdout.is_empty());
+            let paused = Paused::spawn(
+                fx.s.driver.command(&fx.repo()).args(args),
+                "inspect.before-pack-read",
+            )?;
+            let swap = swap_held_parent(
+                &fx.git_dir().join("objects/pack"),
+                &decoy.git_dir().join("objects/pack"),
+            )?;
+            let actual = release(paused)?;
+            if let Some(mut swap) = swap {
+                swap.restore()?;
+            }
+            assert_read_confined(&expected, &actual, "held pack directory swap")?;
+            assert_eq!(snapshot(&fx.repo())?, baseline);
+            assert_untouched(&decoy.repo(), &outside, "held pack directory swap")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn assert_read_confined(expected: &Output, actual: &Output, context: &str) -> Result {
+    match actual.status.code() {
+        Some(0) if actual.stdout == expected.stdout => Ok(()),
+        Some(128) if actual.stdout.is_empty() && !actual.stderr.is_empty() => Ok(()),
+        _ => Err(format!("{context} escaped confinement: {}", describe(actual)).into()),
+    }
+}

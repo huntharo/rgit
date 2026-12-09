@@ -12,9 +12,14 @@
 //! crash between the append and the rename leaves a reflog line whose new
 //! value never became the ref (see docs/decisions/0003).
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-use crate::fsx::{Anchor, FileId, Kind};
+use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication};
+
+use crate::inspection::{kernel_hash, kernel_oid, object_id};
+
+use crate::fsx::{Anchor, Kind};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
 use super::{LockFile, Signature};
@@ -90,226 +95,271 @@ impl Repository {
             PublishOptions {
                 locked: "ref.locked",
                 head_must_name_ref: false,
+                objects: &[],
+                parent: None,
             },
         )
     }
 
-    /// Shared CAS publication, in C Git's order:
-    ///
-    /// 1. Validate the name and the object (present, a commit for HEAD and
-    ///    branches, loose copy synced) and preflight paths; nothing written.
-    /// 2. When a reflog is requested for a ref other than `HEAD`, take
-    ///    `HEAD.lock` first and decide, while holding it, whether this
-    ///    worktree's `HEAD` names the ref (its log then gets a line too).
-    ///    `HEAD.lock` is released without touching `HEAD`.
-    /// 3. Take `<ref>.lock`, read the current value (loose, else packed) and
-    ///    compare it with the expectation; failpoint `options.locked`.
-    /// 4. Append every reflog line (one write + fsync each) while holding the
-    ///    locks; failpoint `ref.logged`.
-    /// 5. Rename the lock into place and sync the directory. An error after
-    ///    the rename is post-publication: [`RefPublishedUnsyncedError`] or
-    ///    [`RefPublishedUnreachableError`], never "not updated".
-    ///
-    /// A failure or crash after step 4 but before the rename leaves the ref
-    /// unchanged and its reflog with a line whose new value never became the
-    /// ref, as in C Git; the object exists, so fsck accepts it.
+    /// Execute the kernel's files-ref plan using the held Git directory roots.
     pub(super) fn publish_ref(
         &self,
         anchors: &RefAnchors,
         update: &RefUpdate,
-        options: PublishOptions,
+        options: PublishOptions<'_>,
     ) -> Result<(), Error> {
         let location = self.ref_location(&update.name)?;
         self.check_object_id(update.new)?;
-        // Objects before names: refuse before taking any lock.
-        if update.name == b"HEAD" || update.name.starts_with(b"refs/heads/") {
-            self.require_kind(anchors, update.new, ObjectKind::Commit)?;
-        } else {
-            self.require_present(anchors, update.new)?;
-        }
-        // The object may have been written by someone who did not sync it.
-        self.sync_loose_object(anchors, update.new)?;
-        if let Some(log) = &update.log {
-            super::commit::validate_signature(&log.committer)?;
-        }
-        // Pre-checks so no directory is created for a conflicting name; the
-        // authoritative checks are repeated under the locks.
-        self.preflight_location(anchors, &location, update.log.is_some())?;
         let anchor = anchors.of(&location);
-        create_ref_dirs(anchor, &location.name)?;
-
         let hash = self.inner.object_hash();
-        let needs_head_lock =
-            update.name != b"HEAD" && (update.log.is_some() || options.head_must_name_ref);
-        let head_lock = if needs_head_lock {
-            let lock = LockFile::acquire_at(&anchors.git, b"HEAD")?;
-            // The identity of the descriptor we hold, not a fresh lookup.
-            let identity = LockIdentity {
-                identity: lock.held_id()?,
-            };
-            Some((lock, identity))
+        let expected = match update.expected {
+            RefExpectation::MustEqual(id) => Some(id),
+            _ => None,
+        };
+        let publication = if update.name == b"HEAD" {
+            Publication::DetachedHead {
+                expected: expected.map(kernel_oid).transpose()?,
+                new: kernel_oid(update.new)?,
+                log: update.log.is_some(),
+            }
         } else {
-            None
-        };
-        // HEAD.lock is a guard that is never renamed, so nothing else would
-        // notice it being removed and recreated by another writer: re-verify
-        // it before any reflog line is appended and before the rename.
-        let head_lock_held = || match &head_lock {
-            Some((_, identity)) if !identity.still_held(&anchors.git, b"HEAD") => Err(
-                Error::Locked(LockIdentity::lock_path(&anchors.git, b"HEAD")),
-            ),
-            _ => Ok(()),
-        };
-        let head_names_ref = match &head_lock {
-            Some(_) => {
-                matches!(read_loose(&anchors.git, b"HEAD", hash)?, Some(Loose::Symbolic(target)) if target == update.name)
+            Publication::Ref {
+                name: &update.name,
+                expected: expected.map(kernel_oid).transpose()?,
+                new: kernel_oid(update.new)?,
+                log: update.log.is_some(),
+                require_head_target: options.head_must_name_ref,
             }
-            None => false,
         };
-        if options.head_must_name_ref && !head_names_ref {
-            return Err(Error::RefConflict {
-                name: b"HEAD".to_vec(),
-                expected: match update.expected {
-                    RefExpectation::MustEqual(id) => Some(id),
-                    _ => None,
-                },
-                actual: match read_loose(&anchors.git, b"HEAD", hash)? {
-                    Some(Loose::Direct(id)) => Some(id),
-                    _ => None,
-                },
-            });
+        let mut actions = Vec::new();
+        let mut payloads = BTreeMap::new();
+        for &(id, kind, bytes) in options.objects {
+            let oid = kernel_oid(id)?;
+            actions.push(ObjectAction::Install(oid));
+            payloads.insert(oid, (kind, bytes));
         }
+        if let Some(parent) = options.parent {
+            actions.push(ObjectAction::Require(kernel_oid(parent)?));
+        }
+        let effects = write_plan::plan(true, kernel_hash(hash)?, &actions, publication)?;
+        let mut head_lock = None;
+        let mut head_names_ref = false;
+        let mut lock = None;
+        let mut current = None;
+        let mut logged = false;
+        let mut reflogs = Vec::new();
+        let invalid_plan = || Error::from(rgit_kernel::KernelError::InvalidWritePlan);
+        for effect in effects {
+            match effect {
+                Effect::Preflight => {
+                    if let Some(log) = &update.log {
+                        super::commit::validate_signature(&log.committer)?;
+                    }
+                    self.preflight_location(anchors, &location, update.log.is_some())?;
+                }
+                Effect::InstallObject(oid) => {
+                    let &(kind, bytes) = payloads.get(&oid).ok_or_else(invalid_plan)?;
+                    if self.write_loose_object_at(&anchors.common, kind, bytes)? != object_id(oid) {
+                        return Err(corrupt("prepared object hash mismatch"));
+                    }
+                }
+                Effect::RequireDurableObject(oid) => {
+                    let id = object_id(oid);
+                    // Install writes/syncs a complete object, including any
+                    // already-existing loose copy. Require also handles the
+                    // new ref's type and existing objects without payloads.
+                    if id == update.new {
+                        if update.name == b"HEAD" || update.name.starts_with(b"refs/heads/") {
+                            self.require_kind(anchors, id, ObjectKind::Commit)?;
+                        } else {
+                            self.require_present(anchors, id)?;
+                        }
+                    }
+                    if !payloads.contains_key(&oid) {
+                        self.sync_loose_object(anchors, id)?;
+                    }
+                }
+                Effect::AcquireHeadLock => {
+                    if !options.objects.is_empty() {
+                        super::failpoint("commit.objects-written")?;
+                    }
+                    create_ref_dirs(anchor, &location.name)?;
+                    head_lock = Some(LockFile::acquire_at(&anchors.git, b"HEAD")?);
+                }
+                Effect::ReadHeadTarget {
+                    name,
+                    require_match,
+                } => {
+                    let head = read_loose(&anchors.git, b"HEAD", hash)?;
+                    head_names_ref =
+                        matches!(&head, Some(Loose::Symbolic(target)) if target == name);
+                    if require_match && !head_names_ref {
+                        return Err(Error::RefConflict {
+                            name: b"HEAD".to_vec(),
+                            expected,
+                            actual: match head {
+                                Some(Loose::Direct(id)) => Some(id),
+                                _ => None,
+                            },
+                        });
+                    }
+                }
+                Effect::AcquireTargetLock(_) => {
+                    if head_lock.is_none() {
+                        if !options.objects.is_empty() {
+                            super::failpoint("commit.objects-written")?;
+                        }
+                        create_ref_dirs(anchor, &location.name)?;
+                    }
+                    lock = Some(LockFile::acquire_at(anchor, &location.name)?);
+                }
+                Effect::CompareUnderLock { expected, .. } => {
+                    current = self.ref_value_for_update(anchors, &location)?;
+                    if update.expected != RefExpectation::Any && current != expected.map(object_id)
+                    {
+                        return Err(Error::RefConflict {
+                            name: update.name.clone(),
+                            expected: expected.map(object_id),
+                            actual: current,
+                        });
+                    }
+                    if current == Some(update.new) {
+                        return Ok(());
+                    }
+                    super::failpoint(options.locked)?;
+                }
+                Effect::WriteAndSyncLock { new, .. } => {
+                    let lock = lock.as_mut().ok_or_else(invalid_plan)?;
+                    let mut content = new.ok_or_else(invalid_plan)?.to_hex()?;
+                    content.push(b'\n');
+                    lock.write_all(&content)?;
+                    lock.sync_content()?;
+                }
+                Effect::ConfirmLockOwnership(_) => {
+                    lock.as_ref()
+                        .ok_or_else(invalid_plan)?
+                        .confirm_ownership()?;
+                    if let Some(head_lock) = &head_lock {
+                        head_lock.confirm_ownership()?;
+                    }
+                }
+                Effect::AppendAndSyncReflog { new, .. } => {
+                    reflogs = self.reflog_targets(anchors, &location, head_names_ref)?;
+                    for (shared, path) in &reflogs {
+                        if location.name == b"HEAD" || path != b"logs/HEAD" {
+                            self.write_ref_log(
+                                anchors,
+                                update,
+                                (*shared, path),
+                                current,
+                                object_id(new),
+                                logged,
+                            )?;
+                            logged = true;
+                        }
+                    }
+                }
+                Effect::AppendAndSyncHeadReflogIfMatched { new, .. } => {
+                    if let Some((shared, path)) =
+                        reflogs.iter().find(|(_, path)| path == b"logs/HEAD")
+                    {
+                        self.write_ref_log(
+                            anchors,
+                            update,
+                            (*shared, path),
+                            current,
+                            object_id(new),
+                            logged,
+                        )?;
+                        logged = true;
+                    }
+                }
+                Effect::RenameOwnedLock(_) => {
+                    let guard = || match &head_lock {
+                        Some(lock) => lock.confirm_ownership(),
+                        None => Ok(()),
+                    };
+                    if let Err(source) = super::failpoint("ref.logged").and_then(|()| guard()) {
+                        return Err(logged_error(update, logged, source));
+                    }
+                    let lock = lock.take().ok_or_else(invalid_plan)?;
+                    // The lock performs rename and directory sync together
+                    // and reports which side of publication failed.
+                    if let Err(source) = lock.publish_synced() {
+                        return Err(match &source {
+                            Error::Other(error)
+                                if error.is::<super::RenameOutcomeUncertainError>() =>
+                            {
+                                source
+                            }
+                            _ if super::lock::after_publication(&source) => {
+                                published_after_error(update.name.clone(), logged, source)
+                            }
+                            _ => logged_error(update, logged, source),
+                        });
+                    }
+                }
+                Effect::SyncTargetDirectory(_) => {}
+                Effect::ReleaseHeadLock => drop(head_lock.take()),
+            }
+        }
+        Ok(())
+    }
 
-        let mut lock = LockFile::acquire_at(anchor, &location.name)?;
-        let lock_identity = LockIdentity {
-            identity: lock.held_id()?,
-        };
-        let current = match read_loose(anchor, &location.name, hash)? {
-            Some(Loose::Direct(id)) => Some(id),
-            Some(Loose::Symbolic(_)) if update.name == b"HEAD" => {
-                return Err(Error::UnsupportedCapability(
+    fn ref_value_for_update(
+        &self,
+        anchors: &RefAnchors,
+        location: &RefLocation,
+    ) -> Result<Option<ObjectId>, Error> {
+        let hash = self.inner.object_hash();
+        match read_loose(anchors.of(location), &location.name, hash)? {
+            Some(Loose::Direct(id)) => Ok(Some(id)),
+            Some(Loose::Symbolic(_)) if location.name == b"HEAD" => {
+                Err(Error::UnsupportedCapability(
                     "updating a symbolic HEAD; update the branch it names",
-                ));
+                ))
             }
-            Some(Loose::Symbolic(_)) => {
-                return Err(Error::UnsupportedCapability(
-                    "updating a symbolic reference",
-                ));
-            }
+            Some(Loose::Symbolic(_)) => Err(Error::UnsupportedCapability(
+                "updating a symbolic reference",
+            )),
             None => {
-                self.check_directory_conflicts(anchors, &location)?;
+                self.check_directory_conflicts(anchors, location)?;
                 if location.shared {
-                    packed_refs(&anchors.common, hash)?.lookup(&update.name)
+                    Ok(packed_refs(&anchors.common, hash)?.lookup(&location.name))
                 } else {
-                    None
+                    Ok(None)
                 }
             }
-        };
-        let matches = match update.expected {
-            RefExpectation::Any => true,
-            RefExpectation::MustNotExist => current.is_none(),
-            RefExpectation::MustEqual(id) => current == Some(id),
-        };
-        if !matches {
-            return Err(Error::RefConflict {
-                name: update.name.clone(),
-                expected: match update.expected {
-                    RefExpectation::MustEqual(id) => Some(id),
-                    _ => None,
-                },
-                actual: current,
-            });
         }
-        if current == Some(update.new) {
-            // Like C Git: an update to the current value writes nothing and
-            // appends no reflog entry.
-            return Ok(());
-        }
-        super::failpoint(options.locked)?;
-        let content = format!("{}\n", update.new.to_hex());
-        lock.write_all(content.as_bytes())?;
+    }
 
-        // Reflogs are appended while the locks are held, so concurrent
-        // writers append in publication order and HEAD's log follows the
-        // HEAD target observed under HEAD.lock. A lock removed or replaced by
-        // someone else is refused before anything is logged (the rename
-        // re-checks it).
-        if !lock_identity.still_held(anchor, &location.name) {
-            return Err(Error::Locked(LockIdentity::lock_path(
-                anchor,
-                &location.name,
-            )));
-        }
-        head_lock_held()?;
-        let mut logged = false;
-        if let Some(log) = &update.log {
-            let old = current.unwrap_or_else(|| ObjectId::null(hash));
-            let line = reflog_line(old, update.new, log);
-            for (shared, log) in self.reflog_targets(anchors, &location, head_names_ref)? {
-                let base = if shared {
-                    &anchors.common
-                } else {
-                    &anchors.git
-                };
-                append_reflog(base, &log, &line).map_err(|source| {
-                    Error::Other(Box::new(ReflogAppendError {
-                        reference: update.name.clone(),
-                        source,
-                        partially_logged: logged,
-                    }))
-                })?;
-                logged = true;
-            }
-        }
-        if let Err(source) = super::failpoint("ref.logged").and_then(|()| head_lock_held()) {
-            return Err(if logged {
-                Error::Other(Box::new(RefLoggedNotPublishedError {
-                    reference: update.name.clone(),
-                    source,
-                }))
-            } else {
-                source
-            });
-        }
-
-        let result = match lock.commit() {
-            Ok(()) => Ok(()),
-            // Uncertain post-rename outcome (Windows legacy lock): the rename
-            // returned success but the target could not be confirmed to still
-            // have our identity.
-            // Returned as is, whether or not a reflog was appended, before
-            // any other classification: it is neither "updated" nor "not
-            // updated".
-            Err(source @ Error::Other(_))
-                if matches!(&source, Error::Other(error)
-                    if error.is::<super::RenameOutcomeUncertainError>()) =>
-            {
-                Err(source)
-            }
-            // After the rename (LockFile's post-publication errors): the new
-            // value was published, so never report it as not updated.
-            Err(source) if super::lock::after_publication(&source) => {
-                Err(published_after_error(update.name.clone(), logged, source))
-            }
-            // The path form (non-Unix) keeps untyped post-rename errors;
-            // there, the target holding our lock file tells that it was
-            // renamed.
-            Err(source) if !cfg!(unix) && lock_identity.renamed(anchor, &location.name) => {
-                Err(Error::Other(Box::new(RefPublishedUnsyncedError {
-                    reference: update.name.clone(),
-                    source,
-                })))
-            }
-            // Before the rename: the ref is unchanged, but its reflog says
-            // otherwise.
-            Err(source) if logged => Err(Error::Other(Box::new(RefLoggedNotPublishedError {
+    fn write_ref_log(
+        &self,
+        anchors: &RefAnchors,
+        update: &RefUpdate,
+        (shared, path): (bool, &[u8]),
+        old: Option<ObjectId>,
+        new: ObjectId,
+        partially_logged: bool,
+    ) -> Result<(), Error> {
+        let log = update
+            .log
+            .as_ref()
+            .ok_or(rgit_kernel::KernelError::InvalidWritePlan)?;
+        let old = old.unwrap_or_else(|| ObjectId::null(self.inner.object_hash()));
+        let line = reflog_line(old, new, log);
+        let root = if shared {
+            &anchors.common
+        } else {
+            &anchors.git
+        };
+        append_reflog(root, path, &line).map_err(|source| {
+            Error::Other(Box::new(ReflogAppendError {
                 reference: update.name.clone(),
                 source,
-            }))),
-            Err(source) => Err(source),
-        };
-        drop(head_lock);
-        result
+                partially_logged,
+            }))
+        })
     }
 
     /// Refusals for publishing `name` that need no object and no lock: name
@@ -375,10 +425,7 @@ impl Repository {
     }
 
     pub(super) fn ref_location(&self, name: &[u8]) -> Result<RefLocation, Error> {
-        let valid = name == b"HEAD"
-            || (name.starts_with(b"refs/")
-                && gix::validate::reference::name(BStr::new(name)).is_ok());
-        if !valid {
+        if !valid_ref_name(name) {
             return Err(Error::InvalidRefName(name.to_vec()));
         }
         Ok(RefLocation {
@@ -403,6 +450,72 @@ impl Repository {
                 .map(Loose::Direct)),
             None => Ok(None),
         }
+    }
+
+    /// Read a files ref through the appropriate held root, following symbolic refs.
+    pub(crate) fn inspection_ref(
+        &self,
+        git: &Anchor,
+        common: &Anchor,
+        name: &[u8],
+    ) -> Result<Option<ObjectId>, Error> {
+        let hash = self.inner.object_hash();
+        let mut name = name.to_vec();
+        for _ in 0..64 {
+            let location = self.ref_location(&name)?;
+            let root = if location.shared { common } else { git };
+            let value = match read_loose(root, &name, hash) {
+                Ok(value) => value,
+                Err(Error::AlreadyExists(_)) => None,
+                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => None,
+                Err(error) => return Err(error),
+            };
+            match value {
+                Some(Loose::Direct(id)) => return Ok(Some(id)),
+                Some(Loose::Symbolic(target)) => name = target,
+                None if location.shared => return Ok(packed_refs(common, hash)?.lookup(&name)),
+                None => return Ok(None),
+            }
+        }
+        Err(Error::PeelLimit)
+    }
+
+    pub(crate) fn inspection_revision(
+        &self,
+        git: &Anchor,
+        common: &Anchor,
+        revision: &BStr,
+    ) -> Result<ObjectId, Error> {
+        let bytes: &[u8] = revision.as_ref();
+        let hash = self.inner.object_hash();
+        if bytes.len() == hash.len_in_hex()
+            && let Ok(id) = rgit_kernel::oid::Oid::from_hex(&bytes.to_ascii_lowercase())
+        {
+            return Ok(object_id(id));
+        }
+        if bytes == b"HEAD" || bytes.starts_with(b"refs/") && valid_ref_name(bytes) {
+            return self
+                .inspection_ref(git, common, bytes)?
+                .ok_or_else(|| corrupt("Missing reference"));
+        }
+        if !bytes.is_empty() {
+            // Simple names use anchored files refs. Expressions and unique
+            // short object IDs still use Gitoxide's revision parser.
+            for prefix in [
+                b"refs/".as_slice(),
+                b"refs/tags/",
+                b"refs/heads/",
+                b"refs/remotes/",
+            ] {
+                let name = [prefix, bytes].concat();
+                if valid_ref_name(&name)
+                    && let Some(id) = self.inspection_ref(git, common, &name)?
+                {
+                    return Ok(id);
+                }
+            }
+        }
+        self.resolve(revision)
     }
 
     fn check_object_id(&self, id: ObjectId) -> Result<(), Error> {
@@ -576,11 +689,13 @@ impl Repository {
 
 /// How `publish_ref` is driven by its caller.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PublishOptions {
+pub(super) struct PublishOptions<'a> {
     /// Failpoint hit with the locks held and the expectation verified.
     pub(super) locked: &'static str,
     /// Commit on a branch: `HEAD` must still name the ref under `HEAD.lock`.
     pub(super) head_must_name_ref: bool,
+    pub(super) objects: &'a [(ObjectId, ObjectKind, &'a [u8])],
+    pub(super) parent: Option<ObjectId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -684,13 +799,18 @@ fn packed_refs(common: &Anchor, hash: gix::hash::Kind) -> Result<PackedRefs, Err
     Ok(PackedRefs(refs))
 }
 
+fn valid_ref_name(name: &[u8]) -> bool {
+    name == b"HEAD"
+        || name.starts_with(b"refs/")
+            && rgit_kernel::refname::validate_refname(name).is_ok()
+            && rgit_kernel::path::validate_path(name).is_ok()
+            && crate::inspection::validate_path(name).is_ok()
+}
+
 fn parse_loose(bytes: &[u8], hash: gix::hash::Kind) -> Option<Loose> {
     if let Some(rest) = bytes.strip_prefix(b"ref:") {
         let target = rest.trim_ascii();
-        let valid = target == b"HEAD"
-            || (target.starts_with(b"refs/")
-                && gix::validate::reference::name(BStr::new(target)).is_ok());
-        return valid.then(|| Loose::Symbolic(target.to_vec()));
+        return valid_ref_name(target).then(|| Loose::Symbolic(target.to_vec()));
     }
     let hex_len = hash.len_in_hex();
     let hex = bytes.get(..hex_len)?;
@@ -700,7 +820,10 @@ fn parse_loose(bytes: &[u8], hash: gix::hash::Kind) -> Option<Loose> {
     {
         return None;
     }
-    ObjectId::from_hex(hex).ok().map(Loose::Direct)
+    rgit_kernel::oid::Oid::from_hex(&hex.to_ascii_lowercase())
+        .ok()
+        .map(object_id)
+        .map(Loose::Direct)
 }
 
 pub(super) fn corrupt(message: &'static str) -> Error {
@@ -811,49 +934,17 @@ fn append_reflog(anchor: &Anchor, rel: &[u8], line: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
-/// The expected identity of a held lock, from its held descriptor
-/// (`LockFile::held_id`). It is compared with the anchored, no-follow entry
-/// to refuse a lock that was removed or replaced.
-struct LockIdentity {
-    identity: FileId,
-}
-
-impl LockIdentity {
-    fn lock_rel(target: &[u8]) -> Vec<u8> {
-        [target, b".lock"].concat()
-    }
-
-    fn lock_path(anchor: &Anchor, target: &[u8]) -> std::path::PathBuf {
-        shown(anchor, &Self::lock_rel(target))
-    }
-
-    /// The lock path, looked up through the anchor (no-follow), still names
-    /// the lock we created: a regular file with the expected identity. A
-    /// missing entry, a symlink or any other file is a mismatch.
-    fn still_held(&self, anchor: &Anchor, target: &[u8]) -> bool {
-        self.names_ours(anchor, &Self::lock_rel(target))
-    }
-
-    /// The target is now our lock file (used for the non-Unix path form,
-    /// whose post-rename errors are untyped).
-    fn renamed(&self, anchor: &Anchor, target: &[u8]) -> bool {
-        self.names_ours(anchor, target)
-    }
-
-    fn names_ours(&self, anchor: &Anchor, rel: &[u8]) -> bool {
-        matches!(
-            anchor.lstat(rel),
-            Ok(Some(meta)) if matches!(meta.kind, Kind::File { .. }) && meta.id == self.identity
-        )
+fn logged_error(update: &RefUpdate, logged: bool, source: Error) -> Error {
+    if logged {
+        Error::Other(Box::new(RefLoggedNotPublishedError {
+            reference: update.name.clone(),
+            source,
+        }))
+    } else {
+        source
     }
 }
 
-/// Map a post-publication error from `LockFile::commit` (see
-/// `lock::after_publication`) explicitly by type:
-/// `LockPublishedUnsyncedError` becomes [`RefPublishedUnsyncedError`] and
-/// `LockPublishedUnreachableError` becomes [`RefPublishedUnreachableError`].
-/// Any other post-publication error is returned unchanged: relabelling it
-/// could turn an uncertain outcome into "was updated".
 fn published_after_error(reference: Vec<u8>, logged: bool, source: Error) -> Error {
     let Error::Other(error) = &source else {
         return source;

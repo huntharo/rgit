@@ -25,7 +25,10 @@ use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rgit_kernel::oid::{self, ObjectHeader};
+
 use crate::fsx::{Anchor, Kind, Root};
+use crate::inspection::kernel_oid;
 use crate::{Error, ObjectId, ObjectKind, Repository};
 
 impl Repository {
@@ -57,9 +60,9 @@ impl Repository {
         kind: ObjectKind,
         data: &[u8],
     ) -> Result<ObjectId, Error> {
-        let id = gix::objs::compute_hash(self.inner.object_hash(), kind, data)?;
+        let id = hash_object(self.inner.object_hash(), kind, data)?;
         let objects = common.sub(b"objects")?;
-        let (fanout, name) = loose_names(&id);
+        let (fanout, name) = loose_names(&id)?;
         if existing_loose(&objects, &id)? {
             return Ok(id);
         }
@@ -109,27 +112,57 @@ impl Repository {
     }
 }
 
-/// `(xx, rest)` of a loose object's name.
-fn loose_names(id: &ObjectId) -> (Vec<u8>, Vec<u8>) {
-    let hex = id.to_string().into_bytes();
-    (hex[..2].to_vec(), hex[2..].to_vec())
+fn object_header(kind: ObjectKind, size: usize) -> ObjectHeader {
+    let kind = match kind {
+        ObjectKind::Blob => oid::ObjectKind::Blob,
+        ObjectKind::Tree => oid::ObjectKind::Tree,
+        ObjectKind::Commit => oid::ObjectKind::Commit,
+        ObjectKind::Tag => oid::ObjectKind::Tag,
+    };
+    ObjectHeader { kind, size }
 }
 
-fn loose_rel(id: &ObjectId) -> Vec<u8> {
-    let (fanout, name) = loose_names(id);
-    [fanout, b"/".to_vec(), name].concat()
+fn object_kind(kind: oid::ObjectKind) -> ObjectKind {
+    match kind {
+        oid::ObjectKind::Blob => ObjectKind::Blob,
+        oid::ObjectKind::Tree => ObjectKind::Tree,
+        oid::ObjectKind::Commit => ObjectKind::Commit,
+        oid::ObjectKind::Tag => ObjectKind::Tag,
+    }
+}
+
+pub(crate) fn hash_object(
+    hash: gix::hash::Kind,
+    kind: ObjectKind,
+    data: &[u8],
+) -> Result<ObjectId, Error> {
+    let mut hasher = gix::hash::hasher(hash);
+    hasher.update(&object_header(kind, data.len()).encode()?);
+    hasher.update(data);
+    Ok(hasher.try_finalize().map_err(gix::Error::from_error)?)
+}
+
+/// `(xx, rest)` of a loose object's name.
+fn loose_names(id: &ObjectId) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let hex = kernel_oid(*id)?.to_hex()?;
+    Ok((hex[..2].to_vec(), hex[2..].to_vec()))
+}
+
+fn loose_rel(id: &ObjectId) -> Result<Vec<u8>, Error> {
+    let (fanout, name) = loose_names(id)?;
+    Ok([fanout, b"/".to_vec(), name].concat())
 }
 
 /// If a loose copy of `id` exists below `objects`, verify and sync it and
 /// return `true`. A symlinked or special entry (or fan-out) is refused.
 pub(super) fn existing_loose(objects: &Anchor, id: &ObjectId) -> Result<bool, Error> {
-    let rel = loose_rel(id);
+    let rel = loose_rel(id)?;
     match objects.lstat(&rel)? {
         None => Ok(false),
         Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
             // Another writer may have published it without syncing yet.
             sync_read_only(&verify_loose_object(objects, &rel, id)?)?;
-            objects.sub(&loose_names(id).0)?.sync()?;
+            objects.sub(&loose_names(id)?.0)?.sync()?;
             Ok(true)
         }
         Some(_) => Err(Error::UnsupportedCapability(
@@ -143,9 +176,9 @@ pub(super) fn existing_loose(objects: &Anchor, id: &ObjectId) -> Result<bool, Er
 /// Otherwise `objects/` or `objects/xx` was replaced during the write and
 /// the object may not be where readers look; refuse rather than report it.
 fn same_entry(common: &Anchor, fan: &Anchor, id: &ObjectId) -> Result<(), Error> {
-    let (_, name) = loose_names(id);
+    let (_, name) = loose_names(id)?;
     let held = fan.lstat(&name)?.map(|meta| meta.id);
-    let walked = [b"objects/".to_vec(), loose_rel(id)].concat();
+    let walked = [b"objects/".to_vec(), loose_rel(id)?].concat();
     let fresh = common.lstat(&walked).ok().flatten().map(|meta| meta.id);
     if held.is_some() && held == fresh {
         Ok(())
@@ -177,7 +210,7 @@ const LOOSE_READ_LIMIT: u64 = 64 * 1024 * 1024;
 /// `lstat` and on the opened (non-blocking) handle.
 fn open_loose(objects: &Anchor, id: &ObjectId) -> Result<Option<File>, Error> {
     let special = || Error::UnsupportedCapability("symlink or special loose object file");
-    let rel = loose_rel(id);
+    let rel = loose_rel(id)?;
     match objects.lstat(&rel)? {
         None => return Ok(None),
         Some(meta) if matches!(meta.kind, Kind::File { .. }) => {}
@@ -217,17 +250,31 @@ pub(super) fn loose_header(
     let mut head = [0u8; 64];
     let read = gix::zlib::stream::inflate::read(&mut reader, &mut state, &mut head)
         .map_err(|_| corrupt_loose())?;
-    let (kind, size, _) =
-        gix::objs::decode::loose_header(&head[..read]).map_err(|_| corrupt_loose())?;
-    Ok(Some((kind, size)))
+    let (header, _) = ObjectHeader::parse(&head[..read])?;
+    Ok(Some((object_kind(header.kind), header.size as u64)))
 }
 
 /// The loose copy of `id` (kind and content), or `None` if it is not loose.
 /// It is inflated in a streaming fashion up to [`LOOSE_READ_LIMIT`] and must
 /// hash to `id`.
-pub(super) fn read_loose(
+pub(crate) fn read_loose(
     objects: &Anchor,
     id: &ObjectId,
+) -> Result<Option<(ObjectKind, Vec<u8>)>, Error> {
+    read_loose_at(objects, id, Some(LOOSE_READ_LIMIT))
+}
+
+pub(crate) fn read_inspection_loose(
+    objects: &Anchor,
+    id: &ObjectId,
+) -> Result<Option<(ObjectKind, Vec<u8>)>, Error> {
+    read_loose_at(objects, id, None)
+}
+
+fn read_loose_at(
+    objects: &Anchor,
+    id: &ObjectId,
+    limit: Option<u64>,
 ) -> Result<Option<(ObjectKind, Vec<u8>)>, Error> {
     let Some(file) = open_loose(objects, id)? else {
         return Ok(None);
@@ -237,7 +284,7 @@ pub(super) fn read_loose(
     let mut hasher = gix::hash::hasher(id.kind());
     let mut chunk = vec![0u8; 64 * 1024];
     let mut inflated: Vec<u8> = Vec::new();
-    let mut header: Option<(ObjectKind, u64, usize)> = None;
+    let mut header = None;
     loop {
         let written = gix::zlib::stream::inflate::read(&mut reader, &mut state, &mut chunk)
             .map_err(|_| corrupt_loose())?;
@@ -247,28 +294,27 @@ pub(super) fn read_loose(
         hasher.update(&chunk[..written]);
         inflated.extend_from_slice(&chunk[..written]);
         if header.is_none() && (inflated.contains(&0) || inflated.len() >= 64) {
-            let parsed = gix::objs::decode::loose_header(&inflated).map_err(|_| corrupt_loose())?;
-            if parsed.1 > LOOSE_READ_LIMIT {
+            let parsed = ObjectHeader::parse(&inflated)?;
+            if limit.is_some_and(|limit| parsed.0.size as u64 > limit) {
                 return Err(Error::UnsupportedCapability(
                     "loose object larger than the write-path read limit",
                 ));
             }
             header = Some(parsed);
         }
-        if let Some((_, size, header_len)) = header
-            && inflated.len() as u64 > header_len as u64 + size
+        if let Some((header, offset)) = header
+            && inflated.len() - offset > header.size
         {
             return Err(corrupt_loose());
         }
     }
-    let (kind, size, header_len) = header.ok_or_else(corrupt_loose)?;
-    if inflated.len() as u64 != header_len as u64 + size
-        || hasher.try_finalize().map_err(gix::Error::from_error)? != *id
-    {
+    let (header, payload) = oid::parse_loose(&inflated)?;
+    let header_len = inflated.len() - payload.len();
+    if hasher.try_finalize().map_err(gix::Error::from_error)? != *id {
         return Err(corrupt_loose());
     }
     inflated.drain(..header_len);
-    Ok(Some((kind, inflated)))
+    Ok(Some((object_kind(header.kind), inflated)))
 }
 
 /// Before Gitoxide reads the object database by path in a write operation,
@@ -333,7 +379,7 @@ fn write_temporary(fan: &Anchor, kind: ObjectKind, data: &[u8]) -> Result<Vec<u8
     let result = (|| -> Result<(), Error> {
         let mut writer =
             gix::zlib::stream::deflate::Write::new(file, gix::zlib::Compression::BEST_SPEED);
-        writer.write_all(&gix::objs::encode::loose_header(kind, data.len() as u64))?;
+        writer.write_all(&object_header(kind, data.len()).encode()?)?;
         writer.write_all(data)?;
         writer.flush()?;
         let file = writer.into_inner();
@@ -421,8 +467,8 @@ pub(super) fn verify_loose_object(
         }
         total += written as u64;
     }
-    let (_, size, header_len) = gix::objs::decode::loose_header(&header).map_err(|_| corrupt())?;
-    if !input.is_empty() || total != header_len as u64 + size {
+    let (header, header_len) = ObjectHeader::parse(&header)?;
+    if !input.is_empty() || total - header_len as u64 != header.size as u64 {
         return Err(corrupt());
     }
     if hasher.try_finalize().map_err(gix::Error::from_error)? != *id {
