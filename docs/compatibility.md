@@ -143,14 +143,14 @@ signature contract.
 | `bisect start [<bad> [<good>...]]`, `bisect good\|bad\|skip [<revision>]`, `bisect reset [<commit>]`, `bisect log` | Maintain an interactive session using C Git's state names on files or reftable refs. Read and write with SHA-1 or SHA-256. Refuse a dirty index or worktree, concurrent locks, custom terms, path-limited sessions and no-checkout sessions. |
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
 | `shortlog [-s] [-n] [-e] [<revision>]` | Group reachable commits by their stored author name and optionally email. Defaults to HEAD. Sort by name or by descending count, then name. |
-| `bundle create <file> <revisions>...`, `bundle verify\|list-heads\|unbundle <file>` | Exchange v2 SHA-1 and v3 SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Import validates declared prerequisites, checksums, deltas and object links, then installs a self-contained pack without updating refs. |
-| `archive [--format=tar\|tar.gz] [--prefix=<dir>/] [-o <file>] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
+| `bundle create <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
+| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
 merge parents. Attribution may differ in ambiguous duplicate-line alignments.
 Shortlog uses stored author identities verbatim. Archive reads raw trees.
-Archive support covers tar and tar.gz with regular files and symlinks.
+ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
 Archive and bundle output is buffered and bounded. Bundle filters and
 shallow bundle creation are outside this contract.
 
@@ -875,6 +875,11 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
 | `check-attr [-a] [-z] [--stdin] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. Named attributes include unspecified values. |
 | `submodule status [--recursive]` | Report indexed gitlinks as uninitialized, clean, different or unmerged. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
+| `submodule init [--] [<path>...]` | Register indexed modules using their `.gitmodules` URL and active setting. Preserve existing repository-local values. |
+| `submodule sync [--recursive] [--] [<path>...]` | Refresh registered URLs and the corresponding absorbed repository's origin. |
+| `submodule add [-b <branch>] [--name <name>] [--force] <remote> [<path>]` | Install a module under `.git/modules/`, publish its checkout, and stage the gitlink and `.gitmodules` together in the index. |
+| `submodule update [--init] [--recursive] [--remote] [--force] [--] [<path>...]` | Materialize registered modules at the indexed commit or an advertised origin branch, with detached HEAD. |
+| `submodule deinit [-f\|--force] (--all \| <path>...)` | Clear selected checkouts and remove their local configuration while retaining absorbed repositories. Refuse dirty contents without force. |
 | `sparse-checkout init\|set\|add\|list\|reapply\|disable` | Full v2/v3 index only. Cone directory selection or non-cone pattern matching, worktree projection, and index skip-worktree flags. |
 
 The commands support SHA-1 and SHA-256. Queries understand files and reftable
@@ -890,6 +895,15 @@ outside their scope. Submodule inspection reads `.gitmodules` as configuration
 data and admits local paths, SSH shorthand, and HTTP, HTTPS and SSH URLs.
 Helper syntax, other URL schemes, unsafe path components and gitdir redirects
 outside the held roots fail closed. Inspection never contacts a submodule URL.
+
+Submodule writes accept literal paths and use the in-process transport policy
+for native local paths, local `file://`, Smart HTTP/HTTPS, and SSH. Module
+names and worktree paths are confined to anchored roots. URL resolution
+uses the superproject remote for dot-relative module URLs. New modules use
+the superproject's object and ref formats. Checkout uses the indexed Gitlink
+even when the remote's default branch has advanced. Submodule-specific
+writes require an absorbed module for an existing checkout, and refuse
+worktree-specific configuration. See [the write lifecycle](decisions/0003-local-write-lifecycle.md#submodule-writes).
 
 Sparse checkout uses the configured worktree config when present. A standalone
 checkout without worktree config records the sparse flags in local config.

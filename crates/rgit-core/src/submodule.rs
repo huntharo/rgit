@@ -8,8 +8,8 @@ use crate::inspection::{InspectionObjects, store_corrupt};
 use crate::store::config::Config;
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
-const GITLINK: u32 = 0o160000;
-const MODULE_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const GITLINK: u32 = 0o160000;
+pub(crate) const MODULE_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubmoduleState {
@@ -159,18 +159,7 @@ impl Repository {
             .clone()
             .find_map(|config| config.get(b"submodule", Some(name), b"active"))
         {
-            let Some(value) = entry.value.as_deref() else {
-                return Ok(true);
-            };
-            return match value.to_ascii_lowercase().as_slice() {
-                b"true" | b"yes" | b"on" => Ok(true),
-                b"" | b"false" | b"no" | b"off" => Ok(false),
-                _ => std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|value| value.parse::<i64>().ok())
-                    .map(|value| value != 0)
-                    .ok_or_else(|| store_corrupt("Invalid submodule active Boolean")),
-            };
+            return active_value(entry.value.as_deref());
         }
         let mut selected = None;
         for entry in configs.clone().flat_map(Config::entries).filter(|entry| {
@@ -232,7 +221,22 @@ impl Repository {
     }
 }
 
-fn module_paths(bytes: Vec<u8>) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
+pub(crate) fn active_value(value: Option<&[u8]>) -> Result<bool, Error> {
+    let Some(value) = value else {
+        return Ok(true);
+    };
+    match value.to_ascii_lowercase().as_slice() {
+        b"true" | b"yes" | b"on" => Ok(true),
+        b"" | b"false" | b"no" | b"off" => Ok(false),
+        _ => std::str::from_utf8(value)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .map(|value| value != 0)
+            .ok_or_else(|| store_corrupt("Invalid submodule active Boolean")),
+    }
+}
+
+pub(crate) fn module_paths(bytes: Vec<u8>) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
     let config = Config::parse(bytes)?;
     let mut paths = BTreeMap::new();
     for entry in config.entries() {
@@ -269,7 +273,7 @@ fn module_paths(bytes: Vec<u8>) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
     Ok(unique)
 }
 
-fn validate_url(value: &[u8]) -> Result<(), Error> {
+pub(crate) fn validate_url(value: &[u8]) -> Result<(), Error> {
     let refused = || Error::UnsupportedCapability("unsafe .gitmodules URL");
     if value.is_empty()
         || value.starts_with(b"-")
@@ -281,7 +285,7 @@ fn validate_url(value: &[u8]) -> Result<(), Error> {
     if let Some(colon) = colon {
         let (left, right) = value.split_at(colon);
         if right.starts_with(b"://") {
-            if !matches!(left, b"https" | b"http" | b"ssh") || right.len() == 3 {
+            if !matches!(left, b"https" | b"http" | b"ssh" | b"file") || right.len() == 3 {
                 return Err(refused());
             }
         } else if right.starts_with(b"::") || left.is_empty() || right.len() == 1 {
@@ -291,7 +295,11 @@ fn validate_url(value: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn open_child(wt: &Anchor, common: &Anchor, path: &[u8]) -> Result<Option<Repository>, Error> {
+pub(crate) fn open_child(
+    wt: &Anchor,
+    common: &Anchor,
+    path: &[u8],
+) -> Result<Option<Repository>, Error> {
     match wt.lstat(path)?.map(|meta| meta.kind) {
         None => return Ok(None),
         Some(Kind::Dir) => {}
@@ -329,7 +337,7 @@ fn open_child(wt: &Anchor, common: &Anchor, path: &[u8]) -> Result<Option<Reposi
     }))
 }
 
-fn lexical_absolute(path: &Path) -> Result<PathBuf, Error> {
+pub(crate) fn lexical_absolute(path: &Path) -> Result<PathBuf, Error> {
     let mut result = PathBuf::new();
     for part in path.components() {
         match part {
@@ -344,26 +352,26 @@ fn lexical_absolute(path: &Path) -> Result<PathBuf, Error> {
 }
 
 #[cfg(unix)]
-fn bytes_path(bytes: &[u8]) -> Result<&Path, Error> {
+pub(crate) fn bytes_path(bytes: &[u8]) -> Result<&Path, Error> {
     use std::os::unix::ffi::OsStrExt;
     Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
 }
 
 #[cfg(not(unix))]
-fn bytes_path(bytes: &[u8]) -> Result<&Path, Error> {
+pub(crate) fn bytes_path(bytes: &[u8]) -> Result<&Path, Error> {
     Ok(Path::new(std::str::from_utf8(bytes).map_err(|_| {
         store_corrupt("Invalid native submodule path")
     })?))
 }
 
 #[cfg(unix)]
-fn native_bytes(value: &std::ffi::OsStr) -> Result<&[u8], Error> {
+pub(crate) fn native_bytes(value: &std::ffi::OsStr) -> Result<&[u8], Error> {
     use std::os::unix::ffi::OsStrExt;
     Ok(value.as_bytes())
 }
 
 #[cfg(not(unix))]
-fn native_bytes(value: &std::ffi::OsStr) -> Result<&[u8], Error> {
+pub(crate) fn native_bytes(value: &std::ffi::OsStr) -> Result<&[u8], Error> {
     value
         .to_str()
         .map(str::as_bytes)
@@ -404,7 +412,7 @@ mod tests {
             ("literal-path", true),
             ("", false),
             ("-option", false),
-            ("file:///tmp/repo", false),
+            ("file:///tmp/repo", true),
             ("git://example.invalid/repo", false),
             ("ftp://example.invalid/repo", false),
             ("ext::literal", false),

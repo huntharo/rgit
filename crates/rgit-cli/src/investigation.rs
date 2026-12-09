@@ -80,27 +80,32 @@ pub enum BundleCommand {
         revisions: Vec<OsString>,
     },
     Verify {
+        #[arg(short, long)]
+        quiet: bool,
         file: PathBuf,
     },
     ListHeads {
         file: PathBuf,
+        refs: Vec<OsString>,
     },
     Unbundle {
         file: PathBuf,
+        refs: Vec<OsString>,
     },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum TarFormat {
+enum ArchiveOutputFormat {
     Tar,
     #[value(name = "tar.gz", alias = "tgz")]
     TarGz,
+    Zip,
 }
 
 #[derive(Args)]
 pub struct ArchiveArgs {
     #[arg(long)]
-    format: Option<TarFormat>,
+    format: Option<ArchiveOutputFormat>,
     #[arg(long)]
     prefix: Option<OsString>,
     #[arg(short = 'o', long)]
@@ -379,8 +384,17 @@ fn shortlog(directory: &Path, out: &mut impl Write, args: &ShortlogArgs) -> Resu
 fn archive(directory: &Path, out: &mut impl Write, args: &ArchiveArgs) -> Result<u8> {
     let repo = Repository::discover_history(directory)?;
     let format = match args.format {
-        Some(TarFormat::Tar) => ArchiveFormat::Tar,
-        Some(TarFormat::TarGz) => ArchiveFormat::TarGz,
+        Some(ArchiveOutputFormat::Tar) => ArchiveFormat::Tar,
+        Some(ArchiveOutputFormat::TarGz) => ArchiveFormat::TarGz,
+        Some(ArchiveOutputFormat::Zip) => ArchiveFormat::Zip,
+        None if args
+            .output
+            .as_ref()
+            .and_then(|path| path.extension())
+            .is_some_and(|ext| ext == "zip") =>
+        {
+            ArchiveFormat::Zip
+        }
         None if args.output.as_ref().is_some_and(|path| {
             path.to_string_lossy().ends_with(".tar.gz")
                 || path.extension().is_some_and(|ext| ext == "tgz")
@@ -411,10 +425,11 @@ fn archive(directory: &Path, out: &mut impl Write, args: &ArchiveArgs) -> Result
 }
 
 fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Result<u8> {
-    let header = match command {
-        BundleCommand::ListHeads { file } => {
-            BundleHeader::read(&mut File::open(directory.join(file))?)?
-        }
+    let (header, refs) = match command {
+        BundleCommand::ListHeads { file, refs } => (
+            BundleHeader::read(&mut File::open(directory.join(file))?)?,
+            bytes(refs)?,
+        ),
         BundleCommand::Create { file, revisions } => {
             let repo = Repository::discover_history(directory)?;
             let revisions = bytes(revisions)?;
@@ -426,9 +441,12 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
             }
             return Ok(0);
         }
-        BundleCommand::Verify { file } => {
+        BundleCommand::Verify { file, quiet } => {
             let repo = Repository::discover_history(directory)?;
             let header = repo.verify_bundle(File::open(directory.join(file))?)?;
+            if *quiet {
+                return Ok(0);
+            }
             writeln!(
                 out,
                 "The bundle contains these {} refs:",
@@ -453,12 +471,17 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
             }
             return Ok(0);
         }
-        BundleCommand::Unbundle { file } => {
+        BundleCommand::Unbundle { file, refs } => {
+            let refs = bytes(refs)?;
             let repo = Repository::discover_history(directory)?;
-            repo.unbundle(File::open(directory.join(file))?)?
+            (repo.unbundle(File::open(directory.join(file))?)?, refs)
         }
     };
-    for head in header.heads {
+    for head in header
+        .heads
+        .into_iter()
+        .filter(|head| refs.is_empty() || refs.contains(&head.name))
+    {
         write!(out, "{} ", head.id)?;
         out.write_all(&head.name)?;
         writeln!(out)?;

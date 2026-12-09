@@ -224,7 +224,7 @@ fn first_separator(input: &[u8]) -> Option<usize> {
 
 /// Classify before parsing or opening anything. SCP-like spellings and explicit
 /// non-file schemes go through the existing network allowlist.
-pub(super) fn path(input: &[u8]) -> Result<Option<PathBuf>, Error> {
+pub(crate) fn path(input: &[u8]) -> Result<Option<PathBuf>, Error> {
     if input.is_empty() || input.len() > 8192 || input.contains(&0) {
         return Err(Refusal::InvalidUrl.into());
     }

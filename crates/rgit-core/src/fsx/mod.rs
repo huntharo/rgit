@@ -14,6 +14,7 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::Error;
 
@@ -92,9 +93,10 @@ pub(crate) struct Meta {
 }
 
 /// An open directory within one policy root.
+#[derive(Clone)]
 pub(crate) struct Anchor {
     root: Root,
-    inner: backend::Dir,
+    inner: Arc<backend::Dir>,
 }
 
 impl Anchor {
@@ -104,7 +106,7 @@ impl Anchor {
     pub(crate) fn open(path: &Path, root: Root) -> Result<Self, Error> {
         Ok(Self {
             root,
-            inner: backend::Dir::open(path)?,
+            inner: Arc::new(backend::Dir::open(path)?),
         })
     }
 
@@ -123,7 +125,7 @@ impl Anchor {
     pub(crate) fn sub(&self, rel: &[u8]) -> Result<Self, Error> {
         Ok(Self {
             root: self.root,
-            inner: self.inner.sub(rel)?,
+            inner: Arc::new(self.inner.sub(rel)?),
         })
     }
 
