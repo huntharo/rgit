@@ -12,6 +12,7 @@ pub mod index;
 pub mod oid;
 pub mod path;
 pub mod refname;
+pub mod reftable;
 pub mod tree;
 pub mod write_plan;
 

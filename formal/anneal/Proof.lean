@@ -220,6 +220,18 @@ private theorem refnameCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.b
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 
+private theorem continuationCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_4 q) :
+    WellFormedV2 (entryProgForBody Captured.program 4) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 4) q (Specs.continuation n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem digitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_5 q) :
+    WellFormedV2 (entryProgForBody Captured.program 5) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 5) q (Specs.base128Digit n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
   · intro id body hFound
@@ -240,10 +252,20 @@ public theorem verify : Expected.claim := by
       have hEq : Captured.body_3 = body := Option.some.inj hFound
       subst body
       exact ⟨hFound, rfl, fun q hv _ => (refnameCorrect q hv).1⟩
-    | _ + 4, hFound => cases hFound
+    | 4, hFound =>
+      have hEq : Captured.body_4 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (continuationCorrect q hv).1⟩
+    | 5, hFound =>
+      have hEq : Captured.body_5 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (digitCorrect q hv).1⟩
+    | _ + 6, hFound => cases hFound
   · exact ⟨⟨0, Captured.body_0, rfl, rfl, fun q h => (dagCorrect q h).2⟩,
       ⟨1, Captured.body_1, rfl, rfl, fun q h => (oidCorrect q h).2⟩,
       ⟨2, Captured.body_2, rfl, rfl, fun q h => (pathCorrect q h).2⟩,
-      ⟨3, Captured.body_3, rfl, rfl, fun q h => (refnameCorrect q h).2⟩⟩
+      ⟨3, Captured.body_3, rfl, rfl, fun q h => (refnameCorrect q h).2⟩,
+      ⟨4, Captured.body_4, rfl, rfl, fun q h => (continuationCorrect q h).2⟩,
+      ⟨5, Captured.body_5, rfl, rfl, fun q h => (digitCorrect q h).2⟩⟩
 
 end Proof

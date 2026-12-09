@@ -12,6 +12,7 @@ failpoints = []
 
 [dependencies]
 gix.workspace = true
+rgit-kernel = { path = "../rgit-kernel" }
 similar.workspace = true
 
 # Safe atomic no-replace rename and no-follow/non-blocking opens (already in
