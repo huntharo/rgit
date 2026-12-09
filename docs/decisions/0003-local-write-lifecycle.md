@@ -180,10 +180,17 @@ rechecks the preimage under each publication lock. The tracking lock
 serializes updates to one worktree. In-flight cache writes may leave an
 image that a retry can read.
 
+`rerere forget` reverses that order. It first publishes the `MERGE_RR` row
+that identifies the reusable variant, then removes its postimage and, when
+the conflict context changed, replaces its preimage. A crash before tracking
+publication leaves the reusable pair intact. A crash after tracking
+publication can be retried from the recorded variant without guessing which
+cache entry was being forgotten.
+
 | Failpoint | Observable boundary |
 | --- | --- |
 | `maintenance.before-loose-validation` | Loose names have been enumerated and no maintenance files have been written. The scan can refresh a replaced inventory. |
 | `maintenance.before-bitmap` | The pack and index are durable and the bitmap lock contains the complete sidecar. The MIDX and loose inventory are unchanged. |
 | `rerere.before-image` | Complete image in the lockfile. The old cache contents and tracking record are visible. |
 | `rerere.before-worktree` | The cached resolution was found and the original conflict file is visible. |
-| `rerere.before-tracking` | Updated cache images are durable and the old tracking record is visible. |
+| `rerere.before-tracking` | For recording, updated cache images are durable and the old tracking record is visible. For `forget`, the reusable cache pair is intact and the old tracking record is visible. |

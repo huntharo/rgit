@@ -627,3 +627,133 @@ fn native_apfs_index_v4_and_bitmap_preserve_live_and_final_unmapped_changes() ->
 fn native_apfs_index_v4_and_bitmap_preserve_live_and_final_unmapped_changes() {
     eprintln!("SKIP native APFS index and bitmap publication require macOS");
 }
+
+#[test]
+fn rerere_forgets_reused_multi_hunk_resolution_after_context_changes() -> Result {
+    fn contents(context: &str, first: &str, second: &str) -> Vec<u8> {
+        let separator = "unchanged\n".repeat(10);
+        format!("{context}\n{separator}{first}\n{separator}{second}\n{separator}").into_bytes()
+    }
+
+    for ((hash, backend), width) in FORMATS
+        .into_iter()
+        .flat_map(|format| [7, 13].map(|width| (format, width)))
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        if !init(root, hash, backend)? {
+            continue;
+        }
+        let tracked = root.join("tracked");
+        git(root, &["config", "rerere.enabled", "true"])?;
+        fs::write(
+            root.join(".gitattributes"),
+            format!("tracked conflict-marker-size={width}\n"),
+        )?;
+        git(root, &["add", ".gitattributes"])?;
+        fs::write(&tracked, contents("old context", "base one", "base two"))?;
+        git(root, &["commit", "-qam", "base"])?;
+        git(root, &["switch", "-qc", "other"])?;
+        fs::write(&tracked, contents("old context", "their one", "their two"))?;
+        git(root, &["commit", "-qam", "theirs"])?;
+        git(root, &["switch", "-q", "main"])?;
+        fs::write(&tracked, contents("old context", "our one", "our two"))?;
+        git(root, &["commit", "-qam", "ours"])?;
+        conflict(Driver::Git, root)?;
+        let tracking = root.join(".git/MERGE_RR");
+        let record = fs::read(&tracking)?;
+        let id = record.split(|&byte| byte == b'\t').next().ok_or("id")?;
+        let cache = root.join(".git/rr-cache").join(std::str::from_utf8(id)?);
+        fs::write(
+            &tracked,
+            contents("old context", "resolved one", "resolved two"),
+        )?;
+        git(root, &["rerere"])?;
+        git(root, &["merge", "--abort"])?;
+        fs::write(&tracked, contents("new context", "our one", "our two"))?;
+        git(root, &["commit", "-qam", "change context"])?;
+        conflict(Driver::Git, root)?;
+        let resolution = contents("new context", "resolved one", "resolved two");
+        assert_eq!(fs::read(&tracked)?, resolution);
+        let old_preimage = fs::read(cache.join("preimage"))?;
+        let postimage = fs::read(cache.join("postimage"))?;
+
+        git(root, &["rerere", "forget", "tracked"])?;
+        let expected = fs::read(&tracking)?;
+        let new_preimage = fs::read(cache.join("preimage"))?;
+        assert_eq!(expected, record);
+        assert_ne!(old_preimage, new_preimage);
+        assert!(!cache.join("postimage").exists());
+        fs::write(cache.join("preimage"), old_preimage)?;
+        fs::write(cache.join("postimage"), postimage)?;
+        fs::write(&tracking, b"")?;
+
+        rgit(root, &["rerere", "forget", "tracked"])?;
+        assert_eq!(
+            fs::read(&tracking)?,
+            expected,
+            "{hash}/{backend} width {width}"
+        );
+        assert_eq!(fs::read(cache.join("preimage"))?, new_preimage);
+        assert!(!cache.join("postimage").exists());
+        assert_eq!(fs::read(&tracked)?, resolution);
+        git(root, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn rerere_forget_retains_reusable_resolution_until_tracking_is_published() -> Result {
+    for (hash, backend) in FORMATS {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        if !init(root, hash, backend)? {
+            continue;
+        }
+        git(root, &["config", "rerere.enabled", "true"])?;
+        git(root, &["switch", "-qc", "other"])?;
+        fs::write(root.join("tracked"), b"theirs\n")?;
+        git(root, &["commit", "-qam", "theirs"])?;
+        git(root, &["switch", "-q", "main"])?;
+        fs::write(root.join("tracked"), b"ours\n")?;
+        git(root, &["commit", "-qam", "ours"])?;
+        conflict(Driver::Git, root)?;
+        let tracking = root.join(".git/MERGE_RR");
+        let record = fs::read(&tracking)?;
+        let id = record.split(|&byte| byte == b'\t').next().ok_or("id")?;
+        let cache = root.join(".git/rr-cache").join(std::str::from_utf8(id)?);
+        fs::write(root.join("tracked"), b"resolution\n")?;
+        git(root, &["rerere"])?;
+        git(root, &["merge", "--abort"])?;
+        conflict(Driver::Git, root)?;
+        assert!(fs::read(&tracking)?.is_empty());
+        assert_eq!(fs::read(cache.join("postimage"))?, b"resolution\n");
+
+        let point = "rerere.before-tracking";
+        let failed = command(Driver::Rgit, root)
+            .args(["rerere", "forget", "tracked"])
+            .env("RGIT_FAILPOINT", point)
+            .output()?;
+        lifecycle_support::crash::expect_abort(&failed, point)?;
+        assert!(fs::read(&tracking)?.is_empty());
+        assert_eq!(
+            fs::read(cache.join("postimage")).ok().as_deref(),
+            Some(b"resolution\n".as_slice()),
+            "{hash}/{backend}"
+        );
+        git(root, &["fsck", "--strict"])?;
+
+        // A fresh writer preserves the exited process's locks.
+        let locked = run(Driver::Rgit, root, &["rerere", "forget", "tracked"], b"")?;
+        assert_eq!(locked.status.code(), Some(128), "{locked:?}");
+        for name in ["MERGE_RR.lock", "rr-cache.lock"] {
+            fs::remove_file(root.join(".git").join(name))?;
+        }
+        rgit(root, &["rerere", "forget", "tracked"])?;
+        assert_eq!(fs::read(&tracking)?, record);
+        assert!(!cache.join("postimage").exists());
+        assert_eq!(git(root, &["rerere", "status"])?.stdout, b"tracked\n");
+    }
+    Ok(())
+}

@@ -552,3 +552,133 @@ fn native_apfs_live_and_final_unmap_submodule_deinit_refuses_dirty_mapping() -> 
     }
     Ok(())
 }
+
+#[test]
+fn zip_omits_empty_tree_entries_but_accepts_their_pathspecs() -> Result {
+    fn tree(root: &Path, rows: &[u8]) -> Result<String> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = git_command(root)
+            .arg("mktree")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().ok_or("mktree stdin")?.write_all(rows)?;
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let (_tmp, root) = native_fixture()?;
+            if !init(&root, hash, refs)? {
+                continue;
+            }
+            commit(&root, b"payload\n")?;
+            let blob = String::from_utf8(git(&root, &["rev-parse", "HEAD:mapped"])?.stdout)?;
+            let empty = tree(&root, b"")?;
+            let parent = tree(&root, format!("040000 tree {empty}\tempty\n").as_bytes())?;
+            let tip = tree(
+                &root,
+                format!(
+                    "040000 tree {parent}\tnested\n100644 blob {}\tpayload\n",
+                    blob.trim()
+                )
+                .as_bytes(),
+            )?;
+            for paths in [&[][..], &["nested"], &["nested/empty"], &["payload"]] {
+                let mut args = vec!["archive", "--format=zip", "--prefix=dist/", &tip];
+                if !paths.is_empty() {
+                    args.push("--");
+                    args.extend(paths);
+                }
+                let expected = git(&root, &args)?.stdout;
+                let actual = run(&root, &args, 0)?.stdout;
+                fs::write(root.join("git.zip"), expected)?;
+                fs::write(root.join("rgit.zip"), actual)?;
+                let python = if cfg!(windows) { "python" } else { "python3" };
+                let output = Command::new(python)
+                    .current_dir(&root)
+                    .args([
+                        "-c",
+                        "import zipfile; a, b = map(zipfile.ZipFile, ['git.zip', 'rgit.zip']); \
+                         assert a.namelist() == b.namelist(), (a.namelist(), b.namelist()); \
+                         assert all(a.read(p) == b.read(p) for p in a.namelist())",
+                    ])
+                    .output()?;
+                assert!(
+                    output.status.success(),
+                    "{hash}/{refs} {paths:?}: {output:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn thin_bundle_requires_base_and_installs_standalone_pack() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let (_tmp, root) = native_fixture()?;
+            let source = root.join("source");
+            let receiver = root.join("receiver");
+            if !init(&source, hash, refs)? {
+                continue;
+            }
+            assert!(init(&receiver, hash, refs)?);
+            let mut random = 429u64;
+            let mut payload: Vec<_> = (0..64_000)
+                .map(|_| {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    random as u8
+                })
+                .collect();
+            let base = commit(&source, &payload)?;
+            git(&source, &["branch", "base"])?;
+            payload[4_096] ^= 1;
+            let tip = commit(&source, &payload)?;
+            let base_path = root.join("base.bundle");
+            let thin_path = root.join("thin.bundle");
+            let base_bundle = base_path.to_str().ok_or("base bundle path")?;
+            let thin_bundle = thin_path.to_str().ok_or("thin bundle path")?;
+            git(&source, &["bundle", "create", base_bundle, "base"])?;
+            git(&source, &["bundle", "create", thin_bundle, "base..main"])?;
+            assert!(fs::metadata(&thin_path)?.len() < payload.len() as u64 / 2);
+            let list = ["bundle", "list-heads", thin_bundle];
+            assert_eq!(
+                run(&receiver, &list, 0)?.stdout,
+                git(&receiver, &list)?.stdout
+            );
+
+            for verb in ["verify", "unbundle"] {
+                let args = ["bundle", verb, thin_bundle];
+                assert!(!git_command(&receiver).args(args).output()?.status.success());
+                let failure = run(&receiver, &args, 128)?;
+                assert!(
+                    String::from_utf8_lossy(&failure.stderr).contains(&base),
+                    "{failure:?}"
+                );
+                assert_eq!(fs::read_dir(receiver.join(".git/objects/pack"))?.count(), 0);
+            }
+
+            git(&receiver, &["bundle", "unbundle", base_bundle])?;
+            let args = ["bundle", "verify", "-q", thin_bundle];
+            git(&receiver, &args)?;
+            run(&receiver, &args, 0)?;
+            assert_eq!(
+                run(&receiver, &["bundle", "unbundle", thin_bundle], 0)?.stdout,
+                format!("{tip} refs/heads/main\n").into_bytes()
+            );
+            assert_eq!(
+                git(&receiver, &["show", &format!("{tip}:mapped")])?.stdout,
+                payload
+            );
+            git(&receiver, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}

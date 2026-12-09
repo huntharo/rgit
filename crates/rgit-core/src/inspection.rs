@@ -784,3 +784,53 @@ pub(crate) fn tree_mode_bits(mode: tree::TreeMode) -> u32 {
         tree::TreeMode::Gitlink => 0o160000,
     }
 }
+
+#[cfg(test)]
+mod native_index_tests {
+    use super::*;
+
+    #[test]
+    fn v4_checks_prefix_removal_and_extension_envelopes() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let oid = hash_bytes(hash, b"entry")?.oid();
+            let mut stat = [0; 10];
+            stat[6] = 0o100644;
+            let name = format!("{}/é file.txt", "a".repeat(140));
+            let entries = [1, 2, 3].map(|stage| index::Entry {
+                stat,
+                oid,
+                path: name.as_bytes(),
+                stage,
+                assume_valid: false,
+                skip_worktree: false,
+                intent_to_add: false,
+            });
+            let body = encode_native_index(&entries, 4, hash)?;
+            let decode = |mut data: Vec<u8>| {
+                let checksum = hash_bytes(hash, &data)?;
+                data.extend_from_slice(checksum.as_slice());
+                decode_index(&data, hash, SystemTime::UNIX_EPOCH)
+            };
+            let decoded = decode(body.clone())?;
+            assert_eq!(decoded.entries.len(), 3);
+            for (entry, stage) in decoded.entries.iter().zip(1..=3) {
+                assert_eq!(entry.path, name.as_bytes());
+                assert_eq!(entry.stage, stage);
+            }
+            let mut bad_prefix = body.clone();
+            bad_prefix[12 + 40 + hash.byte_len() + 2] = 1;
+            assert!(decode(bad_prefix).is_err());
+
+            let eoie = body.len() - (12 + hash.byte_len());
+            let ieot = eoie - 20;
+            assert_eq!(&body[ieot..ieot + 4], b"IEOT");
+            assert_eq!(&body[eoie..eoie + 4], b"EOIE");
+            for offset in [ieot, eoie] {
+                let mut bad_len = body.clone();
+                bad_len[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_be_bytes());
+                assert!(decode(bad_len).is_err(), "{hash:?} extension at {offset}");
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,6 +1,6 @@
 //! Encode an archive directly from validated Git tree and blob objects.
 
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write};
 
 use rgit_kernel::tree::TreeMode;
 use zlib_rs::{Deflate, DeflateFlush, Status};
@@ -11,8 +11,13 @@ use crate::{
     BStr, Error, ObjectId, ObjectKind, Repository,
     diff::validate_literal_paths,
     inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
-    log_show::{Commit, matches_path},
+    log_show::Commit,
 };
+
+#[cfg(test)]
+thread_local! {
+    static PATH_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 const BLOCK: usize = 512;
 const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
@@ -86,10 +91,11 @@ impl Repository {
             archive.entry(prefix, b'5', 0o755, b"", b"")?;
         }
         let mut objects = InspectionObjects::new(self, &common)?;
-        let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0)];
-        let mut matched = vec![false; paths.len()];
+        let mut selection = PathSelection::new(paths);
+        let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all)];
+        let mut zip_directories: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut visited = 0usize;
-        while let Some((path, mode, id, depth)) = pending.pop() {
+        while let Some((path, mode, id, depth, subtree)) = pending.pop() {
             visited += 1;
             if depth > 256 || visited > 1_000_000 {
                 return Err(store_corrupt("Archive tree traversal limit exceeded"));
@@ -97,22 +103,32 @@ impl Repository {
             if !path.is_empty() {
                 validate_path(&path)?;
             }
-            let mut selected = paths.is_empty() || path.is_empty();
-            for (spec, matched) in paths.iter().zip(&mut matched) {
-                let base = spec.strip_suffix(b"/").unwrap_or(spec);
-                let contains =
-                    matches_path(spec, &path) || (mode == TreeMode::Tree && base == path);
-                *matched |= contains;
-                selected |= contains || (mode == TreeMode::Tree && matches_path(&path, base));
+            while zip_directories
+                .last()
+                .is_some_and(|(level, _)| *level >= depth)
+            {
+                zip_directories.pop();
             }
+            let (selected, subtree) = selection.visit(&path, mode == TreeMode::Tree, subtree);
             if !selected {
                 continue;
             }
             let name = [prefix, &path].concat();
+            if mode != TreeMode::Tree {
+                for (_, directory) in zip_directories.drain(..) {
+                    archive.entry(&directory, b'5', 0o755, b"", b"")?;
+                }
+            }
             match mode {
                 TreeMode::Tree => {
                     if !path.is_empty() {
-                        archive.entry(&[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
+                        let directory = [name.as_slice(), b"/"].concat();
+                        if matches!(format, ArchiveFormat::Zip) {
+                            // Emit the ancestor chain when a selected member is found.
+                            zip_directories.push((depth, directory));
+                        } else {
+                            archive.entry(&directory, b'5', 0o755, b"", b"")?;
+                        }
                     }
                     let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
                     for entry in decode_tree(&data, self.object_hash())?.into_iter().rev() {
@@ -121,7 +137,7 @@ impl Repository {
                         } else {
                             [path.as_slice(), b"/", entry.name].concat()
                         };
-                        pending.push((child, entry.mode, entry.oid.into(), depth + 1));
+                        pending.push((child, entry.mode, entry.oid.into(), depth + 1, subtree));
                     }
                 }
                 TreeMode::File | TreeMode::Executable => {
@@ -148,7 +164,10 @@ impl Repository {
                 }
             }
         }
-        if let Some((path, _)) = paths.iter().zip(matched).find(|(_, matched)| !matched) {
+        if let Some(path) = paths
+            .iter()
+            .find(|path| selection.specs.get(path.as_slice()) == Some(&false))
+        {
             return Err(Error::InvalidPath(path.clone()));
         }
         match archive {
@@ -162,6 +181,54 @@ impl Repository {
             }
             Archive::Zip(zip) => Ok(zip.finish()),
         }
+    }
+}
+
+struct PathSelection<'a> {
+    specs: BTreeMap<&'a [u8], bool>,
+    all: bool,
+}
+
+impl<'a> PathSelection<'a> {
+    fn new(paths: &'a [Vec<u8>]) -> Self {
+        let mut specs: BTreeMap<_, _> = paths.iter().map(|path| (path.as_slice(), false)).collect();
+        let mut all = paths.is_empty();
+        for root in [b".".as_slice(), b"./"] {
+            all |= specs.remove(root).is_some();
+        }
+        Self { specs, all }
+    }
+
+    fn mark(&mut self, path: &[u8]) -> bool {
+        #[cfg(test)]
+        PATH_PROBES.with(|probes| probes.set(probes.get() + 1));
+        self.specs.get_mut(path).is_some_and(|matched| {
+            *matched = true;
+            true
+        })
+    }
+
+    fn visit(&mut self, path: &[u8], tree: bool, subtree: bool) -> (bool, bool) {
+        if path.is_empty() || self.specs.is_empty() {
+            return (true, subtree);
+        }
+        let exact = self.mark(path);
+        if !tree {
+            return (subtree || exact, false);
+        }
+        let prefix = [path, b"/"].concat();
+        let full = subtree | exact | self.mark(&prefix);
+        if full {
+            return (true, true);
+        }
+        #[cfg(test)]
+        PATH_PROBES.with(|probes| probes.set(probes.get() + 1));
+        let descends = self
+            .specs
+            .range(prefix.as_slice()..)
+            .next()
+            .is_some_and(|(spec, _)| spec.starts_with(&prefix));
+        (descends, false)
     }
 }
 
@@ -364,6 +431,49 @@ fn deflate(mut input: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_path_selection_has_bounded_fanout() -> Result<(), Box<dyn std::error::Error>> {
+        use std::fmt::Write as _;
+
+        let temp = tempfile::tempdir()?;
+        let repo = crate::write::init(temp.path(), &crate::write::InitOptions::default())?;
+        let mut probes_by_size = Vec::new();
+        for count in [10, 100, 1_000] {
+            let blob = repo.write_blob(b"")?;
+            let paths: Vec<_> = (0..count)
+                .map(|i| format!("file-{i:04}").into_bytes())
+                .collect();
+            let mut rows = String::new();
+            for path in &paths {
+                writeln!(rows, "100644 blob {blob}\t{}", std::str::from_utf8(path)?)?;
+            }
+            let tree = repo.mktree(rows.as_bytes(), false, false)?;
+            PATH_PROBES.with(|probes| probes.set(0));
+            let selected = repo.archive(
+                BStr::new(tree.to_string().as_bytes()),
+                b"",
+                &paths,
+                ArchiveFormat::Zip,
+            )?;
+            let probes = PATH_PROBES.with(std::cell::Cell::get);
+            probes_by_size.push(probes);
+            let full = repo.archive(
+                BStr::new(tree.to_string().as_bytes()),
+                b"",
+                &[],
+                ArchiveFormat::Zip,
+            )?;
+            assert_eq!(selected, full, "{count} selected paths");
+        }
+        eprintln!("path lookups at 10/100/1000: {probes_by_size:?}");
+        assert!(probes_by_size[0] > 0);
+        assert!(
+            probes_by_size.windows(2).all(|row| row[1] <= 12 * row[0]),
+            "path lookups at 10/100/1000: {probes_by_size:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn ustar_pax_member_sizes_and_checksums_follow_the_field_boundaries() -> Result<(), Error> {
