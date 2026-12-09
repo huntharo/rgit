@@ -1,7 +1,9 @@
 //! Smart Git transport. Only approved endpoints reach a client.
 
+mod bundle_uri;
 mod client;
 mod local;
+pub(crate) mod promisor;
 mod push;
 pub(crate) mod quarantine;
 mod shallow;
@@ -43,6 +45,11 @@ use crate::{ObjectId, Repository, fsx::Kind};
 pub enum Error {
     Refused(Refusal),
     Protocol(&'static str),
+    InvalidFilter,
+    FilterUnsupported,
+    PromisorUnavailable,
+    InvalidBundleUri,
+    BundleChanged,
     Http(Box<ureq::Error>),
     Ssh(Box<puressh::Error>),
     Io(io::Error),
@@ -58,6 +65,15 @@ impl fmt::Display for Error {
         match self {
             Self::Refused(reason) => write!(f, "transport capability refused ({reason:?})"),
             Self::Protocol(reason) => write!(f, "Git transport: {reason}"),
+            Self::InvalidFilter => f.write_str("unsupported or malformed partial clone filter"),
+            Self::FilterUnsupported => f.write_str("remote does not advertise Git v2 fetch filter"),
+            Self::PromisorUnavailable => {
+                f.write_str("no configured promisor transport is available")
+            }
+            Self::InvalidBundleUri => f.write_str("invalid or prohibited bundle URI"),
+            Self::BundleChanged => {
+                f.write_str("bundle representation changed during range download")
+            }
             Self::Http(error) => write!(f, "HTTP transport: {error}"),
             Self::Ssh(error) => write!(f, "SSH transport: {error}"),
             Self::Io(error) => error.fmt(f),
@@ -151,6 +167,8 @@ impl Cancellation {
     }
 }
 
+pub use promisor::with_promisor_options;
+
 /// Explicit credentials supplied by the operator. Never read from remote URLs.
 pub enum HttpCredential {
     Bearer(String),
@@ -165,6 +183,10 @@ pub struct SshCredential {
 #[derive(Default)]
 pub struct Options {
     pub cancellation: Cancellation,
+    /// Opt in to the remote's Git v2 bundle-uri advertisement.
+    pub bundle_uri: Option<bool>,
+    /// Cap the total bundle scratch bytes below the built-in ceiling.
+    pub bundle_max_bytes: Option<std::num::NonZeroU64>,
     pub http_credential: Option<HttpCredential>,
     /// Base directory for relative local transport paths.
     pub directory: Option<PathBuf>,

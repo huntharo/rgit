@@ -21,7 +21,10 @@ use crate::{
     write::{LockFile, failpoint, init::remove_tree, object::unique_suffix},
 };
 
-use super::{Cancellation, Error, RemoteRef, local::scoped_links, shallow::Boundaries, wire};
+use super::{
+    Cancellation, Error, RemoteRef, local::scoped_links, promisor::Filter, shallow::Boundaries,
+    wire,
+};
 
 pub(crate) struct PrivateDir<'a> {
     parent: &'a Anchor,
@@ -164,12 +167,13 @@ impl<'a> Quarantine<'a> {
     }
 
     pub(crate) fn install(&self, hash: Oid) -> Result<(), Error> {
-        self.install_with(hash, || Ok(()))
+        self.install_with(hash, false, || Ok(()))
     }
 
-    pub(super) fn install_with(
+    pub(crate) fn install_with(
         &self,
         hash: Oid,
+        promisor: bool,
         before_index: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         self.directory.confirm()?;
@@ -179,6 +183,19 @@ impl<'a> Quarantine<'a> {
         let pack = self.directory.entry(b"pack");
         let index = self.directory.entry(b"index");
         let mut lock = LockFile::acquire_at(root, &index_name)?;
+        let mark = || -> Result<(), Error> {
+            if !promisor {
+                return Ok(());
+            }
+            let marker = format!("pack/pack-{}.promisor", ObjectId::from(hash)).into_bytes();
+            if root.lstat(&marker)?.is_none() {
+                LockFile::acquire_at(root, &marker)?.commit_new()?;
+            } else {
+                root.open_read(&marker)?;
+            }
+            failpoint("transport.promisor-before-pack")?;
+            Ok(())
+        };
         let pack_exists = root.lstat(&pack_name)?.is_some();
         if pack_exists {
             compare(root, &pack, &pack_name)?;
@@ -188,6 +205,7 @@ impl<'a> Quarantine<'a> {
                 return Err(Error::Protocol("existing pack index has no pack"));
             }
             compare(root, &index, &index_name)?;
+            mark()?;
             return before_index();
         }
         let (mut staged_index, _) = root.open_read(&index)?;
@@ -197,6 +215,7 @@ impl<'a> Quarantine<'a> {
         lock.sync_content()?;
         lock.confirm_ownership()?;
         let (_, staged) = root.open_read(&pack)?;
+        mark()?;
         if !pack_exists {
             root.hard_link(&pack, &pack_name)?;
         }
@@ -299,6 +318,8 @@ pub(super) struct Validation<'a, 'r> {
     pub boundaries: &'a Boundaries,
     pub previous: &'a Boundaries,
     pub destination: Option<&'a ObjectDatabase>,
+    pub filter: Option<Filter>,
+    pub wants: &'a BTreeSet<Oid>,
 }
 
 fn validate_objects(
@@ -340,6 +361,19 @@ fn validate_objects(
             .filter_map(|reference| reference.id)
             .map(|id| (id.oid(), None)),
     );
+    pending.extend(validation.wants.iter().map(|&oid| (oid, None)));
+    let mut omitted = BTreeMap::new();
+    let mut remember_omitted = |oid, expected| -> Result<(), Error> {
+        if omitted
+            .insert(oid, expected)
+            .is_some_and(|first| first != expected)
+        {
+            return Err(Error::Protocol(
+                "conflicting link types for a promised object",
+            ));
+        }
+        Ok(())
+    };
     while let Some((oid, expected)) = pending.pop() {
         cancel.check()?;
         let kind = if let Some(&(kind, _)) = graph.get(&oid) {
@@ -348,10 +382,30 @@ fn validate_objects(
             if graph.len() >= 1_000_000 {
                 return Err(Error::Protocol("pack connectivity exceeds object limit"));
             }
-            let object = reader.read(oid)?;
+            let object = match reader.read(oid) {
+                Err(crate::store::Error::MissingObject(missing))
+                    if missing == oid
+                        && expected.is_some_and(|kind| {
+                            validation
+                                .filter
+                                .is_some_and(|filter| filter.may_omit(kind))
+                        }) =>
+                {
+                    remember_omitted(oid, expected)?;
+                    continue;
+                }
+                result => result?,
+            };
             let edges = check_edges(oid, &object, &mut pending)?;
             graph.insert(oid, (object.kind, edges));
             object.kind
+        } else if expected.is_some_and(|kind| {
+            validation
+                .filter
+                .is_some_and(|filter| filter.may_omit(kind))
+        }) {
+            remember_omitted(oid, expected)?;
+            continue;
         } else {
             return Err(Error::Protocol(
                 "pack object points to a missing or mistyped object",
@@ -388,6 +442,12 @@ fn validate_objects(
                 return Err(Error::Protocol("tag peeling cycle or depth limit"));
             }
             oid = edges.first().ok_or(Error::Protocol("tag has no target"))?.0;
+            if omitted.contains_key(&oid) {
+                if reference.peeled.is_some_and(|target| target.oid() != oid) {
+                    return Err(Error::Protocol("advertised tag peel does not match pack"));
+                }
+                break;
+            }
         }
     }
     let mut done = BTreeSet::new();
@@ -404,7 +464,9 @@ fn validate_objects(
                     return Err(Error::Protocol("cyclic pack connectivity"));
                 }
                 stack.push((oid, true));
-                stack.extend(graph[&oid].1.iter().map(|&(target, _)| (target, false)));
+                stack.extend(graph[&oid].1.iter().filter_map(|&(target, _)| {
+                    (!omitted.contains_key(&target)).then_some((target, false))
+                }));
             }
         }
     }

@@ -353,6 +353,12 @@ struct CloneArgs {
     single_branch: bool,
     #[arg(short = 'b', long)]
     branch: Option<OsString>,
+    #[arg(long)]
+    filter: Option<OsString>,
+    #[arg(long)]
+    bundle_uri: Option<String>,
+    #[arg(long, value_enum, default_value = "files")]
+    ref_format: RefFormatArg,
     remote: OsString,
     target: Option<PathBuf>,
 }
@@ -367,6 +373,8 @@ struct FetchArgs {
     depth: Option<NonZeroU32>,
     #[arg(long)]
     unshallow: bool,
+    #[arg(long)]
+    filter: Option<OsString>,
     #[arg(default_value = "origin")]
     remote: OsString,
 }
@@ -528,6 +536,23 @@ fn main() -> ExitCode {
 fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     // Canonicalize the explicit start directory, never process-global cwd.
     let directory = dunce::canonicalize(&cli.directory)?;
+    let start = directory.clone();
+    let overrides = cli.ssh_config.clone();
+    transport::with_promisor_options(
+        move || {
+            transport_options(&start, Some(&overrides))
+                .map_err(|error| std::io::Error::other(error.to_string()).into())
+        },
+        || run_in_directory(cli, directory, out, err),
+    )
+}
+
+fn run_in_directory(
+    cli: Cli,
+    directory: PathBuf,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8> {
     if let Command::Workflow(WorkflowCommand::Init(args)) = &cli.command {
         let InitArgs {
             quiet,
@@ -1455,6 +1480,9 @@ fn run_transport(
                 depth,
                 single_branch,
                 branch,
+                filter,
+                bundle_uri,
+                ref_format,
             } = args.as_ref();
             let raw = os_bytes(remote)?;
             let target = dir.join(match target {
@@ -1469,6 +1497,13 @@ fn run_transport(
                     checkout: !*no_checkout,
                     depth: *depth,
                     single_branch: *single_branch,
+                    filter: filter
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                    bundle_uri: bundle_uri.as_deref(),
+                    ref_format: (*ref_format).into(),
                     branch: branch
                         .as_deref()
                         .map(os_bytes)
@@ -1486,6 +1521,7 @@ fn run_transport(
                 tags,
                 depth,
                 unshallow,
+                filter,
             } = args.as_ref();
             let repo = transport::TransportRepository::discover(dir)?;
             let result = transport::fetch_with(
@@ -1496,6 +1532,11 @@ fn run_transport(
                     tags: *tags,
                     depth: *depth,
                     unshallow: *unshallow,
+                    filter: filter
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
                 },
                 &transport_options(dir, Some(overrides))?,
             )?;
@@ -1743,15 +1784,47 @@ fn transport_options(directory: &Path, overrides: Option<&[OsString]>) -> Result
         (None, None) => None,
         (None, Some(_)) => return Err("SSH identity file is required".into()),
     };
+    let mut bundle_uri = None;
+    let overrides = overrides
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let bytes = item.as_encoded_bytes();
+                    let Some(equal) = bytes.iter().position(|&byte| byte == b'=') else {
+                        return Some(Ok(item.clone()));
+                    };
+                    let (key, value) = (&bytes[..equal], &bytes[equal + 1..]);
+                    if !key.eq_ignore_ascii_case(b"transfer.bundleuri") {
+                        return Some(Ok(item.clone()));
+                    }
+                    if [b"true".as_slice(), b"yes", b"on", b"1"]
+                        .iter()
+                        .any(|v| value.eq_ignore_ascii_case(v))
+                    {
+                        bundle_uri = Some(true);
+                        None
+                    } else if [b"false".as_slice(), b"no", b"off", b"0", b""]
+                        .iter()
+                        .any(|v| value.eq_ignore_ascii_case(v))
+                    {
+                        bundle_uri = Some(false);
+                        None
+                    } else {
+                        Some(Err("invalid transfer.bundleURI value"))
+                    }
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()
+        })
+        .transpose()?;
     let ssh_runner = overrides
         .filter(|_| ssh_credential.is_none())
         .map(|overrides| {
-            Box::new(external_ssh::ExternalSsh {
-                overrides: overrides.to_vec(),
-            }) as Box<dyn transport::SshRunner>
+            Box::new(external_ssh::ExternalSsh { overrides }) as Box<dyn transport::SshRunner>
         });
     Ok(Options {
         directory: Some(directory.to_owned()),
+        bundle_uri,
         http_credential,
         http_credential_origin: unicode("RGIT_HTTP_CREDENTIAL_ORIGIN")?,
         ssh_credential,

@@ -658,8 +658,9 @@ remain at each interrupted phase under decision 0003.
 | `git://`, remote helpers and dumb HTTP | Refused | Refused | Refused |
 
 SHA-1 and SHA-256 require matching formats at both ends. Local paths and file
-URLs can point at a standalone files-ref or reftable repository. Clone creates
-files refs, and fetch and push support both backends. Relative paths are
+URLs can point at a standalone files-ref or reftable repository. Clone defaults
+to files refs and accepts `--ref-format=reftable`. Fetch and push support both
+backends. Relative paths are
 resolved from the command directory, including `-C`. A file URL accepts an
 empty authority or `localhost` and percent-encoded path bytes. Local transport
 refuses repository pointer files, alternate object stores and configured
@@ -683,6 +684,52 @@ limit the available history. Smart HTTP, HTTPS and SSH negotiate shallow
 history using Git v2. Pack checksums, IDs, deltas and connectivity are verified
 before a transfer publishes refs. See [decision 0006](decisions/0006-transport-execution-trust.md)
 for publication order and interruption behavior.
+
+Clone and fetch accept `--filter=blob:none`, `--filter=tree:0`, and
+`--filter=blob:limit=<decimal-bytes>`. Network peers must advertise the Git v2
+`fetch` filter feature. Filtered fetch requires a configured remote and
+subsequent fetches reuse that remote's saved filter. Filtered clones set
+repository format version 1, `extensions.partialClone`, and the remote's
+`promisor` and `partialclonefilter` settings. A partial pack's matching
+`.promisor` marker is durable before either the pack or its index is published.
+
+Reads can retrieve missing full object IDs from a configured promisor over
+the same local, HTTP(S), or SSH transport policy as fetch. A tree request can
+materialize its tree closure while leaving blobs promised. Checkout and history
+diffs batch missing blobs when their IDs are known in advance.
+`cat-file --batch` groups full IDs already read from stdin and still flushes
+each response. Setting
+`GIT_NO_LAZY_FETCH=1` makes a promised-object miss fail offline. The same
+condition occurs when the configured transport cannot be reached, with its
+transport cause reported in the error. Pack and object limits still apply.
+See [Git's partial clone design](https://git-scm.com/docs/partial-clone).
+
+Bundle seeding is opt-in. Use `rgit -c transfer.bundleURI=true clone …`,
+set `transfer.bundleURI=true` in the receiving repository for fetch, or
+give `clone --bundle-uri=<https-url>` to select a bundle directly. Git v2
+advertisements can list multiple bundle files, optional matching filters, and
+creation tokens. rgit verifies each downloaded bundle and its prerequisites
+before pack installation. Only verified commit tips enter the incremental
+fetch negotiation as `have` lines. Ref publication still uses the origin's
+advertisement. See the [Git protocol v2 specification](https://git-scm.com/docs/gitprotocol-v2#_bundle_uri).
+
+Bundle URLs require absolute HTTPS with an unambiguous authority and path.
+Credentials, redirects, query strings, fragments, and relative or traversing
+paths are refused. Bundle downloads carry no Git server credentials. The
+downloader uses up to four connections for sufficiently large objects with
+byte-range support, a known size, and a strong ETag or usable Last-Modified
+validator. Each partial response must agree on the validator and exact byte
+interval. Unsupported ranges trigger a fresh single-stream download. Bundle
+scratch space is limited to 520 MiB per operation, with a lower limit available
+through the library. Bundles use the same lazy platform TLS agent as Smart HTTPS.
+See [HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110.html#name-if-range).
+
+Seeding supports advertised or explicit bundle files. Nested provider lists,
+persistent creation-token caches, and seeding shallow history are outside this
+contract. Invalid bundle URLs, inconsistent ranges, unverified bundles, and
+unsatisfied prerequisites fail the operation. A fetch may retain an earlier
+verified seed pack if a later step fails. Standalone `bundle verify` and
+`bundle unbundle` still require complete bundles.
 
 Push defaults to the current branch and prefers its configured push remote.
 Push accepts branch or tag mappings, deletions and `--tags`. A plain push
@@ -729,8 +776,9 @@ The library cancellation token is checked before network operations,
 throughout pack receipt and verification, and before publication.
 A blocking HTTP operation remains subject to its I/O timeout.
 
-An invalid or incomplete fetch leaves no published pack, index or ref.
-Publication makes the pack available through its index before updating refs.
+An invalid or incomplete fetched pack leaves no published index or ref for
+that pack. Publication makes the pack available through its index before
+updating refs.
 See [decision 0006](decisions/0006-transport-execution-trust.md) for supported
 redirects, crash visibility, and pack and ref limits.
 

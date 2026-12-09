@@ -117,18 +117,7 @@ impl<'a> Http<'a> {
                 Ok(value)
             })
             .transpose()?;
-        let agent = if mode == Scheme::Http {
-            HttpAgent::Specific(http_config(RootCerts::Specific(Arc::default())).new_agent())
-        } else if options.https_roots.is_empty() {
-            HttpAgent::Platform
-        } else {
-            let roots = options
-                .https_roots
-                .iter()
-                .map(|der| Certificate::from_der(der).to_owned())
-                .into();
-            HttpAgent::Specific(http_config(roots).new_agent())
-        };
+        let agent = HttpAgent::new(options, mode);
         Ok(Self {
             agent,
             base: uri.to_string().trim_end_matches('/').to_owned(),
@@ -241,7 +230,7 @@ impl<'a> Http<'a> {
     }
 }
 
-enum HttpAgent {
+pub(super) enum HttpAgent {
     Platform,
     Specific(ureq::Agent),
 }
@@ -249,7 +238,22 @@ enum HttpAgent {
 static PLATFORM_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 impl HttpAgent {
-    fn get(&self) -> &ureq::Agent {
+    pub(super) fn new(options: &Options, mode: Scheme) -> Self {
+        if mode == Scheme::Http {
+            HttpAgent::Specific(http_config(RootCerts::Specific(Arc::default())).new_agent())
+        } else if options.https_roots.is_empty() {
+            HttpAgent::Platform
+        } else {
+            let roots = options
+                .https_roots
+                .iter()
+                .map(|der| Certificate::from_der(der).to_owned())
+                .into();
+            HttpAgent::Specific(http_config(roots).new_agent())
+        }
+    }
+
+    pub(super) fn get(&self) -> &ureq::Agent {
         match self {
             Self::Platform => PLATFORM_AGENT.get_or_init(|| {
                 let config = http_config(RootCerts::PlatformVerifier);
@@ -451,11 +455,34 @@ mod tests {
             request()?;
         }
         assert_eq!(platform_work(), (1, 1));
+        let bundle = HttpAgent::new(&default, Scheme::Https);
+        thread::scope(|scope| {
+            let jobs: Vec<_> = (0..4)
+                .map(|index| {
+                    let bundle = &bundle;
+                    let url = https_uri.to_string();
+                    scope.spawn(move || {
+                        assert!(
+                            bundle
+                                .get()
+                                .get(url)
+                                .header(header::RANGE, format!("bytes={index}-{index}"))
+                                .call()
+                                .is_err()
+                        );
+                    })
+                })
+                .collect();
+            for job in jobs {
+                assert!(job.join().is_ok());
+            }
+        });
+        assert_eq!(platform_work(), (1, 1));
         drop(done);
         assert_eq!(
             peer.join()
                 .map_err(|_| io::Error::other("loopback peer panicked"))??,
-            103
+            107
         );
         Ok(())
     }

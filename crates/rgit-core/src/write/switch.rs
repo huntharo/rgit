@@ -393,6 +393,17 @@ impl Checkout {
                 .map_err(boxed)?
                 .unwrap_or(!cfg!(windows)),
         };
+        db.prefetch(paths.iter().flat_map(|path| {
+            [
+                target.get(path),
+                require_clean.then(|| source.get(path)).flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|leaf| blobs.is_none_or(|blobs| !blobs.contains_key(&leaf.oid)))
+            .map(|leaf| leaf.oid)
+        }))
+        .map_err(super::branch::boxed)?;
         let mut loaded = 0usize;
         check_attributes(repo, wt, target, paths, objects)?;
         for path in paths {
