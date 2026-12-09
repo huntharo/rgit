@@ -1,0 +1,8 @@
+name = "rgit-spec"
+defaultTargets = ["RgitSpec"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "RgitSpec"
