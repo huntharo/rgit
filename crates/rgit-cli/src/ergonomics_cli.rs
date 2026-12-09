@@ -317,8 +317,16 @@ pub(crate) struct BranchArgs {
     names: Vec<OsString>,
 }
 
-pub(crate) fn branch(args: &BranchArgs, directory: &Path, out: &mut impl Write) -> Result<u8> {
-    use rgit_core::{BranchSelection, write::LocalRepository};
+pub(crate) fn branch(
+    args: &BranchArgs,
+    directory: &Path,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8> {
+    use rgit_core::{
+        BranchSelection,
+        write::{BranchUpstreamOutcome, LocalRepository},
+    };
     let names = args
         .names
         .iter()
@@ -339,7 +347,7 @@ pub(crate) fn branch(args: &BranchArgs, directory: &Path, out: &mut impl Write) 
         if names.len() > 1 {
             return Err("branch upstream configuration accepts one branch".into());
         }
-        let (branch, upstream) = local()?.branch_upstream(
+        let (branch, outcome) = local()?.branch_upstream(
             names.first().copied(),
             args.set_upstream_to
                 .as_deref()
@@ -347,12 +355,20 @@ pub(crate) fn branch(args: &BranchArgs, directory: &Path, out: &mut impl Write) 
                 .transpose()?
                 .map(AsRef::as_ref),
         )?;
-        if let Some(upstream) = upstream {
-            out.write_all(b"branch '")?;
-            out.write_all(&branch)?;
-            out.write_all(b"' set up to track '")?;
-            out.write_all(&upstream)?;
-            out.write_all(b"'.\n")?;
+        match outcome {
+            BranchUpstreamOutcome::Set(upstream) => {
+                out.write_all(b"branch '")?;
+                out.write_all(&branch)?;
+                out.write_all(b"' set up to track '")?;
+                out.write_all(&upstream)?;
+                out.write_all(b"'.\n")?;
+            }
+            BranchUpstreamOutcome::SelfTracking => {
+                err.write_all(b"warning: not setting branch '")?;
+                err.write_all(&branch)?;
+                err.write_all(b"' as its own upstream\n")?;
+            }
+            BranchUpstreamOutcome::Unset => {}
         }
         0
     } else if args.delete || args.force_delete {

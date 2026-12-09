@@ -278,11 +278,22 @@ fn ssh_signing_round_trips_with_git_across_object_and_reference_formats() -> Res
                 "namespaces=\"*,!git\"",
                 "valid-before=\"20230101Z\"",
                 "valid-after=\"20240101Z\"",
+                "valid-after=\"20231114221320Z\",valid-before=\"20231114221320Z\"",
                 "cert-authority",
             ] {
                 f.allowed(options)?;
-                f.rgit(&["verify-commit", "HEAD"], 1)?;
-                f.rgit(&["verify-tag", "git-signed"], 1)?;
+                let commit = f.rgit(&["verify-commit", "HEAD"], 1)?;
+                let tag = f.rgit(&["verify-tag", "git-signed"], 1)?;
+                if options.contains("20231114221320Z") {
+                    for output in [commit, tag] {
+                        assert!(
+                            String::from_utf8_lossy(&output.stderr)
+                                .contains("invalid allowed signers validity window"),
+                            "{}",
+                            describe(&output)
+                        );
+                    }
+                }
             }
             fs::write(f.root.join("allowed-signers"), b"# empty trust list\n")?;
             f.rgit(&["verify-commit", "HEAD"], 1)?;
@@ -453,7 +464,8 @@ fn worktree_lifecycle_matches_independent_git() -> Result {
             let linked = f.home.join("linked");
             let stale = f.home.join("stale");
             let parked = f.home.join("parked");
-            for path in [&linked, &stale, &parked] {
+            f.rgit(&["worktree", "add", "--detach", text(&linked)?], 0)?;
+            for path in [&stale, &parked] {
                 f.git(&["worktree", "add", "-q", "--detach", text(path)?])?;
             }
             f.rgit(
@@ -529,6 +541,69 @@ fn worktree_lifecycle_matches_independent_git() -> Result {
             f.rgit(&["worktree", "repair"], 0)?;
             shown(&f)?;
             f.run("git", &manual, &["fsck", "--strict"], Some(0))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn relative_worktree_links_support_non_move_lifecycle() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let f = Fixture::new(hash, backend)?;
+            let linked = f.home.join("relative");
+            let added = f.home.join("added");
+            let moved = f.home.join("moved");
+            let refused = f.home.join("refused");
+            f.git(&["worktree", "add", "-q", "--detach", text(&linked)?])?;
+            let admin = f.root.join(".git/worktrees/relative");
+
+            f.git(&["config", "core.repositoryFormatVersion", "1"])?;
+            f.git(&["config", "extensions.relativeWorktrees", "true"])?;
+            fs::write(
+                linked.join(".git"),
+                b"gitdir: ../repo/.git/worktrees/relative\n",
+            )?;
+            fs::write(admin.join("gitdir"), b"../../../../relative/.git\n")?;
+
+            let args = ["worktree", "list", "--porcelain"];
+            let listed = f.rgit(&args, 0)?;
+            let expected = f.git(&args)?;
+            assert_eq!(listed.stdout, expected.stdout);
+            let git_root = f
+                .run(
+                    "git",
+                    &linked,
+                    &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+                    Some(0),
+                )?
+                .stdout;
+            let git_root = git_root.trim_ascii_end();
+            assert!(
+                listed
+                    .stdout
+                    .split(|byte| *byte == b'\n')
+                    .any(|line| line.strip_prefix(b"worktree ") == Some(git_root))
+            );
+            shown(&f)?;
+            f.rgit(&["worktree", "lock", text(&linked)?], 0)?;
+            f.rgit(&["worktree", "unlock", text(&linked)?], 0)?;
+            f.rgit(
+                &["worktree", "add", "-b", "relative-added", text(&added)?],
+                0,
+            )?;
+            f.run("git", &added, &["fsck", "--strict"], Some(0))?;
+
+            fs::rename(&linked, &moved)?;
+            f.rgit(&["worktree", "repair", text(&moved)?], 0)?;
+            f.run("git", &moved, &["fsck", "--strict"], Some(0))?;
+            f.rgit(&["worktree", "move", text(&moved)?, text(&refused)?], 128)?;
+            assert!(moved.is_dir());
+            assert!(!refused.exists());
+
+            fs::remove_dir_all(&moved)?;
+            f.rgit(&["worktree", "prune", "--expire=now"], 0)?;
+            assert!(!admin.exists());
         }
     }
     Ok(())
@@ -612,6 +687,18 @@ fn signed_objects_and_worktrees_recover_at_publication_cuts() -> Result {
                 "worktree.before-repair",
                 &["worktree", "repair", text(&moved)?],
             )?;
+            f.rgit(&["worktree", "repair", text(&moved)?], 0)?;
+            let repaired_gitfile = fs::read(moved.join(".git"))?;
+            let repairable = f.home.join("missing/worktrees/linked");
+            fs::write(
+                moved.join(".git"),
+                format!("gitdir: {}\n", text(&repairable)?),
+            )?;
+            run(
+                "worktree.after-repair-gitfile",
+                &["worktree", "repair", text(&moved)?],
+            )?;
+            assert_eq!(fs::read(moved.join(".git"))?, repaired_gitfile);
             f.rgit(&["worktree", "repair", text(&moved)?], 0)?;
             shown(&f)?;
             fs::remove_dir_all(&moved)?;

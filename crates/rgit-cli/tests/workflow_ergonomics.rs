@@ -1,6 +1,7 @@
 //! Independent C Git fixtures for daily commands across the storage matrix.
 #![allow(dead_code)]
 
+mod lifecycle_support;
 mod support;
 
 use std::{
@@ -161,6 +162,10 @@ fn listings_and_revisions_match_in_all_layouts() -> Result {
                 &["ls-tree", "HEAD"],
                 &["ls-tree", "-rtl", "HEAD"],
                 &["ls-tree", "-rdl", "HEAD"],
+                &["ls-tree", "-rd", "HEAD", "dir/"],
+                &["ls-tree", "-rd", "HEAD", "dir/nested"],
+                &["ls-tree", "-d", "HEAD", "dir/nested"],
+                &["ls-tree", "-d", "HEAD", "mapped"],
                 &["ls-tree", "--name-only", "-z", "HEAD", "dir/nested"],
                 &["ls-tree", "-t", "HEAD", "dir/"],
                 &["rev-parse", "--verify", "@{u}"],
@@ -245,6 +250,35 @@ fn daily_writes_match_git_state_in_all_layouts() -> Result {
                 equal_state(left, right)?;
             }
             git(right, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn branch_self_upstream_is_a_successful_noop() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let left = init(hash, refs)?;
+            let right = init(hash, refs)?;
+            let (left, right) = (left.path(), right.path());
+            for root in [left, right] {
+                seed(root)?;
+            }
+
+            let expected = git_command(left).args(["branch", "-u", "main"]).output()?;
+            let actual = rgit(right, &["branch", "-u", "main"])?;
+            assert_eq!(actual.status.code(), expected.status.code());
+            assert_eq!(actual.stdout, expected.stdout);
+            assert_eq!(actual.stderr, expected.stderr);
+            equal_state(left, right)?;
+            for key in ["branch.main.remote", "branch.main.merge"] {
+                assert_eq!(
+                    git(left, &["config", "--get", key])?.stdout,
+                    git(right, &["config", "--get", key])?.stdout,
+                    "{key}"
+                );
+            }
         }
     }
     Ok(())
@@ -431,6 +465,102 @@ fn checkout_file_directory_transitions_keep_untracked_content() -> Result {
     Ok(())
 }
 
+#[test]
+fn checkout_restores_missing_tracked_paths_when_the_destination_changed() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            for args in [
+                &["checkout", "main"][..],
+                &["checkout", "-b", "created", "main"],
+                &["checkout", "-B", "reset", "main"],
+            ] {
+                let left = init(hash, refs)?;
+                let right = init(hash, refs)?;
+                let (left, right) = (left.path(), right.path());
+                for root in [left, right] {
+                    seed(root)?;
+                    git(root, &["checkout", "-q", "--detach", "topic"])?;
+                    fs::remove_file(root.join("mapped"))?;
+                }
+                git(left, args)?;
+                run(right, args)?;
+                equal_state(left, right)?;
+                assert_eq!(fs::read(right.join("mapped"))?, b"new content\n");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_detached_checkout_keeps_the_previous_checkout_alias() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let left = init(hash, refs)?;
+            let right = init(hash, refs)?;
+            let (left, right) = (left.path(), right.path());
+            for root in [left, right] {
+                seed(root)?;
+            }
+            git(left, &["checkout", "-q", "--detach", "topic"])?;
+            run(right, &["checkout", "--detach", "topic"])?;
+            for root in [left, right] {
+                fs::write(root.join("mapped"), b"dirty detached bytes\n")?;
+            }
+            git(left, &["checkout", "-q", "--detach", "HEAD"])?;
+            run(right, &["checkout", "--detach", "HEAD"])?;
+            assert_eq!(fs::read(right.join("mapped"))?, b"dirty detached bytes\n");
+            assert_eq!(
+                run(right, &["rev-parse", "@{-1}"])?.stdout,
+                git(left, &["rev-parse", "@{-1}"])?.stdout
+            );
+
+            git(left, &["checkout", "-q", "-f", "--detach", "HEAD"])?;
+            run(right, &["checkout", "-f", "--detach", "HEAD"])?;
+            assert_eq!(fs::read(right.join("mapped"))?, b"old content\n");
+            assert_eq!(
+                run(right, &["rev-parse", "@{-1}"])?.stdout,
+                git(left, &["rev-parse", "@{-1}"])?.stdout
+            );
+            assert_eq!(
+                git(right, &["reflog", "--format=%gs", "HEAD"])?.stdout,
+                git(left, &["reflog", "--format=%gs", "HEAD"])?.stdout
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn checkout_revalidates_a_leaf_immediately_before_publication() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let root = init(hash, refs)?;
+            let root = root.path();
+            seed(root)?;
+            let mut command = Command::new(env!("CARGO_BIN_EXE_rgit"));
+            command.arg("-C").arg(root).args(["checkout", "topic"]);
+            let paused =
+                lifecycle_support::crash::Paused::spawn(&mut command, "checkout.before-leaf")?;
+            fs::write(root.join("mapped"), b"raced bytes\n")?;
+            let output = paused.release()?;
+            assert_eq!(output.status.code(), Some(128), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("local changes or an obstruction"),
+                "{output:?}"
+            );
+            assert_eq!(fs::read(root.join("mapped"))?, b"raced bytes\n");
+            assert_eq!(
+                git(root, &["symbolic-ref", "HEAD"])?.stdout,
+                b"refs/heads/main\n"
+            );
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
 fn crash_ergonomic(root: &Path, args: &[&str], point: &str) -> Result {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rgit"));
     let output = command
@@ -468,8 +598,10 @@ fn ergonomic_write_journals_recover_in_all_layouts() -> Result {
     for hash in ["sha1", "sha256"] {
         for refs in ["files", "reftable"] {
             for point in [
+                "switch.before-worktree",
                 "checkout.journal-published",
                 "checkout.after-leaf",
+                "switch.after-worktree",
                 "switch.after-index",
             ] {
                 let root = init(hash, refs)?;
@@ -492,6 +624,25 @@ fn ergonomic_write_journals_recover_in_all_layouts() -> Result {
                     git(root, &["rev-parse", "@{-1}"])?.stdout,
                     git(root, &["rev-parse", "main"])?.stdout
                 );
+                git(root, &["fsck", "--strict"])?;
+            }
+
+            for point in [
+                "checkout.paths-before-worktree",
+                "checkout.paths-after-worktree",
+            ] {
+                let root = init(hash, refs)?;
+                let root = root.path();
+                seed(root)?;
+                fs::write(root.join("mapped"), b"dirty path checkout\n")?;
+                crash_ergonomic(root, &["checkout", "HEAD", "--", "mapped"], point)?;
+                clear_fixture_locks(root)?;
+                run(root, &["checkout", "HEAD", "--", "mapped"])?;
+                assert_eq!(
+                    fs::read(root.join("mapped"))?,
+                    git(root, &["show", "HEAD:mapped"])?.stdout
+                );
+                assert!(git(root, &["status", "--porcelain"])?.stdout.is_empty());
                 git(root, &["fsck", "--strict"])?;
             }
 

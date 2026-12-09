@@ -159,6 +159,13 @@ impl LocalRepository {
             return self.checkout_unborn(&old, name, stack.as_ref());
         }
         let destination = self.destination(request, allow_revision)?;
+        let detached_same = matches!(
+            (&old, &destination.head),
+            (Head::Detached(old), Head::Detached(new)) if old == new
+        );
+        if detached_same && !force {
+            return Ok(());
+        }
         let id = destination.id;
         if let Head::Branch(name) = &destination.head {
             if destination.write_branch == Some(None) && stack.is_none() {
@@ -246,7 +253,7 @@ impl LocalRepository {
                 checkout.confirm(wt)?;
                 journal::save(
                     self,
-                    Some((&old, old_id, &destination, &message)),
+                    (!detached_same).then_some((&old, old_id, &destination, message.as_slice())),
                     &updates,
                     &target,
                     &snapshot,
@@ -258,14 +265,18 @@ impl LocalRepository {
             index_lock.publish_synced()?;
             failpoint("switch.after-index")
         };
-        let publish = || {
-            if let Some(stack) = &stack {
-                self.publish_checkout_table(stack, &old, old_id, &destination, &message, apply)
-            } else {
-                self.publish_checkout_files(&old, old_id, &destination, &message, apply)
-            }
-        };
-        self.publish_tracking(&destination, publish)?;
+        if detached_same {
+            apply()?;
+        } else {
+            let publish = || {
+                if let Some(stack) = &stack {
+                    self.publish_checkout_table(stack, &old, old_id, &destination, &message, apply)
+                } else {
+                    self.publish_checkout_files(&old, old_id, &destination, &message, apply)
+                }
+            };
+            self.publish_tracking(&destination, publish)?;
+        }
         if allow_revision {
             journal::clear(self)?;
         }

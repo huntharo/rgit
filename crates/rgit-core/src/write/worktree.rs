@@ -139,11 +139,6 @@ impl LocalRepository {
     }
 
     fn linked_worktrees(&self) -> Result<Vec<Linked>, Error> {
-        if self.store.format().relative_worktrees {
-            return Err(Error::UnsupportedCapability(
-                "relative linked worktree layout",
-            ));
-        }
         if self.common.lstat(WORKTREES)?.is_none() {
             return Ok(Vec::new());
         }
