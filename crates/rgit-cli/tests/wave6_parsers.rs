@@ -180,3 +180,45 @@ fn ref_format_atoms_are_validated_before_filtering_or_printing() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn ref_transactions_reject_null_oids_of_the_other_hash_width() -> Result {
+    for (hash, wrong_width) in [("sha1", 64), ("sha256", 40)] {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        init(root, hash, "files")?;
+        git(root, &["branch", "keep"])?;
+        let before = git(root, &["show-ref"])?.stdout;
+        let wrong = "0".repeat(wrong_width);
+        for nul in [false, true] {
+            let mut args = vec!["update-ref", "--stdin"];
+            let records = if nul {
+                args.push("-z");
+                [
+                    format!("update refs/heads/keep\0{wrong}\0\0"),
+                    format!("verify refs/heads/absent\0{wrong}\0"),
+                ]
+            } else {
+                [
+                    format!("update refs/heads/keep {wrong}\n"),
+                    format!("verify refs/heads/absent {wrong}\n"),
+                ]
+            };
+            for record in records {
+                for driver in [Driver::Git, Driver::Rgit] {
+                    let result = run(driver, root, &args, record.as_bytes())?;
+                    assert!(
+                        !result.status.success(),
+                        "{hash}/{driver:?} accepted {record:?}"
+                    );
+                    assert_eq!(
+                        git(root, &["show-ref"])?.stdout,
+                        before,
+                        "{hash}/{driver:?} {record:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

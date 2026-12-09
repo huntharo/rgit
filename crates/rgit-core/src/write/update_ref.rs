@@ -9,7 +9,7 @@ use super::{
     refs::{Loose, RefAnchors, append_reflog, create_ref_dirs, read_loose, reflog_line},
 };
 use crate::{
-    Error, ObjectId, ObjectKind, Repository,
+    BStr, Error, ObjectId, ObjectKind, Repository,
     fsx::Anchor,
     reftable::{Change, LogChange, LogUpdate, Record, RefValue, Stack},
 };
@@ -31,6 +31,20 @@ const HEAD: &[u8] = b"HEAD";
 const PACKED: &[u8] = b"packed-refs";
 
 impl Repository {
+    /// Read an object ID for a reference edit, including a null ID of this
+    /// repository's hash format, or resolve a revision.
+    pub fn parse_ref_edit_oid(&self, revision: &BStr) -> Result<ObjectId, Error> {
+        if let Ok(id) = ObjectId::from_hex(revision.as_ref()) {
+            if id.kind() != self.object_hash() {
+                return Err(Error::UnsupportedCapability(
+                    "object ID of a different hash algorithm",
+                ));
+            }
+            return Ok(id);
+        }
+        self.resolve(revision)
+    }
+
     /// Stage and validate a reference transaction, then run the caller's
     /// commit decision while the publication locks are held.
     pub fn edit_refs(

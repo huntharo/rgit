@@ -482,13 +482,7 @@ fn ref_edit(repo: &Repository, fields: &[Vec<u8>], nul: bool) -> Result<RefEdit>
     let [verb, name, args @ ..] = fields else {
         return Err(invalid().into());
     };
-    let oid = |raw: &[u8]| -> Result<ObjectId> {
-        if let Ok(id) = ObjectId::from_hex(raw) {
-            Ok(id)
-        } else {
-            Ok(repo.resolve(BStr::new(raw))?)
-        }
-    };
+    let oid = |raw: &[u8]| repo.parse_ref_edit_oid(BStr::new(raw));
     let expect = |raw: Option<&Vec<u8>>| -> Result<RefExpectation> {
         match raw.map(Vec::as_slice) {
             None => Ok(RefExpectation::Any),
