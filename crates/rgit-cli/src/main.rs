@@ -49,33 +49,9 @@ enum Command {
         remote: OsString,
     },
     /// Clone into a new directory.
-    Clone {
-        #[arg(long)]
-        bare: bool,
-        #[arg(short = 'n', long)]
-        no_checkout: bool,
-        #[arg(long)]
-        depth: Option<NonZeroU32>,
-        #[arg(long)]
-        single_branch: bool,
-        #[arg(short = 'b', long)]
-        branch: Option<OsString>,
-        remote: OsString,
-        target: Option<PathBuf>,
-    },
+    Clone(CloneArgs),
     /// Fetch branches and tags without updating the worktree.
-    Fetch {
-        #[arg(long)]
-        prune: bool,
-        #[arg(long)]
-        tags: bool,
-        #[arg(long, conflicts_with = "unshallow")]
-        depth: Option<NonZeroU32>,
-        #[arg(long)]
-        unshallow: bool,
-        #[arg(default_value = "origin")]
-        remote: OsString,
-    },
+    Fetch(FetchArgs),
     /// Fetch a remote branch, then integrate it with an explicit policy.
     #[command(group(ArgGroup::new("pull_policy").required(true).args(["ff_only", "no_rebase", "rebase"])))]
     Pull {
@@ -119,18 +95,7 @@ enum Command {
         upstream: Option<OsString>,
     },
     /// Push branch or tag updates.
-    Push {
-        #[arg(long)]
-        force: bool,
-        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
-        force_with_lease: Vec<OsString>,
-        #[arg(long)]
-        delete: bool,
-        #[arg(long, conflicts_with = "delete")]
-        tags: bool,
-        remote: Option<OsString>,
-        refspecs: Vec<OsString>,
-    },
+    Push(PushArgs),
     /// Create an empty repository (experimental; never reinitializes).
     Init {
         #[arg(short = 'q', long)]
@@ -350,6 +315,51 @@ enum Command {
         count: bool,
         revision: OsString,
     },
+}
+
+// Keep transport argument construction out of the top-level parser frame.
+#[derive(Args)]
+struct CloneArgs {
+    #[arg(long)]
+    bare: bool,
+    #[arg(short = 'n', long)]
+    no_checkout: bool,
+    #[arg(long)]
+    depth: Option<NonZeroU32>,
+    #[arg(long)]
+    single_branch: bool,
+    #[arg(short = 'b', long)]
+    branch: Option<OsString>,
+    remote: OsString,
+    target: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct FetchArgs {
+    #[arg(long)]
+    prune: bool,
+    #[arg(long)]
+    tags: bool,
+    #[arg(long, conflicts_with = "unshallow")]
+    depth: Option<NonZeroU32>,
+    #[arg(long)]
+    unshallow: bool,
+    #[arg(default_value = "origin")]
+    remote: OsString,
+}
+
+#[derive(Args)]
+struct PushArgs {
+    #[arg(long)]
+    force: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    force_with_lease: Vec<OsString>,
+    #[arg(long)]
+    delete: bool,
+    #[arg(long, conflicts_with = "delete")]
+    tags: bool,
+    remote: Option<OsString>,
+    refspecs: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -615,10 +625,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         | Command::Clean(_) => unreachable!("maintenance was handled above"),
         Command::Init { .. }
         | Command::LsRemote { .. }
-        | Command::Clone { .. }
-        | Command::Fetch { .. }
+        | Command::Clone(_)
+        | Command::Fetch(_)
         | Command::Pull { .. }
-        | Command::Push { .. }
+        | Command::Push(_)
         | Command::Branch { .. }
         | Command::Switch { .. }
         | Command::Reset { .. }
@@ -1594,7 +1604,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             }
             0
         }
-        Command::Clone {
+        Command::Clone(CloneArgs {
             remote,
             target,
             bare,
@@ -1602,7 +1612,7 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             depth,
             single_branch,
             branch,
-        } => {
+        }) => {
             let raw = os_bytes(remote)?;
             let target = dir.join(match target {
                 Some(path) => path.clone(),
@@ -1626,13 +1636,13 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             )?;
             0
         }
-        Command::Fetch {
+        Command::Fetch(FetchArgs {
             remote,
             prune,
             tags,
             depth,
             unshallow,
-        } => {
+        }) => {
             let repo = transport::TransportRepository::discover(dir)?;
             let result = transport::fetch_with(
                 &repo,
@@ -1720,14 +1730,14 @@ fn run_transport(command: &Command, dir: &Path, out: &mut impl Write) -> Result<
             )?;
             return print_history(out, result).map(Some);
         }
-        Command::Push {
+        Command::Push(PushArgs {
             remote,
             refspecs,
             force,
             force_with_lease,
             delete,
             tags,
-        } => {
+        }) => {
             let repo = transport::TransportRepository::discover(dir)?;
             if *delete && (remote.is_none() || refspecs.is_empty()) {
                 return Err("push --delete requires a remote and at least one ref".into());
@@ -1895,6 +1905,28 @@ fn transport_options(directory: &Path) -> Result<Options> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_arguments_parse_on_a_one_mebibyte_stack() -> io::Result<()> {
+        let worker = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let clone = Cli::try_parse_from(["rgit", "clone", "--depth=2", "./source"]);
+                assert!(matches!(
+                    clone.map(|cli| cli.command),
+                    Ok(Command::Clone(_))
+                ));
+                let fetch = Cli::try_parse_from(["rgit", "fetch", "--prune"]);
+                assert!(matches!(
+                    fetch.map(|cli| cli.command),
+                    Ok(Command::Fetch(_))
+                ));
+                let push = Cli::try_parse_from(["rgit", "push", "--force-with-lease", "origin"]);
+                assert!(matches!(push.map(|cli| cli.command), Ok(Command::Push(_))));
+            })?;
+        assert!(worker.join().is_ok());
+        Ok(())
+    }
 
     #[test]
     fn dates_match_git_internal_and_iso_forms() {
