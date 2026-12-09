@@ -6,10 +6,11 @@ use std::{
     io::{Read, Write},
 };
 
+use crate::inspection::validate_path;
+
 use rgit_kernel::{
     index::{self, Entry, Version},
     oid::{HashKind, ObjectKind, Oid},
-    path::validate_path,
     tree::{self, TreeMode},
 };
 use sha2::{Digest, Sha256};
@@ -256,6 +257,10 @@ impl IndexSnapshot {
         Ok(())
     }
 
+    pub(super) fn bytes(&self) -> Option<&[u8]> {
+        self.0.as_deref()
+    }
+
     pub(super) fn decode(&self, repo: &LocalRepository) -> Result<index::Index<'_>, Error> {
         let hash = repo.hash();
         let config = repo.store.config();
@@ -337,7 +342,22 @@ fn checksum(hash: HashKind, bytes: &[u8]) -> Result<Oid, Error> {
 }
 
 pub(super) fn encode_index(hash: HashKind, entries: &[Entry<'_>]) -> Result<Vec<u8>, Error> {
-    let mut body = index::encode_body(entries, Version::V2, hash)?;
+    let version = if entries
+        .iter()
+        .any(|entry| entry.skip_worktree || entry.intent_to_add)
+    {
+        Version::V3
+    } else {
+        Version::V2
+    };
+    let mut body = match index::encode_body(entries, version, hash) {
+        Ok(body) => body,
+        #[cfg(unix)]
+        Err(rgit_kernel::KernelError::InvalidPath) => {
+            crate::inspection::encode_native_index(entries, version)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     body.extend_from_slice(checksum(hash, &body)?.as_bytes());
     Ok(body)
 }

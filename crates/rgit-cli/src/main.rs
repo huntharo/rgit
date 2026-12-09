@@ -27,6 +27,7 @@ mod pretty;
 mod query_cli;
 mod ref_format;
 mod sparse_cli;
+mod tree_plumbing_cli;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -46,6 +47,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Merge two commit trees without touching the index or worktree.
+    MergeTree(Box<tree_plumbing_cli::MergeTreeArgs>),
+    /// Compare two versions of a commit series.
+    RangeDiff(Box<tree_plumbing_cli::RangeDiffArgs>),
+    /// Store a tree for the current index.
+    WriteTree(Box<tree_plumbing_cli::WriteTreeArgs>),
+    /// Load or merge trees into the index.
+    ReadTree(Box<tree_plumbing_cli::ReadTreeArgs>),
+    /// Edit the index atomically.
+    UpdateIndex(Box<tree_plumbing_cli::UpdateIndexArgs>),
+    /// Compare trees or a commit and its parent.
+    DiffTree(Box<tree_plumbing_cli::DiffTreeArgs>),
+    /// Compare a tree with the index or working tree.
+    DiffIndex(Box<tree_plumbing_cli::DiffIndexArgs>),
+    /// Compare the index with tracked worktree files.
+    DiffFiles(Box<tree_plumbing_cli::DiffFilesArgs>),
+    /// Validate and optionally normalize a reference name.
+    CheckRefFormat(Box<tree_plumbing_cli::CheckRefFormatArgs>),
     /// List references advertised by a repository.
     LsRemote {
         #[arg(default_value = "origin")]
@@ -485,7 +504,7 @@ fn normalize_args() -> Vec<OsString> {
         }
         let Some(text) = arg.to_str() else { continue };
         match command {
-            None if !text.starts_with('-') => command = Some(text == "diff"),
+            None if !text.starts_with('-') => command = Some(matches!(text, "diff" | "diff-tree")),
             Some(true) => {
                 if let Some(value) = text
                     .strip_prefix("-M")
@@ -578,6 +597,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         out.flush()?;
         return Ok(code);
     }
+    if let Some(code) = tree_plumbing_cli::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
     if let Some(code) = plumbing_cli::run(&cli.command, &directory, out)? {
         out.flush()?;
         return Ok(code);
@@ -603,6 +626,15 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         return Ok(code);
     }
     match cli.command {
+        Command::MergeTree(_)
+        | Command::RangeDiff(_)
+        | Command::WriteTree(_)
+        | Command::ReadTree(_)
+        | Command::UpdateIndex(_)
+        | Command::DiffTree(_)
+        | Command::DiffIndex(_)
+        | Command::DiffFiles(_)
+        | Command::CheckRefFormat(_) => unreachable!("tree plumbing command was handled above"),
         Command::Apply(_) | Command::FormatPatch(_) | Command::Am(_) => {
             unreachable!("patch command was handled above")
         }
@@ -1904,7 +1936,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transport_arguments_parse_on_a_one_mebibyte_stack() -> io::Result<()> {
+    fn transport_and_plumbing_arguments_parse_on_a_one_mebibyte_stack() -> io::Result<()> {
         let worker = std::thread::Builder::new()
             .stack_size(1024 * 1024)
             .spawn(|| {
@@ -1920,6 +1952,24 @@ mod tests {
                 ));
                 let push = Cli::try_parse_from(["rgit", "push", "--force-with-lease", "origin"]);
                 assert!(matches!(push.map(|cli| cli.command), Ok(Command::Push(_))));
+                for args in [
+                    &["rgit", "merge-tree", "--write-tree", "left", "right"][..],
+                    &["rgit", "range-diff", "old...new"],
+                    &["rgit", "write-tree", "--missing-ok"],
+                    &["rgit", "read-tree", "-m", "-u", "base", "next"],
+                    &["rgit", "update-index", "--add", "--chmod=+x", "path"],
+                    &["rgit", "diff-tree", "-r", "--stdin"],
+                    &["rgit", "diff-index", "--cached", "HEAD"],
+                    &["rgit", "diff-files", "--quiet"],
+                    &[
+                        "rgit",
+                        "check-ref-format",
+                        "--normalize",
+                        "refs/heads/topic",
+                    ],
+                ] {
+                    assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
+                }
             })?;
         assert!(worker.join().is_ok());
         Ok(())

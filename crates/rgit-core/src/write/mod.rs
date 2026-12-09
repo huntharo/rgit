@@ -23,9 +23,11 @@ mod commit;
 pub(crate) mod config;
 mod failpoint;
 mod index;
+mod index_plumbing;
 pub(crate) mod init;
 mod lock;
 mod merge;
+mod merge_tree;
 mod notes;
 pub use notes::NoteEdit;
 pub(crate) mod object;
@@ -52,6 +54,7 @@ pub use bisect::{BisectAction, BisectMark, BisectOutcome};
 pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
 pub use commit::{AmendRequest, CommitOutcome, CommitRequest, Signature};
 pub use index::{AddOutcome, AddRefusal};
+pub use index_plumbing::{IndexEdit, ReadTreeMode, UpdateIndexOptions};
 pub use init::{
     InitOptions, InitPublishedError, ObjectFormat, RefFormat, init, init_with_ref_format,
 };
@@ -60,6 +63,7 @@ pub use lock::{
     RenameOutcomeUncertainError,
 };
 pub use merge::{HistoryAction, HistoryKind, HistoryOutcome, MergePolicy};
+pub use merge_tree::{MergeTree, MergeTreeMessage};
 pub use refs::{
     RefExpectation, RefLog, RefLoggedNotPublishedError, RefPublishedUnreachableError,
     RefPublishedUnsyncedError, RefUpdate, ReflogAppendError,

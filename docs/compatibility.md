@@ -138,6 +138,50 @@ publishes through one stack-list rename. Symbolic HEAD targets the current
 branch, and other symbolic ref mutations are outside this slice. The
 plumbing commands use raw object bytes and bypass checkout conversion.
 
+## Tree and index plumbing (experimental)
+
+| Invocation | Contract |
+| --- | --- |
+| `merge-tree --write-tree [--merge-base=<commit>] [--name-only] [--no-messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Loose blobs and trees are the only writes, including in bare repositories. |
+| `range-diff (<base> <rev1> <rev2>\|<range1> <range2>\|<rev1>...<rev2>)` | Compare non-merge commits as two patch series. Print corresponding, changed, removed and added commits and byte-preserving inner diffs. |
+| `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
+| `read-tree [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. |
+| `update-index [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. |
+| `diff-tree [-r] [--root] [--no-commit-id] [--name-only\|--name-status] [-z] [-M[<n>]] [--stdin] [<tree-ish> [<tree-ish>]] [-- <paths>...]` | Compare trees or a commit and its single parent. With `--stdin`, accept commit IDs, a commit ID with a replacement parent, or pairs of tree IDs. |
+| `diff-index [--cached] [--name-only\|--name-status] [-z] [--quiet\|--exit-code] <tree-ish> [-- <paths>...]` | Compare a tree with the index or tracked worktree files. |
+| `diff-files [--name-only\|--name-status] [-z] [--quiet\|--exit-code] [-- <paths>...]` | Compare the index with tracked worktree files. |
+| `check-ref-format [--allow-onelevel] [--refspec-pattern] [--normalize] <refname>` and `check-ref-format --branch <name>` | Validate native reference bytes using the kernel rules. Full-name validation exits 0 or 1. Branch validation prints the valid name or exits 128 for an invalid branch. `@{-n}` uses prior checkout records in the HEAD reflog. |
+
+Both hashes and reference backends are supported. Raw diffs use full-width IDs
+and NUL-delimited paths under `-z`. Path filters are literal files or directories.
+Combined merge-commit diffs are outside this slice. Contextual worktree conversion
+uses the existing inspection policy.
+
+Merge-tree uses the kernel entry selection and text merge engine, and uses the
+shared rename detector. Automatic base selection requires a single best common
+ancestor. Supply `--merge-base` to select a base explicitly. Rename/add and
+overlapping rename destinations are refused. Similarity, conflict marker
+placement, and messaging can differ for ambiguous changes. Custom merge drivers and conflict marker settings are refused when a
+content merge would use them.
+
+Range-diff first matches identical normalized patches. Approximate matching
+scores a window of eight older-series candidates on either side of each ordinal
+for up to eight paths and the commit subject, with at most 1,024 line hashes
+per signature. The candidate budget is at most 144 per newer patch. Patch
+metadata and normalized hunk content are retained for inner diffs. Matching
+can differ from C Git's global assignment on dense, ambiguous or heavily
+rewritten series.
+
+Index writes support complete v2 and v3 indexes. They publish through
+`index.lock` after comparing the previously read index. A worktree projection
+verifies the tracked preimage for a merge and preserves unrelated untracked
+files. Reset permits an already materialized target with matching content.
+At process interruption the index is wholly old or new, and some worktree
+leaves may already be updated. Clear only a lock known to belong to the
+interrupted process and repeat `read-tree --reset -u <tree-ish>` against the
+desired tree. Split and sparse indexes and unsupported checkout conversions
+are refused.
+
 ## Index, status and diffs
 
 Index reads verify present checksums and structural ordering; Git's all-zero

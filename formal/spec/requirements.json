@@ -830,6 +830,97 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::native_apfs_live_and_final_unmap_sparse_checkout_refuses_dirty_file"
+    },
+    "REQ-IDX-364": {
+      "statement": "Index plumbing publishes a whole image after comparing the index and checking lock ownership.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.TreePlumbing.publication_is_whole"
+    },
+    "REQ-IDX-365": {
+      "statement": "A stale index snapshot refuses index publication.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.TreePlumbing.stale_index_preserves_old"
+    },
+    "REQ-IDX-366": {
+      "statement": "An unavailable referenced object refuses index publication.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.TreePlumbing.unavailable_object_preserves_old"
+    },
+    "REQ-WRITE-364": {
+      "statement": "An interrupted checkout can be retried for an old or already materialized leaf.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.TreePlumbing.retry_converges"
+    },
+    "REQ-WRITE-365": {
+      "statement": "A worktree-free merge changes only the object inventory.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.TreePlumbing.merge_writes_only_objects"
+    },
+    "REQ-DAG-364": {
+      "statement": "The bounded candidate budget grows linearly with the right-hand patch series.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.TreePlumbing.doubling_series_doubles_candidate_budget"
+    },
+    "REQ-WRITE-366": {
+      "statement": "Both Git implementations exchange merge results and conflict stages across SHA-1 and SHA-256, bare and non-bare repositories, and files and reftable refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::merge_tree_interoperates_in_bare_and_worktree_repositories"
+    },
+    "REQ-WRITE-367": {
+      "statement": "A fresh process finds the old index after a failed publication and recovers the intended index and tracked files on retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::index_publication_recovers_after_errors_and_a_crash"
+    },
+    "REQ-APFS-364": {
+      "statement": "A live or finally unmapped APFS write forces read-tree to preserve dirty content and update-index to stage the fresh bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::native_apfs_read_tree_and_update_index_with_mapped_bytes"
+    },
+    "REQ-IDX-367": {
+      "statement": "C Git and rgit exchange trees, index entries and index flags, and byte-oriented diff records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::tree_and_index_commands_round_trip_c_git_state"
+    },
+    "REQ-PATH-364": {
+      "statement": "check-ref-format agrees with C Git on option and reference-name boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::check_ref_format_matches_c_git_boundary_cases"
+    },
+    "REQ-DAG-365": {
+      "statement": "Range comparison agrees with C Git on reordered, amended, added and deleted patches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::range_diff_matches_reordered_amended_added_and_dropped_patches"
+    },
+    "REQ-IDX-368": {
+      "statement": "A deterministic sequence of index edits agrees with an independent path, object and mode model.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::seeded_index_edit_sequences_match_an_independent_path_model"
+    },
+    "REQ-DAG-366": {
+      "statement": "Range comparison agrees with C Git when an amended patch is split on a different upstream.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::range_diff_compares_a_split_patch_after_an_upstream_rebase"
+    },
+    "REQ-IDX-369": {
+      "statement": "File/directory stage layouts agree with C Git and write-tree requires present blobs unless authorized to emit missing references.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::read_tree_preserves_file_directory_stages_and_write_tree_checks_objects"
+
     }
   }
 }

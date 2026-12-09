@@ -115,6 +115,11 @@ Pause uses `RGIT_FAILPOINT_READY` / `RGIT_FAILPOINT_RELEASE` file paths.
 | `object.before-publish` | loose object written to its temporary file, not yet linked into place |
 | `add.objects-written` | blobs synced, index lock not yet taken |
 | `add.index-locked` | `index.lock` held and written, before commit |
+| `read-tree.before-lock` | complete index and optional checkout planned, index lock not yet taken |
+| `read-tree.before-worktree` | index lock content synced, before any worktree changes or index rename |
+| `read-tree.after-worktree` | worktree checkout completed, old index still visible |
+| `update-index.before-lock` | named blobs installed, index lock not yet taken |
+| `update-index.before-publish` | complete index lock content synced, before index rename |
 | `commit.objects-written` | tree/commit synced, ref not yet locked |
 | `commit.ref-locked` | commit: `HEAD.lock` and ref lock held, expected value verified, nothing logged |
 | `ref.locked` | `update_ref`: locks held, expected value verified, nothing logged |
