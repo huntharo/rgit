@@ -58,7 +58,7 @@ execution is prohibited.
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
 | `rgit push <remote-or-url> <source>:<refs/heads/name-or-refs/tags/name> ...` | Send explicit branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
 
-`-C` accepts one directory. Each rev-parse invocation accepts one query. Other
+`-C` accepts one directory. A rev-parse invocation can combine queries. Other
 commands/options fail explicitly. Show-ref filtering, JSON output and full Git
 revision/config compatibility are outside this contract.
 Argument errors exit 2; operation errors exit 128. Diagnostic prose differs from
@@ -623,9 +623,8 @@ object/pack/delta decoding. Queries currently load the whole reachable graph,
 so even a simple query can cost O(V + E) and may reject unrelated corruption in
 that reachable history rather than stopping at the first sufficient answer.
 
-Only two-input merge-base and one-input rev-list count are supported. Octopus,
-independent/fork-point queries, revision ranges, filtered walks, commit listing,
-replacement refs and nonempty legacy graft files are not implemented. Repositories
+Merge-base accepts two inputs. Octopus and independent/fork-point queries are
+outside this surface. Repositories
 containing replacement refs or grafts are refused for graph queries, including
 when a Git configuration would disable them. A plain merge-base may choose a
 different valid best base than C Git. The independent oracle compares sets, not
@@ -667,6 +666,54 @@ status, patches and diffstats. Identical OIDs match first. Similarity uses
 shared content spans and a deterministic bounded shortlist, which can
 miss candidates in collections with many repeated spans. The score is an
 estimate and can differ from C Git. `--no-renames` disables pairing.
+
+## Queries, sparse checkout and submodules (experimental)
+
+| Command | Supported surface |
+| --- | --- |
+| `describe [<commit-ish>]` | Reachable annotated tags, `--tags` for lightweight tags, `--match`, `--always`, `--exact-match`, `--long`, `--abbrev=<n>`, and `--dirty[=<mark>]` on the current worktree. |
+| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--count`, `--objects`, two-dot and three-dot ranges, and exclusions with `^`. |
+| `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, abbreviated ref names, per-worktree and shared Git directories, worktree prefix, location predicates, and hash/ref formats. |
+| `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. |
+| `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
+| `check-attr [-a] [-z] [--stdin] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. Named attributes include unspecified values. |
+| `submodule status [--recursive]` | Report indexed gitlinks as uninitialized, clean, different or unmerged. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
+| `sparse-checkout init\|set\|add\|list\|reapply\|disable` | Full v2/v3 index only. Cone directory selection or non-cone pattern matching, worktree projection, and index skip-worktree flags. |
+
+The commands support SHA-1 and SHA-256. Queries understand files and reftable
+references wherever repository discovery supports those formats. Date-ordered
+history walks cache commit parents and stop at declared shallow boundaries.
+Replacements and grafts are refused for ancestry queries. Tag choice uses
+reachable commit distance and date-ordered discovery within ten candidates.
+A configured numeric abbreviation is extended when required for uniqueness.
+
+Ignore and attribute diagnostics use repository-local sources. Global config,
+custom metadata paths, pathspec magic and embedded repository traversal are
+outside their scope. Submodule inspection reads `.gitmodules` as configuration
+data and admits local paths, SSH shorthand, and HTTP, HTTPS and SSH URLs.
+Helper syntax, other URL schemes, unsafe path components and gitdir redirects
+outside the held roots fail closed. Inspection never contacts a submodule URL.
+
+Sparse checkout uses the configured worktree config when present. A standalone
+checkout without worktree config records the sparse flags in local config.
+Linked worktrees require an existing worktree config extension. Dirty content
+or an obstruction on a path affected by the projection refuses the operation
+before any worktree change. Gitlinks and intent-to-add entries stay in place.
+Unmerged or split indexes, sparse-directory indexes, in-progress history
+operations and checkout conversions are refused. Other rgit write commands
+retain their existing sparse-worktree capability checks.
+
+Sparse checkout records the intended projection in `.git/rgit-sparse-checkout`
+before changing the worktree. It then publishes patterns, configuration and
+the index under their respective locks. Each file is published whole, with
+no claim of atomicity across them. Once a stopped writer is confirmed gone,
+remove only that writer’s stale locks and run `rgit sparse-checkout reapply`.
+Recovery preserves untracked data and rechecks actual content before pruning.
+The journal is removed after the projection is published. Named interruption
+boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
+`checkout.after-leaf`, `sparse-checkout.worktree`,
+`sparse-checkout.patterns`, `sparse-checkout.config` and
+`sparse-checkout.index`.
 
 ## Repository and platform boundaries
 

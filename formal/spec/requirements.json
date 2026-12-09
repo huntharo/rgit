@@ -704,6 +704,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::native_apfs_live_and_final_unmap_maintenance"
+    },
+    "REQ-DAG-360": {
+      "statement": "A symmetric range excludes commits reachable from both tips.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Queries.symmetric_range_excludes_common"
+    },
+    "REQ-DAG-361": {
+      "statement": "A symmetric range includes commits reachable from either tip individually.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Queries.symmetric_range_includes_either_side"
+    },
+    "REQ-WRITE-360": {
+      "statement": "A dirty tracked sparse leaf survives pruning.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Queries.dirty_sparse_leaf_survives"
+    },
+    "REQ-WRITE-361": {
+      "statement": "A worktree transition without a published index leaves the sparse recovery intent visible.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Queries.sparse_interruption_keeps_recovery_intent"
+    },
+    "REQ-DAG-362": {
+      "statement": "Revision ranges agree with independent ancestor closures across both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::seeded_revision_ranges_match_independent_ancestor_sets"
+    },
+    "REQ-DAG-363": {
+      "statement": "Scripting queries interoperate with C Git across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::queries_match_c_git_across_hashes_and_refs"
+    },
+    "REQ-PATH-360": {
+      "statement": "Submodule metadata refuses unsafe paths and disallowed schemes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/submodule.rs::module_path_and_url_policy_matrix"
+    },
+    "REQ-IDX-360": {
+      "statement": "Sparse index bits and worktree projections interoperate with C Git across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_matches_c_git_index_and_worktree_projection"
+    },
+    "REQ-WRITE-362": {
+      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer’s lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_recovers_each_publication_boundary_from_fresh_process"
+    },
+    "REQ-APFS-360": {
+      "statement": "Sparse pruning preserves dirty tracked content on APFS with live and finally unmapped writable mappings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::native_apfs_live_and_final_unmap_sparse_checkout_refuses_dirty_file"
     }
   }
 }

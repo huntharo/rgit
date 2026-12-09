@@ -21,7 +21,9 @@ mod patch_cli;
 mod plumbing_cli;
 mod porcelain_v2;
 mod pretty;
+mod query_cli;
 mod ref_format;
+mod sparse_cli;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -213,7 +215,26 @@ enum Command {
     },
     Fsck(maintenance::Fsck),
     Clean(maintenance::Clean),
-    RevParse(RevParse),
+    /// Resolve revisions and report repository paths and formats.
+    RevParse(query_cli::OrderedArgs),
+    /// Describe a commit using the nearest reachable tag.
+    Describe(query_cli::Describe),
+    /// Read, set or delete a symbolic reference.
+    SymbolicRef(query_cli::SymbolicRef),
+    /// Diagnose ignore rules for paths.
+    CheckIgnore(query_cli::CheckIgnore),
+    /// Diagnose attributes for paths.
+    CheckAttr(query_cli::OrderedArgs),
+    /// Inspect indexed submodules.
+    Submodule {
+        #[command(subcommand)]
+        action: query_cli::Submodule,
+    },
+    /// Manage the sparse worktree projection.
+    SparseCheckout {
+        #[command(subcommand)]
+        action: sparse_cli::SparseCheckout,
+    },
     /// Read object metadata and contents.
     CatFile(plumbing_cli::CatFile),
     HashObject(plumbing_cli::HashObject),
@@ -321,12 +342,8 @@ enum Command {
         left: OsString,
         right: OsString,
     },
-    /// Count the unique commits reachable from one revision.
-    RevList {
-        #[arg(long, required = true)]
-        count: bool,
-        revision: OsString,
-    },
+    /// List reachable commits and objects.
+    RevList(query_cli::RevList),
 }
 
 #[derive(Args)]
@@ -388,20 +405,6 @@ enum WorktreeCommand {
         force: bool,
         path: PathBuf,
     },
-}
-
-#[derive(Args)]
-#[command(group(ArgGroup::new("query").required(true).multiple(false)
-    .args(["show_toplevel", "absolute_git_dir", "is_bare_repository", "verify"])))]
-struct RevParse {
-    #[arg(long)]
-    show_toplevel: bool,
-    #[arg(long)]
-    absolute_git_dir: bool,
-    #[arg(long)]
-    is_bare_repository: bool,
-    #[arg(long, value_name = "REVISION")]
-    verify: Option<OsString>,
 }
 
 #[derive(Subcommand)]
@@ -522,6 +525,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         }
         out.flush()?;
         return Ok(0);
+    }
+    if let Some(code) = query_cli::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
     }
     if let Some(code) = run_local(&cli.command, &directory, out)? {
         return Ok(code);
@@ -770,20 +777,14 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                 out.write_all(b"\n")?;
             }
         }
-        Command::RevParse(query) => {
-            if query.show_toplevel {
-                let path = repo
-                    .work_dir()
-                    .ok_or("this operation must be run in a work tree")?;
-                write_path(out, path)?;
-            } else if query.absolute_git_dir {
-                write_path(out, repo.git_dir())?;
-            } else if query.is_bare_repository {
-                writeln!(out, "{}", repo.is_bare())?;
-            } else if let Some(revision) = query.verify {
-                writeln!(out, "{}", repo.resolve(os_bytes(&revision)?)?)?;
-            }
-        }
+        Command::RevParse(_)
+        | Command::RevList(_)
+        | Command::Describe(_)
+        | Command::SymbolicRef(_)
+        | Command::CheckIgnore(_)
+        | Command::CheckAttr(_)
+        | Command::Submodule { .. }
+        | Command::SparseCheckout { .. } => unreachable!("query command was handled above"),
         Command::ShowRef => {
             let references = repo.references()?;
             if references.is_empty() {
@@ -951,13 +952,6 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
             for id in bases.into_iter().take(if all { usize::MAX } else { 1 }) {
                 writeln!(out, "{id}")?;
             }
-        }
-        Command::RevList { revision, .. } => {
-            writeln!(
-                out,
-                "{}",
-                repo.ancestor_count(os_bytes(&revision)?, GraphLimits::default())?
-            )?;
         }
     }
     out.flush()?;

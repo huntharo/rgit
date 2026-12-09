@@ -53,6 +53,14 @@ impl Repository {
     }
 
     pub(crate) fn reference_names_and_ids(&self) -> Result<Vec<Reference>, Error> {
+        self.query_refs(|_| true, false)
+    }
+
+    pub(crate) fn query_refs(
+        &self,
+        select: impl Fn(&[u8]) -> bool,
+        skip_dangling: bool,
+    ) -> Result<Vec<Reference>, Error> {
         let refs = RefView::open(self)?;
         let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
         if let Some(table) = &refs.table {
@@ -81,10 +89,13 @@ impl Repository {
             }
         }
         let mut result = Vec::new();
-        for name in names {
-            let target = refs
-                .follow(&name)?
-                .ok_or_else(|| Error::MissingRef(name.clone()))?;
+        for name in names.into_iter().filter(|name| select(name)) {
+            let target = match refs.follow(&name) {
+                Ok(Some(target)) => target,
+                Ok(None) | Err(Error::MissingRef(_)) if skip_dangling => continue,
+                Ok(None) => return Err(Error::MissingRef(name)),
+                Err(error) => return Err(error),
+            };
             result.push(Reference {
                 name,
                 oid: target.oid,
@@ -92,6 +103,92 @@ impl Repository {
             });
         }
         Ok(result)
+    }
+
+    pub(crate) fn symbolic_reference(
+        &self,
+        name: &[u8],
+        recursive: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.symbolic_chain(name, recursive)?.pop())
+    }
+
+    pub(crate) fn symbolic_chain(
+        &self,
+        name: &[u8],
+        recursive: bool,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        validate_name(name)?;
+        let view = RefView::open(self)?;
+        let mut current = name.to_vec();
+        let mut chain = Vec::new();
+        let mut seen = BTreeSet::new();
+        for _ in 0..=SYMREF_LIMIT {
+            if !seen.insert(current.clone()) {
+                return Err(Error::RefCycle);
+            }
+            match view.value(&current)? {
+                Some(Value::Symbolic(target)) => {
+                    chain.push(target.clone());
+                    if !recursive {
+                        return Ok(chain);
+                    }
+                    current = target;
+                }
+                Some(Value::Direct(_)) | None => return Ok(chain),
+            }
+        }
+        Err(Error::Limit("symbolic reference depth"))
+    }
+
+    pub(crate) fn reference_short_name(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let view = RefView::open(self)?;
+        let candidates = dwim(name);
+        for full in candidates {
+            if validate_name(&full).is_err() || view.value(&full)?.is_none() {
+                continue;
+            }
+            let target = self.symbolic_reference(&full, true)?;
+            if full == b"HEAD" && target.is_none() {
+                return Ok(Some(full));
+            }
+            let full = target.unwrap_or(full);
+            return Ok(Some(self.shorten_reference(&full)?));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn shorten_reference(&self, full: &[u8]) -> Result<Vec<u8>, Error> {
+        let view = RefView::open(self)?;
+        for prefix in [
+            b"refs/remotes/".as_slice(),
+            b"refs/heads/",
+            b"refs/tags/",
+            b"refs/",
+        ] {
+            let Some(short) = full.strip_prefix(prefix) else {
+                continue;
+            };
+            let short = if prefix == b"refs/remotes/" {
+                short.strip_suffix(b"/HEAD").unwrap_or(short)
+            } else {
+                short
+            };
+            let mut unique = true;
+            for candidate in dwim(short) {
+                if candidate != full
+                    && validate_name(&candidate).is_ok()
+                    && view.value(&candidate)?.is_some()
+                {
+                    unique = false;
+                    break;
+                }
+            }
+            if unique {
+                return Ok(short.to_vec());
+            }
+        }
+        Ok(full.to_vec())
     }
 
     pub(crate) fn head_id(&self) -> Result<Option<Oid>, Error> {
@@ -430,6 +527,17 @@ impl<'a> RefView<'a> {
             .map(|reference| reference.oid)
             .ok_or_else(|| Error::MissingRef(name.to_vec()))
     }
+}
+
+fn dwim(name: &[u8]) -> [Vec<u8>; 6] {
+    [
+        name.to_vec(),
+        [b"refs/".as_slice(), name].concat(),
+        [b"refs/tags/".as_slice(), name].concat(),
+        [b"refs/heads/".as_slice(), name].concat(),
+        [b"refs/remotes/".as_slice(), name].concat(),
+        [b"refs/remotes/".as_slice(), name, b"/HEAD"].concat(),
+    ]
 }
 
 fn validate_name(name: &[u8]) -> Result<(), Error> {

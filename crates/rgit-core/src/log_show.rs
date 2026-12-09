@@ -417,11 +417,21 @@ impl Repository {
     }
 
     pub fn abbreviate(&self, id: ObjectId) -> Result<String, Error> {
+        self.abbreviate_to(id, None)
+    }
+
+    pub fn abbreviate_to(&self, id: ObjectId, length: Option<usize>) -> Result<String, Error> {
         let full = id.to_string();
-        let min = self
-            .config_value("core.abbrev")
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|value| value.parse::<usize>().ok())
+        let configured = self.config_value("core.abbrev");
+        let min = length
+            .or_else(|| {
+                configured
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|value| match value {
+                        "no" => Some(full.len()),
+                        number => number.parse::<usize>().ok(),
+                    })
+            })
             .unwrap_or(7)
             .clamp(4, full.len());
         let db = self.inner.object_database()?;

@@ -62,7 +62,7 @@ impl Repository {
             match candidate.lstat(b".git")?.map(|meta| meta.kind) {
                 Some(Kind::Dir) => {
                     let git = candidate.sub(b".git")?;
-                    return Self::open(git, Some(candidate), transport);
+                    return Self::open(git, Some(candidate), transport, false);
                 }
                 Some(Kind::File { .. }) => {
                     let pointer = read_optional(&candidate, b".git", POINTER_LIMIT)?
@@ -72,7 +72,7 @@ impl Repository {
                         .ok_or(Error::Malformed("gitdir file"))?;
                     let target = resolve_path(path, pointer)?.canonicalize()?;
                     let git = Anchor::open(&target, Root::GitDir)?;
-                    return Self::open(git, Some(candidate), transport);
+                    return Self::open(git, Some(candidate), transport, false);
                 }
                 Some(_) => return Err(Error::Unsupported("non-regular .git entry")),
                 None => {}
@@ -83,14 +83,27 @@ impl Repository {
                         && candidate.lstat(b"refs")?.is_some()))
             {
                 let git = Anchor::open(path, Root::GitDir)?;
-                return Self::open(git, None, transport);
+                return Self::open(git, None, transport, false);
             }
         }
         Err(Error::NotRepository(start))
     }
 
-    fn open(git: Anchor, worktree: Option<Anchor>, transport: bool) -> Result<Self, Error> {
-        let common = read_optional(&git, b"commondir", POINTER_LIMIT)?
+    pub(crate) fn open_submodule(git: Anchor, worktree: Anchor) -> Result<Self, Error> {
+        Self::open(git, Some(worktree), true, true)
+    }
+
+    fn open(
+        git: Anchor,
+        worktree: Option<Anchor>,
+        transport: bool,
+        submodule: bool,
+    ) -> Result<Self, Error> {
+        let pointer = read_optional(&git, b"commondir", POINTER_LIMIT)?;
+        if submodule && pointer.is_some() {
+            return Err(Error::Unsupported("submodule common directory redirect"));
+        }
+        let common = pointer
             .map(|pointer| {
                 let path = resolve_path(git.display_path(), &pointer)?.canonicalize()?;
                 Anchor::open(&path, Root::CommonDir).map_err(Error::from)
@@ -127,7 +140,7 @@ impl Repository {
             .as_ref()
             .and_then(|c| c.get(b"core", None, b"worktree"))
             .or_else(|| config.get(b"core", None, b"worktree"));
-        if worktree_setting.is_some() {
+        if worktree_setting.is_some() && !submodule {
             return Err(Error::Unsupported("core.worktree"));
         }
 

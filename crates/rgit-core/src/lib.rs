@@ -153,6 +153,8 @@ impl fmt::Display for ObjectKind {
 pub mod archive;
 pub mod blame;
 pub mod bundle;
+pub mod check_meta;
+pub mod describe;
 mod diff;
 pub mod grep;
 pub mod patch_exchange;
@@ -165,6 +167,7 @@ mod inspection;
 pub mod log_show;
 pub mod maintenance;
 pub mod reflog;
+pub mod rev_list;
 pub mod shortlog;
 pub use inspection::IndexEntry;
 mod rename;
@@ -177,6 +180,7 @@ pub use status::{
 mod fsx;
 pub mod reftable;
 pub mod store;
+pub mod submodule;
 pub mod transport;
 pub mod write;
 
