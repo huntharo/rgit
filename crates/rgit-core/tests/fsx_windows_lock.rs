@@ -1,10 +1,5 @@
-//! Windows legacy path lock, end to end: the target is replaced at the
-//! `lock.renamed-unverified` pause point (after `MoveFileExW` returned
-//! success, before the identity check). The update reports an UNCERTAIN
-//! outcome with the observed target state and rolls nothing back. This
-//! detects one replacement outcome; it does not close the close-before-rename
-//! window (decision 0004, PWR-197). The test binary re-executes itself as the
-//! child that runs `update_ref`, with the failpoint set only for the child.
+//! Pause a Windows handle publication just after its rename. A concurrent
+//! replacement is observed through the root anchor, and is never rolled back.
 #![cfg(all(windows, feature = "failpoints", debug_assertions))]
 
 mod common;

@@ -7,31 +7,27 @@
 //! symbolic links, so a parent directory swapped for a symlink after the
 //! anchor was opened cannot redirect I/O outside its root.
 //!
-//! Ownership (decision 0004):
-//! - this file and `portable.rs`: integration owner (frozen API, legacy);
-//! - `unix.rs`: WP1 (descriptor-relative implementation via rustix).
-//!
-//! Backend selection is a compile-time platform choice, never a runtime
-//! fallback: Unix uses the anchored backend ([`Hardening::Anchored`]); every
-//! other platform, including Windows, uses the legacy path-based backend
-//! ([`Hardening::LegacyPath`]), which preserves the pre-hardening behaviour
-//! and makes NO anchoring claim. An anchored operation that fails never retries
-//! through the legacy backend; it returns its error (refusing with
-//! [`Error::UnsupportedCapability`] where a safe primitive is missing).
+//! Unix and Windows select an anchored backend at compile time. Other
+//! platforms select the legacy backend. Anchored operations report errors
+//! when safe primitives are unavailable.
 
 use std::fs::File;
 use std::path::Path;
 
 use crate::Error;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod portable;
 #[cfg(unix)]
 mod unix;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use portable as backend;
 #[cfg(unix)]
 use unix as backend;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as backend;
 
 /// Which guarantee the compiled filesystem backend provides for write
 /// operations. Exposed as `rgit_core::write::FilesystemHardening`.
@@ -166,7 +162,28 @@ impl Anchor {
         self.inner.rename_noreplace(from, to)
     }
 
+    /// Create a Windows lock with DELETE access and deny delete sharing.
+    #[cfg(windows)]
+    pub(crate) fn create_lock(&self, rel: &[u8]) -> Result<rgit_fs_win::RenameSource, Error> {
+        self.inner.create_lock(rel)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn rename_lock(
+        &self,
+        file: &rgit_fs_win::RenameSource,
+        to: &[u8],
+    ) -> Result<(), Error> {
+        self.inner.rename_lock(file, to)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open_observation(&self, rel: &[u8]) -> Result<(File, Meta), Error> {
+        self.inner.open_observation(rel)
+    }
+
     /// Atomic rename replacing `to` (lock publication only).
+    #[cfg(not(windows))]
     pub(crate) fn rename_replace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
         self.inner.rename_replace(from, to)
     }
@@ -199,6 +216,13 @@ impl Anchor {
         self.inner.symlink(target, rel)
     }
 
+    /// Try cloning into a new entry on a macOS filesystem.
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)] // Reserved for worktree creation.
+    pub(crate) fn try_clone_new_file(&self, source: &File, to: &[u8]) -> Result<bool, Error> {
+        self.inner.try_clone_new_file(source, to)
+    }
+
     /// Flush the anchored directory's entries (no-op where unsupported; the
     /// limitation is documented per platform).
     pub(crate) fn sync(&self) -> Result<(), Error> {
@@ -209,7 +233,7 @@ impl Anchor {
     /// reads it from the held descriptor (`fstat`), so it names the opened
     /// directory even if a path to it has since been replaced. The legacy
     /// backend reads it by path.
-    #[cfg_attr(not(unix), allow(dead_code))] // Used by the anchored lock (Unix).
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     pub(crate) fn id(&self) -> Result<FileId, Error> {
         self.inner.id()
     }
@@ -218,4 +242,20 @@ impl Anchor {
 /// Identity of an open file handle.
 pub(crate) fn file_id(file: &File) -> Result<FileId, Error> {
     backend::file_id(file)
+}
+
+/// Delete exactly the held Windows lock file, even if its parent moved.
+#[cfg(windows)]
+pub(crate) fn delete_lock(file: &File) -> Result<(), Error> {
+    windows::delete_lock(file)
+}
+
+/// Try cloning into an unpublished, empty destination on a Linux filesystem.
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "sparc", target_arch = "sparc64"))
+))]
+#[allow(dead_code)] // Reserved for worktree creation.
+pub(crate) fn try_clone_file_data(source: &File, destination: &File) -> Result<bool, Error> {
+    unix::try_clone_file_data(source, destination)
 }
