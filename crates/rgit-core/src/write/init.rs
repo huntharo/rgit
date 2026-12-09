@@ -23,6 +23,12 @@ pub enum ObjectFormat {
     Sha256,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefFormat {
+    Files,
+    Reftable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitOptions {
     pub object_format: ObjectFormat,
@@ -57,6 +63,14 @@ impl Default for InitOptions {
 /// A failure after publication is reported as [`InitPublishedError`]: the
 /// repository exists even though an error is returned.
 pub fn init(directory: &Path, options: &InitOptions) -> Result<Repository, Error> {
+    init_with_ref_format(directory, options, RefFormat::Files)
+}
+
+pub fn init_with_ref_format(
+    directory: &Path,
+    options: &InitOptions,
+    format: RefFormat,
+) -> Result<Repository, Error> {
     let head_ref = branch_reference(&options.initial_branch)?;
     if directory.as_os_str().is_empty() {
         return Err(Error::InvalidPath(Vec::new()));
@@ -64,9 +78,9 @@ pub fn init(directory: &Path, options: &InitOptions) -> Result<Repository, Error
     // Init publishes a new namespace without replacing an existing name.
     // The kernel plan covers updates to an existing index, HEAD, or ref.
     if options.bare {
-        init_bare(directory, options, &head_ref)
+        init_bare(directory, options, &head_ref, format)
     } else {
-        init_worktree(directory, options, &head_ref)
+        init_worktree(directory, options, &head_ref, format)
     }
 }
 
@@ -88,6 +102,7 @@ fn init_worktree(
     directory: &Path,
     options: &InitOptions,
     head_ref: &[u8],
+    format: RefFormat,
 ) -> Result<Repository, Error> {
     let worktree = open_or_create(directory)?;
     // A non-bare target is a repository if `.git` exists in any form.
@@ -95,7 +110,9 @@ fn init_worktree(
         return Err(Error::AlreadyExists(directory.join(".git")));
     }
     let temporary = format!(".git.rgit-init-{}", super::object::unique_suffix()).into_bytes();
-    publish_git_dir(&worktree, &temporary, b".git", options, head_ref, false)?;
+    publish_git_dir(
+        &worktree, &temporary, b".git", options, head_ref, format, false,
+    )?;
     finish(directory, &directory.join(".git"))
 }
 
@@ -103,6 +120,7 @@ fn init_bare(
     directory: &Path,
     options: &InitOptions,
     head_ref: &[u8],
+    format: RefFormat,
 ) -> Result<Repository, Error> {
     // Like C Git, an existing directory (or a symlink to one) is used as is.
     if std::fs::metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
@@ -110,7 +128,7 @@ fn init_bare(
         if !target.read_dir(b"")?.is_empty() {
             return Err(Error::AlreadyExists(directory.to_owned()));
         }
-        populate_in_place(&target, options, head_ref, true, None)?;
+        populate_in_place(&target, options, head_ref, format, true, None)?;
         return finish(directory, directory);
     }
     let name = directory
@@ -136,7 +154,7 @@ fn init_bare(
     temporary.extend_from_slice(&name);
     temporary
         .extend_from_slice(format!(".rgit-init-{}", super::object::unique_suffix()).as_bytes());
-    publish_git_dir(&parent, &temporary, &name, options, head_ref, true)?;
+    publish_git_dir(&parent, &temporary, &name, options, head_ref, format, true)?;
     finish(directory, directory)
 }
 
@@ -191,7 +209,8 @@ fn sync_parent_of(anchor: &Anchor, rel: &[u8]) -> Result<(), Error> {
 
 /// Open the published repository; failure here is reported as published.
 fn finish(directory: &Path, git_dir: &Path) -> Result<Repository, Error> {
-    Repository::discover(directory).map_err(|source| published(git_dir, "opening it", source))
+    Repository::discover_history(directory)
+        .map_err(|source| published(git_dir, "opening it", source))
 }
 
 /// Populate an empty Git directory without replacing it: an existing empty
@@ -205,23 +224,31 @@ fn populate_in_place(
     root: &Anchor,
     options: &InitOptions,
     head_ref: &[u8],
+    format: RefFormat,
     bare: bool,
     created: Option<(&Anchor, &[u8])>,
 ) -> Result<(), Error> {
     let mut made: Vec<(Vec<u8>, bool)> = Vec::new();
     let mut head_temporary = None;
     let prepared = (|| -> Result<Vec<u8>, Error> {
-        for directory in DIRECTORIES {
+        for directory in directories(format) {
             mkdir_new(root, directory.as_bytes())?;
             made.push((directory.as_bytes().to_vec(), true));
         }
-        let config = config_bytes(root, options, bare)?;
+        let config = config_bytes(root, options, format, bare)?;
         write_synced(root, b"config", &config)?;
         made.push((b"config".to_vec(), false));
-        sync_tree(root)?;
+        if format == RefFormat::Reftable {
+            mkdir_new(root, b"reftable")?;
+            made.push((b"reftable".to_vec(), true));
+            write_synced(root, b"refs/heads", REFTABLE_SENTINEL)?;
+            made.push((b"refs/heads".to_vec(), false));
+            init_reftable(root, options.object_format, head_ref)?;
+        }
+        sync_tree(root, format)?;
         super::failpoint("init.before-head")?;
         let temporary = format!("HEAD.rgit-init-{}", super::object::unique_suffix()).into_bytes();
-        write_synced(root, &temporary, &head_bytes(head_ref))?;
+        write_synced(root, &temporary, &head_bytes(head_ref, format))?;
         head_temporary = Some(temporary.clone());
         Ok(temporary)
     })();
@@ -239,7 +266,11 @@ fn populate_in_place(
             }
             for (path, directory) in made.iter().rev() {
                 let _ = if *directory {
-                    root.rmdir(path)
+                    if path == b"reftable" {
+                        remove_tree(root, path)
+                    } else {
+                        root.rmdir(path)
+                    }
                 } else {
                     root.unlink(path)
                 };
@@ -334,12 +365,13 @@ fn publish_git_dir(
     target: &[u8],
     options: &InitOptions,
     head_ref: &[u8],
+    format: RefFormat,
     bare: bool,
 ) -> Result<(), Error> {
     mkdir_new(parent, temporary)?;
     let result = (|| {
         let private = parent.sub(temporary)?;
-        assemble(&private, options, head_ref, bare)?;
+        assemble(&private, options, head_ref, format, bare)?;
         drop(private);
         super::failpoint("init.before-publish")?;
         parent.rename_noreplace(temporary, target)
@@ -354,7 +386,14 @@ fn publish_git_dir(
             mkdir_new(parent, target)?;
             parent.sync()?;
             let created = parent.sub(target)?;
-            populate_in_place(&created, options, head_ref, bare, Some((parent, target)))
+            populate_in_place(
+                &created,
+                options,
+                head_ref,
+                format,
+                bare,
+                Some((parent, target)),
+            )
         }
         Err(error) => {
             // Only our private directory; never the entry at `target`.
@@ -394,41 +433,80 @@ pub(crate) fn remove_tree(anchor: &Anchor, rel: &[u8]) -> Result<(), Error> {
     anchor.rmdir(rel)
 }
 
-const DIRECTORIES: [&str; 6] = [
-    "objects",
-    "objects/info",
-    "objects/pack",
-    "refs",
-    "refs/heads",
-    "refs/tags",
-];
+pub(super) const REFTABLE_HEAD: &[u8] = b"ref: refs/heads/.invalid\n";
+pub(super) const REFTABLE_SENTINEL: &[u8] = b"this repository uses the reftable format\n";
 
-fn head_bytes(head_ref: &[u8]) -> Vec<u8> {
-    let mut head = b"ref: ".to_vec();
-    head.extend_from_slice(head_ref);
-    head.push(b'\n');
-    head
+fn directories(format: RefFormat) -> &'static [&'static str] {
+    match format {
+        RefFormat::Files => &[
+            "objects",
+            "objects/info",
+            "objects/pack",
+            "refs",
+            "refs/heads",
+            "refs/tags",
+        ],
+        RefFormat::Reftable => &["objects", "objects/info", "objects/pack", "refs"],
+    }
+}
+
+fn head_bytes(head_ref: &[u8], format: RefFormat) -> Vec<u8> {
+    match format {
+        RefFormat::Files => [b"ref: ", head_ref, b"\n"].concat(),
+        RefFormat::Reftable => REFTABLE_HEAD.to_vec(),
+    }
+}
+
+fn init_reftable(root: &Anchor, hash: ObjectFormat, head_ref: &[u8]) -> Result<(), Error> {
+    use crate::reftable::{Change, Hash, RefValue, Stack};
+
+    let hash = match hash {
+        ObjectFormat::Sha1 => Hash::Sha1,
+        ObjectFormat::Sha256 => Hash::Sha256,
+    };
+    write_synced(root, b"reftable/tables.list", b"")?;
+    let stack = Stack::open_at(root, hash).map_err(super::branch::boxed)?;
+    stack
+        .update(
+            &[Change {
+                name: b"HEAD".to_vec(),
+                expected: None,
+                value: RefValue::Symbolic(head_ref.to_vec()),
+            }],
+            &[],
+        )
+        .map_err(super::branch::boxed)?;
+    Ok(())
 }
 
 fn assemble(
     root: &Anchor,
     options: &InitOptions,
     head_ref: &[u8],
+    format: RefFormat,
     bare: bool,
 ) -> Result<(), Error> {
-    for directory in DIRECTORIES {
+    for directory in directories(format) {
         mkdir_new(root, directory.as_bytes())?;
     }
-    write_synced(root, b"HEAD", &head_bytes(head_ref))?;
-    let config = config_bytes(root, options, bare)?;
+    if format == RefFormat::Reftable {
+        mkdir_new(root, b"reftable")?;
+        write_synced(root, b"refs/heads", REFTABLE_SENTINEL)?;
+        init_reftable(root, options.object_format, head_ref)?;
+    }
+    write_synced(root, b"HEAD", &head_bytes(head_ref, format))?;
+    let config = config_bytes(root, options, format, bare)?;
     write_synced(root, b"config", &config)?;
-    sync_tree(root)
+    sync_tree(root, format)
 }
 
 /// Sync the created directories bottom-up, then the root itself.
-fn sync_tree(root: &Anchor) -> Result<(), Error> {
-    for directory in DIRECTORIES.iter().rev() {
+fn sync_tree(root: &Anchor, format: RefFormat) -> Result<(), Error> {
+    for directory in directories(format).iter().rev() {
         root.sub(directory.as_bytes())?.sync()?;
+    }
+    if format == RefFormat::Reftable {
+        root.sub(b"reftable")?.sync()?;
     }
     root.sync()
 }
@@ -436,17 +514,28 @@ fn sync_tree(root: &Anchor) -> Result<(), Error> {
 /// Mirror the `[core]` settings C Git's `init` writes, including its
 /// filesystem probes (executable bit, symlinks, case and, on macOS, Unicode
 /// normalization), so C Git treats the repository identically.
-fn config_bytes(root: &Anchor, options: &InitOptions, bare: bool) -> Result<Vec<u8>, Error> {
+fn config_bytes(
+    root: &Anchor,
+    options: &InitOptions,
+    format: RefFormat,
+    bare: bool,
+) -> Result<Vec<u8>, Error> {
     let sha256 = options.object_format == ObjectFormat::Sha256;
     // C Git writes the extension section first for SHA-256 repositories.
     let mut config = String::new();
-    if sha256 {
-        config.push_str("[extensions]\n\tobjectformat = sha256\n");
+    if sha256 || format == RefFormat::Reftable {
+        config.push_str("[extensions]\n");
+        if sha256 {
+            config.push_str("\tobjectformat = sha256\n");
+        }
+        if format == RefFormat::Reftable {
+            config.push_str("\trefStorage = reftable\n");
+        }
     }
     config.push_str("[core]\n");
     config.push_str(&format!(
         "\trepositoryformatversion = {}\n",
-        if sha256 { 1 } else { 0 }
+        u8::from(sha256 || format == RefFormat::Reftable)
     ));
     config.push_str(&format!("\tfilemode = {}\n", probe_filemode(root)?));
     config.push_str(&format!("\tbare = {bare}\n"));

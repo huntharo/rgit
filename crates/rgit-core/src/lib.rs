@@ -157,7 +157,7 @@ mod diff;
 pub mod grep;
 pub mod patch_exchange;
 pub mod plumbing;
-pub use diff::{DiffEntry, DiffSource};
+pub use diff::{DiffChange, DiffEntry, DiffSource};
 
 mod graph;
 pub use graph::GraphLimits;
@@ -167,8 +167,13 @@ pub mod maintenance;
 pub mod reflog;
 pub mod shortlog;
 pub use inspection::IndexEntry;
+mod rename;
+pub use rename::Rename;
 mod status;
-pub use status::{StatusEntry, UntrackedMode};
+pub use status::{
+    BranchStatus, StatusEntry, StatusOptions, StatusReport, StatusVersion, TrackedStatus,
+    UntrackedMode,
+};
 mod fsx;
 pub mod reftable;
 pub mod store;

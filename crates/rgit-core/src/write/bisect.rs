@@ -1,17 +1,21 @@
-//! Files-ref bisect sessions and an idempotent checkout/publication journal.
+//! Bisect sessions and an idempotent checkout/publication journal.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
 };
 
-use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
+use rgit_kernel::{
+    oid::{HashKind, ObjectKind, Oid},
+    reftable::log_key,
+};
 
 use crate::{
     Error, ObjectId, Repository, UntrackedMode,
     fsx::{Anchor, Kind},
     graph::commit_parents,
     inspection::store_corrupt,
+    reftable::{self, Entry, Record, RefValue, Table, split_log_key},
     shortlog::subject,
     store::odb::{ObjectDatabase, ReadSession},
 };
@@ -22,6 +26,7 @@ use super::{
     failpoint,
     object::check_object_store,
     refs::create_ref_dirs,
+    refs_migrate::{encode_log, parse_log},
     switch::{Checkout, IndexSnapshot, Tree, check_content, indexed, tree_index, validate_names},
 };
 
@@ -74,7 +79,7 @@ impl Repository {
         let root = self
             .work_dir()
             .ok_or(Error::UnsupportedCapability("bisect requires a worktree"))?;
-        let local = LocalRepository::discover(root)?;
+        let local = LocalRepository::discover_tags(root)?;
         let wt = local.workdir()?;
         for (ours, reopened) in [
             (self.git_dir_anchor()?, &local.git),
@@ -285,8 +290,12 @@ impl Bisect<'_> {
             });
         }
         if target != old || target_id != old_id {
-            preflight_path(git, HEAD_LOG)?;
-            let before = read(git, HEAD_LOG, LIMIT)?;
+            let before = if let Some(stack) = self.local.store.transport_reftable()? {
+                self.table_head_log(&stack.snapshot().map_err(boxed)?.ok_or_else(malformed)?)?
+            } else {
+                preflight_path(git, HEAD_LOG)?;
+                read(git, HEAD_LOG, LIMIT)?
+            };
             let mut after = before.clone().unwrap_or_default();
             let signature = self.local.log_identity()?;
             after.extend_from_slice(&log_line(
@@ -343,6 +352,39 @@ impl Bisect<'_> {
     }
 
     fn read_marks(&self) -> Result<BTreeMap<Vec<u8>, Oid>, Error> {
+        if let Some(stack) = self.local.store.transport_reftable()? {
+            let table = stack.snapshot().map_err(boxed)?.ok_or_else(malformed)?;
+            let mut result = BTreeMap::new();
+            for entry in table
+                .refs
+                .into_iter()
+                .filter(|row| row.key.starts_with(b"refs/bisect/"))
+            {
+                if !valid_mark(self.local.hash(), &entry.key) {
+                    return Err(Error::UnsupportedCapability(
+                        "unknown or custom bisect term",
+                    ));
+                }
+                match entry.record {
+                    Record::Ref {
+                        value: RefValue::Deletion,
+                        ..
+                    } => {}
+                    Record::Ref {
+                        value: RefValue::Direct(bytes),
+                        ..
+                    } => {
+                        let id = Oid::from_bytes(self.local.hash(), &bytes)?;
+                        if entry.key != b"refs/bisect/bad" && !entry.key.ends_with(&id.to_hex()?) {
+                            return Err(malformed());
+                        }
+                        result.insert(entry.key, id);
+                    }
+                    _ => return Err(malformed()),
+                }
+            }
+            return Ok(result);
+        }
         let git = &self.local.git;
         let mut result = BTreeMap::new();
         if git.lstat(REFS)?.is_none() {
@@ -453,6 +495,123 @@ impl Bisect<'_> {
         Ok(BisectOutcome::Ambiguous(possible))
     }
 
+    fn table_head_log(&self, table: &Table) -> Result<Option<Vec<u8>>, Error> {
+        let mut bytes = Vec::new();
+        for row in table.logs.iter().rev() {
+            if split_log_key(&row.key).map_err(boxed)?.0 == HEAD
+                && let Record::Log(Some(log)) = &row.record
+            {
+                bytes.extend(encode_log(self.local.hash(), log)?);
+                if bytes.len() > LIMIT {
+                    return Err(WorkflowError::Limit("bisect HEAD reflog").into());
+                }
+            }
+        }
+        Ok((!bytes.is_empty()).then_some(bytes))
+    }
+
+    fn edit_table(
+        &self,
+        stack: &reftable::Stack,
+        plan: &Plan,
+        recovery: bool,
+        checkout: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let hash = self.local.hash();
+        stack
+            .edit_snapshot(|table, update| {
+                let find = |name: &[u8]| -> Option<&RefValue> {
+                    let index = table
+                        .refs
+                        .binary_search_by(|row| row.key.as_slice().cmp(name))
+                        .ok()?;
+                    match &table.refs[index].record {
+                        Record::Ref {
+                            value: RefValue::Deletion,
+                            ..
+                        } => None,
+                        Record::Ref { value, .. } => Some(value),
+                        _ => None,
+                    }
+                };
+                let value = |head: &Head| match head {
+                    Head::Branch(name) => RefValue::Symbolic(name.clone()),
+                    Head::Detached(id) => RefValue::Direct(id.as_bytes().to_vec()),
+                };
+                let old_head = value(&plan.old);
+                let new_head = value(&plan.target);
+                if find(HEAD) != Some(&old_head) && !(recovery && find(HEAD) == Some(&new_head)) {
+                    return Err(reftable::Error::Conflict(HEAD.to_vec()));
+                }
+                for (head, id) in [(&plan.old, plan.old_id), (&plan.target, plan.target_id)] {
+                    if let Head::Branch(name) = head
+                        && find(name) != Some(&RefValue::Direct(id.as_bytes().to_vec()))
+                    {
+                        return Err(reftable::Error::Conflict(name.clone()));
+                    }
+                }
+                let mut changed = BTreeMap::new();
+                if old_head != new_head && find(HEAD) != Some(&new_head) {
+                    changed.insert(HEAD.to_vec(), Some(new_head));
+                }
+                let mut new_log = None;
+                for edit in plan.changes.iter().filter(|edit| is_table_edit(&edit.name)) {
+                    if edit.name == HEAD_LOG {
+                        let actual = self.table_head_log(table)?;
+                        if actual != edit.before && !(recovery && actual == edit.after) {
+                            return Err(reftable::Error::Conflict(edit.name.clone()));
+                        }
+                        if actual != edit.after {
+                            let bytes = edit.after.as_deref().ok_or_else(malformed)?;
+                            let suffix = bytes
+                                .strip_prefix(edit.before.as_deref().unwrap_or_default())
+                                .ok_or_else(malformed)?;
+                            new_log = Some(parse_log(hash, suffix)?);
+                        }
+                    } else {
+                        let to_value =
+                            |field: &Option<Vec<u8>>| -> Result<Option<RefValue>, Error> {
+                                field
+                                    .as_ref()
+                                    .map(|bytes| {
+                                        let id = parse_oid(hash, bytes.trim_ascii_end())?;
+                                        Ok(RefValue::Direct(id.as_bytes().to_vec()))
+                                    })
+                                    .transpose()
+                            };
+                        let before = to_value(&edit.before)?;
+                        let after = to_value(&edit.after)?;
+                        let actual = find(&edit.name);
+                        if actual != before.as_ref() && !(recovery && actual == after.as_ref()) {
+                            return Err(reftable::Error::Conflict(edit.name.clone()));
+                        }
+                        if actual != after.as_ref() {
+                            changed.insert(edit.name.clone(), after);
+                        }
+                    }
+                }
+                checkout()?;
+                let needs_write = !changed.is_empty() || new_log.is_some();
+                table.refs.retain(|row| !changed.contains_key(&row.key));
+                table
+                    .refs
+                    .extend(changed.into_iter().filter_map(|(key, value)| {
+                        value.map(|value| Entry {
+                            key,
+                            record: Record::Ref { value, update },
+                        })
+                    }));
+                if let Some(log) = new_log {
+                    table.logs.push(Entry {
+                        key: log_key(HEAD, update)?,
+                        record: Record::Log(Some(log)),
+                    });
+                }
+                Ok(needs_write)
+            })
+            .map_err(boxed)
+    }
+
     fn apply(&self, plan: &Plan, recovery: bool, guard: &LockFile<'_>) -> Result<(), Error> {
         let local = self.local;
         let git = &local.git;
@@ -550,6 +709,7 @@ impl Bisect<'_> {
         {
             return Err(conflict(JOURNAL));
         }
+        let stack = local.store.transport_reftable()?;
         let mut head_lock = LockFile::acquire_at(git, HEAD)?;
         let mut index_lock = LockFile::acquire_at(git, b"index")?;
         let _packed = LockFile::acquire_at(&local.common, b"packed-refs")?;
@@ -561,31 +721,37 @@ impl Bisect<'_> {
                 Head::Detached(_) => None,
             })
             .collect();
-        for branch in branches {
-            branch_guards.push(LockFile::acquire_at(&local.common, branch)?);
+        if stack.is_none() {
+            for branch in branches {
+                branch_guards.push(LockFile::acquire_at(&local.common, branch)?);
+            }
         }
         let mut busy = BTreeMap::new();
         for name in [START, NAMES, LOG, TERMS, EXPECTED, ANCESTORS] {
             busy.insert(name.to_vec(), LockFile::acquire_at(git, name)?);
         }
-        if plan
-            .changes
-            .iter()
-            .any(|edit| edit.name.starts_with(b"refs/bisect/"))
+        if stack.is_none()
+            && plan
+                .changes
+                .iter()
+                .any(|edit| edit.name.starts_with(b"refs/bisect/"))
             && git.lstat(REFS)?.is_none()
         {
             create_ref_dirs(git, b"refs/bisect/bad")?;
         }
-        if plan.changes.iter().any(|edit| edit.name == HEAD_LOG) {
+        if stack.is_none() && plan.changes.iter().any(|edit| edit.name == HEAD_LOG) {
             create_ref_dirs(git, HEAD_LOG)?;
         }
         for edit in &plan.changes {
-            if !busy.contains_key(&edit.name) {
-                busy.insert(edit.name.clone(), LockFile::acquire_at(git, &edit.name)?);
-            }
-            let actual = read(git, &edit.name, LIMIT)?;
-            if actual != edit.before && !(recovery && actual == edit.after) {
-                return Err(conflict(&edit.name));
+            let table_edit = stack.is_some() && is_table_edit(&edit.name);
+            if !table_edit {
+                if !busy.contains_key(&edit.name) {
+                    busy.insert(edit.name.clone(), LockFile::acquire_at(git, &edit.name)?);
+                }
+                let actual = read(git, &edit.name, LIMIT)?;
+                if actual != edit.before && !(recovery && actual == edit.after) {
+                    return Err(conflict(&edit.name));
+                }
             }
             if let Some(after) = edit.after.as_ref().filter(|_| edit.before != edit.after) {
                 if edit.name.starts_with(b"refs/bisect/") {
@@ -599,9 +765,11 @@ impl Bisect<'_> {
                     }
                     local.sync_object(object)?;
                 }
-                let lock = busy.get_mut(&edit.name).ok_or_else(malformed)?;
-                lock.write_all(after)?;
-                lock.sync_content()?;
+                if !table_edit {
+                    let lock = busy.get_mut(&edit.name).ok_or_else(malformed)?;
+                    lock.write_all(after)?;
+                    lock.sync_content()?;
+                }
             }
         }
         local.check_head(&current, Some(id))?;
@@ -618,8 +786,10 @@ impl Bisect<'_> {
         guard.confirm_ownership()?;
         if checkout_needed {
             local.sync_object(plan.target_id)?;
-            head_lock.write_all(&plan.target.encode()?)?;
-            head_lock.sync_content()?;
+            if stack.is_none() {
+                head_lock.write_all(&plan.target.encode()?)?;
+                head_lock.sync_content()?;
+            }
             index_lock.write_all(&tree_index(local.hash(), &target)?)?;
             index_lock.sync_content()?;
         }
@@ -645,22 +815,32 @@ impl Bisect<'_> {
         {
             publish(git, &mut busy, edit, recovery)?;
         }
-        if checkout_needed {
-            checkout.apply(wt, None)?;
-            failpoint("bisect.after-worktree")?;
-            index_lock.publish_synced()?;
-            failpoint("bisect.after-index")?;
-            if let Some(edit) = plan.changes.iter().find(|edit| edit.name == HEAD_LOG) {
-                publish(git, &mut busy, edit, recovery)?;
+        let apply_checkout = || -> Result<(), Error> {
+            if checkout_needed {
+                checkout.apply(wt, None)?;
+                failpoint("bisect.after-worktree")?;
+                index_lock.publish_synced()?;
+                failpoint("bisect.after-index")?;
             }
-            head_lock.publish_synced()?;
+            Ok(())
+        };
+        if let Some(stack) = &stack {
+            self.edit_table(stack, plan, recovery, apply_checkout)?;
+        } else {
+            apply_checkout()?;
+            if checkout_needed {
+                if let Some(edit) = plan.changes.iter().find(|edit| edit.name == HEAD_LOG) {
+                    publish(git, &mut busy, edit, recovery)?;
+                }
+                head_lock.publish_synced()?;
+            }
         }
         failpoint("bisect.after-head")?;
-        for edit in plan
-            .changes
-            .iter()
-            .filter(|edit| edit.name != HEAD_LOG && (edit.name != START || edit.before.is_some()))
-        {
+        for edit in plan.changes.iter().filter(|edit| {
+            edit.name != HEAD_LOG
+                && (edit.name != START || edit.before.is_some())
+                && (stack.is_none() || !is_table_edit(&edit.name))
+        }) {
             publish(git, &mut busy, edit, recovery)?;
             failpoint("bisect.after-state-file")?;
         }
@@ -668,6 +848,10 @@ impl Bisect<'_> {
         git.unlink(JOURNAL)?;
         git.sync()
     }
+}
+
+fn is_table_edit(name: &[u8]) -> bool {
+    name == HEAD_LOG || name.starts_with(b"refs/bisect/")
 }
 
 fn publish(

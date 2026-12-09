@@ -1,4 +1,4 @@
-//! Files-ref stash stacks. Save the recovery commit before cleaning the
+//! Stash stacks for files refs and reftable. Save the recovery commit before cleaning the
 //! worktree. Pop publishes a reflog edit only after checkout and index sync.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,19 +9,21 @@ use crate::{
     Error, ObjectId, ObjectKind, Repository,
     fsx::{Anchor, Kind},
     log_show::{Commit, split_message},
+    reftable::{Change, Entry, LogChange, Record, RefValue, Table, split_log_key},
     status::walk_worktree,
 };
 
 use super::{
     LockFile, Signature,
     branch::{
-        Head, LocalRepository, WorkflowError, direct, log_line, parse_oid, preflight_path, read,
-        read_commit,
+        Head, LocalRepository, WorkflowError, boxed, direct, log_line, parse_oid, preflight_path,
+        read, read_commit,
     },
     commit::{TreePlan, validate_signature},
     failpoint,
     object::{check_object_store, hash_object, install_object},
     refs::{create_ref_dirs, format_signature},
+    refs_migrate::{encode_log, parse_log},
     restore::prepare_index,
     rm_mv::prune_empty,
     switch::{Checkout, IndexSnapshot, Leaf, Tree, check_content, indexed, validate_names},
@@ -43,6 +45,7 @@ struct Stack {
     entries: Vec<LogEntry>,
 }
 
+#[derive(PartialEq, Eq)]
 struct LogEntry {
     id: Oid,
     line: Vec<u8>,
@@ -51,10 +54,60 @@ struct LogEntry {
 
 impl Stack {
     fn read(repo: &LocalRepository) -> Result<Self, Error> {
+        if let Some(stack) = repo.store.transport_reftable()? {
+            let table = stack
+                .snapshot()
+                .map_err(boxed)?
+                .ok_or(WorkflowError::Malformed("missing reftable stash store"))?;
+            return Self::from_table(repo, &table);
+        }
         preflight_path(&repo.common, REF)?;
         preflight_path(&repo.common, LOG)?;
         let tip = repo.direct_ref(REF)?;
         let raw = read(&repo.common, LOG, LOG_LIMIT)?;
+        Self::parse(repo, tip, raw)
+    }
+
+    fn from_table(repo: &LocalRepository, table: &Table) -> Result<Self, Error> {
+        let tip = table
+            .refs
+            .iter()
+            .find(|entry| entry.key == REF)
+            .map(|entry| -> Result<Option<Oid>, Error> {
+                match &entry.record {
+                    Record::Ref {
+                        value: RefValue::Direct(id),
+                        ..
+                    } => Ok(Some(Oid::from_bytes(repo.hash(), id)?)),
+                    Record::Ref {
+                        value: RefValue::Deletion,
+                        ..
+                    } => Ok(None),
+                    _ => Err(WorkflowError::Malformed("stash ref").into()),
+                }
+            })
+            .transpose()?
+            .flatten();
+        let mut raw = Vec::new();
+        for entry in table.logs.iter().rev() {
+            let (name, _) = split_log_key(&entry.key).map_err(boxed)?;
+            if name == REF
+                && let Record::Log(Some(log)) = &entry.record
+            {
+                raw.extend(encode_log(repo.hash(), log)?);
+                if raw.len() > LOG_LIMIT {
+                    return Err(WorkflowError::Limit("stash reflog").into());
+                }
+            }
+        }
+        Self::parse(repo, tip, (!raw.is_empty()).then_some(raw))
+    }
+
+    fn parse(
+        repo: &LocalRepository,
+        tip: Option<Oid>,
+        raw: Option<Vec<u8>>,
+    ) -> Result<Self, Error> {
         let mut entries = Vec::new();
         for line in raw
             .as_deref()
@@ -88,7 +141,8 @@ impl Stack {
     }
 
     fn confirm(&self, repo: &LocalRepository) -> Result<(), Error> {
-        if repo.direct_ref(REF)? != self.tip || read(&repo.common, LOG, LOG_LIMIT)? != self.raw {
+        let observed = Self::read(repo)?;
+        if self.raw != observed.raw || self.tip != observed.tip {
             return Err(WorkflowError::Conflict(REF.to_vec()).into());
         }
         Ok(())
@@ -342,35 +396,82 @@ impl LocalRepository {
         )?);
 
         let head_lock = LockFile::acquire_at(&self.git, b"HEAD")?;
-        let branch_lock = match &head {
-            Head::Branch(name) => Some(self.lock_branch(name, Some(base))?),
-            Head::Detached(_) => None,
-        };
         let index_lock = prepare_index(self, &snapshot, Some(&baseline))?;
-        create_ref_dirs(&self.common, REF)?;
-        create_ref_dirs(&self.common, LOG)?;
-        let mut ref_lock = LockFile::acquire_at(&self.common, REF)?;
-        let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
-        let packed = LockFile::acquire_at(&self.common, b"packed-refs")?;
-        ref_lock.write_all(&direct(id)?)?;
-        ref_lock.sync_content()?;
-        log_lock.write_all(&updated_log)?;
-        log_lock.sync_content()?;
-        failpoint("stash.before-save")?;
-        self.check_head(&head, Some(base))?;
-        snapshot.confirm(&self.git)?;
-        stack.confirm(self)?;
-        head_lock.confirm_ownership()?;
-        super::branch::confirm(&branch_lock)?;
-        index_lock.confirm_ownership()?;
-        ref_lock.confirm_ownership()?;
-        packed.confirm_ownership()?;
-        plan.confirm(wt)?;
-        // Read bytes again under the publication locks, including same-size
-        // mmap edits that keep all observable stat fields unchanged.
-        validate_capture(wt, &db, &index, &source, trust_mode)?;
-        log_lock.publish_synced()?;
-        super::branch::publish_logged(ref_lock)?;
+        let mut files_guards = None;
+        if let Some(table) = self.store.transport_reftable()? {
+            let stash_value = |id: Oid| RefValue::Direct(id.as_bytes().to_vec());
+            let head_value = match &head {
+                Head::Branch(name) => RefValue::Symbolic(name.clone()),
+                Head::Detached(id) => stash_value(*id),
+            };
+            let mut refs = vec![
+                Change {
+                    name: REF.to_vec(),
+                    expected: stack.tip.map(stash_value),
+                    value: stash_value(id),
+                },
+                Change {
+                    name: b"HEAD".to_vec(),
+                    expected: Some(head_value.clone()),
+                    value: head_value,
+                },
+            ];
+            if let Head::Branch(name) = &head {
+                refs.push(Change {
+                    name: name.clone(),
+                    expected: Some(stash_value(base)),
+                    value: stash_value(base),
+                });
+            }
+            let log = LogChange {
+                name: REF.to_vec(),
+                value: Some(parse_log(
+                    self.hash(),
+                    &log_line(self.hash(), stack.tip, id, committer, &log_message)?,
+                )?),
+            };
+            table
+                .update_with(&refs, &[log], || {
+                    failpoint("stash.before-save")?;
+                    snapshot.confirm(&self.git)?;
+                    stack.confirm(self)?;
+                    head_lock.confirm_ownership()?;
+                    index_lock.confirm_ownership()?;
+                    plan.confirm(wt)?;
+                    validate_capture(wt, &db, &index, &source, trust_mode)?;
+                    Ok(())
+                })
+                .map_err(boxed)?;
+        } else {
+            let branch_lock = match &head {
+                Head::Branch(name) => Some(self.lock_branch(name, Some(base))?),
+                Head::Detached(_) => None,
+            };
+            create_ref_dirs(&self.common, REF)?;
+            create_ref_dirs(&self.common, LOG)?;
+            let mut ref_lock = LockFile::acquire_at(&self.common, REF)?;
+            let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
+            let packed = LockFile::acquire_at(&self.common, b"packed-refs")?;
+            ref_lock.write_all(&direct(id)?)?;
+            ref_lock.sync_content()?;
+            log_lock.write_all(&updated_log)?;
+            log_lock.sync_content()?;
+            failpoint("stash.before-save")?;
+            self.check_head(&head, Some(base))?;
+            snapshot.confirm(&self.git)?;
+            stack.confirm(self)?;
+            head_lock.confirm_ownership()?;
+            super::branch::confirm(&branch_lock)?;
+            index_lock.confirm_ownership()?;
+            ref_lock.confirm_ownership()?;
+            packed.confirm_ownership()?;
+            plan.confirm(wt)?;
+            // Recheck same-size mmap edits under the publication locks.
+            validate_capture(wt, &db, &index, &source, trust_mode)?;
+            log_lock.publish_synced()?;
+            super::branch::publish_logged(ref_lock)?;
+            files_guards = Some((branch_lock, packed));
+        }
         let finish = || {
             failpoint("stash.after-save")?;
             validate_capture(wt, &db, &index, &source, trust_mode)?;
@@ -386,6 +487,7 @@ impl LocalRepository {
             stage: "stash saved; cleanup may be incomplete",
             source,
         })?;
+        drop(files_guards);
         Ok(Some(summary))
     }
 
@@ -500,6 +602,65 @@ impl LocalRepository {
     }
 
     fn drop_from_stack(&self, stack: &Stack, selected: Option<usize>) -> Result<(), Error> {
+        if let Some(table) = self.store.transport_reftable()? {
+            return table
+                .edit_snapshot(|table, update| {
+                    let observed = Stack::from_table(self, table)?;
+                    if observed.tip != stack.tip || observed.raw != stack.raw {
+                        return Err(crate::reftable::Error::Conflict(REF.to_vec()));
+                    }
+                    let mut indices = Vec::new();
+                    for (index, row) in table.logs.iter().enumerate().rev() {
+                        if split_log_key(&row.key)?.0 == REF
+                            && matches!(row.record, Record::Log(Some(_)))
+                        {
+                            indices.push(index);
+                        }
+                    }
+                    if let Some(selected) = selected {
+                        let removed = indices[selected];
+                        let replace_old = match &table.logs[removed].record {
+                            Record::Log(Some(log)) => log.old.clone(),
+                            _ => return Err(crate::reftable::Error::InvalidBatch),
+                        };
+                        if let Some(&next) = indices.get(selected + 1)
+                            && let Record::Log(Some(log)) = &mut table.logs[next].record
+                        {
+                            log.old = replace_old;
+                        }
+                        table.logs.remove(removed);
+                    } else {
+                        let mut index = 0;
+                        table.logs.retain(|_| {
+                            let keep = indices.last().copied() != Some(index);
+                            if !keep {
+                                indices.pop();
+                            }
+                            index += 1;
+                            keep
+                        });
+                    }
+                    let tip = selected.and_then(|selected| {
+                        stack
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(index, _)| *index != selected)
+                            .map(|(_, entry)| RefValue::Direct(entry.id.as_bytes().to_vec()))
+                    });
+                    table.refs.retain(|row| row.key != REF);
+                    if let Some(value) = tip {
+                        table.refs.push(Entry {
+                            key: REF.to_vec(),
+                            record: Record::Ref { update, value },
+                        });
+                    }
+                    failpoint("stash.before-drop")?;
+                    Ok(true)
+                })
+                .map_err(boxed);
+        }
         let mut ref_lock = LockFile::acquire_at(&self.common, REF)?;
         let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
         let packed = LockFile::acquire_at(&self.common, b"packed-refs")?;

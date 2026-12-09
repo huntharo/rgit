@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 
 use crate::fsx::{Anchor, Kind};
 use crate::inspection::{InspectionObjects, entries};
+use crate::log_show::{CommitDiff, HistoryDiff};
+use crate::rename::{self, Rename};
 use crate::store::attributes::Attribute;
 use crate::write::{MetadataSnapshot, hash_object, read_info_metadata};
 use crate::{Error, IndexEntry, ObjectId, ObjectKind, Repository};
@@ -13,6 +15,13 @@ use crate::{Error, IndexEntry, ObjectId, ObjectKind, Repository};
 pub struct DiffEntry {
     pub path: Vec<u8>,
     pub code: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffChange {
+    pub path: Vec<u8>,
+    pub code: u8,
+    pub rename: Option<Rename>,
 }
 
 pub(crate) struct Version {
@@ -50,6 +59,29 @@ impl Repository {
         paths: &[Vec<u8>],
         patch: bool,
     ) -> Result<(Vec<DiffEntry>, Vec<u8>), Error> {
+        let style = if patch {
+            HistoryDiff::Patch
+        } else {
+            HistoryDiff::None
+        };
+        let (entries, diff) = self.diff_with_options(source, paths, style, None)?;
+        let entries = entries
+            .into_iter()
+            .map(|change| DiffEntry {
+                path: change.path,
+                code: change.code,
+            })
+            .collect();
+        Ok((entries, diff.patch))
+    }
+
+    pub fn diff_with_options(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        style: HistoryDiff,
+        renames: Option<u8>,
+    ) -> Result<(Vec<DiffChange>, CommitDiff), Error> {
         use DiffSource::{HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees};
 
         validate_literal_paths(paths)?;
@@ -110,7 +142,7 @@ impl Repository {
                             current.id = version.id;
                             current.intent_to_add = false;
                             working.push(current);
-                            if patch {
+                            if style != HistoryDiff::None || renames.is_some() {
                                 versions.insert(entry.path.clone(), version);
                             }
                         }
@@ -132,7 +164,7 @@ impl Repository {
             .filter(|entry| entry.stage != 0 && selected(&entry.path))
             .map(|entry| entry.path.clone())
             .collect();
-        if patch && !conflicts.is_empty() {
+        if style != HistoryDiff::None && !conflicts.is_empty() {
             return Err(Error::UnsupportedCapability("combined conflict patches"));
         }
         let mut changes: Vec<_> = legacy
@@ -140,12 +172,16 @@ impl Repository {
             .into_iter()
             .filter(|(path, _)| selected(path))
             .chain(conflicts.into_iter().map(|path| (path, b'U')))
-            .map(|(path, code)| DiffEntry { path, code })
+            .map(|(path, code)| DiffChange {
+                path,
+                code,
+                rename: None,
+            })
             .collect();
         changes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let mut output = Vec::new();
-        if !patch || changes.is_empty() {
-            return Ok((changes, output));
+        let mut diff = CommitDiff::default();
+        if (style == HistoryDiff::None && renames.is_none()) || changes.is_empty() {
+            return Ok((changes, diff));
         }
         let mut objects = InspectionObjects::new(self, &common)?;
         let before: BTreeMap<_, _> = old
@@ -158,10 +194,30 @@ impl Repository {
             .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
+        if let Some(threshold) = renames {
+            let mut pairs =
+                detect_renames(&changes, &before, &after, threshold, |entry| match versions
+                    .get(&entry.path)
+                {
+                    Some(version) => Ok(version.data.clone()),
+                    None => Ok(diff_blob(&mut objects, entry)?.data),
+                })?;
+            let used: BTreeSet<_> = pairs.values().map(|pair| pair.from.clone()).collect();
+            changes.retain(|change| change.code != b'D' || !used.contains(&change.path));
+            for change in &mut changes {
+                if let Some(rename) = pairs.remove(&change.path) {
+                    change.code = b'R';
+                    change.rename = Some(rename);
+                }
+            }
+        }
+        if style == HistoryDiff::None {
+            return Ok((changes, diff));
+        }
         for change in &changes {
             let path = change.path.as_slice();
             let old = before
-                .get(path)
+                .get(change.rename.as_ref().map_or(path, |rename| &rename.from))
                 // A removed intent-to-add path retains its historical empty-blob patch.
                 .filter(|entry| !entry.intent_to_add || change.code == b'D')
                 .map(|entry| diff_blob(&mut objects, entry))
@@ -174,19 +230,96 @@ impl Repository {
                     .map(|entry| diff_blob(&mut objects, entry))
                     .transpose()?
             };
-            if old
+            if style == HistoryDiff::Stat {
+                let display = change.rename.as_ref().map_or_else(
+                    || change.path.clone(),
+                    |rename| rename_stat_path(&rename.from, path),
+                );
+                diff.stats.push(crate::log_show::file_stat(
+                    display,
+                    old.as_ref(),
+                    new.as_ref(),
+                ));
+            } else if let Some(rename) = &change.rename {
+                render_change(
+                    &mut diff.patch,
+                    path,
+                    old.as_ref(),
+                    new.as_ref(),
+                    Some(rename),
+                )?;
+            } else if old
                 .as_ref()
                 .zip(new.as_ref())
                 .is_some_and(|(a, b)| a.mode & 0o170000 != b.mode & 0o170000)
             {
-                render_patch(&mut output, path, old.as_ref(), None)?;
-                render_patch(&mut output, path, None, new.as_ref())?;
+                render_patch(&mut diff.patch, path, old.as_ref(), None)?;
+                render_patch(&mut diff.patch, path, None, new.as_ref())?;
             } else {
-                render_patch(&mut output, path, old.as_ref(), new.as_ref())?;
+                render_patch(&mut diff.patch, path, old.as_ref(), new.as_ref())?;
             }
         }
-        Ok((changes, output))
+        Ok((changes, diff))
     }
+}
+
+pub(crate) fn detect_renames(
+    changes: &[DiffChange],
+    before: &BTreeMap<&[u8], &IndexEntry>,
+    after: &BTreeMap<&[u8], &IndexEntry>,
+    threshold: u8,
+    read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
+) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
+    fn candidates<'a>(
+        changes: &[DiffChange],
+        code: u8,
+        entries: &BTreeMap<&[u8], &'a IndexEntry>,
+    ) -> Vec<&'a IndexEntry> {
+        changes
+            .iter()
+            .filter(|change| change.code == code)
+            .filter_map(|change| entries.get(change.path.as_slice()).copied())
+            .collect::<Vec<_>>()
+    }
+    rename::detect(
+        &candidates(changes, b'D', before),
+        &candidates(changes, b'A', after),
+        threshold,
+        read_blob,
+    )
+}
+
+fn rename_stat_path(before: &[u8], after: &[u8]) -> Vec<u8> {
+    let prefix = before
+        .iter()
+        .zip(after)
+        .take_while(|(a, b)| a == b)
+        .enumerate()
+        .filter(|(_, (byte, _))| **byte == b'/')
+        .last()
+        .map_or(0, |(index, _)| index + 1);
+    let suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(after[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .enumerate()
+        .filter(|(_, (byte, _))| **byte == b'/')
+        .last()
+        .map_or(0, |(index, _)| index + 1);
+    if prefix == 0 && suffix == 0 {
+        return [before, b" => ", after].concat();
+    }
+    [
+        &before[..prefix],
+        b"{",
+        &before[prefix..before.len() - suffix],
+        b" => ",
+        &after[prefix..after.len() - suffix],
+        b"}",
+        &after[after.len() - suffix..],
+    ]
+    .concat()
 }
 
 pub(crate) fn validate_literal_paths(paths: &[Vec<u8>]) -> Result<(), Error> {
@@ -210,7 +343,10 @@ fn index_source(cached: bool) -> DiffSource<'static> {
     }
 }
 
-fn diff_blob(objects: &mut InspectionObjects, entry: &IndexEntry) -> Result<Version, Error> {
+pub(crate) fn diff_blob(
+    objects: &mut InspectionObjects,
+    entry: &IndexEntry,
+) -> Result<Version, Error> {
     if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000) {
         return Err(Error::UnsupportedCapability(
             "submodule or unknown-mode patches",
@@ -335,7 +471,7 @@ impl<'a> WorktreeRead<'a> {
         Ok(version)
     }
 
-    fn version(&mut self, entry: &IndexEntry) -> Result<Option<Version>, Error> {
+    pub(crate) fn version(&mut self, entry: &IndexEntry) -> Result<Option<Version>, Error> {
         let path = &entry.path;
         if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
             return Ok(None);
@@ -487,7 +623,7 @@ fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let bytes: Vec<_> = prefix.iter().chain(path).copied().collect();
     if bytes
         .iter()
-        .all(|byte| (33..127).contains(byte) && ![b'"', b'\\'].contains(byte))
+        .all(|byte| (32..127).contains(byte) && ![b'"', b'\\'].contains(byte))
     {
         return bytes;
     }
@@ -515,16 +651,28 @@ pub(crate) fn render_patch(
     old: Option<&Version>,
     new: Option<&Version>,
 ) -> Result<(), Error> {
+    render_change(output, path, old, new, None)
+}
+
+fn render_change(
+    output: &mut Vec<u8>,
+    path: &[u8],
+    old: Option<&Version>,
+    new: Option<&Version>,
+    rename: Option<&Rename>,
+) -> Result<(), Error> {
     if old.is_none() && new.is_none() {
         return Ok(());
     }
-    if old
-        .zip(new)
-        .is_some_and(|(a, b)| a.mode == b.mode && a.data == b.data)
+    if rename.is_none()
+        && old
+            .zip(new)
+            .is_some_and(|(a, b)| a.mode == b.mode && a.data == b.data)
     {
         return Ok(());
     }
-    let a = patch_path(b"a/", path);
+    let from = rename.map_or(path, |rename| &rename.from);
+    let a = patch_path(b"a/", from);
     let b = patch_path(b"b/", path);
     output.extend_from_slice(b"diff --git ");
     output.extend_from_slice(&a);
@@ -542,6 +690,17 @@ pub(crate) fn render_patch(
             )?;
         }
         _ => {}
+    }
+    if let Some(rename) = rename {
+        writeln!(output, "similarity index {}%", rename.score)?;
+        output.extend_from_slice(b"rename from ");
+        output.extend_from_slice(&patch_path(b"", from));
+        output.extend_from_slice(b"\nrename to ");
+        output.extend_from_slice(&patch_path(b"", path));
+        output.push(b'\n');
+        if old.zip(new).is_some_and(|(a, b)| a.data == b.data) {
+            return Ok(());
+        }
     }
     let hash = old
         .or(new)

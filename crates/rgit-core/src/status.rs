@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::diff::WorktreeRead;
+use crate::diff::{DiffChange, WorktreeRead, detect_renames, diff_blob};
 use crate::fsx::{Anchor, Kind};
 use crate::inspection::{entries, validate_path};
-use crate::{Error, IndexEntry, Repository};
+use crate::{Error, IndexEntry, ObjectId, Rename, Repository};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum UntrackedMode {
@@ -21,9 +21,90 @@ pub struct StatusEntry {
     pub worktree: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatusOptions {
+    pub untracked: UntrackedMode,
+    pub ignored: bool,
+    pub branch: bool,
+    pub rename_threshold: Option<u8>,
+}
+
+#[derive(Debug)]
+pub struct BranchStatus {
+    pub id: Option<ObjectId>,
+    pub name: Option<Vec<u8>>,
+    pub upstream: Option<Vec<u8>>,
+    pub ahead_behind: Option<(usize, usize)>,
+}
+
+#[derive(Debug)]
+pub struct StatusReport {
+    pub branch: Option<BranchStatus>,
+    pub tracked: Vec<TrackedStatus>,
+    pub untracked: Vec<Vec<u8>>,
+    pub ignored: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct StatusVersion {
+    pub mode: u32,
+    pub id: ObjectId,
+}
+
+impl From<&IndexEntry> for StatusVersion {
+    fn from(entry: &IndexEntry) -> Self {
+        Self {
+            mode: entry.mode,
+            id: entry.id,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct TrackedStatus {
+    pub entry: StatusEntry,
+    pub head: StatusVersion,
+    pub index: StatusVersion,
+    pub worktree_mode: u32,
+    pub stages: Option<[StatusVersion; 3]>,
+    pub rename: Option<Rename>,
+}
+
 impl Repository {
     /// Compare anchored worktree content without trusting stat-cache matches.
     pub fn status(&self, untracked: UntrackedMode) -> Result<Vec<StatusEntry>, Error> {
+        let report = self.status_report(StatusOptions {
+            untracked,
+            ..StatusOptions::default()
+        })?;
+        Ok(report
+            .tracked
+            .into_iter()
+            .map(|status| status.entry)
+            .chain(report.untracked.into_iter().map(|path| StatusEntry {
+                path,
+                index: b'?',
+                worktree: b'?',
+            }))
+            .collect())
+    }
+
+    pub fn status_rename_threshold(&self) -> Result<Option<u8>, Error> {
+        let key = if self.config_value("status.renames").is_some() {
+            "status.renames"
+        } else {
+            "diff.renames"
+        };
+        if self
+            .config_value(key)
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"copies"))
+        {
+            return Ok(Some(50));
+        }
+        Ok(self.config_bool(key)?.unwrap_or(true).then_some(50))
+    }
+
+    pub fn status_report(&self, options: StatusOptions) -> Result<StatusReport, Error> {
         self.inspection_execution_policy()?;
         let wt = self.worktree_anchor()?;
         let git = self.git_dir_anchor()?;
@@ -32,8 +113,22 @@ impl Repository {
         if entries.iter().any(|entry| entry.mode == 0o160000) {
             return Err(Error::UnsupportedCapability("submodule worktree status"));
         }
-        let head = self.head_entries(&git, &common)?;
-        let staged = staged_changes(&head, &entries);
+        let (head_name, head_id) = self.inner.head_reference()?;
+        let id = head_id.map(ObjectId::from);
+        let head = id
+            .map(|id| self.tree_entries_at(&common, id))
+            .transpose()?
+            .unwrap_or_default();
+        let branch = options
+            .branch
+            .then(|| self.status_branch(head_name, id))
+            .transpose()?;
+        let old = stage_zero(&head);
+        let index = stage_zero(&entries);
+        let mut staged = staged_changes(&head, &entries)
+            .into_iter()
+            .map(diff_entry)
+            .collect::<Vec<_>>();
         let walk = walk_worktree(&wt)?;
         let mut worktree = WorktreeRead::new(
             self,
@@ -44,27 +139,116 @@ impl Repository {
                 .filter(|item| item.kind == Kind::Dir && !item.nested)
                 .map(|item| item.path.as_slice()),
         )?;
-        let mut result: BTreeMap<Vec<u8>, StatusEntry> = staged
-            .into_iter()
-            .map(|(path, code)| {
-                (
-                    path.clone(),
-                    StatusEntry {
-                        path,
-                        index: code,
-                        worktree: b' ',
-                    },
-                )
-            })
-            .collect();
-        let mut conflicts: BTreeMap<Vec<u8>, u8> = BTreeMap::new();
+        let mut conflicts = BTreeMap::new();
+        let mut working_modes = BTreeMap::new();
+        let mut added_versions = BTreeMap::new();
+        let mut unstaged = Vec::new();
+        let absent = StatusVersion {
+            mode: 0,
+            id: ObjectId::null(self.object_hash()),
+        };
         for entry in &entries {
-            if entry.stage > 0 {
-                *conflicts.entry(entry.path.clone()).or_default() |= 1 << (entry.stage - 1);
+            if entry.stage != 0 {
+                let slots = conflicts.entry(entry.path.as_slice()).or_insert([None; 3]);
+                slots[(entry.stage - 1) as usize] = Some(entry);
+                continue;
+            }
+            if let Some((code, version)) = worktree.change(entry)? {
+                working_modes.insert(
+                    entry.path.as_slice(),
+                    version.as_ref().map_or(0, |version| version.mode),
+                );
+                if options.rename_threshold.is_some()
+                    && code == b'A'
+                    && let Some(version) = version
+                {
+                    added_versions.insert(entry.path.as_slice(), version);
+                }
+                unstaged.push(diff_entry((entry.path.clone(), code)));
             }
         }
+        let mut pairs = BTreeMap::new();
+        if let Some(threshold) = options.rename_threshold {
+            let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+            let renames = detect_renames(&staged, &old, &index, threshold, |entry| {
+                Ok(diff_blob(&mut objects, entry)?.data)
+            })?;
+            attach_renames(&mut staged, renames);
+            let added = unstaged
+                .iter()
+                .filter(|change| change.code == b'A')
+                .filter_map(|change| {
+                    let path = change.path.as_slice();
+                    let version = added_versions.get(path)?;
+                    let mut entry = (*index.get(path)?).clone();
+                    entry.id = version.id;
+                    entry.mode = version.mode;
+                    entry.intent_to_add = false;
+                    Some(entry)
+                })
+                .collect::<Vec<_>>();
+            let after = stage_zero(&added);
+            // An unstaged rename can consume a deletion only if reporting it
+            // at the new pathname would not hide an independent staged change.
+            let staged_paths: BTreeSet<_> =
+                staged.iter().map(|change| change.path.as_slice()).collect();
+            let candidates = unstaged
+                .iter()
+                .filter(|change| !staged_paths.contains(change.path.as_slice()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let renames = detect_renames(&candidates, &index, &after, threshold, |entry| {
+                if let Some(version) = added_versions.remove(entry.path.as_slice()) {
+                    Ok(version.data)
+                } else {
+                    Ok(diff_blob(&mut objects, entry)?.data)
+                }
+            })?;
+            attach_renames(&mut unstaged, renames);
+        }
+        for change in staged {
+            pairs.insert(change.path, (change.code, b' ', change.rename));
+        }
+        for change in unstaged {
+            let row = pairs
+                .entry(change.path)
+                .or_insert((b' ', b' ', change.rename));
+            row.1 = change.code;
+        }
+        let mut tracked = BTreeMap::new();
+        for (path, (x, y, rename)) in pairs {
+            let source = rename
+                .as_ref()
+                .map_or(path.as_slice(), |rename| &rename.from);
+            let index_path = if y == b'R' { source } else { path.as_slice() };
+            let index_mode = index.get(index_path).map_or(0, |entry| entry.mode);
+            tracked.insert(
+                path.clone(),
+                TrackedStatus {
+                    head: old.get(source).map_or(absent, |entry| (*entry).into()),
+                    index: index
+                        .get(index_path)
+                        .filter(|entry| !entry.intent_to_add)
+                        .map_or(absent, |entry| (*entry).into()),
+                    worktree_mode: working_modes
+                        .get(path.as_slice())
+                        .copied()
+                        .unwrap_or(index_mode),
+                    entry: StatusEntry {
+                        path,
+                        index: x,
+                        worktree: y,
+                    },
+                    stages: None,
+                    rename,
+                },
+            );
+        }
         for (path, stages) in conflicts {
-            let xy = match stages {
+            let mask = stages.iter().enumerate().fold(0, |mask, (index, stage)| {
+                mask | (u8::from(stage.is_some()) << index)
+            });
+            let xy = match mask {
                 1 => *b"DD",
                 2 => *b"AU",
                 3 => *b"UD",
@@ -73,36 +257,62 @@ impl Repository {
                 6 => *b"AA",
                 _ => *b"UU",
             };
-            result.insert(
-                path.clone(),
-                StatusEntry {
-                    path,
-                    index: xy[0],
-                    worktree: xy[1],
+            let mut mode = 0;
+            if let Some(entry) = stages.iter().flatten().next() {
+                mode = worktree.version(entry)?.map_or(0, |version| version.mode);
+            }
+            tracked.insert(
+                path.to_vec(),
+                TrackedStatus {
+                    entry: StatusEntry {
+                        path: path.to_vec(),
+                        index: xy[0],
+                        worktree: xy[1],
+                    },
+                    head: absent,
+                    index: absent,
+                    worktree_mode: mode,
+                    stages: Some(stages.map(|entry| entry.map_or(absent, StatusVersion::from))),
+                    rename: None,
                 },
             );
         }
-        for indexed in entries.iter().filter(|entry| entry.stage == 0) {
-            let Some((code, _)) = worktree.change(indexed)? else {
-                continue;
-            };
-            let path = &indexed.path;
-            let entry = result.entry(path.clone()).or_insert_with(|| StatusEntry {
-                path: path.clone(),
-                index: b' ',
-                worktree: b' ',
-            });
-            entry.worktree = code;
+        let (untracked, ignored) = untracked_paths(
+            &mut worktree,
+            &entries,
+            options.untracked,
+            options.ignored,
+            &walk,
+        )?;
+        Ok(StatusReport {
+            branch,
+            tracked: tracked.into_values().collect(),
+            untracked: untracked.into_iter().collect(),
+            ignored: ignored.into_iter().collect(),
+        })
+    }
+
+    fn status_branch(
+        &self,
+        name: Option<Vec<u8>>,
+        id: Option<ObjectId>,
+    ) -> Result<BranchStatus, Error> {
+        let name = name.and_then(|name| name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec));
+        let mut branch = BranchStatus {
+            id,
+            name,
+            upstream: None,
+            ahead_behind: None,
+        };
+        if let Some(name) = &branch.name
+            && let Some((display, upstream)) = upstream(self.inner.config(), name)
+        {
+            if let (Some(id), Some(target)) = (id, self.inner.exact_ref_id(&upstream)?) {
+                branch.ahead_behind = Some(self.ahead_behind(id, target.into())?);
+            }
+            branch.upstream = Some(display);
         }
-        let untracked_paths = untracked_paths(&mut worktree, &entries, untracked, &walk)?;
-        Ok(result
-            .into_values()
-            .chain(untracked_paths.into_iter().map(|path| StatusEntry {
-                path,
-                index: b'?',
-                worktree: b'?',
-            }))
-            .collect())
+        Ok(branch)
     }
 
     pub(crate) fn inspection_execution_policy(&self) -> Result<(), Error> {
@@ -125,6 +335,77 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+fn stage_zero(entries: &[IndexEntry]) -> BTreeMap<&[u8], &IndexEntry> {
+    entries
+        .iter()
+        .filter(|entry| entry.stage == 0)
+        .map(|entry| (entry.path.as_slice(), entry))
+        .collect()
+}
+
+fn diff_entry((path, code): (Vec<u8>, u8)) -> DiffChange {
+    DiffChange {
+        path,
+        code,
+        rename: None,
+    }
+}
+
+fn attach_renames(changes: &mut Vec<DiffChange>, mut renames: BTreeMap<Vec<u8>, Rename>) {
+    let sources: BTreeSet<_> = renames.values().map(|rename| &rename.from).collect();
+    changes.retain(|change| change.code != b'D' || !sources.contains(&change.path));
+    for change in changes {
+        if let Some(rename) = renames.remove(&change.path) {
+            change.code = b'R';
+            change.rename = Some(rename);
+        }
+    }
+}
+
+fn upstream(config: &crate::store::config::Config, name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let remote = config
+        .get(b"branch", Some(name), b"remote")?
+        .value
+        .as_deref()?;
+    let merge = config
+        .get(b"branch", Some(name), b"merge")?
+        .value
+        .as_deref()?;
+    let full = if remote == b"." {
+        merge.to_vec()
+    } else {
+        config
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.section.as_ref() == b"remote"
+                    && entry.subsection.as_deref() == Some(remote)
+                    && entry.name == b"fetch"
+            })
+            .filter_map(|entry| entry.value.as_deref())
+            .find_map(|spec| {
+                let spec = spec.strip_prefix(b"+").unwrap_or(spec);
+                let colon = spec.iter().position(|&byte| byte == b':')?;
+                let (source, destination) = (&spec[..colon], &spec[colon + 1..]);
+                if source == merge {
+                    return Some(destination.to_vec());
+                }
+                let star = source.iter().position(|&byte| byte == b'*')?;
+                let captured = merge
+                    .strip_prefix(&source[..star])?
+                    .strip_suffix(&source[star + 1..])?;
+                let star = destination.iter().position(|&byte| byte == b'*')?;
+                Some([&destination[..star], captured, &destination[star + 1..]].concat())
+            })?
+    };
+    let display = [b"refs/heads/".as_slice(), b"refs/remotes/", b"refs/tags/"]
+        .into_iter()
+        .find_map(|prefix| full.strip_prefix(prefix))
+        .unwrap_or(&full)
+        .to_vec();
+    Some((display, full))
 }
 
 pub(crate) struct WalkEntry {
@@ -173,15 +454,19 @@ pub(crate) fn walk_worktree(anchor: &Anchor) -> Result<Vec<WalkEntry>, Error> {
     Ok(entries)
 }
 
+type OtherPaths = (BTreeSet<Vec<u8>>, BTreeSet<Vec<u8>>);
+
 fn untracked_paths(
     worktree: &mut WorktreeRead<'_>,
     entries: &[IndexEntry],
     mode: UntrackedMode,
+    include_ignored: bool,
     walk: &[WalkEntry],
-) -> Result<BTreeSet<Vec<u8>>, Error> {
+) -> Result<OtherPaths, Error> {
+    let mut ignored_paths = BTreeSet::new();
     let mut untracked = BTreeSet::new();
     if matches!(mode, UntrackedMode::None) {
-        return Ok(untracked);
+        return Ok((untracked, ignored_paths));
     }
     let ignorecase = worktree.ignorecase;
     let indexed: BTreeSet<_> = entries
@@ -190,11 +475,18 @@ fn untracked_paths(
         .collect();
     let mut states = Vec::with_capacity(walk.len());
     for (index, item) in walk.iter().enumerate() {
-        let (parent_ignored, mut collapsed) = item.parent.map_or((false, None), |i| states[i]);
+        let (parent_ignored, mut collapsed, mut ignored_dir) =
+            item.parent.map_or((false, None, None), |i| states[i]);
         let is_dir = item.kind == Kind::Dir;
         let ignored = parent_ignored || worktree.is_ignored(&item.path, is_dir)?;
-        if is_dir && collapsed.is_none() && matches!(mode, UntrackedMode::Normal) {
-            let mut prefix = untracked_key(&item.path, ignorecase).into_owned();
+        let key = untracked_key(&item.path, ignorecase);
+        let tracked = indexed.contains(key.as_ref());
+        if is_dir
+            && matches!(mode, UntrackedMode::Normal)
+            && ((!ignored && collapsed.is_none())
+                || (ignored && include_ignored && ignored_dir.is_none()))
+        {
+            let mut prefix = key.into_owned();
             prefix.push(b'/');
             if !indexed
                 .range::<[u8], _>((
@@ -204,23 +496,29 @@ fn untracked_paths(
                 .next()
                 .is_some_and(|candidate| candidate.starts_with(&prefix))
             {
-                collapsed = Some(index);
+                if ignored {
+                    ignored_dir = Some(index);
+                } else {
+                    collapsed = Some(index);
+                }
             }
         }
-        states.push((ignored, collapsed));
+        states.push((ignored, collapsed, ignored_dir));
         let observable = item.nested || matches!(item.kind, Kind::File { .. } | Kind::Symlink);
-        if !ignored
-            && observable
-            && !indexed.contains(untracked_key(&item.path, ignorecase).as_ref())
-        {
-            let mut path = collapsed.map_or(&item.path, |i| &walk[i].path).clone();
-            if collapsed.is_some() || item.nested {
+        if observable && !tracked {
+            let group = if ignored { ignored_dir } else { collapsed };
+            let mut path = group.map_or(&item.path, |i| &walk[i].path).clone();
+            if group.is_some() || item.nested {
                 path.push(b'/');
             }
-            untracked.insert(path);
+            if !ignored {
+                untracked.insert(path);
+            } else if include_ignored {
+                ignored_paths.insert(path);
+            }
         }
     }
-    Ok(untracked)
+    Ok((untracked, ignored_paths))
 }
 
 fn untracked_key(path: &[u8], ignorecase: bool) -> Cow<'_, [u8]> {

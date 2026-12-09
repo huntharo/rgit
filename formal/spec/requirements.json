@@ -384,6 +384,36 @@
       "status": "proven",
       "lean_theorem": "RgitSpec.Reftable.compact_retains_or_supersedes"
     },
+    "REQ-REFTABLE-007": {
+      "statement": "A migration selects the source before config publication, even when its destination has already been prepared.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RefMigration.source_selected_before_publish"
+    },
+    "REQ-REFTABLE-008": {
+      "statement": "At every migration phase, the selected backend exposes the original snapshot when the prepared destination represents that snapshot.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RefMigration.complete_snapshot_at_every_phase"
+    },
+    "REQ-REFTABLE-009": {
+      "statement": "The native round trip preserves Git-visible refs, symbolic targets and reflogs across both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_parity_porcelain_v2.rs::migration_preserves_refs_reflogs_and_symrefs"
+    },
+    "REQ-REFTABLE-010": {
+      "statement": "Fresh Git processes see a complete ref and reflog snapshot at the tested migration crash cuts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_parity_porcelain_v2.rs::migration_crash_observes_complete_snapshot_whichever_backend_is_selected"
+    },
+    "REQ-REFTABLE-011": {
+      "statement": "On APFS, fresh native add and commit stage the mapped bytes during a live shared mapping and after final unmap using both reftable hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_write_gates.rs::native_apfs_live_and_final_unmap_reftable_add_commit"
+    },
     "REQ-WRITE-001": {
       "statement": "At any reachable phase, crash recovery preserves durable named objects, whole-file old-or-new observation and lock identity.",
       "tier": "lean_spec",

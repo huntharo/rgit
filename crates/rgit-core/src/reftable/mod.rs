@@ -126,6 +126,13 @@ impl Stack {
         Ok(stack)
     }
 
+    /// Install a complete snapshot into a private, empty reftable directory.
+    pub(crate) fn install_snapshot(dir: &Anchor, table: &Table) -> Result<(), Error> {
+        let bytes = file::encode(table)?;
+        let lock = LockFile::acquire_at(dir, LIST)?;
+        publish(dir, lock, &[], table.header, &bytes)
+    }
+
     /// Return the merged snapshot, including the latest tombstones and
     /// the original update index of each retained record.
     pub fn snapshot(&self) -> Result<Option<Table>, Error> {
@@ -295,6 +302,33 @@ impl Stack {
         publish(&dir, lock, &layers[..start], header, &bytes)?;
         drop(locks);
         Ok(Some(update))
+    }
+
+    /// Replace the logical snapshot under the list lock. Used for edits
+    /// that preserve the original reflog record keys, such as stash drop.
+    pub(crate) fn edit_snapshot(
+        &self,
+        edit: impl FnOnce(&mut Table, u64) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let dir = self.git.sub(DIR)?;
+        let lock = self.lock(&dir)?;
+        let layers = self.load(&dir, &read(&dir, LIST)?)?;
+        let _inputs = lock_layers(&dir, &layers)?;
+        let mut table = merge(&layers.iter().map(|layer| &layer.table).collect::<Vec<_>>())?
+            .ok_or(Error::InvalidBatch)?;
+        let next = table
+            .header
+            .max
+            .checked_add(1)
+            .ok_or(FormatError::UpdateRange)?;
+        if edit(&mut table, next)? {
+            table.header.max = next;
+            table.refs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            table.logs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            let bytes = file::encode(&table)?;
+            publish(&dir, lock, &[], table.header, &bytes)?;
+        }
+        Ok(())
     }
 
     /// Compact every layer into one table. The list lock serializes writers

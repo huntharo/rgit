@@ -95,14 +95,60 @@ impl Repository {
     }
 
     pub(crate) fn head_id(&self) -> Result<Option<Oid>, Error> {
+        Ok(self.head_reference()?.1)
+    }
+
+    pub(crate) fn head_reference(&self) -> Result<(Option<Vec<u8>>, Option<Oid>), Error> {
         let refs = RefView::open(self)?;
         match refs.value(b"HEAD")? {
-            Some(Value::Direct(reference)) => Ok(Some(reference.oid)),
+            Some(Value::Direct(reference)) => Ok((None, Some(reference.oid))),
             Some(Value::Symbolic(target)) if target.starts_with(b"refs/heads/") => {
-                Ok(refs.follow(&target)?.map(|reference| reference.oid))
+                let id = refs.follow(&target)?.map(|reference| reference.oid);
+                Ok((Some(target), id))
             }
             _ => Err(Error::Malformed("HEAD")),
         }
+    }
+
+    pub(crate) fn exact_ref_id(&self, name: &[u8]) -> Result<Option<Oid>, Error> {
+        validate_name(name)?;
+        Ok(RefView::open(self)?
+            .follow(name)?
+            .map(|reference| reference.oid))
+    }
+
+    pub(crate) fn files_ref_values(
+        &self,
+    ) -> Result<BTreeMap<Vec<u8>, crate::reftable::RefValue>, Error> {
+        use crate::reftable::RefValue;
+
+        let refs = RefView::open(self)?;
+        let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
+        collect(self.shared(), b"refs", &mut names, true, false)?;
+        names.insert(b"HEAD".to_vec());
+        let mut values = BTreeMap::new();
+        for name in names {
+            let value = match refs.value(&name)? {
+                Some(Value::Direct(PackedRef {
+                    oid,
+                    peeled: Some(peeled),
+                })) => RefValue::Peeled(oid.as_bytes().to_vec(), peeled.as_bytes().to_vec()),
+                Some(Value::Direct(reference)) => {
+                    RefValue::Direct(reference.oid.as_bytes().to_vec())
+                }
+                Some(Value::Symbolic(target)) => RefValue::Symbolic(target),
+                None => return Err(Error::MissingRef(name)),
+            };
+            values.insert(name, value);
+        }
+        if let Some(bytes) = read_optional(self.shared(), b"ORIG_HEAD", REF_LIMIT)? {
+            let oid = oid_from_hex(self.format().hash, bytes.trim_ascii_end())?;
+            values.insert(
+                b"ORIG_HEAD".to_vec(),
+                RefValue::Direct(oid.as_bytes().to_vec()),
+            );
+        }
+        Ok(values)
     }
 
     pub(crate) fn has_replacement_refs(&self) -> Result<bool, Error> {

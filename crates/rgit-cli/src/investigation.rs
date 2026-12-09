@@ -467,7 +467,7 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
 }
 
 fn bisect(directory: &Path, out: &mut impl Write, command: &BisectCommand) -> Result<u8> {
-    let repo = Repository::discover(directory)?;
+    let repo = Repository::discover_history(directory)?;
     let revisions;
     let action = match command {
         BisectCommand::Start { revisions: args } => {

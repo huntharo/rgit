@@ -10,7 +10,11 @@
 
 use std::collections::HashSet;
 
+use super::branch::{boxed, is_parent};
 use crate::inspection::{StoredEntry, object_link};
+use crate::reftable::{
+    Change, LogChange, LogUpdate, Record, RefValue, Stack, Table, split_log_key,
+};
 use crate::store::HashKind;
 use crate::{Error, ObjectId, ObjectKind, Repository};
 
@@ -70,6 +74,175 @@ const IN_PROGRESS: &[(&str, &str)] = &[
         "commit during an in-progress sequencer operation",
     ),
 ];
+
+struct ReftableCommit {
+    stack: Stack,
+    name: Vec<u8>,
+    head: RefValue,
+    parent: Option<ObjectId>,
+    log_target: bool,
+    log_head: bool,
+}
+
+impl ReftableCommit {
+    fn read(repo: &Repository, stack: Stack) -> Result<Self, Error> {
+        let table = stack
+            .snapshot()
+            .map_err(boxed)?
+            .ok_or_else(|| super::refs::corrupt("missing HEAD table"))?;
+        let lookup = |name: &[u8]| {
+            let offset = table
+                .refs
+                .binary_search_by(|row| row.key.as_slice().cmp(name))
+                .ok()?;
+            match &table.refs[offset].record {
+                Record::Ref {
+                    value: RefValue::Deletion,
+                    ..
+                } => None,
+                Record::Ref { value, .. } => Some(value.clone()),
+                _ => None,
+            }
+        };
+        let head = lookup(b"HEAD").ok_or_else(|| super::refs::corrupt("HEAD is missing"))?;
+        let (name, value) = match &head {
+            RefValue::Direct(_) => (b"HEAD".to_vec(), Some(head.clone())),
+            RefValue::Symbolic(branch) if branch.starts_with(b"refs/heads/") => {
+                if rgit_kernel::refname::validate_refname(branch).is_err()
+                    || rgit_kernel::path::validate_path(branch).is_err()
+                {
+                    return Err(Error::InvalidRefName(branch.clone()));
+                }
+                (branch.clone(), lookup(branch))
+            }
+            _ => {
+                return Err(Error::UnsupportedCapability(
+                    "unexpected reftable HEAD value",
+                ));
+            }
+        };
+        let parent = match value {
+            None => None,
+            Some(RefValue::Direct(id)) => {
+                Some(rgit_kernel::oid::Oid::from_bytes(repo.object_hash(), &id)?.into())
+            }
+            Some(_) => {
+                return Err(Error::UnsupportedCapability(
+                    "HEAD names an unsupported reference",
+                ));
+            }
+        };
+        if parent.is_none() {
+            Self::check_namespace(&table, &name)?;
+        }
+        let create_logs = if repo
+            .config_value("core.logallrefupdates")
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"always"))
+        {
+            true
+        } else {
+            repo.config_bool("core.logallrefupdates")?
+                .unwrap_or(!repo.is_bare())
+        };
+        let has_log = |name: &[u8]| -> Result<bool, Error> {
+            let start = table
+                .logs
+                .partition_point(|entry| entry.key.as_slice() < name);
+            for entry in &table.logs[start..] {
+                let (candidate, _) = split_log_key(&entry.key).map_err(boxed)?;
+                if candidate != name {
+                    break;
+                }
+                if matches!(entry.record, Record::Log(Some(_))) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let attached = name != b"HEAD";
+        let log_target = create_logs || has_log(&name)?;
+        let log_head = attached && (create_logs || has_log(b"HEAD")?);
+        Ok(Self {
+            stack,
+            name,
+            head,
+            parent,
+            log_target,
+            log_head,
+        })
+    }
+
+    fn check_namespace(table: &Table, name: &[u8]) -> Result<(), Error> {
+        let collision = table.refs.iter().any(|entry| {
+            matches!(&entry.record, Record::Ref { value, .. } if *value != RefValue::Deletion)
+                && (is_parent(&entry.key, name) || is_parent(name, &entry.key))
+        });
+        if collision {
+            return Err(Error::InvalidRefName(name.to_vec()));
+        }
+        Ok(())
+    }
+
+    fn publish(self, update: RefUpdate) -> Result<(), Error> {
+        let to_raw = |id: ObjectId| id.oid().as_bytes().to_vec();
+        let mut changes = vec![Change {
+            name: self.name.clone(),
+            expected: self.parent.map(|id| RefValue::Direct(to_raw(id))),
+            value: RefValue::Direct(to_raw(update.new)),
+        }];
+        if self.name != b"HEAD" {
+            changes.push(Change {
+                name: b"HEAD".to_vec(),
+                expected: Some(self.head.clone()),
+                value: self.head,
+            });
+        }
+        let mut logs = Vec::new();
+        if let Some(log) = update.log {
+            let signature = log.committer;
+            let value = LogUpdate {
+                old: to_raw(
+                    self.parent
+                        .unwrap_or_else(|| ObjectId::null(update.new.kind())),
+                ),
+                new: to_raw(update.new),
+                name: signature.name,
+                email: signature.email,
+                seconds: u64::try_from(signature.seconds)
+                    .map_err(|_| invalid_input("negative reflog timestamp"))?,
+                offset_hhmm: ((signature.offset_minutes / 60) * 100 + signature.offset_minutes % 60)
+                    as i16,
+                message: log.message,
+            };
+            if self.log_target {
+                logs.push(LogChange {
+                    name: self.name.clone(),
+                    value: Some(value.clone()),
+                });
+            }
+            if self.log_head {
+                logs.push(LogChange {
+                    name: b"HEAD".to_vec(),
+                    value: Some(value),
+                });
+            }
+        }
+        self.stack
+            .update_with(&changes, &logs, || {
+                if self.parent.is_none() {
+                    let table = self
+                        .stack
+                        .snapshot()?
+                        .ok_or(crate::reftable::Error::ChangedStack)?;
+                    Self::check_namespace(&table, &self.name)?;
+                }
+                super::failpoint("commit.ref-locked")?;
+                Ok(())
+            })
+            .map_err(boxed)?;
+        Ok(())
+    }
+}
 
 impl Repository {
     /// Write the current index as tree objects; refuses unmerged entries.
@@ -153,11 +326,6 @@ impl Repository {
         allow_empty: bool,
         amend: bool,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
-        if self.inner.format().reftable {
-            return Err(Error::UnsupportedCapability(
-                "standalone commit with reftable",
-            ));
-        }
         if self.is_bare() {
             return Err(Error::UnsupportedCapability("commit in a bare repository"));
         }
@@ -176,28 +344,37 @@ impl Repository {
         self.refuse_unsupported_commit_config()?;
 
         let hash = self.object_hash();
-        let (reference, parent) = match read_loose(&anchors.git, b"HEAD", hash)? {
-            None => return Err(super::refs::corrupt("HEAD is missing")),
-            Some(Loose::Direct(id)) => {
-                self.preflight_ref(&anchors, b"HEAD", true)?;
-                (b"HEAD".to_vec(), Some(id))
-            }
-            Some(Loose::Symbolic(branch)) => {
-                if !branch.starts_with(b"refs/heads/") {
-                    return Err(Error::UnsupportedCapability(
-                        "HEAD names a reference outside refs/heads/",
-                    ));
+        let reftable = self
+            .inner
+            .transport_reftable()?
+            .map(|stack| ReftableCommit::read(self, stack))
+            .transpose()?;
+        let (reference, parent) = if let Some(table) = &reftable {
+            (table.name.clone(), table.parent)
+        } else {
+            match read_loose(&anchors.git, b"HEAD", hash)? {
+                None => return Err(super::refs::corrupt("HEAD is missing")),
+                Some(Loose::Direct(id)) => {
+                    self.preflight_ref(&anchors, b"HEAD", true)?;
+                    (b"HEAD".to_vec(), Some(id))
                 }
-                // D/F conflicts, symlinked or symbolic refs and unusable
-                // reflog paths are refused before any object is written.
-                self.preflight_ref(&anchors, &branch, true)?;
-                match self.read_ref(&anchors, &branch)? {
-                    None => (branch, None),
-                    Some(Loose::Direct(id)) => (branch, Some(id)),
-                    Some(Loose::Symbolic(_)) => {
+                Some(Loose::Symbolic(branch)) => {
+                    if !branch.starts_with(b"refs/heads/") {
                         return Err(Error::UnsupportedCapability(
-                            "HEAD names a symbolic reference",
+                            "HEAD names a reference outside refs/heads/",
                         ));
+                    }
+                    // D/F conflicts, symlinked or symbolic refs and unusable
+                    // reflog paths are refused before any object is written.
+                    self.preflight_ref(&anchors, &branch, true)?;
+                    match self.read_ref(&anchors, &branch)? {
+                        None => (branch, None),
+                        Some(Loose::Direct(id)) => (branch, Some(id)),
+                        Some(Loose::Symbolic(_)) => {
+                            return Err(Error::UnsupportedCapability(
+                                "HEAD names a symbolic reference",
+                            ));
+                        }
                     }
                 }
             }
@@ -288,16 +465,29 @@ impl Repository {
         // On a branch, publish_ref holds HEAD.lock across the publication and
         // requires HEAD to still name the branch, so HEAD cannot be re-pointed
         // (for example by a branch switch) in between; HEAD is not touched.
-        self.publish_ref(
-            &anchors,
-            &update,
-            PublishOptions {
-                locked: "commit.ref-locked",
-                head_must_name_ref: reference != b"HEAD",
-                objects: &objects,
-                parent,
-            },
-        )?;
+        if let Some(table) = reftable {
+            for &(expected, kind, bytes) in &objects {
+                if self.write_loose_object_at(&anchors.common, kind, bytes)? != expected {
+                    return Err(super::refs::corrupt("prepared object hash mismatch"));
+                }
+            }
+            if let Some(parent) = parent {
+                self.sync_loose_object(&anchors, parent)?;
+            }
+            super::failpoint("commit.objects-written")?;
+            table.publish(update)?;
+        } else {
+            self.publish_ref(
+                &anchors,
+                &update,
+                PublishOptions {
+                    locked: "commit.ref-locked",
+                    head_must_name_ref: reference != b"HEAD",
+                    objects: &objects,
+                    parent,
+                },
+            )?;
+        }
         Ok((
             CommitOutcome {
                 id,
