@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It proves these four properties for all 256 inputs to each byte function.
+It proves these six properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -10,6 +10,8 @@ Each call returns the specified value with caller memory unchanged.
 | `oid::hex_byte` | The byte's base-16 digits select its two lowercase ASCII characters. |
 | `path::fold_ascii` | ASCII capitals become lowercase. All other bytes are preserved. |
 | `refname::forbidden_byte` | The result identifies exactly ASCII controls, space, and the punctuation forbidden anywhere in a Git ref. |
+| `reftable::varint_continues` | The upper half of the byte alphabet carries the continuation flag. |
+| `reftable::varint_digit` | Each byte contributes its residue modulo 128 to the decoded digit. |
 
 The specification admits every valid input without additional caller
 preconditions. The proof runs Anneal's symbolic executor over the captured
@@ -33,6 +35,8 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation test changes the two-tip bit predicate in a temporary copy of the
-Rust sources and uses the original Lean specification and proof. It requires
-exit 1 and an untainted Receipt v3 proof failure without a resource-limit reason.
+The mutation gate changes the two-tip bit predicate and the varint digit mask
+in separate temporary copies of the Rust sources. Each runs against the original
+Lean specification and proof and must exit 1 with an untainted Receipt v3 proof
+failure without a resource-limit reason. The Reftable receipt is written next
+to the DAG receipt as `reftable-mutant.json`.

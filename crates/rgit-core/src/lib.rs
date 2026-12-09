@@ -18,6 +18,7 @@ pub use inspection::IndexEntry;
 mod status;
 pub use status::{StatusEntry, UntrackedMode};
 mod fsx;
+pub mod reftable;
 pub mod write;
 
 /// Operation errors retain the underlying Gitoxide error as their source.

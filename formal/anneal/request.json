@@ -13,6 +13,7 @@
       "src/oid.rs",
       "src/path.rs",
       "src/refname.rs",
+      "src/reftable.rs",
       "src/tree.rs",
       "src/write_plan.rs"
     ]
@@ -23,7 +24,9 @@
       "dag::reached_from_both",
       "oid::hex_byte",
       "path::fold_ascii",
-      "refname::forbidden_byte"
+      "refname::forbidden_byte",
+      "reftable::varint_continues",
+      "reftable::varint_digit"
     ]
   },
   "proof": {

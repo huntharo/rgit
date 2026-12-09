@@ -26,6 +26,13 @@ def lower (n : Nat) : Val :=
 def forbidden (n : Nat) : Val :=
   .bool (decide (n < 33) || [42, 58, 63, 91, 92, 94, 126, 127].contains n)
 
+/-- The upper half of the byte alphabet carries the continuation flag. -/
+def continuation (n : Nat) : Val := .bool (decide (128 ≤ n))
+
+/-- A continuation and a terminal byte contribute the same base-128 digit
+when they differ only in their most significant bit. -/
+def base128Digit (n : Nat) : Val := byte (n % 128)
+
 /-- The call reaches the specified return, and every terminal outcome equals it. -/
 noncomputable def returns (p : Program) (q : Query) (value : Val) : Prop :=
   let outcome := TerminalOut.returned ⟨value, q.callerMem⟩
@@ -45,7 +52,9 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
     returnsByteFunction p "rust-path-v1::path::fold_ascii" lower ∧
-    returnsByteFunction p "rust-path-v1::refname::forbidden_byte" forbidden⟩
+    returnsByteFunction p "rust-path-v1::refname::forbidden_byte" forbidden ∧
+    returnsByteFunction p "rust-path-v1::reftable::varint_continues" continuation ∧
+    returnsByteFunction p "rust-path-v1::reftable::varint_digit" base128Digit⟩
 
 end Specs
 
