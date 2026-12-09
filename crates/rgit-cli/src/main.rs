@@ -275,34 +275,7 @@ enum Command {
     /// Export a committed tree as tar or gzip-compressed tar.
     Archive(investigation::ArchiveArgs),
     /// Show staged or unstaged changes, without invoking external diff drivers.
-    Diff {
-        #[arg(long, alias = "staged")]
-        cached: bool,
-        #[arg(long, conflicts_with = "name_status")]
-        name_only: bool,
-        #[arg(long)]
-        name_status: bool,
-        #[arg(long)]
-        quiet: bool,
-        #[arg(long)]
-        exit_code: bool,
-        #[arg(short = 'z')]
-        nul: bool,
-        #[arg(long, overrides_with = "find_renames")]
-        no_renames: bool,
-        #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
-        find_renames: Option<String>,
-        #[arg(long, conflicts_with_all = ["name_only", "name_status"])]
-        stat: bool,
-        #[arg(long)]
-        no_ext_diff: bool,
-        #[arg(long)]
-        no_textconv: bool,
-        #[arg(num_args = 0..=2)]
-        revisions: Vec<OsString>,
-        #[arg(last = true)]
-        paths: Vec<OsString>,
-    },
+    Diff(Box<DiffArgs>),
     /// List index paths and optionally their object IDs, modes and stages.
     LsFiles {
         #[arg(short = 's', long)]
@@ -333,6 +306,38 @@ enum Command {
     },
     /// List reachable commits and objects.
     RevList(Box<history_cli::RevList>),
+}
+
+// Build these options in a separate frame to fit the Windows CLI stack.
+#[derive(Args)]
+#[group(skip)]
+struct DiffArgs {
+    #[arg(long, alias = "staged")]
+    cached: bool,
+    #[arg(long, conflicts_with = "name_status")]
+    name_only: bool,
+    #[arg(long)]
+    name_status: bool,
+    #[arg(long)]
+    quiet: bool,
+    #[arg(long)]
+    exit_code: bool,
+    #[arg(short = 'z')]
+    nul: bool,
+    #[arg(long, overrides_with = "find_renames")]
+    no_renames: bool,
+    #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
+    find_renames: Option<String>,
+    #[arg(long, conflicts_with_all = ["name_only", "name_status"])]
+    stat: bool,
+    #[arg(long)]
+    no_ext_diff: bool,
+    #[arg(long)]
+    no_textconv: bool,
+    #[arg(num_args = 0..=2)]
+    revisions: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
 }
 
 // Keep argument construction out of the top-level parser frame.
@@ -630,7 +635,7 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
         return Ok(code);
     }
     let repo = match cli.command {
-        Command::Diff { .. } | Command::Status { .. } | Command::ShowRef | Command::Refs { .. } => {
+        Command::Diff(_) | Command::Status { .. } | Command::ShowRef | Command::Refs { .. } => {
             Repository::discover_history(&directory)?
         }
         Command::Merge { .. }
@@ -932,20 +937,21 @@ fn run(cli: Cli, rev_list: Option<&ArgMatches>, out: &mut impl Write) -> Result<
             })?;
             porcelain_v2::write_status(out, report, version_two, nul)?;
         }
-        Command::Diff {
-            cached,
-            name_only,
-            name_status,
-            quiet,
-            exit_code,
-            nul,
-            revisions,
-            paths,
-            find_renames,
-            no_renames,
-            stat,
-            ..
-        } => {
+        Command::Diff(args) => {
+            let DiffArgs {
+                cached,
+                name_only,
+                name_status,
+                quiet,
+                exit_code,
+                nul,
+                revisions,
+                paths,
+                find_renames,
+                no_renames,
+                stat,
+                ..
+            } = *args;
             let source = match (cached, &revisions[..]) {
                 (false, []) => DiffSource::IndexToWorktree,
                 (true, []) => DiffSource::HeadToIndex,
