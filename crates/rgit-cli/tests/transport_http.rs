@@ -513,14 +513,15 @@ fn smart_https_requires_trusted_certificate_and_matching_hostname() -> Result {
     const TEST_LEAF: &[u8] = include_bytes!("transport_fixtures/test-loopback.der");
     // Public fixture key for the loopback-only test service.
     const TEST_KEY: &[u8] = include_bytes!("transport_fixtures/test-loopback.pkcs8");
-    let config =
-        rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(TEST_LEAF)],
-                PrivatePkcs8KeyDer::from(TEST_KEY).into(),
-            )?;
+    #[expect(deprecated, reason = "the fixture uses the client's ring provider")]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(TEST_LEAF)],
+            PrivatePkcs8KeyDer::from(TEST_KEY).into(),
+        )?;
     let config = Arc::new(config);
     for hash in ["sha1", "sha256"] {
         let source = fixture(hash)?;

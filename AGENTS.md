@@ -18,6 +18,15 @@ Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo 
 - Enforce the granted count `N` directly in the command environment: `RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N cargo ...` (or `4` if checkout tools are unavailable). Leave `codegen-units` and `RUSTFLAGS` untouched so Cargo fingerprints stay warm.
 - Reuse existing warm worktrees (via `move_thread_workspace`) instead of creating fresh worktrees that recompile all 149 packages from scratch. Squash-merge warm-worktree PRs **without `--delete-branch`** to preserve their `target/` cache, and prune stale `target/` bloat when idle between waves.
 
+## Dependency changes
+
+- Preserve Rust 1.88.0 support and use the locked workspace graph in checks.
+- Use cargo-deny 0.20.2 and cargo-about 0.9.2, matching CI. After updating
+  dependencies, run `cargo deny --locked check` and regenerate the release
+  notice with `cargo about generate --locked --fail licenses/about.hbs > THIRD_PARTY_LICENSES`.
+  Commit the notice with the lockfile changes. Keep `deny.toml` and `about.toml`
+  aligned on the target list and approved licenses.
+
 ## Clean-room development and verification
 
 - Never read C Git source files (GPL-2.0). Use public Git specifications and black-box C Git on independent test fixtures. Access `~/github/git` only through `git ls-files`, `git log --numstat`, `git rev-parse` and `loccount` for LOC and history metadata. Never copy or translate C Git code. Gitoxide (MIT OR Apache-2.0) metadata and concepts may inform a design. Never copy or translate Gitoxide code.
