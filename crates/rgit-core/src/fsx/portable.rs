@@ -247,7 +247,11 @@ impl Dir {
     }
 
     pub(crate) fn rename_noreplace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
-        crate::write::rename_noreplace(&join(&self.path, from)?, &join(&self.path, to)?)
+        self.rename_to(from, self, to)
+    }
+
+    pub(crate) fn rename_to(&self, from: &[u8], target: &Self, to: &[u8]) -> Result<(), Error> {
+        crate::write::rename_noreplace(&join(&self.path, from)?, &join(&target.path, to)?)
     }
 
     pub(crate) fn rename_replace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {

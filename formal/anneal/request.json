@@ -17,6 +17,7 @@
       "src/pktline.rs",
       "src/refname.rs",
       "src/reftable.rs",
+      "src/sshsig.rs",
       "src/transport.rs",
       "src/tree.rs",
       "src/write_plan.rs"
@@ -35,6 +36,8 @@
       "refname::forbidden_byte",
       "reftable::varint_continues",
       "reftable::varint_digit",
+      "sshsig::version_byte",
+      "sshsig::padding_bits",
       "transport::url_byte_allowed"
     ]
   },

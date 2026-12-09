@@ -266,7 +266,16 @@ impl<'a> LockFile<'a> {
 
     /// Rename an already synced lock and sync its parent. Keep the
     /// reachability and ownership rechecks adjacent to the publication.
-    pub(crate) fn publish_synced(mut self) -> Result<(), Error> {
+    pub(crate) fn publish_synced(self) -> Result<(), Error> {
+        self.publish(true)
+    }
+
+    pub(crate) fn commit_new(self) -> Result<(), Error> {
+        self.sync_content()?;
+        self.publish(false)
+    }
+
+    fn publish(mut self, replace: bool) -> Result<(), Error> {
         super::failpoint("lock.before-rename")?;
         // Check identity while our descriptor is still open, so the inode
         // cannot have been freed and reused by a replacement lock.
@@ -293,7 +302,11 @@ impl<'a> LockFile<'a> {
             } => {
                 let target_display = display(root, target_rel);
                 #[cfg(not(windows))]
-                dir.get().rename_replace(_lock, target)?;
+                if replace {
+                    dir.get().rename_replace(_lock, target)?;
+                } else {
+                    dir.get().rename_noreplace(_lock, target)?;
+                }
                 #[cfg(windows)]
                 dir.get().rename_lock(
                     self.file
@@ -301,6 +314,7 @@ impl<'a> LockFile<'a> {
                         .ok_or(Error::Injected("lock reused"))?
                         .native()?,
                     target,
+                    replace,
                 )?;
                 self.released = true;
                 #[cfg(test)]
@@ -338,7 +352,11 @@ impl<'a> LockFile<'a> {
                 // rename. Unix keeps the descriptor open across the rename.
                 #[cfg(windows)]
                 drop(self.file.take());
-                std::fs::rename(lock_path, target)?;
+                if replace {
+                    std::fs::rename(lock_path, target)?;
+                } else {
+                    super::rename_noreplace(lock_path, target)?;
+                }
                 self.released = true;
                 drop(self.file.take());
                 // The path form keeps its pre-hardening errors except for

@@ -73,7 +73,7 @@ pub use reset::ResetMode;
 pub use stash::SavedStash;
 pub use switch::SwitchTarget;
 pub use update_ref::{RefAction, RefEdit};
-pub use worktree::{Worktree, WorktreeTarget};
+pub use worktree::{PrunedWorktree, Worktree, WorktreeTarget};
 
 pub(crate) use failpoint::hit as failpoint;
 pub(crate) use index::{MetadataSnapshot, read_info_metadata};

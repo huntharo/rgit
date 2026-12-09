@@ -80,7 +80,7 @@ impl FilterArgs {
     }
 }
 
-fn history_date(value: &str) -> Result<i64> {
+pub(crate) fn history_date(value: &str) -> Result<i64> {
     let value = value.trim();
     if let Ok(seconds) = value.strip_prefix('@').unwrap_or(value).parse() {
         return Ok(seconds);

@@ -175,6 +175,7 @@ pub mod ref_validation;
 pub mod reflog;
 pub mod rev_list;
 pub mod shortlog;
+pub mod signing;
 pub use inspection::IndexEntry;
 mod rename;
 pub use rename::Rename;

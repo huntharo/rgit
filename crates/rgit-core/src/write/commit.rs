@@ -244,6 +244,8 @@ impl ReftableCommit {
     }
 }
 
+use crate::signing::{Signer, Signing};
+
 impl Repository {
     /// Write the current index as tree objects; refuses unmerged entries.
     ///
@@ -295,7 +297,16 @@ impl Repository {
     /// branch), publishing via compare-and-swap against the HEAD target read
     /// before writing objects.
     pub fn commit(&self, request: &CommitRequest) -> Result<CommitOutcome, Error> {
-        if let Some(outcome) = self.commit_integration_merge(request)? {
+        self.commit_with_signing(request, Signing::Config)
+    }
+
+    pub fn commit_with_signing(
+        &self,
+        request: &CommitRequest,
+        signing: Signing<'_>,
+    ) -> Result<CommitOutcome, Error> {
+        let signer = self.commit_signer(signing)?;
+        if let Some(outcome) = self.commit_integration_merge(request, signer.as_ref())? {
             return Ok(outcome);
         }
         self.commit_index(
@@ -304,6 +315,7 @@ impl Repository {
             &request.committer,
             request.allow_empty,
             false,
+            signer.as_ref(),
         )
         .map(|(outcome, _)| outcome)
     }
@@ -336,13 +348,29 @@ impl Repository {
     }
 
     pub fn amend(&self, request: &AmendRequest) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        self.amend_with_signing(request, Signing::Config)
+    }
+
+    pub fn amend_with_signing(
+        &self,
+        request: &AmendRequest,
+        signing: Signing<'_>,
+    ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        let signer = self.commit_signer(signing)?;
         self.commit_index(
             request.message.as_deref(),
             request.author.as_ref(),
             &request.committer,
             true,
             true,
+            signer.as_ref(),
         )
+    }
+
+    fn commit_signer(&self, signing: Signing<'_>) -> Result<Option<Signer>, Error> {
+        let enabled = matches!(signing, Signing::Config)
+            && self.config_bool("commit.gpgSign")?.unwrap_or(false);
+        Signer::new(&self.inner, signing, enabled)
     }
 
     fn commit_index(
@@ -352,6 +380,7 @@ impl Repository {
         committer: &Signature,
         allow_empty: bool,
         amend: bool,
+        signer: Option<&Signer>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         if self.is_bare() {
             return Err(Error::UnsupportedCapability("commit in a bare repository"));
@@ -368,7 +397,7 @@ impl Repository {
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
         self.refuse_in_progress(&anchors.git)?;
-        self.refuse_unsupported_commit_config()?;
+        self.refuse_unsupported_commit_encoding()?;
 
         let hash = self.object_hash();
         let reftable = self
@@ -460,6 +489,9 @@ impl Repository {
         data.extend_from_slice(&format_signature(committer));
         data.extend_from_slice(b"\n\n");
         data.extend_from_slice(message);
+        if let Some(signer) = signer {
+            signer.sign_commit(hash, &mut data)?;
+        }
         let id = super::object::hash_object(hash, ObjectKind::Commit, &data)?;
         let mut objects: Vec<_> = plan
             .objects
@@ -560,6 +592,10 @@ impl Repository {
                 "commit signing (commit.gpgSign)",
             ));
         }
+        self.refuse_unsupported_commit_encoding()
+    }
+
+    pub(super) fn refuse_unsupported_commit_encoding(&self) -> Result<(), Error> {
         if let Some(encoding) = self.config_value("i18n.commitEncoding")
             && !(encoding.eq_ignore_ascii_case(b"utf-8") || encoding.eq_ignore_ascii_case(b"utf8"))
         {

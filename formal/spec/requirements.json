@@ -1070,7 +1070,62 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::read_tree_preserves_file_directory_stages_and_write_tree_checks_objects"
-
+    },
+    "REQ-OBJ-375": {
+      "statement": "A trusted SSH signer must match Git and be valid at the signed object timestamp.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.SigningWorktree.accepted_signature_needs_git_and_valid_key"
+    },
+    "REQ-OBJ-376": {
+      "statement": "Only the low byte one is accepted in a zero-extended SSHSIG version field.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/sshsig.rs::version_byte",
+      "notes": "Requires the clean selected-unit receipt and proof-rejected mutation in the Anneal workflow."
+    },
+    "REQ-OBJ-377": {
+      "statement": "The two unused low bits must be zero before a single base64 padding character.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/sshsig.rs::padding_bits",
+      "notes": "Requires the clean selected-unit receipt and proof-rejected mutation in the Anneal workflow."
+    },
+    "REQ-WRITE-375": {
+      "statement": "Pruning preserves locked, present and unexpired worktrees.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.SigningWorktree.prune_preserves_locked_present_and_recent"
+    },
+    "REQ-WRITE-376": {
+      "statement": "A move publishes the reverse registration after the directory rename, with a repairable cut.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.SigningWorktree.move_reverse_link_follows_directory"
+    },
+    "REQ-OBJ-378": {
+      "statement": "C Git and rgit verify each other's signed commits and tags in both object and reference formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::ssh_signing_round_trips_with_git_across_object_and_reference_formats"
+    },
+    "REQ-WRITE-377": {
+      "statement": "C Git and rgit observe the same registrations after lock, unlock, move, repair and prune.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::worktree_lifecycle_matches_independent_git"
+    },
+    "REQ-WRITE-378": {
+      "statement": "Signed object and worktree status after a publication error agree with independent repository observations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::signed_objects_and_worktrees_recover_at_publication_cuts"
+    },
+    "REQ-APFS-375": {
+      "statement": "Live and finally unmapped APFS writes survive signing and linked worktree relocation in both object and ref formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::native_apfs_live_and_final_unmap_signed_objects_and_worktree_lifecycle"
     }
   }
 }

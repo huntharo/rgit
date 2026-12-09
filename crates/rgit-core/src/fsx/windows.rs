@@ -260,6 +260,10 @@ impl Dir {
     }
 
     pub(crate) fn rename_noreplace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        self.rename_to(from, self, to)
+    }
+
+    pub(crate) fn rename_to(&self, from: &[u8], target: &Self, to: &[u8]) -> Result<(), Error> {
         let from = self.parent(from)?;
         let source = from.dir().open_rename_source(&from.leaf)?;
         if !matches!(kind(source.file())?, Kind::Dir | Kind::File { .. }) {
@@ -267,7 +271,7 @@ impl Dir {
                 "rename of a Windows reparse point",
             ));
         }
-        self.rename(&source, to, false)
+        target.rename(&source, to, false)
     }
 
     pub(crate) fn rename_replace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
@@ -277,8 +281,13 @@ impl Dir {
         self.rename(&source, to, true)
     }
 
-    pub(crate) fn rename_lock(&self, file: &RenameSource, to: &[u8]) -> Result<(), Error> {
-        self.rename(file, to, true)
+    pub(crate) fn rename_lock(
+        &self,
+        file: &RenameSource,
+        to: &[u8],
+        replace: bool,
+    ) -> Result<(), Error> {
+        self.rename(file, to, replace)
     }
 
     fn rename(&self, file: &RenameSource, to: &[u8], replace: bool) -> Result<(), Error> {

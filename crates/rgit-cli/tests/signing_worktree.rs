@@ -1,0 +1,718 @@
+//! Independent C Git and OpenSSH oracles for signed objects and registrations.
+
+#[allow(dead_code)]
+mod lifecycle_support;
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+use lifecycle_support::proc::{Result, describe, identity, isolate, run_within};
+
+const TIME: i64 = 1_700_000_000;
+const HASHES: [&str; 2] = ["sha1", "sha256"];
+const BACKENDS: [&str; 2] = ["files", "reftable"];
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new(hash: &str, backend: &str) -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let root = home.join("repo");
+        fs::create_dir(&root)?;
+        let fixture = Self {
+            _temp: temp,
+            home,
+            root,
+        };
+        fixture.git(&[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--object-format",
+            hash,
+            "--ref-format",
+            backend,
+        ])?;
+        fs::write(fixture.root.join("tracked"), b"tracked bytes\n")?;
+        fixture.git(&["add", "tracked"])?;
+        fixture.git(&["commit", "-qm", "baseline"])?;
+        Ok(fixture)
+    }
+
+    fn command(&self, program: &str, root: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.current_dir(root);
+        isolate(&mut command, &self.home);
+        identity(&mut command, TIME);
+        command.env("TZ", "UTC");
+        command
+    }
+
+    fn git(&self, args: &[&str]) -> Result<Output> {
+        self.run("git", &self.root, args, Some(0))
+    }
+
+    fn rgit(&self, args: &[&str], status: i32) -> Result<Output> {
+        self.run(env!("CARGO_BIN_EXE_rgit"), &self.root, args, Some(status))
+    }
+
+    fn run(
+        &self,
+        program: &str,
+        root: &Path,
+        args: &[&str],
+        status: Option<i32>,
+    ) -> Result<Output> {
+        let output = run_within(
+            self.command(program, root).args(args),
+            lifecycle_support::proc::DEADLINE,
+        )?;
+        assert_eq!(
+            output.status.code(),
+            status,
+            "{program} {args:?}: {}",
+            describe(&output)
+        );
+        Ok(output)
+    }
+
+    fn input(&self, program: &str, args: &[&str], bytes: &[u8]) -> Result<Output> {
+        let mut child = self
+            .command(program, &self.root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().ok_or("child stdin")?.write_all(bytes)?;
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{program} {args:?}: {}",
+            describe(&output)
+        );
+        Ok(output)
+    }
+
+    fn hash_object(&self, kind: &str, bytes: &[u8]) -> Result<String> {
+        let output = self.input("git", &["hash-object", "-w", "--stdin", "-t", kind], bytes)?;
+        Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+    }
+
+    fn ssh(&self, algorithm: &str, extra: &[&str]) -> Result {
+        self.run(
+            "ssh-keygen",
+            &self.root,
+            &[
+                &["-q", "-t", algorithm, "-N", "", "-f", "signing-key"][..],
+                extra,
+            ]
+            .concat(),
+            Some(0),
+        )?;
+        self.git(&["config", "gpg.format", "ssh"])?;
+        self.git(&["config", "user.signingKey", "signing-key"])?;
+        self.git(&["config", "gpg.ssh.allowedSignersFile", "allowed-signers"])?;
+        self.allowed(r#"namespaces="git",valid-after="20230101Z",valid-before="20240101Z""#)
+    }
+
+    fn allowed(&self, options: &str) -> Result {
+        let key = fs::read(self.root.join("signing-key.pub"))?;
+        let line = [
+            b"fixture@example.invalid,other@example.invalid ".as_slice(),
+            options.as_bytes(),
+            b" ",
+            &key,
+        ]
+        .concat();
+        fs::write(self.root.join("allowed-signers"), line)?;
+        Ok(())
+    }
+}
+
+fn working_ssh_keygen() -> bool {
+    Command::new("ssh-keygen").arg("-?").output().is_ok()
+}
+
+fn verified(output: &Output) -> Result {
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Good \"git\" signature for fixture@example.invalid"),
+        "{}",
+        describe(output)
+    );
+    Ok(())
+}
+
+#[test]
+fn ssh_signing_round_trips_with_git_across_object_and_reference_formats() -> Result {
+    if !working_ssh_keygen() {
+        eprintln!("SKIP: ssh-keygen is unavailable");
+        return Ok(());
+    }
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let f = Fixture::new(hash, backend)?;
+            f.ssh("ed25519", &[])?;
+            f.rgit(
+                &[
+                    "commit",
+                    "-Ssigning-key",
+                    "--allow-empty",
+                    "-m",
+                    "rgit signed",
+                ],
+                0,
+            )?;
+            f.rgit(&["tag", "-s", "-m", "rgit signed", "rgit-signed"], 0)?;
+            verified(&f.git(&["verify-commit", "HEAD"])?)?;
+            verified(&f.git(&["verify-tag", "rgit-signed"])?)?;
+            let git_copy = f.input(
+                "git",
+                &["commit-tree", "-S", "HEAD^{tree}", "-p", "HEAD^"],
+                b"rgit signed\n",
+            )?;
+            assert_eq!(git_copy.stdout, f.git(&["rev-parse", "HEAD"])?.stdout);
+            let rgit_commit = f.git(&["cat-file", "commit", "HEAD"])?.stdout;
+            let header = if hash == "sha256" {
+                b"gpgsig-sha256 ".as_slice()
+            } else {
+                b"gpgsig "
+            };
+            assert!(
+                rgit_commit
+                    .split(|&byte| byte == b'\n')
+                    .any(|line| line.starts_with(header))
+            );
+            f.git(&["fsck", "--strict"])?;
+
+            f.git(&["commit", "-q", "-S", "--allow-empty", "-m", "git signed"])?;
+            f.git(&["tag", "-s", "-m", "git signed", "git-signed"])?;
+            let verbose = f.rgit(&["verify-commit", "--raw", "-v", "HEAD", "HEAD^"], 0)?;
+            verified(&verbose)?;
+            assert_eq!(
+                verbose.stdout,
+                f.git(&["verify-commit", "--raw", "-v", "HEAD", "HEAD^"])?
+                    .stdout
+            );
+            let verbose = f.rgit(&["verify-tag", "-v", "git-signed", "rgit-signed"], 0)?;
+            verified(&verbose)?;
+            assert_eq!(
+                verbose.stdout,
+                f.git(&["verify-tag", "-v", "git-signed", "rgit-signed"])?
+                    .stdout
+            );
+            for args in [
+                &["log", "-n", "1", "--show-signature"][..],
+                &["show", "-s", "--show-signature", "git-signed"],
+            ] {
+                let shown = f.rgit(args, 0)?;
+                assert!(String::from_utf8_lossy(&shown.stdout).contains("Good \"git\" signature"));
+            }
+
+            for (kind, revision, marker) in [
+                ("commit", "HEAD", b"git signed\n".as_slice()),
+                ("tag", "git-signed", b"git signed\n".as_slice()),
+            ] {
+                let original = f.git(&["cat-file", kind, revision])?.stdout;
+                let command = if kind == "commit" {
+                    "verify-commit"
+                } else {
+                    "verify-tag"
+                };
+                let mut tampered = original.clone();
+                let position = original
+                    .windows(marker.len())
+                    .position(|window| window == marker)
+                    .ok_or("missing signed message")?;
+                tampered[position] = b'G';
+                let oid = f.hash_object(kind, &tampered)?;
+                f.rgit(&[command, &oid], 1)?;
+
+                let payload = f.git(&[command, "-v", revision])?.stdout;
+                let wrong = f
+                    .input(
+                        "ssh-keygen",
+                        &["-Y", "sign", "-f", "signing-key", "-n", "file"],
+                        &payload,
+                    )?
+                    .stdout;
+                let wrong_object = if kind == "tag" {
+                    [payload.as_slice(), &wrong].concat()
+                } else {
+                    replace_commit_signature(&original, header, &wrong)?
+                };
+                let oid = f.hash_object(kind, &wrong_object)?;
+                let wrong = f.rgit(&[command, &oid], 1)?;
+                assert!(String::from_utf8_lossy(&wrong.stderr).contains("Namespace"));
+            }
+
+            for options in [
+                "namespaces=\"file\"",
+                "namespaces=\"*,!git\"",
+                "valid-before=\"20230101Z\"",
+                "valid-after=\"20240101Z\"",
+                "cert-authority",
+            ] {
+                f.allowed(options)?;
+                f.rgit(&["verify-commit", "HEAD"], 1)?;
+                f.rgit(&["verify-tag", "git-signed"], 1)?;
+            }
+            fs::write(f.root.join("allowed-signers"), b"# empty trust list\n")?;
+            f.rgit(&["verify-commit", "HEAD"], 1)?;
+            f.rgit(&["verify-tag", "git-signed"], 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_commit_signature(commit: &[u8], header: &[u8], armor: &[u8]) -> Result<Vec<u8>> {
+    let mut result = Vec::new();
+    let mut replaced = false;
+    let mut previous_signature = false;
+    for line in commit.split_inclusive(|&byte| byte == b'\n') {
+        if line.starts_with(header) {
+            replaced = true;
+            previous_signature = true;
+            result.extend_from_slice(header);
+            for (index, line) in armor.split_inclusive(|&byte| byte == b'\n').enumerate() {
+                if index > 0 {
+                    result.push(b' ');
+                }
+                result.extend_from_slice(line);
+            }
+        } else if !previous_signature || !line.starts_with(b" ") {
+            previous_signature = false;
+            result.extend_from_slice(line);
+        }
+    }
+    assert!(replaced);
+    Ok(result)
+}
+
+#[test]
+fn ssh_signing_config_overrides_and_supported_key_algorithms() -> Result {
+    if !working_ssh_keygen() {
+        eprintln!("SKIP: ssh-keygen is unavailable");
+        return Ok(());
+    }
+    for (algorithm, extra) in [("ecdsa", &["-b", "256"][..]), ("rsa", &["-b", "2048"][..])] {
+        let f = Fixture::new("sha1", "files")?;
+        f.ssh(algorithm, extra)?;
+        f.git(&["config", "commit.gpgSign", "true"])?;
+        f.git(&["config", "tag.gpgSign", "true"])?;
+        f.rgit(&["commit", "--allow-empty", "-m", "default signature"], 0)?;
+        verified(&f.git(&["verify-commit", "HEAD"])?)?;
+        f.rgit(&["tag", "-m", "default signature", "signed"], 0)?;
+        verified(&f.git(&["verify-tag", "signed"])?)?;
+        f.git(&["tag", "-s", "-m", "git signature", "git-signed"])?;
+        verified(&f.rgit(&["verify-tag", "git-signed"], 0)?)?;
+        f.rgit(&["commit", "--amend", "--no-edit", "-S"], 0)?;
+        verified(&f.git(&["verify-commit", "HEAD"])?)?;
+        let head = f.git(&["rev-parse", "HEAD"])?.stdout;
+        let object_count = f.git(&["count-objects", "-v"])?.stdout;
+        f.run(
+            "ssh-keygen",
+            &f.root,
+            &[
+                "-q",
+                "-t",
+                "ed25519",
+                "-a",
+                "1",
+                "-N",
+                "fixture-password",
+                "-f",
+                "encrypted-key",
+            ],
+            Some(0),
+        )?;
+        for (key, format) in [
+            ("key::ssh-ed25519 public", "ssh"),
+            ("missing-key", "ssh"),
+            ("encrypted-key", "ssh"),
+            ("signing-key", "openpgp"),
+        ] {
+            f.git(&["config", "user.signingKey", key])?;
+            f.git(&["config", "gpg.format", format])?;
+            f.rgit(&["commit", "--allow-empty", "-m", "refused"], 128)?;
+            assert_eq!(f.git(&["rev-parse", "HEAD"])?.stdout, head);
+            f.rgit(&["tag", "-s", "-m", "refused", "refused"], 128)?;
+            assert!(f.git(&["tag", "--list", "refused"])?.stdout.is_empty());
+            assert_eq!(f.git(&["count-objects", "-v"])?.stdout, object_count);
+        }
+        f.rgit(
+            &["commit", "--no-gpg-sign", "--allow-empty", "-m", "unsigned"],
+            0,
+        )?;
+        f.rgit(&["tag", "--no-sign", "-m", "unsigned", "unsigned"], 0)?;
+        f.rgit(&["verify-commit", "HEAD"], 1)?;
+        f.rgit(&["verify-tag", "unsigned"], 1)?;
+    }
+    Ok(())
+}
+
+fn shown(f: &Fixture) -> Result {
+    let args = ["worktree", "list", "--porcelain", "-z"];
+    let expected = f.git(&args)?.stdout;
+    let actual = f.rgit(&args, 0)?.stdout;
+    assert_eq!(
+        String::from_utf8_lossy(&expected),
+        String::from_utf8_lossy(&actual)
+    );
+    Ok(())
+}
+
+fn text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| "expected UTF-8 fixture path".into())
+}
+
+#[test]
+fn worktree_lifecycle_matches_independent_git() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let mut f = Fixture::new(hash, backend)?;
+            let linked = f.home.join("linked");
+            let stale = f.home.join("stale");
+            let parked = f.home.join("parked");
+            for path in [&linked, &stale, &parked] {
+                f.git(&["worktree", "add", "-q", "--detach", text(path)?])?;
+            }
+            f.rgit(
+                &[
+                    "worktree",
+                    "lock",
+                    "--reason",
+                    "offline backup",
+                    text(&linked)?,
+                ],
+                0,
+            )?;
+            assert_eq!(
+                fs::read(f.root.join(".git/worktrees/linked/locked"))?,
+                b"offline backup\n"
+            );
+            f.rgit(&["worktree", "lock", text(&linked)?], 128)?;
+            shown(&f)?;
+            let parent = f.home.join("parent");
+            fs::create_dir(&parent)?;
+            let renamed = parent.join("linked");
+            f.rgit(
+                &["worktree", "move", "-f", text(&linked)?, text(&parent)?],
+                128,
+            )?;
+            f.rgit(
+                &[
+                    "worktree",
+                    "move",
+                    "-f",
+                    "-f",
+                    text(&linked)?,
+                    text(&parent)?,
+                ],
+                0,
+            )?;
+            assert_eq!(fs::read(renamed.join("tracked"))?, b"tracked bytes\n");
+            shown(&f)?;
+            f.git(&["worktree", "unlock", text(&renamed)?])?;
+            f.git(&["worktree", "lock", text(&renamed)?])?;
+            f.rgit(&["worktree", "unlock", "linked"], 0)?;
+            f.rgit(&["worktree", "unlock", text(&renamed)?], 128)?;
+            f.rgit(&["worktree", "lock", text(&f.root)?], 128)?;
+
+            let manual = f.home.join("manual");
+            fs::rename(&renamed, &manual)?;
+            f.rgit(&["worktree", "repair", text(&manual)?], 0)?;
+            shown(&f)?;
+            let admin = f.root.join(".git/worktrees");
+            f.git(&["worktree", "lock", text(&parked)?])?;
+            fs::remove_dir_all(&parked)?;
+            fs::remove_dir_all(&stale)?;
+            assert!(
+                f.rgit(&["worktree", "prune", "-nv", "--expire=1.day.ago"], 0)?
+                    .stdout
+                    .is_empty()
+            );
+            let dry = f.rgit(&["worktree", "prune", "-nv", "--expire=now"], 0)?;
+            let oracle = f.git(&["worktree", "prune", "-nv", "--expire=now"])?;
+            assert_eq!(
+                [dry.stdout, dry.stderr].concat(),
+                [oracle.stdout, oracle.stderr].concat()
+            );
+            assert!(admin.join("stale").is_dir());
+            f.rgit(&["worktree", "prune", "--expire=now"], 0)?;
+            assert!(!admin.join("stale").exists());
+            assert!(admin.join("parked/locked").is_file());
+            assert!(manual.join(".git").is_file());
+
+            let moved_main = f.home.join("moved-main");
+            fs::rename(&f.root, &moved_main)?;
+            f.root = moved_main;
+            f.rgit(&["worktree", "repair"], 0)?;
+            shown(&f)?;
+            f.run("git", &manual, &["fsck", "--strict"], Some(0))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn signed_objects_and_worktrees_recover_at_publication_cuts() -> Result {
+    if !working_ssh_keygen() {
+        eprintln!("SKIP: ssh-keygen is unavailable");
+        return Ok(());
+    }
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let f = Fixture::new(hash, backend)?;
+            f.ssh("ed25519", &[])?;
+            let head = f.git(&["rev-parse", "HEAD"])?.stdout;
+            let run = |cut: &str, args: &[&str]| -> Result {
+                let mut command = f.command(env!("CARGO_BIN_EXE_rgit"), &f.root);
+                command
+                    .env("RGIT_FAILPOINT", format!("{cut}:error"))
+                    .args(args);
+                let result = run_within(&mut command, lifecycle_support::proc::DEADLINE)?;
+                assert_eq!(
+                    result.status.code(),
+                    Some(128),
+                    "{cut}: {}",
+                    describe(&result)
+                );
+                assert!(
+                    String::from_utf8_lossy(&result.stderr).contains(cut),
+                    "{}",
+                    describe(&result)
+                );
+                Ok(())
+            };
+            run(
+                "commit.objects-written",
+                &["commit", "-S", "--allow-empty", "-m", "interrupted"],
+            )?;
+            assert_eq!(f.git(&["rev-parse", "HEAD"])?.stdout, head);
+            run(
+                "tag.before-publish",
+                &["tag", "-s", "-m", "interrupted", "interrupted"],
+            )?;
+            assert!(f.git(&["tag", "--list"])?.stdout.is_empty());
+            let linked = f.home.join("linked");
+            let moved = f.home.join("moved");
+            f.git(&["worktree", "add", "-q", "--detach", text(&linked)?])?;
+            let admin = f.root.join(".git/worktrees/linked");
+            let marker = admin.join("locked");
+            run(
+                "worktree.before-lock",
+                &["worktree", "lock", text(&linked)?],
+            )?;
+            assert!(!marker.exists());
+            f.rgit(&["worktree", "lock", text(&linked)?], 0)?;
+            run(
+                "worktree.before-unlock",
+                &["worktree", "unlock", text(&linked)?],
+            )?;
+            assert!(marker.exists());
+            run(
+                "worktree.after-unlock",
+                &["worktree", "unlock", text(&linked)?],
+            )?;
+            assert!(!marker.exists());
+            run(
+                "worktree.before-move",
+                &["worktree", "move", text(&linked)?, text(&moved)?],
+            )?;
+            assert!(linked.is_dir());
+            assert!(!moved.exists());
+            run(
+                "worktree.after-move",
+                &["worktree", "move", text(&linked)?, text(&moved)?],
+            )?;
+            assert!(!linked.exists());
+            assert!(moved.join(".git").is_file());
+            run(
+                "worktree.before-repair",
+                &["worktree", "repair", text(&moved)?],
+            )?;
+            f.rgit(&["worktree", "repair", text(&moved)?], 0)?;
+            shown(&f)?;
+            fs::remove_dir_all(&moved)?;
+            run("worktree.before-prune", &["worktree", "prune"])?;
+            assert!(admin.is_dir());
+            let foreign = admin.join("foreign.lock");
+            fs::write(&foreign, b"foreign lock")?;
+            f.rgit(&["worktree", "prune"], 128)?;
+            assert_eq!(fs::read(&foreign)?, b"foreign lock");
+            fs::remove_file(&foreign)?;
+            run("worktree.after-prune", &["worktree", "prune"])?;
+            assert!(!admin.exists());
+            f.rgit(&["worktree", "prune"], 0)?;
+            f.git(&["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_mapped(
+    f: &Fixture,
+    path: &Path,
+    phase: &str,
+    commands: &[&[&str]],
+) -> Result<Option<String>> {
+    let helper =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lifecycle_support/apfs_write_gate.py");
+    let mut mapper = f.command("python3", &f.root);
+    mapper.args(["-I", text(&helper)?, text(path)?, phase]);
+    for command in commands {
+        mapper.arg("::command::").args(*command);
+    }
+    let output = run_within(&mut mapper, std::time::Duration::from_secs(120))?;
+    assert!(output.status.success(), "{}", describe(&output));
+    let records = String::from_utf8(output.stdout)?;
+    if records.starts_with("STATUS SKIP") {
+        eprintln!("{}", records.trim());
+        return Ok(None);
+    }
+    assert!(records.starts_with("STATUS PASS APFS"), "{records}");
+    let results: Vec<_> = records
+        .lines()
+        .filter(|line| line.starts_with("RESULT "))
+        .collect();
+    assert_eq!(results.len(), commands.len(), "{records}");
+    assert!(
+        results.iter().all(|result| result.starts_with("RESULT 0 ")),
+        "{records}"
+    );
+    Ok(Some(
+        records
+            .lines()
+            .nth(1)
+            .ok_or("missing mapping stat evidence")?
+            .to_owned(),
+    ))
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn native_apfs_live_and_final_unmap_signed_objects_and_worktree_lifecycle() -> Result {
+    use std::time::{Duration, SystemTime};
+
+    if !working_ssh_keygen() {
+        eprintln!("SKIP: ssh-keygen is unavailable");
+        return Ok(());
+    }
+    let binary = env!("CARGO_BIN_EXE_rgit");
+    let backdate = |path: &Path| -> Result {
+        fs::File::options()
+            .write(true)
+            .open(path.join("mapped"))?
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+        Ok(())
+    };
+    for phase in ["live", "final-unmap"] {
+        for hash in HASHES {
+            for backend in BACKENDS {
+                let f = Fixture::new(hash, backend)?;
+                f.ssh("ed25519", &[])?;
+                fs::write(f.root.join("mapped"), vec![b'A'; 8192])?;
+                backdate(&f.root)?;
+                f.git(&["add", "mapped"])?;
+                f.git(&["commit", "-qm", "mapping baseline"])?;
+                let main = text(&f.root)?;
+                let sign: &[&[&str]] = &[
+                    &[binary, "-C", main, "add", "mapped"],
+                    &[binary, "-C", main, "commit", "-S", "-m", "mapped signature"],
+                    &[
+                        binary,
+                        "-C",
+                        main,
+                        "tag",
+                        "-s",
+                        "-m",
+                        "mapped signature",
+                        "mapped",
+                    ],
+                ];
+                let Some(sign_stat) = run_mapped(&f, &f.root, phase, sign)? else {
+                    return Ok(());
+                };
+                verified(&f.git(&["verify-commit", "HEAD"])?)?;
+                verified(&f.git(&["verify-tag", "mapped"])?)?;
+                assert_eq!(
+                    f.git(&["show", "HEAD:mapped"])?.stdout,
+                    vec![b'A' ^ 1; 8192]
+                );
+
+                let linked = f.home.join("linked");
+                let moved = f.home.join("moved");
+                let repaired = f.home.join("repaired");
+                let stale = f.home.join("stale");
+                for path in [&linked, &stale] {
+                    f.git(&["worktree", "add", "-q", "--detach", text(path)?, "HEAD^"])?;
+                }
+                fs::remove_dir_all(stale)?;
+                backdate(&linked)?;
+                let (linked_path, moved_path, repaired_path) =
+                    (text(&linked)?, text(&moved)?, text(&repaired)?);
+                let lifecycle: &[&[&str]] = &[
+                    &[
+                        binary,
+                        "-C",
+                        main,
+                        "worktree",
+                        "lock",
+                        "--reason",
+                        "APFS",
+                        linked_path,
+                    ],
+                    &[binary, "-C", main, "worktree", "unlock", linked_path],
+                    &[
+                        binary,
+                        "-C",
+                        main,
+                        "worktree",
+                        "move",
+                        linked_path,
+                        moved_path,
+                    ],
+                    &[
+                        "python3",
+                        "-c",
+                        "import os,sys; os.rename(*sys.argv[1:])",
+                        moved_path,
+                        repaired_path,
+                    ],
+                    &[binary, "-C", main, "worktree", "repair", repaired_path],
+                    &[binary, "-C", main, "worktree", "prune", "--expire=now"],
+                ];
+                let link_stat =
+                    run_mapped(&f, &linked, phase, lifecycle)?.ok_or("linked fixture left APFS")?;
+                assert_eq!(fs::read(repaired.join("mapped"))?, vec![b'A' ^ 1; 8192]);
+                assert_eq!(
+                    f.run("git", &repaired, &["show", "HEAD:mapped"], Some(0))?
+                        .stdout,
+                    vec![b'A'; 8192]
+                );
+                assert!(!f.root.join(".git/worktrees/stale").exists());
+                assert!(!f.root.join(".git/worktrees/linked/locked").exists());
+                shown(&f)?;
+                f.git(&["fsck", "--strict"])?;
+                eprintln!("APFS {phase} {hash} {backend} signed object: {sign_stat}");
+                eprintln!("APFS {phase} {hash} {backend} linked worktree: {link_stat}");
+            }
+        }
+    }
+    Ok(())
+}

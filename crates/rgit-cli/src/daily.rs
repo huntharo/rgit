@@ -4,6 +4,7 @@ use clap::{ArgGroup, Args, Subcommand};
 use rgit_core::{
     Repository,
     log_show::{Decorate, HistoryDiff, HistoryOptions},
+    signing::{Signing, Verifier},
     write::LocalRepository,
 };
 
@@ -35,6 +36,8 @@ pub(crate) enum DailyCommand {
 
 #[derive(Args)]
 pub struct Log {
+    #[arg(long)]
+    show_signature: bool,
     #[command(flatten)]
     walk: WalkArgs,
     #[command(flatten)]
@@ -70,6 +73,8 @@ pub struct Log {
 
 #[derive(Args)]
 pub struct Show {
+    #[arg(long)]
+    show_signature: bool,
     #[arg(long, conflicts_with = "format")]
     oneline: bool,
     #[arg(long)]
@@ -84,9 +89,13 @@ pub struct Show {
 
 #[derive(Args)]
 pub struct Tag {
-    #[arg(short = 'l', long, conflicts_with_all = ["delete", "annotate", "message", "force"])]
+    #[arg(short, long, requires = "message", overrides_with = "no_sign")]
+    sign: bool,
+    #[arg(long, overrides_with = "sign")]
+    no_sign: bool,
+    #[arg(short = 'l', long, conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign"])]
     list: bool,
-    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "force"])]
+    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "force", "sign", "no_sign"])]
     delete: bool,
     #[arg(short = 'a', long, requires = "message")]
     annotate: bool,
@@ -298,7 +307,8 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 },
             )?;
             let mut output = Vec::new();
-            pretty::history(&mut output, &history, &format, args.graph)?;
+            let mut verifier = args.show_signature.then(|| Verifier::new(&repo));
+            pretty::history(&mut output, &history, &format, args.graph, &mut verifier)?;
             out.write_all(&output)?;
         }
         Command::Daily(DailyCommand::Show(args)) => {
@@ -316,6 +326,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 &mut output,
                 &repo.show_object(os_bytes(&args.revision)?, diff)?,
                 &format,
+                &mut args.show_signature.then(|| Verifier::new(&repo)),
             )?;
             out.write_all(&output)?;
         }
@@ -364,11 +375,19 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 } else {
                     (None, Vec::new())
                 };
-                local.create_tag(
+                let signing = if args.sign {
+                    Signing::On
+                } else if args.no_sign {
+                    Signing::Off
+                } else {
+                    Signing::Config
+                };
+                local.create_tag_with_signing(
                     name,
                     target,
                     annotation.0.as_ref().map(|s| (s, annotation.1.as_slice())),
                     args.force,
+                    signing,
                 )?;
             }
         }
