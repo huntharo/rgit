@@ -157,6 +157,7 @@ mod graph;
 pub use graph::GraphLimits;
 mod inspection;
 pub mod log_show;
+pub mod maintenance;
 pub use inspection::IndexEntry;
 mod status;
 pub use status::{StatusEntry, UntrackedMode};

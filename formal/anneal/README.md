@@ -1,11 +1,12 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It proves these ten properties for all 256 inputs to each byte function.
+It proves these eleven properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
 | --- | --- |
+| `commit_graph::last_edge` | Bytes at or above 128 terminate a commit's extra-parent list. |
 | `dag::reached_from_both` | Exactly the bytes with residue three modulo four mark reachability from both tips. |
 | `merge::binary_byte` | NUL is the only byte that marks a blob prefix as binary. |
 | `merge::select_entry` | The three equality bits select ours, theirs, or divergent-entry processing. |
@@ -41,7 +42,7 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate changes the two-tip bit predicate and the varint digit mask
+The mutation gate changes the extra-parent marker, two-tip bit predicate and the varint digit mask
 in separate temporary copies of the Rust sources. Each runs against the original
 Lean specification and proof and must exit 1 with an untainted Receipt v3 proof
 failure without a resource-limit reason. The Reftable receipt is written next

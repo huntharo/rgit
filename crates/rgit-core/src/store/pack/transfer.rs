@@ -180,36 +180,89 @@ pub(crate) fn index_pack(
         let (oid, _) = resolved.ok_or(Error::Malformed("missing indexed object"))?;
         entries.insert(oid, (record.offset, record.crc));
     }
-    let mut index = b"\xfftOc\0\0\0\x02".to_vec();
-    let mut fanout = [0u32; 256];
-    for oid in entries.keys() {
-        fanout[usize::from(oid.as_bytes()[0])] += 1;
-    }
-    let mut sum = 0;
-    for count in fanout {
-        sum += count;
-        index.extend_from_slice(&sum.to_be_bytes());
-    }
-    for oid in entries.keys() {
-        index.extend_from_slice(oid.as_bytes());
-    }
-    for &(_, crc) in entries.values() {
-        index.extend_from_slice(&crc.to_be_bytes());
-    }
-    for &(offset, _) in entries.values() {
-        // Transfers are bounded below the v2 large-offset threshold.
-        let offset = u32::try_from(offset)
-            .ok()
-            .filter(|&n| n < super::LARGE)
-            .ok_or(Error::Limit("transfer pack offset"))?;
-        index.extend_from_slice(&offset.to_be_bytes());
-    }
-    index.extend_from_slice(pack_hash.as_bytes());
-    let index_hash = checksum(hash, index.as_slice())?;
-    index.extend_from_slice(index_hash.as_bytes());
+    let index = encode_index(pack_hash, &entries)?;
     Ok(IndexedPack {
         hash: pack_hash,
         index,
         objects,
     })
+}
+
+pub(crate) fn encode_index(
+    pack_hash: Oid,
+    entries: &BTreeMap<Oid, (u64, u32)>,
+) -> Result<Vec<u8>, Error> {
+    let hash = pack_hash.kind();
+    let mut index = b"\xfftOc\0\0\0\x02".to_vec();
+    let oids = entries
+        .keys()
+        .flat_map(|oid| oid.as_bytes().iter().copied())
+        .collect::<Vec<_>>();
+    index.extend_from_slice(&rgit_kernel::commit_graph::fanout(&oids, hash.byte_len())?);
+    index.extend_from_slice(&oids);
+    for &(_, crc) in entries.values() {
+        index.extend_from_slice(&crc.to_be_bytes());
+    }
+    let mut large = Vec::new();
+    for &(offset, _) in entries.values() {
+        let value = if offset < u64::from(super::LARGE) {
+            offset as u32
+        } else {
+            let slot = u32::try_from(large.len() / 8)
+                .ok()
+                .filter(|&n| n < super::LARGE)
+                .ok_or(Error::Limit("large pack offset table"))?;
+            large.extend_from_slice(&offset.to_be_bytes());
+            slot | super::LARGE
+        };
+        index.extend_from_slice(&value.to_be_bytes());
+    }
+    index.extend_from_slice(&large);
+    index.extend_from_slice(pack_hash.as_bytes());
+    let index_hash = checksum(hash, index.as_slice())?;
+    index.extend_from_slice(index_hash.as_bytes());
+    Ok(index)
+}
+
+/// Append one full-object pack header. Delta encoders have separate headers.
+pub(crate) fn full_object_header(
+    pack: &mut Vec<u8>,
+    kind: super::super::ObjectKind,
+    mut size: usize,
+) {
+    let kind = match kind {
+        super::super::ObjectKind::Commit => 1,
+        super::super::ObjectKind::Tree => 2,
+        super::super::ObjectKind::Blob => 3,
+        super::super::ObjectKind::Tag => 4,
+    };
+    let mut byte = (kind << 4) | (size & 15) as u8;
+    size >>= 4;
+    while size > 0 {
+        pack.push(byte | 128);
+        byte = (size & 127) as u8;
+        size >>= 7;
+    }
+    pack.push(byte);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_index_round_trips_a_large_offset() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let pack = checksum(hash, &b"pack"[..])?;
+            let first = Oid::from_bytes(hash, &[1; 32][..hash.byte_len()])?;
+            let second = Oid::from_bytes(hash, &[2; 32][..hash.byte_len()])?;
+            let offset = (u64::from(u32::MAX) + 1) + 17;
+            let entries = BTreeMap::from([(first, (PACK_HEADER, 1)), (second, (offset, 2))]);
+            let index = super::super::Index::parse(hash, encode_index(pack, &entries)?)?;
+            assert_eq!(index.at(PACK_HEADER)?.end, Some(offset));
+            assert_eq!(index.at(offset)?.oid, Some(second));
+            assert_eq!(index.at(offset)?.crc, Some(2));
+        }
+        Ok(())
+    }
 }

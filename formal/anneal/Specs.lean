@@ -10,6 +10,9 @@ open Trusted.MirAst Trusted.MirSemantics
 
 def byte (n : Nat) : Val := .scalar ⟨.i8, false, BitVec.ofNat 128 n⟩
 
+/-- The upper half of the byte alphabet marks the final octopus parent. -/
+def terminalEdge (n : Nat) : Val := .bool (decide (128 ≤ n))
+
 /-- Two reachability flags are present exactly when the residue mod four is three. -/
 def bothTips (n : Nat) : Val := .bool (n % 4 == 3)
 
@@ -67,6 +70,7 @@ noncomputable def returnsByteFunction (p : Program) (identity : String) (result 
 
 noncomputable def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
+    returnsByteFunction p "rust-path-v1::commit_graph::last_edge" terminalEdge ∧
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
     returnsByteFunction p "rust-path-v1::merge::select_entry" mergeChoice ∧
     returnsByteFunction p "rust-path-v1::merge::binary_byte" mergeBinary ∧

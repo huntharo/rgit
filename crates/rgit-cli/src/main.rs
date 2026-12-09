@@ -15,6 +15,7 @@ use rgit_core::write::{
 use rgit_core::{BStr, GraphLimits, ObjectKind, Repository, UntrackedMode};
 
 mod daily;
+mod maintenance;
 mod pretty;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -192,6 +193,14 @@ enum Command {
         command: WorktreeCommand,
     },
     /// Resolve one revision or inspect repository paths.
+    Repack(maintenance::Repack),
+    Gc,
+    CommitGraph {
+        #[command(subcommand)]
+        action: maintenance::CommitGraph,
+    },
+    Fsck(maintenance::Fsck),
+    Clean(maintenance::Clean),
     RevParse(RevParse),
     /// Read object metadata or raw bytes: -t, -s, blob, tree, commit, tag.
     CatFile {
@@ -422,9 +431,18 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         | Command::Rebase { .. }
         | Command::Add { .. }
         | Command::Commit { .. } => Repository::discover_integration(&directory)?,
+        _ if maintenance::supported(&cli.command) => rgit_core::maintenance::discover(&directory)?,
         _ => Repository::discover(&directory)?,
     };
+    if let Some(code) = maintenance::run(&cli.command, &repo, &directory, out)? {
+        return Ok(code);
+    }
     match cli.command {
+        Command::Repack(_)
+        | Command::Gc
+        | Command::CommitGraph { .. }
+        | Command::Fsck(_)
+        | Command::Clean(_) => unreachable!("maintenance was handled above"),
         Command::Init { .. }
         | Command::LsRemote { .. }
         | Command::Clone { .. }

@@ -15,7 +15,7 @@ pub mod refs;
 
 pub(crate) mod glob;
 pub(crate) mod loose;
-mod midx;
+pub(crate) mod midx;
 pub(crate) mod pack;
 
 use std::{fmt, io::Read, path::PathBuf};
@@ -123,7 +123,11 @@ impl From<rgit_kernel::KernelError> for Error {
     }
 }
 
-fn read_optional(anchor: &Anchor, path: &[u8], limit: usize) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn read_optional(
+    anchor: &Anchor,
+    path: &[u8],
+    limit: usize,
+) -> Result<Option<Vec<u8>>, Error> {
     let (file, meta) = match anchor.open_read(path) {
         Ok(entry) => entry,
         Err(crate::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {

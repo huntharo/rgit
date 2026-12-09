@@ -8,6 +8,7 @@
     "target": "x86_64-unknown-linux-gnu",
     "source_files": [
       "src/lib.rs",
+      "src/commit_graph.rs",
       "src/dag.rs",
       "src/index.rs",
       "src/merge.rs",
@@ -24,6 +25,7 @@
   "scope": {
     "kind": "selected_unit",
     "roots": [
+      "commit_graph::last_edge",
       "dag::reached_from_both",
       "merge::select_entry",
       "merge::binary_byte",

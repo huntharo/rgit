@@ -202,7 +202,7 @@ fn compare(root: &Anchor, first: &[u8], second: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn links(hash: HashKind, object: &Object) -> Result<Vec<(Oid, ObjectKind)>, Error> {
+pub(crate) fn links(hash: HashKind, object: &Object) -> Result<Vec<(Oid, ObjectKind)>, Error> {
     let mut lines = object.data.split(|&byte| byte == b'\n');
     let edges = match object.kind {
         ObjectKind::Blob => Vec::new(),

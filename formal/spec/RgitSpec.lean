@@ -7,3 +7,4 @@ import RgitSpec.WriteLifecycle
 import RgitSpec.Reftable
 import RgitSpec.Transport
 import RgitSpec.Merge
+import RgitSpec.CommitGraph

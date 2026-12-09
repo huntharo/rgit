@@ -3,7 +3,8 @@
 This is an experimental foundation, not a replacement for daily Git workflows.
 Inspection commands never write. Experimental local writes include the
 initial [local write slice](#local-writes-experimental) and
-[daily workflows](#daily-workflows-experimental). See
+[daily workflows](#daily-workflows-experimental) and
+[repository maintenance](#repository-maintenance-experimental). See
 [decision 0003](decisions/0003-local-write-lifecycle.md). The experimental
 connected commands use the in-process transports in
 [decision 0006](decisions/0006-transport-execution-trust.md). Runtime external
@@ -49,6 +50,12 @@ execution is prohibited.
 | `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
 | `rgit clone [--bare] [--no-checkout] <url> [<directory>]` | Discover the hash and default branch, fetch branch and tag closure, and publish a new directory. The parent directory must already exist. |
 | `rgit fetch [<remote-or-url>]` | Refresh branch tracking refs and import missing tags. Leaves the current branch, index and worktree in place. |
+| `rgit repack [-a] [-d] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
+| `rgit gc` | Consolidate packs, compact a reftable stack and prune redundant loose copies. |
+| `rgit commit-graph write --reachable` | Publish a single commit-graph from HEAD and refs, including annotated tags. |
+| `rgit commit-graph verify` | Check the graph's checksum, layout, generation numbers and commit metadata. |
+| `rgit fsck [--strict] [--full] [--connectivity-only]` | Report corrupt, missing and dangling objects and validate repository metadata. Full scans are the default. |
+| `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
 | `rgit push <remote-or-url> <source>:<refs/heads/name-or-refs/tags/name> ...` | Send explicit branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
 
 `-C` accepts one directory. Each rev-parse invocation accepts one query. Other
@@ -484,6 +491,53 @@ An invalid or incomplete fetch leaves no published pack, index or ref.
 Publication makes the pack available through its index before updating refs.
 See [decision 0006](decisions/0006-transport-execution-trust.md) for supported
 redirects, crash visibility, and pack and ref limits.
+
+## Repository maintenance (experimental)
+
+- Native maintenance supports SHA-1 and SHA-256 with files or reftable refs.
+  Repack writes full-object pack v2 files, index v2 files with 64-bit offsets
+  where required, and optional v1 multi-pack indexes. It reads existing deltas
+  but does not generate new ones. `-a -d` preserves packs marked `.keep` and
+  existing cruft packs. If an index already exists at `multi-pack-index`,
+  repack refreshes it. The object database's existing object, pack-count and
+  metadata read limits apply.
+- A synced pack is published before its index. The index and replacement MIDX
+  are visible before retirement starts. Pack, index, MIDX and commit-graph
+  publication follow decision 0003. An interrupted process may leave a
+  complete pack without an index or a private staging file. These files do
+  not become object lookup candidates. A retry can reuse the complete pack
+  once the operator has removed the interrupted writer's stale locks.
+- GC traverses HEAD, refs (including stash), reflogs and indexed objects.
+  It removes reachable loose copies after verifying their packed copies.
+  Unreachable loose copies observe a default 14-day grace period. Supported
+  `gc.pruneExpire` values are `now`, `never` and relative seconds, minutes,
+  hours, days or weeks with `ago`. Expired unreachable objects are retained in
+  the new pack before unlinking their loose copies. This preserves an object
+  that another writer names after the traversal snapshot. GC has no
+  reflog expiration or packed-object expiration. Reftable compaction is a
+  separate recoverable publication after object maintenance.
+- Commit-graph writes produce generation v1 and encode octopus parents.
+  Verification checks the layout and commit objects, including corrected
+  dates when present and Bloom filter bounds. Split commit-graph and MIDX
+  chains, alternates, and promisor packs are outside the maintenance write
+  boundary. Commit-graph writes refuse shallow history, grafts, replacement
+  refs and timestamps outside the format's unsigned 34-bit range.
+  `merge-base` and `rev-list` derive exact ancestry from commit parents and
+  do not consult the commit-graph, even when the file is corrupt.
+- Fsck checks physical loose objects and each indexed pack, including
+  duplicate copies. It checks refs, reflogs, the index, MIDX mappings and the
+  commit-graph. `--connectivity-only` skips blob payload checks for known
+  reachable blobs and skips full auxiliary verification. Diagnostic text
+  differs from C Git. Status bits cover corruption, connectivity, refs and
+  commit-graph failures. Fatal setup or index failures exit 128.
+- Clean uses the index and anchored worktree entries. It protects tracked
+  files, gitlinks, nested repositories and special files. Symlinks are
+  eligible as leaves and their targets stay outside traversal. `-d` permits
+  untracked directory removal. `-x` includes ignored entries and `-X`
+  selects only ignored entries. Ignore matching uses in-tree `.gitignore`
+  files and repository-local `info/exclude`. Pathspecs, interactive mode,
+  custom excludes files and double-force removal of nested clones are
+  unsupported.
 
 ## Commit ancestry
 
