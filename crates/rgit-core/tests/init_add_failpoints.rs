@@ -457,12 +457,10 @@ fn injected_failures_leave_previous_state_intact() -> Result {
         }
 
         // Injected after the rename: the new index is visible. The anchored
-        // lock (Unix) reports it as post-publication (written, durability
-        // unknown), never as unchanged; the Windows path form keeps the
-        // plain injected error.
+        // lock reports the failure as post-publication on Unix and Windows.
         let objects = snapshot(&root.join(".git/objects"))?;
         let outcome = run_child("lock.after-rename", "add", &root)?;
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             assert_eq!(outcome, "published-unsynced injected lock.after-rename");
         } else {
             injected(outcome, "lock.after-rename");
