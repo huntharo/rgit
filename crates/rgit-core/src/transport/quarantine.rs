@@ -23,14 +23,14 @@ use crate::{
 
 use super::{Cancellation, Error, RemoteRef, local::scoped_links, shallow::Boundaries, wire};
 
-pub(super) struct PrivateDir<'a> {
+pub(crate) struct PrivateDir<'a> {
     parent: &'a Anchor,
     name: Vec<u8>,
     id: FileId,
 }
 
 impl<'a> PrivateDir<'a> {
-    pub(super) fn new(parent: &'a Anchor, prefix: &str) -> Result<Self, Error> {
+    pub(crate) fn new(parent: &'a Anchor, prefix: &str) -> Result<Self, Error> {
         let name = format!("{prefix}{}", unique_suffix()).into_bytes();
         if !parent.mkdir(&name)? {
             return Err(Error::Protocol(
@@ -55,12 +55,17 @@ impl<'a> PrivateDir<'a> {
         }
     }
 
+    pub(crate) fn anchor(&self) -> Result<Anchor, Error> {
+        self.confirm()?;
+        Ok(self.parent.sub(&self.name)?)
+    }
+
     pub(super) fn path(&self) -> Result<std::path::PathBuf, Error> {
         self.confirm()?;
         Ok(self.parent.sub(&self.name)?.display_path().to_owned())
     }
 
-    pub(super) fn publish(self, name: &[u8]) -> Result<(), Error> {
+    pub(crate) fn publish(self, name: &[u8]) -> Result<(), Error> {
         self.confirm()?;
         self.parent.rename_noreplace(&self.name, name)?;
         self.parent.sync()?;

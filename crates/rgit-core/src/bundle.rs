@@ -170,12 +170,22 @@ impl Repository {
         let objects = common.sub(b"objects")?;
         objects.sub(b"pack")?;
         let header = BundleHeader::read(&mut file)?;
-        let indexed = self.decode_bundle(&header, file)?;
-        let mut full = Pack::new();
-        for (id, object) in indexed.objects {
-            full.add(id, &object)?;
-        }
-        let (bytes, hash, index) = full.finish(header.hash)?;
+        let (indexed, input) = self.decode_bundle(&header, file)?;
+        let thin = indexed.records.iter().any(|record| {
+            record
+                .delta
+                .is_some_and(|(base, _)| !indexed.objects.contains_key(&base))
+        });
+        let (bytes, hash, index) = if thin {
+            drop(input);
+            let mut full = Pack::new();
+            for (id, object) in indexed.objects {
+                full.0.add(id, object)?;
+            }
+            full.finish(header.hash)?
+        } else {
+            (input, indexed.hash, indexed.index)
+        };
         let staging = Quarantine::new(&objects).map_err(boxed)?;
         let mut destination = staging.create_pack().map_err(boxed)?;
         destination.write_all(&bytes)?;
@@ -187,7 +197,11 @@ impl Repository {
         Ok(header)
     }
 
-    fn decode_bundle(&self, header: &BundleHeader, mut file: File) -> Result<IndexedPack, Error> {
+    fn decode_bundle(
+        &self,
+        header: &BundleHeader,
+        mut file: File,
+    ) -> Result<(IndexedPack, Vec<u8>), Error> {
         let hash = self.object_hash();
         if header.hash != hash {
             return Err(Error::UnsupportedCapability(
@@ -217,7 +231,7 @@ impl Repository {
             return Err(store_corrupt("Bundle pack size exceeds limit"));
         }
         let indexed = index_pack_from(
-            Cursor::new(input),
+            Cursor::new(input.as_slice()),
             len,
             hash,
             || Ok(()),
@@ -252,7 +266,7 @@ impl Repository {
                 return Err(store_corrupt("Bundle branch does not name a commit"));
             }
         }
-        Ok(indexed)
+        Ok((indexed, input))
     }
 }
 

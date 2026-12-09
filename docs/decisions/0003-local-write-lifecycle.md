@@ -135,3 +135,32 @@ Pause uses `RGIT_FAILPOINT_READY` / `RGIT_FAILPOINT_RELEASE` file paths.
 | `rgit [-C dir] commit [-q] -m <msg>... [--allow-empty]` | Multiple `-m` join with a blank line, trailing newline added. Identity from `GIT_{AUTHOR,COMMITTER}_{NAME,EMAIL,DATE}`, else repository-local `user.name`/`user.email`; missing identity fails before any write. |
 
 Errors exit 128 with `fatal:` diagnostics; argument errors exit 2.
+
+## Submodule writes
+
+A submodule has a worktree and a separate Git directory under the
+superproject's held `modules/` directory. The clone and checkout use
+private directories. Publish the Git directory before the worktree gitfile.
+A retry can use an absorbed repository left by an interrupted publication
+when its configured origin and object format agree.
+
+Add holds the superproject index and `.gitmodules` locks, verifies both
+preimages, and writes the `.gitmodules` blob before publishing the index.
+One index replacement stages both the metadata blob and gitlink. The
+worktree copy can become visible before the index. Repository configuration
+is a subsequent atomic write. Retrying the same add can finish those steps.
+
+Deinit checks indexed and on-disk content before removing a checkout unless
+forced. It moves the checkout aside before clearing its local configuration.
+The stored Git directory remains available across interruption. Retry after
+clearing only locks owned by the interrupted process.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `submodule.before-gitdir` | Clone and checkout prepared, both destination directories still private |
+| `submodule.before-worktree` | Module Git directory published, worktree still private |
+| `submodule.add-before-publication` | Module checkout published, superproject index and metadata preimages visible |
+| `submodule.add-before-index` | Worktree metadata published, both staged entries still absent from the index |
+| `submodule.deinit-before-config` | Worktree cleared, local configuration still visible |
+| `bundle.before-pack-install` | Bundle pack and index staged in object quarantine |
+| `transport.pack-before-index` | Complete pack durable, pack index still private |

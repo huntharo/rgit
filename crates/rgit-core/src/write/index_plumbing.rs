@@ -551,7 +551,10 @@ fn local(repo: &Repository, anchors: &RefAnchors) -> Result<LocalRepository, Err
     Ok(local)
 }
 
-fn snapshot(repo: &Repository, git: &Anchor) -> Result<(IndexSnapshot, IndexState), Error> {
+pub(super) fn snapshot(
+    repo: &Repository,
+    git: &Anchor,
+) -> Result<(IndexSnapshot, IndexState), Error> {
     for key in [
         "core.splitindex",
         "core.sparsecheckout",

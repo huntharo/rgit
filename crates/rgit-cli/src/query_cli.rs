@@ -10,7 +10,7 @@ use rgit_core::history_filter::FilterOptions;
 use rgit_core::rev_list::{PatchEquivalence, RevListOptions, Side};
 use rgit_core::store::attributes::Attribute;
 use rgit_core::submodule::SubmoduleState;
-use rgit_core::write::RefLog;
+use rgit_core::write::{RefLog, SubmoduleAdd, SubmoduleUpdate};
 use rgit_core::{BStr, GraphLimits, Repository};
 
 use crate::{
@@ -30,7 +30,7 @@ pub(crate) enum MetadataCommand {
     CheckIgnore(Box<CheckIgnore>),
     /// Diagnose attributes for paths.
     CheckAttr(Box<OrderedArgs>),
-    /// Inspect indexed submodules.
+    /// Inspect and manage indexed submodules.
     Submodule {
         #[command(subcommand)]
         action: Submodule,
@@ -135,6 +135,48 @@ pub enum Submodule {
         #[arg(long)]
         recursive: bool,
     },
+    Init {
+        paths: Vec<OsString>,
+    },
+    Sync {
+        #[arg(long)]
+        recursive: bool,
+        paths: Vec<OsString>,
+    },
+    Add(Box<AddModule>),
+    Update(Box<UpdateModules>),
+    Deinit {
+        #[arg(short, long)]
+        force: bool,
+        #[arg(long, conflicts_with = "paths", required_unless_present = "paths")]
+        all: bool,
+        paths: Vec<OsString>,
+    },
+}
+
+#[derive(Args)]
+pub struct AddModule {
+    #[arg(short = 'b', long)]
+    branch: Option<OsString>,
+    #[arg(long)]
+    name: Option<OsString>,
+    #[arg(short, long)]
+    force: bool,
+    repository: OsString,
+    path: Option<OsString>,
+}
+
+#[derive(Args)]
+pub struct UpdateModules {
+    #[arg(long)]
+    init: bool,
+    #[arg(long)]
+    recursive: bool,
+    #[arg(long)]
+    remote: bool,
+    #[arg(short, long)]
+    force: bool,
+    paths: Vec<OsString>,
 }
 
 pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
@@ -197,12 +239,91 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             }
             0
         }
+        Command::Metadata(MetadataCommand::Submodule { action }) => {
+            let repo = discover()?;
+            let paths = |paths: &[OsString]| -> Result<Vec<Vec<u8>>> {
+                paths
+                    .iter()
+                    .map(|path| module_path(&repo, directory, path))
+                    .collect()
+            };
+            match action {
+                Submodule::Init { paths: args } => repo.submodule_init(&paths(args)?)?,
+                Submodule::Sync {
+                    recursive,
+                    paths: args,
+                } => repo.submodule_sync(&paths(args)?, *recursive)?,
+                Submodule::Add(args) => {
+                    let remote = os_bytes(&args.repository)?;
+                    let inferred;
+                    let path = if let Some(path) = args.path.as_deref() {
+                        path
+                    } else {
+                        inferred = rgit_core::transport::clone_name(remote, false)?;
+                        &inferred
+                    };
+                    repo.submodule_add(
+                        remote,
+                        &module_path(&repo, directory, path)?,
+                        SubmoduleAdd {
+                            name: args
+                                .name
+                                .as_deref()
+                                .map(os_bytes)
+                                .transpose()?
+                                .map(AsRef::as_ref),
+                            branch: args
+                                .branch
+                                .as_deref()
+                                .map(os_bytes)
+                                .transpose()?
+                                .map(AsRef::as_ref),
+                            force: args.force,
+                        },
+                        &crate::transport_options(directory)?,
+                    )?;
+                }
+                Submodule::Update(args) => repo.submodule_update(
+                    &paths(&args.paths)?,
+                    SubmoduleUpdate {
+                        init: args.init,
+                        recursive: args.recursive,
+                        remote: args.remote,
+                        force: args.force,
+                    },
+                    &crate::transport_options(directory)?,
+                )?,
+                Submodule::Deinit {
+                    force,
+                    all,
+                    paths: args,
+                } => repo.submodule_deinit(&paths(args)?, *all, *force)?,
+                Submodule::Status { .. } => unreachable!("status was handled above"),
+            }
+            0
+        }
         Command::SparseCheckout { action } => {
             crate::sparse_cli::run(action, &discover()?, directory, out)?
         }
         _ => return Ok(None),
     };
     Ok(Some(code))
+}
+
+fn module_path(repo: &Repository, directory: &Path, path: &std::ffi::OsStr) -> Result<Vec<u8>> {
+    let path = os_bytes(path)?;
+    if path
+        .split(|&b| b == b'/' || (cfg!(windows) && b == b'\\'))
+        .any(|part| part == b".." || part.starts_with(b"-"))
+    {
+        return Err(rgit_core::Error::InvalidPath(path.to_vec()).into());
+    }
+    let prefix = worktree_prefix(repo, directory)?;
+    let mut path = repo_relative(&prefix, path)?;
+    if path.last() == Some(&b'/') {
+        path.pop();
+    }
+    Ok(path)
 }
 
 fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {

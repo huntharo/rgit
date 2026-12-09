@@ -5,6 +5,8 @@ use std::io::Write;
 use rgit_kernel::tree::TreeMode;
 use zlib_rs::{Deflate, DeflateFlush, Status};
 
+mod zip;
+
 use crate::{
     BStr, Error, ObjectId, ObjectKind, Repository,
     diff::validate_literal_paths,
@@ -19,6 +21,7 @@ const MAX_ARCHIVE: usize = 512 * 1024 * 1024;
 pub enum ArchiveFormat {
     Tar,
     TarGz,
+    Zip,
 }
 
 impl Repository {
@@ -31,13 +34,16 @@ impl Repository {
     ) -> Result<Vec<u8>, Error> {
         validate_literal_paths(paths)?;
         if !prefix.is_empty() {
-            validate_path(
-                prefix
-                    .strip_suffix(b"/")
-                    .ok_or(Error::UnsupportedCapability(
+            let path = match (prefix.strip_suffix(b"/"), format) {
+                (Some(path), _) => path,
+                (None, ArchiveFormat::Zip) => prefix,
+                (None, ArchiveFormat::Tar | ArchiveFormat::TarGz) => {
+                    return Err(Error::UnsupportedCapability(
                         "archive prefix must end in a slash",
-                    ))?,
-            )?;
+                    ));
+                }
+            };
+            validate_path(path)?;
         }
         let common = self.common_anchor()?;
         let id = self.resolve(revision)?;
@@ -61,16 +67,22 @@ impl Repository {
             }
         };
 
-        let mut archive = Tar {
-            bytes: Vec::new(),
-            time,
+        let mut archive = match format {
+            ArchiveFormat::Tar | ArchiveFormat::TarGz => {
+                let mut tar = Tar {
+                    bytes: Vec::new(),
+                    time,
+                };
+                if let Some(id) = &comment {
+                    let mut pax = Vec::new();
+                    pax_record(&mut pax, b"comment", id.as_bytes())?;
+                    tar.member(b"pax_global_header", b'g', 0o644, b"", &pax)?;
+                }
+                Archive::Tar(tar)
+            }
+            ArchiveFormat::Zip => Archive::Zip(zip::Zip::new(time, comment)),
         };
-        if let Some(id) = comment {
-            let mut pax = Vec::new();
-            pax_record(&mut pax, b"comment", id.as_bytes())?;
-            archive.member(b"pax_global_header", b'g', 0o644, b"", &pax)?;
-        }
-        if !prefix.is_empty() {
+        if prefix.ends_with(b"/") {
             archive.entry(prefix, b'5', 0o755, b"", b"")?;
         }
         let mut objects = InspectionObjects::new(self, &common)?;
@@ -128,6 +140,9 @@ impl Repository {
                     }
                     archive.entry(&name, b'2', 0o777, &target, b"")?;
                 }
+                TreeMode::Gitlink if matches!(format, ArchiveFormat::Zip) => {
+                    archive.entry(&[name.as_slice(), b"/"].concat(), b'5', 0o755, b"", b"")?;
+                }
                 TreeMode::Gitlink => {
                     return Err(Error::UnsupportedCapability("archiving gitlinks"));
                 }
@@ -136,10 +151,45 @@ impl Repository {
         if let Some((path, _)) = paths.iter().zip(matched).find(|(_, matched)| !matched) {
             return Err(Error::InvalidPath(path.clone()));
         }
-        archive.bytes.resize(archive.bytes.len() + BLOCK * 2, 0);
-        match format {
-            ArchiveFormat::Tar => Ok(archive.bytes),
-            ArchiveFormat::TarGz => gzip(&archive.bytes),
+        match archive {
+            Archive::Tar(mut tar) => {
+                tar.bytes.resize(tar.bytes.len() + BLOCK * 2, 0);
+                if matches!(format, ArchiveFormat::TarGz) {
+                    gzip(&tar.bytes)
+                } else {
+                    Ok(tar.bytes)
+                }
+            }
+            Archive::Zip(zip) => Ok(zip.finish()),
+        }
+    }
+}
+
+enum Archive {
+    Tar(Tar),
+    Zip(zip::Zip),
+}
+
+impl Archive {
+    fn entry(
+        &mut self,
+        path: &[u8],
+        kind: u8,
+        permissions: u32,
+        link: &[u8],
+        data: &[u8],
+    ) -> Result<(), Error> {
+        match self {
+            Self::Tar(tar) => tar.entry(path, kind, permissions, link, data),
+            Self::Zip(zip) => {
+                let (mode, data) = match kind {
+                    b'0' => (0o100000 | permissions, data),
+                    b'2' => (0o120000 | permissions, link),
+                    b'5' => (0o040000 | permissions, data),
+                    _ => return Err(store_corrupt("Invalid archive entry type")),
+                };
+                zip.entry(path, mode, data)
+            }
         }
     }
 }
@@ -279,10 +329,17 @@ fn pax_record(bytes: &mut Vec<u8>, key: &[u8], value: &[u8]) -> Result<(), Error
     Ok(())
 }
 
-fn gzip(mut input: &[u8]) -> Result<Vec<u8>, Error> {
+fn gzip(input: &[u8]) -> Result<Vec<u8>, Error> {
     let mut output = b"\x1f\x8b\x08\0\0\0\0\0\0\xff".to_vec();
     let crc = crc32fast::hash(input);
     let size = input.len() as u32;
+    deflate(input, &mut output)?;
+    output.extend_from_slice(&crc.to_le_bytes());
+    output.extend_from_slice(&size.to_le_bytes());
+    Ok(output)
+}
+
+fn deflate(mut input: &[u8], output: &mut Vec<u8>) -> Result<(), Error> {
     let mut block = [0; 32 * 1024];
     let mut stream = Deflate::new(6, false, 15);
     loop {
@@ -298,12 +355,10 @@ fn gzip(mut input: &[u8]) -> Result<Vec<u8>, Error> {
             break;
         }
         if read == 0 && written == 0 {
-            return Err(store_corrupt("Incomplete gzip stream"));
+            return Err(store_corrupt("Incomplete DEFLATE stream"));
         }
     }
-    output.extend_from_slice(&crc.to_le_bytes());
-    output.extend_from_slice(&size.to_le_bytes());
-    Ok(output)
+    Ok(())
 }
 
 #[cfg(test)]
