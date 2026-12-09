@@ -370,3 +370,132 @@ fn standalone_diff_preserves_non_utf8_paths_and_patch_bytes() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn blank_line_filter_preserves_raw_and_name_rows() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let (_tmp, root) = fixture(hash, refs)?;
+            fs::write(root.join("tracked"), b"content\n")?;
+            git(&root, &["add", "tracked"])?;
+            commit(&root, "base", 1_700_000_000)?;
+            fs::write(root.join("tracked"), b"content\n\n")?;
+            for mode in ["--raw", "--name-only", "--name-status"] {
+                same(&root, &["diff", "--ignore-blank-lines", mode, "-z"])?;
+            }
+            same(&root, &["diff", "--ignore-blank-lines", "--exit-code"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn diff_combines_stat_and_shortstat() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let (_tmp, root) = fixture(hash, refs)?;
+            fs::write(root.join("tracked"), b"before\n")?;
+            git(&root, &["add", "tracked"])?;
+            commit(&root, "base", 1_700_000_000)?;
+            fs::write(root.join("tracked"), b"after\n")?;
+            same(&root, &["diff", "--stat", "--shortstat"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn graph_rows_preserve_criss_cross_commits_across_shallow_boundaries() -> Result {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let (_tmp, root) = fixture(hash, refs)?;
+            fs::write(root.join("file"), b"base\n")?;
+            git(&root, &["add", "file"])?;
+            commit(&root, "root", 1_700_000_000)?;
+            let id = |args: &[&str]| -> Result<String> {
+                Ok(String::from_utf8(git(&root, args)?.stdout)?
+                    .trim()
+                    .to_owned())
+            };
+            let base = id(&["rev-parse", "HEAD"])?;
+            let tree = id(&["rev-parse", "HEAD^{tree}"])?;
+            let make = |subject: &str, parents: &[&str]| -> Result<String> {
+                let mut args = vec!["commit-tree", tree.as_str(), "-m", subject];
+                for &parent in parents {
+                    args.extend(["-p", parent]);
+                }
+                id(&args)
+            };
+            let left = make("left", &[&base])?;
+            let right = make("right", &[&base])?;
+            let left_merge = make("left merge", &[&left, &right])?;
+            let right_merge = make("right merge", &[&right, &left])?;
+            let tip = make("tip", &[&left_merge, &right_merge])?;
+
+            for shallow in [false, true] {
+                if shallow {
+                    fs::write(root.join(".git/shallow"), format!("{left}\n{right}\n"))?;
+                }
+                let args = ["log", "--graph", "--format=%H", tip.as_str()];
+                let rows = |bytes: &[u8]| -> Vec<Vec<u8>> {
+                    bytes
+                        .split(|&byte| byte == b'\n')
+                        .filter(|line| line.contains(&b'*'))
+                        .filter_map(|line| line.rsplit(|&byte| byte == b' ').next())
+                        .map(<[u8]>::to_vec)
+                        .collect()
+                };
+                let expected = rows(&git(&root, &args)?.stdout);
+                let actual = rgit(&root, &args)?;
+                assert!(actual.status.success(), "{actual:?}");
+                let actual = rows(&actual.stdout);
+                let unique = actual.iter().collect::<BTreeSet<_>>();
+                assert_eq!(unique.len(), actual.len());
+                assert_eq!(unique, expected.iter().collect());
+                let position: BTreeMap<_, _> = actual
+                    .iter()
+                    .enumerate()
+                    .map(|(i, oid)| (oid.as_slice(), i))
+                    .collect();
+                for (child, parent) in [
+                    (&tip, &left_merge),
+                    (&tip, &right_merge),
+                    (&left_merge, &left),
+                    (&left_merge, &right),
+                    (&right_merge, &left),
+                    (&right_merge, &right),
+                ] {
+                    assert!(position[child.as_bytes()] < position[parent.as_bytes()]);
+                }
+                assert_eq!(position.contains_key(base.as_bytes()), !shallow);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn source_placeholder_prefers_named_refs_and_retains_detached_head() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let (_tmp, root) = fixture(hash, refs)?;
+            fs::write(root.join("tracked"), b"base\n")?;
+            git(&root, &["add", "tracked"])?;
+            commit(&root, "base", 1_700_000_000)?;
+            git(&root, &["branch", "side"])?;
+            fs::write(root.join("tracked"), b"main\n")?;
+            git(&root, &["add", "tracked"])?;
+            commit(&root, "main", 1_700_000_100)?;
+            same(&root, &["log", "--all", "--format=%H%x00%S"])?;
+
+            git(&root, &["switch", "-q", "--detach"])?;
+            fs::write(root.join("detached"), b"detached\n")?;
+            git(&root, &["add", "detached"])?;
+            commit(&root, "detached", 1_700_000_200)?;
+            same(&root, &["log", "--all", "--format=%H%x00%S"])?;
+        }
+    }
+    Ok(())
+}

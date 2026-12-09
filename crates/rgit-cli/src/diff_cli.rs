@@ -214,7 +214,7 @@ impl DiffArgs {
         if self.stat || (!self.shortstat && !self.numstat) {
             pretty::diff(out, &report.diff)?;
         }
-        if self.shortstat && !self.stat {
+        if self.shortstat {
             pretty::shortstat(out, &report.diff.stats)?;
         }
         Ok(())
