@@ -566,12 +566,24 @@ fn relative_worktree_links_support_non_move_lifecycle() -> Result {
             )?;
             fs::write(admin.join("gitdir"), b"../../../../relative/.git\n")?;
 
-            let listed = f.rgit(&["worktree", "list", "--porcelain"], 0)?;
+            let args = ["worktree", "list", "--porcelain"];
+            let listed = f.rgit(&args, 0)?;
+            let expected = f.git(&args)?;
+            assert_eq!(listed.stdout, expected.stdout);
+            let git_root = f
+                .run(
+                    "git",
+                    &linked,
+                    &["rev-parse", "--path-format=absolute", "--show-toplevel"],
+                    Some(0),
+                )?
+                .stdout;
+            let git_root = git_root.trim_ascii_end();
             assert!(
                 listed
                     .stdout
-                    .windows(linked.as_os_str().as_encoded_bytes().len())
-                    .any(|bytes| bytes == linked.as_os_str().as_encoded_bytes())
+                    .split(|byte| *byte == b'\n')
+                    .any(|line| line.strip_prefix(b"worktree ") == Some(git_root))
             );
             shown(&f)?;
             f.rgit(&["worktree", "lock", text(&linked)?], 0)?;
