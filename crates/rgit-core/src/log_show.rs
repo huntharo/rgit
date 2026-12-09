@@ -130,6 +130,7 @@ pub struct HistoryOptions<'a> {
     pub pickaxe_all: bool,
     pub follow: bool,
     pub decorate: Decorate,
+    pub abbreviation: Option<usize>,
 }
 
 pub struct FileChange {
@@ -145,6 +146,7 @@ pub struct CommitDiff {
     pub stats: Vec<FileStat>,
 }
 
+#[derive(Clone)]
 pub struct FileStat {
     pub path: Vec<u8>,
     pub insertions: usize,
@@ -155,6 +157,7 @@ pub struct FileStat {
 pub struct HistoryEntry {
     pub id: ObjectId,
     pub abbreviation: String,
+    pub source: Vec<u8>,
     pub data: Vec<u8>,
     pub display_parents: Vec<ObjectId>,
     pub decorations: Vec<Vec<u8>>,
@@ -214,6 +217,7 @@ impl Repository {
                 pickaxe_all: false,
                 follow: false,
                 decorate: Decorate::No,
+                abbreviation: None,
             },
         )
     }
@@ -222,6 +226,16 @@ impl Repository {
         &self,
         revision: &BStr,
         diff: HistoryDiff,
+    ) -> Result<Vec<ShowObject>, Error> {
+        self.show_object_formatted(revision, diff, Decorate::No, None)
+    }
+
+    pub fn show_object_formatted(
+        &self,
+        revision: &BStr,
+        diff: HistoryDiff,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
     ) -> Result<Vec<ShowObject>, Error> {
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
@@ -239,15 +253,13 @@ impl Repository {
                     {
                         parents.clear();
                     }
-                    shown.push(ShowObject::Commit(self.history_entry(
-                        &common,
-                        id,
-                        data,
-                        parents.clone(),
-                        &parents[..parents.len().min(1)],
-                        &[],
-                        diff,
-                    )?));
+                    let mut entry = self.history_entry(id, data, parents, diff, abbreviation)?;
+                    entry.source = revision.to_vec();
+                    entry.decorations = self
+                        .log_decorations(decorate)?
+                        .remove(&id)
+                        .unwrap_or_default();
+                    shown.push(ShowObject::Commit(entry));
                 }
                 ObjectKind::Tag => {
                     id = object_link(&data, b"object ", self.object_hash())?;
@@ -277,31 +289,46 @@ impl Repository {
         Err(Error::PeelLimit)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn history_entry(
         &self,
-        common: &Anchor,
         id: ObjectId,
         data: Vec<u8>,
-        display_parents: Vec<ObjectId>,
-        parents: &[ObjectId],
-        paths: &[Vec<u8>],
-        diff: HistoryDiff,
+        parents: Vec<ObjectId>,
+        style: HistoryDiff,
+        abbreviation: Option<usize>,
     ) -> Result<HistoryEntry, Error> {
-        let patch = if diff != HistoryDiff::None && parents.len() <= 1 {
-            self.compare_trees(common, parents.first().copied(), id, paths, diff)?
+        let (diff, files) = if style != HistoryDiff::None && parents.len() <= 1 {
+            let mut changes = crate::history_filter::TreeChanges::new(self)?;
+            let tree = Commit::parse(&data, self.object_hash())?.tree;
+            let old = parents
+                .first()
+                .map(|id| {
+                    let (_, parent) = changes.objects.read(*id)?;
+                    Ok::<_, Error>(Commit::parse(&parent, self.object_hash())?.tree)
+                })
+                .transpose()?;
+            let mut rows = changes.between(old, tree, &[])?;
+            let renames = changes.renames(&rows)?;
+            for (path, rename) in &renames {
+                let before = rows.remove(&rename.from).and_then(|row| row.before);
+                if let Some(row) = rows.get_mut(path) {
+                    row.before = before;
+                }
+            }
+            crate::history_filter::render_history_diff(&mut changes.objects, rows, &renames, style)?
         } else {
-            CommitDiff::default()
+            (CommitDiff::default(), Vec::new())
         };
         Ok(HistoryEntry {
             id,
-            abbreviation: self.abbreviate(id)?,
+            abbreviation: self.abbreviate_to(id, abbreviation)?,
+            source: Vec::new(),
             data,
-            display_parents,
+            display_parents: parents,
             decorations: Vec::new(),
-            files: Vec::new(),
-            name_status: false,
-            diff: patch,
+            files,
+            name_status: style == HistoryDiff::NameStatus,
+            diff,
         })
     }
 
@@ -310,29 +337,27 @@ impl Repository {
     }
 
     pub fn abbreviate_to(&self, id: ObjectId, length: Option<usize>) -> Result<String, Error> {
-        let full = id.to_string();
+        self.abbreviations(length)?.abbreviate(id)
+    }
+
+    pub fn abbreviations(&self, length: Option<usize>) -> Result<Abbreviations, Error> {
         let configured = self.config_value("core.abbrev");
-        let min = length
+        let length = length
             .or_else(|| {
                 configured
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
                     .and_then(|value| match value {
-                        "no" => Some(full.len()),
+                        "no" => Some(usize::MAX),
                         number => number.parse::<usize>().ok(),
                     })
             })
-            .unwrap_or(7)
-            .clamp(4, full.len());
+            .unwrap_or(7);
         let db = self.inner.object_database()?;
-        let mut session = crate::store::odb::ReadSession::new(&db);
-        for len in min..full.len() {
-            match session.resolve_prefix(&full.as_bytes()[..len]) {
-                Ok(Some(found)) if found == id.oid() => return Ok(full[..len].to_owned()),
-                Ok(_) | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(full)
+        Ok(Abbreviations {
+            session: crate::store::odb::ReadSession::new(db),
+            loose: crate::store::odb::LoosePrefixes::default(),
+            length,
+        })
     }
 
     pub(crate) fn compare_trees(
@@ -406,6 +431,32 @@ impl Repository {
             }
         }
         Ok(result)
+    }
+}
+
+/// A command-local view of object names for repeated unique abbreviations.
+/// Each loose fanout is listed and sorted at most once per view.
+pub struct Abbreviations {
+    session: crate::store::odb::ReadSession<crate::store::odb::ObjectDatabase>,
+    loose: crate::store::odb::LoosePrefixes,
+    length: usize,
+}
+
+impl Abbreviations {
+    pub fn abbreviate(&mut self, id: ObjectId) -> Result<String, Error> {
+        let full = id.to_string();
+        let min = self.length.clamp(4, full.len());
+        for len in min..full.len() {
+            match self
+                .session
+                .resolve_prefix_cached(&full.as_bytes()[..len], &mut self.loose)
+            {
+                Ok(Some(found)) if found == id.oid() => return Ok(full[..len].to_owned()),
+                Ok(_) | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(full)
     }
 }
 

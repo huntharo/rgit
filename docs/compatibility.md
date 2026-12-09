@@ -964,3 +964,39 @@ and edges within their per-query limits.
 
 The source of product requirements is the
 [Rust Git engine project](https://linear.app/pwrdrvr/project/rust-git-engine-36a81e321166).
+
+## History display and diff output
+
+`log --graph` lays out topologically ordered commits with ASCII parent lanes.
+It supports two-dot and symmetric ranges, octopus merges, decoration, custom
+formats and count limits. After the history walk, lane work is proportional
+to the active width for each row. Complex crossings can use a different
+layout from C Git. Shallow boundaries end the displayed parent edges.
+
+`log` and `show` accept `--pretty=` and `--format=` with the `oneline`,
+`short`, `medium`, `full`, `fuller`, `raw` and `reference` presets and
+`format:` or `tformat:` templates. Templates can display object and parent
+IDs, author and committer identities and dates, message fields, ref
+decorations, the source revision, literal bytes and ANSI color directives.
+`--abbrev=<n>` sets a minimum unique abbreviation, and `--no-abbrev-commit`
+prints a full ID in an `--oneline` header. `--date=` supports `default`,
+`iso`, `iso-strict`, `short`, `unix`, `raw`, `rfc2822`, `relative` and
+`format:<pattern>` with C-locale date fields. The stored offset applies to
+the corresponding author or committer timestamp. `show <rev>:<path>`
+prints blob bytes or immediate tree entries. Commit output can select
+`--no-patch` (`-s`), `--stat`, `--numstat`, `--shortstat`, `--name-only`
+or `--name-status`. Combined merge diffs remain outside this surface.
+
+`diff` supports those statistics and name outputs plus `--raw`, `-U<n>`
+(`--unified=<n>`), `-w`, `-b`, `--ignore-blank-lines` and `--diff-filter`.
+Rename detection uses the existing explicit `-M` or `--find-renames`
+options. `--check` reports added conflict markers and whitespace errors.
+It sets exit-status bit 2. `--exit-code` and `--no-index` set bit 1 when
+differences are found.
+
+`diff --no-index <pathA> <pathB>` works without a repository. It opens the
+explicit paths relative to `-C`, holds directory anchors for traversal and
+compares regular files, symlink targets and directory trees. Traversal never
+follows symlink entries. Files larger than 64 MiB and special files are
+refused. Empty directories have no diff entries. Unix path and content bytes
+are preserved, and standalone patch IDs use SHA-1.

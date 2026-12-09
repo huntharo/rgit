@@ -2,7 +2,8 @@
 //!
 //! Every write-path filesystem operation is expressed relative to an
 //! [`Anchor`]: an open handle on one of three policy roots (the worktree, the
-//! per-worktree Git directory, the common Git directory). Relative paths are
+//! per-worktree Git directory, the common Git directory). Read-only
+//! standalone diffs also anchor explicit operand directories. Relative paths are
 //! `/`-separated native bytes; each component is resolved without following
 //! symbolic links, so a parent directory swapped for a symlink after the
 //! anchor was opened cannot redirect I/O outside its root.
@@ -51,6 +52,7 @@ pub(crate) enum Root {
     Worktree,
     GitDir,
     CommonDir,
+    ExplicitDiff,
 }
 
 /// Stable identity of a file: `(dev, ino)` on Unix, `(volume serial, file

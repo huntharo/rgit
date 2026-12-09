@@ -400,6 +400,8 @@ struct Node {
     tree: ObjectId,
 }
 
+type LogTip = (ObjectId, Vec<u8>);
+
 impl Repository {
     pub fn history_filtered(
         &self,
@@ -432,6 +434,11 @@ impl Repository {
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut changes = TreeChanges::new(self)?;
         let (tips, exclude) = self.log_tips(revisions, walk)?;
+        let mut sources = HashMap::new();
+        for (index, (tip, _)) in tips.iter().enumerate() {
+            sources.entry(*tip).or_insert(index);
+        }
+        let mut abbreviations = self.abbreviations(options.abbreviation)?;
         if options.follow && tips.len() > 1 {
             return Err(Error::UnsupportedCapability(
                 "--follow requires one starting commit",
@@ -443,7 +450,7 @@ impl Repository {
         let mut nodes = HashMap::new();
         let mut edges = 0usize;
         let mut bytes = 0usize;
-        let mut pending = tips.clone();
+        let mut pending: Vec<_> = tips.iter().map(|(id, _)| *id).collect();
         pending.extend(&exclude);
         while let Some(id) = pending.pop() {
             if nodes.contains_key(&id) {
@@ -493,13 +500,13 @@ impl Repository {
 
         let mut visible = HashMap::new();
         let mut children = HashMap::<_, usize>::new();
-        pending.extend(tips.iter().rev());
+        pending.extend(tips.iter().rev().map(|(id, _)| *id));
         let mut followed = HashMap::new();
         let mut renames = HashMap::new();
         if options.follow
-            && let Some(&tip) = tips.first()
+            && let Some((tip, _)) = tips.first()
         {
-            followed.insert(tip, paths[0].clone());
+            followed.insert(*tip, paths[0].clone());
         }
         while let Some(id) = pending.pop() {
             if excluded.contains(&id) || visible.contains_key(&id) {
@@ -564,7 +571,7 @@ impl Repository {
         let mut topological = Vec::new();
         let mut queued = HashSet::new();
         let mut entries = Vec::new();
-        for tip in tips {
+        for &(tip, _) in &tips {
             if visible.contains_key(&tip)
                 && (!topo || !children.contains_key(&tip))
                 && queued.insert(tip)
@@ -576,10 +583,13 @@ impl Repository {
                 }
             }
         }
-        topological.reverse();
+        // Start with the most recent independent tip. Parents made ready
+        // during traversal use the stack to keep each branch together.
+        topological.sort_by_key(|id| nodes[id].time);
         let mut skip = walk.skip;
         let mut decorations = self.log_decorations(options.decorate)?;
         let mut traversed = 0;
+        let mut simplified = HashMap::new();
         while let Some(id) = if topo {
             topological.pop()
         } else {
@@ -588,6 +598,7 @@ impl Repository {
             traversed += 1;
             let (parents, show) = &visible[&id];
             let node = &nodes[&id];
+            let source = sources[&id];
             let merge = node.parents.len() > 1;
             if *show
                 && (!walk.merges || merge)
@@ -649,9 +660,10 @@ impl Repository {
                         )?;
                         entries.push(HistoryEntry {
                             id,
-                            abbreviation: self.abbreviate(id)?,
+                            abbreviation: abbreviations.abbreviate(id)?,
+                            source: tips[source].1.clone(),
                             data: node.data.clone(),
-                            display_parents: graph_parents(parents, &visible)?,
+                            display_parents: graph_parents(parents, &visible, &mut simplified)?,
                             decorations: decorations.remove(&id).unwrap_or_default(),
                             files,
                             name_status: options.diff == HistoryDiff::NameStatus,
@@ -664,6 +676,7 @@ impl Repository {
                 }
             }
             for &parent in parents {
+                sources.entry(parent).or_insert(source);
                 let count = children
                     .get_mut(&parent)
                     .ok_or_else(|| store_corrupt("Missing commit parent edge"))?;
@@ -690,7 +703,7 @@ impl Repository {
         &self,
         revisions: &[&BStr],
         walk: &RevListOptions,
-    ) -> Result<(Vec<ObjectId>, Vec<ObjectId>), Error> {
+    ) -> Result<(Vec<LogTip>, Vec<ObjectId>), Error> {
         let mut tips = Vec::new();
         let mut excludes = Vec::new();
         let resolve = |name: &[u8]| {
@@ -714,33 +727,50 @@ impl Repository {
                     };
                     let left = BStr::new(left);
                     let right = BStr::new(right);
-                    tips.extend([self.commit_id(left)?, self.commit_id(right)?]);
+                    tips.extend([
+                        (self.commit_id(left)?, left.to_vec()),
+                        (self.commit_id(right)?, right.to_vec()),
+                    ]);
                     excludes.extend(self.merge_bases(left, right, GraphLimits::default())?);
                 } else {
                     excludes.push(resolve(&raw[..i])?);
-                    tips.push(resolve(&raw[i + 2..])?);
+                    let name = raw
+                        .get(i + 2..)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(b"HEAD");
+                    tips.push((resolve(name)?, name.to_vec()));
                 }
             } else {
-                tips.push(resolve(raw)?);
+                tips.push((resolve(raw)?, raw.to_vec()));
             }
         }
         if revisions.is_empty() && !walk.has_ref_selectors() {
-            tips.push(resolve(b"HEAD")?);
+            tips.push((resolve(b"HEAD")?, b"HEAD".to_vec()));
         }
         let db = self.inner.object_database()?;
         let mut reader = ReadSession::new(&db);
-        for (id, _) in self.history_refs(walk)? {
+        for (id, name) in self.history_refs(walk)? {
             let (oid, object) = reader.peel(id.oid(), None)?;
             if object.kind == ObjectKind::Commit.kernel() {
-                tips.push(oid.into());
+                tips.push((
+                    oid.into(),
+                    if name.is_empty() {
+                        b"HEAD".to_vec()
+                    } else {
+                        name
+                    },
+                ));
             }
         }
         let mut seen = HashSet::new();
-        tips.retain(|tip| seen.insert(*tip));
+        tips.retain(|(tip, _)| seen.insert(*tip));
         Ok((tips, excludes))
     }
 
-    fn log_decorations(&self, style: Decorate) -> Result<HashMap<ObjectId, Vec<Vec<u8>>>, Error> {
+    pub(crate) fn log_decorations(
+        &self,
+        style: Decorate,
+    ) -> Result<HashMap<ObjectId, Vec<Vec<u8>>>, Error> {
         let mut result = HashMap::<_, Vec<Vec<u8>>>::new();
         if style == Decorate::No {
             return Ok(result);
@@ -825,7 +855,12 @@ pub(crate) fn render_history_diff(
                 let old = row.before.as_ref().map(&mut version).transpose()?;
                 let new = row.after.as_ref().map(&mut version).transpose()?;
                 if style == HistoryDiff::Stat {
-                    diff.stats.push(file_stat(path, old.as_ref(), new.as_ref()));
+                    let display = rename.map_or_else(
+                        || path.clone(),
+                        |r| crate::diff::rename_stat_path(&r.from, &path),
+                    );
+                    diff.stats
+                        .push(file_stat(display, old.as_ref(), new.as_ref()));
                 } else if rename.is_none()
                     && old
                         .as_ref()
@@ -846,27 +881,37 @@ pub(crate) fn render_history_diff(
 fn graph_parents(
     parents: &[ObjectId],
     visible: &HashMap<ObjectId, (Vec<ObjectId>, bool)>,
+    simplified: &mut HashMap<ObjectId, Option<ObjectId>>,
 ) -> Result<Vec<ObjectId>, Error> {
-    let mut graph_parents = Vec::new();
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
     for &parent in parents {
         let mut current = parent;
-        for offset in 0..=visible.len() {
-            if offset == visible.len() {
-                return Err(store_corrupt("Cyclic simplified commit history"));
+        let mut chain = Vec::new();
+        let destination = loop {
+            if let Some(destination) = simplified.get(&current) {
+                break *destination;
             }
             match visible.get(&current) {
-                Some((_, true)) => {
-                    if !graph_parents.contains(&current) {
-                        graph_parents.push(current);
+                Some((_, true)) => break Some(current),
+                Some((parents, false)) if parents.len() == 1 => {
+                    if chain.len() >= visible.len() {
+                        return Err(store_corrupt("Cyclic simplified commit history"));
                     }
-                    break;
+                    chain.push(current);
+                    current = parents[0];
                 }
-                Some((parents, false)) if parents.len() == 1 => current = parents[0],
-                _ => break,
+                _ => break None,
             }
+        };
+        simplified.extend(chain.into_iter().map(|id| (id, destination)));
+        if let Some(id) = destination
+            && seen.insert(id)
+        {
+            result.push(id);
         }
     }
-    Ok(graph_parents)
+    Ok(result)
 }
 
 #[cfg(test)]

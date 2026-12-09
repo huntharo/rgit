@@ -16,3 +16,4 @@ import RgitSpec.TreePlumbing
 import RgitSpec.HistorySearch
 import RgitSpec.Ergonomics
 import RgitSpec.SigningWorktree
+import RgitSpec.InspectionOutput

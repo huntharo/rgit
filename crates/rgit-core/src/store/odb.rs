@@ -66,6 +66,11 @@ impl ObjectDatabase {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LoosePrefixes {
+    fanouts: BTreeMap<[u8; 2], Vec<(Vec<u8>, Kind)>>,
+}
+
 pub(crate) struct ReadSession<D> {
     db: D,
     catalog: Option<Option<Catalog>>,
@@ -238,13 +243,22 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
-        self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex))
+        self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex, None))
+    }
+
+    pub(crate) fn resolve_prefix_cached(
+        &mut self,
+        hex: &[u8],
+        loose: &mut LoosePrefixes,
+    ) -> Result<Option<Oid>, Error> {
+        self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex, Some(loose)))
     }
 
     fn find_prefix(
         db: &ObjectDatabase,
         catalog: Option<&mut Catalog>,
         hex: &[u8],
+        loose: Option<&mut LoosePrefixes>,
     ) -> Result<Option<Oid>, CatalogError> {
         let width = db.kind.byte_len();
         let mut full = [b'0'; 64];
@@ -259,19 +273,49 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             result = Some(oid);
             Ok(())
         };
-        let fanout = &hex[..2];
-        if db.objects.lstat(fanout).map_err(Error::from)?.is_some() {
-            for (name, kind) in db.objects.read_dir(fanout).map_err(Error::from)? {
-                if name.len() != width * 2 - 2 || !name.starts_with(&hex[2..]) {
-                    continue;
+        let fanout = [hex[0], hex[1]];
+        let load = || -> Result<_, Error> {
+            if db.objects.lstat(&fanout)?.is_some() {
+                Ok(db.objects.read_dir(&fanout)?)
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let sorted = loose.is_some();
+        let local;
+        let entries = if let Some(loose) = loose {
+            match loose.fanouts.entry(fanout) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let mut entries = load()?;
+                    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                    entry.insert(entries)
                 }
-                let spelling = [fanout, &name].concat();
-                if let Ok(oid) = Oid::from_hex(&spelling) {
-                    if !matches!(kind, Kind::File { .. }) {
-                        return Err(Error::Malformed("non-regular loose object").into());
-                    }
-                    record(oid)?;
+            }
+            .as_slice()
+        } else {
+            local = load()?;
+            &local
+        };
+        let suffix = &hex[2..];
+        let start = if sorted {
+            entries.partition_point(|(name, _)| name.as_slice() < suffix)
+        } else {
+            0
+        };
+        for (name, kind) in &entries[start..] {
+            if sorted && !name.starts_with(suffix) {
+                break;
+            }
+            if name.len() != width * 2 - 2 || !name.starts_with(suffix) {
+                continue;
+            }
+            let spelling = [&fanout[..], name].concat();
+            if let Ok(oid) = Oid::from_hex(&spelling) {
+                if !matches!(kind, Kind::File { .. }) {
+                    return Err(Error::Malformed("non-regular loose object").into());
                 }
+                record(oid)?;
             }
         }
         if let Some(catalog) = catalog {

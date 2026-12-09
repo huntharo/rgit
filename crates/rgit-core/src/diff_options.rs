@@ -1,0 +1,308 @@
+//! Content options for porcelain diffs. Pair classification and byte-preserving
+//! line alignment are shared by repository and standalone comparisons.
+
+use std::{io::Write, ops::Range};
+
+use similar::{Algorithm, DiffOp, DiffTag, capture_diff_slices, group_diff_ops};
+
+use crate::{Error, log_show::FileStat};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Whitespace {
+    #[default]
+    Exact,
+    Change,
+    All,
+}
+
+#[derive(Clone, Copy)]
+pub struct ContentDiff {
+    pub context: usize,
+    pub whitespace: Whitespace,
+    pub ignore_blank_lines: bool,
+    /// Printed ID length in patch headers. None retains full IDs.
+    pub abbreviation: Option<usize>,
+}
+
+impl Default for ContentDiff {
+    fn default() -> Self {
+        Self {
+            context: 3,
+            whitespace: Whitespace::Exact,
+            ignore_blank_lines: false,
+            abbreviation: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DiffFilter {
+    include: u16,
+    exclude: u16,
+    all_or_none: bool,
+}
+
+impl DiffFilter {
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let mut filter = Self::default();
+        for byte in text.bytes() {
+            if byte == b'*' {
+                filter.all_or_none = true;
+            } else {
+                let bit = status_bit(byte.to_ascii_uppercase()).ok_or(
+                    Error::UnsupportedCapability("unknown diff-filter change class"),
+                )?;
+                if byte.is_ascii_lowercase() {
+                    filter.exclude |= bit;
+                } else {
+                    filter.include |= bit;
+                }
+            }
+        }
+        Ok(filter)
+    }
+
+    pub(crate) fn all_or_none(&self) -> bool {
+        self.all_or_none
+    }
+
+    pub(crate) fn matches(&self, status: u8) -> bool {
+        status_bit(status).is_some_and(|bit| {
+            (self.include == 0 || self.include & bit != 0) && self.exclude & bit == 0
+        })
+    }
+
+    pub(crate) fn selects_all(&self, statuses: impl Iterator<Item = u8>) -> bool {
+        self.all_or_none && statuses.into_iter().any(|status| self.matches(status))
+    }
+}
+
+fn status_bit(status: u8) -> Option<u16> {
+    b"ACDMRTUXB"
+        .iter()
+        .position(|&byte| byte == status)
+        .map(|index| 1 << index)
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum WhitespaceError {
+    Trailing,
+    Indent,
+    Conflict,
+    BlankEof,
+}
+
+pub struct CheckLine {
+    pub number: usize,
+    pub errors: Vec<WhitespaceError>,
+    pub content: Vec<u8>,
+}
+
+pub struct CheckPath {
+    pub path: Vec<u8>,
+    pub lines: Vec<CheckLine>,
+}
+
+pub(crate) fn is_binary(old: &[u8], new: &[u8]) -> bool {
+    old.iter()
+        .take(8000)
+        .chain(new.iter().take(8000))
+        .any(|byte| *byte == 0)
+}
+
+pub(crate) struct TextChanges<'a> {
+    old: Vec<&'a [u8]>,
+    new: Vec<&'a [u8]>,
+    hunks: Vec<Vec<DiffOp>>,
+}
+
+impl<'a> TextChanges<'a> {
+    pub(crate) fn new(old: &'a [u8], new: &'a [u8], options: &ContentDiff) -> Self {
+        let old: Vec<_> = old.split_inclusive(|&byte| byte == b'\n').collect();
+        let new: Vec<_> = new.split_inclusive(|&byte| byte == b'\n').collect();
+        let ops = match options.whitespace {
+            Whitespace::Exact => capture_diff_slices(Algorithm::Myers, &old, &new),
+            mode => {
+                let keys = |lines: &[&[u8]]| {
+                    lines
+                        .iter()
+                        .map(|line| normalized(line, mode))
+                        .collect::<Vec<_>>()
+                };
+                capture_diff_slices(Algorithm::Myers, &keys(&old), &keys(&new))
+            }
+        };
+        let mut hunks = group_diff_ops(ops, options.context.min(old.len().max(new.len())));
+        if options.ignore_blank_lines {
+            hunks.retain(|hunk| {
+                edits(hunk.iter()).any(|op| {
+                    old[op.old_range()]
+                        .iter()
+                        .chain(&new[op.new_range()])
+                        .any(|line| !line.trim_ascii().is_empty())
+                })
+            });
+        }
+        Self { old, new, hunks }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hunks.is_empty()
+    }
+
+    pub(crate) fn count(&self, row: &mut FileStat) {
+        for op in edits(self.hunks.iter().flatten()) {
+            row.insertions += op.new_range().len();
+            row.deletions += op.old_range().len();
+        }
+    }
+
+    pub(crate) fn write_patch(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        let mut scanned = 0;
+        let mut heading = None;
+        for hunk in &self.hunks {
+            let Some((first, last)) = hunk.first().zip(hunk.last()) else {
+                continue;
+            };
+            let old = first.old_range().start..last.old_range().end;
+            let new = first.new_range().start..last.new_range().end;
+            write!(
+                out,
+                "@@ -{} +{} @@",
+                hunk_range(old.clone()),
+                hunk_range(new)
+            )?;
+            // Reuse the last identifier-like line across hunks so a
+            // long file with no section headings is scanned only once.
+            for &line in &self.old[scanned..old.start] {
+                if line
+                    .first()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || b"_$".contains(byte))
+                {
+                    heading = Some(line.trim_ascii_end());
+                }
+            }
+            scanned = old.start;
+            if let Some(heading) = heading {
+                out.push(b' ');
+                out.extend_from_slice(&heading[..heading.len().min(80)]);
+            }
+            out.push(b'\n');
+            for op in hunk {
+                let (tag, old, new) = op.as_tag_tuple();
+                if tag == DiffTag::Equal {
+                    for line in &self.new[new] {
+                        write_line(out, b' ', line);
+                    }
+                } else {
+                    for line in &self.old[old] {
+                        write_line(out, b'-', line);
+                    }
+                    for line in &self.new[new] {
+                        write_line(out, b'+', line);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Vec<CheckLine> {
+        let mut result = Vec::new();
+        let first_old_blank = trailing_blank_start(&self.old);
+        let first_new_blank = trailing_blank_start(&self.new);
+        // Existing blank lines at EOF are allowed. Report the first extra
+        // blank line attributed to an insertion.
+        let mut blank = (self.new.len() - first_new_blank) > (self.old.len() - first_old_blank);
+        for op in edits(self.hunks.iter().flatten()) {
+            for index in op.new_range() {
+                let content = self.new[index]
+                    .strip_suffix(b"\n")
+                    .unwrap_or(self.new[index]);
+                let mut errors = Vec::new();
+                if conflict_marker(content) {
+                    errors.push(WhitespaceError::Conflict);
+                }
+                if content
+                    .last()
+                    .is_some_and(|byte| byte.is_ascii_whitespace())
+                {
+                    errors.push(WhitespaceError::Trailing);
+                }
+                let indent = &content[..content
+                    .iter()
+                    .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+                    .count()];
+                if !content.trim_ascii().is_empty() && indent.windows(2).any(|pair| pair == b" \t")
+                {
+                    errors.push(WhitespaceError::Indent);
+                }
+                if blank && index >= first_new_blank {
+                    blank = false;
+                    errors.push(WhitespaceError::BlankEof);
+                }
+                if !errors.is_empty() {
+                    result.push(CheckLine {
+                        number: index + 1,
+                        errors,
+                        content: content.to_vec(),
+                    });
+                }
+            }
+        }
+        result
+    }
+}
+
+fn normalized(line: &[u8], mode: Whitespace) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(line.len());
+    let mut space = false;
+    for &byte in line {
+        if byte.is_ascii_whitespace() {
+            space = true;
+        } else {
+            if space && mode == Whitespace::Change {
+                normalized.push(b' ');
+            }
+            normalized.push(byte);
+            space = false;
+        }
+    }
+    normalized
+}
+
+fn edits<'a>(ops: impl Iterator<Item = &'a DiffOp>) -> impl Iterator<Item = &'a DiffOp> {
+    ops.filter(|op| op.tag() != DiffTag::Equal)
+}
+
+fn hunk_range(range: Range<usize>) -> String {
+    match range.len() {
+        0 => format!("{},0", range.start),
+        1 => (range.start + 1).to_string(),
+        len => format!("{},{len}", range.start + 1),
+    }
+}
+
+fn write_line(out: &mut Vec<u8>, prefix: u8, line: &[u8]) {
+    out.push(prefix);
+    out.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+        out.extend_from_slice(b"\n\\ No newline at end of file\n");
+    }
+}
+
+fn trailing_blank_start(lines: &[&[u8]]) -> usize {
+    lines.len()
+        - lines
+            .iter()
+            .rev()
+            .take_while(|line| line.trim_ascii().is_empty())
+            .count()
+}
+
+fn conflict_marker(line: &[u8]) -> bool {
+    [b'<', b'=', b'>'].into_iter().any(|marker| {
+        line.get(..7).is_some_and(|prefix| prefix == [marker; 7])
+            && line.get(7).is_some_and(|byte| byte.is_ascii_whitespace())
+    })
+}

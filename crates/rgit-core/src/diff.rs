@@ -2,6 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
+use crate::diff_options::{CheckPath, ContentDiff, DiffFilter, TextChanges, is_binary};
+use crate::diff_plumbing::{DiffEndpoint, RawDiff};
 use crate::fsx::{Anchor, Kind, Meta};
 use crate::inspection::{InspectionObjects, Stat, Time, entries};
 use crate::log_show::{CommitDiff, HistoryDiff};
@@ -38,6 +40,24 @@ pub enum DiffSource<'a> {
     TreeToIndex(&'a crate::BStr),
     TreeToWorktree(&'a crate::BStr),
     Trees(&'a crate::BStr, &'a crate::BStr),
+}
+
+pub struct DiffRequest<'a> {
+    pub style: HistoryDiff,
+    pub renames: Option<u8>,
+    pub content: ContentDiff,
+    pub filter: &'a DiffFilter,
+    pub raw: bool,
+    pub check: bool,
+}
+
+#[derive(Default)]
+pub struct DiffReport {
+    pub entries: Vec<DiffChange>,
+    pub raw: Vec<RawDiff>,
+    pub issues: Vec<CheckPath>,
+    pub diff: CommitDiff,
+    pub different: bool,
 }
 
 impl Repository {
@@ -82,7 +102,33 @@ impl Repository {
         style: HistoryDiff,
         renames: Option<u8>,
     ) -> Result<(Vec<DiffChange>, CommitDiff), Error> {
+        let report = self.diff_report(
+            source,
+            paths,
+            &DiffRequest {
+                style,
+                renames,
+                content: ContentDiff::default(),
+                filter: &DiffFilter::default(),
+                raw: false,
+                check: false,
+            },
+        )?;
+        Ok((report.entries, report.diff))
+    }
+
+    pub fn diff_report(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        request: &DiffRequest<'_>,
+    ) -> Result<DiffReport, Error> {
         use DiffSource::{HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees};
+        let DiffRequest { style, renames, .. } = *request;
+        let payload = style != HistoryDiff::None || request.check;
+        let inspect_lines = request.check
+            || request.content.ignore_blank_lines
+            || request.content.whitespace != crate::diff_options::Whitespace::Exact;
 
         validate_literal_paths(paths)?;
         let selected = |path: &[u8]| {
@@ -142,7 +188,7 @@ impl Repository {
                             current.id = version.id;
                             current.intent_to_add = false;
                             working.push(current);
-                            if style != HistoryDiff::None || renames.is_some() {
+                            if payload || inspect_lines || renames.is_some() {
                                 versions.insert(entry.path.clone(), version);
                             }
                         }
@@ -179,9 +225,9 @@ impl Repository {
             })
             .collect();
         changes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let mut diff = CommitDiff::default();
-        if (style == HistoryDiff::None && renames.is_none()) || changes.is_empty() {
-            return Ok((changes, diff));
+        let mut report = DiffReport::default();
+        if changes.is_empty() {
+            return Ok(report);
         }
         let mut objects = InspectionObjects::new(self, &common)?;
         let before: BTreeMap<_, _> = old
@@ -211,56 +257,167 @@ impl Repository {
                 }
             }
         }
-        if style == HistoryDiff::None {
-            return Ok((changes, diff));
-        }
-        for change in &changes {
+        let all = request
+            .filter
+            .selects_all(changes.iter().map(|change| change.code));
+        changes.retain(|change| all || request.filter.matches(change.code));
+        let worktree = matches!(source, IndexToWorktree | TreeToWorktree(_));
+        for change in changes {
             let path = change.path.as_slice();
-            let old = before
-                .get(change.rename.as_ref().map_or(path, |rename| &rename.from))
-                // A removed intent-to-add path retains its historical empty-blob patch.
-                .filter(|entry| !entry.intent_to_add || change.code == b'D')
-                .map(|entry| diff_blob(&mut objects, entry))
-                .transpose()?;
-            let new = if let Some(version) = versions.remove(path) {
-                Some(version)
-            } else {
-                after
-                    .get(path)
+            let from = change.rename.as_ref().map_or(path, |rename| &rename.from);
+            let old_entry = before
+                .get(from)
+                .filter(|entry| !entry.intent_to_add || change.code == b'D');
+            let new_entry = after.get(path);
+            let mut stat = None;
+            if change.code != b'U' && (payload || inspect_lines) {
+                let old = old_entry
                     .map(|entry| diff_blob(&mut objects, entry))
-                    .transpose()?
-            };
-            if style == HistoryDiff::Stat {
+                    .transpose()?;
+                let new = if let Some(version) = versions.remove(path) {
+                    Some(version)
+                } else {
+                    new_entry
+                        .map(|entry| diff_blob(&mut objects, entry))
+                        .transpose()?
+                };
                 let display = change.rename.as_ref().map_or_else(
                     || change.path.clone(),
                     |rename| rename_stat_path(&rename.from, path),
                 );
-                diff.stats.push(crate::log_show::file_stat(
-                    display,
-                    old.as_ref(),
-                    new.as_ref(),
-                ));
-            } else if let Some(rename) = &change.rename {
-                render_change(
-                    &mut diff.patch,
-                    path,
-                    old.as_ref(),
-                    new.as_ref(),
-                    Some(rename),
-                )?;
-            } else if old
-                .as_ref()
-                .zip(new.as_ref())
-                .is_some_and(|(a, b)| a.mode & 0o170000 != b.mode & 0o170000)
-            {
-                render_patch(&mut diff.patch, path, old.as_ref(), None)?;
-                render_patch(&mut diff.patch, path, None, new.as_ref())?;
+                let pair = DiffPair {
+                    from,
+                    to: path,
+                    old: old.as_ref(),
+                    new: new.as_ref(),
+                    rename: change.rename.as_ref(),
+                };
+                let result = report_pair(&mut report, &pair, display, change.code, request)?;
+                // Name and raw output report original pairs for -w and
+                // -b. Blank-line suppression drops the pair entirely.
+                if !result.visible && request.content.ignore_blank_lines {
+                    continue;
+                }
+                stat = result.stat;
             } else {
-                render_patch(&mut diff.patch, path, old.as_ref(), new.as_ref())?;
+                report.different = true;
+            }
+            if request.raw || style == HistoryDiff::Stat {
+                let endpoint = |entry: &&IndexEntry, unset| DiffEndpoint {
+                    mode: entry.mode,
+                    id: if unset {
+                        ObjectId::null(entry.id.kind())
+                    } else {
+                        entry.id
+                    },
+                };
+                report.raw.push(RawDiff {
+                    path: change.path.clone(),
+                    from: change.rename.as_ref().map(|rename| rename.from.clone()),
+                    old: old_entry.map(|entry| endpoint(entry, false)),
+                    new: new_entry.map(|entry| endpoint(entry, worktree)),
+                    status: change.code,
+                    similarity: change.rename.as_ref().map(|rename| rename.score),
+                    stat,
+                });
+            }
+            report.entries.push(change);
+        }
+        Ok(report)
+    }
+}
+
+pub(crate) struct DiffPair<'a> {
+    pub(crate) from: &'a [u8],
+    pub(crate) to: &'a [u8],
+    pub(crate) old: Option<&'a Version>,
+    pub(crate) new: Option<&'a Version>,
+    pub(crate) rename: Option<&'a Rename>,
+}
+
+pub(crate) struct PairResult {
+    pub(crate) visible: bool,
+    pub(crate) stat: Option<crate::log_show::FileStat>,
+}
+
+pub(crate) fn report_pair(
+    report: &mut DiffReport,
+    pair: &DiffPair<'_>,
+    display: Vec<u8>,
+    status: u8,
+    request: &DiffRequest<'_>,
+) -> Result<PairResult, Error> {
+    let old = pair.old.map_or(&[][..], |version| version.data.as_slice());
+    let new = pair.new.map_or(&[][..], |version| version.data.as_slice());
+    let binary = is_binary(old, new);
+    let text = (old != new && !binary).then(|| TextChanges::new(old, new, &request.content));
+    let visible = status != b'M'
+        || pair
+            .old
+            .zip(pair.new)
+            .is_some_and(|(a, b)| a.mode != b.mode)
+        || binary && old != new
+        || text.as_ref().is_some_and(|text| !text.is_empty());
+    report.different |= visible;
+    let mut stat = None;
+    if visible {
+        if request.style == HistoryDiff::Stat {
+            let mut row = crate::log_show::FileStat {
+                path: display,
+                insertions: 0,
+                deletions: 0,
+                binary_sizes: (binary && old != new).then_some((old.len(), new.len())),
+            };
+            if let Some(text) = &text {
+                text.count(&mut row);
+            }
+            report.diff.stats.push(row.clone());
+            stat = Some(row);
+        }
+        if request.style == HistoryDiff::Patch {
+            if status == b'T' {
+                render_pair(
+                    &mut report.diff.patch,
+                    &DiffPair {
+                        to: pair.from,
+                        new: None,
+                        ..*pair
+                    },
+                    &request.content,
+                    None,
+                )?;
+                render_pair(
+                    &mut report.diff.patch,
+                    &DiffPair {
+                        from: pair.to,
+                        old: None,
+                        ..*pair
+                    },
+                    &request.content,
+                    None,
+                )?;
+            } else {
+                render_pair(
+                    &mut report.diff.patch,
+                    pair,
+                    &request.content,
+                    text.as_ref(),
+                )?;
             }
         }
-        Ok((changes, diff))
     }
+    if request.check
+        && let Some(text) = text
+    {
+        let lines = text.check();
+        if !lines.is_empty() {
+            report.issues.push(CheckPath {
+                path: pair.to.to_vec(),
+                lines,
+            });
+        }
+    }
+    Ok(PairResult { visible, stat })
 }
 
 pub(crate) fn detect_renames(
@@ -707,6 +864,29 @@ pub(crate) fn render_change(
     new: Option<&Version>,
     rename: Option<&Rename>,
 ) -> Result<(), Error> {
+    let pair = DiffPair {
+        from: rename.map_or(path, |r| &r.from),
+        to: path,
+        old,
+        new,
+        rename,
+    };
+    render_pair(output, &pair, &ContentDiff::default(), None)
+}
+
+fn render_pair(
+    output: &mut Vec<u8>,
+    pair: &DiffPair<'_>,
+    options: &ContentDiff,
+    text: Option<&TextChanges<'_>>,
+) -> Result<(), Error> {
+    let DiffPair {
+        from,
+        to: path,
+        old,
+        new,
+        rename,
+    } = *pair;
     if old.is_none() && new.is_none() {
         return Ok(());
     }
@@ -717,9 +897,8 @@ pub(crate) fn render_change(
     {
         return Ok(());
     }
-    let from = rename.map_or(path, |rename| &rename.from);
-    let a = patch_path(b"a/", from);
-    let b = patch_path(b"b/", path);
+    let a = patch_path(b"a/", from.strip_prefix(b"/").unwrap_or(from));
+    let b = patch_path(b"b/", path.strip_prefix(b"/").unwrap_or(path));
     output.extend_from_slice(b"diff --git ");
     output.extend_from_slice(&a);
     output.push(b' ');
@@ -755,14 +934,18 @@ pub(crate) fn render_change(
         .kind();
     let old_id = old.map_or(ObjectId::null(hash), |version| version.id);
     let new_id = new.map_or(ObjectId::null(hash), |version| version.id);
-    write!(output, "index {old_id}..{new_id}")?;
-    if let Some((old, _)) = old.zip(new).filter(|(old, new)| old.mode == new.mode) {
-        write!(output, " {:06o}", old.mode)?;
+    if old_id == new_id {
+        return Ok(());
     }
-    output.push(b'\n');
+    let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
+    let len = options
+        .abbreviation
+        .unwrap_or(old_id.len())
+        .clamp(4, old_id.len());
+    writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
     let old_data = old.map_or(&[][..], |version| version.data.as_slice());
     let new_data = new.map_or(&[][..], |version| version.data.as_slice());
-    if old_data == new_data {
+    if old_data == new_data || text.is_some_and(TextChanges::is_empty) {
         return Ok(());
     }
     let old_label = if old.is_some() {
@@ -775,12 +958,7 @@ pub(crate) fn render_change(
     } else {
         b"/dev/null"
     };
-    if old_data
-        .iter()
-        .take(8000)
-        .chain(new_data.iter().take(8000))
-        .any(|byte| *byte == 0)
-    {
+    if is_binary(old_data, new_data) {
         output.extend_from_slice(b"Binary files ");
         output.extend_from_slice(old_label);
         output.extend_from_slice(b" and ");
@@ -793,11 +971,34 @@ pub(crate) fn render_change(
     output.extend_from_slice(b"\n+++ ");
     output.extend_from_slice(new_label);
     output.push(b'\n');
-    let diff = similar::TextDiff::from_lines(old_data, new_data);
-    // UnifiedDiff::to_writer uses Display for each hunk in similar 2.7, which
-    // replaces invalid UTF-8. Hunk::to_writer writes the original byte slices.
-    for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
-        hunk.to_writer(&mut *output)?;
+    if let Some(text) = text {
+        text.write_patch(output)?;
+    } else if options.abbreviation.is_none()
+        && options.context == 3
+        && options.whitespace == crate::diff_options::Whitespace::Exact
+        && !options.ignore_blank_lines
+    {
+        let diff = similar::TextDiff::from_lines(old_data, new_data);
+        for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
+            hunk.to_writer(&mut *output)?;
+        }
+    } else {
+        TextChanges::new(old_data, new_data, options).write_patch(output)?;
     }
+    Ok(())
+}
+
+fn writeln_index(
+    output: &mut Vec<u8>,
+    old_id: &str,
+    new_id: &str,
+    old: Option<&Version>,
+    new: Option<&Version>,
+) -> Result<(), Error> {
+    write!(output, "index {old_id}..{new_id}")?;
+    if let Some((old, _)) = old.zip(new).filter(|(old, new)| old.mode == new.mode) {
+        write!(output, " {:06o}", old.mode)?;
+    }
+    output.push(b'\n');
     Ok(())
 }
