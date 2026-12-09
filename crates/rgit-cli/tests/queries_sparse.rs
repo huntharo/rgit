@@ -1,0 +1,775 @@
+//! C Git interoperability, independent reachability and sparse recovery oracles.
+#[allow(dead_code)]
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Output, Stdio};
+
+use support::{Result, git, git_command, rgit};
+
+fn fixture(hash: &str, backend: &str) -> Result<Option<tempfile::TempDir>> {
+    let tmp = tempfile::tempdir()?;
+    let out = git_command(tmp.path())
+        .args([
+            "init",
+            "-q",
+            "-b",
+            "main",
+            &format!("--object-format={hash}"),
+            &format!("--ref-format={backend}"),
+        ])
+        .output()?;
+    if !out.status.success()
+        && std::env::var_os("CI").is_none()
+        && String::from_utf8_lossy(&out.stderr).contains("unknown option")
+    {
+        if backend == "reftable" {
+            eprintln!("SKIP C Git lacks reftable support for {hash}");
+            return Ok(None);
+        }
+        git(
+            tmp.path(),
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                &format!("--object-format={hash}"),
+            ],
+        )?;
+    } else {
+        assert!(out.status.success(), "{hash}/{backend}: {out:?}");
+    }
+    git(tmp.path(), &["config", "user.name", "Test"])?;
+    git(
+        tmp.path(),
+        &["config", "user.email", "test@example.invalid"],
+    )?;
+    Ok(Some(tmp))
+}
+
+fn expect(root: &Path, args: &[&str], code: i32) -> Result<Output> {
+    let out = rgit(root, args)?;
+    assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+    Ok(out)
+}
+
+fn same(root: &Path, args: &[&str]) -> Result {
+    let actual = rgit(root, args)?;
+    let expected = git_command(root).args(args).output()?;
+    assert_eq!(
+        actual.status.code(),
+        expected.status.code(),
+        "{args:?}: {actual:?} vs {expected:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&actual.stdout),
+        String::from_utf8_lossy(&expected.stdout),
+        "{args:?}"
+    );
+    assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+    Ok(())
+}
+
+fn text(result: Output) -> Result<String> {
+    Ok(String::from_utf8(result.stdout)?.trim_end().to_owned())
+}
+
+fn graph_commit(
+    root: &Path,
+    tree: &str,
+    parents: &[&str],
+    time: usize,
+    message: &str,
+) -> Result<String> {
+    let mut command = git_command(root);
+    command
+        .env("GIT_COMMITTER_DATE", format!("@{time} +0000"))
+        .args(["commit-tree", tree, "-m", message]);
+    for parent in parents {
+        command.args(["-p", parent]);
+    }
+    let out = command.output()?;
+    assert!(out.status.success(), "{out:?}");
+    text(out)
+}
+
+#[test]
+fn queries_match_c_git_across_hashes_and_refs() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(tmp) = fixture(hash, backend)? else {
+                continue;
+            };
+            let root = tmp.path();
+            fs::write(root.join("tracked"), b"first\n")?;
+            git(root, &["add", "tracked"])?;
+            let tree = text(git(root, &["write-tree"])?)?;
+            let base = graph_commit(root, &tree, &[], 1_000_000_000, "base")?;
+            let left = graph_commit(root, &tree, &[&base], 1_000_000_003, "left")?;
+            let right = graph_commit(root, &tree, &[&base], 1_000_000_002, "right")?;
+            let merge = graph_commit(root, &tree, &[&left, &right], 1_000_000_005, "merge")?;
+            let later = graph_commit(root, &tree, &[&merge], 1_000_000_007, "later")?;
+            git(root, &["update-ref", "refs/heads/main", &later])?;
+            git(root, &["update-ref", "refs/heads/side", &left])?;
+            git(root, &["update-ref", "refs/remotes/origin/main", &right])?;
+            git(root, &["tag", "-am", "tag", "v0", &base])?;
+            git(root, &["tag", "v1-left", &left])?;
+            git(root, &["tag", "v1-right", &right])?;
+            git(root, &["tag", "-am", "newer base tag", "v2", &merge])?;
+            git(root, &["worktree", "list"])?;
+            fs::create_dir(root.join("inner"))?;
+            if backend == "files" {
+                git(root, &["pack-refs", "--all"])?;
+            }
+            git(root, &["repack", "-ad"])?;
+            for args in [
+                &["describe"][..],
+                &["describe", "--match", "v0", "--abbrev=12"],
+                &["describe", "--long", "--exact-match", "HEAD^"],
+                &["describe", "--always", "--exact-match"],
+                &["describe", "--tags", "--match", "v1-*"],
+                &["describe", "--abbrev=0"],
+                &["describe", "--abbrev=0", "--always", "--match=missing"],
+                &["describe", "--dirty=-changed"],
+                &["rev-list", "HEAD"],
+                &["rev-list", "--all", "--reverse", "-n", "3", "--skip=1"],
+                &["rev-list", "--objects", "--all"],
+                &["rev-list", "--count", "--objects", "--all"],
+                &["rev-list", "--merges", "--branches"],
+                &["rev-list", "--no-merges", "--first-parent", "HEAD"],
+                &["rev-list", "--count", "--tags"],
+                &["rev-list", "--remotes"],
+                &["rev-list", "v0..HEAD", "^side"],
+                &["rev-list", "--left-right", "side...origin/main"],
+                &["rev-list", "--left-right", "--count", "side...origin/main"],
+                &["rev-list", "--objects", "v0..HEAD"],
+                &["rev-list", "--objects", "refs/tags/v0"],
+                &["rev-list", "--objects", "HEAD^{tree}"],
+                &["rev-list", "--objects", "HEAD:tracked"],
+                &["rev-list", "--left-right", "--objects", "--count", "HEAD"],
+                &["rev-parse", "HEAD", "side~1", "v0^{}"],
+                &[
+                    "rev-parse",
+                    "--show-object-format",
+                    "--show-ref-format",
+                    "--git-dir",
+                    "--git-common-dir",
+                    "--show-prefix",
+                    "--is-inside-work-tree",
+                    "--is-inside-git-dir",
+                ],
+                &["rev-parse", "--abbrev-ref", "HEAD", "side", "HEAD^"],
+                &["rev-parse", "--short=11", "HEAD"],
+                &["rev-parse", "--short", "HEAD", "side"],
+                &["symbolic-ref", "--short", "HEAD"],
+                &["symbolic-ref", "-q", "refs/heads/side"],
+            ] {
+                same(root, args)?;
+            }
+            same(
+                &root.join("inner"),
+                &[
+                    "rev-parse",
+                    "--git-dir",
+                    "--git-common-dir",
+                    "--show-prefix",
+                    "--is-inside-work-tree",
+                    "--is-inside-git-dir",
+                ],
+            )?;
+            if backend == "files" {
+                same(
+                    &root.join(".git/objects"),
+                    &[
+                        "rev-parse",
+                        "--git-dir",
+                        "--git-common-dir",
+                        "--show-prefix",
+                        "--is-inside-work-tree",
+                        "--is-inside-git-dir",
+                    ],
+                )?;
+            }
+            expect(
+                root,
+                &[
+                    "symbolic-ref",
+                    "-m",
+                    "record alias",
+                    "refs/heads/alias",
+                    "refs/heads/main",
+                ],
+                0,
+            )?;
+            assert_eq!(
+                text(git(root, &["symbolic-ref", "refs/heads/alias"])?)?,
+                "refs/heads/main"
+            );
+            assert_eq!(
+                text(git(
+                    root,
+                    &["reflog", "show", "--format=%gs", "refs/heads/alias"]
+                )?)?,
+                "record alias"
+            );
+            expect(
+                root,
+                &["symbolic-ref", "refs/heads/alias2", "refs/heads/alias"],
+                0,
+            )?;
+            same(root, &["symbolic-ref", "--short", "refs/heads/alias2"])?;
+            expect(
+                root,
+                &["symbolic-ref", "refs/heads/main", "refs/heads/alias2"],
+                128,
+            )?;
+            expect(root, &["symbolic-ref", "-d", "refs/heads/alias2"], 0)?;
+            expect(root, &["symbolic-ref", "-d", "refs/heads/alias"], 0)?;
+            same(root, &["symbolic-ref", "-q", "refs/heads/alias"])?;
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn seeded_revision_ranges_match_independent_ancestor_sets() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let Some(tmp) = fixture(hash, "files")? else {
+            continue;
+        };
+        let root = tmp.path();
+        let tree = text(git(root, &["write-tree"])?)?;
+        let mut state = 42u64;
+        let mut next = |limit: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 32) as usize % limit
+        };
+        let mut ids: Vec<String> = Vec::new();
+        let mut ancestors: Vec<BTreeSet<String>> = Vec::new();
+        for i in 0..32 {
+            let indices = if i == 0 {
+                BTreeSet::new()
+            } else {
+                (0..=next(3)).map(|_| next(i)).collect()
+            };
+            let parents: Vec<_> = indices.iter().map(|&index| ids[index].as_str()).collect();
+            let commit = graph_commit(
+                root,
+                &tree,
+                &parents,
+                1_000_000_000 + next(128),
+                &format!("node {i}"),
+            )?;
+            let closure = indices
+                .into_iter()
+                .flat_map(|index| ancestors[index].iter().cloned())
+                .chain(std::iter::once(commit.clone()))
+                .collect();
+            ancestors.push(closure);
+            ids.push(commit);
+        }
+        for i in 0..20 {
+            let a = next(ids.len());
+            let b = next(ids.len());
+            for symmetric in [false, true] {
+                let dots = if symmetric { "..." } else { ".." };
+                let range = format!("{}{dots}{}", ids[a], ids[b]);
+                let expected: BTreeSet<_> = if symmetric {
+                    ancestors[a]
+                        .symmetric_difference(&ancestors[b])
+                        .cloned()
+                        .collect()
+                } else {
+                    ancestors[b].difference(&ancestors[a]).cloned().collect()
+                };
+                for output in [
+                    expect(root, &["rev-list", &range], 0)?,
+                    git(root, &["rev-list", &range])?,
+                ] {
+                    let actual: BTreeSet<_> = text(output)?.lines().map(str::to_owned).collect();
+                    assert_eq!(actual, expected, "{hash} graph run {i}: {a}{dots}{b}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn piped(root: &Path, args: &[&str], input: &[u8], ours: bool) -> Result<Output> {
+    let mut command = if ours {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+        command.arg("-C").arg(root);
+        command
+    } else {
+        git_command(root)
+    };
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("stdin pipe")?.write_all(input)?;
+    Ok(child.wait_with_output()?)
+}
+
+#[test]
+fn metadata_diagnostics_match_output_and_exit_codes() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(tmp) = fixture(hash, backend)? else {
+                continue;
+            };
+            let root = tmp.path();
+            fs::create_dir_all(root.join("nested/closed"))?;
+            fs::write(root.join(".gitignore"), b"*.tmp\n!open.tmp\nclosed/\n")?;
+            fs::write(root.join(".git/info/exclude"), b"info-file\n")?;
+            fs::write(root.join("nested/.gitignore"), b"!ok.tmp\n")?;
+            fs::write(
+                root.join(".gitattributes"),
+                b"*.rs text linguist=rust -diff\nplain !linguist\n",
+            )?;
+            fs::write(
+                root.join("nested/.gitattributes"),
+                b"*.rs linguist=nested\n",
+            )?;
+            fs::write(root.join("tracked.tmp"), b"tracked\n")?;
+            git(root, &["add", "-f", "tracked.tmp", "nested/.gitattributes"])?;
+            fs::remove_file(root.join("nested/.gitattributes"))?;
+            for args in [
+                &[
+                    "check-ignore",
+                    "-vn",
+                    "--",
+                    "open.tmp",
+                    "nested/closed/ok.tmp",
+                    "nothing",
+                    "info-file",
+                ][..],
+                &["check-ignore", "-v", "tracked.tmp"],
+                &["check-ignore", "-v", "--no-index", "tracked.tmp"],
+                &["check-ignore", "-q", "missing"],
+                &["check-ignore", "-z", "tracked.tmp"],
+                &[
+                    "check-attr",
+                    "text",
+                    "linguist",
+                    "diff",
+                    "--",
+                    "a.rs",
+                    "nested/a.rs",
+                    "plain",
+                ],
+                &["check-attr", "-a", "a.rs"],
+                &["check-attr", "--all", "-z", "a.rs"],
+            ] {
+                same(root, args)?;
+            }
+            same(
+                &root.join("nested"),
+                &["check-ignore", "-vn", "../open.tmp", "ok.tmp"],
+            )?;
+            expect(root, &["check-ignore", "../escape"], 128)?;
+            // Unix accepts arbitrary pathname bytes. Windows lookups use
+            // UTF-16, so use a representable non-ASCII pathname there.
+            #[cfg(unix)]
+            let nul_input = &b"abc\xff.tmp\0open.tmp\0plain\0"[..];
+            #[cfg(not(unix))]
+            let nul_input = "café.tmp\0open.tmp\0plain\0".as_bytes();
+            for (args, input) in [
+                (&["check-ignore", "-vz", "--stdin"][..], nul_input),
+                (
+                    &["check-ignore", "-vn", "--stdin"][..],
+                    &b"\"quoted\\040xx.tmp\"\nplain\n"[..],
+                ),
+                (
+                    &["check-attr", "-z", "--stdin", "text"][..],
+                    &b"nested/a.rs\0plain\0"[..],
+                ),
+            ] {
+                let actual = piped(root, args, input, true)?;
+                let expected = piped(root, args, input, false)?;
+                assert_eq!(
+                    actual.status.code(),
+                    expected.status.code(),
+                    "{actual:?} vs {expected:?}"
+                );
+                assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sparse_fixture(root: &Path) -> Result {
+    for path in [
+        "app/src",
+        "app/test",
+        "docs/mapped",
+        "docs/deep",
+        "other/lib",
+    ] {
+        fs::create_dir_all(root.join(path).parent().ok_or("parent")?)?;
+        let contents = if path == "docs/mapped" {
+            vec![b'x'; 8192]
+        } else {
+            path.as_bytes().to_vec()
+        };
+        fs::write(root.join(path), contents)?;
+    }
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "tree"])?;
+    Ok(())
+}
+
+type ProjectionSnapshot = BTreeMap<String, (bool, Option<Vec<u8>>)>;
+
+fn projection(root: &Path) -> Result<ProjectionSnapshot> {
+    let mut files = BTreeMap::new();
+    for line in text(git(root, &["ls-files", "-t"])?)?.lines() {
+        let (flag, path) = line.split_once(' ').ok_or("ls-files output")?;
+        let bytes = match fs::read(root.join(path)) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        files.insert(path.to_owned(), (flag == "S", bytes));
+    }
+    Ok(files)
+}
+
+#[test]
+fn sparse_checkout_matches_c_git_index_and_worktree_projection() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(actual) = fixture(hash, backend)? else {
+                continue;
+            };
+            let Some(expected) = fixture(hash, backend)? else {
+                continue;
+            };
+            sparse_fixture(actual.path())?;
+            sparse_fixture(expected.path())?;
+            for args in [
+                &["sparse-checkout", "init"][..],
+                &["sparse-checkout", "set", "app"],
+                &["sparse-checkout", "add", "other"],
+                &[
+                    "sparse-checkout",
+                    "set",
+                    "--no-cone",
+                    "/docs/",
+                    "!/docs/deep",
+                ],
+                &["sparse-checkout", "add", "/other/"],
+                &["sparse-checkout", "reapply"],
+                &["sparse-checkout", "disable"],
+            ] {
+                expect(actual.path(), args, 0)?;
+                git(expected.path(), args)?;
+                assert_eq!(
+                    projection(actual.path())?,
+                    projection(expected.path())?,
+                    "{hash}/{backend}: {args:?}"
+                );
+                assert!(
+                    git(actual.path(), &["status", "--porcelain"])?
+                        .stdout
+                        .is_empty()
+                );
+                assert!(
+                    git(actual.path(), &["diff", "--cached", "--name-only"])?
+                        .stdout
+                        .is_empty()
+                );
+                if !args.contains(&"disable") {
+                    same(actual.path(), &["sparse-checkout", "list"])?;
+                }
+                git(actual.path(), &["fsck", "--strict"])?;
+            }
+            let root = actual.path();
+            fs::write(root.join("docs/mapped"), b"dirty")?;
+            let before = projection(root)?;
+            expect(root, &["sparse-checkout", "set", "app"], 128)?;
+            assert_eq!(projection(root)?, before);
+            assert!(!root.join(".git/rgit-sparse-checkout").exists());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn sparse_checkout_recovers_each_publication_boundary_from_fresh_process() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for (phase, abort) in [
+            ("sparse-checkout.prepared", false),
+            ("sparse-checkout.journaled", false),
+            ("checkout.after-leaf", true),
+            ("sparse-checkout.worktree", false),
+            ("sparse-checkout.patterns", false),
+            ("sparse-checkout.config", false),
+            ("sparse-checkout.index", false),
+        ] {
+            let Some(tmp) = fixture(hash, "files")? else {
+                continue;
+            };
+            let root = tmp.path();
+            sparse_fixture(root)?;
+            let initial = projection(root)?;
+            let signal = if abort {
+                phase.to_owned()
+            } else {
+                format!("{phase}:error")
+            };
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+                .env("RGIT_FAILPOINT", signal)
+                .arg("-C")
+                .arg(root)
+                .args(["sparse-checkout", "set", "app"])
+                .output()?;
+            assert!(!out.status.success(), "{hash}/{phase}: {out:?}");
+            let gitdir = root.join(".git");
+            let journal = gitdir.join("rgit-sparse-checkout");
+            assert_eq!(journal.exists(), phase != "sparse-checkout.prepared");
+            let locks = [
+                "config.lock",
+                "index.lock",
+                "info/sparse-checkout.lock",
+                "rgit-sparse-checkout-operation.lock",
+            ];
+            if abort {
+                let held = fs::read(gitdir.join(locks[1]))?;
+                expect(root, &["sparse-checkout", "reapply"], 128)?;
+                assert_eq!(fs::read(gitdir.join(locks[1]))?, held);
+                for lock in locks {
+                    fs::remove_file(gitdir.join(lock))?;
+                }
+            }
+            if !journal.exists() {
+                assert_eq!(projection(root)?, initial);
+                expect(root, &["sparse-checkout", "set", "app"], 0)?;
+            } else {
+                expect(root, &["sparse-checkout", "reapply"], 0)?;
+            }
+            assert!(!journal.exists());
+            assert_eq!(text(expect(root, &["sparse-checkout", "list"], 0)?)?, "app");
+            for (path, (skipped, bytes)) in projection(root)? {
+                assert_eq!(skipped, !path.starts_with("app/"), "{hash}/{phase}/{path}");
+                assert_eq!(
+                    bytes,
+                    if skipped {
+                        None
+                    } else {
+                        initial[&path].1.clone()
+                    }
+                );
+            }
+            git(root, &["fsck", "--strict"])?;
+            expect(root, &["sparse-checkout", "disable"], 0)?;
+            assert_eq!(projection(root)?, initial);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_apfs_live_and_final_unmap_sparse_checkout_refuses_dirty_file() -> Result {
+    let helper =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lifecycle_support/apfs_write_gate.py");
+    for hash in ["sha1", "sha256"] {
+        for phase in ["live", "final-unmap"] {
+            let Some(tmp) = fixture(hash, "files")? else {
+                continue;
+            };
+            let root = tmp.path();
+            sparse_fixture(root)?;
+            fs::rename(root.join("docs/mapped"), root.join("mapped"))?;
+            git(root, &["add", "-A"])?;
+            git(root, &["commit", "-qm", "prepare mmap path"])?;
+            // A root file is excluded by this non-cone projection.
+            let baseline = fs::read(root.join("mapped"))?;
+            let index = fs::read(root.join(".git/index"))?;
+            let config = fs::read(root.join(".git/config"))?;
+            let out = std::process::Command::new("python3")
+                .arg(&helper)
+                .arg(root)
+                .arg(phase)
+                .args(["::command::", env!("CARGO_BIN_EXE_rgit"), "-C"])
+                .arg(root)
+                .args(["sparse-checkout", "set", "--no-cone", "/app/"])
+                .output()?;
+            assert!(out.status.success(), "{out:?}");
+            let stdout = String::from_utf8(out.stdout)?;
+            if stdout.contains("STATUS SKIP") && std::env::var_os("CI").is_none() {
+                eprintln!("{stdout}");
+                continue;
+            }
+            assert!(stdout.contains("STATUS PASS APFS"), "{stdout}");
+            assert!(stdout.contains("RESULT 128 "), "{stdout}");
+            assert_eq!(
+                fs::read(root.join("mapped"))?,
+                baseline.iter().map(|byte| byte ^ 1).collect::<Vec<_>>()
+            );
+            assert_eq!(fs::read(root.join(".git/index"))?, index);
+            assert_eq!(fs::read(root.join(".git/config"))?, config);
+            assert!(!root.join(".git/rgit-sparse-checkout").exists());
+            eprintln!("PASS native APFS sparse checkout {hash} {phase}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn submodule_status_handles_nested_uninitialized_changed_and_conflicted_gitlinks() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let Some(parent) = fixture(hash, "files")? else {
+            continue;
+        };
+        let Some(child) = fixture(hash, "files")? else {
+            continue;
+        };
+        let Some(grandchild) = fixture(hash, "files")? else {
+            continue;
+        };
+        git(
+            grandchild.path(),
+            &["commit", "--allow-empty", "-qm", "grandchild"],
+        )?;
+        let nested = grandchild.path().to_str().ok_or("fixture path")?;
+        git(
+            child.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                nested,
+                "nested",
+            ],
+        )?;
+        git(child.path(), &["commit", "-qm", "child"])?;
+        git(child.path(), &["tag", "module-release"])?;
+        let url = child.path().to_str().ok_or("fixture path")?;
+        let root = parent.path();
+        git(
+            root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                url,
+                "dep",
+            ],
+        )?;
+        git(root, &["commit", "-qm", "parent"])?;
+        same(root, &["submodule", "status", "--recursive"])?;
+        git(
+            root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ],
+        )?;
+        same(root, &["submodule", "status", "--recursive"])?;
+        git(
+            &root.join("dep"),
+            &["commit", "--allow-empty", "-qm", "changed"],
+        )?;
+        same(root, &["submodule", "status"])?;
+
+        let expected = text(git(root, &["rev-parse", "HEAD:dep"])?)?;
+        let actual = text(git(&root.join("dep"), &["rev-parse", "HEAD"])?)?;
+        let mut child = git_command(root)
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        write!(
+            child.stdin.take().ok_or("index-info stdin")?,
+            "0 {}\tdep\n160000 {expected} 1\tdep\n160000 {expected} 2\tdep\n160000 {actual} 3\tdep\n",
+            "0".repeat(expected.len())
+        )?;
+        let out = child.wait_with_output()?;
+        assert!(out.status.success(), "{out:?}");
+        same(root, &["submodule", "status"])?;
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn symbolic_ref_refusals_preserve_original_refs_and_foreign_locks() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(tmp) = fixture(hash, backend)? else {
+                continue;
+            };
+            let root = tmp.path();
+            git(root, &["commit", "--allow-empty", "-qm", "base"])?;
+            git(root, &["branch", "target"])?;
+            let lock = if backend == "files" {
+                root.join(".git/HEAD.lock")
+            } else {
+                root.join(".git/reftable/tables.list.lock")
+            };
+            fs::write(&lock, b"foreign writer")?;
+            expect(root, &["symbolic-ref", "HEAD", "refs/heads/target"], 128)?;
+            assert_eq!(fs::read(&lock)?, b"foreign writer");
+            fs::remove_file(&lock)?;
+            let interrupted = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+                .env("RGIT_FAILPOINT", "symbolic-ref.prepared:error")
+                .arg("-C")
+                .arg(root)
+                .args([
+                    "symbolic-ref",
+                    "-m",
+                    "move HEAD",
+                    "HEAD",
+                    "refs/heads/target",
+                ])
+                .output()?;
+            assert_eq!(interrupted.status.code(), Some(128), "{interrupted:?}");
+            assert_eq!(
+                text(git(root, &["symbolic-ref", "HEAD"])?)?,
+                "refs/heads/main"
+            );
+            assert!(!lock.exists());
+            expect(
+                root,
+                &[
+                    "symbolic-ref",
+                    "-m",
+                    "move HEAD",
+                    "HEAD",
+                    "refs/heads/target",
+                ],
+                0,
+            )?;
+            assert_eq!(
+                text(git(root, &["symbolic-ref", "HEAD"])?)?,
+                "refs/heads/target"
+            );
+            assert_eq!(
+                text(git(root, &["reflog", "-1", "--format=%gs", "HEAD"])?)?,
+                "move HEAD"
+            );
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}

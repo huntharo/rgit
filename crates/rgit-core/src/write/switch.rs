@@ -765,7 +765,7 @@ impl Checkout {
 // Conversion support is deliberately bounded to repositories whose relevant
 // attribute sources contain no conversion assignments. Include target-side
 // attributes even when they are unchanged in the index or absent on disk.
-fn check_attributes(
+pub(super) fn check_attributes(
     repo: &LocalRepository,
     wt: Option<&Anchor>,
     target: &Tree,

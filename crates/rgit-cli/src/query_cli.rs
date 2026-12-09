@@ -1,0 +1,682 @@
+use std::borrow::Cow;
+use std::ffi::OsString;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Subcommand};
+use rgit_core::check_meta::decode_path_line;
+use rgit_core::describe::DescribeOptions;
+use rgit_core::rev_list::{RevListOptions, Side};
+use rgit_core::store::attributes::Attribute;
+use rgit_core::submodule::SubmoduleState;
+use rgit_core::write::RefLog;
+use rgit_core::{BStr, GraphLimits, Repository};
+
+use crate::{
+    Command, Result, git_path_bytes, identity, os_bytes, repo_relative, worktree_prefix,
+    write_entry_path, write_path,
+};
+
+#[derive(Args)]
+pub struct Describe {
+    #[arg(long)]
+    tags: bool,
+    #[arg(long)]
+    always: bool,
+    #[arg(long)]
+    exact_match: bool,
+    #[arg(long)]
+    long: bool,
+    #[arg(long, require_equals = true)]
+    abbrev: Option<usize>,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "-dirty")]
+    dirty: Option<OsString>,
+    #[arg(long = "match")]
+    patterns: Vec<OsString>,
+    revision: Option<OsString>,
+}
+
+#[derive(Args)]
+pub struct RevList {
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    branches: bool,
+    #[arg(long)]
+    tags: bool,
+    #[arg(long)]
+    remotes: bool,
+    #[arg(long)]
+    first_parent: bool,
+    #[arg(long)]
+    merges: bool,
+    #[arg(long)]
+    no_merges: bool,
+    #[arg(short = 'n', long)]
+    max_count: Option<usize>,
+    #[arg(long, default_value_t = 0)]
+    skip: usize,
+    #[arg(long)]
+    reverse: bool,
+    #[arg(long)]
+    left_right: bool,
+    #[arg(long)]
+    count: bool,
+    #[arg(long)]
+    objects: bool,
+    revisions: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct OrderedArgs {
+    #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+    args: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct SymbolicRef {
+    #[arg(short = 'q', long)]
+    quiet: bool,
+    #[arg(long)]
+    short: bool,
+    #[arg(short = 'd', long)]
+    delete: bool,
+    #[arg(short = 'm')]
+    reason: Option<OsString>,
+    name: OsString,
+    target: Option<OsString>,
+}
+
+#[derive(Args)]
+pub struct CheckIgnore {
+    #[arg(short = 'q', long)]
+    quiet: bool,
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    #[arg(short = 'n', long)]
+    non_matching: bool,
+    #[arg(long)]
+    no_index: bool,
+    #[arg(short = 'z')]
+    nul: bool,
+    #[arg(long)]
+    stdin: bool,
+    paths: Vec<OsString>,
+}
+
+#[derive(Subcommand)]
+pub enum Submodule {
+    /// List indexed gitlinks and their checked-out commits.
+    Status {
+        #[arg(long)]
+        recursive: bool,
+    },
+}
+
+pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+    let discover = || Repository::discover_queries(directory);
+    let code = match command {
+        Command::Describe(args) => {
+            let repo = discover()?;
+            let opts = DescribeOptions {
+                tags: args.tags,
+                always: args.always,
+                exact_match: args.exact_match,
+                long: args.long,
+                abbrev: args.abbrev,
+                dirty: args
+                    .dirty
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
+                patterns: &operands(&args.patterns)?,
+            };
+            out.write_all(
+                &repo.describe(args.revision.as_deref().map(os_bytes).transpose()?, &opts)?,
+            )?;
+            writeln!(out)?;
+            0
+        }
+        Command::RevList(args) => rev_list(&discover()?, out, args)?,
+        Command::RevParse(args) => rev_parse(&discover()?, directory, out, &args.args)?,
+        Command::SymbolicRef(args) => symbolic_ref(&discover()?, out, args)?,
+        Command::CheckIgnore(args) => check_ignore(&discover()?, directory, out, args)?,
+        Command::CheckAttr(args) => check_attr(&discover()?, directory, out, &args.args)?,
+        Command::Submodule {
+            action: Submodule::Status { recursive },
+        } => {
+            let repo = discover()?;
+            for row in repo.submodule_status(*recursive)? {
+                let state = match row.state {
+                    SubmoduleState::Uninitialized => '-',
+                    SubmoduleState::Clean => ' ',
+                    SubmoduleState::Different => '+',
+                    SubmoduleState::Unmerged => 'U',
+                };
+                write!(out, "{state}{} ", row.id)?;
+                out.write_all(&row.path)?;
+                if let Some(description) = row.description {
+                    out.write_all(b" (")?;
+                    out.write_all(&description)?;
+                    out.write_all(b")")?;
+                }
+                writeln!(out)?;
+            }
+            0
+        }
+        Command::SparseCheckout { action } => {
+            crate::sparse_cli::run(action, &discover()?, directory, out)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(code))
+}
+
+fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {
+    values.iter().map(|arg| os_bytes(arg)).collect()
+}
+
+fn rev_list(repo: &Repository, out: &mut impl Write, args: &RevList) -> Result<u8> {
+    if args.revisions.is_empty() && !(args.all || args.branches || args.tags || args.remotes) {
+        return Err("rev-list needs at least one revision or ref selector".into());
+    }
+    if args.count && args.left_right && args.objects {
+        return Err("marked counting and --objects cannot be used together".into());
+    }
+    let options = RevListOptions {
+        all: args.all,
+        branches: args.branches,
+        tags: args.tags,
+        remotes: args.remotes,
+        first_parent: args.first_parent,
+        merges: args.merges,
+        no_merges: args.no_merges,
+        max_count: args.max_count,
+        skip: args.skip,
+        reverse: args.reverse,
+        objects: args.objects,
+    };
+    let result = repo.rev_list(
+        &operands(&args.revisions)?,
+        &options,
+        GraphLimits::default(),
+    )?;
+    if args.count {
+        if args.left_right {
+            let left = result
+                .commits
+                .iter()
+                .filter(|entry| entry.side == Side::Left)
+                .count();
+            writeln!(
+                out,
+                "{left}\t{}",
+                result.commits.len() - left + result.objects.len()
+            )?;
+        } else {
+            writeln!(out, "{}", result.commits.len() + result.objects.len())?;
+        }
+        return Ok(0);
+    }
+    for entry in result.commits {
+        if args.left_right {
+            out.write_all(if entry.side == Side::Left { b"<" } else { b">" })?;
+        }
+        writeln!(out, "{}", entry.id)?;
+    }
+    for entry in result.objects {
+        write!(out, "{} ", entry.id)?;
+        let name = entry
+            .name
+            .split(|&byte| byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        out.write_all(name)?;
+        writeln!(out)?;
+    }
+    Ok(0)
+}
+
+fn rev_parse(
+    repo: &Repository,
+    directory: &Path,
+    out: &mut impl Write,
+    args: &[OsString],
+) -> Result<u8> {
+    let git = dunce::canonicalize(repo.git_dir())?;
+    let common = dunce::canonicalize(repo.common_dir())?;
+    let worktree = repo
+        .work_dir()
+        .filter(|root| directory.starts_with(root) && !directory.starts_with(&git));
+    let mut verify = false;
+    let mut quiet = false;
+    let mut short = None;
+    let mut symbolic = false;
+    let mut candidates = Vec::new();
+    let mut flags = true;
+    for arg in args {
+        let raw: &[u8] = os_bytes(arg)?.as_ref();
+        let operand = match (flags, raw) {
+            (true, b"--verify") => {
+                verify = true;
+                false
+            }
+            (true, b"-q" | b"--quiet") => {
+                quiet = true;
+                false
+            }
+            (true, b"--short") => {
+                verify = true;
+                short = Some(None);
+                false
+            }
+            (true, b"--abbrev-ref" | b"--abbrev-ref=strict" | b"--abbrev-ref=loose") => {
+                symbolic = true;
+                false
+            }
+            (true, b"--end-of-options") => {
+                flags = false;
+                false
+            }
+            (true, b"--show-toplevel") => {
+                write_path(
+                    out,
+                    worktree.ok_or("this operation must be run in a work tree")?,
+                )?;
+                false
+            }
+            (true, b"--absolute-git-dir") => {
+                write_path(out, &git)?;
+                false
+            }
+            (true, b"--git-dir") => {
+                if git == directory {
+                    writeln!(out, ".")?;
+                } else if worktree == Some(directory) && git == directory.join(".git") {
+                    writeln!(out, ".git")?;
+                } else {
+                    write_path(out, &git)?;
+                }
+                false
+            }
+            (true, b"--git-common-dir") => {
+                let relative = if worktree.is_some_and(|root| common.starts_with(root)) {
+                    relative_path(directory, &common)
+                } else if common == directory {
+                    PathBuf::from(".")
+                } else {
+                    common.clone()
+                };
+                out.write_all(&git_path_bytes(&relative)?)?;
+                writeln!(out)?;
+                false
+            }
+            (true, b"--show-prefix") => {
+                if worktree.is_some() {
+                    let prefix = worktree_prefix(repo, directory)?;
+                    if !prefix.is_empty() {
+                        out.write_all(&prefix)?;
+                        out.write_all(b"/")?;
+                    }
+                }
+                writeln!(out)?;
+                false
+            }
+            (true, b"--is-inside-work-tree") => {
+                writeln!(out, "{}", worktree.is_some())?;
+                false
+            }
+            (true, b"--is-inside-git-dir") => {
+                writeln!(out, "{}", directory.starts_with(&git))?;
+                false
+            }
+            (true, b"--is-bare-repository") => {
+                writeln!(out, "{}", repo.is_bare())?;
+                false
+            }
+            (true, b"--is-shallow-repository") => {
+                writeln!(out, "{}", repo.is_shallow()?)?;
+                false
+            }
+            (
+                true,
+                b"--show-object-format"
+                | b"--show-object-format=storage"
+                | b"--show-object-format=input"
+                | b"--show-object-format=output",
+            ) => {
+                writeln!(out, "{}", repo.object_format_name())?;
+                false
+            }
+            (true, b"--show-ref-format") => {
+                writeln!(out, "{}", repo.ref_format_name())?;
+                false
+            }
+            (true, raw) if raw.starts_with(b"--short=") => {
+                verify = true;
+                short = Some(Some(std::str::from_utf8(&raw[8..])?.parse::<usize>()?));
+                false
+            }
+            (true, raw) if raw.starts_with(b"-") => {
+                out.write_all(raw)?;
+                writeln!(out)?;
+                false
+            }
+            _ => true,
+        };
+        if operand {
+            if verify {
+                candidates.push(raw);
+            } else {
+                revision(repo, out, raw, symbolic, None)?;
+            }
+        }
+    }
+    if verify {
+        if let [raw] = candidates.as_slice() {
+            if let Err(error) = revision(repo, out, raw, symbolic, short) {
+                if quiet {
+                    return Ok(1);
+                }
+                return Err(error);
+            }
+        } else {
+            if quiet {
+                return Ok(1);
+            }
+            return Err("Needed a single revision".into());
+        }
+    }
+    Ok(0)
+}
+
+fn revision(
+    repo: &Repository,
+    out: &mut impl Write,
+    raw: &[u8],
+    symbolic: bool,
+    short: Option<Option<usize>>,
+) -> Result<()> {
+    if symbolic {
+        if let Some(name) = repo.revision_short_ref(raw)? {
+            out.write_all(&name)?;
+            writeln!(out)?;
+        }
+    } else {
+        let id = repo.resolve(BStr::new(raw))?;
+        if let Some(length) = short {
+            writeln!(out, "{}", repo.abbreviate_to(id, length)?)?;
+        } else {
+            writeln!(out, "{id}")?;
+        }
+    }
+    Ok(())
+}
+
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let mut common = from;
+    let mut result = PathBuf::new();
+    while !to.starts_with(common) {
+        let Some(parent) = common.parent() else {
+            return to.to_path_buf();
+        };
+        common = parent;
+        result.push("..");
+    }
+    if let Ok(suffix) = to.strip_prefix(common) {
+        result.push(suffix);
+    }
+    if result.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        result
+    }
+}
+
+fn symbolic_ref(repo: &Repository, out: &mut impl Write, args: &SymbolicRef) -> Result<u8> {
+    let name = os_bytes(&args.name)?;
+    if let Some(target) = args.target.as_deref().map(os_bytes).transpose()? {
+        if args.delete {
+            return Err("symbolic-ref -d accepts one name".into());
+        }
+        let log = args
+            .reason
+            .as_deref()
+            .map(|reason| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+                    .try_into()?;
+                Ok::<_, Box<dyn std::error::Error>>(RefLog {
+                    committer: identity(repo, "COMMITTER", now)?,
+                    message: os_bytes(reason)?.to_vec(),
+                })
+            })
+            .transpose()?;
+        repo.edit_symbolic_ref(name, Some(target), log.as_ref())?;
+    } else if args.delete {
+        repo.edit_symbolic_ref(name, None, None)?;
+    } else if let Some(target) = repo.symbolic_reference(name, args.short)? {
+        out.write_all(&target)?;
+        writeln!(out)?;
+    } else {
+        if !args.quiet {
+            eprintln!("fatal: ref {name} is not a symbolic ref");
+            return Ok(128);
+        }
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn check_ignore(
+    repo: &Repository,
+    directory: &Path,
+    out: &mut impl Write,
+    args: &CheckIgnore,
+) -> Result<u8> {
+    if args.nul && !args.stdin
+        || args.non_matching && !args.verbose
+        || args.quiet && (args.verbose || args.paths.len() > 1)
+        || args.stdin && !args.paths.is_empty()
+        || !args.stdin && args.paths.is_empty()
+    {
+        return Err("invalid check-ignore pathname or output options".into());
+    }
+    let query = repo.metadata_query(!args.no_index)?;
+    let prefix = worktree_prefix(repo, directory)?;
+    let mut matched = false;
+    paths(&args.paths, args.stdin, args.nul, |arg| {
+        let path = normalize(repo, &prefix, arg)?;
+        let rule = query
+            .check_ignore(&path)?
+            .filter(|rule| args.verbose || rule.ignored);
+        matched |= rule.is_some();
+        if args.quiet || rule.is_none() && !args.non_matching {
+            return Ok(());
+        }
+        if args.verbose {
+            let (source, line, pattern) =
+                rule.as_ref()
+                    .map_or((&[][..], String::new(), &[][..]), |rule| {
+                        (
+                            rule.source.as_slice(),
+                            rule.line.to_string(),
+                            rule.pattern.as_slice(),
+                        )
+                    });
+            let separator = if args.nul { 0 } else { b':' };
+            let full_source;
+            let source = if source == b"info/exclude" {
+                let root = repo
+                    .work_dir()
+                    .ok_or("missing worktree for ignore source")?;
+                let common = repo.common_dir();
+                let base = if common == root.join(".git") {
+                    PathBuf::from(".git")
+                } else {
+                    common.to_path_buf()
+                };
+                full_source = base.join("info/exclude");
+                git_path_bytes(&full_source)?
+            } else {
+                Cow::Borrowed(source)
+            };
+            field(out, &source, separator)?;
+            out.write_all(line.as_bytes())?;
+            out.write_all(&[separator])?;
+            out.write_all(pattern)?;
+            out.write_all(&[if args.nul { 0 } else { b'\t' }])?;
+        }
+        let ending = if args.nul { 0 } else { b'\n' };
+        field(out, arg, ending)?;
+        out.flush()?;
+        Ok(())
+    })?;
+    Ok(u8::from(!matched))
+}
+
+fn check_attr(
+    repo: &Repository,
+    directory: &Path,
+    out: &mut impl Write,
+    args: &[OsString],
+) -> Result<u8> {
+    let mut all = false;
+    let mut nul = false;
+    let mut stdin = false;
+    let mut separator = None;
+    let mut positional = Vec::new();
+    for arg in args {
+        if separator.is_none() {
+            let raw: &[u8] = os_bytes(arg)?.as_ref();
+            match raw {
+                b"-az" | b"-za" => {
+                    all = true;
+                    nul = true;
+                    continue;
+                }
+                b"-a" | b"--all" => {
+                    all = true;
+                    continue;
+                }
+                b"-z" => {
+                    nul = true;
+                    continue;
+                }
+                b"--stdin" => {
+                    stdin = true;
+                    continue;
+                }
+                b"--" => {
+                    separator = Some(positional.len());
+                    continue;
+                }
+                raw if raw.starts_with(b"-") => return Err("unknown check-attr option".into()),
+                _ => {}
+            }
+        }
+        positional.push(arg.clone());
+    }
+    let split = separator.unwrap_or(if stdin {
+        positional.len()
+    } else {
+        usize::from(!all)
+    });
+    if all && split != 0 || !all && split == 0 || split > positional.len() {
+        return Err("check-attr requires attribute names or --all".into());
+    }
+    let (attrs, path_args) = positional.split_at(split);
+    if stdin != path_args.is_empty() {
+        return Err("check-attr requires pathname arguments or --stdin".into());
+    }
+    let names = operands(attrs)?;
+    let names: Vec<&[u8]> = names.iter().map(|name| name.as_ref()).collect();
+    let prefix = if repo.work_dir().is_some() {
+        worktree_prefix(repo, directory)?
+    } else {
+        Vec::new()
+    };
+    let mut query = repo.metadata_query(true)?;
+    paths(path_args, stdin, nul, |arg| {
+        let path = normalize(repo, &prefix, arg)?;
+        for (name, value) in query.check_attributes(&path, &names, all)? {
+            field(out, arg, if nul { 0 } else { b':' })?;
+            if !nul {
+                out.write_all(b" ")?;
+            }
+            out.write_all(&name)?;
+            out.write_all(if nul { b"\0" } else { b": " })?;
+            out.write_all(match &value {
+                Attribute::Set => b"set",
+                Attribute::Unset => b"unset",
+                Attribute::Unspecified => b"unspecified",
+                Attribute::Value(value) => value,
+            })?;
+            out.write_all(&[if nul { 0 } else { b'\n' }])?;
+        }
+        out.flush()?;
+        Ok(())
+    })?;
+    Ok(0)
+}
+
+fn normalize(repo: &Repository, prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
+    let root = repo
+        .work_dir()
+        .map(|root| os_bytes(root.as_os_str()))
+        .transpose()?;
+    if path.starts_with(b"/") {
+        let root: &[u8] = root.ok_or("absolute path without a worktree")?.as_ref();
+        let relative = path
+            .strip_prefix(root)
+            .and_then(|tail| tail.strip_prefix(b"/"))
+            .ok_or("pathname is outside the repository")?;
+        repo_relative(&[], BStr::new(relative))
+    } else {
+        repo_relative(prefix, BStr::new(path))
+    }
+}
+
+fn paths(
+    args: &[OsString],
+    stdin: bool,
+    nul: bool,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    if stdin {
+        let delimiter = if nul { 0 } else { b'\n' };
+        let mut input = io::stdin().lock();
+        let mut line = Vec::new();
+        while input.read_until(delimiter, &mut line)? != 0 {
+            if line.last() == Some(&delimiter) {
+                line.pop();
+            }
+            if nul {
+                visit(&line)?;
+            } else {
+                visit(&decode_path_line(&line)?)?;
+            }
+            line.clear();
+        }
+    } else {
+        for arg in args {
+            visit(os_bytes(arg)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn field(out: &mut impl Write, raw: &[u8], ending: u8) -> Result<()> {
+    if ending == 0 {
+        write_entry_path(out, raw, true, false)?;
+    } else {
+        let mut encoded = Vec::new();
+        write_entry_path(&mut encoded, raw, false, false)?;
+        encoded.pop();
+        out.write_all(&encoded)?;
+        out.write_all(&[ending])?;
+    }
+    Ok(())
+}

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::num::NonZeroU32;
@@ -23,7 +24,9 @@ mod patch_cli;
 mod plumbing_cli;
 mod porcelain_v2;
 mod pretty;
+mod query_cli;
 mod ref_format;
+mod sparse_cli;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -201,7 +204,26 @@ enum Command {
     },
     Fsck(maintenance::Fsck),
     Clean(maintenance::Clean),
-    RevParse(RevParse),
+    /// Resolve revisions and report repository paths and formats.
+    RevParse(query_cli::OrderedArgs),
+    /// Describe a commit using the nearest reachable tag.
+    Describe(query_cli::Describe),
+    /// Read, set or delete a symbolic reference.
+    SymbolicRef(query_cli::SymbolicRef),
+    /// Diagnose ignore rules for paths.
+    CheckIgnore(query_cli::CheckIgnore),
+    /// Diagnose attributes for paths.
+    CheckAttr(query_cli::OrderedArgs),
+    /// Inspect indexed submodules.
+    Submodule {
+        #[command(subcommand)]
+        action: query_cli::Submodule,
+    },
+    /// Manage the sparse worktree projection.
+    SparseCheckout {
+        #[command(subcommand)]
+        action: sparse_cli::SparseCheckout,
+    },
     /// Read object metadata and contents.
     CatFile(plumbing_cli::CatFile),
     HashObject(plumbing_cli::HashObject),
@@ -309,12 +331,8 @@ enum Command {
         left: OsString,
         right: OsString,
     },
-    /// Count the unique commits reachable from one revision.
-    RevList {
-        #[arg(long, required = true)]
-        count: bool,
-        revision: OsString,
-    },
+    /// List reachable commits and objects.
+    RevList(query_cli::RevList),
 }
 
 // Keep transport argument construction out of the top-level parser frame.
@@ -421,22 +439,6 @@ enum WorktreeCommand {
         force: bool,
         path: PathBuf,
     },
-}
-
-#[derive(Args)]
-#[command(group(ArgGroup::new("query").required(true).multiple(false)
-    .args(["show_toplevel", "absolute_git_dir", "is_bare_repository", "is_shallow_repository", "verify"])))]
-struct RevParse {
-    #[arg(long)]
-    show_toplevel: bool,
-    #[arg(long)]
-    absolute_git_dir: bool,
-    #[arg(long)]
-    is_bare_repository: bool,
-    #[arg(long)]
-    is_shallow_repository: bool,
-    #[arg(long, value_name = "REVISION")]
-    verify: Option<OsString>,
 }
 
 #[derive(Subcommand)]
@@ -558,6 +560,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         out.flush()?;
         return Ok(0);
     }
+    if let Some(code) = query_cli::run(&cli.command, &directory, out)? {
+        out.flush()?;
+        return Ok(code);
+    }
     if let Some(code) = run_local(&cli.command, &directory, out)? {
         return Ok(code);
     }
@@ -581,9 +587,6 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         return Ok(code);
     }
     let repo = match cli.command {
-        Command::RevParse(ref query) if query.is_shallow_repository => {
-            Repository::discover_history(&directory)?
-        }
         Command::Diff { .. } | Command::Status { .. } | Command::ShowRef | Command::Refs { .. } => {
             Repository::discover_history(&directory)?
         }
@@ -808,22 +811,14 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
                 out.write_all(b"\n")?;
             }
         }
-        Command::RevParse(query) => {
-            if query.show_toplevel {
-                let path = repo
-                    .work_dir()
-                    .ok_or("this operation must be run in a work tree")?;
-                write_path(out, path)?;
-            } else if query.absolute_git_dir {
-                write_path(out, repo.git_dir())?;
-            } else if query.is_bare_repository {
-                writeln!(out, "{}", repo.is_bare())?;
-            } else if query.is_shallow_repository {
-                writeln!(out, "{}", repo.is_shallow()?)?;
-            } else if let Some(revision) = query.verify {
-                writeln!(out, "{}", repo.resolve(os_bytes(&revision)?)?)?;
-            }
-        }
+        Command::RevParse(_)
+        | Command::RevList(_)
+        | Command::Describe(_)
+        | Command::SymbolicRef(_)
+        | Command::CheckIgnore(_)
+        | Command::CheckAttr(_)
+        | Command::Submodule { .. }
+        | Command::SparseCheckout { .. } => unreachable!("query command was handled above"),
         Command::ShowRef => {
             let references = repo.references()?;
             if references.is_empty() {
@@ -991,13 +986,6 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
             for id in bases.into_iter().take(if all { usize::MAX } else { 1 }) {
                 writeln!(out, "{id}")?;
             }
-        }
-        Command::RevList { revision, .. } => {
-            writeln!(
-                out,
-                "{}",
-                repo.ancestor_count(os_bytes(&revision)?, GraphLimits::default())?
-            )?;
         }
     }
     out.flush()?;
@@ -1473,15 +1461,24 @@ fn parse_date(date: &str) -> Option<(i64, i32)> {
 
 fn write_path(out: &mut impl Write, path: &Path) -> Result<()> {
     let path = dunce::canonicalize(path)?;
-    #[cfg(windows)]
-    let path = PathBuf::from(
-        path.to_str()
-            .ok_or("path is not valid UTF-8")?
-            .replace('\\', "/"),
-    );
-    out.write_all(os_bytes(path.as_os_str())?)?;
+    out.write_all(&git_path_bytes(&path)?)?;
     writeln!(out)?;
     Ok(())
+}
+
+/// Render an already computed filesystem path using Git's output separators.
+fn git_path_bytes(path: &Path) -> Result<Cow<'_, [u8]>> {
+    let bytes: &[u8] = os_bytes(path.as_os_str())?.as_ref();
+    #[cfg(windows)]
+    if bytes.contains(&b'\\') {
+        return Ok(Cow::Owned(
+            bytes
+                .iter()
+                .map(|&byte| if byte == b'\\' { b'/' } else { byte })
+                .collect(),
+        ));
+    }
+    Ok(Cow::Borrowed(bytes))
 }
 
 fn rename_threshold(spec: &str) -> Result<u8> {

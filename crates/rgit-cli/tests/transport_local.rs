@@ -108,10 +108,15 @@ fn local_shallow_transport_matches_c_git() -> Result {
                 git(&actual, &["tag", "-l"])?.stdout,
                 git(&cgit, &["tag", "-l"])?.stdout
             );
-            assert_eq!(
-                run(&actual, &["rev-parse", "--is-shallow-repository"])?.stdout,
-                b"true\n"
-            );
+            let queries = [
+                "rev-parse",
+                "--show-object-format",
+                "--is-shallow-repository",
+                "--show-ref-format",
+            ];
+            for clone in [&actual, &cgit] {
+                assert_eq!(run(clone, &queries)?.stdout, git(clone, &queries)?.stdout);
+            }
             assert_eq!(
                 run(&actual, &["rev-list", "--count", "HEAD"])?.stdout,
                 b"2\n"

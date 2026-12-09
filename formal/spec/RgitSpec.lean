@@ -11,3 +11,4 @@ import RgitSpec.Merge
 import RgitSpec.CommitGraph
 import RgitSpec.PatchExchange
 import RgitSpec.RefMigration
+import RgitSpec.Queries
