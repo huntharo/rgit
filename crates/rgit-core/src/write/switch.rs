@@ -179,8 +179,9 @@ impl LocalRepository {
     }
 
     pub(super) fn tree(&self, id: Option<Oid>) -> Result<Tree, Error> {
-        let mut leaves = BTreeMap::new();
-        let Some(id) = id else { return Ok(leaves) };
+        let Some(id) = id else {
+            return Ok(BTreeMap::new());
+        };
         let db = self.store.object_database().map_err(boxed)?;
         let data = read_commit(&db, id)?.data;
         let mut header = headers(&data, b"tree ");
@@ -194,6 +195,11 @@ impl LocalRepository {
             return Err(WorkflowError::Malformed("duplicate commit tree").into());
         }
         self.sync_object(id)?;
+        self.flatten_tree(&db, root)
+    }
+
+    pub(super) fn flatten_tree(&self, db: &ObjectDatabase, root: Oid) -> Result<Tree, Error> {
+        let mut leaves = BTreeMap::new();
         let mut pending = vec![(Vec::new(), root, 0)];
         let mut count = 0;
         while let Some((prefix, oid, depth)) = pending.pop() {
@@ -364,7 +370,7 @@ fn entry(path: &[u8], leaf: Leaf) -> Entry<'_> {
     }
 }
 
-fn validate_names<'a>(
+pub(super) fn validate_names<'a>(
     repo: &LocalRepository,
     names: impl Iterator<Item = &'a [u8]>,
 ) -> Result<(), Error> {
@@ -492,7 +498,13 @@ impl Checkout {
                 let meta = observe(wt, parent)?;
                 self.observed.insert(parent.to_vec(), meta);
                 match meta.map(|meta| meta.kind) {
-                    Some(Kind::Dir) => {}
+                    Some(Kind::Dir) => {
+                        if wt.lstat(&join(parent, b".git"))?.is_some() {
+                            return Err(Error::UnsupportedCapability(
+                                "checkout into a nested repository",
+                            ));
+                        }
+                    }
                     Some(Kind::File { .. } | Kind::Symlink)
                         if self.remove.contains(parent)
                             || (!require_clean
@@ -574,7 +586,7 @@ impl Checkout {
         Ok(())
     }
 
-    fn confirm(&self, wt: &Anchor) -> Result<(), Error> {
+    pub(super) fn confirm(&self, wt: &Anchor) -> Result<(), Error> {
         for (path, expected) in &self.observed {
             if !same_identity(*expected, observe(wt, path)?) {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
@@ -582,6 +594,20 @@ impl Checkout {
         }
         for (path, expected) in &self.clean {
             if !matches_content(wt, path, expected, self.trust_mode)? {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refuse_untracked_overwrites(&self, source: &Tree) -> Result<(), Error> {
+        for path in self.write.keys() {
+            if !source.contains_key(path)
+                && self
+                    .observed
+                    .get(path)
+                    .is_some_and(|observed| observed.is_some_and(|meta| meta.kind != Kind::Dir))
+            {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
         }
@@ -783,11 +809,15 @@ fn observe(wt: &Anchor, path: &[u8]) -> Result<Option<Meta>, Error> {
     wt.lstat(path)
 }
 
-fn same_identity(a: Option<Meta>, b: Option<Meta>) -> bool {
+pub(super) fn same_identity(a: Option<Meta>, b: Option<Meta>) -> bool {
     a.map(|m| (m.id, m.kind)) == b.map(|m| (m.id, m.kind))
 }
 
-fn require_identity(wt: &Anchor, path: &[u8], expected: Option<Meta>) -> Result<(), Error> {
+pub(super) fn require_identity(
+    wt: &Anchor,
+    path: &[u8],
+    expected: Option<Meta>,
+) -> Result<(), Error> {
     if !same_identity(expected, observe(wt, path)?) {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }

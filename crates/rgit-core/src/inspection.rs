@@ -49,7 +49,11 @@ impl Repository {
         }
     }
 
-    fn tree_entries_at(&self, common: &Anchor, mut id: ObjectId) -> Result<Vec<IndexEntry>, Error> {
+    pub(crate) fn tree_entries_at(
+        &self,
+        common: &Anchor,
+        mut id: ObjectId,
+    ) -> Result<Vec<IndexEntry>, Error> {
         let mut objects = InspectionObjects::new(self, common)?;
         let kind = self.object_hash();
         for _ in 0..64 {

@@ -346,6 +346,48 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::fetch_cas_and_crash_visibility_have_independent_git_observers"
+    },
+    "REQ-APFS-353": {
+      "statement": "Daily worktree operations handle live and final-unmap APFS content changes with closed mapper descriptors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_write_gates.rs::native_apfs_live_and_final_unmap_daily_workflows"
+    },
+    "REQ-WRITE-353": {
+      "statement": "Fresh processes recover daily workflow state after interrupted publication, including stash preservation after interrupted pop.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/daily_workflows.rs::daily_publications_reopen_after_refusals_and_interruptions"
+    },
+    "REQ-WRITE-354": {
+      "statement": "Both Git implementations can read and apply saved stash state, and a conflicting pop preserves the saved entry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/daily_workflows.rs::stash_round_trips_across_tools_and_conflicting_pop_preserves_the_stack"
+    },
+    "REQ-FS-353": {
+      "statement": "Daily worktree writes refuse symlinked ancestors, special leaves, and untracked worktree obstructions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/daily_workflows.rs::worktree_edits_refuse_symlink_parents_fifos_and_untracked_obstructions"
+    },
+    "REQ-WRITE-355": {
+      "statement": "A conflicting or interrupted stash apply preserves saved entries.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Daily.failed_apply_preserves_saved"
+    },
+    "REQ-WRITE-356": {
+      "statement": "A stash drop with a stale accepted snapshot preserves saved entries.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Daily.stale_snapshot_preserves_saved"
+    },
+    "REQ-WRITE-357": {
+      "statement": "With a clean synced stash application and a matching stack snapshot, pop removes the selected entry.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Daily.clean_apply_removes_selected"
     }
   }
 }

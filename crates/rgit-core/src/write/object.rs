@@ -53,38 +53,52 @@ impl Repository {
         kind: ObjectKind,
         data: &[u8],
     ) -> Result<ObjectId, Error> {
-        let id = hash_object(self.object_hash(), kind, data)?;
-        let objects = common.sub(b"objects")?;
-        let (fanout, name) = loose_names(&id)?;
-        if existing_loose(&objects, &id)? {
-            return Ok(id);
-        }
-        if !id.is_empty_tree() && self.object_is_present_at(common, id)? {
-            // Packed objects are already durable.
-            return Ok(id);
-        }
-        super::failpoint("object.before-fanout")?;
-        if objects.mkdir(&fanout)? {
-            objects.sync()?;
-        }
-        let fan = objects.sub(&fanout)?;
-        let temporary = write_temporary(&fan, kind, data)?;
-        let published = publish(&fan, &temporary, &name, &id);
-        // Remove only our own temporary file (absent after a rename). A
-        // competitor's entry at the object name is never touched.
-        let removed = match fan.unlink(&temporary) {
-            Err(Error::Io(error)) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(Error::Io(error))
-            }
-            _ => Ok(()),
-        };
-        published?;
-        removed?;
-        fan.sync()?;
-        same_entry(common, &fan, &id)?;
-        Ok(id)
+        install_object(common, self.object_hash(), kind, data)
     }
+}
 
+pub(super) fn install_object(
+    common: &Anchor,
+    hash: HashKind,
+    kind: ObjectKind,
+    data: &[u8],
+) -> Result<ObjectId, Error> {
+    let id = hash_object(hash, kind, data)?;
+    let objects = common.sub(b"objects")?;
+    let (fanout, name) = loose_names(&id)?;
+    if existing_loose(&objects, &id)? {
+        return Ok(id);
+    }
+    if !id.is_empty_tree() {
+        match crate::store::odb::ObjectDatabase::open(common, hash)?.read(id.oid()) {
+            Ok(_) => return Ok(id), // Packed objects are already durable.
+            Err(crate::store::Error::MissingObject(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    super::failpoint("object.before-fanout")?;
+    if objects.mkdir(&fanout)? {
+        objects.sync()?;
+    }
+    let fan = objects.sub(&fanout)?;
+    let temporary = write_temporary(&fan, kind, data)?;
+    let published = publish(&fan, &temporary, &name, &id);
+    // Remove only our own temporary file (absent after a rename). A
+    // competitor's entry at the object name is never touched.
+    let removed = match fan.unlink(&temporary) {
+        Err(Error::Io(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(Error::Io(error))
+        }
+        _ => Ok(()),
+    };
+    published?;
+    removed?;
+    fan.sync()?;
+    same_entry(common, &fan, &id)?;
+    Ok(id)
+}
+
+impl Repository {
     pub(crate) fn object_is_present_at(
         &self,
         common: &Anchor,

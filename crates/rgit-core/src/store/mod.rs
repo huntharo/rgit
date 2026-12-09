@@ -13,7 +13,7 @@ pub mod ignore;
 pub mod odb;
 pub mod refs;
 
-mod glob;
+pub(crate) mod glob;
 pub(crate) mod loose;
 mod midx;
 pub(crate) mod pack;

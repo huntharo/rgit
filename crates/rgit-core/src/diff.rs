@@ -16,9 +16,9 @@ pub struct DiffEntry {
 }
 
 pub(crate) struct Version {
-    mode: u32,
-    id: ObjectId,
-    data: Vec<u8>,
+    pub(crate) mode: u32,
+    pub(crate) id: ObjectId,
+    pub(crate) data: Vec<u8>,
 }
 
 impl Repository {
@@ -410,7 +410,7 @@ fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     quoted
 }
 
-fn render_patch(
+pub(crate) fn render_patch(
     output: &mut Vec<u8>,
     path: &[u8],
     old: Option<&Version>,

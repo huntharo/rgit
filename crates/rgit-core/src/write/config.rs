@@ -1,0 +1,192 @@
+//! Repository-local configuration edits preserve untouched source bytes.
+
+use std::ops::Range;
+
+use crate::{
+    Error,
+    store::config::{Config, Entry},
+};
+
+use super::{
+    LockFile,
+    branch::{LocalRepository, WorkflowError, boxed, read},
+    failpoint,
+};
+
+const CONFIG: &[u8] = b"config";
+const LIMIT: usize = 8 * 1024 * 1024;
+
+pub(super) type Edit = (Range<usize>, Vec<u8>);
+
+impl LocalRepository {
+    pub fn local_config(&self) -> Result<Config, Error> {
+        Config::parse(read(&self.common, CONFIG, LIMIT)?.unwrap_or_default()).map_err(boxed)
+    }
+
+    pub fn config_get(&self, key: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        let (section, subsection, name) = split_key(key)?;
+        Ok(self
+            .local_config()?
+            .entries()
+            .iter()
+            .filter(|entry| matches(entry, section, subsection, name))
+            .map(|entry| entry.value.clone().unwrap_or_default())
+            .collect())
+    }
+
+    pub fn config_set(&self, key: &[u8], value: &[u8]) -> Result<bool, Error> {
+        self.config_change(key, Some(value), false)
+    }
+
+    pub fn config_unset(&self, key: &[u8], all: bool) -> Result<bool, Error> {
+        self.config_change(key, None, all)
+    }
+
+    fn config_change(&self, key: &[u8], value: Option<&[u8]>, all: bool) -> Result<bool, Error> {
+        let (section, subsection, name) = split_key(key)?;
+        self.edit_config(|config| {
+            let mut edits = Vec::new();
+            let replacement = value
+                .map(|value| assignment(name, value))
+                .transpose()?
+                .unwrap_or_default();
+            for (entry, range) in config.entries().iter().zip(&config.variables) {
+                if matches(entry, section, subsection, name) {
+                    edits.push((range.clone(), replacement.clone()));
+                }
+            }
+            if edits.len() > 1 && !all {
+                return Err(WorkflowError::Conflict(key.to_vec()).into());
+            }
+            if edits.is_empty() && value.is_some() {
+                let mut bytes = header(section, subsection)?;
+                bytes.extend_from_slice(b"\n\t");
+                bytes.extend_from_slice(&replacement);
+                bytes.push(b'\n');
+                edits.push(append(config, bytes));
+            }
+            Ok(edits)
+        })
+    }
+
+    pub(super) fn edit_config(
+        &self,
+        plan: impl FnOnce(&Config) -> Result<Vec<Edit>, Error>,
+    ) -> Result<bool, Error> {
+        self.edit_config_with(|config| Ok((plan(config)?, ())), |()| Ok(()))
+    }
+
+    pub(super) fn edit_config_with<T>(
+        &self,
+        plan: impl FnOnce(&Config) -> Result<(Vec<Edit>, T), Error>,
+        prerequisite: impl FnOnce(T) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        let snapshot = read(&self.common, CONFIG, LIMIT)?;
+        let config = Config::parse(snapshot.clone().unwrap_or_default()).map_err(boxed)?;
+        let (mut edits, effects) = plan(&config)?;
+        if edits.is_empty() {
+            return Ok(false);
+        }
+        edits.sort_by_key(|(range, _)| range.start);
+        let mut bytes = Vec::new();
+        let mut last = 0;
+        for (range, replacement) in edits {
+            bytes.extend_from_slice(&config.raw()[last..range.start]);
+            bytes.extend_from_slice(&replacement);
+            last = range.end;
+        }
+        bytes.extend_from_slice(&config.raw()[last..]);
+        if bytes.len() > LIMIT {
+            return Err(WorkflowError::Limit("repository config").into());
+        }
+        let candidate = Config::parse(bytes).map_err(boxed)?;
+        let mut lock = LockFile::acquire_at(&self.common, CONFIG)?;
+        if read(&self.common, CONFIG, LIMIT)? != snapshot {
+            return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
+        }
+        lock.write_all(candidate.raw())?;
+        lock.sync_content()?;
+        failpoint("config.before-publish")?;
+        lock.confirm_ownership()?;
+        if read(&self.common, CONFIG, LIMIT)? != snapshot {
+            return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
+        }
+        prerequisite(effects)?;
+        lock.publish_synced()?;
+        Ok(true)
+    }
+}
+
+type Key<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8]);
+
+fn split_key(key: &[u8]) -> Result<Key<'_>, Error> {
+    if let Some((section, rest)) = split_once(key, b'.') {
+        let (subsection, name) = rest
+            .iter()
+            .rposition(|&byte| byte == b'.')
+            .map_or((None, rest), |i| (Some(&rest[..i]), &rest[i + 1..]));
+        if valid_name(section)
+            && valid_name(name)
+            && name[0].is_ascii_alphabetic()
+            && subsection.is_none_or(|subsection| !subsection.iter().any(|b| b"\r\n\0".contains(b)))
+        {
+            return Ok((section, subsection, name));
+        }
+    }
+    Err(WorkflowError::Malformed("config key").into())
+}
+
+fn split_once(value: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
+    let i = value.iter().position(|&byte| byte == delimiter)?;
+    Some((&value[..i], &value[i + 1..]))
+}
+
+fn valid_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+fn matches(entry: &Entry, section: &[u8], subsection: Option<&[u8]>, name: &[u8]) -> bool {
+    entry.section.eq_ignore_ascii_case(section)
+        && entry.subsection.as_deref() == subsection
+        && entry.name.eq_ignore_ascii_case(name)
+}
+
+pub(super) fn append(config: &Config, mut bytes: Vec<u8>) -> Edit {
+    let end = config.raw().len();
+    if end != 0 && !config.raw().ends_with(b"\n") {
+        bytes.insert(0, b'\n');
+    }
+    (end..end, bytes)
+}
+
+pub(super) fn header(section: &[u8], subsection: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+    let mut out = vec![b'['];
+    out.extend_from_slice(section);
+    if let Some(subsection) = subsection {
+        out.push(b' ');
+        out.extend_from_slice(&quote(subsection, false)?);
+    }
+    out.push(b']');
+    Ok(out)
+}
+
+pub(super) fn assignment(name: &[u8], value: &[u8]) -> Result<Vec<u8>, Error> {
+    Ok([name, b" = ", &quote(value, true)?].concat())
+}
+
+fn quote(value: &[u8], escapes: bool) -> Result<Vec<u8>, Error> {
+    let mut out = vec![b'"'];
+    for &byte in value {
+        match byte {
+            0 | b'\r' => return Err(WorkflowError::Malformed("config value").into()),
+            b'\n' if !escapes => return Err(WorkflowError::Malformed("config subsection").into()),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' if escapes => out.extend_from_slice(b"\\t"),
+            8 if escapes => out.extend_from_slice(b"\\b"),
+            b'\\' | b'"' => out.extend_from_slice(&[b'\\', byte]),
+            _ => out.push(byte),
+        }
+    }
+    out.push(b'"');
+    Ok(out)
+}

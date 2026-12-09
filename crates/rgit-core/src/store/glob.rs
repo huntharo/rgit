@@ -54,11 +54,11 @@ impl<'a> Pattern<'a> {
                 self.bytes == path
             });
         }
-        Ok(wild(self.bytes, path, fold))
+        Ok(wild(self.bytes, path, fold, true))
     }
 }
 
-pub(super) fn budget() -> usize {
+pub(crate) fn budget() -> usize {
     MATCH_BUDGET
 }
 
@@ -107,7 +107,7 @@ fn equal(a: u8, b: u8, fold: bool) -> bool {
     a == b || (fold && a.eq_ignore_ascii_case(&b))
 }
 
-fn wild(pattern: &[u8], text: &[u8], fold: bool) -> bool {
+pub(crate) fn wild(pattern: &[u8], text: &[u8], fold: bool, pathname: bool) -> bool {
     let mut current = vec![false; text.len() + 1];
     let mut next = current.clone();
     current[0] = true;
@@ -122,7 +122,8 @@ fn wild(pattern: &[u8], text: &[u8], fold: bool) -> bool {
                 while pattern.get(offset) == Some(&b'*') {
                     offset += 1;
                 }
-                let recursive = offset - start >= 2
+                let recursive = pathname
+                    && offset - start >= 2
                     && (start == 0 || pattern[start - 1] == b'/')
                     && (offset == pattern.len() || pattern[offset] == b'/');
                 next.copy_from_slice(&current);
@@ -137,7 +138,7 @@ fn wild(pattern: &[u8], text: &[u8], fold: bool) -> bool {
                     }
                 } else {
                     for (i, &b) in text.iter().enumerate() {
-                        if next[i] && (recursive || b != b'/') {
+                        if next[i] && (!pathname || recursive || b != b'/') {
                             next[i + 1] = true;
                         }
                     }
@@ -145,7 +146,7 @@ fn wild(pattern: &[u8], text: &[u8], fold: bool) -> bool {
             }
             b'?' => {
                 for (i, &b) in text.iter().enumerate() {
-                    next[i + 1] = current[i] && b != b'/';
+                    next[i + 1] = current[i] && (!pathname || b != b'/');
                 }
             }
             b'[' => {
@@ -154,7 +155,7 @@ fn wild(pattern: &[u8], text: &[u8], fold: bool) -> bool {
                 };
                 offset += length;
                 for (i, &b) in text.iter().enumerate() {
-                    next[i + 1] = current[i] && b != b'/' && class.matches(b, fold);
+                    next[i + 1] = current[i] && (!pathname || b != b'/') && class.matches(b, fold);
                 }
             }
             mut literal => {
