@@ -6,14 +6,17 @@ use std::{
 
 use clap::{Args, ValueEnum};
 use rgit_core::{
-    ObjectId, Repository,
+    ObjectId, ObjectKind, Repository,
     log_show::{
         Abbreviations, Commit, CommitDiff, Decorate, FileStat, HistoryEntry, Person, ShowObject,
         split_message,
     },
+    signing::Verifier,
 };
 
-use crate::{Result, log_graph::Graph, pretty_date::Date, write_entry_path, write_quoted_path};
+use crate::{
+    Result, log_graph::Graph, pretty_date::Date, signing_cli, write_entry_path, write_quoted_path,
+};
 
 #[derive(Args)]
 #[group(skip)]
@@ -163,6 +166,7 @@ pub(crate) fn history(
     format: &Format<'_>,
     graph: bool,
     stats: StatFormat,
+    verifier: &mut Option<Verifier<'_>>,
 ) -> Result<()> {
     let mut lanes = Graph::default();
     for (index, entry) in entries.iter().enumerate() {
@@ -173,7 +177,7 @@ pub(crate) fn history(
             out.write_all(b"\n")?;
         }
         let mut message = Vec::new();
-        metadata(&mut message, entry, format)?;
+        metadata(&mut message, entry, format, verifier)?;
         let separated_template = matches!(
             format.layout,
             Layout::Template {
@@ -222,7 +226,12 @@ pub(crate) fn history(
     Ok(())
 }
 
-fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> Result<()> {
+fn metadata(
+    out: &mut impl Write,
+    entry: &HistoryEntry,
+    format: &Format<'_>,
+    verifier: &mut Option<Verifier<'_>>,
+) -> Result<()> {
     let commit = Commit::parse(&entry.data, entry.id.kind())?;
     let subject = subject(commit.message);
     match format.layout {
@@ -234,10 +243,16 @@ fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> 
             }
             decorate(out, entry, true)?;
             out.write_all(b" ")?;
-            out.write_all(&subject)?;
-            out.write_all(b"\n")?;
+            let mut signature = Vec::new();
+            signing_cli::show(&mut signature, verifier, ObjectKind::Commit, &entry.data)?;
+            out.write_all(&signature)?;
+            if !subject.is_empty() || signature.is_empty() {
+                out.write_all(&subject)?;
+                out.write_all(b"\n")?;
+            }
         }
         Layout::Reference => {
+            signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
             let date = if format.date_selected {
                 format.date
             } else {
@@ -248,6 +263,7 @@ fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> 
             writeln!(out, ", {})", date.render(&commit.author))?;
         }
         Layout::Template { text, terminator } => {
+            signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
             template(out, text, entry, &commit, &subject, format)?;
             if terminator {
                 out.write_all(b"\n")?;
@@ -257,6 +273,7 @@ fn metadata(out: &mut impl Write, entry: &HistoryEntry, format: &Format<'_>) -> 
             write!(out, "commit {}", entry.id)?;
             decorate(out, entry, true)?;
             out.write_all(b"\n")?;
+            signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
             if matches!(other, Layout::Raw) {
                 out.write_all(split_message(&entry.data)?.0)?;
             } else {
@@ -629,11 +646,19 @@ pub fn objects(
     objects: &[ShowObject],
     format: &Format<'_>,
     stats: StatFormat,
+    verifier: &mut Option<Verifier<'_>>,
 ) -> Result<()> {
     for object in objects {
         match object {
             ShowObject::Commit(entry) => {
-                history(out, std::slice::from_ref(entry), format, false, stats)?;
+                history(
+                    out,
+                    std::slice::from_ref(entry),
+                    format,
+                    false,
+                    stats,
+                    verifier,
+                )?;
             }
             ShowObject::Blob(bytes) => out.write_all(bytes)?,
             ShowObject::Tree { revision, entries } => {
@@ -666,6 +691,7 @@ pub fn objects(
                     ]
                     .concat(),
                 )?;
+                signing_cli::show(out, verifier, ObjectKind::Tag, data)?;
                 if let Some(tagger) = tagger {
                     person(out, b"Tagger: ", &tagger)?;
                     writeln!(out, "Date:   {}", format.date.render(&tagger))?;

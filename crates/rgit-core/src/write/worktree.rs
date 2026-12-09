@@ -30,6 +30,12 @@ use super::{
 const WORKTREES: &[u8] = b"worktrees";
 const PRIVATE: &[u8] = b".rgit-wt-";
 const PATH_LIMIT: usize = 64 * 1024;
+const GITDIR: &[u8] = b"gitdir";
+const DOTGIT: &[u8] = b".git";
+const LOCKED: &[u8] = b"locked";
+
+mod lifecycle;
+pub use lifecycle::PrunedWorktree;
 
 pub struct Worktree {
     pub path: PathBuf,
@@ -168,10 +174,14 @@ impl LocalRepository {
             let head = self.worktree_head(&admin)?;
             let locked =
                 read(&admin, b"locked", PATH_LIMIT)?.map(|bytes| bytes.trim_ascii_end().to_vec());
-            let prunable = match Anchor::open(&path, Root::Worktree) {
-                Ok(wt) => wt.lstat(b".git")?.is_none(),
-                Err(error) if super::branch::missing(&error) => true,
-                Err(error) => return Err(error),
+            let prunable = if locked.is_some() {
+                false
+            } else {
+                match Anchor::open(&path, Root::Worktree) {
+                    Ok(wt) => wt.lstat(b".git")?.is_none(),
+                    Err(error) if super::branch::missing(&error) => true,
+                    Err(error) => return Err(error),
+                }
             };
             linked.push(Linked {
                 info: self.describe(path, head, false, locked, prunable)?,

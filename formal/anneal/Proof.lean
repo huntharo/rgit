@@ -255,10 +255,22 @@ private theorem digitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.bod
       Specs.returns (entryProgForBody Captured.program 9) q (Specs.base128Digit n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem urlByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_10 q) :
+private theorem sshsigVersionCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_10 q) :
     WellFormedV2 (entryProgForBody Captured.program 10) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 10) q (Specs.urlByte n) :=
+      Specs.returns (entryProgForBody Captured.program 10) q (Specs.sshsigVersion n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem sshsigPaddingCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_11 q) :
+    WellFormedV2 (entryProgForBody Captured.program 11) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 11) q (Specs.sshsigPadding n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem urlByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_12 q) :
+    WellFormedV2 (entryProgForBody Captured.program 12) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 12) q (Specs.urlByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 public theorem verify : Expected.claim := by
@@ -308,8 +320,16 @@ public theorem verify : Expected.claim := by
     | 10, hFound =>
       have hEq : Captured.body_10 = body := Option.some.inj hFound
       subst body
+      exact ⟨hFound, rfl, fun q hv _ => (sshsigVersionCorrect q hv).1⟩
+    | 11, hFound =>
+      have hEq : Captured.body_11 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (sshsigPaddingCorrect q hv).1⟩
+    | 12, hFound =>
+      have hEq : Captured.body_12 = body := Option.some.inj hFound
+      subst body
       exact ⟨hFound, rfl, fun q hv _ => (urlByteCorrect q hv).1⟩
-    | _ + 11, hFound => cases hFound
+    | _ + 13, hFound => cases hFound
   · exact ⟨⟨0, Captured.body_0, rfl, rfl, fun q h => (edgeCorrect q h).2⟩,
       ⟨1, Captured.body_1, rfl, rfl, fun q h => (dagCorrect q h).2⟩,
       ⟨2, Captured.body_2, rfl, rfl, fun q h => (mergeChoiceCorrect q h).2⟩,
@@ -320,6 +340,8 @@ public theorem verify : Expected.claim := by
       ⟨7, Captured.body_7, rfl, rfl, fun q h => (refnameCorrect q h).2⟩,
       ⟨8, Captured.body_8, rfl, rfl, fun q h => (continuationCorrect q h).2⟩,
       ⟨9, Captured.body_9, rfl, rfl, fun q h => (digitCorrect q h).2⟩,
-      ⟨10, Captured.body_10, rfl, rfl, fun q h => (urlByteCorrect q h).2⟩⟩
+      ⟨10, Captured.body_10, rfl, rfl, fun q h => (sshsigVersionCorrect q h).2⟩,
+      ⟨11, Captured.body_11, rfl, rfl, fun q h => (sshsigPaddingCorrect q h).2⟩,
+      ⟨12, Captured.body_12, rfl, rfl, fun q h => (urlByteCorrect q h).2⟩⟩
 
 end Proof

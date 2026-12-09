@@ -264,7 +264,7 @@ impl Repository {
             HistoryAction::Skip => Err(Error::UnsupportedCapability("merge --skip")),
             HistoryAction::Continue => {
                 if matches!(state.phase, Phase::Stopped(_)) {
-                    history.commit_resolution(&mut state)?;
+                    history.commit_resolution(&mut state, None)?;
                 }
                 history.run(&mut state)
             }
@@ -287,13 +287,14 @@ impl Repository {
     pub(super) fn commit_integration_merge(
         &self,
         request: &CommitRequest,
+        signer: Option<&crate::signing::Signer>,
     ) -> Result<Option<CommitOutcome>, Error> {
         let git = self.git_dir_anchor()?;
         let Some(mut state) = State::load(&git, self.object_hash())? else {
             return Ok(None);
         };
         if externally_finished(&git, &state)? {
-            let history = History::open(self, request)?;
+            let history = History::open_for_commit(self, request)?;
             let _guard = history.local.worktrees_lock()?;
             history.clean_external_merge(&state)?;
             return Ok(None);
@@ -303,7 +304,7 @@ impl Repository {
                 "commit during integration; use --continue or --abort",
             ));
         }
-        let history = History::open(self, request)?;
+        let history = History::open_for_commit(self, request)?;
         let _guard = history.local.worktrees_lock()?;
         if State::load(&git, self.object_hash())?
             .as_ref()
@@ -313,7 +314,7 @@ impl Repository {
         {
             return Err(WorkflowError::Conflict(JOURNAL.to_vec()).into());
         }
-        let commit = history.commit_resolution(&mut state)?;
+        let commit = history.commit_resolution(&mut state, signer)?;
         history.finish(&state)?;
         Ok(Some(commit))
     }
@@ -365,8 +366,13 @@ struct History<'a> {
 
 impl<'a> History<'a> {
     fn open(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
-        repo.inspection_execution_policy()?;
         repo.refuse_unsupported_commit_config()?;
+        Self::open_for_commit(repo, request)
+    }
+
+    fn open_for_commit(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
+        repo.inspection_execution_policy()?;
+        repo.refuse_unsupported_commit_encoding()?;
         validate_signature(&request.author)?;
         validate_signature(&request.committer)?;
         if request.message.contains(&0) {
@@ -777,7 +783,11 @@ impl<'a> History<'a> {
             .collect())
     }
 
-    fn commit_resolution(&self, state: &mut State) -> Result<CommitOutcome, Error> {
+    fn commit_resolution(
+        &self,
+        state: &mut State,
+        signer: Option<&crate::signing::Signer>,
+    ) -> Result<CommitOutcome, Error> {
         let Phase::Stopped(worktree) = state.phase else {
             return Err(WorkflowError::Malformed("integration phase").into());
         };
@@ -808,8 +818,14 @@ impl<'a> History<'a> {
             self.local.sync_object(leaf.oid)?;
         }
         validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
-        let id = self.write_tree(&tree)?;
-        let outcome = self.write_commit(state, id, second, &request)?;
+        let plan = self.plan_tree(&tree)?;
+        let (data, parent) = self.prepare_commit(state, plan.root.oid(), second, &request)?;
+        let mut data = data;
+        if let Some(signer) = signer {
+            signer.sign_commit(self.local.hash(), &mut data)?;
+        }
+        self.repo.write_planned_trees(&self.local.common, &plan)?;
+        let outcome = self.install_commit(state, plan.root.oid(), parent, &data)?;
         let result = outcome.id.oid();
         lock.confirm_ownership()?;
         snapshot.confirm(&self.local.git)?;
@@ -832,12 +848,16 @@ impl<'a> History<'a> {
         Ok(outcome)
     }
 
-    fn write_tree(&self, tree: &Tree) -> Result<Oid, Error> {
+    fn plan_tree(&self, tree: &Tree) -> Result<super::commit::TreePlan, Error> {
         let entries: Vec<_> = tree
             .iter()
             .map(|(path, leaf)| (path.as_slice(), leaf.mode, ObjectId::from(leaf.oid)))
             .collect();
-        let plan = Repository::plan_trees(self.local.hash(), &entries)?;
+        Repository::plan_trees(self.local.hash(), &entries)
+    }
+
+    fn write_tree(&self, tree: &Tree) -> Result<Oid, Error> {
+        let plan = self.plan_tree(tree)?;
         self.repo.write_planned_trees(&self.local.common, &plan)?;
         Ok(plan.root.oid())
     }
@@ -849,6 +869,17 @@ impl<'a> History<'a> {
         second: Option<Oid>,
         request: &CommitRequest,
     ) -> Result<CommitOutcome, Error> {
+        let (data, parent) = self.prepare_commit(state, tree, second, request)?;
+        self.install_commit(state, tree, parent, &data)
+    }
+
+    fn prepare_commit(
+        &self,
+        state: &State,
+        tree: Oid,
+        second: Option<Oid>,
+        request: &CommitRequest,
+    ) -> Result<(Vec<u8>, Option<Oid>), Error> {
         let parent = if state.action(state.position) == ReplayAction::Pick {
             Some(state.current)
         } else {
@@ -866,9 +897,19 @@ impl<'a> History<'a> {
         data.extend_from_slice(&format_signature(&request.committer));
         data.extend_from_slice(b"\n\n");
         data.extend_from_slice(&request.message);
+        Ok((data, parent))
+    }
+
+    fn install_commit(
+        &self,
+        state: &State,
+        tree: Oid,
+        parent: Option<Oid>,
+        data: &[u8],
+    ) -> Result<CommitOutcome, Error> {
         let id = self
             .repo
-            .write_loose_object_at(&self.local.common, ObjectKind::Commit, &data)?;
+            .write_loose_object_at(&self.local.common, ObjectKind::Commit, data)?;
         let reference = match state.head() {
             Head::Branch(name) => name,
             Head::Detached(_) => HEAD.to_vec(),

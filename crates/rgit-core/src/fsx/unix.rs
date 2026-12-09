@@ -356,8 +356,12 @@ impl Dir {
     }
 
     pub(crate) fn rename_noreplace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        self.rename_to(from, self, to)
+    }
+
+    pub(crate) fn rename_to(&self, from: &[u8], target: &Self, to: &[u8]) -> Result<(), Error> {
         let source = self.parent(from)?;
-        let destination = self.parent(to)?;
+        let destination = target.parent(to)?;
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
             use rustix::fs::{RenameFlags, renameat_with};
@@ -369,7 +373,7 @@ impl Dir {
                 RenameFlags::NOREPLACE,
             ) {
                 Ok(()) => Ok(()),
-                Err(Errno::EXIST) => Err(Error::AlreadyExists(shown(&self.path, to))),
+                Err(Errno::EXIST) => Err(Error::AlreadyExists(shown(&target.path, to))),
                 // NOTSUP and OPNOTSUPP are the same value on some targets.
                 Err(error)
                     if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP]
