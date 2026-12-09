@@ -207,11 +207,13 @@ impl LocalRepository {
                     Err(error) => return Err(error),
                 }
             }
-            WorktreeTarget::Auto(None) => (
-                Head::Branch(branch_name(&leaf)?),
-                self.resolve_commit(HEAD)?,
-                true,
-            ),
+            WorktreeTarget::Auto(None) => {
+                let name = branch_name(&leaf)?;
+                match self.direct_ref(&name)? {
+                    Some(id) => (Head::Branch(name), id, false),
+                    None => (Head::Branch(name), self.resolve_commit(HEAD)?, true),
+                }
+            }
             WorktreeTarget::New { branch, start } => (
                 Head::Branch(branch_name(branch)?),
                 self.resolve_commit(start.unwrap_or(HEAD))?,
@@ -255,17 +257,15 @@ impl LocalRepository {
         let admin_path = registry.display_path().join(native_name(&name)?);
         let pointer = [b"gitdir: ".as_slice(), &pointer_bytes(&admin_path)?, b"\n"].concat();
 
+        failpoint("worktree.before-materialize")?;
+        confirm_root(&parent)?;
+        confirm_registry(&self.common, &registry)?;
         let temporary = format!(".rgit-wt-{}", unique_suffix()).into_bytes();
         let mut admin_stage = Stage::new(&registry, &temporary)?;
         let mut wt_stage = Stage::new(&parent, &temporary)?;
         let result = (|| {
             let wt = &wt_stage.dir;
             let admin = &admin_stage.dir;
-            failpoint("worktree.before-materialize")?;
-            confirm_root(&parent)?;
-            confirm_registry(&self.common, &registry)?;
-            wt_stage.confirm()?;
-            admin_stage.confirm()?;
             plan.apply(wt, self.wt.as_ref())?;
             put(wt, b".git", &pointer)?;
             put(admin, b"gitdir", &[backlink.as_slice(), b"\n"].concat())?;
@@ -420,17 +420,29 @@ impl LocalRepository {
                 parent.rmdir(&temporary)?;
                 parent.sync()?;
             }
+            admin_entries.retain(|entry| !held.contains(&entry.path.as_slice()));
+            // NTFS refuses moving directories with open handles below them.
+            // Close only our own locks, then check that nothing else entered
+            // the directory while the repository registration guard is held.
+            #[cfg(windows)]
+            {
+                drop(head_lock);
+                drop(index_lock);
+                if list_for_removal(admin, true)? != admin_entries {
+                    return Err(WorkflowError::ChangedWorktree(path.clone()).into());
+                }
+            }
             root.rename_noreplace(&linked.name, &temporary)?;
             root.sync()?;
             let moved = root.sub(&temporary)?;
             if moved.id()? != admin_id {
                 return Err(WorkflowError::ChangedWorktree(path.clone()).into());
             }
-            drop(head_lock);
-            drop(index_lock);
-            // A Unix LockFile tracks reachability from its held admin root.
-            // In either backend only those two owned lock entries may vanish.
-            admin_entries.retain(|entry| !held.contains(&entry.path.as_slice()));
+            #[cfg(not(windows))]
+            {
+                drop(head_lock);
+                drop(index_lock);
+            }
             erase(&moved, &admin_entries)?;
             root.rmdir(&temporary)?;
             root.sync()

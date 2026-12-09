@@ -200,6 +200,16 @@ fn local_workflows_match_independent_git_state() -> Result {
             git(&root, &["worktree", "list", "--porcelain"])?.stdout
         );
         ok(&root, &["branch", "-D", "linked"])?;
+        ok(&root, &["branch", "reuse", "main"])?;
+        fs::create_dir(tmp.path().join("reuse"))?;
+        ok(&root, &["worktree", "add", "../reuse"])?;
+        let reused = tmp.path().join("reuse");
+        assert_eq!(
+            git(&reused, &["symbolic-ref", "HEAD"])?.stdout,
+            b"refs/heads/reuse\n"
+        );
+        assert_eq!(fs::read(reused.join("mapped"))?, NEXT);
+        ok(&root, &["worktree", "remove", "../reuse"])?;
         git(&root, &["fsck", "--strict"])?;
         eprintln!(
             "PASS G1 {hash}: independent git index, status, branch, reflog, worktree list and strict fsck"
