@@ -15,6 +15,8 @@ def main():
     args = parser.parse_args()
     dag_receipt = args.receipt_out.resolve()
     for source, original, replacement, receipt in [
+        ("src/commit_graph.rs", "first & 128 != 0", "first & 64 != 0",
+         dag_receipt.with_name("commit-graph-mutant.json")),
         ("src/dag.rs", "mark & 3 == 3", "mark & 3 == 2", dag_receipt),
         ("src/reftable.rs", "byte & 0x7f", "byte & 0x3f",
          dag_receipt.with_name("reftable-mutant.json")),

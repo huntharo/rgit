@@ -94,7 +94,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let Some(Some(catalog)) = &mut self.catalog else {
             return Err(Error::MissingObject(oid));
         };
-        let (mut slot, mut entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
+        let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
+        Self::resolve_entry(db, catalog, slot, entry)
+    }
+
+    fn resolve_entry(
+        db: &ObjectDatabase,
+        catalog: &mut Catalog,
+        mut slot: usize,
+        mut entry: Entry,
+    ) -> Result<Object, Error> {
         let mut visited = BTreeSet::new();
         let mut deltas = Vec::new();
         let mut bytes = 0;
@@ -148,6 +157,59 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(object)
     }
 
+    /// Inventory every on-disk pack index, including duplicate copies the
+    /// MIDX would hide. Full verification decodes each physical record.
+    pub(crate) fn pack_inventory(&mut self, verify: bool) -> Result<PackInventory, Error> {
+        let db = self.db.borrow();
+        if self.catalog.is_none() {
+            self.catalog = Some(Catalog::open(&db.objects, db.kind)?);
+        }
+        let Some(Some(catalog)) = &mut self.catalog else {
+            return Ok(BTreeMap::new());
+        };
+        let mut result = BTreeMap::new();
+        for slot in 0..catalog.slots.len() {
+            let name = catalog.slots[slot].idx_name.clone();
+            let pack_name = pack_name(&name)?;
+            if !catalog
+                .pack_dir
+                .lstat(&pack_name)?
+                .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }))
+            {
+                return Err(Error::Malformed("missing or non-regular indexed pack"));
+            }
+            let index = catalog
+                .index(slot)?
+                .ok_or(Error::Malformed("MIDX pack has no index"))?;
+            let rows = index.rows().collect::<Result<BTreeMap<_, _>, _>>()?;
+            if verify {
+                catalog.open_pack(slot)?;
+                for &offset in rows.values() {
+                    let entry = catalog.at(slot, offset, None)?;
+                    Self::resolve_entry(db, catalog, slot, entry)?;
+                }
+            }
+            result.insert(name, rows);
+        }
+        if let Some(midx) = &catalog.midx {
+            let mut indexed_ids = BTreeSet::new();
+            for oid in midx.with_prefix(db.kind, b"", 0) {
+                let oid = oid?;
+                let (slot, offset) = midx.find(oid).ok_or(Error::Malformed("MIDX lookup"))?;
+                if result[&catalog.slots[slot].idx_name].get(&oid) != Some(&offset) {
+                    return Err(Error::Malformed("MIDX disagrees with pack index"));
+                }
+                indexed_ids.insert(oid);
+            }
+            for name in &midx.names {
+                if result[name].keys().any(|oid| !indexed_ids.contains(oid)) {
+                    return Err(Error::Malformed("object absent from MIDX"));
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
         let db = self.db.borrow();
         let width = db.kind.byte_len();
@@ -198,7 +260,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(result)
     }
 
-    pub(super) fn peel(
+    pub(crate) fn peel(
         &mut self,
         mut oid: Oid,
         expected: Option<ObjectKind>,
@@ -259,6 +321,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Err(Error::Limit("object peeling depth"))
     }
 }
+
+pub(crate) type PackInventory = BTreeMap<Vec<u8>, BTreeMap<Oid, u64>>;
 
 struct Slot {
     idx_name: Vec<u8>,
@@ -382,18 +446,13 @@ impl Catalog {
         Ok(None)
     }
 
-    fn read(&mut self, slot: usize, entry: Entry) -> Result<(pack::Kind, Vec<u8>), Error> {
+    fn open_pack(&mut self, slot: usize) -> Result<&mut Pack, Error> {
         let slot = self
             .slots
             .get_mut(slot)
             .ok_or(Error::Malformed("pack slot"))?;
         if slot.pack.is_none() {
-            let mut name = slot
-                .idx_name
-                .strip_suffix(b".idx")
-                .ok_or(Error::Malformed("pack index name"))?
-                .to_vec();
-            name.extend_from_slice(b".pack");
+            let name = pack_name(&slot.idx_name)?;
             slot.pack = Some(Pack::open(
                 &self.pack_dir,
                 &name,
@@ -401,9 +460,17 @@ impl Catalog {
                 slot.index.as_ref(),
             )?);
         }
-        slot.pack
-            .as_mut()
-            .ok_or(Error::Malformed("pack slot"))?
-            .read(entry)
+        slot.pack.as_mut().ok_or(Error::Malformed("pack slot"))
     }
+
+    fn read(&mut self, slot: usize, entry: Entry) -> Result<(pack::Kind, Vec<u8>), Error> {
+        self.open_pack(slot)?.read(entry)
+    }
+}
+
+fn pack_name(index: &[u8]) -> Result<Vec<u8>, Error> {
+    let base = index
+        .strip_suffix(b".idx")
+        .ok_or(Error::Malformed("pack index name"))?;
+    Ok([base, b".pack"].concat())
 }

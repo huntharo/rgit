@@ -456,6 +456,55 @@
       "tier": "lean_spec",
       "status": "proven",
       "lean_theorem": "RgitSpec.Daily.clean_apply_removes_selected"
+    },
+    "REQ-DAG-355": {
+      "statement": "Generation levels advance along each parent edge until saturation.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.generation_advances_before_saturation"
+    },
+    "REQ-DAG-356": {
+      "statement": "The lower seven bits of the first byte of an extra-parent record cannot set its terminal flag.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.extra_edge_marker"
+    },
+    "REQ-DAG-357": {
+      "statement": "The commit-graph decoder terminates an extra-parent list when the most significant bit is set.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::last_edge",
+      "notes": "The selected-unit receipt and Rust mutation gate verify the flag over all 256 bytes."
+    },
+    "REQ-DAG-358": {
+      "statement": "C Git and rgit round-trip commit-graph files with skewed dates and octopus parents across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::commit_graph_round_trip_preserves_octopus_parents_and_skewed_merge_bases"
+    },
+    "REQ-WRITE-358": {
+      "statement": "After interruption at any maintenance publication boundary, an object is still addressable by its original or durable replacement name.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.CommitGraph.loose_copy_survives_publication_interruptions"
+    },
+    "REQ-WRITE-359": {
+      "statement": "Fresh C Git processes observe the complete object inventory after interrupted maintenance and after retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::interrupted_maintenance_preserves_every_object_for_fresh_c_git"
+    },
+    "REQ-OBJ-355": {
+      "statement": "C Git verifies native pack, index and MIDX output across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::maintenance_round_trips_both_hashes_and_ref_backends"
+    },
+    "REQ-APFS-355": {
+      "statement": "Maintenance preserves tracked content and detects corrupt objects during live and final-unmap APFS mappings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::native_apfs_live_and_final_unmap_maintenance"
     }
   }
 }

@@ -1,8 +1,11 @@
 //! Chunk-based multi-pack indexes, versions 1 and 2 (gitformat-pack).
 use std::{collections::BTreeMap, ops::Range};
 
+use rgit_kernel::commit_graph::{append_chunks, fanout, hash_version};
+
 use super::{
     Error, HashKind, Oid,
+    odb::PackInventory,
     pack::{
         LARGE, PACK_HEADER, find_oid, object_count, oids_with_prefix, validate_oids, verify_index,
         wide, word,
@@ -176,4 +179,87 @@ fn parse_names(mut bytes: &[u8], count: usize, version: u8) -> Result<Vec<Vec<u8
         return Err(Error::Malformed("multi-pack-index pack name padding"));
     }
     Ok(names)
+}
+
+pub(crate) fn encode(hash: HashKind, packs: &PackInventory) -> Result<Vec<u8>, Error> {
+    let mut locations = BTreeMap::new();
+    let mut names = Vec::new();
+    for ((name, rows), slot) in packs.iter().zip(0u32..) {
+        names.extend_from_slice(name);
+        names.push(0);
+        for (&oid, &offset) in rows {
+            locations.entry(oid).or_insert((slot, offset));
+        }
+    }
+    names.resize(names.len().next_multiple_of(4), 0);
+    let oids = locations
+        .keys()
+        .flat_map(|oid| oid.as_bytes().iter().copied())
+        .collect::<Vec<_>>();
+    let fan = fanout(&oids, hash.byte_len())?;
+    let use_large = locations
+        .values()
+        .any(|&(_, offset)| offset > u64::from(u32::MAX));
+    let mut offsets = Vec::new();
+    let mut large = Vec::new();
+    for &(slot, offset) in locations.values() {
+        offsets.extend_from_slice(&slot.to_be_bytes());
+        let value = if use_large && offset >= (1 << 31) {
+            let row = (large.len() / 8) as u32;
+            large.extend_from_slice(&offset.to_be_bytes());
+            row | (1 << 31)
+        } else {
+            offset as u32
+        };
+        offsets.extend_from_slice(&value.to_be_bytes());
+    }
+    let mut chunks = vec![
+        (*b"PNAM", names.as_slice()),
+        (*b"OIDF", fan.as_slice()),
+        (*b"OIDL", oids.as_slice()),
+        (*b"OOFF", offsets.as_slice()),
+    ];
+    if use_large {
+        chunks.push((*b"LOFF", large.as_slice()));
+    }
+    let mut out = vec![
+        b'M',
+        b'I',
+        b'D',
+        b'X',
+        1,
+        hash_version(hash),
+        chunks.len() as u8,
+        0,
+    ];
+    out.extend_from_slice(&(packs.len() as u32).to_be_bytes());
+    append_chunks(&mut out, &chunks);
+    if out.len() + hash.byte_len() > 32 * 1024 * 1024 {
+        return Err(Error::Limit("multi-pack-index size"));
+    }
+    let checksum = super::loose::checksum(hash, out.as_slice())?;
+    out.extend_from_slice(checksum.as_bytes());
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midx_large_table_encodes_all_high_bit_offsets_when_present() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let first = Oid::from_bytes(hash, &[1; 32][..hash.byte_len()])?;
+            let second = Oid::from_bytes(hash, &[2; 32][..hash.byte_len()])?;
+            let offsets = [(first, (1 << 31) + 7), (second, (1 << 32) + 9)];
+            let name = format!("pack-{}.idx", crate::ObjectId::from(first)).into_bytes();
+            let inventory = BTreeMap::from([(name, BTreeMap::from(offsets))]);
+            let raw = encode(hash, &inventory)?;
+            let midx = Midx::parse(hash, raw, 96)?;
+            for (id, offset) in offsets {
+                assert_eq!(midx.find(id), Some((0, offset)));
+            }
+        }
+        Ok(())
+    }
 }

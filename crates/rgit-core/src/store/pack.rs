@@ -245,6 +245,13 @@ impl Index {
         })
     }
 
+    pub(super) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
+        self.raw[self.oids.clone()]
+            .chunks_exact(self.kind.byte_len())
+            .zip(self.offsets.iter().copied())
+            .map(|(bytes, offset)| Ok((Oid::from_bytes(self.kind, bytes)?, offset)))
+    }
+
     pub(super) fn find(&self, oid: Oid) -> Result<Option<Entry>, Error> {
         find_oid(
             &self.raw[8..8 + FANOUT_SIZE],

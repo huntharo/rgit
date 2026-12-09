@@ -1,0 +1,335 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+    Error, Repository,
+    fsx::{Anchor, FileId, Kind, Meta},
+    inspection::validate_path,
+    status::join,
+    store::discover::Settings,
+    write::{LockFile, failpoint},
+};
+
+use super::{MAX_METADATA, MAX_OBJECTS, changed, check_file};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CleanMode {
+    DryRun,
+    Remove,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CleanOptions {
+    pub mode: CleanMode,
+    pub directories: bool,
+    pub include_ignored: bool,
+    pub only_ignored: bool,
+}
+
+impl Repository {
+    /// List or remove untracked entries within a worktree-relative directory.
+    pub fn clean(&self, prefix: &[u8], options: CleanOptions) -> Result<Vec<Vec<u8>>, Error> {
+        if options.include_ignored && options.only_ignored {
+            return Err(Error::UnsupportedCapability(
+                "clean cannot combine -x and -X",
+            ));
+        }
+        if !prefix.is_empty() {
+            validate_path(prefix)?;
+        }
+        if !options.include_ignored && self.config_value("core.excludesfile").is_some() {
+            return Err(Error::UnsupportedCapability("core.excludesFile"));
+        }
+        let root = self.worktree_anchor()?;
+        let git = self.git_dir_anchor()?;
+        let previous = (options.mode == CleanMode::Remove)
+            .then(|| crate::store::read_optional(&git, b"index", MAX_METADATA))
+            .transpose()?;
+        let index = self.read_index_anchored(&git)?;
+
+        // Resolve tracked names through the host filesystem too. This protects
+        // spellings that alias under filesystem case or Unicode folding.
+        let mut tracked = BTreeSet::new();
+        let mut tracked_dirs = BTreeSet::new();
+        let settings = self.inner.settings();
+        let mut tracked_paths = BTreeSet::new();
+        let mut tracked_dir_paths = BTreeSet::new();
+        for entry in &index.entries {
+            tracked_paths.insert(path_key(&entry.path, settings));
+            for (offset, _) in entry
+                .path
+                .iter()
+                .enumerate()
+                .filter(|&(_, &byte)| byte == b'/')
+            {
+                tracked_dir_paths.insert(path_key(&entry.path[..offset], settings));
+            }
+            let mut directory = &root;
+            let mut anchors = Vec::new();
+            let mut parts = entry.path.split(|&byte| byte == b'/').peekable();
+            while let Some(part) = parts.next() {
+                let Some(meta) = directory.lstat(part)? else {
+                    break;
+                };
+                if parts.peek().is_none() || meta.kind != Kind::Dir {
+                    tracked.insert(id(meta.id));
+                    break;
+                }
+                tracked_dirs.insert(id(meta.id));
+                let child = directory.sub(part)?;
+                if child.id()? != meta.id {
+                    return Err(changed("tracked directory"));
+                }
+                anchors.push(child);
+                directory = anchors.last().ok_or_else(|| changed("tracked directory"))?;
+            }
+        }
+        let start = if prefix.is_empty() {
+            None
+        } else {
+            Some(root.sub(prefix)?)
+        };
+        let start_anchor = start.as_ref().unwrap_or(&root);
+        let mut plan = Plan {
+            repo: self,
+            options,
+            root: &root,
+            tracked,
+            tracked_dirs,
+            tracked_paths,
+            tracked_dir_paths,
+            settings,
+            directories: BTreeMap::new(),
+            entries: Vec::new(),
+        };
+        if start.is_some() {
+            let mut parent = prefix;
+            loop {
+                let dir = root.sub(parent)?;
+                if nested(&dir)?
+                    || plan.tracked_paths.contains(&path_key(parent, settings))
+                    || plan.tracked.contains(&id(dir.id()?))
+                {
+                    return Ok(Vec::new());
+                }
+                plan.directories.insert(parent.to_vec(), dir.id()?);
+                let Some(end) = parent.iter().rposition(|&c| c == b'/') else {
+                    break;
+                };
+                parent = &parent[..end];
+            }
+        }
+        plan.directories.insert(Vec::new(), root.id()?);
+        plan.walk(start_anchor, prefix)?;
+        let paths = plan.report();
+        if let Some(previous) = previous {
+            let lock = LockFile::acquire_at(&git, b"index")?;
+            if previous != crate::store::read_optional(&git, b"index", MAX_METADATA)? {
+                return Err(changed("index"));
+            }
+            failpoint("maintenance.clean-before-remove")?;
+            plan.apply(&lock)?;
+        }
+        Ok(paths)
+    }
+}
+
+#[derive(Clone)]
+struct Entry {
+    path: Vec<u8>,
+    meta: Meta,
+    remove: bool,
+}
+
+struct Plan<'a> {
+    repo: &'a Repository,
+    options: CleanOptions,
+    root: &'a Anchor,
+    tracked: BTreeSet<(u64, u128)>,
+    tracked_dirs: BTreeSet<(u64, u128)>,
+    tracked_paths: BTreeSet<Vec<u8>>,
+    tracked_dir_paths: BTreeSet<Vec<u8>>,
+    settings: Settings,
+    directories: BTreeMap<Vec<u8>, FileId>,
+    entries: Vec<Entry>,
+}
+
+impl Plan<'_> {
+    fn walk(&mut self, start: &Anchor, prefix: &[u8]) -> Result<(), Error> {
+        let mut todo = vec![(prefix.to_vec(), start.id()?, None)];
+        while let Some((path, identity, entry)) = todo.pop() {
+            let held;
+            let dir = if entry.is_none() {
+                start
+            } else {
+                held = self.root.sub(&path)?;
+                &held
+            };
+            if dir.id()? != identity {
+                return Err(changed("clean directory"));
+            }
+            if entry.is_some() && nested(dir)? {
+                continue;
+            }
+            self.directories.insert(path.clone(), identity);
+            for (name, kind) in dir.read_dir(b"")? {
+                if self.entries.len() >= MAX_OBJECTS {
+                    return Err(crate::store::Error::Limit("clean worktree entries").into());
+                }
+                let relative = join(&path, &name);
+                // Retain a marker so a directory containing metadata can
+                // never be included in a recursively removable group.
+                let Some(meta) = dir.lstat(&name)? else {
+                    continue;
+                };
+                if meta.kind != kind {
+                    return Err(changed("clean entry"));
+                }
+                let mut remove = false;
+                let is_dir = kind == Kind::Dir;
+                if !name.eq_ignore_ascii_case(b".git") {
+                    validate_path(&relative)?;
+                    let spelling = path_key(&relative, self.settings);
+                    if !self.tracked.contains(&id(meta.id))
+                        && !self.tracked_paths.contains(&spelling)
+                        && kind != Kind::Other
+                    {
+                        let ignored = !self.options.include_ignored
+                            && self.repo.inner.is_ignored(&relative, is_dir)?;
+                        let selected =
+                            self.options.include_ignored || ignored == self.options.only_ignored;
+                        if is_dir {
+                            let indexed = self.tracked_dirs.contains(&id(meta.id))
+                                || self.tracked_dir_paths.contains(&spelling);
+                            if indexed
+                                || (self.options.directories
+                                    && (selected || self.options.only_ignored))
+                            {
+                                todo.push((relative.clone(), meta.id, Some(self.entries.len())));
+                            }
+                            // A directory remains if it contains any retained
+                            // child, even when the child was created after planning.
+                            remove = self.options.directories && selected && !indexed;
+                        } else {
+                            remove = selected;
+                        }
+                    }
+                }
+                self.entries.push(Entry {
+                    path: relative,
+                    meta,
+                    remove,
+                });
+            }
+        }
+        let mut retained_parents = BTreeSet::new();
+        for entry in self.entries.iter_mut().rev() {
+            if entry.meta.kind == Kind::Dir
+                && (!self.directories.contains_key(&entry.path)
+                    || retained_parents.contains(&entry.path))
+            {
+                entry.remove = false;
+            }
+            if !entry.remove {
+                retained_parents.insert(parent(&entry.path).to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    fn report(&self) -> Vec<Vec<u8>> {
+        let directories: BTreeSet<&[u8]> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.remove && entry.meta.kind == Kind::Dir)
+            .map(|entry| entry.path.as_slice())
+            .collect();
+        let mut paths = Vec::new();
+        for entry in self.entries.iter().filter(|entry| entry.remove) {
+            let mut relative = entry.path.clone();
+            let hidden = relative
+                .iter()
+                .enumerate()
+                .any(|(i, &byte)| byte == b'/' && directories.contains(&relative[..i]));
+            if !hidden {
+                if entry.meta.kind == Kind::Dir {
+                    relative.push(b'/');
+                }
+                paths.push(relative);
+            }
+        }
+        paths.sort_unstable();
+        paths
+    }
+
+    fn apply(&self, lock: &LockFile<'_>) -> Result<(), Error> {
+        for entry in self.entries.iter().rev().filter(|entry| entry.remove) {
+            let path = parent(&entry.path);
+            let mut directory = self.root;
+            let mut anchors = Vec::new();
+            let mut end = 0;
+            for part in path.split(|&b| b == b'/').filter(|part| !part.is_empty()) {
+                let held = directory.sub(part)?;
+                end += part.len();
+                if self.directories.get(&path[..end]) != Some(&held.id()?) || nested(&held)? {
+                    return Err(changed("clean directory"));
+                }
+                anchors.push(held);
+                directory = anchors.last().ok_or_else(|| changed("clean directory"))?;
+                end += 1;
+            }
+            let leaf = entry.path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+            lock.confirm_ownership()?;
+            if entry.meta.kind == Kind::Dir {
+                // Removing children changes directory timestamps.
+                if directory.lstat(leaf)?.map(|meta| meta.id) != Some(entry.meta.id) {
+                    return Err(changed("clean directory"));
+                }
+                directory.rmdir(leaf)?;
+            } else {
+                check_file(directory, leaf, Some(entry.meta))?;
+                directory.unlink(leaf)?;
+            }
+            directory.sync()?;
+        }
+        Ok(())
+    }
+}
+
+fn parent(path: &[u8]) -> &[u8] {
+    path.iter()
+        .rposition(|&b| b == b'/')
+        .map_or(&[], |i| &path[..i])
+}
+
+fn id(id: FileId) -> (u64, u128) {
+    (id.volume, id.index)
+}
+
+fn path_key(path: &[u8], settings: Settings) -> Vec<u8> {
+    use unicode_normalization::UnicodeNormalization;
+    if let Ok(text) = std::str::from_utf8(path)
+        && (settings.ignore_case || settings.precompose_unicode)
+    {
+        let text = if settings.ignore_case {
+            text.to_lowercase()
+        } else {
+            text.to_owned()
+        };
+        if settings.precompose_unicode {
+            return text.nfc().collect::<String>().into_bytes();
+        }
+        return text.into_bytes();
+    }
+    if settings.ignore_case {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_vec()
+    }
+}
+
+fn nested(dir: &Anchor) -> Result<bool, Error> {
+    Ok(dir.lstat(b".git")?.is_some()
+        || (dir.lstat(b"HEAD")?.is_some()
+            && dir.lstat(b"objects")?.is_some()
+            && dir.lstat(b"refs")?.is_some()))
+}

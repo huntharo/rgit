@@ -7,6 +7,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+pub mod commit_graph;
 pub mod dag;
 pub mod index;
 pub mod merge;

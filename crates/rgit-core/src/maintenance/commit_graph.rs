@@ -1,0 +1,126 @@
+use std::collections::BTreeMap;
+
+use rgit_kernel::{
+    commit_graph::{self, Commit},
+    oid::{ObjectKind, Oid},
+};
+
+use crate::{
+    Error, Repository,
+    inspection::store_corrupt,
+    log_show,
+    store::{loose, odb::ReadSession, read_optional},
+};
+
+use super::{MAX_EDGES, MAX_METADATA, MAX_OBJECTS, Storage, checksummed, expect_kind, publish};
+
+const PATH: &[u8] = b"info/commit-graph";
+const SPLIT: &[u8] = b"info/commit-graphs/commit-graph-chain";
+
+impl Repository {
+    pub fn write_commit_graph(&self) -> Result<(), Error> {
+        let storage = Storage::open(self)?;
+        storage.mutation_policy()?;
+        check_split(&storage)?;
+        if !storage.graph_policy()?.is_empty() {
+            return Err(Error::UnsupportedHistory("shallow commit-graph"));
+        }
+        let previous = read_optional(&storage.objects, PATH, MAX_METADATA)?;
+
+        let mut read = ReadSession::new(&storage.db);
+        let mut pending = Vec::new();
+        for (id, expected) in storage.refs()? {
+            let (id, object) = read.peel(id, None)?;
+            expect_kind(expected, object.kind)?;
+            if object.kind == ObjectKind::Commit {
+                pending.push(id);
+            }
+        }
+        let mut commits = BTreeMap::new();
+        let mut edges = pending.len();
+        while let Some(id) = pending.pop() {
+            if commits.contains_key(&id) {
+                continue;
+            }
+            let commit = read_commit(&mut read, id)?;
+            edges += commit.parents.len();
+            if commits.len() >= MAX_OBJECTS || edges > MAX_EDGES {
+                return Err(crate::store::Error::Limit("commit-graph size").into());
+            }
+            pending.extend(commit.parents.iter().copied());
+            commits.insert(id, commit);
+        }
+        if commits.is_empty() {
+            return Ok(());
+        }
+        let commits = commits.into_values().collect::<Vec<_>>();
+        let bytes = checksummed(storage.hash, commit_graph::encode(storage.hash, &commits)?)?;
+        if bytes.len() > MAX_METADATA {
+            return Err(crate::store::Error::Limit("commit-graph size").into());
+        }
+        storage.objects.mkdir(b"info")?;
+        storage.objects.sync()?;
+        publish(
+            &storage.objects,
+            PATH,
+            previous.as_deref(),
+            &bytes,
+            "maintenance.graph-before-publish",
+        )
+    }
+
+    pub fn verify_commit_graph(&self) -> Result<(), Error> {
+        verify(&Storage::open(self)?)
+    }
+}
+
+pub(super) fn verify(storage: &Storage<'_>) -> Result<(), Error> {
+    check_split(storage)?;
+    let Some(raw) = read_optional(&storage.objects, PATH, MAX_METADATA)? else {
+        return Ok(());
+    };
+    let width = storage.hash.byte_len();
+    let end = raw
+        .len()
+        .checked_sub(width)
+        .ok_or_else(|| store_corrupt("truncated commit-graph"))?;
+    if loose::checksum(storage.hash, &raw[..end])?.as_bytes() != &raw[end..] {
+        return Err(crate::store::Error::Checksum("commit-graph").into());
+    }
+    let graph = commit_graph::decode(storage.hash, &raw[..end])?;
+    let mut read = ReadSession::new(&storage.db);
+    for commit in graph.commits {
+        if read_commit(&mut read, commit.id)? != commit {
+            return Err(store_corrupt("commit-graph disagrees with commit object"));
+        }
+    }
+    Ok(())
+}
+
+fn check_split(storage: &Storage<'_>) -> Result<(), Error> {
+    if storage.objects.lstat(SPLIT)?.is_some() {
+        return Err(Error::UnsupportedCapability("split commit-graph chain"));
+    }
+    Ok(())
+}
+
+fn read_commit(
+    read: &mut ReadSession<&crate::store::odb::ObjectDatabase>,
+    id: Oid,
+) -> Result<Commit, Error> {
+    let object = read.read(id)?;
+    expect_kind(Some(ObjectKind::Commit), object.kind)?;
+    let commit = log_show::Commit::parse(&object.data, id.kind())?;
+    let time = u64::try_from(commit.committer.seconds)
+        .map_err(|_| Error::UnsupportedCapability("negative commit-graph timestamp"))?;
+    Ok(Commit {
+        id,
+        tree: commit.tree.oid(),
+        parents: commit
+            .parents
+            .into_iter()
+            .map(crate::ObjectId::oid)
+            .collect(),
+        time,
+    })
+}

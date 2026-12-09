@@ -234,21 +234,7 @@ fn encode_pack(
             return Err(Error::Protocol("push pack exceeds object link limit"));
         }
         todo.extend(links.into_iter().map(|(oid, _)| oid));
-        let object_type = match object.kind {
-            ObjectKind::Commit => 1,
-            ObjectKind::Tree => 2,
-            ObjectKind::Blob => 3,
-            ObjectKind::Tag => 4,
-        };
-        let mut size = object.data.len();
-        let mut byte = (object_type << 4) | (size & 15) as u8;
-        size >>= 4;
-        while size > 0 {
-            pack.push(byte | 128);
-            byte = (size & 127) as u8;
-            size >>= 7;
-        }
-        pack.push(byte);
+        crate::store::pack::transfer::full_object_header(&mut pack, object.kind, object.data.len());
         compress_object(&mut pack, b"", &object.data)?;
         if pack.len() > wire::MAX_PACK - hash.byte_len() {
             return Err(Error::Protocol("push pack exceeds wire size limit"));

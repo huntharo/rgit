@@ -1,0 +1,559 @@
+//! Independent C Git format, maintenance lifecycle and APFS oracles.
+#[allow(dead_code)]
+mod lifecycle_support;
+#[allow(dead_code)]
+mod support;
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Output,
+    time::{Duration, UNIX_EPOCH},
+};
+use support::{Result, git, git_command, rgit};
+
+fn ok(root: &Path, args: &[&str]) -> Result<Output> {
+    let out = rgit(root, args)?;
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out)
+}
+
+fn fixture(hash: &str, refs: &str) -> Result<Option<tempfile::TempDir>> {
+    let root = tempfile::tempdir()?;
+    let mut args = vec!["init", "-b", "main", "--object-format", hash];
+    if refs == "reftable" {
+        args.push("--ref-format=reftable");
+    }
+    let out = git_command(root.path()).args(args).output()?;
+    if refs == "reftable"
+        && !out.status.success()
+        && String::from_utf8_lossy(&out.stderr).contains("unknown option")
+    {
+        eprintln!("SKIP: installed C Git cannot initialize reftable ({hash})");
+        return Ok(None);
+    }
+    assert!(
+        out.status.success(),
+        "{hash}/{refs}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::write(root.path().join("tracked"), b"initial\n")?;
+    git(root.path(), &["add", "tracked"])?;
+    git(root.path(), &["commit", "-qm", "baseline"])?;
+    Ok(Some(root))
+}
+
+fn text(out: Output) -> Result<String> {
+    Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
+}
+
+fn ids(root: &Path) -> Result<BTreeSet<String>> {
+    let out = git(
+        root,
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    )?;
+    Ok(String::from_utf8(out.stdout)?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+fn paths(root: &Path, ext: &str) -> Result<Vec<PathBuf>> {
+    let mut result = Vec::new();
+    for entry in fs::read_dir(root.join(".git/objects/pack"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|actual| actual == ext) {
+            result.push(path);
+        }
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+
+fn pack_oracle(root: &Path) -> Result {
+    git(root, &["fsck", "--strict"])?;
+    for idx in paths(root, "idx")? {
+        git(
+            root,
+            &["verify-pack", "-v", idx.to_str().ok_or("pack filename")?],
+        )?;
+    }
+    git(root, &["multi-pack-index", "verify"])?;
+    Ok(())
+}
+
+fn loose_path(root: &Path, oid: &str) -> PathBuf {
+    root.join(".git/objects").join(&oid[..2]).join(&oid[2..])
+}
+
+fn orphan(root: &Path, name: &str) -> Result<String> {
+    fs::write(root.join(name), name.as_bytes())?;
+    let oid = text(git(root, &["hash-object", "-w", name])?)?;
+    fs::remove_file(root.join(name))?;
+    Ok(oid)
+}
+
+#[test]
+fn maintenance_round_trips_both_hashes_and_ref_backends() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let Some(temp) = fixture(hash, refs)? else {
+                continue;
+            };
+            let root = temp.path();
+            if refs == "reftable" {
+                git(root, &["config", "reftable.autoCompact", "false"])?;
+            }
+            git(root, &["tag", "-am", "independent annotated tag", "v1"])?;
+            if refs == "files" {
+                git(root, &["pack-refs", "--all"])?;
+            }
+            git(root, &["repack", "-ad"])?;
+            fs::write(root.join("tracked"), b"second\n")?;
+            git(root, &["commit", "-qam", "second"])?;
+            let before = ids(root)?;
+            ok(root, &["repack", "--write-midx"])?;
+            assert_eq!(paths(root, "idx")?.len(), 2, "{hash}/{refs}");
+            assert_eq!(ids(root)?, before);
+            pack_oracle(root)?;
+            ok(root, &["repack", "-ad"])?;
+            assert_eq!(paths(root, "idx")?.len(), 1);
+            assert_eq!(ids(root)?, before);
+            pack_oracle(root)?;
+            assert!(ok(root, &["fsck", "--full", "--strict"])?.stdout.is_empty());
+
+            fs::write(root.join("tracked"), b"stashed\n")?;
+            git(root, &["stash", "push"])?;
+            git(root, &["commit", "--allow-empty", "-qm", "reflog only"])?;
+            let reflog = text(git(root, &["rev-parse", "HEAD"])?)?;
+            git(root, &["reset", "--hard", "HEAD^"])?;
+            let old = orphan(root, "expired-object")?;
+            let fresh = orphan(root, "recent-object")?;
+            let old_path = loose_path(root, &old);
+            make_writable(&old_path)?;
+            fs::File::options()
+                .write(true)
+                .open(&old_path)?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+            let before = ids(root)?;
+            ok(root, &["gc"])?;
+            assert!(!loose_path(root, &old).exists());
+            assert!(loose_path(root, &fresh).exists());
+            git(root, &["cat-file", "-e", &reflog])?;
+            git(root, &["cat-file", "-e", "refs/stash"])?;
+            assert_eq!(ids(root)?, before);
+            pack_oracle(root)?;
+            if refs == "reftable" {
+                assert_eq!(
+                    fs::read_to_string(root.join(".git/reftable/tables.list"))?
+                        .lines()
+                        .count(),
+                    1
+                );
+            }
+            let fsck = ok(root, &["fsck", "--strict"])?;
+            let expected = git(root, &["fsck", "--strict"])?;
+            let rows = |stdout: Vec<u8>| {
+                String::from_utf8_lossy(&stdout)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>()
+            };
+            assert_eq!(rows(fsck.stdout), rows(expected.stdout), "{hash}/{refs}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn commit_graph_round_trip_preserves_octopus_parents_and_skewed_merge_bases() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let Some(temp) = fixture(hash, refs)? else {
+                continue;
+            };
+            let root = temp.path();
+            let base = text(git(root, &["rev-parse", "HEAD"])?)?;
+            let tree = text(git(root, &["rev-parse", "HEAD^{tree}"])?)?;
+            let mut tips = Vec::new();
+            for branch in ["a", "b", "c", "d"] {
+                let output = git_command(root)
+                    .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+                    .args(["commit-tree", &tree, "-p", &base, "-m", branch])
+                    .output()?;
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                tips.push(text(output)?);
+            }
+            let mut args = vec!["commit-tree", &tree, "-m", "octopus"];
+            for tip in &tips[..3] {
+                args.extend(["-p", tip]);
+            }
+            let octopus = text(git(root, &args)?)?;
+            git(root, &["update-ref", "refs/heads/octopus", &octopus])?;
+            git(root, &["update-ref", "refs/heads/side", &tips[3]])?;
+            for git_writes in [false, true] {
+                if git_writes {
+                    git(
+                        root,
+                        &["commit-graph", "write", "--reachable", "--changed-paths"],
+                    )?;
+                } else {
+                    ok(root, &["commit-graph", "write", "--reachable"])?;
+                }
+                git(root, &["commit-graph", "verify"])?;
+                ok(root, &["commit-graph", "verify"])?;
+                ok(root, &["fsck", "--strict"])?;
+                support::same(root, &["merge-base", "--all", "octopus", "side"])?;
+                support::same(root, &["rev-list", "--count", "octopus"])?;
+            }
+
+            let graph = root.join(".git/objects/info/commit-graph");
+            let mut bytes = fs::read(&graph)?;
+            bytes[0] ^= 1;
+            overwrite(&graph, &bytes)?;
+            assert_eq!(
+                rgit(root, &["commit-graph", "verify"])?.status.code(),
+                Some(1)
+            );
+            assert_ne!(rgit(root, &["fsck", "--strict"])?.status.code(), Some(0));
+            support::same(root, &["merge-base", "--all", "octopus", "side"])?;
+            support::same(root, &["rev-list", "--count", "octopus"])?;
+        }
+    }
+    Ok(())
+}
+
+fn overwrite(path: &Path, data: &[u8]) -> Result {
+    make_writable(path)?;
+    fs::write(path, data)?;
+    Ok(())
+}
+
+fn make_writable(path: &Path) -> Result {
+    let mut permissions = fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    #[cfg(windows)]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)?;
+    Ok(())
+}
+
+#[test]
+fn fsck_reports_dangling_missing_and_corruption() -> Result {
+    let temp = fixture("sha256", "files")?.ok_or("files refs")?;
+    let root = temp.path();
+    let orphan = orphan(root, "dangling")?;
+    support::same(root, &["fsck", "--strict"])?;
+    overwrite(&loose_path(root, &orphan), b"corrupt")?;
+    let actual = rgit(root, &["fsck", "--strict"])?;
+    let expected = git_command(root).args(["fsck", "--strict"]).output()?;
+    assert_eq!(actual.status.code(), expected.status.code());
+    assert!(String::from_utf8_lossy(&actual.stderr).contains(&orphan));
+    fs::remove_file(loose_path(root, &orphan))?;
+    let blob = text(git(root, &["rev-parse", "HEAD:tracked"])?)?;
+    let loose = loose_path(root, &blob);
+    fs::remove_file(loose)?;
+    for options in ["--strict", "--connectivity-only"] {
+        let expected = git_command(root).args(["fsck", options]).output()?;
+        let actual = rgit(root, &["fsck", options])?;
+        assert_eq!(
+            actual.status.code(),
+            expected.status.code(),
+            "{}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert!(String::from_utf8_lossy(&actual.stdout).contains(&format!("missing blob {blob}")));
+    }
+    Ok(())
+}
+
+#[test]
+fn clean_respects_intent_ignores_nested_repositories_and_tracked_files() -> Result {
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let root = temp.path();
+    fs::write(root.join(".gitignore"), b"*.cache\nignored/\n")?;
+    git(root, &["add", ".gitignore"])?;
+    fs::write(root.join("tracked"), b"modified tracked")?;
+    fs::write(root.join("scratch"), b"disposable")?;
+    fs::write(root.join("file.cache"), b"ignored")?;
+    for directory in ["ordinary", "ignored", "nested"] {
+        fs::create_dir(root.join(directory))?;
+        fs::write(root.join(directory).join("leaf"), b"leaf")?;
+    }
+    git(&root.join("nested"), &["init"])?;
+    assert!(!rgit(root, &["clean"])?.status.success());
+    for args in [
+        &["clean", "-n"][..],
+        &["clean", "-nd"],
+        &["clean", "-ndX"],
+        &["clean", "-ndx"],
+    ] {
+        let ours = ok(root, args)?.stdout;
+        let theirs = git(root, args)?.stdout;
+        let lines = |bytes: Vec<u8>| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(lines(ours), lines(theirs), "{args:?}");
+    }
+    assert!(root.join("scratch").exists());
+    ok(root, &["clean", "-fX"])?;
+    assert!(!root.join("file.cache").exists());
+    assert!(root.join("ignored/leaf").exists());
+    ok(root, &["clean", "-fdx"])?;
+    assert!(!root.join("scratch").exists());
+    assert!(!root.join("ordinary").exists());
+    assert!(!root.join("ignored").exists());
+    assert!(root.join("nested/leaf").exists());
+    assert_eq!(fs::read(root.join("tracked"))?, b"modified tracked");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_unlinks_symlinks_and_preserves_their_targets() -> Result {
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let outside = tempfile::tempdir()?;
+    fs::write(outside.path().join("sentinel"), b"outside")?;
+    std::os::unix::fs::symlink(outside.path(), temp.path().join("redirect"))?;
+    ok(temp.path(), &["clean", "-fdx"])?;
+    assert!(!temp.path().join("redirect").exists());
+    assert_eq!(fs::read(outside.path().join("sentinel"))?, b"outside");
+    Ok(())
+}
+
+#[test]
+fn interrupted_maintenance_preserves_every_object_for_fresh_c_git() -> Result {
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let mut probe = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+    probe
+        .arg("-C")
+        .arg(temp.path())
+        .arg("gc")
+        .env("RGIT_FAILPOINT", "maintenance.gc-before-repack:error");
+    let result = probe.output()?;
+    if result.status.success() {
+        eprintln!("SKIP: build without active failpoints");
+        return Ok(());
+    }
+    lifecycle_support::crash::expect_injected(&result, "maintenance.gc-before-repack")?;
+    for hash in ["sha1", "sha256"] {
+        for (point, args) in [
+            (
+                "maintenance.pack-before-index",
+                &["repack", "-ad", "--write-midx"][..],
+            ),
+            (
+                "maintenance.before-midx",
+                &["repack", "-ad", "--write-midx"],
+            ),
+            ("maintenance.old-index-removed", &["repack", "-ad"]),
+            ("maintenance.loose-pruned", &["gc"]),
+            ("maintenance.gc-after-repack", &["gc"]),
+            (
+                "maintenance.graph-before-publish",
+                &["commit-graph", "write", "--reachable"],
+            ),
+        ] {
+            let temp = fixture(hash, "files")?.ok_or("files refs")?;
+            let root = temp.path();
+            ok(root, &["commit-graph", "write", "--reachable"])?;
+            ok(root, &["repack", "-ad", "--write-midx"])?;
+            fs::write(root.join("tracked"), b"after first pack\n")?;
+            git(root, &["commit", "-qam", "second"])?;
+            let before = ids(root)?;
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+            command.arg("-C").arg(root).args(args);
+            lifecycle_support::crash::with_failpoint(&mut command, &format!("{point}:abort"));
+            lifecycle_support::crash::expect_abort(&command.output()?, point)?;
+            assert_eq!(ids(root)?, before, "{hash}/{point}");
+            pack_oracle(root)?;
+            git(root, &["commit-graph", "verify"])?;
+            // Remove only the stale locks owned by the crashed fixture process.
+            for parent in [".git/objects", ".git/objects/pack", ".git/objects/info"] {
+                for entry in fs::read_dir(root.join(parent))? {
+                    let entry = entry?;
+                    if entry.path().extension().is_some_and(|ext| ext == "lock") {
+                        fs::remove_file(entry.path())?;
+                    }
+                }
+            }
+            ok(root, args)?;
+            pack_oracle(root)?;
+            assert_eq!(ids(root)?, before);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_apfs_live_and_final_unmap_maintenance() -> Result {
+    use std::process::Command;
+
+    fn mapped(root: &Path, phase: &str, argv: &[&[&str]], expected: &[i32]) -> Result<bool> {
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/lifecycle_support/apfs_write_gate.py");
+        let mut child = Command::new("python3");
+        child.arg("-I").arg(helper).arg(root).arg(phase);
+        for args in argv {
+            child
+                .args(["::command::", env!("CARGO_BIN_EXE_rgit"), "-C"])
+                .arg(root)
+                .args(*args);
+        }
+        let output = child.output()?;
+        let log = String::from_utf8(output.stdout)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if log.contains("STATUS SKIP") {
+            eprintln!("{log}");
+            return Ok(false);
+        }
+        assert!(log.contains("STATUS PASS"), "{log}");
+        let actual = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("RESULT "))
+            .map(|line| {
+                line.split_ascii_whitespace()
+                    .next()
+                    .ok_or("missing status")?
+                    .parse::<i32>()
+                    .map_err(Into::into)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(actual, expected, "{log}");
+        eprintln!("{log}");
+        Ok(true)
+    }
+
+    for phase in ["live", "final-unmap"] {
+        for hash in ["sha1", "sha256"] {
+            let temp = fixture(hash, "files")?.ok_or("files refs")?;
+            let root = temp.path();
+            fs::write(root.join("mapped"), vec![b'A'; 8192])?;
+            fs::File::options()
+                .write(true)
+                .open(root.join("mapped"))?
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+            git(root, &["add", "mapped"])?;
+            git(root, &["commit", "-qm", "mapped"])?;
+            fs::write(root.join("scratch"), b"disposable")?;
+            let before = ids(root)?;
+            if !mapped(
+                root,
+                phase,
+                &[
+                    &["clean", "-fdx"],
+                    &["repack", "-ad"],
+                    &["gc"],
+                    &["commit-graph", "write", "--reachable"],
+                    &["fsck", "--strict"],
+                ],
+                &[0, 0, 0, 0, 0],
+            )? {
+                continue;
+            }
+            assert_eq!(fs::read(root.join("mapped"))?, vec![b'@'; 8192]);
+            assert!(!root.join("scratch").exists());
+            assert_eq!(
+                git(root, &["show", "HEAD:mapped"])?.stdout,
+                vec![b'A'; 8192]
+            );
+            assert_eq!(ids(root)?, before);
+            pack_oracle(root)?;
+            git(root, &["commit-graph", "verify"])?;
+
+            let oid = orphan(root, "mapped-corruption-probe")?;
+            make_writable(&loose_path(root, &oid))?;
+            fs::hard_link(loose_path(root, &oid), root.join("mapped-loose"))?;
+            fs::remove_file(root.join("mapped"))?;
+            fs::rename(root.join("mapped-loose"), root.join("mapped"))?;
+            assert!(mapped(root, phase, &[&["fsck", "--strict"]], &[1])?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fsck_verifies_auxiliary_checksums_independently() -> Result {
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let root = temp.path();
+    ok(root, &["repack", "-ad", "--write-midx"])?;
+    ok(root, &["commit-graph", "write", "--reachable"])?;
+    let mut checks = vec![
+        (root.join(".git/index"), 128),
+        (root.join(".git/objects/info/commit-graph"), 16),
+        (root.join(".git/objects/pack/multi-pack-index"), 1),
+    ];
+    checks.extend(paths(root, "idx")?.into_iter().map(|path| (path, 1)));
+    for (file, expected) in checks {
+        let original = fs::read(&file)?;
+        let mut corrupt = original.clone();
+        *corrupt.last_mut().ok_or("empty fixture")? ^= 1;
+        overwrite(&file, &corrupt)?;
+        let actual = rgit(root, &["fsck", "--strict"])?;
+        assert_eq!(
+            actual.status.code(),
+            Some(expected),
+            "{file:?}: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        overwrite(&file, &original)?;
+    }
+    let pack = paths(root, "pack")?.pop().ok_or("pack")?;
+    let mut bad_pack = fs::read(&pack)?;
+    *bad_pack.last_mut().ok_or("empty pack")? ^= 1;
+    overwrite(&pack, &bad_pack)?;
+    let actual = rgit(root, &["fsck", "--strict"])?;
+    assert_ne!(actual.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&actual.stderr).contains("pack checksum mismatch"));
+    Ok(())
+}
+
+#[test]
+fn repack_preserves_objects_from_independent_delta_packs() -> Result {
+    let temp = fixture("sha1", "files")?.ok_or("files refs")?;
+    let root = temp.path();
+    for i in 0..6 {
+        let mut data = vec![b'x'; 128 * 1024];
+        data[i * 1024] = b'0' + i as u8;
+        fs::write(root.join("tracked"), data)?;
+        git(root, &["commit", "-qam", &format!("version {i}")])?;
+    }
+    git(root, &["repack", "-ad", "--depth=20", "--window=20"])?;
+    let idx = paths(root, "idx")?.pop().ok_or("packed history")?;
+    let verification = text(git(
+        root,
+        &["verify-pack", "-v", idx.to_str().ok_or("index path")?],
+    )?)?;
+    assert!(verification.contains("chain length"), "{verification}");
+    let before = ids(root)?;
+    ok(root, &["repack", "-ad", "--write-midx"])?;
+    ok(root, &["fsck", "--strict"])?;
+    pack_oracle(root)?;
+    assert_eq!(ids(root)?, before);
+    Ok(())
+}

@@ -1,0 +1,410 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Read, Write},
+};
+
+use rgit_kernel::oid::Oid;
+
+use crate::{
+    Error, ObjectId, Repository,
+    fsx::{Anchor, Kind, Meta},
+    inspection::store_corrupt,
+    store::{
+        loose, midx,
+        odb::{PackInventory, ReadSession},
+        pack::transfer::{encode_index, full_object_header},
+    },
+    write::{
+        LockFile, failpoint,
+        object::{compress_object, unique_suffix},
+    },
+};
+
+use super::{MAX_METADATA, MAX_OBJECTS, Storage, changed, check_file, loose_path};
+
+const MIDX: &[u8] = b"multi-pack-index";
+const MAX_PACKS: usize = 96;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RepackOptions {
+    pub all: bool,
+    pub delete: bool,
+    pub write_midx: bool,
+}
+
+impl Repository {
+    pub fn repack(&self, options: RepackOptions) -> Result<(), Error> {
+        let storage = Storage::open(self)?;
+        storage.mutation_policy()?;
+        storage.deletion_policy(options.delete)?;
+        let input = Inputs::read(&storage)?;
+        let mut selected: BTreeSet<_> = input
+            .loose
+            .keys()
+            .filter(|oid| options.all || !input.packed_ids.contains(oid))
+            .copied()
+            .collect();
+        if options.all {
+            selected.extend(&input.packed_ids);
+        }
+        input.run(&storage, options, &selected, |_| options.delete)
+    }
+}
+
+pub(super) struct Inputs {
+    pub(super) loose: BTreeMap<Oid, Meta>,
+    pub(super) packed_ids: BTreeSet<Oid>,
+    packs: PackInventory,
+    pack_files: BTreeMap<Vec<u8>, Meta>,
+    midx: Option<Vec<u8>>,
+}
+
+impl Inputs {
+    pub(super) fn read(storage: &Storage<'_>) -> Result<Self, Error> {
+        let packs = ReadSession::new(&storage.db).pack_inventory(true)?;
+        let packed_ids = packs
+            .values()
+            .flat_map(|rows| rows.keys().copied())
+            .collect();
+        let loose = storage.loose()?;
+        let mut pack_files = BTreeMap::new();
+        let mut midx = None;
+        if storage.objects.lstat(b"pack")?.is_some() {
+            let pack = storage.objects.sub(b"pack")?;
+            midx = crate::store::read_optional(&pack, MIDX, MAX_METADATA)?;
+            for index in packs.keys() {
+                for ext in [
+                    b".idx".as_slice(),
+                    b".pack",
+                    b".keep",
+                    b".rev",
+                    b".bitmap",
+                    b".mtimes",
+                ] {
+                    let name = sibling(index, ext);
+                    if let Some(meta) = pack.lstat(&name)? {
+                        if !matches!(meta.kind, Kind::File { .. }) {
+                            return Err(store_corrupt("non-regular pack or pack sidecar"));
+                        }
+                        pack_files.insert(name, meta);
+                    } else if matches!(ext, b".idx" | b".pack") {
+                        return Err(changed("pack inventory"));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            loose,
+            packed_ids,
+            packs,
+            pack_files,
+            midx,
+        })
+    }
+
+    pub(super) fn run(
+        self,
+        storage: &Storage<'_>,
+        options: RepackOptions,
+        selected: &BTreeSet<Oid>,
+        prune: impl Fn(Oid) -> bool,
+    ) -> Result<(), Error> {
+        if selected.len() > MAX_OBJECTS {
+            return Err(crate::store::Error::Limit("repack object count").into());
+        }
+        if selected.is_empty() && self.packs.is_empty() {
+            return Ok(());
+        }
+        // Read every candidate before staging. In particular, a bad loose
+        // copy must surface even when a good packed copy already exists.
+        for &id in self.loose.keys() {
+            loose::read(&storage.objects, id)?.ok_or_else(|| changed("loose object inventory"))?;
+        }
+
+        let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
+        storage.mutation_policy()?;
+        storage.objects.mkdir(b"pack")?;
+        storage.objects.sync()?;
+        let pack = storage.objects.sub(b"pack")?;
+        let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
+        if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
+            return Err(changed("multi-pack-index"));
+        }
+        self.confirm_packs(&pack)?;
+
+        let staged = if selected.is_empty() {
+            None
+        } else {
+            Some(StagedPack::encode(storage, &pack, selected)?)
+        };
+        let mut final_packs = self.packs.clone();
+        let mut retire = Vec::new();
+        if let Some(staged) = &staged {
+            final_packs.insert(
+                staged.idx_name(),
+                staged
+                    .entries
+                    .iter()
+                    .map(|(&id, &(offset, _))| (id, offset))
+                    .collect(),
+            );
+            if options.all && options.delete {
+                for name in self.packs.keys() {
+                    if *name != staged.idx_name()
+                        && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                        && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+                    {
+                        final_packs.remove(name);
+                        retire.push(name);
+                    }
+                }
+            }
+        }
+        if final_packs.len() > MAX_PACKS {
+            return Err(crate::store::Error::Limit("pack count").into());
+        }
+        let midx = (options.write_midx || self.midx.is_some())
+            .then(|| midx::encode(storage.hash, &final_packs))
+            .transpose()?;
+        if let Some(bytes) = &midx {
+            midx_lock.write_all(bytes)?;
+            midx_lock.sync_content()?;
+        }
+        transaction.confirm_ownership()?;
+        self.confirm_packs(&pack)?;
+        if let Some(staged) = &staged {
+            staged.publish()?;
+        }
+        failpoint("maintenance.before-midx")?;
+        if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
+            return Err(changed("multi-pack-index"));
+        }
+        let _midx_guard = if let Some(bytes) = &midx {
+            midx_lock.publish_synced()?;
+            if options.delete {
+                // C Git can also take this lock. Reacquire and validate the
+                // new contents before unlinking any packs it might index.
+                let guard = LockFile::acquire_at(&pack, MIDX)?;
+                if crate::store::read_optional(&pack, MIDX, MAX_METADATA)?.as_ref() != Some(bytes) {
+                    return Err(changed("multi-pack-index"));
+                }
+                Some(guard)
+            } else {
+                None
+            }
+        } else {
+            Some(midx_lock)
+        };
+        failpoint("maintenance.before-prune")?;
+        for name in retire {
+            self.retire(&pack, name)?;
+        }
+        if options.delete {
+            // The verified pack was synced and its index has been published.
+            // Reload the inventory before unlinking any loose names.
+            let mut read = ReadSession::new(&storage.db);
+            read.pack_inventory(false)?;
+            for (&id, &meta) in &self.loose {
+                if prune(id) && (selected.contains(&id) || self.packed_ids.contains(&id)) {
+                    let path = loose_path(id);
+                    if storage.objects.lstat(&path)? == Some(meta)
+                        && matches!(meta.kind, Kind::File { .. })
+                    {
+                        // Validate the replacement and object identity even
+                        // when this is a duplicate of an older pack.
+                        read.read_packed(id)?;
+                        let (dir, leaf) = path.split_at(2);
+                        let fan = storage.objects.sub(dir)?;
+                        let leaf = &leaf[1..];
+                        check_file(&fan, leaf, Some(meta))?;
+                        fan.unlink(leaf)?;
+                        fan.sync()?;
+                        failpoint("maintenance.loose-pruned")?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn confirm_packs(&self, pack: &Anchor) -> Result<(), Error> {
+        for (name, &meta) in &self.pack_files {
+            check_file(pack, name, Some(meta))?;
+        }
+        Ok(())
+    }
+
+    fn retire(&self, pack: &Anchor, name: &[u8]) -> Result<(), Error> {
+        let lock = LockFile::acquire_at(pack, name)?;
+        if pack.lstat(&sibling(name, b".keep"))?.is_some()
+            || pack.lstat(&sibling(name, b".mtimes"))?.is_some()
+        {
+            return Ok(());
+        }
+        let data = sibling(name, b".pack");
+        check_file(pack, &data, self.pack_files.get(&data).copied())?;
+        check_file(pack, name, self.pack_files.get(name).copied())?;
+        lock.confirm_ownership()?;
+        pack.unlink(name)?;
+        pack.sync()?;
+        failpoint("maintenance.old-index-removed")?;
+        check_file(pack, &data, self.pack_files.get(&data).copied())?;
+        pack.unlink(&data)?;
+        for ext in [b".rev".as_slice(), b".bitmap"] {
+            let sidecar = sibling(name, ext);
+            if let Some(&meta) = self.pack_files.get(&sidecar) {
+                check_file(pack, &sidecar, Some(meta))?;
+                pack.unlink(&sidecar)?;
+            }
+        }
+        pack.sync()
+    }
+}
+
+fn sibling(index: &[u8], extension: &[u8]) -> Vec<u8> {
+    [&index[..index.len() - 4], extension].concat()
+}
+
+struct TempPack<'a> {
+    dir: &'a Anchor,
+    name: Vec<u8>,
+    id: crate::fsx::FileId,
+}
+
+impl Drop for TempPack<'_> {
+    fn drop(&mut self) {
+        if self
+            .dir
+            .lstat(&self.name)
+            .is_ok_and(|meta| meta.is_some_and(|meta| meta.id == self.id))
+        {
+            let _ = self.dir.unlink(&self.name);
+        }
+    }
+}
+
+struct StagedPack<'a> {
+    temp: TempPack<'a>,
+    hash: Oid,
+    entries: BTreeMap<Oid, (u64, u32)>,
+    index: Vec<u8>,
+}
+
+impl<'a> StagedPack<'a> {
+    fn encode(
+        storage: &Storage<'_>,
+        pack: &'a Anchor,
+        selected: &BTreeSet<Oid>,
+    ) -> Result<Self, Error> {
+        let name = format!(".rgit-pack-{}", unique_suffix()).into_bytes();
+        let mut file = pack.create_new(&name, 0o600)?;
+        let id = crate::fsx::file_id(&file)?;
+        let temp = TempPack {
+            dir: pack,
+            name,
+            id,
+        };
+        file.write_all(b"PACK\0\0\0\x02")?;
+        file.write_all(&(selected.len() as u32).to_be_bytes())?;
+        let mut entries = BTreeMap::new();
+        let mut offset = 12u64;
+        let mut read = ReadSession::new(&storage.db);
+        let mut record = Vec::new();
+        for &id in selected {
+            let object = read.read(id)?;
+            record.clear();
+            full_object_header(&mut record, object.kind, object.data.len());
+            compress_object(&mut record, b"", &object.data)?;
+            file.write_all(&record)?;
+            entries.insert(id, (offset, crc32fast::hash(&record)));
+            offset = offset
+                .checked_add(record.len() as u64)
+                .ok_or(crate::store::Error::Limit("pack size"))?;
+        }
+        let (reader, observed) = pack.open_read(&temp.name)?;
+        if observed.id != id || observed.len != offset {
+            return Err(changed("staged pack"));
+        }
+        let hash = loose::checksum(storage.hash, reader)?;
+        file.write_all(hash.as_bytes())?;
+        file.sync_all()?;
+        let index = encode_index(hash, &entries)?;
+        if index.len() > 32 * 1024 * 1024 {
+            return Err(crate::store::Error::Limit("pack index size").into());
+        }
+        Ok(Self {
+            temp,
+            hash,
+            entries,
+            index,
+        })
+    }
+
+    fn idx_name(&self) -> Vec<u8> {
+        format!("pack-{}.idx", ObjectId::from(self.hash)).into_bytes()
+    }
+
+    fn publish(&self) -> Result<(), Error> {
+        let dir = self.temp.dir;
+        let idx = self.idx_name();
+        let pack = sibling(&idx, b".pack");
+        let mut index_lock = LockFile::acquire_at(dir, &idx)?;
+        let old = dir.lstat(&idx)?;
+        let old_pack = dir.lstat(&pack)?;
+        if let Some(old) = old {
+            return if old_pack.is_some()
+                && crate::store::read_optional(dir, &idx, MAX_METADATA)?.as_ref()
+                    == Some(&self.index)
+                && matches!(old.kind, Kind::File { .. })
+            {
+                self.verify_pack(&pack)
+            } else {
+                Err(changed("existing pack index"))
+            };
+        }
+        if old_pack.is_some() {
+            self.verify_pack(&pack)?;
+        } else {
+            let mut pack_lock = LockFile::acquire_at(dir, &pack)?;
+            check_file(dir, &pack, None)?;
+            let (mut source, observed) = dir.open_read(&self.temp.name)?;
+            if observed.id != self.temp.id {
+                return Err(changed("staged pack"));
+            }
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                let n = source.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                pack_lock.write_all(&buffer[..n])?;
+            }
+            pack_lock.commit()?;
+        }
+        self.verify_pack(&pack)?;
+        #[cfg(unix)]
+        dir.open_read(&pack)?.0.sync_all()?;
+        dir.sync()?;
+        index_lock.write_all(&self.index)?;
+        index_lock.sync_content()?;
+        failpoint("maintenance.pack-before-index")?;
+        check_file(dir, &idx, None)?;
+        index_lock.publish_synced()
+    }
+
+    fn verify_pack(&self, path: &[u8]) -> Result<(), Error> {
+        let (mut file, meta) = self.temp.dir.open_read(path)?;
+        let width = self.hash.kind().byte_len();
+        let end = meta
+            .len
+            .checked_sub(width as u64)
+            .ok_or_else(|| changed("pack length"))?;
+        let actual = loose::checksum(self.hash.kind(), (&mut file).take(end))?;
+        let mut trailer = [0; 32];
+        file.read_exact(&mut trailer[..width])?;
+        if actual != self.hash || &trailer[..width] != self.hash.as_bytes() {
+            return Err(crate::store::Error::Checksum("published pack").into());
+        }
+        Ok(())
+    }
+}

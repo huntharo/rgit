@@ -9,7 +9,7 @@ use crate::fsx::Anchor;
 
 use super::odb::{OBJECT_LIMIT, Object};
 
-pub(super) fn read(objects: &Anchor, oid: Oid) -> Result<Option<Object>, Error> {
+pub(crate) fn read(objects: &Anchor, oid: Oid) -> Result<Option<Object>, Error> {
     let mut path = oid.to_hex()?;
     path.insert(2, b'/');
     let Some(compressed) = read_optional(objects, &path, OBJECT_LIMIT + 1024 * 1024)? else {

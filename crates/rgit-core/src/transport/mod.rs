@@ -4,6 +4,7 @@ mod client;
 mod push;
 mod quarantine;
 pub use push::{PushOutcome, PushRef, PushStatus, push};
+pub(crate) use quarantine::links as object_links;
 mod transfer;
 pub use transfer::{FetchOutcome, PullPolicy, TagDifference, clone, fetch, pull};
 mod wire;

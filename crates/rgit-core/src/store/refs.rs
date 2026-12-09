@@ -36,6 +36,23 @@ enum Value {
 
 impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
+        let result = self.reference_names_and_ids()?;
+        let db = self.object_database()?;
+        let mut reader = ReadSession::new(&db);
+        for reference in &result {
+            if let Some(peeled) = reference.peeled {
+                let (actual, _) = reader.peel(reference.oid, None)?;
+                if peeled != actual || peeled == reference.oid {
+                    return Err(Error::Malformed("packed reference peeled ID"));
+                }
+            } else {
+                reader.read(reference.oid)?;
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn reference_names_and_ids(&self) -> Result<Vec<Reference>, Error> {
         let refs = RefView::open(self)?;
         let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
         if let Some(table) = &refs.table {
@@ -63,21 +80,11 @@ impl Repository {
                 }
             }
         }
-        let db = self.object_database()?;
-        let mut reader = ReadSession::new(&db);
         let mut result = Vec::new();
         for name in names {
             let target = refs
                 .follow(&name)?
                 .ok_or_else(|| Error::MissingRef(name.clone()))?;
-            if let Some(peeled) = target.peeled {
-                let (actual, _) = reader.peel(target.oid, None)?;
-                if peeled != actual || peeled == target.oid {
-                    return Err(Error::Malformed("packed reference peeled ID"));
-                }
-            } else {
-                reader.read(target.oid)?;
-            }
             result.push(Reference {
                 name,
                 oid: target.oid,
@@ -85,6 +92,17 @@ impl Repository {
             });
         }
         Ok(result)
+    }
+
+    pub(crate) fn head_id(&self) -> Result<Option<Oid>, Error> {
+        let refs = RefView::open(self)?;
+        match refs.value(b"HEAD")? {
+            Some(Value::Direct(reference)) => Ok(Some(reference.oid)),
+            Some(Value::Symbolic(target)) if target.starts_with(b"refs/heads/") => {
+                Ok(refs.follow(&target)?.map(|reference| reference.oid))
+            }
+            _ => Err(Error::Malformed("HEAD")),
+        }
     }
 
     pub(crate) fn has_replacement_refs(&self) -> Result<bool, Error> {
