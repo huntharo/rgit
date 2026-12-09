@@ -218,8 +218,8 @@
     "REQ-REFTABLE-005": {
       "statement": "The native reftable backend interoperates with Git through append, compaction and recovery.",
       "tier": "os_oracle",
-      "status": "specified",
-      "notes": "Requires the native reftable backend and a differential crash oracle."
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/reftable_interop.rs::git_and_rgit_append_compact_and_reopen_both_hashes"
     },
     "REQ-REFTABLE-006": {
       "statement": "Every acknowledged ref record survives compaction intact or has a strictly newer surviving update of the same key.",

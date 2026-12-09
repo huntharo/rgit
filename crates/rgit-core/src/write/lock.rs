@@ -259,7 +259,6 @@ impl<'a> LockFile<'a> {
     /// Windows a target that cannot be confirmed to still have our identity
     /// after the rename is [`RenameOutcomeUncertainError`], also a
     /// post-publication type.
-    #[allow(dead_code)] // Combined entry point for workflows without a separate sync effect.
     pub(crate) fn commit(self) -> Result<(), Error> {
         self.sync_content()?;
         self.publish_synced()
@@ -376,6 +375,16 @@ impl<'a> LockFile<'a> {
             }),
             _ => true,
         }
+    }
+
+    /// Identity of the lock file from its held descriptor.
+    pub(crate) fn held_id(&self) -> Result<crate::fsx::FileId, Error> {
+        crate::fsx::file_id(
+            self.file
+                .as_ref()
+                .ok_or(Error::Injected("lock reused"))?
+                .file(),
+        )
     }
 
     fn still_ours(&self) -> bool {

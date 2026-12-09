@@ -1,0 +1,490 @@
+//! Native reftable stack for an explicitly selected Git directory and hash.
+//!
+//! Callers select the repository's reftable backend and ensure that new
+//! object IDs refer to durable objects before publishing them here. A batch
+//! publishes its refs and log entries together through one list rename.
+
+mod file;
+
+use std::collections::{BTreeMap, BTreeSet, hash_map::RandomState};
+use std::hash::BuildHasher;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+use crate::fsx::{Anchor, Kind, Root, file_id};
+use crate::write::{LockFile, failpoint};
+pub use rgit_kernel::reftable::{Entry, Hash, LogUpdate, Record, RefValue, Table, split_log_key};
+use rgit_kernel::reftable::{
+    Error as FormatError, Header, Sections, geometric_suffix, log_key, merge, validate_stack,
+};
+
+const DIR: &[u8] = b"reftable";
+const LIST: &[u8] = b"tables.list";
+const LOCK: &[u8] = b"tables.list.lock";
+const REL_LIST: &[u8] = b"reftable/tables.list";
+
+#[derive(Debug)]
+pub enum Error {
+    Filesystem(crate::Error),
+    Format(FormatError),
+    Compression(Box<dyn std::error::Error + Send + Sync>),
+    InvalidList,
+    MissingTable(Vec<u8>),
+    ChangedStack,
+    InvalidBatch,
+    Conflict(Vec<u8>),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Filesystem(error) => error.fmt(f),
+            Self::Format(error) => error.fmt(f),
+            Self::Compression(error) => write!(f, "reftable zlib stream: {error}"),
+            Self::InvalidList => f.write_str("invalid reftable tables.list"),
+            Self::MissingTable(name) => {
+                write!(f, "missing reftable {}", String::from_utf8_lossy(name))
+            }
+            Self::ChangedStack => f.write_str("reftable stack changed during observation"),
+            Self::InvalidBatch => f.write_str("invalid reftable update batch"),
+            Self::Conflict(name) => write!(
+                f,
+                "reftable compare-and-swap failed for {}",
+                String::from_utf8_lossy(name)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Filesystem(error) => Some(error),
+            Self::Format(error) => Some(error),
+            Self::Compression(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::Error> for Error {
+    fn from(error: crate::Error) -> Self {
+        Self::Filesystem(error)
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Filesystem(error.into())
+    }
+}
+
+impl From<FormatError> for Error {
+    fn from(error: FormatError) -> Self {
+        Self::Format(error)
+    }
+}
+
+/// Compare the stored record directly, without dereferencing symbolic refs.
+/// An absent or deleted ref compares equal to `None`.
+#[derive(Debug)]
+pub struct Change {
+    pub name: Vec<u8>,
+    pub expected: Option<RefValue>,
+    pub value: RefValue,
+}
+
+#[derive(Debug)]
+pub struct LogChange {
+    pub name: Vec<u8>,
+    pub value: Option<LogUpdate>,
+}
+
+pub struct Stack {
+    git: Anchor,
+    hash: Hash,
+}
+
+struct Layer {
+    name: Vec<u8>,
+    size: u64,
+    table: Table,
+}
+
+impl Stack {
+    pub fn open(git_dir: &Path, hash: Hash) -> Result<Self, Error> {
+        let git = Anchor::open(git_dir, Root::GitDir)?;
+        git.sub(DIR)?;
+        Ok(Self { git, hash })
+    }
+
+    /// Return the merged snapshot, including the latest tombstones and
+    /// the original update index of each retained record.
+    pub fn snapshot(&self) -> Result<Option<Table>, Error> {
+        let dir = self.git.sub(DIR)?;
+        let mut list = read(&dir, LIST)?;
+        for _ in 0..16 {
+            match self.load(&dir, &list) {
+                Ok(layers) => {
+                    return Ok(merge(
+                        &layers.iter().map(|layer| &layer.table).collect::<Vec<_>>(),
+                    )?);
+                }
+                Err(error @ Error::MissingTable(_)) => {
+                    let next = read(&dir, LIST)?;
+                    if next == list {
+                        return Err(error);
+                    }
+                    list = next;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::ChangedStack)
+    }
+
+    /// Append a transaction and compact the geometric suffix in the same
+    /// publication when its input tables are available for compaction.
+    /// Returns the acknowledged update index.
+    pub fn update(&self, changes: &[Change], logs: &[LogChange]) -> Result<u64, Error> {
+        if changes.is_empty() && logs.is_empty() {
+            return Err(Error::InvalidBatch);
+        }
+        let dir = self.git.sub(DIR)?;
+        let lock = self.lock(&dir)?;
+        let layers = self.load(&dir, &read(&dir, LIST)?)?;
+        let update = layers
+            .last()
+            .map_or(Some(1), |layer| layer.table.header.max.checked_add(1))
+            .ok_or(FormatError::UpdateRange)?;
+        let table = self.prepare(&layers, changes, logs, update)?;
+        let mut bytes = file::encode(&table)?;
+        let mut sizes: Vec<_> = layers.iter().map(|layer| layer.size).collect();
+        sizes.push(bytes.len() as u64);
+        let mut locks = Vec::new();
+        let mut start = layers.len();
+        let mut header = table.header;
+        if let Some(candidate) = geometric_suffix(&sizes) {
+            match lock_layers(&dir, &layers[candidate..]) {
+                Ok(inputs) => {
+                    locks = inputs;
+                    let tables: Vec<_> = layers[candidate..]
+                        .iter()
+                        .map(|layer| &layer.table)
+                        .chain(std::iter::once(&table))
+                        .collect();
+                    let compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
+                    header = compacted.header;
+                    bytes = file::encode(&compacted)?;
+                    start = candidate;
+                }
+                Err(crate::Error::Locked(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        publish(&dir, lock, &layers[..start], header, &bytes)?;
+        drop(locks);
+        Ok(update)
+    }
+
+    /// Compact every layer into one table. The list lock serializes writers
+    /// while the input locks exclude Git's independent compactors.
+    pub fn compact(&self) -> Result<bool, Error> {
+        let dir = self.git.sub(DIR)?;
+        let lock = self.lock(&dir)?;
+        let layers = self.load(&dir, &read(&dir, LIST)?)?;
+        if layers.len() < 2 {
+            return Ok(false);
+        }
+        let _inputs = lock_layers(&dir, &layers)?;
+        let tables: Vec<_> = layers.iter().map(|layer| &layer.table).collect();
+        let compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
+        let bytes = file::encode(&compacted)?;
+        publish(&dir, lock, &[], compacted.header, &bytes)?;
+        Ok(true)
+    }
+
+    /// Remove obsolete, unlisted tables under the list lock. Files ahead
+    /// of the stack and files held by another compactor are preserved.
+    pub fn prune(&self) -> Result<usize, Error> {
+        let dir = self.git.sub(DIR)?;
+        let lock = self.lock(&dir)?;
+        let layers = self.load(&dir, &read(&dir, LIST)?)?;
+        let Some(top) = layers.last() else {
+            return Ok(0);
+        };
+        let listed: BTreeSet<_> = layers.iter().map(|layer| layer.name.as_slice()).collect();
+        let mut removed = 0;
+        for (name, kind) in dir.read_dir(b"")? {
+            if !matches!(kind, Kind::File { .. })
+                || !table_name(&name)
+                || listed.contains(name.as_slice())
+            {
+                continue;
+            }
+            let (mut file, meta) = match dir.open_read(&name) {
+                Err(error) if missing(&error) => continue,
+                result => result?,
+            };
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let Ok((header, _, _)) = Sections::decode(&bytes) else {
+                continue;
+            };
+            if header.hash == self.hash && header.max <= top.table.header.max {
+                let mut input_lock = name.clone();
+                input_lock.extend_from_slice(b".lock");
+                check_lock(&dir, &lock)?;
+                if dir.lstat(&input_lock)?.is_none()
+                    && dir
+                        .lstat(&name)?
+                        .is_some_and(|current| current.id == meta.id)
+                {
+                    match dir.unlink(&name) {
+                        Ok(()) => removed += 1,
+                        Err(error) if missing(&error) => {}
+                        // A Git reader may disallow deletion until it closes
+                        // the table. Another prune may remove it later.
+                        #[cfg(windows)]
+                        Err(crate::Error::Io(error)) if error.raw_os_error() == Some(32) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+        if removed != 0 {
+            dir.sync()?;
+        }
+        Ok(removed)
+    }
+
+    fn lock(&self, dir: &Anchor) -> Result<LockFile<'_>, Error> {
+        let lock = LockFile::acquire_at(&self.git, REL_LIST)?;
+        check_lock(dir, &lock)?;
+        Ok(lock)
+    }
+
+    fn load(&self, dir: &Anchor, list: &[u8]) -> Result<Vec<Layer>, Error> {
+        let mut layers = Vec::new();
+        let mut seen = BTreeSet::new();
+        if list.is_empty() {
+            return Ok(layers);
+        }
+        let names = list.strip_suffix(b"\n").ok_or(Error::InvalidList)?;
+        for name in names.split(|&b| b == b'\n') {
+            let name = name.strip_suffix(b"\r").unwrap_or(name);
+            if !table_name(name) || !seen.insert(name.to_ascii_lowercase()) {
+                return Err(Error::InvalidList);
+            }
+            let bytes = match read(dir, name) {
+                Err(Error::Filesystem(error)) if missing(&error) => {
+                    return Err(Error::MissingTable(name.to_vec()));
+                }
+                result => result?,
+            };
+            let table = file::decode(&bytes)?;
+            if table.header.hash != self.hash {
+                return Err(FormatError::Hash.into());
+            }
+            layers.push(Layer {
+                name: name.to_vec(),
+                size: bytes.len() as u64,
+                table,
+            });
+        }
+        validate_stack(layers.iter().map(|layer| layer.table.header))?;
+        Ok(layers)
+    }
+
+    fn prepare(
+        &self,
+        layers: &[Layer],
+        changes: &[Change],
+        logs: &[LogChange],
+        update: u64,
+    ) -> Result<Table, Error> {
+        let mut refs = BTreeMap::new();
+        for change in changes {
+            validate_name(&change.name)?;
+            if let RefValue::Symbolic(target) = &change.value {
+                validate_name(target)?;
+            }
+            if change.expected == Some(RefValue::Deletion) || refs.contains_key(&change.name) {
+                return Err(Error::InvalidBatch);
+            }
+            if current(layers, &change.name) != change.expected.as_ref() {
+                return Err(Error::Conflict(change.name.clone()));
+            }
+            refs.insert(
+                change.name.clone(),
+                Entry {
+                    key: change.name.clone(),
+                    record: Record::Ref {
+                        update,
+                        value: change.value.clone(),
+                    },
+                },
+            );
+        }
+        let mut log_entries = BTreeMap::new();
+        for log in logs {
+            validate_name(&log.name)?;
+            let key = log_key(&log.name, update)?;
+            let mut value = log.value.clone();
+            if let Some(log) = &mut value {
+                let subject = log.message.strip_suffix(b"\n").unwrap_or(&log.message);
+                if subject.contains(&b'\n')
+                    || log.message.contains(&0)
+                    || log.name.contains(&0)
+                    || log.email.contains(&0)
+                {
+                    return Err(Error::InvalidBatch);
+                }
+                if !log.message.is_empty() && !log.message.ends_with(b"\n") {
+                    log.message.push(b'\n');
+                }
+            }
+            if log_entries
+                .insert(
+                    key.clone(),
+                    Entry {
+                        key,
+                        record: Record::Log(value),
+                    },
+                )
+                .is_some()
+            {
+                return Err(Error::InvalidBatch);
+            }
+        }
+        Ok(Table {
+            header: Header::unaligned(self.hash, update, update),
+            refs: refs.into_values().collect(),
+            logs: log_entries.into_values().collect(),
+        })
+    }
+}
+
+fn validate_name(name: &[u8]) -> Result<(), Error> {
+    if name == b"HEAD" || rgit_kernel::refname::validate_refname(name).is_ok() {
+        Ok(())
+    } else {
+        Err(Error::InvalidBatch)
+    }
+}
+
+fn current<'a>(layers: &'a [Layer], name: &[u8]) -> Option<&'a RefValue> {
+    for layer in layers.iter().rev() {
+        let refs = &layer.table.refs;
+        if let Ok(i) = refs.binary_search_by(|entry| entry.key.as_slice().cmp(name)) {
+            return match &refs[i].record {
+                Record::Ref {
+                    value: RefValue::Deletion,
+                    ..
+                } => None,
+                Record::Ref { value, .. } => Some(value),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn table_name(name: &[u8]) -> bool {
+    name.first().is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && (name.ends_with(b".ref") || name.ends_with(b".log"))
+}
+
+fn missing(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Io(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+fn read(dir: &Anchor, name: &[u8]) -> Result<Vec<u8>, Error> {
+    let (mut file, _) = dir.open_read(name)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn check_lock(dir: &Anchor, lock: &LockFile<'_>) -> Result<(), Error> {
+    let id = lock.held_id()?;
+    if !dir.lstat(LOCK)?.is_some_and(|meta| meta.id == id) {
+        return Err(crate::Error::Locked(dir.display_path().join("tables.list.lock")).into());
+    }
+    Ok(())
+}
+
+fn lock_layers<'a>(dir: &'a Anchor, layers: &[Layer]) -> Result<Vec<LockFile<'a>>, crate::Error> {
+    layers
+        .iter()
+        .map(|layer| LockFile::acquire_at(dir, &layer.name))
+        .collect()
+}
+
+fn publish(
+    dir: &Anchor,
+    mut lock: LockFile<'_>,
+    prefix: &[Layer],
+    header: Header,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    check_lock(dir, &lock)?;
+    let name = write_table(dir, header, bytes)?;
+    let mut list = Vec::new();
+    for name in prefix
+        .iter()
+        .map(|layer| layer.name.as_slice())
+        .chain(std::iter::once(name.as_slice()))
+    {
+        list.extend_from_slice(name);
+        list.push(b'\n');
+    }
+    lock.write_all(&list)?;
+    // The shared lock failpoints are inside commit, immediately before and
+    // after the list rename. A complete but unlisted table can remain.
+    failpoint("reftable.table-written")?;
+    Ok(lock.commit()?)
+}
+
+fn write_table(dir: &Anchor, header: Header, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    for _ in 0..16 {
+        let random = RandomState::new().hash_one((header.min, header.max)) as u32;
+        let name = format!("{:012x}-{:012x}-{random:08x}.ref", header.min, header.max).into_bytes();
+        let temp = format!("tmp_rgit_{random:08x}");
+        let temp = temp.as_bytes();
+        let mut file = match dir.create_new(temp, 0o666) {
+            Ok(file) => file,
+            Err(crate::Error::AlreadyExists(_)) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let id = file_id(&file)?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        if !dir.lstat(temp)?.is_some_and(|meta| meta.id == id) {
+            return Err(Error::ChangedStack);
+        }
+        let result = written
+            .map_err(crate::Error::from)
+            .and_then(|()| dir.rename_noreplace(temp, &name));
+        match result {
+            Ok(()) => {
+                if !dir.lstat(&name)?.is_some_and(|meta| meta.id == id) {
+                    return Err(Error::ChangedStack);
+                }
+                dir.sync()?;
+                return Ok(name);
+            }
+            Err(error) => {
+                if dir.lstat(temp)?.is_some_and(|meta| meta.id == id) {
+                    dir.unlink(temp)?;
+                }
+                if !matches!(error, crate::Error::AlreadyExists(_)) {
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+    Err(Error::ChangedStack)
+}
