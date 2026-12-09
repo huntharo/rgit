@@ -697,8 +697,13 @@ For HTTPS Basic credentials set `RGIT_HTTP_USERNAME` and
 `RGIT_HTTP_PASSWORD`. For bearer authentication set `RGIT_HTTP_BEARER_TOKEN`.
 Both require `RGIT_HTTP_CREDENTIAL_ORIGIN` with the exact HTTPS scheme and
 authority. HTTPS uses Rustls with Ring for classical TLS key exchange and
-verifies certificates against the bundled Mozilla roots or explicit DER trust
-anchors supplied through the library. SSH takes an unencrypted OpenSSH
+verifies chains and hostnames using the native trust store. macOS uses
+Security.framework, Windows uses CryptoAPI, and Linux loads its system CA
+bundle or the PEM roots selected by `SSL_CERT_FILE` and `SSL_CERT_DIR`. The
+library can supply explicit DER trust anchors in place of the system trust
+store. The first default HTTPS request configures the shared agent, and the
+first TLS connection initializes its verifier. On Linux a running process
+keeps the roots it first loaded. SSH takes an unencrypted OpenSSH
 identity from `RGIT_SSH_KEY` and reads
 `RGIT_SSH_KNOWN_HOSTS` (default `~/.ssh/known_hosts`). SSH and HTTP ignore
 system/global configuration and proxy settings. `GIT_SSH`,

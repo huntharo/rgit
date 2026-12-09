@@ -32,12 +32,6 @@ confidence-threshold = 0.9
 unused-allowed-license = "allow"
 private = { ignore = true }
 
-[[licenses.exceptions]]
-# webpki-roots redistributes Mozilla's root certificate list as permissively
-# licensed data under the Community Data License Agreement.
-crate = "webpki-roots"
-allow = ["CDLA-Permissive-2.0"]
-
 [advisories]
 # Vulnerabilities are errors. Also fail unmaintained and unsound advisories
 # anywhere in the dependency graph.

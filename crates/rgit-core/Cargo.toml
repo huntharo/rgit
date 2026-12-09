@@ -15,7 +15,7 @@ bstr = { version = "1.14.0", default-features = false, features = ["std"] }
 base64.workspace = true
 puressh = { workspace = true, features = ["client"] }
 rustls.workspace = true
-ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 unicode-normalization = "0.1.26"
 rgit-kernel = { path = "../rgit-kernel" }
 similar.workspace = true

@@ -12,14 +12,25 @@ that service. Transport approval grants no local execution capability.
 
 The HTTP peer can read or modify any unencrypted request and response. HTTP
 supports anonymous transport only. HTTPS verifies certificate chains and host
-names using the Mozilla roots or an explicit set of trust anchors supplied by
-the API. Bearer and Basic credentials require an operator-specified HTTPS
+names through the OS trust store. The platform verifier uses Security.framework
+on macOS, CryptoAPI on Windows, and the system CA bundle on Linux. Explicit
+DER trust anchors supplied through the API replace the platform roots for
+that client. Bearer and Basic credentials require an operator-specified HTTPS
 origin that matches the final URL. SSH authenticates the server against
 `known_hosts` before key authentication. Unknown, mismatching and revoked keys
 fail. The client requests only the fixed Git service on the authenticated peer
 and admits only literal ASCII path components for that SSH request. No local
 shell, server-supplied command, SSH agent, forwarding, prompt or external
 helper participates.
+
+The default HTTPS agent is shared across the process and configured lazily
+after cancellation has been checked on the first default HTTPS request. Its
+first TLS connection initializes the verifier once, including under concurrent
+use. Setup failure is retained for the lifetime of that agent and returned to
+later callers. Linux snapshots the selected CA bundle at initialization and
+honors the process's `SSL_CERT_FILE` and `SSL_CERT_DIR` overrides.
+Plain HTTP, explicit trust anchors, local commands and SSH bypass the default
+HTTPS agent.
 
 ## Policy before effects
 
