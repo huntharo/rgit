@@ -154,6 +154,9 @@ pub mod archive;
 pub mod blame;
 pub mod bundle;
 mod diff;
+pub mod grep;
+pub mod patch_exchange;
+pub mod plumbing;
 pub use diff::{DiffEntry, DiffSource};
 
 mod graph;

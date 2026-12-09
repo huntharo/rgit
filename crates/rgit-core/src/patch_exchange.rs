@@ -1,0 +1,605 @@
+//! Unified diff parsing and byte-oriented application, independent of the filesystem.
+
+use bstr::ByteSlice;
+
+use crate::{
+    BStr, Error, ObjectId, Repository,
+    inspection::{store_corrupt, validate_path},
+    log_show::{Commit, FileStat, HistoryDiff},
+    plumbing::{ObjectReader, quoted_path, split_once},
+};
+
+pub(crate) mod mail;
+pub use mail::mail_header;
+
+const PATCH_LIMIT: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct FilePatch {
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+    pub old_mode: Option<u32>,
+    pub new_mode: Option<u32>,
+    hunks: Vec<Hunk>,
+}
+
+#[derive(Clone, Debug)]
+struct Hunk {
+    old: usize,
+    new: usize,
+    lines: Vec<Line>,
+}
+
+#[derive(Clone, Debug)]
+struct Line {
+    kind: u8,
+    content: Vec<u8>,
+}
+
+pub struct PatchStat<'a> {
+    pub old: Option<&'a [u8]>,
+    pub new: Option<&'a [u8]>,
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl FilePatch {
+    pub fn stat(&self) -> PatchStat<'_> {
+        let mut stat = PatchStat {
+            old: self.old.as_deref(),
+            new: self.new.as_deref(),
+            added: 0,
+            removed: 0,
+        };
+        for line in self.hunks.iter().flat_map(|hunk| &hunk.lines) {
+            stat.added += usize::from(line.kind == b'+');
+            stat.removed += usize::from(line.kind == b'-');
+        }
+        stat
+    }
+
+    pub(crate) fn edit(&self, data: &[u8], path: &[u8]) -> Result<Vec<u8>, Error> {
+        if data.contains(&0) {
+            return Err(Error::UnsupportedCapability("patching binary content"));
+        }
+        let source: Vec<&[u8]> = data.split_inclusive(|&byte| byte == b'\n').collect();
+        let mut output = Vec::new();
+        let mut cursor = 0;
+        let mut offset = 0;
+        let mut budget = 64 * 1024 * 1024usize;
+        let context_error = || {
+            Error::Other(Box::new(std::io::Error::other(format!(
+                "patch does not apply to {}",
+                path.as_bstr()
+            ))))
+        };
+        for hunk in &self.hunks {
+            let old: Vec<_> = hunk.lines.iter().filter(|line| line.kind != b'+').collect();
+            let Some(last) = source.len().checked_sub(old.len()) else {
+                return Err(context_error());
+            };
+            if cursor > last {
+                return Err(context_error());
+            }
+            let expected = hunk.old.saturating_add_signed(offset);
+            let preferred = expected.clamp(cursor, last);
+            let mut matched = None;
+            for delta in 0..=(preferred - cursor).max(last - preferred) {
+                let earlier = (delta != 0)
+                    .then(|| preferred.checked_sub(delta))
+                    .flatten()
+                    .filter(|&i| i >= cursor);
+                let later = preferred.checked_add(delta).filter(|&i| i <= last);
+                for position in later.into_iter().chain(earlier) {
+                    if old.is_empty() && position != expected {
+                        return Err(context_error());
+                    }
+                    let mut equal = true;
+                    for (line, expected) in source[position..position + old.len()].iter().zip(&old)
+                    {
+                        budget = budget
+                            .checked_sub(1 + line.len().min(expected.content.len()))
+                            .ok_or(Error::UnsupportedCapability(
+                                "patch context matching work limit",
+                            ))?;
+                        if *line != expected.content {
+                            equal = false;
+                            break;
+                        }
+                    }
+                    if equal {
+                        matched = Some(position);
+                        break;
+                    }
+                }
+                if matched.is_some() {
+                    break;
+                }
+            }
+            let position = matched.ok_or_else(context_error)?;
+            for line in &source[cursor..position] {
+                output.extend_from_slice(line);
+            }
+            for line in hunk.lines.iter().filter(|line| line.kind != b'-') {
+                output.extend_from_slice(&line.content);
+            }
+            offset = position as isize - hunk.old as isize;
+            cursor = position + old.len();
+        }
+        for line in &source[cursor..] {
+            output.extend_from_slice(line);
+        }
+        Ok(output)
+    }
+
+    fn reverse(&mut self) {
+        std::mem::swap(&mut self.old, &mut self.new);
+        std::mem::swap(&mut self.old_mode, &mut self.new_mode);
+        for hunk in &mut self.hunks {
+            std::mem::swap(&mut hunk.old, &mut hunk.new);
+            for line in &mut hunk.lines {
+                line.kind = match line.kind {
+                    b'+' => b'-',
+                    b'-' => b'+',
+                    _ => b' ',
+                };
+            }
+        }
+    }
+}
+
+pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>, Error> {
+    if input.len() > PATCH_LIMIT || input.contains(&0) {
+        return Err(Error::UnsupportedCapability("binary or oversized patch"));
+    }
+    let mut lines = input.split_inclusive(|&byte| byte == b'\n').peekable();
+    let mut patches = Vec::new();
+    while let Some(line) = lines.next() {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let git = line.strip_prefix(b"diff --git ");
+        if git.is_none() && !line.starts_with(b"--- ") {
+            if line.starts_with(b"diff --") || line.starts_with(b"@@ ") {
+                return Err(invalid());
+            }
+            continue;
+        }
+        let mut old = None;
+        let mut new = None;
+        let mut old_mode = None;
+        let mut new_mode = None;
+        let mut lifecycle = (false, false);
+        let mut rename = (None, None);
+        let mut headers = false;
+
+        if git.is_none() {
+            (old, new) = labels(line, lines.next(), strip)?;
+            headers = true;
+        } else {
+            while let Some(&line) = lines.peek() {
+                let line = line.strip_suffix(b"\n").unwrap_or(line);
+                if let Some(raw) = line.strip_prefix(b"old mode ") {
+                    old_mode = Some(mode(raw)?);
+                } else if let Some(raw) = line.strip_prefix(b"new mode ") {
+                    new_mode = Some(mode(raw)?);
+                } else if let Some(raw) = line.strip_prefix(b"new file mode ") {
+                    new_mode = Some(mode(raw)?);
+                    lifecycle.0 = true;
+                } else if let Some(raw) = line.strip_prefix(b"deleted file mode ") {
+                    old_mode = Some(mode(raw)?);
+                    lifecycle.1 = true;
+                } else if let Some(raw) = line.strip_prefix(b"rename from ") {
+                    rename.0 = Some(rename_path(raw, b"a/", strip)?);
+                } else if let Some(raw) = line.strip_prefix(b"rename to ") {
+                    rename.1 = Some(rename_path(raw, b"b/", strip)?);
+                } else if let Some(raw) = line.strip_prefix(b"index ") {
+                    if let Some((_, raw)) = split_once(raw, b' ') {
+                        let mode = mode(raw)?;
+                        old_mode = old_mode.or(Some(mode));
+                        new_mode = new_mode.or(Some(mode));
+                    }
+                } else if line.starts_with(b"--- ") {
+                    lines.next();
+                    (old, new) = labels(line, lines.next(), strip)?;
+                    headers = true;
+                    break;
+                } else if line.starts_with(b"GIT binary patch")
+                    || line.starts_with(b"Binary files ")
+                    || line.starts_with(b"copy ")
+                {
+                    return Err(Error::UnsupportedCapability("binary and copy patches"));
+                } else if !line.starts_with(b"similarity index ")
+                    && !line.starts_with(b"dissimilarity index ")
+                {
+                    break;
+                }
+                lines.next();
+            }
+        }
+        match rename {
+            (Some(from), Some(to)) if !lifecycle.0 && !lifecycle.1 => {
+                if headers && (old.as_ref() != Some(&from) || new.as_ref() != Some(&to)) {
+                    return Err(invalid());
+                }
+                (old, new) = (Some(from), Some(to));
+            }
+            (None, None) => {
+                if !headers {
+                    let (a, b) = git_paths(git.ok_or_else(invalid)?, strip)?;
+                    old = (!lifecycle.0).then_some(a);
+                    new = (!lifecycle.1).then_some(b);
+                } else if (lifecycle.0 && old.is_some()) || (lifecycle.1 && new.is_some()) {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        if old.is_none() && new.is_none() {
+            return Err(invalid());
+        }
+        let mut hunks = Vec::new();
+        let mut last = (0, 0);
+        while lines.peek().is_some_and(|line| line.starts_with(b"@@ ")) {
+            if !headers {
+                return Err(invalid());
+            }
+            let header = lines.next().ok_or_else(invalid)?;
+            let (mut hunk, old_count, new_count) = hunk_header(header)?;
+            if hunk.old < last.0 || hunk.new < last.1 {
+                return Err(invalid());
+            }
+            last = (
+                hunk.old.checked_add(old_count).ok_or_else(invalid)?,
+                hunk.new.checked_add(new_count).ok_or_else(invalid)?,
+            );
+            let (mut before, mut after) = (old_count, new_count);
+            while before != 0 || after != 0 {
+                let (&kind, data) = lines
+                    .next()
+                    .and_then(<[u8]>::split_first)
+                    .ok_or_else(invalid)?;
+                if !matches!(kind, b' ' | b'+' | b'-') || !data.ends_with(b"\n") {
+                    return Err(invalid());
+                }
+                before = before
+                    .checked_sub(usize::from(kind != b'+'))
+                    .ok_or_else(invalid)?;
+                after = after
+                    .checked_sub(usize::from(kind != b'-'))
+                    .ok_or_else(invalid)?;
+                let no_newline = lines
+                    .next_if(|line| *line == b"\\ No newline at end of file\n")
+                    .is_some();
+                if no_newline && ((kind != b'+' && before != 0) || (kind != b'-' && after != 0)) {
+                    return Err(invalid());
+                }
+                hunk.lines.push(Line {
+                    kind,
+                    content: data[..data.len() - usize::from(no_newline)].to_vec(),
+                });
+            }
+            hunks.push(hunk);
+        }
+        if hunks.is_empty() && old == new && old_mode == new_mode {
+            return Err(invalid());
+        }
+        let mut patch = FilePatch {
+            old,
+            new,
+            old_mode,
+            new_mode,
+            hunks,
+        };
+        if reverse {
+            patch.reverse();
+        }
+        patches.push(patch);
+    }
+    if patches.is_empty() {
+        return Err(invalid());
+    }
+    if reverse {
+        patches.reverse();
+    }
+    Ok(patches)
+}
+
+fn invalid() -> Error {
+    store_corrupt("Malformed unified diff")
+}
+
+fn mode(raw: &[u8]) -> Result<u32, Error> {
+    match raw {
+        b"100644" => Ok(0o100644),
+        b"100755" => Ok(0o100755),
+        b"120000" => Ok(0o120000),
+        _ => Err(Error::UnsupportedCapability("unsupported patch file mode")),
+    }
+}
+
+fn raw_path(raw: &[u8], allow_timestamp: bool) -> Result<Vec<u8>, Error> {
+    if raw.starts_with(b"\"") {
+        let (path, tail) = quoted_path(raw)?;
+        if !(tail.is_empty() || allow_timestamp && tail.starts_with(b"\t")) {
+            return Err(invalid());
+        }
+        Ok(path)
+    } else if allow_timestamp {
+        Ok(split_once(raw, b'\t')
+            .map_or(raw, |(path, _)| path)
+            .to_vec())
+    } else {
+        Ok(raw.to_vec())
+    }
+}
+
+type Labels = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+fn labels(old: &[u8], next: Option<&[u8]>, strip: usize) -> Result<Labels, Error> {
+    let old = old.strip_prefix(b"--- ").ok_or_else(invalid)?;
+    let next = next
+        .and_then(|line| line.strip_prefix(b"+++ "))
+        .ok_or_else(invalid)?;
+    let after = next.strip_suffix(b"\n").unwrap_or(next);
+    let path = |raw| -> Result<Option<Vec<u8>>, Error> {
+        let raw = raw_path(raw, true)?;
+        if raw == b"/dev/null" {
+            Ok(None)
+        } else {
+            Ok(Some(strip_path(&raw, strip)?))
+        }
+    };
+    Ok((path(old)?, path(after)?))
+}
+
+fn rename_path(raw: &[u8], prefix: &[u8], strip: usize) -> Result<Vec<u8>, Error> {
+    let path = raw_path(raw, false)?;
+    validate_path(&path)?;
+    strip_path(&[prefix, &path].concat(), strip)
+}
+
+fn strip_path(mut path: &[u8], strip: usize) -> Result<Vec<u8>, Error> {
+    validate_path(path)?;
+    for _ in 0..strip {
+        path = split_once(path, b'/').ok_or_else(invalid)?.1;
+    }
+    validate_path(path)?;
+    Ok(path.to_vec())
+}
+
+fn git_paths(raw: &[u8], strip: usize) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let (left, right) = if raw.starts_with(b"\"") {
+        let (left, rest) = quoted_path(raw)?;
+        let right = rest.strip_prefix(b" ").ok_or_else(invalid)?;
+        (left, raw_path(right, false)?)
+    } else {
+        // Without ---/+++ labels Git writes the same path twice. Check
+        // the midpoint first so spaces in an unquoted filename are literal.
+        let mid = raw.len() / 2;
+        if raw.get(mid) == Some(&b' ') && raw.get(2..mid) == raw.get(mid + 3..) {
+            (raw[..mid].to_vec(), raw[mid + 1..].to_vec())
+        } else {
+            let (left, right) = split_once(raw, b' ').ok_or_else(invalid)?;
+            (left.to_vec(), raw_path(right, false)?)
+        }
+    };
+    Ok((strip_path(&left, strip)?, strip_path(&right, strip)?))
+}
+
+fn hunk_header(header: &[u8]) -> Result<(Hunk, usize, usize), Error> {
+    let header = header.strip_prefix(b"@@ -").ok_or_else(invalid)?;
+    let (old, next) = split_once(header, b' ').ok_or_else(invalid)?;
+    let (new, end) =
+        split_once(next.strip_prefix(b"+").ok_or_else(invalid)?, b' ').ok_or_else(invalid)?;
+    if !end.starts_with(b"@@") {
+        return Err(invalid());
+    }
+    let parse = |input: &[u8]| -> Result<(usize, usize), Error> {
+        let (start, count) = split_once(input, b',').unwrap_or((input, b"1"));
+        let number = |raw: &[u8]| {
+            if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
+                return Err(invalid());
+            }
+            let n = std::str::from_utf8(raw)
+                .map_err(|_| invalid())?
+                .parse::<usize>()
+                .map_err(|_| invalid())?;
+            if n > PATCH_LIMIT {
+                return Err(invalid());
+            }
+            Ok(n)
+        };
+        let count = number(count)?;
+        let start = number(start)?
+            .checked_sub(usize::from(count != 0))
+            .ok_or_else(invalid)?;
+        Ok((start, count))
+    };
+    let (old, old_count) = parse(old)?;
+    let (new, new_count) = parse(new)?;
+    if old_count == 0 && new_count == 0 {
+        return Err(invalid());
+    }
+    Ok((
+        Hunk {
+            old,
+            new,
+            lines: Vec::new(),
+        },
+        old_count,
+        new_count,
+    ))
+}
+
+pub struct MailPatch {
+    pub id: ObjectId,
+    pub commit: Vec<u8>,
+    pub stats: Vec<FileStat>,
+    pub patch: Vec<u8>,
+}
+
+impl Repository {
+    pub fn format_patches(
+        &self,
+        revision: Option<&BStr>,
+        count: Option<usize>,
+    ) -> Result<Vec<MailPatch>, Error> {
+        let common = self.common_anchor()?;
+        let mut reader = ObjectReader::new(self)?;
+        let revision: Option<&[u8]> = revision.map(AsRef::as_ref);
+        let range = revision.and_then(|rev| {
+            rev.find(b"..")
+                .map(|index| (&rev[..index], &rev[index + 2..]))
+        });
+        let resolve = |rev: &[u8]| -> Result<ObjectId, Error> {
+            let rev = if rev.is_empty() { b"HEAD" } else { rev };
+            let id = self.resolve(rev.as_bstr())?;
+            Ok(self
+                .inner
+                .object_database()?
+                .peel(id.oid(), crate::store::ObjectKind::Commit)?
+                .0
+                .into())
+        };
+        let (mut tip, base) = match range {
+            Some((base, tip)) => (resolve(tip)?, Some(resolve(base)?)),
+            None if count.is_some() => (resolve(revision.unwrap_or(b"HEAD"))?, None),
+            None => (
+                resolve(b"HEAD")?,
+                Some(resolve(revision.unwrap_or(b"HEAD^"))?),
+            ),
+        };
+        let limit = count.unwrap_or(10_000).min(10_000);
+        let mut patches = Vec::new();
+        let mut bytes = 0usize;
+        while Some(tip) != base && patches.len() < limit {
+            let object = reader.by_id(tip)?;
+            if object.kind != crate::ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: crate::ObjectKind::Commit,
+                    actual: object.kind,
+                });
+            }
+            let commit = Commit::parse(&object.data, self.object_hash())?;
+            if commit.parents.len() > 1 {
+                return Err(Error::UnsupportedCapability(
+                    "format-patch requires linear history",
+                ));
+            }
+            let parent = commit.parents.first().copied();
+            let stats = self
+                .compare_trees(&common, parent, tip, &[], HistoryDiff::Stat)?
+                .stats;
+            if stats.iter().any(|stat| stat.binary_sizes.is_some()) {
+                return Err(Error::UnsupportedCapability("format-patch binary changes"));
+            }
+            let patch = self
+                .compare_trees(&common, parent, tip, &[], HistoryDiff::Patch)?
+                .patch;
+            if patch.is_empty() {
+                return Err(Error::UnsupportedCapability("format-patch empty commit"));
+            }
+            bytes = bytes
+                .saturating_add(object.data.len())
+                .saturating_add(patch.len());
+            if bytes > PATCH_LIMIT {
+                return Err(Error::UnsupportedCapability(
+                    "format-patch series byte limit",
+                ));
+            }
+            patches.push(MailPatch {
+                id: tip,
+                commit: object.data,
+                stats,
+                patch,
+            });
+            if let Some(parent) = parent {
+                tip = parent;
+            } else if base.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "format-patch base is not an ancestor",
+                ));
+            } else {
+                break;
+            }
+        }
+        if count.is_none() && patches.len() == limit && Some(tip) != base {
+            return Err(Error::UnsupportedCapability("format-patch commit limit"));
+        }
+        patches.reverse();
+        Ok(patches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn generated_hunks_round_trip_against_a_sequence_edit_model() -> Result<(), Error> {
+        // A sequence model replaces independent line slices. The production
+        // parser only receives serialized diff records and source bytes.
+        for seed in 0..256u32 {
+            let mut random = seed;
+            let mut draw = || {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                (random >> 16) as usize
+            };
+            let base: Vec<_> = (0..24).map(|n| format!("line {n}\n")).collect();
+            let mut expected = Vec::new();
+            let mut patch = b"--- a/file\n+++ b/file\n".to_vec();
+            let mut shift = 0isize;
+            for (group, chunk) in base.chunks(6).enumerate() {
+                let start = group * 6;
+                let remove = 1 + draw() % 2;
+                let insert = draw() % 4;
+                let change = 1 + draw() % 2;
+                let next = start.saturating_add_signed(shift);
+                writeln!(
+                    patch,
+                    "@@ -{},6 +{},{} @@",
+                    start + 1,
+                    next + 1,
+                    6 - remove + insert
+                )?;
+                for line in &chunk[..change] {
+                    write!(patch, " {line}")?;
+                    expected.extend_from_slice(line.as_bytes());
+                }
+                for line in &chunk[change..change + remove] {
+                    write!(patch, "-{line}")?;
+                }
+                for n in 0..insert {
+                    let line = format!("insert {seed}/{group}/{n}\n");
+                    write!(patch, "+{line}")?;
+                    expected.extend_from_slice(line.as_bytes());
+                }
+                for line in &chunk[change + remove..] {
+                    write!(patch, " {line}")?;
+                    expected.extend_from_slice(line.as_bytes());
+                }
+                shift += insert as isize - remove as isize;
+            }
+            let old = base.concat();
+            let forward = parse(&patch, 1, false)?;
+            assert_eq!(
+                forward[0].edit(old.as_bytes(), b"file")?,
+                expected,
+                "seed {seed}"
+            );
+            let reverse = parse(&patch, 1, true)?;
+            assert_eq!(
+                reverse[0].edit(&expected, b"file")?,
+                old.as_bytes(),
+                "seed {seed}"
+            );
+
+            let wrong = old.replacen("line 0\n", "different context\n", 1);
+            assert!(
+                forward[0].edit(wrong.as_bytes(), b"file").is_err(),
+                "seed {seed}"
+            );
+        }
+        Ok(())
+    }
+}

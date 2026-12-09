@@ -879,7 +879,7 @@ pub(super) fn format_signature(signature: &Signature) -> Vec<u8> {
 
 /// C Git's reflog line: the message is cut at NUL, whitespace runs collapse
 /// to one space, and leading/trailing whitespace is dropped (`copy_reflog_msg`).
-fn reflog_line(old: ObjectId, new: ObjectId, log: &RefLog) -> Vec<u8> {
+pub(super) fn reflog_line(old: ObjectId, new: ObjectId, log: &RefLog) -> Vec<u8> {
     let mut line = format!("{} {} ", old.to_hex(), new.to_hex()).into_bytes();
     line.extend_from_slice(&format_signature(&log.committer));
     let mut message = Vec::new();
@@ -906,7 +906,7 @@ fn reflog_line(old: ObjectId, new: ObjectId, log: &RefLog) -> Vec<u8> {
 /// Append `line` to the reflog `rel` below the Git directory `anchor`,
 /// creating its directories and the file as needed (never through a
 /// symlink, never blocking on a FIFO).
-fn append_reflog(anchor: &Anchor, rel: &[u8], line: &[u8]) -> std::io::Result<()> {
+pub(super) fn append_reflog(anchor: &Anchor, rel: &[u8], line: &[u8]) -> std::io::Result<()> {
     let io = |error: Error| match error {
         Error::Io(error) => error,
         other => std::io::Error::other(other),

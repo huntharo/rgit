@@ -1,6 +1,102 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-WRITE-386": {
+      "statement": "An apply process abort leaves recoverable state and replay preserves a foreign lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::process_abort_recovers_apply_without_removing_a_foreign_index_lock"
+    },
+    "REQ-WRITE-387": {
+      "statement": "Prepared reference batches exclude competing C Git writers and verify-only batches preserve stored refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::ref_prepare_holds_foreign_writers_and_verify_preserves_storage"
+    },
+    "REQ-WRITE-388": {
+      "statement": "Stopped patch mail supports skip, abort, and staging a manual resolution.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::am_abort_skip_and_manual_resolution_handle_a_stopped_series"
+    },
+    "REQ-PATH-381": {
+      "statement": "Forward and reverse hunks agree with a generated sequence edit model and reject changed context.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/patch_exchange.rs::generated_hunks_round_trip_against_a_sequence_edit_model"
+    },
+    "REQ-FS-382": {
+      "statement": "Grep work grows linearly with line length for a fixed repeated expression.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/grep.rs::bounded_basic_matching_scales_with_line_length"
+    },
+    "REQ-WRITE-380": {
+      "statement": "An apply journal replays a complete preimage or already published postimage to the desired value.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PatchExchange.replay_old_or_published"
+    },
+    "REQ-WRITE-381": {
+      "statement": "An apply journal refuses an unrelated worktree or index value.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PatchExchange.replay_refuses_foreign"
+    },
+    "REQ-WRITE-382": {
+      "statement": "Mailbox recovery advances past an already published commit without publishing it again.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PatchExchange.published_mail_is_not_replayed"
+    },
+    "REQ-WRITE-383": {
+      "statement": "Mailbox recovery refuses a reference value unrelated to its pending transition.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PatchExchange.foreign_tip_is_never_replayed"
+    },
+    "REQ-WRITE-384": {
+      "statement": "A failed expectation prevents reference batch publication.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.PatchExchange.failed_batch_expectation_prevents_publication"
+    },
+    "REQ-WRITE-385": {
+      "statement": "Fresh rgit processes recover interrupted apply and mailbox transitions across both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::interrupted_apply_and_am_recover_from_each_publication_phase"
+    },
+    "REQ-PATH-380": {
+      "statement": "Patch application refuses unsafe paths and symlinked parents before changing the index or worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::apply_refuses_each_unsafe_path_without_publication"
+    },
+    "REQ-APFS-380": {
+      "statement": "Indexed apply and mailbox replay detect tracked APFS edits with shared mappings live and after final unmap across both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::native_apfs_apply_and_am_refuse_stale_mapped_preimages"
+    },
+    "REQ-OBJ-380": {
+      "statement": "C Git and rgit agree on note contents, object IDs, and batch object framing across both hash and reference formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::scripting_and_notes_match_c_git_across_backends"
+    },
+    "REQ-FS-380": {
+      "statement": "C Git and rgit exchange text patches and patch mail while preserving tree IDs and commit messages across both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::patch_round_trip_matches_c_git_tree_and_mail_metadata"
+    },
+    "REQ-FS-381": {
+      "statement": "Tracked and committed search agree with C Git across both hash and reference formats for common basic expressions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::grep_matches_c_git_and_skips_binary_content"
+    },
     "REQ-DAG-370": {
       "statement": "A bisect score is at least as high as the score of every eligible candidate in the range.",
       "tier": "lean_spec",

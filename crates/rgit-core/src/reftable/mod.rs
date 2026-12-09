@@ -178,14 +178,94 @@ impl Stack {
         if changes.is_empty() && logs.is_empty() {
             return Err(Error::InvalidBatch);
         }
+        self.update_with_checks(changes, logs, &[], None, before_publish)?
+            .ok_or(Error::InvalidBatch)
+    }
+
+    /// Check read-only refs in the same locked snapshot as mutations. Scripting
+    /// batches also check the resulting name space and retire deleted reflogs.
+    pub(crate) fn update_scripting(
+        &self,
+        changes: &[Change],
+        logs: &[LogChange],
+        checks: &[(Vec<u8>, Option<RefValue>)],
+        fold: bool,
+        before_publish: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.update_with_checks(changes, logs, checks, Some(fold), before_publish)
+            .map(drop)
+    }
+
+    fn update_with_checks(
+        &self,
+        changes: &[Change],
+        logs: &[LogChange],
+        checks: &[(Vec<u8>, Option<RefValue>)],
+        scripting: Option<bool>,
+        before_publish: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Option<u64>, Error> {
         let dir = self.git.sub(DIR)?;
         let lock = self.lock(&dir)?;
         let layers = self.load(&dir, &read(&dir, LIST)?)?;
+        for (name, expected) in checks {
+            validate_name(name)?;
+            if current(&layers, name) != expected.as_ref() {
+                return Err(Error::Conflict(name.clone()));
+            }
+        }
+        if changes.is_empty() && logs.is_empty() {
+            check_lock(&dir, &lock)?;
+            before_publish()?;
+            return Ok(None);
+        }
         let update = layers
             .last()
             .map_or(Some(1), |layer| layer.table.header.max.checked_add(1))
             .ok_or(FormatError::UpdateRange)?;
         let table = self.prepare(&layers, changes, logs, update)?;
+        let delete_names = if let Some(fold) = scripting {
+            check_namespaces(&layers, changes, fold)?;
+            changes
+                .iter()
+                .filter(|change| change.value == RefValue::Deletion)
+                .map(|change| change.name.as_slice())
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        let mut discard_logs = false;
+        for layer in &layers {
+            for entry in &layer.table.logs {
+                if !delete_names.is_empty() && delete_names.contains(split_log_key(&entry.key)?.0) {
+                    discard_logs = true;
+                    break;
+                }
+            }
+            if discard_logs {
+                break;
+            }
+        }
+        if discard_logs {
+            let _inputs = lock_layers(&dir, &layers)?;
+            let tables = layers
+                .iter()
+                .map(|layer| &layer.table)
+                .chain(std::iter::once(&table))
+                .collect::<Vec<_>>();
+            let mut compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
+            let mut retained = Vec::new();
+            for entry in compacted.logs {
+                if !delete_names.contains(split_log_key(&entry.key)?.0) {
+                    retained.push(entry);
+                }
+            }
+            compacted.logs = retained;
+            let bytes = file::encode(&compacted)?;
+            check_lock(&dir, &lock)?;
+            before_publish()?;
+            publish(&dir, lock, &[], compacted.header, &bytes)?;
+            return Ok(Some(update));
+        }
         let mut bytes = file::encode(&table)?;
         let mut sizes: Vec<_> = layers.iter().map(|layer| layer.size).collect();
         sizes.push(bytes.len() as u64);
@@ -214,7 +294,7 @@ impl Stack {
         before_publish()?;
         publish(&dir, lock, &layers[..start], header, &bytes)?;
         drop(locks);
-        Ok(update)
+        Ok(Some(update))
     }
 
     /// Compact every layer into one table. The list lock serializes writers
@@ -393,6 +473,64 @@ impl Stack {
             logs: log_entries.into_values().collect(),
         })
     }
+}
+
+fn check_namespaces(layers: &[Layer], changes: &[Change], fold: bool) -> Result<(), Error> {
+    let key = |name: &[u8]| {
+        if fold {
+            name.to_ascii_lowercase()
+        } else {
+            name.to_vec()
+        }
+    };
+    let mut existing = BTreeMap::new();
+    for layer in layers {
+        for entry in &layer.table.refs {
+            if let Record::Ref { value, .. } = &entry.record {
+                existing.insert(entry.key.as_slice(), value != &RefValue::Deletion);
+            }
+        }
+    }
+    let mut names = BTreeMap::new();
+    for (name, present) in existing {
+        if present {
+            names.insert(key(name), name);
+        }
+    }
+    for change in changes {
+        if change.value == RefValue::Deletion {
+            names.remove(&key(&change.name));
+        }
+    }
+    for change in changes {
+        if change.value == RefValue::Deletion {
+            continue;
+        }
+        let name = key(&change.name);
+        if names.get(&name).is_some_and(|other| *other != change.name) {
+            return Err(Error::Conflict(change.name.clone()));
+        }
+        names.insert(name, &change.name);
+    }
+    for change in changes {
+        if change.value == RefValue::Deletion {
+            continue;
+        }
+        let name = key(&change.name);
+        let prefix = [&name[..], b"/"].concat();
+        if name
+            .iter()
+            .enumerate()
+            .any(|(i, &b)| b == b'/' && names.contains_key(&name[..i]))
+            || names
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(name, _)| name.starts_with(&prefix))
+        {
+            return Err(Error::Conflict(change.name.clone()));
+        }
+    }
+    Ok(())
 }
 
 fn validate_name(name: &[u8]) -> Result<(), Error> {

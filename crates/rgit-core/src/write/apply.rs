@@ -1,0 +1,603 @@
+//! Preflight unified diffs, then publish their worktree and index transition.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+};
+
+use rgit_kernel::oid::{HashKind, Oid};
+
+use super::{
+    LockFile, RefAction, RefEdit, RefExpectation, RefLog,
+    branch::{LocalRepository, boxed, parents, read},
+    object::{check_object_store, install_object},
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, indexed, tree_index, validate_names},
+};
+use crate::{
+    Error, ObjectId, ObjectKind, Repository,
+    fsx::{Anchor, Kind},
+    inspection::{store_corrupt, validate_path},
+    patch_exchange::FilePatch,
+};
+
+const STATE: &[u8] = b"rgit-apply";
+const GUARD: &[u8] = b"rgit-apply-operation";
+const INDEX_LIMIT: usize = 128 * 1024 * 1024;
+const DATA_LIMIT: usize = 128 * 1024 * 1024;
+const JOURNAL_LIMIT: usize = INDEX_LIMIT * 2 + DATA_LIMIT;
+
+#[derive(Clone, Copy)]
+pub enum ApplyTarget {
+    Worktree,
+    Index,
+    Both,
+}
+
+pub(super) struct PatchPlan {
+    before: Tree,
+    after: Tree,
+    index: Option<(Option<Vec<u8>>, Vec<u8>)>,
+    pub(super) staged: Tree,
+    pub(super) blobs: BTreeMap<Oid, Vec<u8>>,
+}
+
+pub(super) struct HeadUpdate<'a> {
+    pub(super) repo: &'a Repository,
+    pub(super) old: Option<ObjectId>,
+    pub(super) action: RefAction,
+    pub(super) log: &'a RefLog,
+    pub(super) branch: &'a [u8],
+}
+
+impl Repository {
+    pub fn apply_patches(
+        &self,
+        patches: &[FilePatch],
+        target: ApplyTarget,
+        check: bool,
+    ) -> Result<(), Error> {
+        let local = self.patch_repository()?;
+        local.preflight()?;
+        if check {
+            if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "interrupted apply; run apply to recover",
+                ));
+            }
+            let _ = PatchPlan::prepare(&local, patches, target)?;
+            return Ok(());
+        }
+        let guard = LockFile::acquire_at(&local.git, GUARD)?;
+        if recover(&local)? {
+            return Ok(());
+        }
+        let plan = PatchPlan::prepare(&local, patches, target)?;
+        guard.confirm_ownership()?;
+        plan.publish(&local, None)
+    }
+
+    /// Resume a journal without reading another patch. Returns whether there
+    /// was an interrupted operation.
+    pub fn recover_apply(&self) -> Result<bool, Error> {
+        let local = self.patch_repository()?;
+        local.preflight()?;
+        if read(&local.git, STATE, JOURNAL_LIMIT)?.is_none() {
+            return Ok(false);
+        }
+        let guard = LockFile::acquire_at(&local.git, GUARD)?;
+        guard.confirm_ownership()?;
+        recover(&local)
+    }
+
+    pub(super) fn patch_repository(&self) -> Result<LocalRepository, Error> {
+        let local = LocalRepository::from_store(crate::store::Repository::discover_transport(
+            self.work_dir().unwrap_or(self.git_dir()),
+        )?)?;
+        for (ours, reopened) in [
+            (self.git_dir_anchor()?, &local.git),
+            (self.common_anchor()?, &local.common),
+        ] {
+            if ours.id()? != reopened.id()? {
+                return Err(Error::UnsupportedCapability("repository roots changed"));
+            }
+        }
+        if self.work_dir().is_some() && self.worktree_anchor()?.id()? != local.workdir()?.id()? {
+            return Err(Error::UnsupportedCapability("repository worktree changed"));
+        }
+        check_object_store(&local.common)?;
+        Ok(local)
+    }
+}
+
+impl PatchPlan {
+    pub(super) fn prepare(
+        local: &LocalRepository,
+        patches: &[FilePatch],
+        target: ApplyTarget,
+    ) -> Result<Self, Error> {
+        let hash = local.hash();
+        let worktree = if matches!(target, ApplyTarget::Index) {
+            None
+        } else {
+            Some(local.workdir()?)
+        };
+        let snapshot = IndexSnapshot::read(&local.git)?;
+        let index_bytes = read(&local.git, b"index", INDEX_LIMIT)?;
+        snapshot.confirm(&local.git)?;
+        let mut staged = if matches!(target, ApplyTarget::Worktree) {
+            Tree::new()
+        } else {
+            indexed(&snapshot.decode(local)?.entries)?
+        };
+        let paths: BTreeSet<_> = patches
+            .iter()
+            .flat_map(|p| p.old.iter().chain(p.new.iter()))
+            .cloned()
+            .collect();
+        validate_names(local, paths.iter().map(Vec::as_slice))?;
+        let mut blobs = BTreeMap::new();
+        let mut source = Tree::new();
+        let mut bytes = 0usize;
+        for path in &paths {
+            let leaf = match worktree {
+                Some(wt) => {
+                    let value = read_image(wt, path, hash)?;
+                    if let Some((leaf, data)) = value {
+                        put_blob(&mut blobs, &mut bytes, leaf.oid, data)?;
+                        Some(leaf)
+                    } else {
+                        None
+                    }
+                }
+                None => staged.get(path).copied(),
+            };
+            if matches!(target, ApplyTarget::Both) && leaf.as_ref() != staged.get(path) {
+                return Err(changed(path));
+            }
+            if let Some(leaf) = leaf {
+                source.insert(path.clone(), leaf);
+            }
+        }
+
+        let db = local.store.object_database()?;
+        let mut after = source.clone();
+        for patch in patches {
+            let old = patch
+                .old
+                .as_ref()
+                .map(|path| after.get(path).copied().ok_or_else(|| changed(path)))
+                .transpose()?;
+            if let Some(old) = old
+                && patch.old_mode.is_some_and(|mode| old.mode != mode)
+            {
+                return Err(changed(patch.old.as_deref().unwrap_or_default()));
+            }
+            if let Some(path) = patch.old.as_ref() {
+                after.remove(path);
+            }
+            let name = patch
+                .new
+                .as_deref()
+                .or(patch.old.as_deref())
+                .ok_or_else(|| store_corrupt("Patch has no path"))?;
+            if let Some(leaf) = old
+                && let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(leaf.oid)
+            {
+                let object = db.read(leaf.oid)?;
+                if object.kind != crate::store::ObjectKind::Blob {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Blob,
+                        actual: object.kind.into(),
+                    });
+                }
+                bytes = add_size(bytes, object.data.len())?;
+                slot.insert(object.data);
+            }
+            let input = old
+                .and_then(|leaf| blobs.get(&leaf.oid))
+                .map_or(&[][..], Vec::as_slice);
+            let data = patch.edit(input, name)?;
+            if let Some(path) = &patch.new {
+                if after.contains_key(path) {
+                    return Err(changed(path));
+                }
+                let mode = patch
+                    .new_mode
+                    .or(old.map(|leaf| leaf.mode))
+                    .unwrap_or(0o100644);
+                if mode == 0o120000 && (data.is_empty() || data.contains(&0) || data.len() > 1023) {
+                    return Err(Error::UnsupportedCapability(
+                        "invalid symbolic link patch payload",
+                    ));
+                }
+                let id = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
+                after.insert(path.clone(), Leaf { oid: id, mode });
+                put_blob(&mut blobs, &mut bytes, id, data)?;
+            } else if !data.is_empty() {
+                return Err(changed(name));
+            }
+        }
+        let index = if matches!(target, ApplyTarget::Worktree) {
+            None
+        } else {
+            for path in &paths {
+                staged.remove(path);
+            }
+            staged.extend(after.iter().map(|(path, leaf)| (path.clone(), *leaf)));
+            validate_names(local, staged.keys().map(Vec::as_slice))?;
+            Some((index_bytes, tree_index(hash, &staged)?))
+        };
+        let (before, after) = if worktree.is_some() {
+            (source, after)
+        } else {
+            (Tree::new(), Tree::new())
+        };
+        let plan = Self {
+            before,
+            after,
+            index,
+            staged,
+            blobs,
+        };
+        plan.check(local)?;
+        Ok(plan)
+    }
+
+    pub(super) fn checkout(
+        local: &LocalRepository,
+        before: Tree,
+        after: Tree,
+    ) -> Result<Self, Error> {
+        let current = read(&local.git, b"index", INDEX_LIMIT)?;
+        let next = tree_index(local.hash(), &after)?;
+        let plan = Self {
+            before,
+            staged: after.clone(),
+            after,
+            index: Some((current, next)),
+            blobs: BTreeMap::new(),
+        };
+        plan.check(local)?;
+        Ok(plan)
+    }
+
+    fn check(&self, local: &LocalRepository) -> Result<(), Error> {
+        if !self.before.is_empty() || !self.after.is_empty() {
+            let paths = changed_paths(&self.before, &self.after);
+            let db = local.store.object_database()?;
+            let wt = local.workdir()?;
+            let checkout = Checkout::with_blobs(
+                local,
+                Some(wt),
+                &self.before,
+                &self.after,
+                &paths,
+                true,
+                (&db, Some(&self.blobs)),
+            )?;
+            checkout.refuse_untracked_overwrites(&self.before)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish(
+        self,
+        local: &LocalRepository,
+        guard_ref: Option<HeadUpdate<'_>>,
+    ) -> Result<(), Error> {
+        let saved = self.encode()?;
+        let mut state_lock = LockFile::acquire_at(&local.git, STATE)?;
+        if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
+            return Err(changed(STATE));
+        }
+        let mut needed = self
+            .before
+            .values()
+            .chain(self.after.values())
+            .map(|leaf| leaf.oid)
+            .collect::<BTreeSet<_>>();
+        if self.index.is_some() {
+            needed.extend(
+                self.staged
+                    .values()
+                    .filter(|leaf| self.blobs.contains_key(&leaf.oid))
+                    .map(|leaf| leaf.oid),
+            );
+        }
+        for id in needed {
+            if let Some(data) = self.blobs.get(&id)
+                && install_object(&local.common, local.hash(), ObjectKind::Blob, data)?.oid() != id
+            {
+                return Err(store_corrupt("Patch blob hash mismatch"));
+            }
+        }
+        self.check(local)?;
+        let publish = || -> Result<(), Error> {
+            let effects = self.effects(local, false)?;
+            state_lock.write_all(&saved)?;
+            state_lock.commit()?;
+            super::failpoint("apply.journal-published")?;
+            effects.worktree()?;
+            effects.index()?;
+            Ok(())
+        };
+        if let Some(update) = guard_ref {
+            update.repo.edit_refs_on_head(
+                RefEdit {
+                    name: b"HEAD".to_vec(),
+                    action: update.action,
+                    expected: update
+                        .old
+                        .map_or(RefExpectation::MustNotExist, RefExpectation::MustEqual),
+                },
+                update.log,
+                update.branch,
+                || {
+                    publish()?;
+                    Ok(true)
+                },
+            )?;
+        } else {
+            publish()?;
+        }
+        clear(local, &saved)
+    }
+
+    fn effects<'a>(
+        &self,
+        local: &'a LocalRepository,
+        recovery: bool,
+    ) -> Result<Effects<'a>, Error> {
+        let mut index = None;
+        let mut write_index = false;
+        if let Some((before, after)) = &self.index {
+            let mut lock = LockFile::acquire_at(&local.git, b"index")?;
+            let current = read(&local.git, b"index", INDEX_LIMIT)?;
+            if current.as_deref() != Some(after) {
+                if &current != before {
+                    return Err(changed(b"index"));
+                }
+                lock.write_all(after)?;
+                lock.sync_content()?;
+                write_index = true;
+            }
+            index = Some(lock);
+        }
+        let mut checkout = None;
+        let paths = changed_paths(&self.before, &self.after);
+        if !paths.is_empty() {
+            let wt = local.workdir()?;
+            let mut source = self.before.clone();
+            let mut remaining = paths;
+            if recovery {
+                for path in remaining.clone() {
+                    let image = read_image(wt, &path, local.hash())?.map(|(leaf, _)| leaf);
+                    if image.as_ref() == self.after.get(&path) {
+                        remaining.remove(&path);
+                        if let Some(leaf) = image {
+                            source.insert(path, leaf);
+                        } else {
+                            source.remove(&path);
+                        }
+                    } else if image.as_ref() != self.before.get(&path) {
+                        return Err(changed(&path));
+                    }
+                }
+            }
+            let db = local.store.object_database()?;
+            let plan = Checkout::new(local, Some(wt), &source, &self.after, &remaining, true, &db)?;
+            plan.refuse_untracked_overwrites(&source)?;
+            checkout = Some((wt, plan));
+        }
+        Ok(Effects {
+            checkout,
+            index,
+            write_index,
+        })
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut out = b"rgit apply 1\n".to_vec();
+        for tree in [&self.before, &self.after] {
+            put_field(&mut out, &tree.len().to_be_bytes())?;
+            for (path, leaf) in tree {
+                put_field(&mut out, path)?;
+                put_field(&mut out, &leaf.mode.to_be_bytes())?;
+                put_field(&mut out, leaf.oid.as_bytes())?;
+            }
+        }
+        match &self.index {
+            Some((old, new)) => {
+                out.push(1);
+                put_field(&mut out, old.as_deref().unwrap_or_default())?;
+                put_field(&mut out, new)?;
+            }
+            None => out.push(0),
+        }
+        Ok(out)
+    }
+
+    fn decode(data: &[u8], hash: HashKind) -> Result<Self, Error> {
+        let mut data = data
+            .strip_prefix(b"rgit apply 1\n")
+            .ok_or_else(bad_journal)?;
+        let mut tree = || {
+            let count =
+                usize::from_be_bytes(field(&mut data)?.try_into().map_err(|_| bad_journal())?);
+            let mut entries = Tree::new();
+            for _ in 0..count {
+                let path = field(&mut data)?;
+                validate_path(path)?;
+                let mode =
+                    u32::from_be_bytes(field(&mut data)?.try_into().map_err(|_| bad_journal())?);
+                let oid = Oid::from_bytes(hash, field(&mut data)?)?;
+                if !matches!(mode, 0o100644 | 0o100755 | 0o120000)
+                    || entries.insert(path.to_vec(), Leaf { mode, oid }).is_some()
+                {
+                    return Err(bad_journal());
+                }
+            }
+            Ok(entries)
+        };
+        let before = tree()?;
+        let after = tree()?;
+        let index = match data.split_first() {
+            Some((&0, b"")) => None,
+            Some((&1, tail)) => {
+                data = tail;
+                let old = field(&mut data)?;
+                let new = field(&mut data)?;
+                if !data.is_empty() || !new.starts_with(b"DIRC") {
+                    return Err(bad_journal());
+                }
+                Some(((!old.is_empty()).then(|| old.to_vec()), new.to_vec()))
+            }
+            _ => return Err(bad_journal()),
+        };
+        Ok(Self {
+            before,
+            after,
+            index,
+            staged: Tree::new(),
+            blobs: BTreeMap::new(),
+        })
+    }
+}
+
+struct Effects<'a> {
+    checkout: Option<(&'a Anchor, Checkout)>,
+    index: Option<LockFile<'a>>,
+    write_index: bool,
+}
+
+impl Effects<'_> {
+    fn worktree(&self) -> Result<(), Error> {
+        if let Some(index) = &self.index {
+            index.confirm_ownership()?;
+        }
+        if let Some((wt, plan)) = &self.checkout {
+            plan.apply(wt, None)?;
+        }
+        super::failpoint("apply.worktree-published")
+    }
+
+    fn index(self) -> Result<(), Error> {
+        if self.write_index
+            && let Some(lock) = self.index
+        {
+            lock.publish_synced()?;
+        }
+        super::failpoint("apply.index-published")
+    }
+}
+
+pub(super) fn recover(local: &LocalRepository) -> Result<bool, Error> {
+    let Some(saved) = read(&local.git, STATE, JOURNAL_LIMIT)? else {
+        return Ok(false);
+    };
+    let plan = PatchPlan::decode(&saved, local.hash())?;
+    let effects = plan.effects(local, true)?;
+    effects.worktree()?;
+    effects.index()?;
+    clear(local, &saved)?;
+    Ok(true)
+}
+
+fn clear(local: &LocalRepository, saved: &[u8]) -> Result<(), Error> {
+    let lock = LockFile::acquire_at(&local.git, STATE)?;
+    if read(&local.git, STATE, JOURNAL_LIMIT)?.as_deref() != Some(saved) {
+        return Err(changed(STATE));
+    }
+    lock.confirm_ownership()?;
+    local.git.unlink(STATE)?;
+    local.git.sync()
+}
+
+pub(super) fn put_field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    let length = u32::try_from(bytes.len()).map_err(boxed)?;
+    if out.len().saturating_add(4).saturating_add(bytes.len()) > JOURNAL_LIMIT {
+        return Err(Error::UnsupportedCapability("patch journal byte limit"));
+    }
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+pub(super) fn field<'a>(data: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let (length, rest) = data.split_at_checked(4).ok_or_else(bad_journal)?;
+    let length = u32::from_be_bytes(length.try_into().map_err(|_| bad_journal())?) as usize;
+    let (bytes, rest) = rest.split_at_checked(length).ok_or_else(bad_journal)?;
+    *data = rest;
+    Ok(bytes)
+}
+
+fn changed_paths(before: &Tree, after: &Tree) -> BTreeSet<Vec<u8>> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect()
+}
+
+pub(super) fn read_image(
+    wt: &Anchor,
+    path: &[u8],
+    hash: HashKind,
+) -> Result<Option<(Leaf, Vec<u8>)>, Error> {
+    for parent in parents(path) {
+        match wt.lstat(parent)? {
+            Some(meta) if meta.kind == Kind::Dir => {}
+            None => return Ok(None),
+            Some(_) => return Err(changed(parent)),
+        }
+    }
+    let Some(meta) = wt.lstat(path)? else {
+        return Ok(None);
+    };
+    let (mode, data) = match meta.kind {
+        Kind::File { executable } => {
+            let (file, opened) = wt.open_read(path)?;
+            if opened != meta {
+                return Err(changed(path));
+            }
+            let mut bytes = Vec::new();
+            file.take(DATA_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            add_size(0, bytes.len())?;
+            (if executable { 0o100755 } else { 0o100644 }, bytes)
+        }
+        Kind::Symlink => (0o120000, wt.read_link(path)?),
+        Kind::Dir | Kind::Other => return Err(changed(path)),
+    };
+    let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
+    Ok(Some((Leaf { mode, oid }, data)))
+}
+
+fn add_size(previous: usize, length: usize) -> Result<usize, Error> {
+    let size = previous.saturating_add(length);
+    if size > DATA_LIMIT {
+        return Err(Error::UnsupportedCapability("patch data limit"));
+    }
+    Ok(size)
+}
+
+fn put_blob(
+    blobs: &mut BTreeMap<Oid, Vec<u8>>,
+    bytes: &mut usize,
+    id: Oid,
+    data: Vec<u8>,
+) -> Result<(), Error> {
+    if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(id) {
+        *bytes = add_size(*bytes, data.len())?;
+        slot.insert(data);
+    }
+    Ok(())
+}
+
+fn bad_journal() -> Error {
+    store_corrupt("Malformed apply journal")
+}
+
+fn changed(path: &[u8]) -> Error {
+    super::branch::WorkflowError::ChangedPath(path.to_vec()).into()
+}

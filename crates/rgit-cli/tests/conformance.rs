@@ -124,7 +124,7 @@ fn unsupported_commands_options_and_missing_objects_fail() -> Result {
         vec!["commit", "--amend", "-m", "x"],
         vec!["show-ref", "--unknown"],
         vec!["rev-parse", "--verify", "does-not-exist"],
-        vec!["cat-file", "-p", "HEAD"],
+        vec!["cat-file", "-p", "does-not-exist"],
         vec!["cat-file", "blob", "HEAD"],
     ] {
         let output = rgit(root.path(), &args)?;

@@ -213,7 +213,8 @@ impl Repository {
             common: self.common_anchor()?,
         };
         super::object::check_object_store(&anchors.common)?;
-        config.resolve_conflicts = super::merge::can_stage_resolution(self, &anchors.git)?;
+        config.resolve_conflicts = super::am::resolving(self, &anchors.git)?
+            || super::merge::can_stage_resolution(self, &anchors.git)?;
         if self.inner.format().reftable && !config.resolve_conflicts {
             return Err(Error::UnsupportedCapability("add with reftable"));
         }

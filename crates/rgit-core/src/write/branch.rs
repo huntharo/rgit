@@ -809,7 +809,7 @@ pub(super) struct Packed {
 }
 
 impl Packed {
-    fn parse(bytes: Vec<u8>, hash: HashKind) -> Result<Self, Error> {
+    pub(super) fn parse(bytes: Vec<u8>, hash: HashKind) -> Result<Self, Error> {
         let mut refs = BTreeMap::new();
         let mut peel_allowed = false;
         for line in bytes.split_inclusive(|&b| b == b'\n') {
