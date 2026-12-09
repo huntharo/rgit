@@ -165,6 +165,7 @@ fn tree_and_index_commands_round_trip_c_git_state() -> Result {
             let fixture = tempfile::tempdir()?;
             let root = fixture.path();
             init(root, hash, backend, false)?;
+            git(root, &["config", "core.filemode", "false"])?;
             fs::create_dir(root.join("dir"))?;
             fs::write(root.join("dir/name"), b"original\n")?;
             fs::write(root.join("rename"), b"original name\n")?;
@@ -260,6 +261,11 @@ fn tree_and_index_commands_round_trip_c_git_state() -> Result {
                 0,
             )?;
             rg(root, &["update-index", "--force-remove", "cached,only"], 0)?;
+            // Git's raw worktree diff can report unrefreshed stat entries as
+            // modified. Populate its cache before creating the actual edits.
+            let staged = index(root)?;
+            git(root, &["update-index", "--refresh"])?;
+            assert_eq!(index(root)?, staged);
             fs::write(root.join("dir/name"), b"dirty\n")?;
             fs::remove_file(root.join("moved name"))?;
             for args in [
