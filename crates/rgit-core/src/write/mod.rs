@@ -13,6 +13,7 @@
 //! - Shared files are replaced only via `<path>.lock` then rename; a file is
 //!   never rewritten in place. A held lock refuses the operation.
 
+mod branch;
 mod commit;
 mod failpoint;
 mod index;
@@ -20,9 +21,13 @@ mod init;
 mod lock;
 mod object;
 mod refs;
+mod reset;
+mod switch;
 mod sys;
+mod worktree;
 
 pub use crate::fsx::Hardening as FilesystemHardening;
+pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
 pub use commit::{CommitOutcome, CommitRequest, Signature};
 pub use index::{AddOutcome, AddRefusal};
 pub use init::{InitOptions, InitPublishedError, ObjectFormat, init};
@@ -34,6 +39,9 @@ pub use refs::{
     RefExpectation, RefLog, RefLoggedNotPublishedError, RefPublishedUnreachableError,
     RefPublishedUnsyncedError, RefUpdate, ReflogAppendError,
 };
+pub use reset::ResetMode;
+pub use switch::SwitchTarget;
+pub use worktree::{Worktree, WorktreeTarget};
 
 pub(crate) use failpoint::hit as failpoint;
 pub(crate) use index::{MetadataSnapshot, read_info_metadata};

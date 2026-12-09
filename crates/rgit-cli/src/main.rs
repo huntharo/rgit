@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Args, Parser, Subcommand};
-use rgit_core::write::{CommitRequest, InitOptions, ObjectFormat, Signature};
+use rgit_core::write::{
+    CommitRequest, InitOptions, LocalRepository, ObjectFormat, ResetMode, Signature, SwitchTarget,
+    Worktree, WorktreeTarget,
+};
 use rgit_core::{BStr, GraphLimits, ObjectKind, Repository, UntrackedMode};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -52,6 +55,43 @@ enum Command {
         allow_empty: bool,
         #[arg(short = 'q', long)]
         quiet: bool,
+    },
+    /// List, create, delete or rename a local branch.
+    #[command(group(ArgGroup::new("branch_action").args(["delete", "force_delete", "move_branch"])))]
+    Branch {
+        #[arg(short = 'd', long)]
+        delete: bool,
+        #[arg(short = 'D')]
+        force_delete: bool,
+        #[arg(short = 'm', long = "move")]
+        move_branch: bool,
+        name: Option<OsString>,
+        start: Option<OsString>,
+    },
+    /// Switch branches or check out a commit.
+    Switch {
+        #[arg(short = 'c', long, conflicts_with = "detach")]
+        create: Option<OsString>,
+        #[arg(long)]
+        detach: bool,
+        target: Option<OsString>,
+    },
+    /// Reset HEAD, optionally replacing the index and working files.
+    #[command(group(ArgGroup::new("reset_mode").args(["soft", "mixed", "hard"])))]
+    Reset {
+        #[arg(long)]
+        soft: bool,
+        #[arg(long)]
+        mixed: bool,
+        #[arg(long)]
+        hard: bool,
+        #[arg(default_value = "HEAD")]
+        revision: OsString,
+    },
+    /// Add, list or remove linked worktrees.
+    Worktree {
+        #[command(subcommand)]
+        command: WorktreeCommand,
     },
     /// Resolve one revision or inspect repository paths.
     RevParse(RevParse),
@@ -133,6 +173,35 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum WorktreeCommand {
+    /// Create a linked worktree, trying copy-on-write on eligible filesystems.
+    Add {
+        #[arg(short = 'b', conflicts_with = "detach")]
+        branch: Option<OsString>,
+        #[arg(long)]
+        detach: bool,
+        /// Try copy-on-write when supported (also the default).
+        #[arg(long)]
+        cow: bool,
+        path: PathBuf,
+        start: Option<OsString>,
+    },
+    /// List the main and linked worktrees.
+    List {
+        #[arg(long)]
+        porcelain: bool,
+        #[arg(short = 'z', requires = "porcelain")]
+        nul: bool,
+    },
+    /// Remove a linked worktree.
+    Remove {
+        #[arg(short = 'f', long)]
+        force: bool,
+        path: PathBuf,
+    },
+}
+
 #[derive(Args)]
 #[command(group(ArgGroup::new("query").required(true).multiple(false)
     .args(["show_toplevel", "absolute_git_dir", "is_bare_repository", "verify"])))]
@@ -206,9 +275,16 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
         out.flush()?;
         return Ok(0);
     }
+    if let Some(code) = run_local(&cli.command, &directory, out)? {
+        return Ok(code);
+    }
     let repo = Repository::discover(&directory)?;
     match cli.command {
-        Command::Init { .. } => unreachable!("handled before discovery"),
+        Command::Init { .. }
+        | Command::Branch { .. }
+        | Command::Switch { .. }
+        | Command::Reset { .. }
+        | Command::Worktree { .. } => unreachable!("handled before discovery"),
         Command::Add { paths } => {
             let prefix = worktree_prefix(&repo, &directory)?;
             let paths = paths
@@ -456,6 +532,205 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<u8> {
     }
     out.flush()?;
     Ok(0)
+}
+
+fn run_local(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+    fn bytes(value: &Option<OsString>) -> Result<Option<&BStr>> {
+        value.as_deref().map(os_bytes).transpose()
+    }
+    match command {
+        Command::Branch {
+            delete,
+            force_delete,
+            move_branch,
+            name,
+            start,
+        } => {
+            let repo = LocalRepository::discover(directory)?;
+            let name = bytes(name)?;
+            let start = bytes(start)?;
+            if *delete || *force_delete {
+                let name = name
+                    .filter(|_| start.is_none())
+                    .ok_or("branch deletion requires one name")?;
+                repo.delete_branch(name, *force_delete)?;
+            } else if *move_branch {
+                match (name, start) {
+                    (Some(old), Some(new)) => repo.rename_branch(Some(old), new)?,
+                    (Some(new), None) => repo.rename_branch(None, new)?,
+                    _ => return Err("branch rename requires a new name".into()),
+                }
+            } else if let Some(name) = name {
+                repo.create_branch(name, start.map_or(b"HEAD".as_slice(), AsRef::as_ref))?;
+            } else {
+                for branch in repo.branches()? {
+                    out.write_all(if branch.current { b"* " } else { b"  " })?;
+                    out.write_all(&branch.name)?;
+                    writeln!(out)?;
+                }
+            }
+        }
+        Command::Switch {
+            create,
+            detach,
+            target,
+        } => {
+            let repo = LocalRepository::discover(directory)?;
+            let target = bytes(target)?.map(AsRef::as_ref);
+            let request = if let Some(branch) = bytes(create)? {
+                SwitchTarget::New {
+                    name: branch,
+                    start: target.unwrap_or(b"HEAD"),
+                }
+            } else if *detach {
+                SwitchTarget::Detached(target.unwrap_or(b"HEAD"))
+            } else {
+                SwitchTarget::Existing(target.ok_or("switch requires a branch name")?)
+            };
+            repo.switch(request)?;
+        }
+        Command::Reset {
+            soft,
+            hard,
+            revision,
+            ..
+        } => {
+            let repo = LocalRepository::discover(directory)?;
+            let mode = if *soft {
+                ResetMode::Soft
+            } else if *hard {
+                ResetMode::Hard
+            } else {
+                ResetMode::Mixed
+            };
+            repo.reset(mode, os_bytes(revision)?)?;
+        }
+        Command::Worktree { command } => {
+            let repo = LocalRepository::discover(directory)?;
+            match command {
+                WorktreeCommand::Add {
+                    branch,
+                    detach,
+                    path,
+                    start,
+                    ..
+                } => {
+                    let start = bytes(start)?.map(AsRef::as_ref);
+                    let request = if let Some(branch) = bytes(branch)? {
+                        WorktreeTarget::New { branch, start }
+                    } else if *detach {
+                        WorktreeTarget::Detached(start)
+                    } else {
+                        WorktreeTarget::Auto(start)
+                    };
+                    repo.add_worktree(&directory.join(path), request)?;
+                }
+                WorktreeCommand::List { porcelain, nul } => {
+                    for worktree in repo.worktrees()? {
+                        print_worktree(out, &worktree, *porcelain, *nul)?;
+                    }
+                }
+                WorktreeCommand::Remove { force, path } => {
+                    repo.remove_worktree(&directory.join(path), *force)?;
+                }
+            }
+        }
+        _ => return Ok(None),
+    }
+    out.flush()?;
+    Ok(Some(0))
+}
+
+fn print_worktree(
+    out: &mut impl Write,
+    entry: &Worktree,
+    porcelain: bool,
+    nul: bool,
+) -> Result<()> {
+    let path: &[u8] = os_bytes(entry.path.as_os_str())?;
+    #[cfg(windows)]
+    let path = path
+        .strip_prefix(b"\\\\?\\")
+        .unwrap_or(path)
+        .iter()
+        .map(|&b| if b == b'\\' { b'/' } else { b })
+        .collect::<Vec<_>>();
+    #[cfg(windows)]
+    let path = path.as_slice();
+    let id = entry
+        .id
+        .map(|id| id.to_hex())
+        .transpose()
+        .map_err(rgit_core::Error::from)?;
+    if porcelain {
+        let sep = if nul { 0 } else { b'\n' };
+        out.write_all(b"worktree ")?;
+        if nul {
+            out.write_all(path)?;
+            out.write_all(&[sep])?;
+        } else {
+            write_entry_path(out, path, false, false)?;
+        }
+        if entry.bare {
+            out.write_all(b"bare")?;
+        } else {
+            out.write_all(b"HEAD ")?;
+            out.write_all(
+                id.as_deref()
+                    .unwrap_or(b"0000000000000000000000000000000000000000"),
+            )?;
+            out.write_all(&[sep])?;
+            if let Some(branch) = &entry.branch {
+                out.write_all(b"branch ")?;
+                out.write_all(branch)?;
+            } else {
+                out.write_all(b"detached")?;
+            }
+        }
+        out.write_all(&[sep])?;
+        if let Some(reason) = &entry.locked {
+            out.write_all(b"locked")?;
+            if !reason.is_empty() {
+                out.write_all(b" ")?;
+                if !nul {
+                    write_entry_path(out, reason, false, false)?;
+                } else {
+                    out.write_all(reason)?;
+                    out.write_all(&[sep])?;
+                }
+            } else {
+                out.write_all(&[sep])?;
+            }
+        }
+        if entry.prunable {
+            out.write_all(b"prunable gitdir file points to non-existent location")?;
+            out.write_all(&[sep])?;
+        }
+        out.write_all(&[sep])?;
+    } else {
+        out.write_all(path)?;
+        if entry.bare {
+            out.write_all(b" (bare)")?;
+        } else {
+            out.write_all(b"  ")?;
+            out.write_all(id.as_ref().map_or(b"0000000".as_slice(), |hex| &hex[..7]))?;
+            if let Some(branch) = &entry.branch {
+                out.write_all(b" [")?;
+                out.write_all(branch.strip_prefix(b"refs/heads/").unwrap_or(branch))?;
+                out.write_all(b"]")?;
+            } else {
+                out.write_all(b" (detached HEAD)")?;
+            }
+        }
+        if entry.locked.is_some() {
+            out.write_all(b" locked")?;
+        }
+        if entry.prunable {
+            out.write_all(b" prunable")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 /// The `-C` directory relative to the worktree root, as `/`-separated bytes.
