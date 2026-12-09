@@ -1,0 +1,315 @@
+//! Linked worktree commands and their output.
+
+use std::{
+    ffi::OsString,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use clap::{Args, Subcommand};
+use rgit_core::{
+    BStr,
+    write::{LocalRepository, Worktree, WorktreeTarget},
+};
+
+use crate::{Result, history_cli, os_bytes, write_entry_path};
+
+#[derive(Subcommand)]
+pub(crate) enum WorktreeRoot {
+    /// Manage linked worktrees.
+    Worktree(Box<WorktreeArgs>),
+}
+
+#[derive(Args)]
+pub(crate) struct WorktreeArgs {
+    #[command(subcommand)]
+    command: WorktreeCommand,
+}
+
+#[derive(Subcommand)]
+enum WorktreeCommand {
+    /// Create a linked worktree, trying copy-on-write on eligible filesystems.
+    Add(Box<WorktreeAddArgs>),
+    /// List the main and linked worktrees.
+    List(Box<WorktreeListArgs>),
+    /// Remove a linked worktree.
+    Remove(Box<WorktreeRemoveArgs>),
+    /// Prevent a linked worktree from being pruned or moved.
+    Lock(Box<WorktreeLockArgs>),
+    /// Remove the administrative lock from a linked worktree.
+    Unlock(Box<WorktreePathArgs>),
+    /// Remove stale registrations.
+    Prune(Box<WorktreePruneArgs>),
+    /// Move a linked worktree to another directory.
+    Move(Box<WorktreeMoveArgs>),
+    /// Recover worktree links after a manual move.
+    Repair(Box<WorktreeRepairArgs>),
+}
+
+#[derive(Args)]
+struct WorktreeAddArgs {
+    #[arg(short = 'b', conflicts_with = "detach")]
+    branch: Option<OsString>,
+    #[arg(long)]
+    detach: bool,
+    /// Try copy-on-write when supported (also the default).
+    #[arg(long)]
+    cow: bool,
+    path: PathBuf,
+    start: Option<OsString>,
+}
+
+#[derive(Args)]
+struct WorktreeListArgs {
+    #[arg(long)]
+    porcelain: bool,
+    #[arg(short = 'z', requires = "porcelain")]
+    nul: bool,
+}
+
+#[derive(Args)]
+struct WorktreeRemoveArgs {
+    #[arg(short = 'f', long)]
+    force: bool,
+    path: PathBuf,
+}
+
+#[derive(Args)]
+struct WorktreeLockArgs {
+    #[arg(long)]
+    reason: Option<OsString>,
+    path: PathBuf,
+}
+
+#[derive(Args)]
+struct WorktreePathArgs {
+    path: PathBuf,
+}
+
+#[derive(Args)]
+struct WorktreePruneArgs {
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    #[arg(short, long)]
+    verbose: bool,
+    #[arg(long)]
+    expire: Option<String>,
+}
+
+#[derive(Args)]
+struct WorktreeMoveArgs {
+    #[arg(short, long, action = clap::ArgAction::Count)]
+    force: u8,
+    path: PathBuf,
+    destination: PathBuf,
+}
+
+#[derive(Args)]
+struct WorktreeRepairArgs {
+    paths: Vec<PathBuf>,
+}
+
+pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write) -> Result<u8> {
+    fn bytes(value: &Option<OsString>) -> Result<Option<&BStr>> {
+        value.as_deref().map(os_bytes).transpose()
+    }
+
+    let WorktreeRoot::Worktree(args) = command;
+    let repo = LocalRepository::discover_tags(directory)?;
+    match &args.command {
+        WorktreeCommand::Add(args) => {
+            let start = bytes(&args.start)?.map(AsRef::as_ref);
+            let request = if let Some(branch) = bytes(&args.branch)? {
+                WorktreeTarget::New { branch, start }
+            } else if args.detach {
+                WorktreeTarget::Detached(start)
+            } else {
+                WorktreeTarget::Auto(start)
+            };
+            repo.add_worktree(&directory.join(&args.path), request)?;
+        }
+        WorktreeCommand::List(args) => {
+            for worktree in repo.worktrees()? {
+                print_worktree(out, &worktree, args.porcelain, args.nul)?;
+            }
+        }
+        WorktreeCommand::Remove(args) => {
+            repo.remove_worktree(&directory.join(&args.path), args.force)?;
+        }
+        WorktreeCommand::Lock(args) => {
+            repo.lock_worktree(
+                &worktree_selector(directory, &args.path),
+                bytes(&args.reason)?.map_or(&[], AsRef::as_ref),
+            )?;
+        }
+        WorktreeCommand::Unlock(args) => {
+            repo.unlock_worktree(&worktree_selector(directory, &args.path))?;
+        }
+        WorktreeCommand::Move(args) => {
+            repo.move_worktree(
+                &worktree_selector(directory, &args.path),
+                &directory.join(&args.destination),
+                args.force,
+            )?;
+        }
+        WorktreeCommand::Repair(args) => {
+            let paths = args
+                .paths
+                .iter()
+                .map(|path| directory.join(path))
+                .collect::<Vec<_>>();
+            repo.repair_worktrees(&paths)?;
+        }
+        WorktreeCommand::Prune(args) => {
+            let cutoff = args.expire.as_deref().map(worktree_cutoff).transpose()?;
+            for item in repo.prune_worktrees(cutoff, args.dry_run)? {
+                if args.verbose || args.dry_run {
+                    out.write_all(b"Removing worktrees/")?;
+                    out.write_all(&item.name)?;
+                    writeln!(out, ": {}", item.reason)?;
+                }
+            }
+        }
+    }
+    out.flush()?;
+    Ok(0)
+}
+
+fn worktree_selector(directory: &Path, path: &Path) -> PathBuf {
+    let joined = directory.join(path);
+    if !path.is_absolute()
+        && matches!(
+            path.components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+        && !joined.exists()
+    {
+        path.to_path_buf()
+    } else {
+        joined
+    }
+}
+
+fn worktree_cutoff(value: &str) -> Result<i64> {
+    let now = || -> Result<i64> {
+        Ok(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            .try_into()?)
+    };
+    match value {
+        "never" => return Ok(i64::MIN),
+        "all" => return Ok(i64::MAX),
+        "now" => return now(),
+        _ => {}
+    }
+    let relative = value
+        .split(|c: char| c == '.' || c.is_ascii_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    if let [count, unit, "ago"] = relative.as_slice() {
+        let count = count.parse::<i64>()?;
+        let unit = match unit.trim_end_matches('s') {
+            "second" => 1,
+            "minute" => 60,
+            "hour" => 3600,
+            "day" => 86400,
+            "week" => 604800,
+            _ => return Err("unsupported worktree expiry unit".into()),
+        };
+        return Ok(now()?.saturating_sub(count.saturating_mul(unit)));
+    }
+    history_cli::history_date(value)
+}
+
+fn print_worktree(
+    out: &mut impl Write,
+    entry: &Worktree,
+    porcelain: bool,
+    nul: bool,
+) -> Result<()> {
+    let path: &[u8] = os_bytes(entry.path.as_os_str())?;
+    #[cfg(windows)]
+    let path = path
+        .strip_prefix(b"\\\\?\\")
+        .unwrap_or(path)
+        .iter()
+        .map(|&b| if b == b'\\' { b'/' } else { b })
+        .collect::<Vec<_>>();
+    #[cfg(windows)]
+    let path = path.as_slice();
+    let id = entry
+        .id
+        .map(|id| id.to_hex())
+        .transpose()
+        .map_err(rgit_core::Error::from)?;
+    if porcelain {
+        let sep = if nul { 0 } else { b'\n' };
+        out.write_all(b"worktree ")?;
+        if nul {
+            out.write_all(path)?;
+            out.write_all(&[sep])?;
+        } else {
+            write_entry_path(out, path, false, false)?;
+        }
+        if entry.bare {
+            out.write_all(b"bare")?;
+        } else {
+            out.write_all(b"HEAD ")?;
+            out.write_all(
+                id.as_deref()
+                    .unwrap_or(b"0000000000000000000000000000000000000000"),
+            )?;
+            out.write_all(&[sep])?;
+            if let Some(branch) = &entry.branch {
+                out.write_all(b"branch ")?;
+                out.write_all(branch)?;
+            } else {
+                out.write_all(b"detached")?;
+            }
+        }
+        out.write_all(&[sep])?;
+        if let Some(reason) = &entry.locked {
+            out.write_all(b"locked")?;
+            if !reason.is_empty() {
+                out.write_all(b" ")?;
+                if !nul {
+                    write_entry_path(out, reason, false, false)?;
+                } else {
+                    out.write_all(reason)?;
+                    out.write_all(&[sep])?;
+                }
+            } else {
+                out.write_all(&[sep])?;
+            }
+        }
+        if entry.prunable {
+            out.write_all(b"prunable gitdir file points to non-existent location")?;
+            out.write_all(&[sep])?;
+        }
+        out.write_all(&[sep])?;
+    } else {
+        out.write_all(path)?;
+        if entry.bare {
+            out.write_all(b" (bare)")?;
+        } else {
+            out.write_all(b"  ")?;
+            out.write_all(id.as_ref().map_or(b"0000000".as_slice(), |hex| &hex[..7]))?;
+            if let Some(branch) = &entry.branch {
+                out.write_all(b" [")?;
+                out.write_all(branch.strip_prefix(b"refs/heads/").unwrap_or(branch))?;
+                out.write_all(b"]")?;
+            } else {
+                out.write_all(b" (detached HEAD)")?;
+            }
+        }
+        if entry.locked.is_some() {
+            out.write_all(b" locked")?;
+        }
+        if entry.prunable {
+            out.write_all(b" prunable")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}

@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
-use clap::Args;
+use clap::{Args, Subcommand};
 use rgit_core::diff_plumbing::{RawDiff, TreeDiff, TreeDiffInput, TreeDiffOptions};
 use rgit_core::log_show::CommitDiff;
 use rgit_core::range_diff::RangeCommit;
@@ -12,6 +12,28 @@ use rgit_core::write::{IndexEdit, MergeTree, ReadTreeMode, RefreshIssue, UpdateI
 use rgit_core::{ObjectId, Repository};
 
 use crate::{Command, Result, investigation, os_bytes, write_entry_path};
+
+#[derive(Subcommand)]
+pub(crate) enum TreePlumbingCommand {
+    /// Merge two commit trees without touching the index or worktree.
+    MergeTree(Box<MergeTreeArgs>),
+    /// Compare two versions of a commit series.
+    RangeDiff(Box<RangeDiffArgs>),
+    /// Store a tree for the current index.
+    WriteTree(Box<WriteTreeArgs>),
+    /// Load or merge trees into the index.
+    ReadTree(Box<ReadTreeArgs>),
+    /// Edit the index atomically.
+    UpdateIndex(Box<UpdateIndexArgs>),
+    /// Compare trees or a commit and its parent.
+    DiffTree(Box<DiffTreeArgs>),
+    /// Compare a tree with the index or working tree.
+    DiffIndex(Box<DiffIndexArgs>),
+    /// Compare the index with tracked worktree files.
+    DiffFiles(Box<DiffFilesArgs>),
+    /// Validate and optionally normalize a reference name.
+    CheckRefFormat(Box<CheckRefFormatArgs>),
+}
 
 #[derive(Args)]
 pub struct MergeTreeArgs {
@@ -186,9 +208,12 @@ pub struct CheckRefFormatArgs {
 }
 
 pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+    let Command::TreePlumbing(command) = command else {
+        return Ok(None);
+    };
     let repo = || Repository::discover_scripting(directory);
     let status = match command {
-        Command::MergeTree(args) => {
+        TreePlumbingCommand::MergeTree(args) => {
             let result = repo()?.merge_tree(
                 os_bytes(&args.left)?,
                 os_bytes(&args.right)?,
@@ -196,7 +221,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             )?;
             merge_tree_output(args, &result, out)?
         }
-        Command::RangeDiff(args) => {
+        TreePlumbingCommand::RangeDiff(args) => {
             let pairs = match repo()?.range_diff(&bytes(&args.ranges)?) {
                 Err(rgit_core::Error::InvalidRangeDiff) => {
                     eprintln!("fatal: need two commit ranges");
@@ -233,7 +258,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             }
             0
         }
-        Command::WriteTree(args) => {
+        TreePlumbingCommand::WriteTree(args) => {
             let prefix = args.prefix.as_deref().map(os_bytes).transpose()?;
             writeln!(
                 out,
@@ -242,7 +267,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             )?;
             0
         }
-        Command::ReadTree(args) => {
+        TreePlumbingCommand::ReadTree(args) => {
             let mode = if args.empty {
                 ReadTreeMode::Empty
             } else if let Some(prefix) = &args.prefix {
@@ -259,7 +284,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             repo()?.read_tree(mode, &bytes(&args.revisions)?, args.update)?;
             0
         }
-        Command::UpdateIndex(args) => {
+        TreePlumbingCommand::UpdateIndex(args) => {
             let repo = repo()?;
             if args.refresh {
                 let issues = repo.refresh_index()?;
@@ -277,8 +302,8 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 0
             }
         }
-        Command::DiffTree(args) => diff_tree(&repo()?, directory, args, out)?,
-        Command::DiffIndex(args) => {
+        TreePlumbingCommand::DiffTree(args) => diff_tree(&repo()?, directory, args, out)?,
+        TreePlumbingCommand::DiffIndex(args) => {
             let repo = repo()?;
             let rows = repo.diff_index_files(
                 Some(os_bytes(&args.revision)?),
@@ -288,7 +313,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             )?;
             diff_status(&repo, rows, &args.output, &args.status, out)?
         }
-        Command::DiffFiles(args) => {
+        TreePlumbingCommand::DiffFiles(args) => {
             let repo = repo()?;
             let rows = repo.diff_index_files(
                 None,
@@ -298,8 +323,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             )?;
             diff_status(&repo, rows, &args.output, &args.status, out)?
         }
-        Command::CheckRefFormat(args) => check_ref(directory, args, out)?,
-        _ => return Ok(None),
+        TreePlumbingCommand::CheckRefFormat(args) => check_ref(directory, args, out)?,
     };
     Ok(Some(status))
 }

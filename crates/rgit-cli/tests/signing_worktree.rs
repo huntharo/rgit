@@ -25,7 +25,7 @@ struct Fixture {
 impl Fixture {
     fn new(hash: &str, backend: &str) -> Result<Self> {
         let temp = tempfile::tempdir()?;
-        let home = temp.path().canonicalize()?;
+        let home = dunce::canonicalize(temp.path())?;
         let root = home.join("repo");
         fs::create_dir(&root)?;
         let fixture = Self {
@@ -240,13 +240,25 @@ fn ssh_signing_round_trips_with_git_across_object_and_reference_formats() -> Res
                 f.rgit(&[command, &oid], 1)?;
 
                 let payload = f.git(&[command, "-v", revision])?.stdout;
-                let wrong = f
-                    .input(
-                        "ssh-keygen",
-                        &["-Y", "sign", "-f", "signing-key", "-n", "file"],
-                        &payload,
-                    )?
-                    .stdout;
+                let input = format!("namespace-{kind}");
+                fs::write(f.root.join(&input), &payload)?;
+                f.run(
+                    "ssh-keygen",
+                    &f.root,
+                    &["-Y", "sign", "-f", "signing-key", "-n", "file", &input],
+                    Some(0),
+                )?;
+                // Git object headers and signature lines use LF on every platform.
+                let armor = fs::read(f.root.join(format!("{input}.sig")))?;
+                let mut wrong = Vec::new();
+                for line in armor
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&armor)
+                    .split(|&byte| byte == b'\n')
+                {
+                    wrong.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
+                    wrong.push(b'\n');
+                }
                 let wrong_object = if kind == "tag" {
                     [payload.as_slice(), &wrong].concat()
                 } else {
@@ -254,7 +266,11 @@ fn ssh_signing_round_trips_with_git_across_object_and_reference_formats() -> Res
                 };
                 let oid = f.hash_object(kind, &wrong_object)?;
                 let wrong = f.rgit(&[command, &oid], 1)?;
-                assert!(String::from_utf8_lossy(&wrong.stderr).contains("Namespace"));
+                assert!(
+                    String::from_utf8_lossy(&wrong.stderr).contains("Namespace"),
+                    "{kind}: {}",
+                    describe(&wrong)
+                );
             }
 
             for options in [
