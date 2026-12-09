@@ -158,6 +158,9 @@ fn link_dir(target: &Path, link: &Path) -> Result {
 /// built-in `mklink /J` (test-only use of the system shell).
 #[cfg(windows)]
 fn link_dir(target: &Path, link: &Path) -> Result {
+    // cmd treats a forward slash as an option marker, even inside a path.
+    let link = link.components().collect::<PathBuf>();
+    let target = target.components().collect::<PathBuf>();
     let output = std::process::Command::new("cmd")
         .arg("/C")
         .arg("mklink")
