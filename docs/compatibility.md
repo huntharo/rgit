@@ -68,9 +68,11 @@ C Git. A closed output pipe ends without a panic.
 ## History search and patch equivalence
 
 `log` and `rev-list` accept `--author`, `--committer`, `--grep`,
-`-i/--regexp-ignore-case`, `-F/--fixed-strings`, and `--invert-grep`. Repeated
-patterns within one field are alternatives. Author, committer and message
-conditions combine together. Matching uses the basic byte expressions and
+`-i/--regexp-ignore-case`, `-F/--fixed-strings`, `--all-match`, and
+`--invert-grep`. Repeated patterns within one field are alternatives by
+default. `--all-match` requires every message pattern to occur somewhere in
+the message. `--invert-grep` selects messages that match none of the patterns.
+Author, committer and message conditions combine together. Matching uses the basic byte expressions and
 ASCII case folding described below for `grep`. The author and committer match
 uses the stored identity through the closing email bracket. `--since/--after`
 and `--until/--before` use committer time. They accept Unix seconds and ISO
@@ -83,8 +85,9 @@ commits at a `--since` boundary stop traversal on that parent line.
 
 `log -S <string>` counts nonoverlapping literal byte matches in changed blobs.
 With `-i`, it folds ASCII case before comparing.
-It compares rename pairs together and emits only matching file changes when
-a diff format is requested. Equal subtrees are skipped by object ID and
+It compares rename pairs together and emits matching file changes when a diff
+format is requested. `--pickaxe-all` retains all selected paths in a commit
+with any matching change, including changes to binary blobs. Equal subtrees are skipped by object ID and
 each distinct candidate blob is counted once per walk. `log --follow -- <path>`
 tracks one literal file starting at one commit, including exact and similar
 renames. With merges and ambiguous renames, the followed lineage or similarity
@@ -92,10 +95,12 @@ score can differ from C Git. Explicit `--decorate[=short|full|no]` displays
 branch, remote-tracking, tag, stash and HEAD labels. Text patches use the
 existing rgit hunk renderer and can group edits differently from C Git.
 
-`patch-id [--stable|--unstable]` reads Git unified patches from stdin and
-prints the patch ID and the associated commit ID (all zeros for unlabelled
-input). It uses the repository hash, or SHA-1 outside a repository, and skips
-whitespace and hunk coordinates. Combined merge patches are outside this
+`patch-id [--stable|--unstable|--verbatim]` reads Git unified patches from
+stdin and prints the patch ID and the associated commit ID (all zeros for
+unlabelled input). It uses the repository hash, or SHA-1 outside a repository.
+All modes skip hunk coordinates. Verbatim uses stable file aggregation and
+retains whitespace and missing-newline markers. An explicit mode overrides
+`patchid.verbatim` and `patchid.stable`. Combined merge patches are outside this
 slice. `cherry [-v] [<upstream> [<head> [<limit>]]]` compares stable patch
 signatures for non-merge commits unique to each side. An omitted upstream
 uses the current branch's tracking configuration. A limit excludes its
@@ -185,15 +190,20 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
 | `read-tree [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. |
 | `update-index [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. |
-| `diff-tree [-r] [--root] [--no-commit-id] [--name-only\|--name-status] [-z] [-M[<n>]] [--stdin] [<tree-ish> [<tree-ish>]] [-- <paths>...]` | Compare trees or a commit and its single parent. With `--stdin`, accept commit IDs, a commit ID with a replacement parent, or pairs of tree IDs. |
-| `diff-index [--cached] [--name-only\|--name-status] [-z] [--quiet\|--exit-code] <tree-ish> [-- <paths>...]` | Compare a tree with the index or tracked worktree files. |
-| `diff-files [--name-only\|--name-status] [-z] [--quiet\|--exit-code] [-- <paths>...]` | Compare the index with tracked worktree files. |
-| `check-ref-format [--allow-onelevel] [--refspec-pattern] [--normalize] <refname>` and `check-ref-format --branch <name>` | Validate native reference bytes using the kernel rules. Full-name validation exits 0 or 1. Branch validation prints the valid name or exits 128 for an invalid branch. `@{-n}` uses prior checkout records in the HEAD reflog. |
+| `update-index [-z] --index-info` | Apply a stream of cache records, removals and numbered conflict stages in one index publication. New staged blobs must exist. Newline-delimited input accepts C-quoted paths. NUL-delimited input uses literal path bytes. |
+| `update-index --refresh` | Recheck tracked bytes before refreshing clean entries' cached stat data. Reports dirty or unmerged paths and exits 1 when those paths remain. The staged object IDs and modes are preserved. |
+| `diff-tree [-r] [--root] [--no-commit-id] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] [-M[<n>]] [--stdin] [<tree-ish> [<tree-ish>]] [-- <paths>...]` | Compare trees or a commit and its single parent. With `--stdin`, accept commit IDs, a commit ID with a replacement parent, or pairs of tree IDs. |
+| `diff-index [--cached] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] <tree-ish> [-- <paths>...]` | Compare a tree with the index or tracked worktree files. |
+| `diff-files [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] [-- <paths>...]` | Compare the index with tracked worktree files. |
+| `check-ref-format [--[no-]allow-onelevel] [--refspec-pattern] [--normalize] <refname>` and `check-ref-format --branch <name>` | Validate native reference bytes using the kernel rules. Full-name validation exits 0 or 1. A full-name operand beginning with a dash is a usage error (129). Branch validation prints the valid name or exits 128 for an invalid branch. `@{-n}` uses prior checkout records in the HEAD reflog. |
 
 Both hashes and reference backends are supported. Raw diffs use full-width IDs
 and NUL-delimited paths under `-z`. Path filters are literal files or directories.
-Combined merge-commit diffs are outside this slice. Contextual worktree conversion
-uses the existing inspection policy.
+Summary output includes binary sizes in `--stat` and dash counts in `--numstat`.
+Diff statistics for unmerged entries and gitlinks are outside this slice.
+Combined merge-commit diffs are outside this slice. Contextual worktree
+conversion uses the existing inspection policy. Refresh is a standalone mode
+and refuses gitlinks.
 
 Merge-tree uses the kernel entry selection and text merge engine, and uses the
 shared rename detector. Automatic base selection requires a single best common
@@ -202,6 +212,9 @@ overlapping rename destinations are refused. Similarity, conflict marker
 placement, and messaging can differ for ambiguous changes. Custom merge drivers and conflict marker settings are refused when a
 content merge would use them.
 
+Range-diff skips equal subtrees when collecting changed paths for each patch.
+Explicit two-dot operands whose endpoints resolve to the same commit are a
+usage error (129). An empty traversal between distinct endpoints remains valid.
 Range-diff first matches identical normalized patches. Approximate matching
 scores a window of eight older-series candidates on either side of each ordinal
 for up to eight paths and the commit subject, with at most 1,024 line hashes

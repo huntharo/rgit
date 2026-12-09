@@ -40,8 +40,10 @@ pub struct FilterArgs {
     ignore_case: bool,
     #[arg(short = 'F', long)]
     fixed_strings: bool,
-    #[arg(long, requires = "grep")]
+    #[arg(long)]
     invert_grep: bool,
+    #[arg(long)]
+    all_match: bool,
     #[arg(long, visible_alias = "after", value_name = "DATE")]
     since: Option<String>,
     #[arg(long, visible_alias = "before", value_name = "DATE")]
@@ -63,6 +65,7 @@ impl FilterArgs {
             fixed: self.fixed_strings,
             ignore_case: self.ignore_case,
             invert_grep: self.invert_grep,
+            all_match: self.all_match,
             since: self.since.as_deref().map(history_date).transpose()?,
             until: self.until.as_deref().map(history_date).transpose()?,
         })
@@ -200,10 +203,12 @@ impl Deref for RevList {
 
 #[derive(Args)]
 pub struct PatchIdArgs {
-    #[arg(long, conflicts_with = "unstable")]
+    #[arg(long, conflicts_with_all = ["unstable", "verbatim"])]
     stable: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "verbatim")]
     unstable: bool,
+    #[arg(long)]
+    verbatim: bool,
 }
 
 #[derive(Args)]
@@ -231,24 +236,37 @@ pub fn run(
             )?;
         }
         Command::History(HistoryCommand::PatchId(args)) => {
-            let (hash, configured_stable) = match Repository::discover_history(directory) {
-                Ok(repo) => (
-                    repo.object_hash(),
-                    repo.config_bytes("patchid.stable").is_some_and(|b| {
-                        [b"true".as_slice(), b"yes", b"on", b"1"]
-                            .iter()
-                            .any(|value| b.eq_ignore_ascii_case(value))
-                    }),
-                ),
+            let (hash, configured) = match Repository::discover_history(directory) {
+                Ok(repo) => {
+                    let enabled = |key| {
+                        repo.config_bytes(key).is_some_and(|b| {
+                            [b"true".as_slice(), b"yes", b"on", b"1"]
+                                .iter()
+                                .any(|value| b.eq_ignore_ascii_case(value))
+                        })
+                    };
+                    let mode = if enabled("patchid.verbatim") {
+                        Mode::Verbatim
+                    } else if enabled("patchid.stable") {
+                        Mode::Stable
+                    } else {
+                        Mode::Unstable
+                    };
+                    (repo.object_hash(), mode)
+                }
                 Err(Error::Store(error)) if matches!(*error, store::Error::NotRepository(_)) => {
-                    (HashKind::Sha1, false)
+                    (HashKind::Sha1, Mode::Unstable)
                 }
                 Err(error) => return Err(error.into()),
             };
-            let mode = if args.stable || (!args.unstable && configured_stable) {
+            let mode = if args.verbatim {
+                Mode::Verbatim
+            } else if args.stable {
                 Mode::Stable
-            } else {
+            } else if args.unstable {
                 Mode::Unstable
+            } else {
+                configured
             };
             patch_id::read(io::stdin().lock(), hash, mode, |entry| {
                 writeln!(out, "{} {}", entry.patch, entry.commit)

@@ -120,6 +120,7 @@ Pause uses `RGIT_FAILPOINT_READY` / `RGIT_FAILPOINT_RELEASE` file paths.
 | `read-tree.after-worktree` | worktree checkout completed, old index still visible |
 | `update-index.before-lock` | named blobs installed, index lock not yet taken |
 | `update-index.before-publish` | complete index lock content synced, before index rename |
+| `integration.autosquash-before-resolved-ref` | resolved tree and replacement commit synced, journal ready to publish the resolved fold |
 | `commit.objects-written` | tree/commit synced, ref not yet locked |
 | `commit.ref-locked` | commit: `HEAD.lock` and ref lock held, expected value verified, nothing logged |
 | `ref.locked` | `update_ref`: locks held, expected value verified, nothing logged |

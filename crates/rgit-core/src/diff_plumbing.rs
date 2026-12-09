@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::diff::{DiffChange, WorktreeRead, detect_renames, diff_blob};
+use crate::diff::{DiffChange, Version, WorktreeRead, detect_renames, diff_blob, rename_stat_path};
 use crate::inspection::{InspectionObjects, decode_tree, tree_mode_bits, validate_path};
-use crate::log_show::{Commit, matches_path};
+use crate::log_show::{Commit, FileStat, file_stat, matches_path};
 use crate::{BStr, Error, IndexEntry, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::TreeMode;
 
@@ -21,6 +21,7 @@ pub struct RawDiff {
     pub new: Option<DiffEndpoint>,
     pub status: u8,
     pub similarity: Option<u8>,
+    pub stat: Option<FileStat>,
 }
 
 pub enum TreeDiffInput<'a> {
@@ -32,6 +33,7 @@ pub enum TreeDiffInput<'a> {
 #[derive(Default)]
 pub struct TreeDiffOptions<'a> {
     pub recursive: bool,
+    pub stats: bool,
     pub root: bool,
     pub renames: Option<u8>,
     pub paths: &'a [Vec<u8>],
@@ -118,7 +120,7 @@ impl Repository {
                 rows: Vec::new(),
             });
         }
-        let recursive = options.recursive;
+        let recursive = options.recursive || options.stats;
         let old = old
             .map(|id| tree_snapshot(self, &mut objects, id, recursive, options.paths))
             .transpose()?
@@ -163,6 +165,9 @@ impl Repository {
         rows.sort_by(|a, b| {
             order_path(&a.path, a.old, a.new).cmp(order_path(&b.path, b.old, b.new))
         });
+        if options.stats {
+            collect_stats(&mut objects, &mut rows, &mut BTreeMap::new())?;
+        }
         Ok(TreeDiff { header, rows })
     }
 
@@ -172,18 +177,19 @@ impl Repository {
         paths: &[Vec<u8>],
         cached: bool,
     ) -> Result<Vec<RawDiff>, Error> {
-        self.diff_index_files(Some(revision), paths, cached)
+        self.diff_index_files(Some(revision), paths, cached, false)
     }
 
     pub fn diff_files(&self, paths: &[Vec<u8>]) -> Result<Vec<RawDiff>, Error> {
-        self.diff_index_files(None, paths, false)
+        self.diff_index_files(None, paths, false, false)
     }
 
-    fn diff_index_files(
+    pub fn diff_index_files(
         &self,
         revision: Option<&BStr>,
         paths: &[Vec<u8>],
         cached: bool,
+        stats: bool,
     ) -> Result<Vec<RawDiff>, Error> {
         validate_paths(paths)?;
         let index = self.index_entries()?;
@@ -205,6 +211,7 @@ impl Repository {
             .collect::<Vec<_>>();
         let before = stage_zero(&old);
         let mut target = Vec::new();
+        let mut versions = BTreeMap::new();
         let mut conflicts = BTreeMap::new();
         let wt = if cached {
             None
@@ -234,6 +241,9 @@ impl Repository {
                         current.id = ObjectId::null(self.object_hash());
                         current.intent_to_add = false;
                         target.push(current);
+                        if stats {
+                            versions.insert(row.path.clone(), version);
+                        }
                     }
                     Some((_, None)) => {}
                     None if !row.intent_to_add || revision.is_none() => target.push(row.clone()),
@@ -252,9 +262,15 @@ impl Repository {
                 .map(|reader| reader.version(stage))
                 .transpose()?
                 .flatten()
-                .map(|value| DiffEndpoint {
-                    mode: value.mode,
-                    id: ObjectId::null(self.object_hash()),
+                .map(|value| {
+                    let mode = value.mode;
+                    if stats {
+                        versions.insert(path.to_vec(), value);
+                    }
+                    DiffEndpoint {
+                        mode,
+                        id: ObjectId::null(self.object_hash()),
+                    }
                 });
             let old = before.get(path).map(|entry| endpoint(entry));
             if revision.is_none() || cached {
@@ -277,8 +293,65 @@ impl Repository {
             }
         }
         rows.sort_by(|a, b| a.path.cmp(&b.path));
+        if stats {
+            let mut objects = InspectionObjects::new(self, &common)?;
+            collect_stats(&mut objects, &mut rows, &mut versions)?;
+        }
         Ok(rows)
     }
+}
+
+fn collect_stats(
+    objects: &mut InspectionObjects,
+    rows: &mut [RawDiff],
+    versions: &mut BTreeMap<Vec<u8>, Version>,
+) -> Result<(), Error> {
+    for row in rows {
+        if row.status == b'U' {
+            return Err(Error::UnsupportedCapability(
+                "diff statistics for an unmerged index",
+            ));
+        }
+        let from = row.from.as_deref().unwrap_or(&row.path);
+        let old = row
+            .old
+            .map(|endpoint| stat_blob(objects, from, endpoint))
+            .transpose()?;
+        let new = match row.new {
+            Some(endpoint) if endpoint.id.is_null() => Some(
+                versions
+                    .remove(&row.path)
+                    .ok_or(Error::Injected("diff statistics worktree version"))?,
+            ),
+            Some(endpoint) => Some(stat_blob(objects, &row.path, endpoint)?),
+            None => None,
+        };
+        let path = row.from.as_ref().map_or_else(
+            || row.path.clone(),
+            |from| rename_stat_path(from, &row.path),
+        );
+        row.stat = Some(file_stat(path, old.as_ref(), new.as_ref()));
+    }
+    Ok(())
+}
+
+fn stat_blob(
+    objects: &mut InspectionObjects,
+    path: &[u8],
+    endpoint: DiffEndpoint,
+) -> Result<Version, Error> {
+    diff_blob(
+        objects,
+        &IndexEntry {
+            path: path.to_vec(),
+            id: endpoint.id,
+            mode: endpoint.mode,
+            stage: 0,
+            assume_unchanged: false,
+            skip_worktree: false,
+            intent_to_add: false,
+        },
+    )
 }
 
 pub(crate) fn tree_root(
@@ -427,6 +500,7 @@ fn raw(path: &[u8], old: Option<DiffEndpoint>, new: Option<DiffEndpoint>, status
         new,
         status,
         similarity: None,
+        stat: None,
     }
 }
 

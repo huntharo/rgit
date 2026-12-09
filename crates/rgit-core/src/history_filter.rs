@@ -27,6 +27,7 @@ pub struct FilterOptions {
     pub fixed: bool,
     pub ignore_case: bool,
     pub invert_grep: bool,
+    pub all_match: bool,
     pub since: Option<i64>,
     pub until: Option<i64>,
 }
@@ -37,6 +38,7 @@ pub(crate) struct Filter {
     grep: Vec<Pattern>,
     fold: bool,
     invert: bool,
+    all_match: bool,
     since: Option<i64>,
     until: Option<i64>,
     work: usize,
@@ -51,17 +53,13 @@ impl FilterOptions {
                 .map(|pat| Pattern::compile(pat, self.fixed, self.ignore_case))
                 .collect::<Result<Vec<_>, _>>()
         };
-        if self.invert_grep && self.grep.is_empty() {
-            return Err(Error::UnsupportedCapability(
-                "--invert-grep requires --grep",
-            ));
-        }
         Ok(Filter {
             author: compile(&self.author)?,
             committer: compile(&self.committer)?,
             grep: compile(&self.grep)?,
             fold: self.ignore_case,
             invert: self.invert_grep,
+            all_match: self.all_match,
             since: self.since,
             until: self.until,
             work: 512 * 1024 * 1024,
@@ -106,6 +104,21 @@ impl Filter {
             {
                 return Ok(false);
             }
+        }
+        if self.all_match && !self.invert {
+            for pattern in &self.grep {
+                if !any_line(
+                    std::slice::from_ref(pattern),
+                    commit.message,
+                    self.fold,
+                    &mut self.folded,
+                    &mut self.states,
+                    &mut self.work,
+                )? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
         Ok(self.grep.is_empty()
             || self.invert
@@ -314,6 +327,29 @@ impl Pickaxe {
             return Ok(false);
         }
         Ok(self.count(objects, old)? != self.count(objects, new)?)
+    }
+
+    fn filter(
+        &mut self,
+        objects: &mut InspectionObjects,
+        changes: Changes,
+        keep_all: bool,
+    ) -> Result<Changes, Error> {
+        let mut matching = Changes::new();
+        if keep_all {
+            for row in changes.values() {
+                if self.matches(objects, row.before.as_ref(), row.after.as_ref())? {
+                    return Ok(changes);
+                }
+            }
+        } else {
+            for (path, row) in changes {
+                if self.matches(objects, row.before.as_ref(), row.after.as_ref())? {
+                    matching.insert(path, row);
+                }
+            }
+        }
+        Ok(matching)
     }
 
     fn count(
@@ -599,17 +635,7 @@ impl Repository {
                     }
                 }
                 if let Some(pickaxe) = &mut pickaxe {
-                    let mut matching = Changes::new();
-                    for (path, row) in pair {
-                        if pickaxe.matches(
-                            &mut changes.objects,
-                            row.before.as_ref(),
-                            row.after.as_ref(),
-                        )? {
-                            matching.insert(path, row);
-                        }
-                    }
-                    pair = matching;
+                    pair = pickaxe.filter(&mut changes.objects, pair, options.pickaxe_all)?;
                 }
                 if pickaxe.is_none() || !pair.is_empty() {
                     if skip > 0 {
@@ -767,7 +793,7 @@ impl Repository {
     }
 }
 
-fn render_history_diff(
+pub(crate) fn render_history_diff(
     objects: &mut InspectionObjects,
     changes: Changes,
     renames: &BTreeMap<Vec<u8>, crate::Rename>,
@@ -854,7 +880,7 @@ mod tests {
         let old = repo.write_blob(b"abababa\n")?;
         let new = repo.write_blob(b"abababab")?;
         let other = repo.write_blob(b"ababxxxx")?;
-        for size in [16, 32, 64] {
+        for size in [10, 100, 1000] {
             let rows = (0..size)
                 .map(|i| format!("100644 blob {old}\t{i:04}\n"))
                 .collect::<String>();

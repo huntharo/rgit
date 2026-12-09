@@ -303,6 +303,7 @@ struct StatusArgs {
 }
 
 #[derive(Args)]
+#[group(skip)]
 struct DiffArgs {
     #[arg(long, alias = "staged")]
     cached: bool,
@@ -1989,6 +1990,16 @@ mod tests {
                 &["rgit", "log", "--grep=topic", "--follow", "--", "path"][..],
                 &["rgit", "rev-list", "--author=Name", "--all"],
                 &["rgit", "patch-id", "--stable"],
+                &["rgit", "patch-id", "--verbatim"],
+                &[
+                    "rgit",
+                    "log",
+                    "--all-match",
+                    "--grep=a",
+                    "--grep=b",
+                    "-Sx",
+                    "--pickaxe-all",
+                ],
                 &["rgit", "cherry", "-v", "main"],
                 &["rgit", "commit", "--fixup=HEAD"],
                 &["rgit", "rebase", "--autosquash", "base"],
@@ -1997,7 +2008,10 @@ mod tests {
                 &["rgit", "write-tree", "--missing-ok"],
                 &["rgit", "read-tree", "-m", "-u", "base", "next"],
                 &["rgit", "update-index", "--add", "--chmod=+x", "path"],
+                &["rgit", "update-index", "-z", "--index-info"],
+                &["rgit", "update-index", "--refresh"],
                 &["rgit", "diff-tree", "-r", "--stdin"],
+                &["rgit", "diff-tree", "--numstat", "--exit-code", "HEAD"],
                 &["rgit", "diff-index", "--cached", "HEAD"],
                 &["rgit", "diff-files", "--quiet"],
                 &[

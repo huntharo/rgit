@@ -296,6 +296,118 @@ fn patch_id_and_cherry_match_c_git() -> Result {
     Ok(())
 }
 
+#[test]
+fn all_match_and_inverted_grep_agree_with_c_git() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let Some(repo) = repository(hash, backend)? else {
+                continue;
+            };
+            let root = repo.path();
+            for (i, message) in ["alpha", "BETA", "alpha\n\nBETA", "neither"]
+                .into_iter()
+                .enumerate()
+            {
+                commit(root, "file", &[b'a' + i as u8], message)?;
+            }
+            for command in [vec!["log", "--format=%s"], vec!["rev-list", "HEAD"]] {
+                for options in [
+                    &["--all-match", "-i", "-F", "--grep=alpha", "--grep=beta"][..],
+                    &[
+                        "--all-match",
+                        "-i",
+                        "--grep=alpha",
+                        "--grep=beta",
+                        "--invert-grep",
+                    ],
+                    &["--all-match", "--grep=alpha", "--grep=alpha"],
+                    &["--all-match"],
+                    &["--invert-grep"],
+                ] {
+                    let mut args = command.clone();
+                    args.extend_from_slice(options);
+                    same(root, &args)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pickaxe_all_keeps_nonmatching_files_in_selected_commits() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let Some(repo) = repository(hash, backend)? else {
+                continue;
+            };
+            let root = repo.path();
+            git(root, &["config", "core.abbrev", "no"])?;
+            add(root, "binary", b"\0needle")?;
+            commit(root, "text", b"unchanged count\n", "root")?;
+            add(root, "binary", b"\0needle needle")?;
+            commit(root, "text", b"unrelated change\n", "binary match")?;
+            commit(root, "text", b"still no match\n", "nonmatch")?;
+            for suffix in [
+                &["--name-status"][..],
+                &["--name-status", "--pickaxe-all"],
+                &["--name-only", "--pickaxe-all", "--", "binary"],
+                &["-p", "--pickaxe-all"],
+            ] {
+                let mut args = vec!["log", "--format=%s", "-Sneedle"];
+                args.extend_from_slice(suffix);
+                same(root, &args)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn patch_id_verbatim_preserves_whitespace_in_a_multi_patch_stream() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let Some(repo) = repository(hash, backend)? else {
+                continue;
+            };
+            let root = repo.path();
+            add(root, "a", b"leading  spaces\n")?;
+            commit(root, "b", b"\ttrailing \n", "two files")?;
+            add(root, "a", b"leading spaces")?;
+            commit(root, "b", b"\ttrailing\n", "spacing change")?;
+            let patch = git(root, &["log", "-p", "--binary"])?.stdout;
+            let expected = from_stdin(
+                {
+                    let mut command = git_command(root);
+                    command.args(["patch-id", "--verbatim"]);
+                    command
+                },
+                &patch,
+            )?;
+            let actual = from_stdin(
+                {
+                    let mut command = rgit(root);
+                    command.args(["patch-id", "--verbatim"]);
+                    command
+                },
+                &patch,
+            )?;
+            assert_eq!(actual, expected, "{hash}/{backend}");
+            git(root, &["config", "patchid.verbatim", "true"])?;
+            let actual = from_stdin(
+                {
+                    let mut command = rgit(root);
+                    command.arg("patch-id");
+                    command
+                },
+                &patch,
+            )?;
+            assert_eq!(actual, expected, "{hash}/{backend} configured verbatim");
+        }
+    }
+    Ok(())
+}
+
 fn autosquash_fixture(root: &Path, native_markers: bool) -> Result {
     commit(root, "mapped", b"first\nanchor\nlast\n", "base")?;
     git(root, &["branch", "base"])?;
@@ -309,6 +421,8 @@ fn autosquash_fixture(root: &Path, native_markers: bool) -> Result {
     for (path, mode, body) in [
         ("fix", "--fixup=target", "discarded"),
         ("squash", "--squash=target", "additional body"),
+        ("chain", "--fixup=HEAD", "discarded chain message"),
+        ("earlier", "--fixup=base", "retained outside replay range"),
     ] {
         add(root, path, b"more\n")?;
         let args = ["commit", mode, "-m", body];
@@ -346,7 +460,7 @@ fn autosquash_messages_trees_and_ref_publication_match_c_git() -> Result {
             assert_eq!(rev(a, "HEAD")?, rev(b, "HEAD")?);
             assert_eq!(
                 git(a, &["log", "--format=%B", "onto..main"])?.stdout,
-                b"separate\n\ntarget\n\noriginal body\n\nadditional body\n\n"
+                b"fixup! base\n\nretained outside replay range\n\nseparate\n\ntarget\n\noriginal body\n\nadditional body\n\n"
             );
             clean(a)?;
         }
@@ -457,6 +571,80 @@ fn autosquash_continue_skip_and_abort_match_c_git() -> Result {
                 if recovery == "--abort" {
                     assert_eq!(rev(a, "HEAD")?, initial);
                 }
+                clean(a)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unsupported_fixup_modes_leave_publication_untouched() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let Some(repo) = repository(hash, backend)? else {
+                continue;
+            };
+            let root = repo.path();
+            commit(root, "tracked", b"before\n", "target")?;
+            add(root, "tracked", b"staged\n")?;
+            let head = rev(root, "HEAD")?;
+            let index = fs::read(root.join(".git/index"))?;
+            for fixup in ["--fixup=amend:HEAD", "--fixup=reword:HEAD"] {
+                let output = check(root, &["commit", fixup], 128)?;
+                assert!(String::from_utf8_lossy(&output.stderr).contains("fixup"));
+                assert_eq!(rev(root, "HEAD")?, head);
+                assert_eq!(fs::read(root.join(".git/index"))?, index);
+                assert_eq!(fs::read(root.join("tracked"))?, b"staged\n");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn interrupted_conflict_resolution_can_continue_or_abort_autosquash() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            for (point, recovery) in [
+                ("integration.autosquash-after-ref", "--continue"),
+                ("integration.autosquash-before-resolved-ref", "--abort"),
+            ] {
+                let (Some(actual), Some(expected)) =
+                    (repository(hash, backend)?, repository(hash, backend)?)
+                else {
+                    continue;
+                };
+                let a = actual.path();
+                let b = expected.path();
+                let original = stopped_fixup(a)?;
+                stopped_fixup(b)?;
+                let args = ["rebase", "--autosquash", "--onto", "onto", "base"];
+                check(a, &args, 1)?;
+                let stopped = git_command(b).args(args).env("GIT_EDITOR", ":").output()?;
+                assert_eq!(stopped.status.code(), Some(1), "{stopped:?}");
+                for root in [a, b] {
+                    add(root, "mapped", b"resolved\nanchor\nlast\n")?;
+                }
+                let interrupted = rgit(a)
+                    .args(["rebase", "--continue"])
+                    .env("RGIT_FAILPOINT", format!("{point}:error"))
+                    .output()?;
+                assert_eq!(interrupted.status.code(), Some(128), "{interrupted:?}");
+                assert!(String::from_utf8_lossy(&interrupted.stderr).contains(point));
+                assert_eq!(rev(a, "main")?, original);
+                check(a, &["rebase", recovery], 0)?;
+                let oracle = git_command(b)
+                    .args(["rebase", recovery])
+                    .env("GIT_EDITOR", ":")
+                    .output()?;
+                assert!(oracle.status.success(), "{oracle:?}");
+                assert_eq!(rev(a, "HEAD^{tree}")?, rev(b, "HEAD^{tree}")?);
+                assert_eq!(
+                    git(a, &["log", "--format=%s"])?.stdout,
+                    git(b, &["log", "--format=%s"])?.stdout
+                );
                 clean(a)?;
             }
         }

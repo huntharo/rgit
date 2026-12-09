@@ -1,13 +1,14 @@
 //! Arguments and byte-oriented output for tree/index plumbing.
 
 use std::ffi::OsString;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 use clap::Args;
 use rgit_core::diff_plumbing::{RawDiff, TreeDiff, TreeDiffInput, TreeDiffOptions};
+use rgit_core::log_show::CommitDiff;
 use rgit_core::range_diff::RangeCommit;
-use rgit_core::write::{IndexEdit, MergeTree, ReadTreeMode, UpdateIndexOptions};
+use rgit_core::write::{IndexEdit, MergeTree, ReadTreeMode, RefreshIssue, UpdateIndexOptions};
 use rgit_core::{ObjectId, Repository};
 
 use crate::{Command, Result, investigation, os_bytes, write_entry_path};
@@ -62,6 +63,18 @@ pub struct ReadTreeArgs {
 
 #[derive(Args)]
 pub struct UpdateIndexArgs {
+    #[arg(long, conflicts_with_all = [
+        "index_info", "add", "remove", "force_remove", "cacheinfo", "chmod",
+        "skip_worktree", "no_skip_worktree", "assume_unchanged", "no_assume_unchanged", "paths"
+    ])]
+    refresh: bool,
+    #[arg(long, conflicts_with_all = [
+        "add", "remove", "force_remove", "cacheinfo", "chmod", "skip_worktree",
+        "no_skip_worktree", "assume_unchanged", "no_assume_unchanged", "paths"
+    ])]
+    index_info: bool,
+    #[arg(short = 'z', requires = "index_info")]
+    nul: bool,
     #[arg(long)]
     add: bool,
     #[arg(long)]
@@ -87,6 +100,8 @@ pub struct UpdateIndexArgs {
 pub struct DiffTreeArgs {
     #[command(flatten)]
     output: DiffOutput,
+    #[command(flatten)]
+    status: DiffStatus,
     #[arg(short = 'r')]
     recursive: bool,
     #[arg(long)]
@@ -127,6 +142,13 @@ pub struct DiffFilesArgs {
 
 #[derive(Args)]
 struct DiffOutput {
+    // Raw is the default unless a narrower display format is selected.
+    #[arg(long = "raw")]
+    raw: bool,
+    #[arg(long)]
+    numstat: bool,
+    #[arg(long)]
+    stat: bool,
     #[arg(long, conflicts_with = "name_status")]
     name_only: bool,
     #[arg(long)]
@@ -145,8 +167,14 @@ struct DiffStatus {
 
 #[derive(Args)]
 pub struct CheckRefFormatArgs {
-    #[arg(long, conflicts_with = "branch")]
+    #[arg(long, conflicts_with = "branch", overrides_with = "_no_allow_onelevel")]
     allow_onelevel: bool,
+    #[arg(
+        long = "no-allow-onelevel",
+        conflicts_with = "branch",
+        overrides_with = "allow_onelevel"
+    )]
+    _no_allow_onelevel: bool,
     #[arg(long, conflicts_with = "branch")]
     refspec_pattern: bool,
     #[arg(long, conflicts_with = "branch")]
@@ -169,7 +197,13 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             merge_tree_output(args, &result, out)?
         }
         Command::RangeDiff(args) => {
-            let pairs = repo()?.range_diff(&bytes(&args.ranges)?)?;
+            let pairs = match repo()?.range_diff(&bytes(&args.ranges)?) {
+                Err(rgit_core::Error::InvalidRangeDiff) => {
+                    eprintln!("fatal: need two commit ranges");
+                    return Ok(Some(129));
+                }
+                pairs => pairs?,
+            };
             let width = pairs
                 .iter()
                 .flat_map(|pair| [pair.left.as_ref(), pair.right.as_ref()])
@@ -226,26 +260,43 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             0
         }
         Command::UpdateIndex(args) => {
-            update_index(&repo()?, directory, args)?;
-            0
+            let repo = repo()?;
+            if args.refresh {
+                let issues = repo.refresh_index()?;
+                for issue in &issues {
+                    let (path, message) = match issue {
+                        RefreshIssue::NeedsUpdate(path) => (path, b": needs update\n".as_slice()),
+                        RefreshIssue::NeedsMerge(path) => (path, b": needs merge\n".as_slice()),
+                    };
+                    out.write_all(path)?;
+                    out.write_all(message)?;
+                }
+                u8::from(!issues.is_empty())
+            } else {
+                update_index(&repo, directory, args)?;
+                0
+            }
         }
-        Command::DiffTree(args) => {
-            diff_tree(&repo()?, directory, args, out)?;
-            0
-        }
+        Command::DiffTree(args) => diff_tree(&repo()?, directory, args, out)?,
         Command::DiffIndex(args) => {
             let repo = repo()?;
-            let rows = repo.diff_index(
-                os_bytes(&args.revision)?,
+            let rows = repo.diff_index_files(
+                Some(os_bytes(&args.revision)?),
                 &investigation::paths(&repo, directory, &args.paths)?,
                 args.cached,
+                args.output.stats() && !args.status.quiet,
             )?;
-            diff_status(&repo, &rows, &args.output, &args.status, out)?
+            diff_status(&repo, rows, &args.output, &args.status, out)?
         }
         Command::DiffFiles(args) => {
             let repo = repo()?;
-            let rows = repo.diff_files(&investigation::paths(&repo, directory, &args.paths)?)?;
-            diff_status(&repo, &rows, &args.output, &args.status, out)?
+            let rows = repo.diff_index_files(
+                None,
+                &investigation::paths(&repo, directory, &args.paths)?,
+                false,
+                args.output.stats() && !args.status.quiet,
+            )?;
+            diff_status(&repo, rows, &args.output, &args.status, out)?
         }
         Command::CheckRefFormat(args) => check_ref(directory, args, out)?,
         _ => return Ok(None),
@@ -320,6 +371,18 @@ fn range_label(
 }
 
 fn update_index(repo: &Repository, directory: &Path, args: &UpdateIndexArgs) -> Result<()> {
+    if args.index_info {
+        const INPUT_LIMIT: usize = 64 * 1024 * 1024;
+        let mut input = Vec::new();
+        io::stdin()
+            .lock()
+            .take(INPUT_LIMIT as u64 + 1)
+            .read_to_end(&mut input)?;
+        if input.len() > INPUT_LIMIT {
+            return Err("update-index --index-info input exceeds 64 MiB".into());
+        }
+        return Ok(repo.update_index_info(&input, args.nul)?);
+    }
     let paths = investigation::paths(repo, directory, &args.paths)?;
     let cache = bytes(&args.cacheinfo)?;
     let mut edits = Vec::new();
@@ -376,15 +439,16 @@ fn diff_tree(
     directory: &Path,
     args: &DiffTreeArgs,
     out: &mut impl Write,
-) -> Result<()> {
+) -> Result<u8> {
     let paths = investigation::paths(repo, directory, &args.paths)?;
     let options = TreeDiffOptions {
         recursive: args.recursive,
+        stats: args.output.stats() && !args.status.quiet,
         root: args.root,
         renames: args.rename,
         paths: &paths,
     };
-    match args.revisions.as_slice() {
+    let mut changed = match args.revisions.as_slice() {
         [old, new] => print_tree(
             repo,
             repo.diff_tree(
@@ -400,15 +464,15 @@ fn diff_tree(
             args,
             out,
         )?,
-        [] => {}
+        [] => false,
         _ => return Err("diff-tree takes at most two revisions".into()),
-    }
+    };
     if args.stdin {
         let mut input = io::stdin().lock();
         let mut line = Vec::new();
         loop {
             line.clear();
-            if std::io::Read::take(&mut input, 65_537).read_until(b'\n', &mut line)? == 0 {
+            if (&mut input).take(65_537).read_until(b'\n', &mut line)? == 0 {
                 break;
             }
             if line.len() > 65_536 {
@@ -436,7 +500,7 @@ fn diff_tree(
             let ids = std::iter::once(Ok(first))
                 .chain(words.map(ObjectId::from_hex))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            print_tree(
+            changed |= print_tree(
                 repo,
                 repo.diff_tree(TreeDiffInput::Stdin(&ids), &options)?,
                 args,
@@ -445,7 +509,9 @@ fn diff_tree(
             out.flush()?;
         }
     }
-    Ok(())
+    Ok(u8::from(
+        (args.status.quiet || args.status.exit_code) && changed,
+    ))
 }
 
 fn print_tree(
@@ -453,7 +519,7 @@ fn print_tree(
     diff: TreeDiff,
     args: &DiffTreeArgs,
     out: &mut impl Write,
-) -> Result<()> {
+) -> Result<bool> {
     let explicit_trees = diff.header.len() == 2;
     if explicit_trees || !args.no_commit_id && !diff.rows.is_empty() && !diff.header.is_empty() {
         for (i, id) in diff.header.iter().enumerate() {
@@ -464,22 +530,72 @@ fn print_tree(
         }
         out.write_all(terminator(args.output.nul && !explicit_trees))?;
     }
-    print_diff(repo, &diff.rows, &args.output, out)
+    let changed = !diff.rows.is_empty();
+    if !args.status.quiet {
+        print_diff_output(repo, diff.rows, &args.output, out)?;
+    }
+    Ok(changed)
 }
 
 fn diff_status(
     repo: &Repository,
-    rows: &[RawDiff],
+    rows: Vec<RawDiff>,
     output: &DiffOutput,
     status: &DiffStatus,
     out: &mut impl Write,
 ) -> Result<u8> {
+    let changed = !rows.is_empty();
     if !status.quiet {
-        print_diff(repo, rows, output, out)?;
+        print_diff_output(repo, rows, output, out)?;
     }
-    Ok(u8::from(
-        (status.quiet || status.exit_code) && !rows.is_empty(),
-    ))
+    Ok(u8::from((status.quiet || status.exit_code) && changed))
+}
+
+impl DiffOutput {
+    fn stats(&self) -> bool {
+        self.numstat || self.stat
+    }
+}
+
+fn print_diff_output(
+    repo: &Repository,
+    rows: Vec<RawDiff>,
+    output: &DiffOutput,
+    out: &mut impl Write,
+) -> Result<()> {
+    if !output.stats() || output.raw || output.name_only || output.name_status {
+        print_diff(repo, &rows, output, out)?;
+    }
+    if output.numstat {
+        for row in &rows {
+            let stat = row.stat.as_ref().ok_or("missing diff statistics")?;
+            if stat.binary_sizes.is_some() {
+                out.write_all(b"-\t-\t")?;
+            } else {
+                write!(out, "{}\t{}\t", stat.insertions, stat.deletions)?;
+            }
+            if output.nul
+                && let Some(from) = &row.from
+            {
+                out.write_all(b"\0")?;
+                write_entry_path(out, from, true, false)?;
+                write_entry_path(out, &row.path, true, false)?;
+            } else {
+                write_entry_path(out, &stat.path, output.nul, false)?;
+            }
+        }
+    }
+    if output.stat {
+        let stats = rows.into_iter().filter_map(|row| row.stat).collect();
+        crate::pretty::diff(
+            out,
+            &CommitDiff {
+                patch: Vec::new(),
+                stats,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn print_diff(
@@ -542,8 +658,15 @@ fn check_ref(directory: &Path, args: &CheckRefFormatArgs, out: &mut impl Write) 
         return Ok(0);
     }
 
+    let raw_bytes: &[u8] = raw.as_ref();
+    if raw_bytes.starts_with(b"-") {
+        eprintln!(
+            "usage: rgit check-ref-format [--normalize] [--allow-onelevel] [--refspec-pattern] <refname>"
+        );
+        return Ok(129);
+    }
     let Some(name) = ref_name(
-        raw.as_ref(),
+        raw_bytes,
         args.normalize,
         args.allow_onelevel,
         args.refspec_pattern,

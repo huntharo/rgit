@@ -10,6 +10,7 @@ const LIMIT: usize = 512 * 1024 * 1024;
 pub enum Mode {
     Stable,
     Unstable,
+    Verbatim,
 }
 
 pub struct PatchId {
@@ -125,7 +126,7 @@ impl Patch {
         }
         if line.starts_with(b"diff ") {
             let follows_binary = self.binary;
-            if self.seen && !self.header && !self.binary && self.mode == Mode::Stable {
+            if self.seen && !self.header && !self.binary && self.mode != Mode::Unstable {
                 self.flush()?;
             }
             self.seen = true;
@@ -138,8 +139,12 @@ impl Patch {
             if follows_binary {
                 return Ok(());
             }
-        } else if !self.seen || self.binary || line.starts_with(b"\\ No newline at end of file") {
+        } else if !self.seen || self.binary {
             return Ok(());
+        } else if line.starts_with(b"\\ No newline at end of file") {
+            if self.mode != Mode::Verbatim {
+                return Ok(());
+            }
         } else if let Some(index) = line.strip_prefix(b"index ").filter(|_| self.header) {
             self.index = index
                 .split(patch_space)
@@ -159,7 +164,7 @@ impl Patch {
                 ));
             }
             self.file.append(&mut self.index);
-            if self.mode == Mode::Stable {
+            if self.mode != Mode::Unstable {
                 self.flush()?;
             }
             self.binary = true;
@@ -203,8 +208,12 @@ impl Patch {
         if self.bytes > LIMIT {
             return Err(limit());
         }
-        self.file
-            .extend(line.iter().copied().filter(|b| !patch_space(b)));
+        if self.mode == Mode::Verbatim {
+            self.file.extend_from_slice(line);
+        } else {
+            self.file
+                .extend(line.iter().copied().filter(|b| !patch_space(b)));
+        }
         Ok(())
     }
 

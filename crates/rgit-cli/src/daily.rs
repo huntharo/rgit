@@ -54,6 +54,8 @@ pub struct Log {
     #[arg(short = 'S')]
     pickaxe: Option<OsString>,
     #[arg(long)]
+    pickaxe_all: bool,
+    #[arg(long)]
     follow: bool,
     #[arg(long, conflicts_with = "no_decorate", num_args = 0..=1, require_equals = true, default_missing_value = "short", value_parser = ["short", "full", "no"])]
     decorate: Option<String>,
@@ -290,6 +292,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
+                    pickaxe_all: args.pickaxe_all,
                     follow: args.follow,
                     decorate,
                 },
