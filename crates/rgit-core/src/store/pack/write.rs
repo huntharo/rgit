@@ -33,6 +33,11 @@ pub(crate) struct PackWriter<W> {
     candidates: usize,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static DELTA_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Base {
     offset: u64,
     depth: u8,
@@ -42,6 +47,8 @@ struct Base {
 
 impl Base {
     fn new(offset: u64, depth: u8, data: Vec<u8>) -> Self {
+        #[cfg(test)]
+        DELTA_BYTES.with(|work| work.set(work.get() + data.len()));
         let mut blocks = HashMap::with_capacity(data.len() / BLOCK);
         for (index, bytes) in data.chunks_exact(BLOCK).enumerate() {
             let mut key = [0; BLOCK];
@@ -240,6 +247,8 @@ fn make_delta(base: &Base, target: &[u8]) -> Vec<u8> {
     let mut position = 0;
     let mut unencoded = 0;
     while let Some(block) = target[position..].first_chunk::<BLOCK>() {
+        #[cfg(test)]
+        DELTA_BYTES.with(|work| work.set(work.get() + BLOCK));
         let Some(&offset) = base.blocks.get(block) else {
             position += 1;
             continue;
@@ -249,6 +258,8 @@ fn make_delta(base: &Base, target: &[u8]) -> Vec<u8> {
             .zip(&target[position + BLOCK..])
             .take_while(|(left, right)| left == right)
             .count();
+        #[cfg(test)]
+        DELTA_BYTES.with(|work| work.set(work.get() + suffix + 1));
         let size = BLOCK + suffix;
         literal(&mut out, &target[unencoded..position]);
         copy(&mut out, offset, size);
@@ -312,46 +323,70 @@ mod tests {
 
     #[test]
     fn delta_candidate_work_scales_with_window_and_object_count() -> Result<(), Error> {
-        let mut previous = 0;
-        for count in [10u32, 100, 1000] {
-            let base = generated(17, 256);
-            let mut writer = PackWriter::new(Vec::new(), u64::MAX);
-            for version in 0..count {
-                let mut id = [0; 20];
-                id[..4].copy_from_slice(&version.to_be_bytes());
-                let mut data = base.clone();
-                data[80..84].copy_from_slice(&version.to_le_bytes());
-                writer.add(
-                    Oid::Sha1(id),
-                    Object {
-                        kind: ObjectKind::Blob,
-                        data,
-                    },
-                )?;
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let mut previous_candidates = 0;
+            let mut previous_bytes = 0;
+            for count in [10u32, 100, 1000] {
+                let base = generated(17, 256);
+                let mut writer = PackWriter::new(Vec::new(), u64::MAX);
+                let mut full = PackWriter::new(Vec::new(), u64::MAX).without_deltas();
+                DELTA_BYTES.with(|work| work.set(0));
+                for version in 0..count {
+                    let mut id = [0; 32];
+                    id[..4].copy_from_slice(&version.to_be_bytes());
+                    let id = Oid::from_bytes(hash, &id[..hash.byte_len()])?;
+                    let mut data = base.clone();
+                    data[80..84].copy_from_slice(&version.to_le_bytes());
+                    full.add(
+                        id,
+                        Object {
+                            kind: ObjectKind::Blob,
+                            data: data.clone(),
+                        },
+                    )?;
+                    writer.add(
+                        id,
+                        Object {
+                            kind: ObjectKind::Blob,
+                            data,
+                        },
+                    )?;
+                }
+                writer.flush()?;
+                let bytes = DELTA_BYTES.with(|work| work.get());
+                assert!(
+                    writer.candidates >= count as usize - 1,
+                    "fixture needs similar objects"
+                );
+                assert!(writer.candidates <= WINDOW * count as usize);
+                assert!(bytes <= (1 + WINDOW * BLOCK) * base.len() * count as usize);
+                if previous_candidates != 0 {
+                    assert!(writer.candidates < previous_candidates * 14);
+                    assert!(bytes < previous_bytes * 14);
+                }
+                assert!(writer.output.len() * 2 < full.output.len());
+                let mut depths = BTreeMap::new();
+                for &(offset, _) in writer.entries.values() {
+                    let mut raw = &writer.output[(offset - 12) as usize..];
+                    let (kind, _) = read_header(&mut raw, offset, hash)?;
+                    let depth = match kind {
+                        Kind::Object(ObjectKind::Blob) => 0,
+                        Kind::Offset(base) => 1 + depths[&base],
+                        _ => panic!("unexpected pack entry"),
+                    };
+                    assert!(depth <= MAX_DEPTH);
+                    depths.insert(offset, depth);
+                }
+                assert!(depths.values().any(|&depth| depth != 0));
+                eprintln!(
+                    "{hash:?}/{count}: {} candidates, {bytes} delta work bytes, {} / {} record bytes",
+                    writer.candidates,
+                    writer.output.len(),
+                    full.output.len()
+                );
+                previous_candidates = writer.candidates;
+                previous_bytes = bytes;
             }
-            writer.flush()?;
-            assert!(
-                writer.candidates >= count as usize - 1,
-                "fixture needs similar objects"
-            );
-            assert!(writer.candidates <= WINDOW * count as usize);
-            if previous != 0 {
-                assert!(writer.candidates < previous * 14);
-            }
-            let mut depths = BTreeMap::new();
-            for &(offset, _) in writer.entries.values() {
-                let mut raw = &writer.output[(offset - 12) as usize..];
-                let (kind, _) = read_header(&mut raw, offset, HashKind::Sha1)?;
-                let depth = match kind {
-                    Kind::Object(ObjectKind::Blob) => 0,
-                    Kind::Offset(base) => 1 + depths[&base],
-                    _ => panic!("unexpected pack entry"),
-                };
-                assert!(depth <= MAX_DEPTH);
-                depths.insert(offset, depth);
-            }
-            assert!(depths.values().any(|&depth| depth != 0));
-            previous = writer.candidates;
         }
         Ok(())
     }

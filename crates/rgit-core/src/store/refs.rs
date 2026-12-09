@@ -141,7 +141,38 @@ impl Repository {
         Err(Error::Limit("symbolic reference depth"))
     }
 
-    pub(crate) fn reference_short_name(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    pub(crate) fn ambiguous_shorthand(&self, revision: &[u8]) -> Result<bool, Error> {
+        let end = revision
+            .iter()
+            .position(|&b| matches!(b, b'^' | b'~'))
+            .unwrap_or(revision.len());
+        let name = &revision[..end];
+        if name == b"HEAD"
+            || name == b"@"
+            || name.starts_with(b"refs/")
+            || (name.len() == self.format().hash.byte_len() * 2
+                && name.iter().all(u8::is_ascii_hexdigit))
+        {
+            return Ok(false);
+        }
+        let view = RefView::open(self)?;
+        let mut found = false;
+        for candidate in dwim(name) {
+            if validate_name(&candidate).is_ok() && view.value(&candidate)?.is_some() {
+                if found {
+                    return Ok(true);
+                }
+                found = true;
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn reference_short_name(
+        &self,
+        name: &[u8],
+        strict: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
         let view = RefView::open(self)?;
         let candidates = dwim(name);
         for full in candidates {
@@ -153,12 +184,16 @@ impl Repository {
                 return Ok(Some(full));
             }
             let full = target.unwrap_or(full);
-            return Ok(Some(self.shorten_reference(&full)?));
+            return Ok(Some(self.shorten_reference_with_mode(&full, strict)?));
         }
         Ok(None)
     }
 
     pub(crate) fn shorten_reference(&self, full: &[u8]) -> Result<Vec<u8>, Error> {
+        self.shorten_reference_with_mode(full, true)
+    }
+
+    fn shorten_reference_with_mode(&self, full: &[u8], strict: bool) -> Result<Vec<u8>, Error> {
         let view = RefView::open(self)?;
         for prefix in [
             b"refs/remotes/".as_slice(),
@@ -176,6 +211,9 @@ impl Repository {
             };
             let mut unique = true;
             for candidate in dwim(short) {
+                if candidate == full && !strict {
+                    break;
+                }
                 if candidate != full
                     && validate_name(&candidate).is_ok()
                     && view.value(&candidate)?.is_some()

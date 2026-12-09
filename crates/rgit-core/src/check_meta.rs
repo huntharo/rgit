@@ -1,20 +1,27 @@
 //! Read-only index-aware diagnostics over the anchored metadata engines.
+use std::sync::Mutex;
+
 use crate::fsx::Kind;
 use crate::inspection::{InspectionObjects, store_corrupt, validate_path};
-use crate::store::attributes::{Attribute, unquote, valid_name};
-use crate::store::ignore::IgnoreMatch;
+use crate::store::attributes::{Attribute, AttributeCache, unquote, valid_name};
+use crate::store::ignore::{IgnoreCache, IgnoreMatch};
 use crate::{Error, IndexEntry, ObjectKind, Repository};
 
+/// One batch of diagnostics over an index snapshot and cached metadata sources.
 pub struct MetadataQuery<'a> {
     repo: &'a Repository,
     index: Vec<IndexEntry>,
     objects: Option<InspectionObjects>,
+    ignore: Mutex<IgnoreCache>,
+    attributes: AttributeCache,
 }
 
 impl Repository {
     pub fn metadata_query(&self, use_index: bool) -> Result<MetadataQuery<'_>, Error> {
         Ok(MetadataQuery {
             repo: self,
+            ignore: Mutex::default(),
+            attributes: AttributeCache::default(),
             index: if use_index {
                 self.index_entries()?
             } else {
@@ -65,7 +72,11 @@ impl MetadataQuery<'_> {
                 .worktree_anchor()?
                 .lstat(leaf)?
                 .is_some_and(|meta| meta.kind == Kind::Dir);
-        Ok(self.repo.inner.ignore_match(path, directory)?)
+        Ok(self
+            .ignore
+            .lock()
+            .map_err(|_| store_corrupt("Ignore cache lock poisoned"))?
+            .matching(&self.repo.inner, path, directory)?)
     }
 
     pub fn check_attributes(
@@ -75,13 +86,15 @@ impl MetadataQuery<'_> {
         all: bool,
     ) -> Result<Vec<(Vec<u8>, Attribute)>, Error> {
         let leaf = path.strip_suffix(b"/").unwrap_or(path);
-        self.validate_path(leaf)?;
+        if leaf != b"." {
+            self.validate_path(leaf)?;
+        }
         if names.iter().any(|name| !valid_name(name)) {
             return Err(store_corrupt("Invalid attribute name"));
         }
         let index = &self.index;
         let objects = &mut self.objects;
-        let (mut attrs, order) = self.repo.inner.attribute_query(path, all, |name| {
+        let (mut attrs, order) = self.attributes.query(&self.repo.inner, path, all, |name| {
             let pos = index.partition_point(|entry| entry.path.as_slice() < name);
             let Some(entry) = index.get(pos).filter(|entry| {
                 entry.path == name && entry.stage == 0 && matches!(entry.mode, 0o100644 | 0o100755)
