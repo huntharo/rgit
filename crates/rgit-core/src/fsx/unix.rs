@@ -136,6 +136,15 @@ fn meta_of(stat: &rustix::fs::Stat) -> Meta {
     }
 }
 
+/// Darwin reports the socket creator's effective UID (soo_stat). Linux
+/// reports its filesystem UID (sock_alloc). An unnamed, freshly created
+/// socket pair has no filesystem pathname or outside peer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn current_owner() -> Result<u32, Error> {
+    let (socket, _) = std::os::unix::net::UnixStream::pair()?;
+    Ok(rustix::fs::fstat(&socket).map_err(io)?.st_uid)
+}
+
 impl Dir {
     /// Open the policy root. The root path itself is resolved by the kernel
     /// (following symlinks, as C Git does); nothing below it is.
@@ -446,6 +455,11 @@ impl Dir {
 
     pub(crate) fn sync(&self) -> Result<(), Error> {
         rustix::fs::fsync(&self.fd).map_err(io)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn owned_by(&self, uid: u32) -> Result<bool, Error> {
+        Ok(rustix::fs::fstat(&self.fd).map_err(io)?.st_uid == uid)
     }
 
     /// Identity of the directory this descriptor holds, read with `fstat` so

@@ -28,10 +28,16 @@ pub(super) enum Peer<'a> {
 }
 
 impl<'a> Peer<'a> {
-    pub(super) fn open(url: &[u8], options: &'a Options) -> Result<Self, Error> {
+    pub(super) fn open(
+        url: &[u8],
+        options: &'a Options,
+        source: Option<&Repository>,
+    ) -> Result<Self, Error> {
         options.cancellation.check()?;
         let Some(path) = path(url)? else {
-            return Ok(Self::Network(Box::new(Connection::new(url, options)?)));
+            return Ok(Self::Network(Box::new(Connection::new(
+                url, options, source,
+            )?)));
         };
         if options.http_credential.is_some() || options.ssh_credential.is_some() {
             return Err(Error::Protocol(
@@ -45,7 +51,7 @@ impl<'a> Peer<'a> {
         let repo = Repository {
             inner: store::Repository::open_transport(&path)?,
         };
-        check_configuration(&repo)?;
+        check_configuration(&repo, false)?;
         check_store(&repo)?;
         Ok(Self::Local(Box::new(repo), &options.cancellation))
     }
@@ -213,7 +219,7 @@ pub(super) fn scoped_links(
 }
 
 pub(super) fn is_helper(input: &[u8]) -> bool {
-    first_separator(input).is_some_and(|index| input[index..].starts_with(b"::"))
+    super::ssh::scp_colon(input).is_some_and(|index| input[index..].starts_with(b"::"))
 }
 
 fn first_separator(input: &[u8]) -> Option<usize> {
@@ -251,11 +257,13 @@ pub(crate) fn path(input: &[u8]) -> Result<Option<PathBuf>, Error> {
         let decoded = decoded.as_slice();
         return native(decoded).map(|path| Some(path.to_owned()));
     }
+    #[cfg(windows)]
     if drive_path(input) {
-        #[cfg(not(windows))]
-        return Err(Refusal::UnsupportedScheme.into());
-        #[cfg(windows)]
         return native(input).map(|path| Some(path.to_owned()));
+    }
+    if super::ssh::is_ssh(input) {
+        super::ssh::SshTarget::parse(input)?;
+        return Ok(None);
     }
     if first_separator(input).is_some_and(|index| input[index] == b':') {
         scheme(input)?;
@@ -264,6 +272,7 @@ pub(crate) fn path(input: &[u8]) -> Result<Option<PathBuf>, Error> {
     native(input).map(|path| Some(path.to_owned()))
 }
 
+#[cfg(windows)]
 fn drive_path(input: &[u8]) -> bool {
     matches!(input, [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
 }

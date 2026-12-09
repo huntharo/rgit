@@ -44,6 +44,14 @@ def main():
          dag_receipt.with_name("sshsig-padding-mutant.json")),
         ("src/transport.rs", "(byte != 92)", "(byte != 93)",
          dag_receipt.with_name("url-byte-mutant.json")),
+        ("src/ssh_argv.rs", "(byte == b'_')", "(byte == b'@')",
+         dag_receipt.with_name("ssh-name-byte-mutant.json")),
+        ("src/ssh_argv.rs", "byte != 45", "byte != 46",
+         dag_receipt.with_name("ssh-first-byte-allowed-mutant.json")),
+        ("src/ssh_argv.rs", "(byte != 127)", "(byte != 126)",
+         dag_receipt.with_name("ssh-path-byte-mutant.json")),
+        ("src/ssh_argv.rs", "byte == 39", "byte == 34",
+         dag_receipt.with_name("ssh-quote-byte-mutant.json")),
         ("src/merge.rs", "relations & 2 != 0", "relations & 2 == 0",
          dag_receipt.with_name("merge-choice-mutant.json")),
         ("src/merge.rs", "byte == 0", "byte == 1",
@@ -61,6 +69,8 @@ def main():
 
 def check_structure(here, request):
     roots = request["scope"]["roots"]
+    if roots != sorted(roots):
+        raise SystemExit("Anneal assigns body IDs in sorted Rust-path order")
     spec = (here / "Specs.lean").read_text()
     identities = re.findall(r'returnsByteFunction p "rust-path-v1::([^"]+)" (\w+)', spec)
     if [identity for identity, _ in identities] != roots:

@@ -284,7 +284,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                                 .map(AsRef::as_ref),
                             force: args.force,
                         },
-                        &crate::transport_options(directory)?,
+                        &crate::transport_options(directory, None)?,
                     )?;
                 }
                 Submodule::Update(args) => repo.submodule_update(
@@ -295,7 +295,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                         remote: args.remote,
                         force: args.force,
                     },
-                    &crate::transport_options(directory)?,
+                    &crate::transport_options(directory, None)?,
                 )?,
                 Submodule::Deinit {
                     force,

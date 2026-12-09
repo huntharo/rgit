@@ -6,9 +6,9 @@ initial [local write slice](#local-writes-experimental) and
 [daily workflows](#daily-workflows-experimental) and
 [repository maintenance](#repository-maintenance-experimental). See
 [decision 0003](decisions/0003-local-write-lifecycle.md). The experimental
-connected commands use the in-process transports in
-[decision 0006](decisions/0006-transport-execution-trust.md). Runtime external
-execution is prohibited.
+connected commands follow
+[decision 0006](decisions/0006-transport-execution-trust.md). The CLI SSH
+launcher follows [decision 0007](decisions/0007-hardened-external-execution.md).
 
 ## Supported commands
 
@@ -653,9 +653,9 @@ remain at each interrupted phase under decision 0003.
 | --- | --- | --- | --- |
 | Smart HTTP | Git v2 `ls-refs` | Git v2 `fetch` | Smart receive-pack with per-ref acknowledgment |
 | Smart HTTPS | Same v2 protocol with server certificate verification | Same fetch protocol | Same receive-pack protocol, with optional explicit credentials |
-| SSH URL | Git v2 via `git-upload-pack` on the authenticated server | Git v2 `fetch` | `git-receive-pack` on the authenticated server |
+| SSH URL or SCP-style SSH | Git v2 via `git-upload-pack` on the authenticated server | Git v2 `fetch` | `git-receive-pack` on the authenticated server |
 | Local paths and `file://` | Read anchored refs | Pack and validate the selected closure in process | Validate a native pack and update the target using anchored locks |
-| SCP-style SSH, `git://`, remote helpers and dumb HTTP | Refused | Refused | Refused |
+| `git://`, remote helpers and dumb HTTP | Refused | Refused | Refused |
 
 SHA-1 and SHA-256 require matching formats at both ends. Local paths and file
 URLs can point at a standalone files-ref or reftable repository. Clone creates
@@ -710,15 +710,24 @@ bundle or the PEM roots selected by `SSL_CERT_FILE` and `SSL_CERT_DIR`. The
 library can supply explicit DER trust anchors in place of the system trust
 store. The first default HTTPS request configures the shared agent, and the
 first TLS connection initializes its verifier. On Linux a running process
-keeps the roots it first loaded. SSH takes an unencrypted OpenSSH
-identity from `RGIT_SSH_KEY` and reads
-`RGIT_SSH_KNOWN_HOSTS` (default `~/.ssh/known_hosts`). SSH and HTTP ignore
-system/global configuration and proxy settings. `GIT_SSH`,
-`GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_PROXY_COMMAND`,
-`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS` and `GIT_SSL_NO_VERIFY` are
-refused for connected commands. The library cancellation token is checked
-before network operations, throughout pack receipt and verification, and before
-publication. A blocking HTTP operation remains subject to its I/O timeout.
+keeps the roots it first loaded.
+
+The CLI uses external SSH by default. `RGIT_SSH`, `GIT_SSH_COMMAND`,
+`core.sshCommand`, `GIT_SSH` and `ssh` on `PATH` are considered in
+that order. Repository-local executable settings require ownership or a
+protected `safe.directory` allowance. Commands accept literal arguments
+and POSIX quoting without local shell interpretation. Setting
+`RGIT_SSH_KEY` selects the in-process client and uses
+`RGIT_SSH_KNOWN_HOSTS` (default `~/.ssh/known_hosts`). The SSH runner
+contract and protocol v2 requirements are in
+[decision 0007](decisions/0007-hardened-external-execution.md).
+
+HTTP, HTTPS, local transport and in-process SSH refuse ambient Git
+execution and configuration overrides. Connected commands refuse
+`GIT_PROXY_COMMAND`, `GIT_CONFIG_PARAMETERS` and `GIT_SSL_NO_VERIFY`.
+The library cancellation token is checked before network operations,
+throughout pack receipt and verification, and before publication.
+A blocking HTTP operation remains subject to its I/O timeout.
 
 An invalid or incomplete fetch leaves no published pack, index or ref.
 Publication makes the pack available through its index before updating refs.
