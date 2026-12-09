@@ -136,8 +136,9 @@ pub fn merge_blob(
     let base: Vec<_> = base.split_inclusive(|&byte| byte == b'\n').collect();
     let ours: Vec<_> = ours.split_inclusive(|&byte| byte == b'\n').collect();
     let theirs: Vec<_> = theirs.split_inclusive(|&byte| byte == b'\n').collect();
-    let ours_edits = edits(&base, &ours)?;
-    let theirs_edits = edits(&base, &theirs)?;
+    let mut work = 0;
+    let ours_edits = edits(&base, &ours, &mut work)?;
+    let theirs_edits = edits(&base, &theirs, &mut work)?;
     let (mut oi, mut ti, mut position) = (0, 0, 0);
     let mut output = Vec::new();
     let mut conflict = false;
@@ -233,7 +234,7 @@ fn common_suffix(left: &[&[u8]], right: &[&[u8]]) -> usize {
 
 /// Compute deterministic base-coordinate edit runs from an LCS. Trim the
 /// unchanged ends first and cap the matrix at 16 million cells (64 MiB).
-fn edits(base: &[&[u8]], side: &[&[u8]]) -> Result<Vec<Edit>, MergeError> {
+fn edits(base: &[&[u8]], side: &[&[u8]], work: &mut usize) -> Result<Vec<Edit>, MergeError> {
     let prefix = common_prefix(base, side);
     let suffix = common_suffix(&base[prefix..], &side[prefix..]);
     let base = &base[prefix..base.len() - suffix];
@@ -253,9 +254,26 @@ fn edits(base: &[&[u8]], side: &[&[u8]]) -> Result<Vec<Edit>, MergeError> {
     if cells > 16_000_000 {
         return Err(MergeError::LineMatrixLimit);
     }
+    let side_lines: BTreeSet<_> = side.iter().copied().collect();
+    *work = work.saturating_add(side.len());
+    let mut shared = false;
+    for line in base {
+        *work = work.saturating_add(1);
+        if side_lines.contains(line) {
+            shared = true;
+            break;
+        }
+    }
+    if !shared {
+        return Ok(vec![Edit {
+            base: prefix..prefix + base.len(),
+            side: prefix..prefix + side.len(),
+        }]);
+    }
     let mut lengths = vec![0u32; cells];
     for i in (0..base.len()).rev() {
         for j in (0..side.len()).rev() {
+            *work = work.saturating_add(1);
             lengths[i * width + j] = if base[i] == side[j] {
                 lengths[(i + 1) * width + j + 1] + 1
             } else {
@@ -326,4 +344,43 @@ fn marker(output: &mut Vec<u8>, marker: &[u8], label: &[u8]) {
         output.extend_from_slice(label);
     }
     output.push(b'\n');
+}
+
+#[cfg(test)]
+mod audit_scaling_tests {
+    use alloc::{format, vec::Vec};
+
+    use super::edits;
+
+    fn work(lines: usize) -> usize {
+        let base = (0..lines)
+            .map(|index| format!("base-{index}\n").into_bytes())
+            .collect::<Vec<_>>();
+        let side = (0..lines)
+            .map(|index| format!("side-{index}\n").into_bytes())
+            .collect::<Vec<_>>();
+        let base = base.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let side = side.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let mut work = 0;
+        let Ok(edits) = edits(&base, &side, &mut work) else {
+            panic!("bounded line matrix exceeded its budget");
+        };
+        assert_eq!(edits.len(), 1);
+        work
+    }
+
+    #[test]
+    fn disjoint_line_sets_have_a_subquadratic_work_budget() {
+        let small = work(10);
+        let large = work(100);
+        let huge = work(1_000);
+        assert!(
+            large <= small.saturating_mul(20),
+            "10x disjoint lines performed {large} matrix visits after {small}"
+        );
+        assert!(
+            huge <= large.saturating_mul(20),
+            "10x disjoint lines performed {huge} matrix visits after {large}"
+        );
+    }
 }

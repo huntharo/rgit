@@ -1,5 +1,8 @@
 //! Chunk-based multi-pack indexes, versions 1 and 2 (gitformat-pack).
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use rgit_kernel::commit_graph::{append_chunks, fanout, hash_version};
 
@@ -82,7 +85,8 @@ impl Midx {
                 .cloned()
                 .ok_or(Error::Malformed("missing multi-pack-index chunk"))
         };
-        let names = parse_names(&body[require(*b"PNAM")?], packs, version)?;
+        let mut name_work = 0;
+        let names = parse_names(&body[require(*b"PNAM")?], packs, version, &mut name_work)?;
         let fanout = require(*b"OIDF")?;
         let oids = require(*b"OIDL")?;
         let count = object_count(&body[fanout.clone()])?;
@@ -158,16 +162,23 @@ pub(super) fn valid_idx(name: &[u8], kind: HashKind) -> bool {
         .is_some_and(|hex| super::oid_from_hex(kind, hex).is_ok())
 }
 
-fn parse_names(mut bytes: &[u8], count: usize, version: u8) -> Result<Vec<Vec<u8>>, Error> {
+fn parse_names(
+    mut bytes: &[u8],
+    count: usize,
+    version: u8,
+    duplicate_work: &mut usize,
+) -> Result<Vec<Vec<u8>>, Error> {
     let mut names: Vec<Vec<u8>> = Vec::with_capacity(count);
+    let mut seen = BTreeSet::new();
     for _ in 0..count {
         let end = bytes
             .iter()
             .position(|&b| b == 0)
             .ok_or(Error::Malformed("multi-pack-index pack name"))?;
         let name = &bytes[..end];
+        *duplicate_work += 1;
         if name.is_empty()
-            || names.iter().any(|old| old == name)
+            || !seen.insert(name)
             || (version == 1 && names.last().is_some_and(|prev| prev.as_slice() >= name))
         {
             return Err(Error::Malformed("multi-pack-index pack name order"));
@@ -261,5 +272,39 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn names(count: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for index in 0..count {
+            bytes.extend_from_slice(format!("pack-{index:04}.idx").as_bytes());
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    fn work(count: usize) -> usize {
+        let bytes = names(count);
+        let mut work = 0;
+        let Ok(parsed) = parse_names(&bytes, count, 2, &mut work) else {
+            panic!("valid v2 pack names were rejected");
+        };
+        assert_eq!(parsed.len(), count);
+        work
+    }
+
+    #[test]
+    fn v2_pack_name_validation_has_a_subquadratic_work_budget() {
+        let small = work(10);
+        let large = work(100);
+        let huge = work(1_000);
+        assert!(
+            large <= small.saturating_mul(20).max(100),
+            "10x names performed {large} duplicate checks after {small}"
+        );
+        assert!(
+            huge <= large.saturating_mul(20),
+            "10x names performed {huge} duplicate checks after {large}"
+        );
     }
 }
