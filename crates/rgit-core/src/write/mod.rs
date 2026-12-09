@@ -15,20 +15,26 @@
 
 mod branch;
 mod commit;
+mod config;
 mod failpoint;
 mod index;
 pub(crate) mod init;
 mod lock;
 pub(crate) mod object;
 mod refs;
+mod remote;
 mod reset;
+mod restore;
+mod rm_mv;
+mod stash;
 mod switch;
 mod sys;
+mod tag;
 mod worktree;
 
 pub use crate::fsx::Hardening as FilesystemHardening;
 pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
-pub use commit::{CommitOutcome, CommitRequest, Signature};
+pub use commit::{AmendRequest, CommitOutcome, CommitRequest, Signature};
 pub use index::{AddOutcome, AddRefusal};
 pub use init::{InitOptions, InitPublishedError, ObjectFormat, init};
 pub use lock::{
@@ -39,7 +45,9 @@ pub use refs::{
     RefExpectation, RefLog, RefLoggedNotPublishedError, RefPublishedUnreachableError,
     RefPublishedUnsyncedError, RefUpdate, ReflogAppendError,
 };
+pub use remote::RemoteUrls;
 pub use reset::ResetMode;
+pub use stash::SavedStash;
 pub use switch::SwitchTarget;
 pub use worktree::{Worktree, WorktreeTarget};
 

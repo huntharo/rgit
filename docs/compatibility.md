@@ -1,9 +1,10 @@
 # Compatibility contract
 
 This is an experimental foundation, not a replacement for daily Git workflows.
-Inspection commands never write. `init`, `add` and `commit` are an experimental
-local write slice (see [Local writes](#local-writes-experimental) and
-[decision 0003](decisions/0003-local-write-lifecycle.md)). The experimental
+Inspection commands never write. Experimental local writes include the
+initial [local write slice](#local-writes-experimental) and
+[daily workflows](#daily-workflows-experimental). See
+[decision 0003](decisions/0003-local-write-lifecycle.md). The experimental
 connected commands use the in-process transports in
 [decision 0006](decisions/0006-transport-execution-trust.md). Runtime external
 execution is prohibited.
@@ -30,6 +31,16 @@ execution is prohibited.
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit -C <directory> add [--] <path>...` | Stage literal files or directories relative to `-C` (`.` for all). No pathspec magic or globbing. Silent on success. |
 | `rgit -C <directory> commit [-q] -m <message>... [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
+| `rgit log [-n <count>] [--oneline\|--format=<format>] [--stat] [--graph] [<revision>\|<a>..<b>] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. |
+| `rgit show [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>]` | Display one commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
+| `rgit restore [-S/--staged] [-W/--worktree] [-s/--source <tree-ish>] <paths>...` | Restore selected index entries, worktree leaves, or both. |
+| `rgit rm [--cached] [-r] [-f] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
+| `rgit mv [-f] <source> <destination>` | Move one tracked file or directory and its index entries. |
+| `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
+| `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a -m <message>] <name> [<target>]` | List, delete, and write unsigned lightweight or annotated tags on files and reftable refs. |
+| `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url` | Manage repository-local remote definitions and files-backend tracking refs. |
+| `rgit config [--local] (--get\|--get-all\|--list\|--unset\|--unset-all\|<key> <value>)` | Read and edit repository-local settings. |
+| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files-backend stash entries. |
 | `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
 | `rgit clone [--bare] [--no-checkout] <url> [<directory>]` | Discover the hash and default branch, fetch branch and tag closure, and publish a new directory. The parent directory must already exist. |
 | `rgit fetch [<remote-or-url>]` | Refresh branch tracking refs and import missing tags. Leaves the current branch, index and worktree in place. |
@@ -147,8 +158,8 @@ Differences from C Git:
 - `commit -m` applies C Git's default `whitespace` message cleanup and trims
   identities like C Git (leading/trailing whitespace and `,:;<>"'\`; inner
   `<`, `>` and newlines removed), so identical inputs produce identical commit
-  IDs; tests compare them byte for byte. It never runs hooks or editors,
-  cannot amend, and refuses during merge, rebase or sequencer operations.
+  IDs; tests compare them byte for byte. It never runs hooks or editors
+  and refuses during merge, rebase or sequencer operations.
   Identity comes from `GIT_{AUTHOR,COMMITTER}_{NAME,EMAIL}` or
   repository-local `user.*` only. Without `GIT_*_DATE` both timestamps use one
   reading of the current time with a `+0000` offset (no local time zone).
@@ -279,6 +290,82 @@ with mtime and ctime preserved, are staged and committed by a fresh `rgit add`
 and `rgit commit`. Same-second edits after `add` remain visible to `status` and
 the next `add`. Crash durability on power loss is not tested.
 
+## Daily workflows (experimental)
+
+- **History and objects.** `log` accepts one revision or an exclusive
+  `A..B` range. Either omitted range endpoint denotes HEAD. History accepts
+  literal files and directory prefixes after `--`, recognizes shallow
+  boundaries, and refuses grafts and replacement refs. The walk buffers
+  reachable commit data within the graph limits and a 512 MiB commit-data
+  budget. When paths are supplied, a merge whose selected paths match a
+  parent follows the first such parent. `--graph` uses topological order
+  and a compact ASCII lane display. Its merge order and lane routing can
+  differ from C Git. `show` computes a merge commit's patch against its first
+  parent. Combined patches, rename detection, decoration, color, mailmap,
+  multiple revision arguments, and three-dot ranges are outside this slice.
+- **Pretty formats.** `oneline`, `short`, `medium`, `full` and `raw` are
+  available. `--oneline` abbreviates IDs. Templates expand `%H`, `%h`,
+  `%s`, `%an`, `%ae`, `%at`, `%ai`, `%P`, `%B`, `%n` and `%%`.
+  Other percent sequences are literal. Tree listings are nonrecursive and
+  blobs are byte-exact. Patch hunk selection, stat bars, and display widths
+  can differ from C Git.
+- **Path edits.** Pathspecs use native bytes, with literal paths, directory
+  prefixes and `.`. Globs and pathspec magic are unsupported. Restore's
+  default source is the index for worktree-only restore and HEAD when
+  `--staged` is given. Explicit worktree restore discards edits to selected
+  tracked leaves. Untracked collisions and
+  file/directory conflicts refuse the operation. `rm --cached` keeps the
+  worktree and requires the staged entry to match HEAD or the worktree
+  unless forced. Ordinary `rm` checks present tracked content and staged
+  changes. `mv` moves one path at a time and preserves unstaged edits. It
+  rejects special files and nested repositories in a moved directory.
+  Checkout conversions, unmerged or special indexes, submodule entries,
+  and descent through symlinked parents are unsupported.
+- **Amend.** The new commit preserves all parent IDs and the original
+  author and author date unless `--reset-author` is present. A new message
+  comes from `-m`, or `--no-edit` reuses the original message bytes.
+  The committer changes independently. The replacement drops extra commit
+  headers, including old signatures. An unborn HEAD is refused. Publication
+  uses the ordinary commit compare-and-swap and appends `commit (amend):`
+  to applicable reflogs. Editors and hooks are unavailable.
+- **Tags, local config and remotes.** Tags support shell-style patterns and
+  SHA-1 and SHA-256 object targets. Tag signatures and tag reflog creation
+  are outside this slice. Config uses only the shared repository-local
+  config, matches section and variable names case-insensitively, and keeps
+  subsection case. Mutations preserve unrelated config bytes and comments.
+  Single-value writes and unsets refuse repeated keys. Includes, global
+  and system config scopes, URL rewrite rules, and custom refspec
+  destinations are outside the supported remote workflow. Remote rename
+  and remove support the conventional files-backend tracking namespace,
+  including packed refs and a symbolic remote HEAD. Reftable remote
+  definitions can be edited while their tracking namespace is empty.
+- **Stash.** `push` and `save` take an optional message and `-u` or
+  `--include-untracked`. Ignored files are excluded. `list` enumerates the
+  reflog newest first. `show` reports a diffstat against the first parent,
+  and `show -p` prints its patch. Entry selectors use `stash@{n}` or an
+  integer, where zero is newest. The saved commit has the original HEAD,
+  a commit of the index, and an optional untracked commit as parents.
+  Apply keeps pre-existing staged paths and stages files added by the
+  stash. It combines compatible changes by path and refuses overlapping
+  incompatible content or index changes before applying. In-file merges,
+  `--index`, path-limited stashes, stash branches and reftable stash writes
+  are unsupported. A conflicting or interrupted application keeps the
+  stash. Pop drops the selected entry only after successful application
+  and after comparing the observed ref and log again under their locks.
+
+Worktree effects publish before the prepared index. An interrupted restore
+or rm can leave some worktree leaves changed and a whole old index. After
+an interrupted mv, the complete destination can coexist with the old
+index. Once the dead process's locks have been identified and removed,
+moving the destination back and retrying reapplies the original index move.
+Config replacement is whole-file. Remote-tracking refs and config publish
+separately, so an interruption can require restoring the old remote names
+before retry. Stash saves its ref and log before cleaning files. As with
+other files refs, the ref and reflog can disagree after a crash between
+their publication steps. Stash commands refuse this state and preserve
+both files for recovery. The locks acquired by a crashed process may
+remain at each interrupted phase under decision 0003.
+
 ## Connected commands (experimental)
 
 | Transport | ls-remote | clone and fetch | push |
@@ -362,9 +449,9 @@ atomic snapshot against concurrent repository mutation or object pruning.
 ## Repository and platform boundaries
 
 The test matrix covers SHA-1 and SHA-256, loose and packed objects/refs, nested
-discovery, bare repositories and linked worktrees. Reftable is required before a
-write-enabled release but is not yet supported by this foundation; a reftable
-repository must fail explicitly. Unknown mandatory extensions also fail.
+discovery, bare repositories and linked worktrees. Standalone reftable repositories support the documented tag, history,
+config, and connected commands. Other workflows explicitly refuse reftable
+discovery. Unknown mandatory extensions also fail.
 
 Native discovery loads repository-local configuration and enabled worktree
 configuration. System/global config, includes and repository-selection

@@ -65,7 +65,7 @@ impl Repository {
         Ok(graph.dag()?.reachable_count(graph.roots[0])?)
     }
 
-    fn commit_id(&self, revision: &BStr) -> Result<ObjectId, Error> {
+    pub(crate) fn commit_id(&self, revision: &BStr) -> Result<ObjectId, Error> {
         let id = self.resolve(revision)?;
         let (oid, _) = self
             .inner
@@ -75,17 +75,8 @@ impl Repository {
     }
 
     fn commit_graph(&self, roots: &[ObjectId], limits: GraphLimits) -> Result<Graph, Error> {
-        if self.inner.has_replacement_refs()? {
-            return Err(Error::UnsupportedHistory("replacement refs"));
-        }
         let common = self.common_anchor()?;
-        if common
-            .lstat(b"info/grafts")?
-            .is_some_and(|meta| meta.len > 0)
-        {
-            return Err(Error::UnsupportedHistory("commit grafts"));
-        }
-        let shallow = self.shallow_boundaries(limits)?;
+        let shallow = self.history_boundaries(&common, limits)?;
         let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
         Graph::load(roots, limits, |id| {
             let (actual, data) = objects.read(id)?;
@@ -104,8 +95,20 @@ impl Repository {
         })
     }
 
-    fn shallow_boundaries(&self, limits: GraphLimits) -> Result<HashSet<ObjectId>, Error> {
-        let common = self.common_anchor()?;
+    pub(crate) fn history_boundaries(
+        &self,
+        common: &crate::fsx::Anchor,
+        limits: GraphLimits,
+    ) -> Result<HashSet<ObjectId>, Error> {
+        if self.inner.has_replacement_refs()? {
+            return Err(Error::UnsupportedHistory("replacement refs"));
+        }
+        if common
+            .lstat(b"info/grafts")?
+            .is_some_and(|meta| meta.len > 0)
+        {
+            return Err(Error::UnsupportedHistory("commit grafts"));
+        }
         let file = match common.open_read(b"shallow") {
             Ok((file, _)) => file,
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {

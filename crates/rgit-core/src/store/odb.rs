@@ -148,7 +148,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(object)
     }
 
-    pub(super) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
+    pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
         let db = self.db.borrow();
         let width = db.kind.byte_len();
         let mut full = [b'0'; 64];

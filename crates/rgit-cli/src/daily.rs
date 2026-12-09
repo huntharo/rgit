@@ -1,0 +1,534 @@
+use std::{ffi::OsString, io::Write, path::Path};
+
+use clap::{ArgGroup, Args, Subcommand};
+use rgit_core::{Repository, log_show::HistoryDiff, write::LocalRepository};
+
+use crate::{
+    Command, Result, identity, os_bytes, pretty, repo_relative, stripspace, worktree_prefix,
+    write_entry_path,
+};
+
+#[derive(Args)]
+pub struct Log {
+    #[arg(short = 'n', long = "max-count", default_value_t = usize::MAX)]
+    count: usize,
+    #[arg(long, conflicts_with = "format")]
+    oneline: bool,
+    #[arg(long)]
+    format: Option<String>,
+    #[arg(long)]
+    stat: bool,
+    #[arg(long)]
+    graph: bool,
+    #[arg(default_value = "HEAD")]
+    revision: OsString,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct Show {
+    #[arg(long, conflicts_with = "format")]
+    oneline: bool,
+    #[arg(long)]
+    format: Option<String>,
+    #[arg(long, conflicts_with = "no_patch")]
+    stat: bool,
+    #[arg(short = 's', long)]
+    no_patch: bool,
+    #[arg(default_value = "HEAD")]
+    revision: OsString,
+}
+
+#[derive(Args)]
+pub struct Tag {
+    #[arg(short = 'l', long, conflicts_with_all = ["delete", "annotate", "message", "force"])]
+    list: bool,
+    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "force"])]
+    delete: bool,
+    #[arg(short = 'a', long, requires = "message")]
+    annotate: bool,
+    #[arg(short = 'm', long)]
+    message: Vec<OsString>,
+    #[arg(short = 'f', long)]
+    force: bool,
+    names: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct Restore {
+    #[arg(short = 'S', long)]
+    staged: bool,
+    #[arg(short = 'W', long)]
+    worktree: bool,
+    #[arg(short = 's', long)]
+    source: Option<OsString>,
+    #[arg(required = true)]
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct Rm {
+    #[arg(long)]
+    cached: bool,
+    #[arg(short = 'r')]
+    recursive: bool,
+    #[arg(short = 'f', long)]
+    force: bool,
+    #[arg(required = true)]
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct Mv {
+    #[arg(short = 'f', long)]
+    force: bool,
+    source: OsString,
+    destination: OsString,
+}
+
+#[derive(Args)]
+pub struct Stash {
+    #[command(flatten)]
+    options: StashPush,
+    #[command(subcommand)]
+    command: Option<StashCommand>,
+}
+
+#[derive(Args)]
+struct StashPush {
+    #[arg(short = 'm', long)]
+    message: Option<OsString>,
+    #[arg(short = 'u', long)]
+    include_untracked: bool,
+}
+
+#[derive(Subcommand)]
+enum StashCommand {
+    #[command(alias = "save")]
+    Push {
+        #[command(flatten)]
+        options: StashPush,
+        #[arg(conflicts_with = "message")]
+        description: Option<OsString>,
+    },
+    List,
+    Show {
+        #[arg(short = 'p', long)]
+        patch: bool,
+        #[arg(default_value = "stash@{0}")]
+        stash: String,
+    },
+    Apply {
+        #[arg(default_value = "stash@{0}")]
+        stash: String,
+    },
+    Pop {
+        #[arg(default_value = "stash@{0}")]
+        stash: String,
+    },
+    Drop {
+        #[arg(default_value = "stash@{0}")]
+        stash: String,
+    },
+    Clear,
+}
+
+#[derive(Args)]
+pub struct Remote {
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    #[command(subcommand)]
+    command: Option<RemoteCommand>,
+}
+
+#[derive(Subcommand)]
+enum RemoteCommand {
+    Add {
+        name: OsString,
+        url: OsString,
+    },
+    #[command(alias = "rm")]
+    Remove {
+        name: OsString,
+    },
+    Rename {
+        old: OsString,
+        new: OsString,
+    },
+    GetUrl {
+        name: OsString,
+    },
+    SetUrl {
+        name: OsString,
+        url: OsString,
+    },
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("config_action").args(["get", "get_all", "list", "unset", "unset_all"])))]
+pub struct Config {
+    #[arg(long)]
+    local: bool,
+    #[arg(long)]
+    get: bool,
+    #[arg(long)]
+    get_all: bool,
+    #[arg(short = 'l', long)]
+    list: bool,
+    #[arg(long)]
+    unset: bool,
+    #[arg(long)]
+    unset_all: bool,
+    key: Option<OsString>,
+    value: Option<OsString>,
+}
+
+pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+    let relative = |paths: &[OsString]| -> Result<_> {
+        let repo = Repository::discover_history(directory)?;
+        let prefix = worktree_prefix(&repo, directory)?;
+        paths
+            .iter()
+            .map(|path| repo_relative(&prefix, os_bytes(path)?))
+            .collect::<Result<Vec<_>>>()
+    };
+    match command {
+        Command::Log(args) => {
+            let repo = Repository::discover_history(directory)?;
+            let format = pretty::Format::new(args.oneline, args.format.as_deref())?;
+            let paths = if args.paths.is_empty() {
+                Vec::new()
+            } else {
+                relative(&args.paths)?
+            };
+            let diff = if args.stat {
+                HistoryDiff::Stat
+            } else {
+                HistoryDiff::None
+            };
+            let history = repo.history(
+                os_bytes(&args.revision)?,
+                args.count,
+                &paths,
+                diff,
+                args.graph,
+            )?;
+            let mut output = Vec::new();
+            pretty::history(&mut output, &history, &format, args.graph)?;
+            out.write_all(&output)?;
+        }
+        Command::Show(args) => {
+            let repo = Repository::discover_history(directory)?;
+            let format = pretty::Format::new(args.oneline, args.format.as_deref())?;
+            let diff = if args.stat {
+                HistoryDiff::Stat
+            } else if args.no_patch {
+                HistoryDiff::None
+            } else {
+                HistoryDiff::Patch
+            };
+            let mut output = Vec::new();
+            pretty::objects(
+                &mut output,
+                &repo.show_object(os_bytes(&args.revision)?, diff)?,
+                &format,
+            )?;
+            out.write_all(&output)?;
+        }
+        Command::Tag(args) => {
+            let local = LocalRepository::discover_tags(directory)?;
+            let names = args
+                .names
+                .iter()
+                .map(|name| bytes(name))
+                .collect::<Result<Vec<_>>>()?;
+            if args.list
+                || names.is_empty() && !args.delete && args.message.is_empty() && !args.force
+            {
+                for name in local.tags(&names)? {
+                    out.write_all(&name)?;
+                    out.write_all(b"\n")?;
+                }
+            } else if args.delete {
+                if names.is_empty() {
+                    return Err("tag -d requires a name".into());
+                }
+                for name in names {
+                    let id = local.delete_tag(name)?;
+                    out.write_all(b"Deleted tag '")?;
+                    out.write_all(name)?;
+                    writeln!(out, "' (was {})", &id.to_string()[..7])?;
+                }
+            } else {
+                let (name, target) = match names.as_slice() {
+                    [name] => (*name, b"HEAD".as_slice()),
+                    [name, target] => (*name, *target),
+                    _ => return Err("tag requires a name and at most one target".into()),
+                };
+                let annotation = if !args.message.is_empty() {
+                    let repo = Repository::discover_history(directory)?;
+                    let signed = committer(&repo)?;
+                    let paragraphs = args
+                        .message
+                        .iter()
+                        .map(|message| bytes(message))
+                        .collect::<Result<Vec<_>>>()?;
+                    (
+                        Some(signed),
+                        stripspace(&paragraphs.join(b"\n\n".as_slice())),
+                    )
+                } else {
+                    (None, Vec::new())
+                };
+                local.create_tag(
+                    name,
+                    target,
+                    annotation.0.as_ref().map(|s| (s, annotation.1.as_slice())),
+                    args.force,
+                )?;
+            }
+        }
+        Command::Restore(args) => {
+            let paths = relative(&args.paths)?;
+            let revision = args
+                .source
+                .as_ref()
+                .map(|source| bytes(source))
+                .transpose()?;
+            LocalRepository::discover(directory)?.restore(
+                &paths,
+                args.staged,
+                args.worktree,
+                revision,
+            )?;
+        }
+        Command::Rm(args) => {
+            let paths = relative(&args.paths)?;
+            let removed = LocalRepository::discover(directory)?.remove_paths(
+                &paths,
+                args.cached,
+                args.recursive,
+                args.force,
+            )?;
+            for path in removed {
+                out.write_all(b"rm '")?;
+                let mut escaped = Vec::new();
+                write_entry_path(&mut escaped, &path, false, false)?;
+                out.write_all(escaped.strip_suffix(b"\n").unwrap_or(&escaped))?;
+                out.write_all(b"'\n")?;
+            }
+        }
+        Command::Mv(args) => {
+            let paths = relative(&[args.source.clone(), args.destination.clone()])?;
+            LocalRepository::discover(directory)?.move_path(&paths[0], &paths[1], args.force)?;
+        }
+        Command::Stash(args) => stash(args, directory, out)?,
+        Command::Remote(args) => remote(args, &LocalRepository::discover_tags(directory)?, out)?,
+        Command::Config(args) => {
+            return config(args, &LocalRepository::discover_tags(directory)?, out).map(Some);
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(0))
+}
+
+fn bytes(arg: &OsString) -> Result<&[u8]> {
+    Ok(os_bytes(arg)?.as_ref())
+}
+
+fn committer(repo: &Repository) -> Result<rgit_core::write::Signature> {
+    identity(repo, "COMMITTER", current_seconds()?)
+}
+
+fn current_seconds() -> Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?)
+}
+
+fn config(args: &Config, local: &LocalRepository, out: &mut impl Write) -> Result<u8> {
+    if args.list {
+        if args.key.is_some() {
+            return Err("config --list accepts no key".into());
+        }
+        for entry in local.local_config()?.entries() {
+            out.write_all(&entry.section)?;
+            out.write_all(b".")?;
+            if let Some(subsection) = &entry.subsection {
+                out.write_all(subsection)?;
+                out.write_all(b".")?;
+            }
+            out.write_all(&entry.name)?;
+            if let Some(value) = &entry.value {
+                out.write_all(b"=")?;
+                out.write_all(value)?;
+            }
+            out.write_all(b"\n")?;
+        }
+        return Ok(0);
+    }
+    let key = bytes(args.key.as_ref().ok_or("config requires a key")?)?;
+    if args.get || args.get_all {
+        if args.value.is_some() {
+            return Err("config get accepts one key".into());
+        }
+        let values = local.config_get(key)?;
+        if values.is_empty() {
+            return Ok(1);
+        }
+        let selected = if args.get {
+            &values[values.len() - 1..]
+        } else {
+            &values[..]
+        };
+        for value in selected {
+            out.write_all(value)?;
+            out.write_all(b"\n")?;
+        }
+    } else if args.unset || args.unset_all {
+        if args.value.is_some() {
+            return Err("config unset accepts one key".into());
+        }
+        if !local.config_unset(key, args.unset_all)? {
+            return Ok(5);
+        }
+    } else {
+        local.config_set(
+            key,
+            bytes(
+                args.value
+                    .as_ref()
+                    .ok_or("setting config requires a value")?,
+            )?,
+        )?;
+    }
+    Ok(0)
+}
+
+fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Result<()> {
+    match &args.command {
+        Some(RemoteCommand::Add { name, url }) => local.add_remote(bytes(name)?, bytes(url)?)?,
+        Some(RemoteCommand::Remove { name }) => local.remove_remote(bytes(name)?)?,
+        Some(RemoteCommand::Rename { old, new }) => {
+            local.rename_remote(bytes(old)?, bytes(new)?)?
+        }
+        Some(RemoteCommand::SetUrl { name, url }) => {
+            local.set_remote_url(bytes(name)?, bytes(url)?)?
+        }
+        Some(RemoteCommand::GetUrl { name }) => {
+            let urls = local.remotes()?;
+            let url = urls
+                .get(bytes(name)?)
+                .and_then(|remote| remote.fetch.first())
+                .ok_or("remote has no fetch URL")?;
+            out.write_all(url)?;
+            out.write_all(b"\n")?;
+        }
+        None => {
+            for (name, urls) in local.remotes()? {
+                if args.verbose {
+                    for url in &urls.fetch {
+                        out.write_all(&[name.as_slice(), b"\t", url, b" (fetch)\n"].concat())?;
+                    }
+                    for url in if urls.push.is_empty() {
+                        &urls.fetch
+                    } else {
+                        &urls.push
+                    } {
+                        out.write_all(&[name.as_slice(), b"\t", url, b" (push)\n"].concat())?;
+                    }
+                } else {
+                    out.write_all(&name)?;
+                    out.write_all(b"\n")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stash(args: &Stash, directory: &Path, out: &mut impl Write) -> Result<()> {
+    let local = LocalRepository::discover(directory)?;
+    let push =
+        |options: &StashPush, description: Option<&OsString>, out: &mut dyn Write| -> Result<()> {
+            let repo = Repository::discover(directory)?;
+            let message = options
+                .message
+                .as_ref()
+                .or(description)
+                .map(bytes)
+                .transpose()?;
+            let now = current_seconds()?;
+            if let Some(summary) = local.push_stash(
+                message,
+                options.include_untracked,
+                &identity(&repo, "AUTHOR", now)?,
+                &identity(&repo, "COMMITTER", now)?,
+            )? {
+                out.write_all(b"Saved working directory and index state ")?;
+                out.write_all(&summary)?;
+                out.write_all(b"\n")?;
+            } else {
+                out.write_all(b"No local changes to save\n")?;
+            }
+            Ok(())
+        };
+    if args.command.is_some() && (args.options.include_untracked || args.options.message.is_some())
+    {
+        return Err("place stash push options after the subcommand".into());
+    }
+    match &args.command {
+        None => push(&args.options, None, out)?,
+        Some(StashCommand::Push {
+            options,
+            description,
+        }) => push(options, description.as_ref(), out)?,
+        Some(StashCommand::List) => {
+            for (position, entry) in local.stashes()?.iter().enumerate() {
+                write!(out, "stash@{{{position}}}: ")?;
+                out.write_all(&entry.message)?;
+                out.write_all(b"\n")?;
+            }
+        }
+        Some(StashCommand::Show { patch, stash }) => {
+            let (base, entry) = local.stash_comparison(stash_number(stash)?)?;
+            let style = if *patch {
+                HistoryDiff::Patch
+            } else {
+                HistoryDiff::Stat
+            };
+            let diff = Repository::discover(directory)?.history_diff(base, entry, style)?;
+            pretty::diff(out, &diff)?;
+        }
+        Some(StashCommand::Apply { stash }) => {
+            local.apply_stash(stash_number(stash)?, false)?;
+        }
+        Some(StashCommand::Pop { stash }) => {
+            let index = stash_number(stash)?;
+            if let Some(entry) = local.apply_stash(index, true)? {
+                writeln!(out, "Dropped stash@{{{index}}} ({})", entry.id)?;
+            }
+        }
+        Some(StashCommand::Drop { stash }) => {
+            let index = stash_number(stash)?;
+            let id = local.drop_stash(index)?;
+            writeln!(out, "Dropped stash@{{{index}}} ({id})")?;
+        }
+        Some(StashCommand::Clear) => local.clear_stashes()?,
+    }
+    Ok(())
+}
+
+fn stash_number(value: &str) -> Result<usize> {
+    if value == "stash" || value == "refs/stash" {
+        return Ok(0);
+    }
+    let stripped = value.strip_prefix("refs/").unwrap_or(value);
+    let stripped = stripped
+        .strip_prefix("stash@{")
+        .and_then(|text| text.strip_suffix('}'))
+        .unwrap_or(stripped);
+    Ok(stripped.parse()?)
+}

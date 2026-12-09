@@ -462,3 +462,103 @@ mod unix {
         directory_pathspec_with_fifo_and_socket_never_blocks,
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_apfs_live_and_final_unmap_daily_workflows() -> Result {
+    use std::fs;
+
+    use lifecycle_support::observe;
+
+    for phase in ["live", "final-unmap"] {
+        for hash in Hash::ALL {
+            for (args, expected_code) in [
+                (&["rm", "mapped"][..], 128),
+                (&["restore", "--worktree", "mapped"][..], 0),
+                (&["stash", "push", "-m", "mapped"][..], 0),
+                (&["mv", "mapped", "renamed"][..], 0),
+                (&["commit", "--amend", "--no-edit"][..], 0),
+                (&["tag", "mapped-base"][..], 0),
+                (
+                    &["remote", "add", "origin", "https://example.invalid/native"][..],
+                    0,
+                ),
+                (&["config", "user.name", "mapped fixture"][..], 0),
+            ] {
+                let mut fixture = apfs::mapped_fixture(hash)?;
+                let root = fixture.root();
+                let old = fs::read(root.join("mapped"))?;
+                let old_index = observe::index(&root)?;
+                let mut command = vec![
+                    env!("CARGO_BIN_EXE_rgit").to_owned(),
+                    "-C".to_owned(),
+                    root.display().to_string(),
+                ];
+                command.extend(args.iter().map(|arg| (*arg).to_owned()));
+                let evidence = apfs::map_and_run(&root, phase, fixture.model.tick(), &[command])?;
+                if let Some(reason) = evidence.skipped {
+                    eprintln!("SKIP: {reason}");
+                    return Ok(());
+                }
+                assert_eq!(
+                    evidence.results[0].0, expected_code,
+                    "{args:?}: {:?}",
+                    evidence.results
+                );
+                if args[0] == "mv" {
+                    assert_eq!(fs::read(root.join("renamed"))?, apfs::changed_bytes());
+                    assert!(!root.join("mapped").exists());
+                    let index = observe::index(&root)?;
+                    assert_eq!(
+                        index[b"renamed".as_slice()].oid,
+                        old_index[b"mapped".as_slice()].oid
+                    );
+                } else {
+                    assert_eq!(observe::index(&root)?, old_index);
+                    let expected_bytes = if matches!(args[0], "restore" | "stash") {
+                        old
+                    } else {
+                        apfs::changed_bytes()
+                    };
+                    assert_eq!(fs::read(root.join("mapped"))?, expected_bytes);
+                    if args[0] == "stash" {
+                        let saved = observe::tree(&root, "refs/stash")?;
+                        assert_eq!(
+                            saved[b"mapped".as_slice()].oid,
+                            hash.object_hex("blob", &apfs::changed_bytes())
+                        );
+                    }
+                    if args[0] == "commit" {
+                        let committed = observe::tree(&root, "HEAD")?;
+                        assert_eq!(committed, old_index);
+                    }
+                    if args[0] == "tag" {
+                        assert_eq!(
+                            observe::resolve(&root, "refs/tags/mapped-base")?,
+                            observe::resolve(&root, "HEAD")?
+                        );
+                    }
+                    if args[0] == "remote" {
+                        let result =
+                            lifecycle_support::proc::git(&root, &["remote", "get-url", "origin"])?;
+                        assert_eq!(result, b"https://example.invalid/native\n");
+                    }
+                    if args[0] == "config" {
+                        let result =
+                            lifecycle_support::proc::git(&root, &["config", "--get", "user.name"])?;
+                        assert_eq!(result, b"mapped fixture\n");
+                    }
+                }
+                observe::fsck(&root)?;
+                eprintln!(
+                    "APFS {phase} {} {:?}, stat preserved={}: {}",
+                    hash.name(),
+                    args,
+                    apfs::stat_preserved(&evidence.stat),
+                    evidence.stat
+                );
+            }
+        }
+    }
+    Ok(())
+}
