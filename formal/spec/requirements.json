@@ -32,7 +32,8 @@
     "REQ-APFS-005": {
       "statement": "Each additional v1 write workflow passes native live and final-unmap gates.",
       "tier": "os_oracle",
-      "status": "specified",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/g1_local.rs::native_apfs_live_and_final_unmap_local_workflows",
       "notes": "PWR-174 requires both native APFS cases for each new write workflow before merge."
     },
     "REQ-DAG-001": {

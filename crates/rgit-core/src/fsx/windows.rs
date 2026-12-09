@@ -265,6 +265,13 @@ impl Dir {
         self.rename(&source, to, false)
     }
 
+    pub(crate) fn rename_replace(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        let from = self.parent(from)?;
+        let source = from.dir().open_rename_source(&from.leaf)?;
+        require_regular(kind(source.file())?)?;
+        self.rename(&source, to, true)
+    }
+
     pub(crate) fn rename_lock(&self, file: &RenameSource, to: &[u8]) -> Result<(), Error> {
         self.rename(file, to, true)
     }

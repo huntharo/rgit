@@ -1,0 +1,782 @@
+//! Linked worktree layout and descriptor-relative publication and removal.
+
+use std::{
+    collections::BTreeSet,
+    io::Write,
+    path::{Component, Path, PathBuf},
+};
+
+use rgit_kernel::{oid::Oid, path::validate_component};
+
+use crate::{
+    Error,
+    fsx::{Anchor, FileId, Kind, Root},
+};
+
+use super::{
+    LockFile,
+    branch::{
+        HEAD, Head, LocalRepository, WorkflowError, boxed, branch_name, direct, native_bytes,
+        preflight_path, publish_logged, read,
+    },
+    failpoint,
+    object::unique_suffix,
+    switch::{Checkout, IndexSnapshot, check_content, indexed, tree_index},
+};
+
+const WORKTREES: &[u8] = b"worktrees";
+const PRIVATE: &[u8] = b".rgit-wt-";
+const PATH_LIMIT: usize = 64 * 1024;
+
+pub struct Worktree {
+    pub path: PathBuf,
+    pub branch: Option<Vec<u8>>,
+    pub id: Option<Oid>,
+    pub bare: bool,
+    pub locked: Option<Vec<u8>>,
+    pub prunable: bool,
+}
+
+pub enum WorktreeTarget<'a> {
+    Auto(Option<&'a [u8]>),
+    New {
+        branch: &'a [u8],
+        start: Option<&'a [u8]>,
+    },
+    Detached(Option<&'a [u8]>),
+}
+
+struct Linked {
+    info: Worktree,
+    name: Vec<u8>,
+    admin: Anchor,
+}
+
+impl LocalRepository {
+    pub fn worktrees(&self) -> Result<Vec<Worktree>, Error> {
+        let mut worktrees = vec![self.main_worktree()?];
+        worktrees.extend(
+            self.linked_worktrees()?
+                .into_iter()
+                .map(|linked| linked.info),
+        );
+        Ok(worktrees)
+    }
+
+    fn main_worktree(&self) -> Result<Worktree, Error> {
+        let bare = self
+            .store
+            .config()
+            .boolean(b"core", b"bare")
+            .map_err(boxed)?
+            .unwrap_or(false);
+        let common = self.common.display_path();
+        let path = if bare {
+            common.to_path_buf()
+        } else if common.file_name().is_some_and(|name| name == ".git") {
+            common
+                .parent()
+                .ok_or(WorkflowError::Malformed("main worktree path"))?
+                .to_path_buf()
+        } else if self.git.id()? == self.common.id()? {
+            self.workdir()?.display_path().to_path_buf()
+        } else {
+            return Err(Error::UnsupportedCapability("separate main Git directory"));
+        };
+        let head = Head::read(&self.common, self.hash())?;
+        self.describe(path, head, bare, None, false)
+    }
+
+    fn describe(
+        &self,
+        path: PathBuf,
+        head: Head,
+        bare: bool,
+        locked: Option<Vec<u8>>,
+        prunable: bool,
+    ) -> Result<Worktree, Error> {
+        let id = self.head_oid(&head)?;
+        let branch = match head {
+            Head::Branch(name) if !bare => Some(name),
+            _ => None,
+        };
+        Ok(Worktree {
+            path,
+            branch,
+            id,
+            bare,
+            locked,
+            prunable,
+        })
+    }
+
+    fn linked_worktrees(&self) -> Result<Vec<Linked>, Error> {
+        if self.store.format().relative_worktrees {
+            return Err(Error::UnsupportedCapability(
+                "relative linked worktree layout",
+            ));
+        }
+        if self.common.lstat(WORKTREES)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let dir = self.common.sub(WORKTREES)?;
+        let mut entries = dir.read_dir(b"")?;
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut linked = Vec::new();
+        for (name, kind) in entries {
+            if name.starts_with(PRIVATE) {
+                continue;
+            }
+            if kind != Kind::Dir {
+                return Err(Error::UnsupportedCapability(
+                    "non-directory worktree administrative entry",
+                ));
+            }
+            let admin = dir.sub(&name)?;
+            let raw = read(&admin, b"gitdir", PATH_LIMIT)?
+                .ok_or(WorkflowError::Malformed("worktree gitdir"))?;
+            let dotgit = pointer_path(admin.display_path(), &raw)?;
+            if dotgit.file_name().is_none_or(|name| name != ".git") {
+                return Err(WorkflowError::Malformed("worktree gitdir").into());
+            }
+            let path = dotgit
+                .parent()
+                .ok_or(WorkflowError::Malformed("worktree path"))?
+                .to_path_buf();
+            let head = Head::read(&admin, self.hash())?;
+            let locked =
+                read(&admin, b"locked", PATH_LIMIT)?.map(|bytes| bytes.trim_ascii_end().to_vec());
+            let prunable = match Anchor::open(&path, Root::Worktree) {
+                Ok(wt) => wt.lstat(b".git")?.is_none(),
+                Err(error) if super::branch::missing(&error) => true,
+                Err(error) => return Err(error),
+            };
+            linked.push(Linked {
+                info: self.describe(path, head, false, locked, prunable)?,
+                name,
+                admin,
+            });
+        }
+        Ok(linked)
+    }
+
+    pub(super) fn require_unused(&self, branch: &[u8], allow_current: bool) -> Result<(), Error> {
+        let current = self.git.id()?;
+        let main = self.main_worktree()?;
+        if main.branch.as_deref() == Some(branch)
+            && !(allow_current && self.common.id()? == current)
+        {
+            return Err(WorkflowError::InUse(branch.to_vec()).into());
+        }
+        for linked in self.linked_worktrees()? {
+            if linked.info.branch.as_deref() == Some(branch)
+                && !(allow_current && linked.admin.id()? == current)
+            {
+                return Err(WorkflowError::InUse(branch.to_vec()).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Add a linked checkout, attempting a reflink for each identical regular
+    /// worktree file. Missing reflink support falls back to verified blob bytes.
+    pub fn add_worktree(&self, path: &Path, target: WorktreeTarget<'_>) -> Result<(), Error> {
+        self.preflight()?;
+        let (parent, leaf, path) = destination(path)?;
+        if path.starts_with(self.common.display_path()) || path.starts_with(self.git.display_path())
+        {
+            return Err(Error::UnsupportedCapability(
+                "worktree inside a Git directory",
+            ));
+        }
+        let existing = parent.lstat(&leaf)?;
+        if let Some(meta) = existing
+            && (meta.kind != Kind::Dir || !parent.read_dir(&leaf)?.is_empty())
+        {
+            return Err(Error::AlreadyExists(path));
+        }
+        let (head, id, create) = match target {
+            WorktreeTarget::Auto(Some(revision)) => {
+                let name = branch_name(revision);
+                match name.and_then(|name| self.direct_ref(&name).map(|id| (name, id))) {
+                    Ok((name, Some(id))) => (Head::Branch(name), id, false),
+                    Ok((_, None)) | Err(Error::InvalidRefName(_)) => {
+                        let id = self.resolve_commit(revision)?;
+                        (Head::Detached(id), id, false)
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            WorktreeTarget::Auto(None) => (
+                Head::Branch(branch_name(&leaf)?),
+                self.resolve_commit(HEAD)?,
+                true,
+            ),
+            WorktreeTarget::New { branch, start } => (
+                Head::Branch(branch_name(branch)?),
+                self.resolve_commit(start.unwrap_or(HEAD))?,
+                true,
+            ),
+            WorktreeTarget::Detached(revision) => {
+                let id = self.resolve_commit(revision.unwrap_or(HEAD))?;
+                (Head::Detached(id), id, false)
+            }
+        };
+        if let Head::Branch(name) = &head {
+            self.require_unused(name, false)?;
+            if create {
+                self.preflight_new_branch(name)?;
+                preflight_path(&self.common, &super::branch::join(b"logs", name))?;
+            }
+        }
+        let target = self.tree(Some(id))?;
+        let index = tree_index(self.hash(), &target)?;
+        let db = self.store.object_database().map_err(boxed)?;
+        let paths = target.keys().cloned().collect::<BTreeSet<_>>();
+        let plan = Checkout::new(self, None, &Default::default(), &target, &paths, false, &db)?;
+        let signature = self.log_identity()?;
+        let backlink = pointer_bytes(&path.join(".git"))?;
+        let guard = self.worktrees_lock()?;
+        let head_guard = LockFile::acquire_at(&self.git, HEAD)?;
+        let mut branch_guard = match (&head, create) {
+            (Head::Branch(name), true) => {
+                self.prepare_branch(name)?;
+                Some(self.lock_branch(name, None)?)
+            }
+            (Head::Branch(name), false) => Some(self.lock_branch(name, Some(id))?),
+            _ => None,
+        };
+        let packed_guard = LockFile::acquire_at(&self.common, b"packed-refs")?;
+        if self.common.mkdir(WORKTREES)? {
+            self.common.sync()?;
+        }
+        let registry = self.common.sub(WORKTREES)?;
+        let name = admin_name(&registry, &leaf)?;
+        let admin_path = registry.display_path().join(native_name(&name)?);
+        let pointer = [b"gitdir: ".as_slice(), &pointer_bytes(&admin_path)?, b"\n"].concat();
+
+        let temporary = format!(".rgit-wt-{}", unique_suffix()).into_bytes();
+        let mut admin_stage = Stage::new(&registry, &temporary)?;
+        let mut wt_stage = Stage::new(&parent, &temporary)?;
+        let result = (|| {
+            let wt = &wt_stage.dir;
+            let admin = &admin_stage.dir;
+            failpoint("worktree.before-materialize")?;
+            confirm_root(&parent)?;
+            confirm_registry(&self.common, &registry)?;
+            wt_stage.confirm()?;
+            admin_stage.confirm()?;
+            plan.apply(wt, self.wt.as_ref())?;
+            put(wt, b".git", &pointer)?;
+            put(admin, b"gitdir", &[backlink.as_slice(), b"\n"].concat())?;
+            put(admin, b"commondir", b"../..\n")?;
+            put(admin, HEAD, &head.encode()?)?;
+            put(admin, b"index", &index)?;
+            super::refs::create_ref_dirs(admin, b"logs/HEAD")?;
+            self.append_log(
+                admin,
+                HEAD,
+                None,
+                id,
+                &signature,
+                b"checkout: linked worktree",
+            )?;
+            wt.sync()?;
+            admin.sync()?;
+            failpoint("worktree.before-publish")?;
+            guard.confirm_ownership()?;
+            head_guard.confirm_ownership()?;
+            packed_guard.confirm_ownership()?;
+            wt_stage.confirm()?;
+            admin_stage.confirm()?;
+            confirm_root(&parent)?;
+            if let Head::Branch(name) = &head {
+                self.require_unused(name, false)?;
+                self.check_branch(name, (!create).then_some(id))?;
+            }
+            confirm_destination(&parent, &leaf, existing.map(|meta| meta.id))?;
+            if let Some(lock) = &branch_guard {
+                lock.confirm_ownership()?;
+            }
+            if create && let (Head::Branch(name), Some(mut lock)) = (&head, branch_guard.take()) {
+                lock.write_all(&direct(id)?)?;
+                lock.sync_content()?;
+                self.append_log(
+                    &self.common,
+                    name,
+                    None,
+                    id,
+                    &signature,
+                    b"branch: created by worktree",
+                )?;
+                publish_logged(lock)?;
+            }
+            confirm_registry(&self.common, &registry)?;
+            admin_stage.publish(&name)?;
+            failpoint("worktree.after-admin")?;
+            if existing.is_some() {
+                parent.rmdir(&leaf)?;
+            }
+            wt_stage.publish(&leaf)?;
+            confirm_root(&parent)?;
+            confirm_registry(&self.common, &registry)?;
+            Ok(())
+        })();
+        result.map_err(|source| {
+            WorkflowError::Interrupted {
+                stage: "worktree add interrupted; check worktree list for a published registration",
+                source,
+            }
+            .into()
+        })
+    }
+
+    pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<(), Error> {
+        self.preflight()?;
+        let (parent, leaf, path) = destination(path)?;
+        let guard = self.worktrees_lock()?;
+        if same_path(&path, &self.main_worktree()?.path) {
+            return Err(Error::UnsupportedCapability("removing the main worktree"));
+        }
+        let linked = self
+            .linked_worktrees()?
+            .into_iter()
+            .find(|linked| same_path(&linked.info.path, &path))
+            .ok_or_else(|| WorkflowError::ChangedWorktree(path.clone()))?;
+        if linked.info.locked.is_some() {
+            return Err(WorkflowError::ChangedWorktree(path).into());
+        }
+        let wt = match parent.lstat(&leaf)? {
+            Some(meta) if meta.kind == Kind::Dir => Some(parent.sub(&leaf)?),
+            None if force => None,
+            _ => return Err(WorkflowError::ChangedWorktree(path).into()),
+        };
+        let admin = &linked.admin;
+        let index = IndexSnapshot::read(admin)?;
+        let head = Head::read(admin, self.hash())?;
+        let root = self.common.sub(WORKTREES)?;
+        let admin_id = admin.id()?;
+        let wt_id = wt.as_ref().map(Anchor::id).transpose()?;
+        if let Some(wt) = &wt {
+            validate_link(wt, admin)?;
+        }
+        let mut admin_entries = list_for_removal(admin, true)?;
+        let data_entries = wt
+            .as_ref()
+            .map(|wt| list_for_removal(wt, false))
+            .transpose()?;
+        if !force && let (Some(wt), Some(data)) = (&wt, &data_entries) {
+            self.require_clean_worktree(wt, &index, &head, data)?;
+        }
+        let head_lock = LockFile::acquire_at(admin, HEAD)?;
+        let index_lock = LockFile::acquire_at(admin, b"index")?;
+        let held = [b"HEAD.lock".as_slice(), b"index.lock"];
+        for (name, lock) in held.into_iter().zip([&head_lock, &index_lock]) {
+            admin_entries.push(Removal {
+                path: name.to_vec(),
+                id: lock.held_id()?,
+                directory: false,
+            });
+        }
+        admin_entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        failpoint("worktree.before-remove")?;
+        guard.confirm_ownership()?;
+        head_lock.confirm_ownership()?;
+        index_lock.confirm_ownership()?;
+        confirm_root(&parent)?;
+        confirm_registry(&self.common, &root)?;
+        index.confirm(admin)?;
+        if Head::read(admin, self.hash())? != head
+            || admin.lstat(b"locked")?.is_some()
+            || root
+                .lstat(&linked.name)?
+                .is_none_or(|meta| meta.id != admin_id)
+            || list_for_removal_with_locks(admin, true, &held)? != admin_entries
+        {
+            return Err(WorkflowError::ChangedWorktree(path).into());
+        }
+        if let (Some(wt), Some(data)) = (&wt, &data_entries) {
+            validate_link(wt, admin)?;
+            if parent.lstat(&leaf)?.map(|meta| meta.id) != wt_id
+                || list_for_removal(wt, false)? != *data
+            {
+                return Err(WorkflowError::ChangedWorktree(path).into());
+            }
+            if !force {
+                self.require_clean_worktree(wt, &index, &head, data)?;
+            }
+        }
+        let temporary = format!(".rgit-wt-remove-{}", unique_suffix()).into_bytes();
+        let result = (|| {
+            if let (Some(wt), Some(data)) = (&wt, &data_entries) {
+                parent.rename_noreplace(&leaf, &temporary)?;
+                parent.sync()?;
+                let moved = parent.sub(&temporary)?;
+                if moved.id()? != wt.id()? {
+                    return Err(WorkflowError::ChangedWorktree(path.clone()).into());
+                }
+                failpoint("worktree.after-unlink")?;
+                erase(&moved, data)?;
+                parent.rmdir(&temporary)?;
+                parent.sync()?;
+            }
+            root.rename_noreplace(&linked.name, &temporary)?;
+            root.sync()?;
+            let moved = root.sub(&temporary)?;
+            if moved.id()? != admin_id {
+                return Err(WorkflowError::ChangedWorktree(path.clone()).into());
+            }
+            drop(head_lock);
+            drop(index_lock);
+            // A Unix LockFile tracks reachability from its held admin root.
+            // In either backend only those two owned lock entries may vanish.
+            admin_entries.retain(|entry| !held.contains(&entry.path.as_slice()));
+            erase(&moved, &admin_entries)?;
+            root.rmdir(&temporary)?;
+            root.sync()
+        })();
+        result.map_err(|source| WorkflowError::Interrupted {
+            stage: "worktree removal interrupted; check the registration and private removal directory",
+            source,
+        }.into())
+    }
+
+    fn require_clean_worktree(
+        &self,
+        wt: &Anchor,
+        snapshot: &IndexSnapshot,
+        head: &Head,
+        entries: &[Removal],
+    ) -> Result<(), Error> {
+        let index = indexed(&snapshot.decode(self)?.entries)?;
+        let tree = self.tree(self.head_oid(head)?)?;
+        if index != tree {
+            return Err(WorkflowError::ChangedWorktree(wt.display_path().to_path_buf()).into());
+        }
+        let db = self.store.object_database().map_err(boxed)?;
+        let trust_mode = self
+            .store
+            .config()
+            .boolean(b"core", b"filemode")
+            .map_err(boxed)?
+            .unwrap_or(!cfg!(windows));
+        for entry in entries {
+            if !entry.directory && entry.path != b".git" && !index.contains_key(&entry.path) {
+                return Err(WorkflowError::ChangedPath(entry.path.clone()).into());
+            }
+        }
+        for (path, leaf) in index {
+            if !check_content(wt, &path, leaf, &db, trust_mode)? {
+                return Err(WorkflowError::ChangedPath(path).into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn admin_name(dir: &Anchor, leaf: &[u8]) -> Result<Vec<u8>, Error> {
+    if leaf.starts_with(PRIVATE) || leaf.ends_with(b".lock") {
+        return Err(Error::InvalidPath(leaf.to_vec()));
+    }
+    for n in 0..1000 {
+        let next = if n == 0 {
+            leaf.to_vec()
+        } else {
+            [leaf, n.to_string().as_bytes()].concat()
+        };
+        if dir.lstat(&next)?.is_none() {
+            return Ok(next);
+        }
+    }
+    Err(WorkflowError::Limit("worktree name collisions").into())
+}
+
+fn put(dir: &Anchor, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
+    // This directory is private until its complete contents are published.
+    let mut file = dir.create_new(name, 0o666)?;
+    file.write_all(bytes)?;
+    Ok(file.sync_all()?)
+}
+
+fn pointer_bytes(path: &Path) -> Result<Vec<u8>, Error> {
+    let bytes = native_bytes(path.as_os_str())?;
+    #[cfg(windows)]
+    let bytes = {
+        // Git for Windows writes drive or UNC paths with slash separators.
+        let path = bytes.strip_prefix(b"\\\\?\\").unwrap_or(&bytes);
+        let mut normalized = Vec::with_capacity(path.len());
+        if let Some(unc) = path.strip_prefix(b"UNC\\") {
+            normalized.extend_from_slice(b"//");
+            normalized.extend_from_slice(unc);
+        } else {
+            normalized.extend_from_slice(path);
+        }
+        normalized
+            .iter_mut()
+            .filter(|byte| **byte == b'\\')
+            .for_each(|byte| *byte = b'/');
+        normalized
+    };
+    if bytes.len() > PATH_LIMIT
+        || bytes.iter().any(|byte| b"\0\r\n".contains(byte))
+        || bytes.last().is_some_and(u8::is_ascii_whitespace)
+    {
+        return Err(Error::UnsupportedCapability(
+            "unrepresentable worktree pointer path",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn native_name(bytes: &[u8]) -> Result<&Path, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Path::new(std::str::from_utf8(bytes).map_err(boxed)?))
+    }
+}
+
+fn normalize(path: &Path) -> Result<PathBuf, Error> {
+    let mut output = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if !output.pop() => {
+                return Err(WorkflowError::Malformed("worktree path").into());
+            }
+            Component::ParentDir => {}
+            part => output.push(part),
+        }
+    }
+    Ok(output)
+}
+
+fn pointer_path(base: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {
+    let path = native_name(bytes.trim_ascii_end())?;
+    if path.as_os_str().is_empty()
+        || (!path.is_absolute()
+            && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))))
+    {
+        return Err(WorkflowError::Malformed("worktree pointer").into());
+    }
+    normalize(&base.join(path))
+}
+
+fn destination(path: &Path) -> Result<(Anchor, Vec<u8>, PathBuf), Error> {
+    if !path.is_absolute() {
+        return Err(Error::UnsupportedCapability(
+            "worktree destination must be absolute",
+        ));
+    }
+    let path = normalize(path)?;
+    let leaf = path
+        .file_name()
+        .ok_or(WorkflowError::Malformed("worktree name"))?;
+    let parent = path
+        .parent()
+        .ok_or(WorkflowError::Malformed("worktree parent"))?;
+    // Treat the existing user-selected parent as the policy root. All
+    // subsequent traversal and modification is relative to its held handle.
+    let parent = parent.canonicalize()?;
+    let shown = parent.join(leaf);
+    let anchor = Anchor::open(&parent, Root::Worktree)?;
+    let leaf = native_bytes(leaf)?;
+    validate_component(&leaf)?;
+    Ok((anchor, leaf, shown))
+}
+
+fn confirm_root(anchor: &Anchor) -> Result<(), Error> {
+    if Anchor::open(anchor.display_path(), Root::Worktree)?.id()? != anchor.id()? {
+        return Err(WorkflowError::ChangedWorktree(anchor.display_path().to_path_buf()).into());
+    }
+    Ok(())
+}
+
+fn confirm_registry(common: &Anchor, registry: &Anchor) -> Result<(), Error> {
+    if common.sub(WORKTREES)?.id()? != registry.id()? {
+        return Err(WorkflowError::ChangedWorktree(registry.display_path().to_path_buf()).into());
+    }
+    Ok(())
+}
+
+fn confirm_destination(
+    parent: &Anchor,
+    leaf: &[u8],
+    expected: Option<FileId>,
+) -> Result<(), Error> {
+    if parent.lstat(leaf)?.map(|meta| meta.id) != expected
+        || (expected.is_some() && !parent.read_dir(leaf)?.is_empty())
+    {
+        return Err(WorkflowError::ChangedPath(leaf.to_vec()).into());
+    }
+    Ok(())
+}
+
+fn validate_link(wt: &Anchor, admin: &Anchor) -> Result<(), Error> {
+    let contents =
+        read(wt, b".git", PATH_LIMIT)?.ok_or(WorkflowError::Malformed("linked .git pointer"))?;
+    let raw = contents
+        .strip_prefix(b"gitdir: ")
+        .ok_or(WorkflowError::Malformed("linked .git pointer"))?;
+    let target = pointer_path(wt.display_path(), raw)?;
+    let common = read(admin, b"commondir", PATH_LIMIT)?
+        .ok_or(WorkflowError::Malformed("linked commondir"))?;
+    if !same_path(&target, admin.display_path()) || common.trim_ascii_end() != b"../.." {
+        return Err(WorkflowError::ChangedWorktree(wt.display_path().to_path_buf()).into());
+    }
+    Ok(())
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Git writes forward slashes and omits the verbatim prefix.
+        match (pointer_bytes(a), pointer_bytes(b)) {
+            (Ok(a), Ok(b)) => a.eq_ignore_ascii_case(&b),
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+struct Stage<'a> {
+    parent: &'a Anchor,
+    dir: Anchor,
+    name: &'a [u8],
+    published: bool,
+}
+
+impl<'a> Stage<'a> {
+    fn new(parent: &'a Anchor, name: &'a [u8]) -> Result<Self, Error> {
+        if !parent.mkdir(name)? {
+            return Err(WorkflowError::ChangedPath(name.to_vec()).into());
+        }
+        Ok(Self {
+            parent,
+            dir: parent.sub(name)?,
+            name,
+            published: false,
+        })
+    }
+
+    fn confirm(&self) -> Result<(), Error> {
+        if self
+            .parent
+            .lstat(self.name)?
+            .is_none_or(|meta| meta.kind != Kind::Dir)
+            || self.parent.sub(self.name)?.id()? != self.dir.id()?
+        {
+            return Err(WorkflowError::ChangedPath(self.name.to_vec()).into());
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, target: &[u8]) -> Result<(), Error> {
+        self.confirm()?;
+        self.parent.rename_noreplace(self.name, target)?;
+        self.published = true;
+        if self.parent.sub(target)?.id()? != self.dir.id()? {
+            return Err(WorkflowError::ChangedPath(target.to_vec()).into());
+        }
+        self.parent.sync()
+    }
+}
+
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        if !self.published
+            && self.confirm().is_ok()
+            && let Ok(entries) = list_for_removal(&self.dir, true)
+            && erase(&self.dir, &entries).is_ok()
+            && self.confirm().is_ok()
+        {
+            let _ = self.parent.rmdir(self.name);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Removal {
+    path: Vec<u8>,
+    id: FileId,
+    directory: bool,
+}
+
+fn list_for_removal(root: &Anchor, admin: bool) -> Result<Vec<Removal>, Error> {
+    list_for_removal_with_locks(root, admin, &[])
+}
+
+fn list_for_removal_with_locks(
+    root: &Anchor,
+    admin: bool,
+    held: &[&[u8]],
+) -> Result<Vec<Removal>, Error> {
+    let mut out = Vec::new();
+    let mut pending = vec![Vec::new()];
+    while let Some(dir) = pending.pop() {
+        for (leaf, kind) in root.read_dir(&dir)? {
+            let path = super::branch::join(&dir, &leaf);
+            if out.len() >= 1_000_000 {
+                return Err(WorkflowError::Limit("worktree removal entries").into());
+            }
+            let nested = leaf.eq_ignore_ascii_case(b".git") && !dir.is_empty();
+            if nested
+                || (admin && leaf.ends_with(b".lock") && !held.contains(&path.as_slice()))
+                || kind == Kind::Other
+            {
+                return Err(WorkflowError::ChangedPath(path).into());
+            }
+            let meta = root
+                .lstat(&path)?
+                .filter(|meta| meta.kind == kind)
+                .ok_or_else(|| WorkflowError::ChangedPath(path.clone()))?;
+            let directory = kind == Kind::Dir;
+            if directory {
+                pending.push(path.clone());
+            }
+            out.push(Removal {
+                path,
+                id: meta.id,
+                directory,
+            });
+        }
+    }
+    out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+fn erase(root: &Anchor, entries: &[Removal]) -> Result<(), Error> {
+    for entry in entries.iter().rev() {
+        let parent = super::branch::parents(&entry.path)
+            .next_back()
+            .map(|path| root.sub(path))
+            .transpose()?;
+        let parent = parent.as_ref().unwrap_or(root);
+        let leaf = entry
+            .path
+            .rsplit(|&byte| byte == b'/')
+            .next()
+            .unwrap_or_default();
+        if parent
+            .lstat(leaf)?
+            .is_none_or(|meta| meta.id != entry.id || (meta.kind == Kind::Dir) != entry.directory)
+        {
+            return Err(WorkflowError::ChangedPath(entry.path.clone()).into());
+        }
+        if entry.directory {
+            parent.rmdir(leaf)?;
+        } else {
+            parent.unlink(leaf)?;
+        }
+        parent.sync()?;
+    }
+    Ok(())
+}
