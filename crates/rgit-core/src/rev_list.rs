@@ -22,6 +22,81 @@ pub struct RevListOptions {
     pub reverse: bool,
     pub objects: bool,
     pub cherry: PatchEquivalence,
+    pub order: Order,
+    /// Keep only commits from the left side of a symmetric range.
+    pub left_only: bool,
+    /// Keep only commits from the right side of a symmetric range.
+    pub right_only: bool,
+    /// Keep only commits descended from an excluded bottom commit.
+    pub ancestry_path: bool,
+    /// Report excluded parents of listed commits.
+    pub boundary: bool,
+    /// Report excluded parents of selected commits before the listing.
+    pub objects_edge: bool,
+    pub filter: Option<ObjectFilter>,
+    pub missing: MissingAction,
+}
+
+/// Commit output order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Order {
+    /// Committer-date walk order.
+    #[default]
+    Default,
+    /// Children before parents; lines of history are not interleaved.
+    Topo,
+    /// Children before parents, otherwise by committer date.
+    Date,
+    /// Children before parents, otherwise by author date.
+    AuthorDate,
+}
+
+/// An object filter for `--objects` walks (`--filter=<spec>`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectFilter {
+    /// Omit every blob.
+    BlobNone,
+    /// Omit blobs of at least this many bytes.
+    BlobLimit(u64),
+    /// Omit trees and blobs at this depth from the root tree or deeper.
+    TreeDepth(u64),
+}
+
+impl ObjectFilter {
+    /// Parse `blob:none`, `blob:limit=<n>[kmg]` or `tree:<depth>`.
+    pub fn parse(spec: &str) -> Option<Self> {
+        if spec == "blob:none" {
+            return Some(Self::BlobNone);
+        }
+        if let Some(limit) = spec.strip_prefix("blob:limit=") {
+            let (digits, scale) = match limit.as_bytes().last()?.to_ascii_lowercase() {
+                b'k' => (&limit[..limit.len() - 1], 1024),
+                b'm' => (&limit[..limit.len() - 1], 1024 * 1024),
+                b'g' => (&limit[..limit.len() - 1], 1024 * 1024 * 1024),
+                _ => (limit, 1),
+            };
+            return digits
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(scale)
+                .map(Self::BlobLimit);
+        }
+        spec.strip_prefix("tree:")?
+            .parse::<u64>()
+            .ok()
+            .map(Self::TreeDepth)
+    }
+}
+
+/// What an object walk does when an object is absent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MissingAction {
+    #[default]
+    Error,
+    /// Skip absent objects silently.
+    AllowAny,
+    /// Skip absent objects and report them.
+    Print,
 }
 
 impl RevListOptions {
@@ -58,6 +133,12 @@ pub struct ListedObject {
 pub struct RevList {
     pub commits: Vec<ListedCommit>,
     pub objects: Vec<ListedObject>,
+    /// Excluded parents of listed commits (`--boundary`).
+    pub boundary: Vec<ObjectId>,
+    /// Excluded parents of selected commits (`--objects-edge`).
+    pub edges: Vec<ObjectId>,
+    /// Objects found absent under `MissingAction::Print`.
+    pub missing: Vec<ObjectId>,
 }
 
 #[derive(Clone, Copy)]
@@ -227,6 +308,8 @@ impl QueryWalk {
                 }
             }
             let equivalent = equivalent.contains(&id);
+            selected &= (!options.left_only || side == Side::Left)
+                && (!options.right_only || side == Side::Right);
             if selected && !(equivalent && options.cherry == PatchEquivalence::Omit) {
                 if skip > 0 {
                     skip -= 1;
@@ -254,17 +337,220 @@ impl QueryWalk {
         Ok(result)
     }
 
+    /// Apply output selection to an already ordered candidate list.
+    fn finish(
+        &mut self,
+        list: Vec<ListedCommit>,
+        options: &RevListOptions,
+        mut filter: Option<(&mut Filter, bool)>,
+        equivalent: &HashSet<ObjectId>,
+    ) -> Result<Vec<ListedCommit>, Error> {
+        let limit = options.max_count.unwrap_or(usize::MAX);
+        let mut result = Vec::new();
+        if limit == 0 {
+            return Ok(result);
+        }
+        let mut skip = options.skip;
+        for entry in list {
+            let (time, merge) = {
+                let node = self.node(entry.id)?;
+                (node.time, node.parents.len() > 1)
+            };
+            let mut selected = (!options.merges || merge)
+                && (!options.no_merges || !merge)
+                && (!options.left_only || entry.side == Side::Left)
+                && (!options.right_only || entry.side == Side::Right);
+            if selected && let Some((f, needs_commit)) = &mut filter {
+                selected = !f.too_old(time) && f.within_upper_bound(time);
+                if selected && *needs_commit {
+                    let (_, data) = self.objects.read(entry.id)?;
+                    selected = f.matches(&Commit::parse(&data, self.hash)?)?;
+                }
+            }
+            let equivalent = equivalent.contains(&entry.id);
+            if !selected || equivalent && options.cherry == PatchEquivalence::Omit {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            result.push(ListedCommit {
+                equivalent,
+                ..entry
+            });
+            if result.len() == limit {
+                break;
+            }
+        }
+        if options.reverse {
+            result.reverse();
+        }
+        Ok(result)
+    }
+
+    fn parents_of(&mut self, id: ObjectId, first_parent: bool) -> Result<Vec<ObjectId>, Error> {
+        let mut parents = self.node(id)?.parents.clone();
+        if first_parent {
+            parents.truncate(1);
+        }
+        Ok(parents)
+    }
+
+    /// Keep commits with a parent chain inside `list` that reaches a bottom.
+    fn ancestry_path(
+        &mut self,
+        list: Vec<ListedCommit>,
+        bottoms: &HashSet<ObjectId>,
+        first_parent: bool,
+    ) -> Result<Vec<ListedCommit>, Error> {
+        let members: HashSet<ObjectId> = list.iter().map(|entry| entry.id).collect();
+        let mut kept = HashMap::<ObjectId, bool>::new();
+        for entry in &list {
+            let mut stack = vec![(entry.id, false)];
+            while let Some((id, expanded)) = stack.pop() {
+                if kept.contains_key(&id) {
+                    continue;
+                }
+                let parents = self.parents_of(id, first_parent)?;
+                if expanded {
+                    let value = parents.iter().any(|parent| {
+                        bottoms.contains(parent) || kept.get(parent).copied().unwrap_or(false)
+                    });
+                    kept.insert(id, value);
+                } else {
+                    stack.push((id, true));
+                    stack.extend(
+                        parents
+                            .into_iter()
+                            .filter(|parent| members.contains(parent) && !kept.contains_key(parent))
+                            .map(|parent| (parent, false)),
+                    );
+                }
+            }
+        }
+        Ok(list
+            .into_iter()
+            .filter(|entry| kept.get(&entry.id).copied().unwrap_or(false))
+            .collect())
+    }
+
+    fn author_time(&mut self, id: ObjectId) -> Result<i64, Error> {
+        let (_, data) = self.objects.read(id)?;
+        Ok(Commit::parse(&data, self.hash)?.author.seconds)
+    }
+
+    /// Reorder a candidate list so no parent precedes a child. Edges count
+    /// only between listed commits. Topological order follows one line of
+    /// history at a time; date orders pick the newest available commit.
+    fn sort_order(
+        &mut self,
+        list: Vec<ListedCommit>,
+        order: Order,
+        first_parent: bool,
+    ) -> Result<Vec<ListedCommit>, Error> {
+        let position: HashMap<ObjectId, usize> = list
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.id, index))
+            .collect();
+        let mut parents = Vec::with_capacity(list.len());
+        let mut indegree = vec![0usize; list.len()];
+        for entry in &list {
+            let local: Vec<usize> = self
+                .parents_of(entry.id, first_parent)?
+                .iter()
+                .filter_map(|parent| position.get(parent).copied())
+                .collect();
+            for &parent in &local {
+                indegree[parent] += 1;
+            }
+            parents.push(local);
+        }
+        let mut output = Vec::with_capacity(list.len());
+        match order {
+            Order::Default | Order::Topo => {
+                let mut stack: Vec<usize> = (0..list.len()).filter(|&i| indegree[i] == 0).collect();
+                stack.reverse();
+                while let Some(index) = stack.pop() {
+                    output.push(index);
+                    for &parent in &parents[index] {
+                        indegree[parent] -= 1;
+                        if indegree[parent] == 0 {
+                            stack.push(parent);
+                        }
+                    }
+                }
+            }
+            Order::Date | Order::AuthorDate => {
+                let mut times = Vec::with_capacity(list.len());
+                for entry in &list {
+                    times.push(if order == Order::Date {
+                        self.node(entry.id)?.time
+                    } else {
+                        self.author_time(entry.id)?
+                    });
+                }
+                let mut serial = 0usize;
+                let mut queue = BinaryHeap::new();
+                for index in (0..list.len()).filter(|&i| indegree[i] == 0) {
+                    queue.push((times[index], Reverse(serial), index));
+                    serial += 1;
+                }
+                while let Some((_, _, index)) = queue.pop() {
+                    output.push(index);
+                    for &parent in &parents[index] {
+                        indegree[parent] -= 1;
+                        if indegree[parent] == 0 {
+                            queue.push((times[parent], Reverse(serial), parent));
+                            serial += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if output.len() != list.len() {
+            return Err(Error::GraphCycle);
+        }
+        let mut slots: Vec<Option<ListedCommit>> = list.into_iter().map(Some).collect();
+        Ok(output
+            .into_iter()
+            .filter_map(|index| slots[index].take())
+            .collect())
+    }
+
+    /// Whether an object is present without consulting a promisor remote.
+    fn present(&mut self, id: ObjectId) -> Result<bool, Error> {
+        self.objects.contains_local(id)
+    }
+
     fn list_objects(
         &mut self,
-        pending: Vec<ListedObject>,
+        pending: Vec<(ListedObject, bool)>,
         seen: &mut HashSet<ObjectId>,
+        filter: Option<ObjectFilter>,
+        missing: MissingAction,
+        absent: &mut Vec<ObjectId>,
     ) -> Result<Vec<ListedObject>, Error> {
         let mut result = Vec::new();
-        let mut stack = pending;
-        stack.reverse();
-        while let Some(mut item) = stack.pop() {
-            if !seen.insert(item.id) {
-                continue;
+        let mut depths = HashMap::<ObjectId, u64>::new();
+        let mut stack: Vec<(ListedObject, u64, bool)> = pending
+            .into_iter()
+            .rev()
+            .map(|(item, explicit)| (item, 0, explicit))
+            .collect();
+        let max_depth = match filter {
+            Some(ObjectFilter::TreeDepth(depth)) => Some(depth),
+            _ => None,
+        };
+        while let Some((mut item, depth, explicit)) = stack.pop() {
+            let revisit = seen.contains(&item.id);
+            if revisit {
+                // Only a tree reached nearer the root is expanded again.
+                match (max_depth, depths.get(&item.id)) {
+                    (Some(_), Some(&old)) if depth < old => {}
+                    _ => continue,
+                }
             }
             if seen.len() > self.limits.max_parent_links {
                 return Err(Error::GraphLimit {
@@ -272,7 +558,14 @@ impl QueryWalk {
                     limit: self.limits.max_parent_links,
                 });
             }
+            if missing != MissingAction::Error && !self.present(item.id)? {
+                if seen.insert(item.id) && missing == MissingAction::Print {
+                    absent.push(item.id);
+                }
+                continue;
+            }
             let (kind, data) = self.objects.read(item.id)?;
+            let mut omit = false;
             match kind {
                 ObjectKind::Commit => {
                     return Err(store_corrupt("unexpected commit in object traversal"));
@@ -285,17 +578,38 @@ impl QueryWalk {
                         .find_map(|line| line.strip_prefix(b"tag "))
                         .ok_or_else(|| store_corrupt("Missing tag name"))?
                         .to_vec();
-                    let (target, _) = self.objects.read(id)?;
-                    if target != ObjectKind::Commit {
-                        stack.push(ListedObject {
-                            id,
-                            name: Vec::new(),
-                        });
+                    let target = if missing != MissingAction::Error && !self.present(id)? {
+                        None
+                    } else {
+                        Some(self.objects.read(id)?.0)
+                    };
+                    if target != Some(ObjectKind::Commit) {
+                        stack.push((
+                            ListedObject {
+                                id,
+                                name: Vec::new(),
+                            },
+                            depth,
+                            explicit,
+                        ));
                     }
                 }
                 ObjectKind::Tree => {
+                    if let Some(limit) = max_depth {
+                        if depth >= limit && !explicit {
+                            continue;
+                        }
+                        depths.insert(item.id, depth);
+                    }
                     for entry in decode_tree(&data, self.hash)?.into_iter().rev() {
                         if entry.mode == TreeMode::Gitlink {
+                            continue;
+                        }
+                        let child_depth = depth + 1;
+                        if max_depth.is_some_and(|limit| child_depth >= limit)
+                            || filter == Some(ObjectFilter::BlobNone)
+                                && entry.mode != TreeMode::Tree
+                        {
                             continue;
                         }
                         let mut name = item.name.clone();
@@ -303,15 +617,29 @@ impl QueryWalk {
                             name.push(b'/');
                         }
                         name.extend_from_slice(entry.name);
-                        stack.push(ListedObject {
-                            id: entry.oid.into(),
-                            name,
-                        });
+                        stack.push((
+                            ListedObject {
+                                id: entry.oid.into(),
+                                name,
+                            },
+                            child_depth,
+                            false,
+                        ));
                     }
                 }
-                ObjectKind::Blob => {}
+                ObjectKind::Blob => {
+                    omit = !explicit
+                        && match filter {
+                            Some(ObjectFilter::BlobNone) => true,
+                            Some(ObjectFilter::BlobLimit(limit)) => data.len() as u64 >= limit,
+                            Some(ObjectFilter::TreeDepth(limit)) => depth >= limit,
+                            None => false,
+                        };
+                }
             }
-            result.push(item);
+            if !omit && seen.insert(item.id) {
+                result.push(item);
+            }
         }
         Ok(result)
     }
@@ -400,6 +728,13 @@ impl Repository {
             || options.skip != 0
             || options.max_count.is_some()
             || options.cherry != PatchEquivalence::Ignore
+            || options.left_only
+            || options.right_only
+            || options.ancestry_path
+            || options.boundary
+            || options.objects_edge
+            || options.filter.is_some()
+            || options.missing != MissingAction::Error
         {
             return Ok(None);
         }
@@ -448,6 +783,16 @@ impl Repository {
         );
         let database = self.inner.object_database()?;
         Ok(bitmaps.query(&database, self.object_hash(), &positive, &negative, query)?)
+    }
+
+    /// Sum the storage bytes of the given objects (`--disk-usage`).
+    pub fn disk_usage(&self, ids: impl IntoIterator<Item = ObjectId>) -> Result<u64, Error> {
+        let mut objects = InspectionObjects::new(self, &self.common_anchor()?)?;
+        let mut total = 0u64;
+        for id in ids {
+            total = total.saturating_add(objects.disk_size(id)?.unwrap_or_default());
+        }
+        Ok(total)
     }
 
     pub fn rev_list(
@@ -572,6 +917,7 @@ impl Repository {
                 exclusions.extend(left.intersection(&right).copied());
             }
         }
+        let bottoms: HashSet<ObjectId> = exclusions.iter().copied().collect();
         let excluded = walk.reachable(exclusions)?;
         let equivalent = if options.cherry != PatchEquivalence::Ignore
             && tips.iter().any(|tip| tip.side == Side::Left)
@@ -587,27 +933,109 @@ impl Repository {
         } else {
             HashSet::new()
         };
-        let commits = walk.select(&tips, &excluded, options, filter, &equivalent)?;
-        let objects = if options.objects {
-            let mut seen = excluded.clone();
-            for id in excluded {
-                negative_objects.push(ListedObject {
-                    id: walk.node(id)?.tree,
-                    name: Vec::new(),
-                });
+        let walk_only = RevListOptions {
+            first_parent: options.first_parent,
+            ..RevListOptions::default()
+        };
+        let reordered = options.order != Order::Default || options.ancestry_path;
+        let candidates = if reordered || options.objects {
+            let mut candidates =
+                walk.select(&tips, &excluded, &walk_only, None, &HashSet::new())?;
+            if options.ancestry_path {
+                candidates = walk.ancestry_path(candidates, &bottoms, options.first_parent)?;
             }
-            walk.list_objects(negative_objects, &mut seen)?;
-            for entry in &commits {
-                objects.push(ListedObject {
-                    id: walk.node(entry.id)?.tree,
-                    name: Vec::new(),
-                });
-            }
-            walk.list_objects(objects, &mut seen)?
+            candidates
         } else {
             Vec::new()
         };
-        Ok(RevList { commits, objects })
+        // Edges are the excluded parents of selected commits. Their trees,
+        // not those of every excluded ancestor, bound an object walk.
+        let mut edges = Vec::new();
+        if options.objects {
+            let mut shown = HashSet::new();
+            for entry in &candidates {
+                for parent in walk.parents_of(entry.id, false)? {
+                    if excluded.contains(&parent) && shown.insert(parent) {
+                        edges.push(parent);
+                    }
+                }
+            }
+        }
+        let commits = if reordered {
+            let ordered = if options.order == Order::Default {
+                candidates
+            } else {
+                walk.sort_order(candidates, options.order, options.first_parent)?
+            };
+            walk.finish(ordered, options, filter, &equivalent)?
+        } else {
+            walk.select(&tips, &excluded, options, filter, &equivalent)?
+        };
+        let mut boundary = Vec::new();
+        if options.boundary {
+            let mut shown = HashSet::new();
+            let forward: Box<dyn Iterator<Item = &ListedCommit>> = if options.reverse {
+                Box::new(commits.iter().rev())
+            } else {
+                Box::new(commits.iter())
+            };
+            for entry in forward {
+                for parent in walk.parents_of(entry.id, options.first_parent)? {
+                    if excluded.contains(&parent) && shown.insert(parent) {
+                        boundary.push(parent);
+                    }
+                }
+            }
+            boundary.reverse();
+        }
+        let mut missing = Vec::new();
+        let objects = if options.objects {
+            let mut seen = excluded.clone();
+            let mut negative: Vec<_> = negative_objects
+                .into_iter()
+                .map(|object| (object, true))
+                .collect();
+            for &id in &edges {
+                negative.push((
+                    ListedObject {
+                        id: walk.node(id)?.tree,
+                        name: Vec::new(),
+                    },
+                    false,
+                ));
+            }
+            let mut ignored = Vec::new();
+            walk.list_objects(negative, &mut seen, None, options.missing, &mut ignored)?;
+            let mut positive: Vec<_> = objects.into_iter().map(|object| (object, true)).collect();
+            for entry in &commits {
+                positive.push((
+                    ListedObject {
+                        id: walk.node(entry.id)?.tree,
+                        name: Vec::new(),
+                    },
+                    false,
+                ));
+            }
+            walk.list_objects(
+                positive,
+                &mut seen,
+                options.filter,
+                options.missing,
+                &mut missing,
+            )?
+        } else {
+            Vec::new()
+        };
+        if !options.objects_edge {
+            edges.clear();
+        }
+        Ok(RevList {
+            commits,
+            objects,
+            boundary,
+            edges,
+            missing,
+        })
     }
 }
 

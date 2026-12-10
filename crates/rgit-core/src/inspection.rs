@@ -736,6 +736,19 @@ impl InspectionObjects {
         Err(Error::PeelLimit)
     }
 
+    /// Whether the object is stored locally, without a promisor fetch.
+    pub(crate) fn contains_local(&mut self, id: ObjectId) -> Result<bool, Error> {
+        if id.is_empty_tree() {
+            return Ok(true);
+        }
+        Ok(self.packed.contains_local(id.oid())?)
+    }
+
+    /// Storage bytes of the object named `id` (no replacement), or `None`.
+    pub(crate) fn disk_size(&mut self, id: ObjectId) -> Result<Option<u64>, Error> {
+        Ok(self.packed.disk_size(id.oid())?)
+    }
+
     pub(crate) fn read(&mut self, id: ObjectId) -> Result<(ObjectKind, Vec<u8>), Error> {
         if id.is_empty_tree() {
             return Ok((ObjectKind::Tree, Vec::new()));

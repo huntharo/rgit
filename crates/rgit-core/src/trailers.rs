@@ -331,6 +331,131 @@ pub fn message_trailers<'a>(message: &'a [u8], config: &Config) -> Vec<Trailer<'
         .collect()
 }
 
+/// Presentation options for a message's trailer block, as used by
+/// `%(trailers[:...])` in reference and pretty formats.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Display {
+    pub only: bool,
+    pub unfold: bool,
+    /// Keys to keep, compared case-insensitively. Implies `only`.
+    pub keys: Vec<Vec<u8>>,
+    pub key_only: bool,
+    pub value_only: bool,
+    /// Placed between entries instead of after each one.
+    pub separator: Option<Vec<u8>>,
+    pub key_value_separator: Option<Vec<u8>>,
+}
+
+impl Display {
+    fn raw(&self) -> bool {
+        !self.only
+            && !self.unfold
+            && self.keys.is_empty()
+            && !self.key_only
+            && !self.value_only
+            && self.separator.is_none()
+            && self.key_value_separator.is_none()
+    }
+}
+
+enum DisplayItem<'a> {
+    Trailer { key: &'a [u8], value: Vec<u8> },
+    Text(&'a [u8]),
+}
+
+/// Render the trailer block of `message` (a commit or tag message body,
+/// headers excluded). Text lines inside the block are kept unless `only`.
+pub fn display(message: &[u8], config: &Config, options: &Display) -> Vec<u8> {
+    let block = Block::find(message, config, false);
+    if block.lines.is_empty() {
+        return Vec::new();
+    }
+    let start = block.prefix.len();
+    let end = message.len() - block.suffix.len();
+    let text = &message[start..end];
+    if options.raw() {
+        let mut out = text.to_vec();
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        return out;
+    }
+    let mut items = Vec::new();
+    for raw in text.split_inclusive(|&byte| byte == b'\n') {
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
+        if let Some(pos) = line.iter().position(|b| config.separators.contains(b))
+            && parse_line(line, &config.separators).is_some()
+        {
+            items.push(DisplayItem::Trailer {
+                key: line[..pos].trim_ascii(),
+                value: line[pos + 1..].trim_ascii_start().to_vec(),
+            });
+        } else if line.first().is_some_and(u8::is_ascii_whitespace)
+            && let Some(DisplayItem::Trailer { value, .. }) = items.last_mut()
+        {
+            if options.unfold {
+                while value.last().is_some_and(|b| *b == b'\n') {
+                    value.pop();
+                }
+                value.push(b' ');
+                value.extend_from_slice(line.trim_ascii_start());
+            } else {
+                value.push(b'\n');
+                value.extend_from_slice(line);
+            }
+        } else {
+            items.push(DisplayItem::Text(line));
+        }
+    }
+    let only = options.only || !options.keys.is_empty();
+    let mut out = Vec::new();
+    let mut first = true;
+    for item in items {
+        let piece = match item {
+            DisplayItem::Trailer { key, value } => {
+                if !options.keys.is_empty()
+                    && !options.keys.iter().any(|wanted| {
+                        wanted
+                            .strip_suffix(b":")
+                            .unwrap_or(wanted)
+                            .eq_ignore_ascii_case(key)
+                    })
+                {
+                    continue;
+                }
+                let mut piece = Vec::new();
+                if !options.value_only {
+                    piece.extend_from_slice(key);
+                }
+                if !options.key_only && !options.value_only {
+                    piece
+                        .extend_from_slice(options.key_value_separator.as_deref().unwrap_or(b": "));
+                }
+                if !options.key_only {
+                    piece.extend_from_slice(&value);
+                }
+                piece
+            }
+            DisplayItem::Text(_) if only => continue,
+            DisplayItem::Text(line) => line.to_vec(),
+        };
+        match &options.separator {
+            Some(separator) => {
+                if !first {
+                    out.extend_from_slice(separator);
+                }
+                out.extend_from_slice(&piece);
+            }
+            None => {
+                out.extend_from_slice(&piece);
+                out.push(b'\n');
+            }
+        }
+        first = false;
+    }
+    out
+}
+
 pub fn interpret(input: &[u8], options: &Options, config: &Config) -> Result<Vec<u8>, Error> {
     let Block {
         prefix,

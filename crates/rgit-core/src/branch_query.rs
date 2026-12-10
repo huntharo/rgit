@@ -167,7 +167,28 @@ impl Repository {
         Ok(result)
     }
 
-    fn detached_branch_label(&self, actual: ObjectId) -> Result<Vec<u8>, Error> {
+    /// Whether `name` is a ref name as typed: one of the usual expansions
+    /// names an existing ref.
+    fn names_ref(&self, name: &[u8]) -> Result<bool, Error> {
+        for (prefix, suffix) in [
+            (b"refs/".as_slice(), b"".as_slice()),
+            (b"refs/tags/", b""),
+            (b"refs/heads/", b""),
+            (b"refs/remotes/", b""),
+            (b"refs/remotes/", b"/HEAD"),
+        ] {
+            let full = [prefix, name, suffix].concat();
+            if rgit_kernel::refname::validate_refname(&full).is_ok()
+                && rgit_kernel::path::validate_path(&full).is_ok()
+                && self.inner.exact_ref_id(&full)?.is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn detached_branch_label(&self, actual: ObjectId) -> Result<Vec<u8>, Error> {
         let log = self
             .inner
             .read_reflog(b"HEAD", usize::MAX)?
@@ -186,7 +207,8 @@ impl Repository {
                 && self.inner.exact_ref_id(&local)? == Some(entry.new.oid())
             {
                 local
-            } else if dest.iter().all(u8::is_ascii_hexdigit) {
+            } else if dest.iter().all(u8::is_ascii_hexdigit) || !self.names_ref(dest)? {
+                // Revision expressions such as `main~1` name no ref.
                 self.abbreviate(entry.new)?.into_bytes()
             } else {
                 dest.to_vec()
@@ -207,7 +229,7 @@ impl Repository {
     }
 }
 
-fn containing_commits(
+pub(crate) fn containing_commits(
     graph: &QueryWalk,
     reached: HashSet<ObjectId>,
     target: ObjectId,
@@ -306,7 +328,7 @@ fn refspec_capture<'a>(pattern: &[u8], name: &'a [u8]) -> Option<&'a [u8]> {
     }
 }
 
-fn map_refspec(source: &[u8], dest: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn map_refspec(source: &[u8], dest: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     let captured = refspec_capture(source, name)?;
     if dest.is_empty() {
         None
