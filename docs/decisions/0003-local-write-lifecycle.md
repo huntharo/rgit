@@ -168,8 +168,8 @@ clearing only locks owned by the interrupted process.
 
 Filtered fetch verifies every advertised tip, checks each present object's
 link types, and permits absent reachable objects according to the negotiated
-filter. Lazy fetch verifies every explicitly requested object ID. A partial
-transfer publishes its promisor config under a compare-and-swap lock before
+filter. Lazy fetch verifies every explicitly requested object ID before
+materializing verified loose objects. A partial transfer publishes its promisor config under a compare-and-swap lock before
 installing the first partial pack. Under the pack index lock, a synced marker
 is published by no-replace rename before the pack is linked and its index is
 renamed. A crash can leave an orphan marker or a marked, unindexed pack. An

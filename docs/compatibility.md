@@ -705,7 +705,9 @@ repository format version 1, `extensions.partialClone`, and the remote's
 
 Reads can retrieve missing full object IDs from a configured promisor over
 the same local, HTTP(S), or SSH transport policy as fetch. A tree request can
-materialize its tree closure while leaving blobs promised. Checkout and history
+materialize its tree closure while leaving blobs promised. Lazy reads verify
+the response in quarantine and materialize verified loose objects without
+growing the pack catalog. Checkout and history
 diffs batch missing blobs when their IDs are known in advance.
 `cat-file --batch` groups full IDs already read from stdin and still flushes
 each response. Setting

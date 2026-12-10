@@ -23,6 +23,7 @@ use crate::{
         },
     },
     transport::{
+        Cancellation,
         promisor::Filter,
         quarantine::{Quarantine, links},
     },
@@ -122,7 +123,12 @@ impl Repository {
         let hash = self.object_hash();
         exclusions.sort_unstable();
         exclusions.dedup();
-        let excluded = closure(hash, &mut reader, exclusions.clone(), None)?;
+        let excluded = closure(
+            hash,
+            &mut reader,
+            exclusions.clone(),
+            &mut WalkChecks::default(),
+        )?;
         heads.retain(|_, id| !excluded.contains_key(id));
         if heads.is_empty() {
             return Err(store_corrupt("Cannot create an empty bundle"));
@@ -137,7 +143,7 @@ impl Repository {
             &mut done,
             |id, object| pack.add(id, object),
             &excluded,
-            None,
+            &mut WalkChecks::default(),
         )?;
         // A pack can reuse trees/blobs from any explicitly excluded commit.
         // Advertise those commits even if they are outside the positive DAG.
@@ -169,19 +175,20 @@ impl Repository {
                 "filtered bundle verification requires a partial transfer",
             ));
         }
-        self.decode_bundle(&header, file)?;
+        self.decode_bundle(&header, file, None)?;
         Ok(header)
     }
 
     /// Validate and publish objects through pack quarantine, without updating refs.
     pub fn unbundle(&self, file: File) -> Result<BundleHeader, Error> {
-        self.unbundle_transport(file, None, || Ok(()))
+        self.unbundle_transport(file, None, None, || Ok(()))
     }
 
     pub(crate) fn unbundle_transport(
         &self,
         mut file: File,
         filter: Option<Filter>,
+        cancellation: Option<&Cancellation>,
         configure: impl FnOnce() -> Result<(), Error>,
     ) -> Result<BundleHeader, Error> {
         let common = self.common_anchor()?;
@@ -194,7 +201,7 @@ impl Repository {
                 "bundle filter differs from the requested transfer",
             ));
         }
-        let (indexed, input) = self.decode_bundle(&header, file)?;
+        let (indexed, input) = self.decode_bundle(&header, file, cancellation)?;
         let thin = indexed.records.iter().any(|record| {
             record
                 .delta
@@ -204,6 +211,7 @@ impl Repository {
             drop(input);
             let mut full = Pack::new();
             for (id, object) in indexed.objects {
+                check_cancel(cancellation)?;
                 full.0.add(id, object)?;
             }
             full.finish(header.hash)?
@@ -217,6 +225,7 @@ impl Repository {
         drop(destination);
         staging.stage_index(&index).map_err(boxed)?;
         failpoint("bundle.before-pack-install")?;
+        check_cancel(cancellation)?;
         if header.filter.is_some() {
             configure()?;
         }
@@ -230,6 +239,7 @@ impl Repository {
         &self,
         header: &BundleHeader,
         mut file: File,
+        cancellation: Option<&Cancellation>,
     ) -> Result<(IndexedPack, Vec<u8>), Error> {
         let hash = self.object_hash();
         if header.hash != hash {
@@ -247,15 +257,29 @@ impl Repository {
         }
         let db = self.inner.local_object_database()?;
         let mut reader = ReadSession::new(&db);
+        let mut checks = WalkChecks {
+            filter: header.filter,
+            cancellation,
+            ..WalkChecks::default()
+        };
         let prerequisites = closure(
             hash,
             &mut reader,
             header.prerequisites.iter().map(|id| id.oid()).collect(),
-            header.filter,
+            &mut checks,
         )?;
         // Bound and snapshot the bundle payload before validating its links.
         let mut input = Vec::new();
-        file.take(MAX_PACK + 1).read_to_end(&mut input)?;
+        let mut file = file.take(MAX_PACK + 1);
+        let mut chunk = vec![0; 64 * 1024];
+        loop {
+            check_cancel(cancellation)?;
+            let count = file.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            input.extend_from_slice(&chunk[..count]);
+        }
         let len = input.len() as u64;
         if len > MAX_PACK {
             return Err(store_corrupt("Bundle pack size exceeds limit"));
@@ -264,7 +288,12 @@ impl Repository {
             Cursor::new(input.as_slice()),
             len,
             hash,
-            || Ok(()),
+            || {
+                if cancellation.is_some_and(Cancellation::is_cancelled) {
+                    return Err(std::io::Error::other("Git transport cancelled"));
+                }
+                Ok(())
+            },
             |id| prerequisites.get(&id).map(|_| reader.read(id)).transpose(),
         )?;
         let kind = |id: Oid| {
@@ -274,21 +303,30 @@ impl Repository {
                 .map(|object| object.kind)
                 .or_else(|| prerequisites.get(&id).copied())
         };
+        for (&id, &expected) in &checks.omitted {
+            check_cancel(cancellation)?;
+            if kind(id).is_some_and(|actual| actual != expected) {
+                return Err(store_corrupt("Bundle object link type mismatch"));
+            }
+        }
         let mut edge_count = 0usize;
         for object in indexed.objects.values() {
+            check_cancel(cancellation)?;
             let edges = links(hash, object).map_err(boxed)?;
             edge_count = edge_count.saturating_add(edges.len());
-            if edge_count > MAX_LINKS
-                || edges.iter().any(|&(target, expected)| match kind(target) {
-                    Some(kind) => kind != expected,
-                    None => !header
-                        .filter
-                        .is_some_and(|filter| filter.may_omit(expected)),
-                })
-            {
-                return Err(store_corrupt(
-                    "Bundle references missing or mistyped objects",
-                ));
+            if edge_count > MAX_LINKS {
+                return Err(store_corrupt("Bundle exceeds link limit"));
+            }
+            for (target, expected) in edges {
+                match kind(target) {
+                    Some(actual) if actual == expected => {}
+                    None if checks.may_omit(expected) => checks.omit(target, expected)?,
+                    _ => {
+                        return Err(store_corrupt(
+                            "Bundle references missing or mistyped objects",
+                        ));
+                    }
+                }
             }
         }
         for head in &header.heads {
@@ -400,11 +438,44 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<(), Error>
     Ok(())
 }
 
+fn check_cancel(cancellation: Option<&Cancellation>) -> Result<(), Error> {
+    if cancellation.is_some_and(Cancellation::is_cancelled) {
+        return Err(boxed(crate::transport::Error::Cancelled));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct WalkChecks<'a> {
+    filter: Option<Filter>,
+    cancellation: Option<&'a Cancellation>,
+    omitted: BTreeMap<Oid, ObjectKind>,
+}
+
+impl WalkChecks<'_> {
+    fn may_omit(&self, kind: ObjectKind) -> bool {
+        self.filter.is_some_and(|filter| filter.may_omit(kind))
+    }
+
+    fn omit(&mut self, id: Oid, kind: ObjectKind) -> Result<(), Error> {
+        if self
+            .omitted
+            .insert(id, kind)
+            .is_some_and(|earlier| earlier != kind)
+        {
+            return Err(store_corrupt(
+                "Conflicting types for an omitted bundle object",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn closure(
     hash: HashKind,
     reader: &mut ReadSession<impl std::borrow::Borrow<crate::store::odb::ObjectDatabase>>,
     roots: Vec<Oid>,
-    filter: Option<Filter>,
+    checks: &mut WalkChecks<'_>,
 ) -> Result<BTreeMap<Oid, ObjectKind>, Error> {
     let pending = roots
         .into_iter()
@@ -418,7 +489,7 @@ fn closure(
         &mut closure,
         |_, _| Ok(()),
         &BTreeMap::new(),
-        filter,
+        checks,
     )?;
     Ok(closure)
 }
@@ -430,26 +501,26 @@ fn walk(
     seen: &mut BTreeMap<Oid, ObjectKind>,
     mut visit: impl FnMut(Oid, &Object) -> Result<(), Error>,
     exclude: &BTreeMap<Oid, ObjectKind>,
-    filter: Option<Filter>,
+    checks: &mut WalkChecks<'_>,
 ) -> Result<(), Error> {
     let mut count = 0usize;
     let mut bytes = 0u64;
     while let Some((id, expected)) = pending.pop() {
+        check_cancel(checks.cancellation)?;
         if let Some(&kind) = exclude.get(&id).or_else(|| seen.get(&id)) {
             if expected.is_some_and(|expected| expected != kind) {
                 return Err(store_corrupt("Bundle object link type mismatch"));
             }
             continue;
         }
-        let object = match reader.read(id) {
-            Err(crate::store::Error::MissingObject(missing))
-                if missing == id
-                    && expected
-                        .is_some_and(|kind| filter.is_some_and(|filter| filter.may_omit(kind))) =>
+        let object = match (reader.read(id), expected) {
+            (Err(crate::store::Error::MissingObject(missing)), Some(kind))
+                if missing == id && checks.may_omit(kind) =>
             {
+                checks.omit(id, kind)?;
                 continue;
             }
-            result => result?,
+            (result, _) => result?,
         };
         if expected.is_some_and(|expected| expected != object.kind) {
             return Err(store_corrupt("Bundle object link type mismatch"));
@@ -503,6 +574,81 @@ fn boxed(error: crate::transport::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incompatible_omitted_links_are_rejected_before_bundle_installation() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+        let absent = [17; 20];
+        let bytes = [
+            b"40000 dir\0".as_slice(),
+            &absent,
+            b"100644 leaf\0",
+            &absent,
+        ]
+        .concat();
+        let hash = HashKind::Sha1;
+        let tree = crate::write::hash_object(hash, crate::ObjectKind::Tree, &bytes)?.oid();
+        let mut pack = Pack::new();
+        pack.0.add(
+            tree,
+            Object {
+                kind: ObjectKind::Tree,
+                data: bytes,
+            },
+        )?;
+        let (pack, _, _) = pack.finish(hash)?;
+        let mut file = tempfile::tempfile()?;
+        write!(
+            file,
+            "# v3 git bundle\n@filter=tree:0\n{} refs/tags/tree\n\n",
+            ObjectId::from(tree)
+        )?;
+        file.write_all(&pack)?;
+        file.rewind()?;
+        let result = repo.unbundle_transport(file, Some(Filter::TreeZero), None, || {
+            panic!("the bundle passed verification with conflicting link types");
+        });
+        assert!(result.is_err_and(|error| error.to_string().contains("Conflicting types")));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_bundle_leaves_the_pack_directory_empty() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+        let hash = HashKind::Sha1;
+        let blob = crate::write::hash_object(hash, crate::ObjectKind::Blob, b"test")?.oid();
+        let mut pack = Pack::new();
+        pack.0.add(
+            blob,
+            Object {
+                kind: ObjectKind::Blob,
+                data: b"test".to_vec(),
+            },
+        )?;
+        let (pack, _, _) = pack.finish(hash)?;
+        let mut file = tempfile::tempfile()?;
+        write!(
+            file,
+            "# v3 git bundle\n@filter=blob:none\n{} refs/tags/blob\n\n",
+            ObjectId::from(blob)
+        )?;
+        file.write_all(&pack)?;
+        file.rewind()?;
+        let cancellation = Cancellation::default();
+        cancellation.cancel();
+        let result =
+            repo.unbundle_transport(file, Some(Filter::BlobNone), Some(&cancellation), || {
+                panic!("a cancelled bundle reached publication");
+            });
+        assert!(result.is_err_and(|error| error.to_string().contains("cancelled")));
+        assert_eq!(
+            std::fs::read_dir(repo.git_dir().join("objects/pack"))?.count(),
+            0
+        );
+        Ok(())
+    }
 
     #[test]
     fn bundle_pack_indexing_scales_in_record_passes_and_source_bytes() -> Result<(), Error> {

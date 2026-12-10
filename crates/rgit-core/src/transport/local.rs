@@ -117,6 +117,7 @@ impl<'a> Peer<'a> {
                         ofs_delta: true,
                         filter: plan.filter,
                         haves: plan.haves,
+                        promisor_options: None,
                     },
                     cancel,
                 )?;

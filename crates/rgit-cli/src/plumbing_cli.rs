@@ -286,11 +286,12 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
             if count == 0 && pending.is_empty() {
                 break;
             }
+            let start = pending.len();
             pending.extend_from_slice(&chunk[..count]);
             let last = if count == 0 {
                 pending.len()
-            } else if let Some(last) = pending.iter().rposition(|&byte| byte == b'\n') {
-                last
+            } else if let Some(last) = chunk[..count].iter().rposition(|&byte| byte == b'\n') {
+                start + last
             } else {
                 continue;
             };

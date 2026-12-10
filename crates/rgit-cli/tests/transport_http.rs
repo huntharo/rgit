@@ -1792,3 +1792,46 @@ fn filtered_bundle_seeding_keeps_omitted_objects_promised() -> Result {
     server.finish();
     Ok(())
 }
+
+#[test]
+fn bundle_seeded_fetch_follows_origin_annotated_tags() -> Result {
+    let fixture = fixture("sha1")?;
+    let root = fixture.path();
+    git(root, &["bundle", "create", "source.bundle", "main", "v1"])?;
+    git(
+        root,
+        &["commit", "--allow-empty", "-m", "advance beyond seed"],
+    )?;
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    let server = Server::with_tls(root, Some(loopback_tls()?))?;
+    *server.bundles.lock().unwrap() = Some(BundleFixture {
+        url: server.url.replace("/server.git", "/source.bundle"),
+        contents: fs::read(root.join("source.bundle"))?,
+        requests: Vec::new(),
+        fetches: Vec::new(),
+        pack_bytes: Vec::new(),
+        ignore_ranges: false,
+        rotate: false,
+    });
+    for (name, seeded) in [("plain", false), ("seeded", true)] {
+        let local = root.join(name);
+        git(root, &["init", name])?;
+        git(&local, &["remote", "add", "origin", &server.url])?;
+        let repo = transport::TransportRepository::discover(&local)?;
+        transport::fetch(
+            &repo,
+            b"origin",
+            &Options {
+                https_roots: vec![TEST_CA.to_vec()],
+                bundle_uri: Some(seeded),
+                ..Options::default()
+            },
+        )?;
+    }
+    let args = ["show-ref", "refs/tags/v1"];
+    let expected = git(root, &args)?.stdout;
+    assert_eq!(git(&root.join("plain"), &args)?.stdout, expected);
+    assert_eq!(git(&root.join("seeded"), &args)?.stdout, expected);
+    server.finish();
+    Ok(())
+}
