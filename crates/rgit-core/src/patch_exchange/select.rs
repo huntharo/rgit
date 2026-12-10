@@ -32,7 +32,7 @@ pub(crate) fn select(
                     .map(Change::Hunk),
             );
         }
-        let mut accepted = vec![false; changes.len()];
+        let mut decisions = vec![None; changes.len()];
         let mut current = 0;
         let mut quit = false;
         let mut command = Vec::new();
@@ -56,21 +56,39 @@ pub(crate) fn select(
                 ));
             }
             match command.trim_ascii() {
-                b"y" | b"n" => {
-                    accepted[current] = command.trim_ascii() == b"y";
-                    current += 1;
+                answer @ (b"y" | b"n" | b"a" | b"d") => {
+                    let apply = matches!(answer, b"y" | b"a");
+                    if matches!(answer, b"a" | b"d") {
+                        for decision in &mut decisions[current..] {
+                            decision.get_or_insert(apply);
+                        }
+                    } else {
+                        decisions[current] = Some(apply);
+                    }
+                    current = (current + 1..changes.len())
+                        .chain(0..current)
+                        .find(|&index| decisions[index].is_none())
+                        .unwrap_or(changes.len());
                 }
                 b"q" => {
                     quit = true;
                     break;
                 }
-                b"a" | b"d" => {
-                    accepted[current..].fill(command.trim_ascii() == b"a");
-                    break;
+                b"j" | b"k" => {
+                    let next = if command.trim_ascii() == b"j" {
+                        decisions[current + 1..]
+                            .iter()
+                            .position(Option::is_none)
+                            .map(|offset| current + 1 + offset)
+                    } else {
+                        decisions[..current].iter().rposition(Option::is_none)
+                    };
+                    if let Some(next) = next {
+                        current = next;
+                    } else {
+                        writeln!(out, "No undecided change in that direction.")?;
+                    }
                 }
-                b"j" if current + 1 < changes.len() => current += 1,
-                b"k" if current > 0 => current -= 1,
-                b"j" | b"k" => writeln!(out, "No change in that direction.")?,
                 b"s" => {
                     let parts = match &changes[current] {
                         Change::Hunk(hunk) => split(hunk),
@@ -79,23 +97,23 @@ pub(crate) fn select(
                     if parts.is_empty() {
                         writeln!(out, "This change cannot be split.")?;
                     } else {
-                        accepted.splice(
+                        decisions.splice(
                             current..=current,
-                            std::iter::repeat_n(accepted[current], parts.len()),
+                            std::iter::repeat_n(decisions[current], parts.len()),
                         );
                         changes.splice(current..=current, parts.into_iter().map(Change::Hunk));
                     }
                 }
                 _ => writeln!(
                     out,
-                    "y apply, n skip, q quit, a apply rest of file, d skip rest of file, s split, k previous, j next, ? help"
+                    "y apply, n skip, q quit, a apply rest of file, d skip rest of file, s split, k previous undecided, j next undecided, ? help"
                 )?,
             }
         }
-        if accepted.iter().any(|&accept| accept) {
+        if decisions.contains(&Some(true)) {
             let mut keep_mode = false;
-            for (change, accept) in changes.into_iter().zip(accepted) {
-                if accept {
+            for (change, decision) in changes.into_iter().zip(decisions) {
+                if decision == Some(true) {
                     match change {
                         Change::Whole | Change::Mode => keep_mode = true,
                         Change::Hunk(hunk) => patch.hunks.push(hunk),

@@ -42,6 +42,11 @@ const MAX_METADATA: usize = 64 * 1024 * 1024;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_EDGES: usize = 4_000_000;
 
+#[cfg(test)]
+std::thread_local! {
+    static REACHABILITY_EDGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 type Roots = Vec<(Oid, Option<ObjectKind>)>;
 
 struct Storage<'a> {
@@ -286,6 +291,8 @@ impl<'a> Storage<'a> {
             };
             expect_kind(expected, actual)?;
         }
+        #[cfg(test)]
+        REACHABILITY_EDGES.set(edges);
         Ok(seen.into_keys().collect())
     }
 }
@@ -358,4 +365,89 @@ fn checksummed(hash: HashKind, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
     let checksum = loose::checksum(hash, body.as_slice())?;
     body.extend_from_slice(checksum.as_bytes());
     Ok(body)
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+    use crate::{
+        store::pack::write::DELTA_BYTES,
+        write::{CommitRequest, InitOptions, RefExpectation, RefUpdate, Signature},
+    };
+
+    #[test]
+    fn gc_and_maintenance_work_scale_with_shared_dense_history() -> Result<(), Error> {
+        for maintenance in [false, true] {
+            let mut work = Vec::new();
+            for n in [8, 16, 32] {
+                let root = tempfile::tempdir()?;
+                let repo = crate::write::init(root.path(), &InitOptions::default())?;
+                let mut rows = String::new();
+                for i in 0..n {
+                    let body =
+                        format!("dense fixture row {i:02}: repeated tree and blob content\n");
+                    let blob = repo.write_blob(body.as_bytes())?;
+                    rows.push_str(&format!("100644 blob {blob}\tfile-{i:02}\n"));
+                }
+                let tree = repo.mktree(rows.as_bytes(), false, false)?;
+                let identity = Signature {
+                    name: b"Oracle".to_vec(),
+                    email: b"oracle@example.invalid".to_vec(),
+                    seconds: 1_700_000_000,
+                    offset_minutes: 0,
+                };
+                let request = CommitRequest {
+                    message: b"advance\n".to_vec(),
+                    author: identity.clone(),
+                    committer: identity,
+                    allow_empty: false,
+                };
+                let mut tip = None;
+                for _ in 0..n {
+                    tip = Some(repo.commit_tree(tree, tip.as_slice(), &request)?);
+                }
+                let tip = tip.ok_or_else(|| std::io::Error::other("missing history tip"))?;
+                repo.update_ref(&RefUpdate {
+                    name: b"refs/heads/master".to_vec(),
+                    new: tip,
+                    expected: RefExpectation::MustNotExist,
+                    log: None,
+                })?;
+                REACHABILITY_EDGES.set(0);
+                DELTA_BYTES.set(0);
+                if maintenance {
+                    repo.maintenance(
+                        &MaintenanceOptions {
+                            tasks: &[Task::Gc],
+                            ..Default::default()
+                        },
+                        &Default::default(),
+                    )?;
+                } else {
+                    repo.gc()?;
+                }
+                let storage = Storage::open(&repo)?;
+                let packed = ReadSession::new(&storage.db).packed_ids()?;
+                assert_eq!(packed.len(), 2 * n + 1);
+                assert!(packed.contains(&tip.oid()));
+                let edges = REACHABILITY_EDGES.get();
+                let delta_bytes = DELTA_BYTES.get();
+                assert!(edges >= 2 * n && delta_bytes > 0);
+                work.push((edges, delta_bytes));
+            }
+            eprintln!(
+                "{} reachability edges and delta bytes at n, 2n and 4n: {work:?}",
+                if maintenance {
+                    "maintenance run --task=gc"
+                } else {
+                    "gc"
+                }
+            );
+            for pair in work.windows(2) {
+                assert!(pair[1].0 * 2 <= pair[0].0 * 5, "{work:?}");
+                assert!(pair[1].1 * 2 <= pair[0].1 * 5, "{work:?}");
+            }
+        }
+        Ok(())
+    }
 }

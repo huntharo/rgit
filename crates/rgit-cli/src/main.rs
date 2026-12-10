@@ -57,6 +57,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     about = "An experimental rewrite of Git using Rust."
 )]
 struct Cli {
+    #[command(flatten)]
+    options: CliOptions,
+    #[command(subcommand)]
+    command: Command,
+}
+
+// Clap builds these options in a separate frame before registering subcommands.
+#[derive(Args)]
+#[group(skip)]
+struct CliOptions {
     /// Run as if started in this directory (one -C is supported).
     #[arg(short = 'C', default_value = ".", global = true, value_parser = PathBufValueParser::new().map(PathBuf::into_boxed_path))]
     directory: Box<Path>,
@@ -69,9 +79,9 @@ struct Cli {
     no_pager: bool,
     #[arg(long, global = true)]
     no_replace_objects: bool,
-    #[command(subcommand)]
-    command: Command,
 }
+
+const CLI_SIZE_BUDGET: usize = if cfg!(windows) { 112 } else { 104 };
 
 // Split clap’s generated builders by command family. Defer the top-level
 // argument builders so their frames are used after command registration.
@@ -621,6 +631,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 }
 
 fn main() -> ExitCode {
+    const { assert!(std::mem::size_of::<Cli>() <= CLI_SIZE_BUDGET) }
     let result = dispatch();
     if std::env::var_os("RGIT_TRANSPORT_TELEMETRY").is_some() {
         eprintln!(
@@ -660,9 +671,10 @@ fn dispatch() -> Result<u8> {
         if !external_git::valid_name(key) {
             return Err("invalid external Git command name".into());
         }
-        let directory = dunce::canonicalize(&cli.directory)?;
+        let directory = dunce::canonicalize(&cli.options.directory)?;
         let repo = external_git::discover(&directory)?;
-        let settings = external_git::settings(&directory, repo.as_ref(), &cli.config_overrides)?;
+        let settings =
+            external_git::settings(&directory, repo.as_ref(), &cli.options.config_overrides)?;
         let alias = settings.iter().rev().find(|setting| {
             let entry = &setting.entry;
             entry.section.as_ref() == b"alias"
@@ -675,7 +687,7 @@ fn dispatch() -> Result<u8> {
                 repo.as_ref(),
                 name,
                 rest,
-                &cli.config_overrides,
+                &cli.options.config_overrides,
             );
         };
         if !alias.protected()
@@ -697,7 +709,7 @@ fn dispatch() -> Result<u8> {
                 repo.as_ref(),
                 script,
                 rest,
-                &cli.config_overrides,
+                &cli.options.config_overrides,
             );
         }
         let words = external_git::alias_words(alias)?;
@@ -709,15 +721,15 @@ fn dispatch() -> Result<u8> {
             "-C".into(),
             directory.into_os_string(),
         ];
-        if cli.no_pager {
+        if cli.options.no_pager {
             argv.push("--no-pager".into());
-        } else if cli.paginate {
+        } else if cli.options.paginate {
             argv.push("--paginate".into());
         }
-        if cli.no_replace_objects {
+        if cli.options.no_replace_objects {
             argv.push("--no-replace-objects".into());
         }
-        for value in cli.config_overrides.drain(..) {
+        for value in cli.options.config_overrides.drain(..) {
             argv.extend(["-c".into(), value]);
         }
         argv.extend(words);
@@ -738,16 +750,17 @@ fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
         _ => false,
     };
     let mut err = io::stderr().lock();
-    if cli.no_pager || name.is_empty() && !cli.paginate || !terminal::is_terminal() {
+    if cli.options.no_pager || name.is_empty() && !cli.options.paginate || !terminal::is_terminal()
+    {
         return run(cli, &mut io::stdout().lock(), &mut err);
     }
-    let directory = dunce::canonicalize(&cli.directory)?;
+    let directory = dunce::canonicalize(&cli.options.directory)?;
     let Some(mut pager) = external_git::pager(
         &directory,
         name,
         default,
-        cli.paginate,
-        &cli.config_overrides,
+        cli.options.paginate,
+        &cli.options.config_overrides,
     )?
     else {
         return run(cli, &mut io::stdout().lock(), &mut err);
@@ -765,7 +778,7 @@ fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
 }
 
 fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
-    if cli.no_replace_objects {
+    if cli.options.no_replace_objects {
         rgit_core::without_replace_objects(|| run_configured(cli, out, err))
     } else {
         run_configured(cli, out, err)
@@ -774,9 +787,9 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
 
 fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     // Canonicalize the explicit start directory, never process-global cwd.
-    let directory = dunce::canonicalize(&cli.directory)?;
+    let directory = dunce::canonicalize(&cli.options.directory)?;
     let start = directory.clone();
-    let overrides = cli.config_overrides.clone();
+    let overrides = cli.options.config_overrides.clone();
     transport::with_promisor_options(
         move || {
             transport_options(&start, Some(&overrides))
@@ -801,7 +814,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                         patch_cli::PatchCommand::Apply(_) | patch_cli::PatchCommand::Am(_)
                     )
             ) {
-                let overrides = cli.config_overrides.clone();
+                let overrides = cli.options.config_overrides.clone();
                 rgit_core::filter::with_launcher(
                     directory.clone(),
                     overrides.clone(),
@@ -810,7 +823,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                         if matches!(cli.command, Command::Status(_) | Command::Diff(_)) {
                             rgit_core::fsmonitor::with_hook(
                                 directory.clone(),
-                                cli.config_overrides.clone(),
+                                cli.options.config_overrides.clone(),
                                 external_git::FsmonitorHook,
                                 || run_in_directory(cli, directory, out, err),
                             )
@@ -832,6 +845,7 @@ fn run_in_directory(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8> {
+    let overrides = cli.options.config_overrides.as_slice();
     if let Command::Workflow(WorkflowCommand::Init(args)) = &cli.command {
         let InitArgs {
             quiet,
@@ -870,34 +884,34 @@ fn run_in_directory(
         out.flush()?;
         return Ok(0);
     }
-    if let Some(code) = server_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
+    if let Some(code) = server_cli::run(&cli.command, &directory, overrides, out)? {
         return Ok(code);
     }
-    if let Some(code) = credential_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
+    if let Some(code) = credential_cli::run(&cli.command, &directory, overrides, out)? {
         return Ok(code);
     }
     if let Some(code) = history_cli::run(&cli.command, &directory, out)? {
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = query_cli::run(&cli.command, &directory, &cli.config_overrides, out, err)? {
+    if let Some(code) = query_cli::run(&cli.command, &directory, overrides, out, err)? {
         out.flush()?;
         return Ok(code);
     }
     if let Command::Worktrees(command) = &cli.command {
         return worktree_cli::run(command, &directory, out);
     }
-    if let Some(code) = run_local(&cli.command, &directory, &cli.config_overrides, out, err)? {
+    if let Some(code) = run_local(&cli.command, &directory, overrides, out, err)? {
         return Ok(code);
     }
-    if let Some(code) = run_transport(&cli.command, &directory, &cli.config_overrides, out)? {
+    if let Some(code) = run_transport(&cli.command, &directory, overrides, out)? {
         return Ok(code);
     }
-    if let Some(code) = daily::run(&cli.command, &directory, &cli.config_overrides, out)? {
+    if let Some(code) = daily::run(&cli.command, &directory, overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = investigation::run(&cli.command, &directory, &cli.config_overrides, out)? {
+    if let Some(code) = investigation::run(&cli.command, &directory, overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -905,7 +919,7 @@ fn run_in_directory(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = plumbing_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
+    if let Some(code) = plumbing_cli::run(&cli.command, &directory, overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -913,7 +927,7 @@ fn run_in_directory(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = patch_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
+    if let Some(code) = patch_cli::run(&cli.command, &directory, overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -921,14 +935,14 @@ fn run_in_directory(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = signing_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
+    if let Some(code) = signing_cli::run(&cli.command, &directory, overrides, out)? {
         return Ok(code);
     }
     if let Some(code) = fast_io::run(&cli.command, &directory, out, err)? {
         return Ok(code);
     }
     if let Command::Diff(args) = &cli.command {
-        return args.run(&directory, &cli.config_overrides, out);
+        return args.run(&directory, overrides, out);
     }
     let repo = match cli.command {
         Command::Status(_) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
@@ -946,9 +960,7 @@ fn run_in_directory(
         _ if maintenance::supported(&cli.command) => rgit_core::maintenance::discover(&directory)?,
         _ => Repository::discover(&directory)?,
     };
-    if let Some(code) =
-        maintenance::run(&cli.command, &repo, &directory, &cli.config_overrides, out)?
-    {
+    if let Some(code) = maintenance::run(&cli.command, &repo, &directory, overrides, out)? {
         return Ok(code);
     }
     match cli.command {
@@ -1016,7 +1028,7 @@ fn run_in_directory(
                 Some(external_git::Hooks::new(
                     &repo,
                     &directory,
-                    &cli.config_overrides,
+                    overrides,
                     &MERGE_HOOKS,
                 )?)
             };
@@ -1036,8 +1048,7 @@ fn run_in_directory(
                     .iter()
                     .map(|target| os_bytes(target).map(AsRef::<[u8]>::as_ref))
                     .collect::<Result<Vec<_>>>()?;
-                let settings =
-                    external_git::settings(&directory, Some(&repo), &cli.config_overrides)?;
+                let settings = external_git::settings(&directory, Some(&repo), overrides)?;
                 let verify = verify_signatures
                     || (!no_verify_signatures
                         && external_git::setting(&settings, b"merge", None, b"verifysignatures")
@@ -1101,14 +1112,14 @@ fn run_in_directory(
                 || args.edit_todo
                 || matches!(action, Some(HistoryAction::Continue | HistoryAction::Skip))
             {
-                external_git::settings(&directory, Some(&repo), &cli.config_overrides)?
+                external_git::settings(&directory, Some(&repo), overrides)?
             } else {
                 Vec::new()
             };
             let launcher = external_git::RebaseLauncher {
                 repo: &repo,
                 settings: &settings,
-                overrides: &cli.config_overrides,
+                overrides,
             };
             if args.edit_todo {
                 repo.rebase_edit_todo(&request, &launcher)?;
@@ -1120,7 +1131,7 @@ fn run_in_directory(
                 Some(external_git::Hooks::new(
                     &repo,
                     &directory,
-                    &cli.config_overrides,
+                    overrides,
                     &[rgit_core::write::Hook::PostRewrite],
                 )?)
             };
@@ -1257,7 +1268,7 @@ fn run_in_directory(
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs()
                 .try_into()?;
-            let settings = external_git::settings(&directory, Some(&repo), &cli.config_overrides)?;
+            let settings = external_git::settings(&directory, Some(&repo), overrides)?;
             let identity = |role| identity_with_stack(&repo, role, now, &settings);
             let committer = identity("COMMITTER")?;
             // Like C Git's `-m`: paragraphs joined by a blank line, then the
@@ -1300,8 +1311,7 @@ fn run_in_directory(
                 settings: &settings,
             };
             let signing = signing_cli::configured(signing.mode()?, &launcher, b"commit", false)?;
-            let runner =
-                external_git::Hooks::new(&repo, &directory, &cli.config_overrides, &COMMIT_HOOKS)?;
+            let runner = external_git::Hooks::new(&repo, &directory, overrides, &COMMIT_HOOKS)?;
             let hooks = runner.any().then_some(rgit_core::write::CommitHooks {
                 runner: &runner,
                 no_verify,
@@ -1395,7 +1405,7 @@ fn run_in_directory(
             let color = porcelain.is_none()
                 && !nul
                 && color
-                    .mode(b"status", &directory, Some(&repo), &cli.config_overrides)?
+                    .mode(b"status", &directory, Some(&repo), overrides)?
                     .enabled();
             porcelain_v2::write_status(out, report, version_two, nul, color)?;
         }
@@ -2411,7 +2421,7 @@ mod tests {
     #[test]
     fn parsed_commands_fit_their_size_budgets() {
         for (name, bytes, limit) in [
-            ("Cli", size_of::<Cli>(), 112),
+            ("Cli", size_of::<Cli>(), CLI_SIZE_BUDGET),
             ("Command", size_of::<Command>(), 64),
             ("WorkflowCommand", size_of::<WorkflowCommand>(), 64),
             ("TransportCommand", size_of::<TransportCommand>(), 64),
@@ -2474,7 +2484,6 @@ mod tests {
         check_parser_stack(512 * 1024)
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn transport_and_plumbing_arguments_parse_on_a_quarter_mebibyte_stack() -> io::Result<()> {
         check_parser_stack(256 * 1024)
