@@ -571,6 +571,7 @@ fn renames(
             path: entry.path.clone(),
             code,
             rename: None,
+            dissimilarity: None,
         })
         .collect::<Vec<_>>();
     let before = removed

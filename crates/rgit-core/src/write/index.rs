@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 
+use crate::conversion::{Config as ConversionConfig, Conversion, has_crlf};
 use crate::inspection::{IndexState, Stat, StoredEntry, Time};
 use crate::store::attributes::Attribute;
 
@@ -37,6 +38,7 @@ use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 pub struct AddOutcome {
     pub staged: Vec<Vec<u8>>,
     pub removed: Vec<Vec<u8>>,
+    pub warnings: Vec<(Vec<u8>, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -152,8 +154,7 @@ struct AddConfig {
     filemode: bool,
     ignorecase: bool,
     precompose: bool,
-    autocrlf: bool,
-    safecrlf_die: bool,
+    conversion: ConversionConfig,
     resolve_conflicts: bool,
     tracked_only: bool,
     force: bool,
@@ -171,21 +172,11 @@ enum Change {
         id: ObjectId,
         stat: Stat,
         symlink: bool,
+        conversion: Conversion,
+        keep_crlf: bool,
         filtered: Option<FilteredBlob>,
     },
     Remove,
-}
-
-struct FilteredBlob {
-    input: ObjectId,
-    data: Vec<u8>,
-}
-
-pub(super) struct PreparedBlob {
-    path: Vec<u8>,
-    pub(super) id: ObjectId,
-    symlink: bool,
-    filtered: Option<FilteredBlob>,
 }
 
 /// Everything decided in preflight, ready to publish.
@@ -193,9 +184,43 @@ pub(super) struct Prepared {
     pub(super) snapshot: Option<Vec<u8>>,
     pub(super) state: IndexState,
     /// Blobs to make durable before the index names them.
-    pub(super) blobs: Vec<PreparedBlob>,
+    pub(super) blobs: Vec<StagedBlob>,
     outcome: AddOutcome,
     pub(super) changed: bool,
+}
+
+pub(super) struct StagedBlob {
+    path: Vec<u8>,
+    pub(super) id: ObjectId,
+    symlink: bool,
+    conversion: Conversion,
+    keep_crlf: bool,
+    filtered: Option<FilteredBlob>,
+}
+
+struct FilteredBlob {
+    input: ObjectId,
+    output: Vec<u8>,
+}
+
+impl StagedBlob {
+    fn read(
+        &self,
+        worktree: &Anchor,
+        hash: crate::store::HashKind,
+    ) -> Result<std::borrow::Cow<'_, [u8]>, Error> {
+        let (data, _, _) = read_worktree(worktree, &self.path, self.symlink)?;
+        if let Some(filtered) = &self.filtered {
+            if super::hash_object(hash, ObjectKind::Blob, &data)? != filtered.input {
+                return Err(refuse(AddRefusal::ChangedWhileReading(self.path.clone())));
+            }
+            return Ok(std::borrow::Cow::Borrowed(&filtered.output));
+        }
+        let decoded = self.conversion.encoding.decode(data)?;
+        Ok(std::borrow::Cow::Owned(
+            self.conversion.clean(decoded, self.keep_crlf, false)?.0,
+        ))
+    }
 }
 
 impl Repository {
@@ -289,35 +314,18 @@ impl Repository {
     ) -> Result<(), Error> {
         let mut seen = HashSet::new();
         for blob in &prepared.blobs {
-            if seen.insert(blob.id) && !self.object_is_durable(&anchors.common, &blob.id)? {
-                self.install_prepared_blob(&anchors.common, worktree, blob)?;
+            let StagedBlob { path, id, .. } = blob;
+            if seen.insert(*id) && !self.object_is_durable(&anchors.common, id)? {
+                let data = blob.read(worktree, prepared.state.hash)?;
+                if super::hash_object(prepared.state.hash, ObjectKind::Blob, &data)? != *id {
+                    return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
+                }
+                if self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)? != *id {
+                    return Err(crate::inspection::store_corrupt(
+                        "prepared staging hash mismatch",
+                    ));
+                }
             }
-        }
-        Ok(())
-    }
-
-    fn install_prepared_blob(
-        &self,
-        common: &Anchor,
-        worktree: &Anchor,
-        blob: &PreparedBlob,
-    ) -> Result<(), Error> {
-        let (data, _, _) = read_worktree(worktree, &blob.path, blob.symlink)?;
-        let input = blob
-            .filtered
-            .as_ref()
-            .map_or(blob.id, |filtered| filtered.input);
-        if super::hash_object(self.object_hash(), ObjectKind::Blob, &data)? != input {
-            return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
-        }
-        let data = blob
-            .filtered
-            .as_ref()
-            .map_or(data.as_slice(), |filtered| &filtered.data);
-        if self.write_loose_object_at(common, ObjectKind::Blob, data)? != blob.id {
-            return Err(crate::inspection::store_corrupt(
-                "prepared staging hash mismatch",
-            ));
         }
         Ok(())
     }
@@ -330,23 +338,12 @@ impl Repository {
         if flag("core.sparseCheckout", false)? || flag("index.sparse", false)? {
             return Err(Error::UnsupportedCapability("sparse checkout"));
         }
-        let is_input = |key: &str| {
-            self.config_value(key)
-                .is_some_and(|value| value.eq_ignore_ascii_case(b"input"))
-        };
-        let is_warn = |key: &str| {
-            self.config_value(key)
-                .is_some_and(|value| value.eq_ignore_ascii_case(b"warn"))
-        };
-        let autocrlf = is_input("core.autocrlf") || flag("core.autocrlf", false)?;
-        let safecrlf_die = !is_warn("core.safecrlf") && flag("core.safecrlf", false)?;
         Ok(AddConfig {
             symlinks: flag("core.symlinks", true)?,
             filemode: flag("core.fileMode", true)?,
             ignorecase: flag("core.ignoreCase", false)?,
             precompose: flag("core.precomposeUnicode", false)?,
-            autocrlf,
-            safecrlf_die,
+            conversion: ConversionConfig::read(&self.inner)?,
             resolve_conflicts: false,
             tracked_only: false,
             force: false,
@@ -397,7 +394,11 @@ impl Repository {
                         continue;
                     }
                     let blob = paths.get(&oid).ok_or_else(invalid_plan)?;
-                    self.install_prepared_blob(anchors.common, anchors.worktree, blob)?;
+                    let data = blob.read(anchors.worktree, hash)?;
+                    if super::hash_object(hash, ObjectKind::Blob, &data)? != id {
+                        return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
+                    }
+                    self.write_loose_object_at(anchors.common, ObjectKind::Blob, &data)?;
                 }
                 Effect::RequireDurableObject(_) => {
                     // Installation or the already-present check above
@@ -480,34 +481,6 @@ impl Repository {
         // Snapshot every metadata file a lookup can consult before use.
         let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
         metadata.prescan(wt, pathspecs, &tracked, config.tracked_only)?;
-        if crate::filter::enabled() {
-            let mut objects = None;
-            for entry in state.entries.iter().filter(|entry| {
-                entry.stage == 0
-                    && !entry.intent_to_add
-                    && matches!(entry.mode, 0o100644 | 0o100755)
-                    && entry.path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes")
-            }) {
-                if metadata.check(&entry.path, false).is_ok()
-                    && metadata.bytes(&entry.path).is_none()
-                {
-                    let objects = match &mut objects {
-                        Some(objects) => objects,
-                        slot => slot.insert(crate::inspection::InspectionObjects::new(
-                            self,
-                            anchors.common,
-                        )?),
-                    };
-                    let (kind, data) = objects.read(entry.id)?;
-                    if kind != ObjectKind::Blob {
-                        return Err(crate::inspection::store_corrupt(
-                            "invalid indexed attributes blob",
-                        ));
-                    }
-                    metadata.insert(entry.path.clone(), data);
-                }
-            }
-        }
 
         // Expand pathspecs into tracked paths to refresh and new paths.
         let mut selected: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -525,7 +498,29 @@ impl Repository {
             expander.expand(spec)?;
         }
 
+        for entry in &state.entries {
+            if entry.stage == 0
+                && !entry.intent_to_add
+                && entry.mode & 0o170000 == 0o100000
+                && entry.path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
+                && metadata.bytes(&entry.path).is_none()
+                && crate::status::tracked_parents(wt, &entry.path, |_| Ok(()))?
+            {
+                let object = self.read_object_at(anchors.common, entry.id)?;
+                if object.kind != rgit_kernel::oid::ObjectKind::Blob {
+                    return Err(crate::inspection::store_corrupt(
+                        "index attribute object is not a blob",
+                    ));
+                }
+                if object.data.len() as u64 > METADATA_LIMIT {
+                    return Err(Error::UnsupportedCapability("oversized indexed attributes"));
+                }
+                metadata.insert(entry.path.clone(), object.data);
+            }
+        }
+
         // Read, check and hash everything that will be staged.
+        let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         let mut filter_bytes = 0usize;
         for path in selected.iter().chain(fresh.iter()) {
@@ -553,9 +548,11 @@ impl Repository {
             } else {
                 file_mode(config, existing, executable)
             };
-            let mut filtered = None;
-            if !symlink {
-                let attributes = metadata.attributes(path)?;
+            let mut attributes = BTreeMap::new();
+            let conversion = if symlink {
+                Conversion::IDENTITY
+            } else {
+                attributes = metadata.attributes(path)?;
                 let attr = attributes.get(b"filter".as_slice());
                 if !crate::filter::enabled()
                     && matches!(attr, Some(Attribute::Set | Attribute::Value(_)))
@@ -565,34 +562,62 @@ impl Repository {
                         reason: "a filter driver",
                     }));
                 }
-                if let Some(output) = crate::filter::clean(&self.inner, attr, path, &data)?
-                    && output != data
-                {
-                    filter_bytes = filter_bytes.saturating_add(output.len());
-                    if filter_bytes > crate::filter::OUTPUT_LIMIT {
-                        return Err(Error::UnsupportedCapability(
-                            "staged filter output exceeds byte limit",
-                        ));
-                    }
-                    filtered = Some(FilteredBlob {
-                        input: super::hash_object(state.hash, ObjectKind::Blob, &data)?,
-                        data: output,
-                    });
+                Conversion::new(config.conversion, &attributes)?
+            };
+            let output = crate::filter::clean(
+                &self.inner,
+                attributes.get(b"filter".as_slice()),
+                path,
+                &data,
+            )?;
+            let (data, filter_input) = match output {
+                Some(output) if output != data => {
+                    let input = super::hash_object(state.hash, ObjectKind::Blob, &data)?;
+                    (output, Some(input))
                 }
-                let canonical = filtered
-                    .as_ref()
-                    .map_or(data.as_slice(), |filtered| &filtered.data);
-                if let Some(reason) = conversion_refusal(&attributes, canonical, config) {
-                    return Err(refuse(AddRefusal::Conversion {
-                        path: path.clone(),
-                        reason,
-                    }));
+                _ => (data, None),
+            };
+            let decoded = conversion.encoding.decode(data)?;
+            let mut keep_crlf = false;
+            if conversion.automatic_crlf(&decoded)
+                && let Some(entry) = tracked
+                    .get(path)
+                    .and_then(|slot| slot.stage0)
+                    .map(|index| &state.entries[index])
+                && !entry.intent_to_add
+                && entry.mode & 0o170000 == 0o100000
+            {
+                let object = self.read_object_at(anchors.common, entry.id)?;
+                if object.kind != rgit_kernel::oid::ObjectKind::Blob {
+                    return Err(crate::inspection::store_corrupt(
+                        "index conversion object is not a blob",
+                    ));
                 }
+                keep_crlf = has_crlf(&object.data);
             }
-            let canonical = filtered
-                .as_ref()
-                .map_or(data.as_slice(), |filtered| &filtered.data);
-            let id = super::hash_object(state.hash, ObjectKind::Blob, canonical)?;
+            let (canonical, warning) = conversion.clean(decoded, keep_crlf, true)?;
+            if let Some(warning) = warning {
+                outcome.warnings.push((path.clone(), warning));
+            }
+            if let Some(reason) = conversion_refusal(&attributes, &canonical) {
+                return Err(refuse(AddRefusal::Conversion {
+                    path: path.clone(),
+                    reason,
+                }));
+            }
+            let id = super::hash_object(state.hash, ObjectKind::Blob, &canonical)?;
+            let filtered = filter_input.map(|input| {
+                filter_bytes = filter_bytes.saturating_add(canonical.len());
+                FilteredBlob {
+                    input,
+                    output: canonical,
+                }
+            });
+            if filter_bytes > crate::filter::OUTPUT_LIMIT {
+                return Err(Error::UnsupportedCapability(
+                    "staged filter output exceeds byte limit",
+                ));
+            }
             changes.insert(
                 path.clone(),
                 Change::Stage {
@@ -600,6 +625,8 @@ impl Repository {
                     id,
                     stat,
                     symlink,
+                    conversion,
+                    keep_crlf,
                     filtered,
                 },
             );
@@ -636,7 +663,6 @@ impl Repository {
         }
 
         // Classify and drop no-op restages.
-        let mut outcome = AddOutcome::default();
         changes.retain(|path, change| {
             let existing = tracked
                 .get(path)
@@ -685,12 +711,16 @@ impl Repository {
                 Change::Stage {
                     id,
                     symlink,
+                    conversion,
+                    keep_crlf,
                     filtered,
                     ..
-                } => Some(PreparedBlob {
+                } => Some(StagedBlob {
                     path,
                     id,
                     symlink,
+                    conversion,
+                    keep_crlf,
                     filtered,
                 }),
                 Change::Remove => None,
@@ -899,37 +929,15 @@ fn check_spelling(
     Ok(())
 }
 
-/// Builtin conversions that `git add` would apply. Content for which the
-/// conversion is the identity is staged verbatim; anything else is refused.
+/// Refuse external filters and keyword expansion before staging.
 fn conversion_refusal(
     attributes: &BTreeMap<Vec<u8>, Attribute>,
     data: &[u8],
-    config: AddConfig,
 ) -> Option<&'static str> {
     let attr = |key: &[u8]| attributes.get(key).unwrap_or(&Attribute::Unspecified);
     let enabled = |attr: &Attribute| matches!(attr, Attribute::Set | Attribute::Value(_));
-    if enabled(attr(b"working-tree-encoding")) {
-        return Some("working-tree-encoding conversion");
-    }
     if enabled(attr(b"ident")) && contains(data, b"$Id") {
         return Some("ident keyword collapsing");
-    }
-    let text_like = match attr(b"text") {
-        Attribute::Unspecified => attr(b"crlf"),
-        text => text,
-    };
-    let converts = match text_like {
-        Attribute::Unset => false,
-        Attribute::Set | Attribute::Value(_) => true,
-        Attribute::Unspecified => enabled(attr(b"eol")) || config.autocrlf,
-    };
-    if converts {
-        if contains(data, b"\r\n") {
-            return Some("end-of-line conversion");
-        }
-        if config.safecrlf_die && data.contains(&b'\n') {
-            return Some("a core.safecrlf round-trip check");
-        }
     }
     None
 }

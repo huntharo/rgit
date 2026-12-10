@@ -269,6 +269,36 @@ exit 2
                 fixture.rgit(&["merge", "--verify-signatures", "main"], 0)?;
                 fixture.rgit(&["commit", "--allow-empty", "-m", "unsigned"], 0)?;
                 fixture.rgit(&["verify-commit", "HEAD"], 1)?;
+                if hash == "sha256" && backend == "reftable" {
+                    fixture.git(&["branch", "base", "main^"])?;
+                    for branch in ["left", "right", "unsigned-side"] {
+                        fixture.rgit(&["switch", "-c", branch, "base"], 0)?;
+                        fs::write(fixture.root.join(branch), branch)?;
+                        fixture.rgit(&["add", branch], 0)?;
+                        if branch == "unsigned-side" {
+                            fixture.rgit(&["commit", "-m", branch], 0)?;
+                        } else {
+                            fixture.rgit(&["commit", "-S", "-m", branch], 0)?;
+                        }
+                    }
+                    fixture.rgit(&["switch", "-c", "octopus", "base"], 0)?;
+                    let before = fixture.git(&["rev-parse", "HEAD"])?.stdout;
+                    fixture.rgit(
+                        &["merge", "--verify-signatures", "left", "unsigned-side"],
+                        128,
+                    )?;
+                    assert_eq!(fixture.git(&["rev-parse", "HEAD"])?.stdout, before);
+                    assert!(!fixture.root.join("left").exists());
+                    fixture.rgit(&["merge", "--verify-signatures", "left", "right"], 0)?;
+                    assert_eq!(
+                        fixture.git(&["rev-parse", "HEAD^1"])?.stdout,
+                        fixture.git(&["rev-parse", "left"])?.stdout
+                    );
+                    assert_eq!(
+                        fixture.git(&["rev-parse", "HEAD^2"])?.stdout,
+                        fixture.git(&["rev-parse", "right"])?.stdout
+                    );
+                }
                 fixture.git(&["fsck", "--strict"])?;
             }
         }

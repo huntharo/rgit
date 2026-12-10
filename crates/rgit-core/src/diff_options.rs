@@ -3,9 +3,37 @@
 
 use std::{io::Write, ops::Range};
 
-use similar::{Algorithm, DiffOp, DiffTag, capture_diff_slices, group_diff_ops};
+use similar::{DiffOp, DiffTag, group_diff_ops};
 
 use crate::{Error, log_show::FileStat};
+
+mod alignment;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiffAlgorithm {
+    #[default]
+    Myers,
+    Minimal,
+    Patience,
+    Histogram,
+}
+
+impl DiffAlgorithm {
+    pub fn parse(name: &[u8]) -> Result<Self, Error> {
+        for (spelling, algorithm) in [
+            (b"default".as_slice(), Self::Myers),
+            (b"myers", Self::Myers),
+            (b"minimal", Self::Minimal),
+            (b"patience", Self::Patience),
+            (b"histogram", Self::Histogram),
+        ] {
+            if name.eq_ignore_ascii_case(spelling) {
+                return Ok(algorithm);
+            }
+        }
+        Err(Error::UnsupportedCapability("unknown diff algorithm"))
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Whitespace {
@@ -20,6 +48,9 @@ pub struct ContentDiff {
     pub context: usize,
     pub whitespace: Whitespace,
     pub ignore_blank_lines: bool,
+    pub binary: bool,
+    /// An explicit algorithm overrides the repository's configured default.
+    pub algorithm: Option<DiffAlgorithm>,
     /// Printed ID length in patch headers. None retains full IDs.
     pub abbreviation: Option<usize>,
 }
@@ -30,6 +61,8 @@ impl Default for ContentDiff {
             context: 3,
             whitespace: Whitespace::Exact,
             ignore_blank_lines: false,
+            binary: false,
+            algorithm: None,
             abbreviation: None,
         }
     }
@@ -120,8 +153,9 @@ impl<'a> TextChanges<'a> {
     pub(crate) fn new(old: &'a [u8], new: &'a [u8], options: &ContentDiff) -> Self {
         let old: Vec<_> = old.split_inclusive(|&byte| byte == b'\n').collect();
         let new: Vec<_> = new.split_inclusive(|&byte| byte == b'\n').collect();
+        let algorithm = options.algorithm.unwrap_or_default();
         let ops = match options.whitespace {
-            Whitespace::Exact => capture_diff_slices(Algorithm::Myers, &old, &new),
+            Whitespace::Exact => alignment::align(&old, &new, algorithm),
             mode => {
                 let keys = |lines: &[&[u8]]| {
                     lines
@@ -129,7 +163,7 @@ impl<'a> TextChanges<'a> {
                         .map(|line| normalized(line, mode))
                         .collect::<Vec<_>>()
                 };
-                capture_diff_slices(Algorithm::Myers, &keys(&old), &keys(&new))
+                alignment::align(&keys(&old), &keys(&new), algorithm)
             }
         };
         let mut hunks = group_diff_ops(ops, options.context.min(old.len().max(new.len())));
@@ -143,6 +177,18 @@ impl<'a> TextChanges<'a> {
                 })
             });
         }
+        Self { old, new, hunks }
+    }
+
+    pub(crate) fn rewrite(old: &'a [u8], new: &'a [u8]) -> Self {
+        let old: Vec<_> = old.split_inclusive(|&byte| byte == b'\n').collect();
+        let new: Vec<_> = new.split_inclusive(|&byte| byte == b'\n').collect();
+        let hunks = vec![vec![DiffOp::Replace {
+            old_index: 0,
+            new_index: 0,
+            old_len: old.len(),
+            new_len: new.len(),
+        }]];
         Self { old, new, hunks }
     }
 

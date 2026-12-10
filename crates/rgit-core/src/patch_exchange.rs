@@ -9,6 +9,7 @@ use crate::{
     plumbing::{ObjectReader, quoted_path, split_once},
 };
 
+pub(crate) mod binary;
 pub(crate) mod mail;
 mod select;
 pub use mail::mail_header;
@@ -23,6 +24,7 @@ pub struct FilePatch {
     pub old_mode: Option<u32>,
     pub new_mode: Option<u32>,
     hunks: Vec<Hunk>,
+    binary: Option<binary::BinaryPatch>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +45,7 @@ pub struct PatchStat<'a> {
     pub new: Option<&'a [u8]>,
     pub added: usize,
     pub removed: usize,
+    pub binary: bool,
 }
 
 impl FilePatch {
@@ -52,6 +55,7 @@ impl FilePatch {
             new: self.new.as_deref(),
             added: 0,
             removed: 0,
+            binary: self.binary.is_some(),
         };
         for line in self.hunks.iter().flat_map(|hunk| &hunk.lines) {
             stat.added += usize::from(line.kind == b'+');
@@ -62,6 +66,18 @@ impl FilePatch {
 
     pub(crate) fn edit(&self, data: &[u8], path: &[u8]) -> Result<Vec<u8>, Error> {
         Ok(self.edit_with_work(data, path)?.0)
+    }
+
+    pub(crate) fn edit_blob(
+        &self,
+        data: &[u8],
+        path: &[u8],
+        old: ObjectId,
+    ) -> Result<Vec<u8>, Error> {
+        match &self.binary {
+            Some(binary) => binary.edit(old, data),
+            None => self.edit(data, path),
+        }
     }
 
     fn edit_with_work(&self, data: &[u8], path: &[u8]) -> Result<(Vec<u8>, usize), Error> {
@@ -108,6 +124,10 @@ impl FilePatch {
     fn reverse(&mut self) {
         std::mem::swap(&mut self.old, &mut self.new);
         std::mem::swap(&mut self.old_mode, &mut self.new_mode);
+        if let Some(binary) = &mut self.binary {
+            std::mem::swap(&mut binary.old, &mut binary.new);
+            std::mem::swap(&mut binary.forward, &mut binary.reverse);
+        }
         for hunk in &mut self.hunks {
             std::mem::swap(&mut hunk.old, &mut hunk.new);
             for line in &mut hunk.lines {
@@ -241,6 +261,8 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
         let mut lifecycle = (false, false);
         let mut rename = (None, None);
         let mut headers = false;
+        let mut binary = None;
+        let mut ids = None;
 
         if git.is_none() {
             (old, new) = labels(line, lines.next(), strip)?;
@@ -263,7 +285,10 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
                 } else if let Some(raw) = line.strip_prefix(b"rename to ") {
                     rename.1 = Some(rename_path(raw, b"b/", strip)?);
                 } else if let Some(raw) = line.strip_prefix(b"index ") {
-                    if let Some((_, raw)) = split_once(raw, b' ') {
+                    let (pair, modes) =
+                        split_once(raw, b' ').map_or((raw, None), |(a, b)| (a, Some(b)));
+                    ids = Some(pair);
+                    if let Some(raw) = modes {
                         let mode = mode(raw)?;
                         old_mode = old_mode.or(Some(mode));
                         new_mode = new_mode.or(Some(mode));
@@ -273,11 +298,31 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
                     (old, new) = labels(line, lines.next(), strip)?;
                     headers = true;
                     break;
-                } else if line.starts_with(b"GIT binary patch")
-                    || line.starts_with(b"Binary files ")
-                    || line.starts_with(b"copy ")
-                {
-                    return Err(Error::UnsupportedCapability("binary and copy patches"));
+                } else if line == b"GIT binary patch" {
+                    let (left, right) = ids
+                        .and_then(|ids| {
+                            let (left, right) = split_once(ids, b'.')?;
+                            Some((left, right.strip_prefix(b".")?))
+                        })
+                        .ok_or_else(invalid)?;
+                    let (left, right) = (ObjectId::from_hex(left)?, ObjectId::from_hex(right)?);
+                    if left.kind() != right.kind() {
+                        return Err(invalid());
+                    }
+                    lines.next();
+                    let forward = binary::parse_hunk(&mut lines)?.ok_or_else(invalid)?;
+                    let reverse = binary::parse_hunk(&mut lines)?;
+                    binary = Some(binary::BinaryPatch {
+                        old: left,
+                        new: right,
+                        forward: Some(forward),
+                        reverse,
+                    });
+                    break;
+                } else if line.starts_with(b"Binary files ") || line.starts_with(b"copy ") {
+                    return Err(Error::UnsupportedCapability(
+                        "binary notices and copy patches",
+                    ));
                 } else if !line.starts_with(b"similarity index ")
                     && !line.starts_with(b"dissimilarity index ")
                 {
@@ -305,6 +350,11 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
             _ => return Err(invalid()),
         }
         if old.is_none() && new.is_none() {
+            return Err(invalid());
+        }
+        if binary.as_ref().is_some_and(|binary| {
+            binary.old.is_null() != old.is_none() || binary.new.is_null() != new.is_none()
+        }) {
             return Err(invalid());
         }
         let mut hunks = Vec::new();
@@ -350,7 +400,7 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
             }
             hunks.push(hunk);
         }
-        if hunks.is_empty() && old == new && old_mode == new_mode {
+        if binary.is_none() && hunks.is_empty() && old == new && old_mode == new_mode {
             return Err(invalid());
         }
         let mut patch = FilePatch {
@@ -359,6 +409,7 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
             old_mode,
             new_mode,
             hunks,
+            binary,
         };
         if reverse {
             patch.reverse();

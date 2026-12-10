@@ -11,16 +11,20 @@ use super::{
     LockFile, RefAction, RefEdit, RefExpectation, RefLog,
     branch::{LocalRepository, boxed, parents, read},
     object::{check_object_store, install_object},
-    switch::{Checkout, IndexSnapshot, Leaf, Tree, indexed, tree_index, validate_names},
+    switch::{
+        Checkout, IndexSnapshot, Leaf, Projection, Tree, indexed, tree_index, validate_names,
+    },
 };
 use crate::{
     Error, ObjectId, ObjectKind, Repository,
+    filter::{self, Direction},
     fsx::{Anchor, Kind},
     inspection::{store_corrupt, validate_path},
     patch_exchange::FilePatch,
 };
 
 const STATE: &[u8] = b"rgit-apply";
+const PRIVATE_HEADER: &[u8] = b"rgit apply 2\n";
 const GUARD: &[u8] = b"rgit-apply-operation";
 const INDEX_LIMIT: usize = 128 * 1024 * 1024;
 const DATA_LIMIT: usize = 128 * 1024 * 1024;
@@ -39,6 +43,7 @@ pub(super) struct PatchPlan {
     pub(super) index: Option<(Option<Vec<u8>>, Vec<u8>)>,
     pub(super) staged: Tree,
     pub(super) blobs: BTreeMap<Oid, Vec<u8>>,
+    pub(super) private_images: bool,
 }
 
 pub(super) struct HeadUpdate<'a> {
@@ -62,19 +67,7 @@ impl Repository {
         if self.recover_apply()? {
             return Ok(());
         }
-        let report = self.diff_report_with_worktree_ids(
-            source,
-            paths,
-            &crate::diff::DiffRequest {
-                style: crate::log_show::HistoryDiff::Patch,
-                renames: None,
-                content: Default::default(),
-                filter: &Default::default(),
-                raw: true,
-                check: false,
-            },
-            true,
-        )?;
+        let report = self.interactive_patch_report(source, paths)?;
         if report.raw.iter().any(|row| {
             row.old
                 .iter()
@@ -198,32 +191,63 @@ impl PatchPlan {
         let snapshot = IndexSnapshot::read(&local.git)?;
         let index_bytes = read(&local.git, b"index", INDEX_LIMIT)?;
         snapshot.confirm(&local.git)?;
-        let mut staged = if matches!(target, ApplyTarget::Worktree) {
-            Tree::new()
-        } else {
-            indexed(&snapshot.decode(local)?.entries)?
-        };
+        let mut staged = indexed(&snapshot.decode(local)?.entries)?;
         let paths: BTreeSet<_> = patches
             .iter()
             .flat_map(|p| p.old.iter().chain(p.new.iter()))
             .cloned()
             .collect();
         validate_names(local, paths.iter().map(Vec::as_slice))?;
+        let db = local.store.object_database()?;
+        let rules = worktree
+            .map(|wt| Projection::read(local, wt, &staged, &staged, &paths, (&db, None), false))
+            .transpose()?;
+        let mut private_images = rules.as_ref().is_some_and(Projection::has_filters);
         let mut blobs = BTreeMap::new();
         let mut source = Tree::new();
+        let mut before_worktree = Tree::new();
         let mut bytes = 0usize;
         for path in &paths {
-            let leaf = match worktree {
-                Some(wt) => {
-                    let value = read_image(wt, path, hash)?;
-                    if let Some((leaf, data)) = value {
-                        put_blob(&mut blobs, &mut bytes, leaf.oid, data)?;
-                        Some(leaf)
+            let leaf = match (worktree, &rules) {
+                (Some(wt), Some(rules)) => {
+                    if let Some((leaf, raw)) = read_image(wt, path, hash)? {
+                        before_worktree.insert(path.clone(), leaf);
+                        let data = if leaf.mode == 0o120000 {
+                            raw.clone()
+                        } else {
+                            let conversion = rules.for_path(path)?;
+                            let data = filter::clean(
+                                &local.store,
+                                conversion.filter.as_ref(),
+                                path,
+                                &raw,
+                            )?
+                            .unwrap_or_else(|| raw.clone());
+                            let decoded = conversion.builtin.encoding.decode(data)?;
+                            let keep = if conversion.builtin.automatic_crlf(&decoded) {
+                                staged
+                                    .get(path)
+                                    .filter(|index| index.mode != 0o120000)
+                                    .map(|index| {
+                                        db.read(index.oid)
+                                            .map(|object| crate::conversion::has_crlf(&object.data))
+                                    })
+                                    .transpose()?
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            conversion.builtin.clean(decoded, keep, false)?.0
+                        };
+                        let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
+                        put_blob(&mut blobs, &mut bytes, leaf.oid, raw)?;
+                        put_blob(&mut blobs, &mut bytes, oid, data)?;
+                        Some(Leaf { oid, ..leaf })
                     } else {
                         None
                     }
                 }
-                None => staged.get(path).copied(),
+                _ => staged.get(path).copied(),
             };
             if matches!(target, ApplyTarget::Both) && leaf.as_ref() != staged.get(path) {
                 return Err(changed(path));
@@ -236,7 +260,6 @@ impl PatchPlan {
             }
         }
 
-        let db = local.store.object_database()?;
         let mut after = source.clone();
         for patch in patches {
             let old = patch
@@ -273,7 +296,8 @@ impl PatchPlan {
             let input = old
                 .and_then(|leaf| blobs.get(&leaf.oid))
                 .map_or(&[][..], Vec::as_slice);
-            let data = patch.edit(input, name)?;
+            let old_id = old.map_or(ObjectId::null(hash), |leaf| leaf.oid.into());
+            let data = patch.edit_blob(input, name, old_id)?;
             if let Some(path) = &patch.new {
                 if after.contains_key(path) {
                     return Err(changed(path));
@@ -294,30 +318,70 @@ impl PatchPlan {
                 return Err(changed(name));
             }
         }
+        let mut index_tree = staged.clone();
+        for path in &paths {
+            index_tree.remove(path);
+        }
+        index_tree.extend(after.iter().map(|(path, leaf)| (path.clone(), *leaf)));
         let index = if matches!(target, ApplyTarget::Worktree) {
             None
         } else {
-            for path in &paths {
-                staged.remove(path);
-            }
-            staged.extend(after.iter().map(|(path, leaf)| (path.clone(), *leaf)));
-            validate_names(local, staged.keys().map(Vec::as_slice))?;
-            {
-                let bytes = tree_index(local, index_bytes.as_deref(), &staged)?;
-                Some((index_bytes, bytes))
-            }
+            validate_names(local, index_tree.keys().map(Vec::as_slice))?;
+            Some((
+                index_bytes.clone(),
+                tree_index(local, index_bytes.as_deref(), &index_tree)?,
+            ))
         };
-        let (before, after) = if worktree.is_some() {
-            (source, after)
+        let (before, after) = if let Some(wt) = worktree {
+            let rules = Projection::read(
+                local,
+                wt,
+                &staged,
+                &index_tree,
+                &paths,
+                (&db, Some(&blobs)),
+                true,
+            )?;
+            private_images |= rules.has_filters();
+            let mut projected = Tree::new();
+            for (path, leaf) in after {
+                if source.get(&path) == Some(&leaf)
+                    && let Some(&raw) = before_worktree.get(&path)
+                {
+                    projected.insert(path, raw);
+                    continue;
+                }
+                let canonical = blobs.get(&leaf.oid).ok_or_else(|| changed(&path))?.clone();
+                let data = if leaf.mode == 0o120000 {
+                    canonical
+                } else {
+                    let rule = rules.for_path(&path)?;
+                    let physical = rule.builtin.checkout(canonical)?;
+                    let output = filter::convert(
+                        &local.store,
+                        rule.filter.as_ref(),
+                        Direction::Smudge,
+                        &path,
+                        &physical,
+                    )?;
+                    output.unwrap_or(physical)
+                };
+                let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
+                projected.insert(path, Leaf { oid, ..leaf });
+                put_blob(&mut blobs, &mut bytes, oid, data)?;
+            }
+            (before_worktree, projected)
         } else {
             (Tree::new(), Tree::new())
         };
+        staged = index_tree;
         let plan = Self {
             before,
             after,
             index,
             staged,
             blobs,
+            private_images,
         };
         plan.check(local)?;
         Ok(plan)
@@ -330,12 +394,33 @@ impl PatchPlan {
     ) -> Result<Self, Error> {
         let current = read(&local.git, b"index", INDEX_LIMIT)?;
         let next = tree_index(local, current.as_deref(), &after)?;
+        let paths = changed_paths(&before, &after);
+        let wt = local.workdir()?;
+        let db = local.store.object_database()?;
+        let checkout = Checkout::new(local, Some(wt), &before, &after, &paths, true, &db)?;
+        let mut blobs = BTreeMap::new();
+        let mut raw_before = Tree::new();
+        let mut raw_after = Tree::new();
+        let mut size = 0;
+        for path in paths {
+            if let Some((leaf, data)) = read_image(wt, &path, local.hash())? {
+                raw_before.insert(path, leaf);
+                put_blob(&mut blobs, &mut size, leaf.oid, data)?;
+            }
+        }
+        for (path, leaf, data) in checkout.projected_files() {
+            let oid = super::hash_object(local.hash(), ObjectKind::Blob, data)?.oid();
+            raw_after.insert(path.to_vec(), Leaf { oid, ..leaf });
+            put_blob(&mut blobs, &mut size, oid, data.to_vec())?;
+        }
+        checkout.confirm(wt)?;
         let plan = Self {
-            before,
-            staged: after.clone(),
-            after,
+            before: raw_before,
+            staged: after,
+            after: raw_after,
             index: Some((current, next)),
-            blobs: BTreeMap::new(),
+            blobs,
+            private_images: checkout.filter_attributes(),
         };
         plan.check(local)?;
         Ok(plan)
@@ -346,13 +431,13 @@ impl PatchPlan {
             let paths = changed_paths(&self.before, &self.after);
             let db = local.store.object_database()?;
             let wt = local.workdir()?;
-            let checkout = Checkout::with_blobs(
+            let checkout = Checkout::raw(
                 local,
-                Some(wt),
+                wt,
                 &self.before,
                 &self.after,
+                None,
                 &paths,
-                true,
                 (&db, Some(&self.blobs)),
             )?;
             checkout.refuse_untracked_overwrites(&self.before)?;
@@ -365,17 +450,26 @@ impl PatchPlan {
         local: &LocalRepository,
         guard_ref: Option<HeadUpdate<'_>>,
     ) -> Result<(), Error> {
-        let saved = self.encode()?;
+        let saved = if self.private_images {
+            let mut journal = PRIVATE_HEADER.to_vec();
+            self.encode_images(&mut journal)?;
+            journal
+        } else {
+            self.encode()?
+        };
         let mut state_lock = LockFile::acquire_at(&local.git, STATE)?;
         if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
             return Err(changed(STATE));
         }
-        let mut needed = self
-            .before
-            .values()
-            .chain(self.after.values())
-            .map(|leaf| leaf.oid)
-            .collect::<BTreeSet<_>>();
+        let mut needed = BTreeSet::new();
+        if !self.private_images {
+            needed.extend(
+                self.before
+                    .values()
+                    .chain(self.after.values())
+                    .map(|leaf| leaf.oid),
+            );
+        }
         if self.index.is_some() {
             needed.extend(
                 self.staged
@@ -482,19 +576,15 @@ impl PatchPlan {
                 }
             }
             let db = local.store.object_database()?;
-            let plan = if checkout_recovery {
-                Checkout::recover(
-                    local,
-                    wt,
-                    &source,
-                    &self.after,
-                    &self.before,
-                    &remaining,
-                    (&db, Some(&self.blobs)),
-                )?
-            } else {
-                Checkout::new(local, Some(wt), &source, &self.after, &remaining, true, &db)?
-            };
+            let plan = Checkout::raw(
+                local,
+                wt,
+                &source,
+                &self.after,
+                checkout_recovery.then_some(&self.before),
+                &remaining,
+                (&db, Some(&self.blobs)),
+            )?;
             plan.refuse_untracked_overwrites(&source)?;
             checkout = Some((wt, plan));
         }
@@ -524,6 +614,38 @@ impl PatchPlan {
             None => out.push(0),
         }
         Ok(out)
+    }
+
+    pub(super) fn encode_images(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        put_field(out, &self.encode()?)?;
+        let ids: BTreeSet<_> = self
+            .before
+            .values()
+            .chain(self.after.values())
+            .map(|leaf| leaf.oid)
+            .collect();
+        for id in ids {
+            if let Some(bytes) = self.blobs.get(&id) {
+                put_field(out, id.as_bytes())?;
+                put_field(out, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode_images(mut data: &[u8], hash: HashKind) -> Result<Self, Error> {
+        let mut plan = Self::decode(field(&mut data)?, hash)?;
+        plan.private_images = true;
+        while !data.is_empty() {
+            let id = Oid::from_bytes(hash, field(&mut data)?)?;
+            let bytes = field(&mut data)?;
+            if super::hash_object(hash, ObjectKind::Blob, bytes)?.oid() != id
+                || plan.blobs.insert(id, bytes.to_vec()).is_some()
+            {
+                return Err(bad_journal());
+            }
+        }
+        Ok(plan)
     }
 
     pub(super) fn decode(data: &[u8], hash: HashKind) -> Result<Self, Error> {
@@ -569,6 +691,7 @@ impl PatchPlan {
             index,
             staged: Tree::new(),
             blobs: BTreeMap::new(),
+            private_images: false,
         })
     }
 }
@@ -604,7 +727,11 @@ pub(super) fn recover(local: &LocalRepository) -> Result<bool, Error> {
     let Some(saved) = read(&local.git, STATE, JOURNAL_LIMIT)? else {
         return Ok(false);
     };
-    let plan = PatchPlan::decode(&saved, local.hash())?;
+    let plan = if let Some(data) = saved.strip_prefix(PRIVATE_HEADER) {
+        PatchPlan::decode_images(data, local.hash())?
+    } else {
+        PatchPlan::decode(&saved, local.hash())?
+    };
     let effects = plan.effects(local, true, false)?;
     effects.worktree()?;
     effects.index()?;

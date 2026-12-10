@@ -158,6 +158,63 @@ fn interactive_patch_matches_git_across_storage_formats() -> Result {
     Ok(())
 }
 
+#[test]
+fn interactive_text_patches_compose_with_conversion_and_binary_apply() -> Result {
+    let utf16 = |text: &str| {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let repo = Repo::new(hash, refs)?;
+            repo.git(&["config", "diff.algorithm", "histogram"])?;
+            repo.write(
+                ".gitattributes",
+                b"text-crlf text eol=crlf\ntext-wide text eol=lf working-tree-encoding=UTF-16LE\n",
+            )?;
+            repo.write("text-crlf", b"old\r\n")?;
+            repo.write("text-wide", &utf16("old\n"))?;
+            repo.write("binary", b"\0old binary\n")?;
+            repo.git(&["add", "."])?;
+            repo.git(&["commit", "-qm", "converted baseline"])?;
+            repo.write("text-crlf", b"edited\r\n")?;
+            repo.write("text-wide", &utf16("edited\n"))?;
+            repo.write("binary", b"\0new binary\n")?;
+
+            let selection = input(repo.command(RGIT).args(["add", "-p"]), b"a\na\n")?;
+            assert!(selection.status.success(), "{}", describe(&selection));
+            assert_eq!(repo.git(&["show", ":text-crlf"])?.stdout, b"edited\n");
+            assert_eq!(repo.git(&["show", ":text-wide"])?.stdout, b"edited\n");
+            assert_eq!(repo.git(&["show", ":binary"])?.stdout, b"\0old binary\n");
+
+            let binary = repo.git(&["diff", "--binary", "--", "binary"])?.stdout;
+            let applied = input(repo.command(RGIT).args(["apply", "--cached"]), &binary)?;
+            assert!(applied.status.success(), "{}", describe(&applied));
+            assert_eq!(repo.git(&["show", ":binary"])?.stdout, b"\0new binary\n");
+
+            let restored = input(
+                repo.command(RGIT).args([
+                    "restore",
+                    "-p",
+                    "--source=HEAD",
+                    "--",
+                    "text-crlf",
+                    "text-wide",
+                ]),
+                b"a\na\n",
+            )?;
+            assert!(restored.status.success(), "{}", describe(&restored));
+            assert_eq!(fs::read(repo.root().join("text-crlf"))?, b"old\r\n");
+            assert_eq!(fs::read(repo.root().join("text-wide"))?, utf16("old\n"));
+            assert_eq!(repo.git(&["show", ":text-crlf"])?.stdout, b"edited\n");
+            assert_eq!(repo.git(&["show", ":text-wide"])?.stdout, b"edited\n");
+            repo.git(&["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn interactive_rebase_matches_git_across_storage_formats() -> Result {

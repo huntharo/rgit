@@ -53,6 +53,8 @@ pub struct Log {
     name_only: bool,
     #[arg(long, group = "log_diff")]
     name_status: bool,
+    #[command(flatten)]
+    similarity: crate::diff_cli::SimilarityArgs,
     #[arg(short = 'S')]
     pickaxe: Option<OsString>,
     #[arg(long)]
@@ -86,6 +88,8 @@ pub struct Show {
     name_only: bool,
     #[arg(long, group = "show_diff")]
     name_status: bool,
+    #[command(flatten)]
+    similarity: crate::diff_cli::SimilarityArgs,
     #[arg(short = 's', long, group = "show_diff")]
     no_patch: bool,
     #[arg(default_value = "HEAD")]
@@ -324,6 +328,7 @@ pub fn run(
                     filters: args.filters.options()?,
                     paths: &paths,
                     diff,
+                    similarity: args.similarity.options()?,
                     graph: args.graph,
                     pickaxe: args
                         .pickaxe
@@ -392,11 +397,12 @@ pub fn run(
                 .transpose()?;
             pretty::objects(
                 &mut output,
-                &repo.show_object_formatted(
+                &repo.show_object_with_similarity(
                     os_bytes(&args.revision)?,
                     diff,
                     format.decorations(Decorate::No),
                     args.pretty.abbrev,
+                    args.similarity.options()?,
                 )?,
                 &format,
                 if args.numstat {

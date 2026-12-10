@@ -855,35 +855,26 @@ fn add_refuses_ignored_symlinked_nested_and_special_paths() -> Result {
 }
 
 #[test]
-fn add_refuses_paths_that_need_conversion() -> Result {
-    let cases: [(&[u8], &str, &[u8]); 6] = [
-        (b"*.txt text\n", "", b"a\r\nb\r\n"),
-        (b"*.txt text=auto\n", "", b"a\r\nb\r\n"),
-        (b"*.txt eol=crlf\n", "", b"a\r\n"),
-        (b"*.txt filter=lfs\n", "", b"plain\n"),
-        (b"*.txt working-tree-encoding=UTF-16\n", "", b"plain\n"),
-        (b"*.txt ident\n", "", b"$Id$\n"),
-    ];
-    for (attributes, _, content) in cases {
+fn add_refuses_paths_that_need_unsupported_conversion() -> Result {
+    for attributes in [b"*.txt filter=lfs\n".as_slice(), b"*.txt ident\n"] {
         let temp = tempdir()?;
         let root = committed_repo(&temp)?;
         fs::write(root.join(".gitattributes"), attributes)?;
-        fs::write(root.join("new.txt"), content)?;
+        fs::write(root.join("new.txt"), b"$Id$\n")?;
         assert_refused(&root, &[b"new.txt"], conversion)?;
     }
-    // Repository-local core.autocrlf with CRLF content.
     let temp = tempdir()?;
     let root = committed_repo(&temp)?;
     git(&root, &["config", "core.autocrlf", "true"])?;
     fs::write(root.join("new.txt"), b"a\r\n")?;
-    assert_refused(&root, &[b"new.txt"], conversion)?;
-    // ...and `-text` opts the same content out of conversion.
+    add(&Repository::discover(&root)?, &[b"new.txt"])?;
+    assert_eq!(git(&root, &["cat-file", "-p", ":new.txt"])?.stdout, b"a\n");
     fs::write(root.join(".gitattributes"), b"new.txt -text\n")?;
-    add(
-        &Repository::discover(&root)?,
-        &[b"new.txt", b".gitattributes"],
-    )?;
-    assert_eq!(text(&root, &["cat-file", "-p", ":new.txt"])?, "a");
+    add(&Repository::discover(&root)?, &[b"new.txt"])?;
+    assert_eq!(
+        git(&root, &["cat-file", "-p", ":new.txt"])?.stdout,
+        b"a\r\n"
+    );
     Ok(())
 }
 

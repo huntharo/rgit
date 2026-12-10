@@ -430,7 +430,11 @@ impl State {
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
         if (kind == HistoryKind::Rebase) != onto.is_some()
             || (kind == HistoryKind::Rebase && (count == 0 || Some(todo[0]) != onto))
-            || (kind == HistoryKind::Merge && count != 1)
+            || (kind == HistoryKind::Merge
+                && (count == 0
+                    || count > super::merge::MAX_MERGE_HEADS
+                    || (position != 0 && position != count)
+                    || (fast_forward && count != 1)))
             || (position == count && !matches!(phase, Phase::Ready | Phase::Paused(_)))
             || (manual_merge_commit
                 && !matches!(phase, Phase::Publishing { .. })

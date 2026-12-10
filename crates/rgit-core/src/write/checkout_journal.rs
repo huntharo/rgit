@@ -62,6 +62,7 @@ pub(super) fn save(
         index,
         staged: Tree::new(),
         blobs,
+        private_images,
     };
     let mut data = if private_images {
         FILTER_HEADER
@@ -95,15 +96,10 @@ pub(super) fn save(
     } else {
         data.push(0);
     }
-    let projection = plan.encode()?;
     if private_images {
-        put_field(&mut data, &projection)?;
-        for (oid, bytes) in &plan.blobs {
-            put_field(&mut data, oid.as_bytes())?;
-            put_field(&mut data, bytes)?;
-        }
+        plan.encode_images(&mut data)?;
     } else {
-        data.extend_from_slice(&projection);
+        data.extend_from_slice(&plan.encode()?);
     }
     if data.len() > JOURNAL_LIMIT {
         return Err(WorkflowError::Limit("checkout recovery journal").into());
@@ -227,25 +223,12 @@ fn insert_image(
     Ok(())
 }
 
-fn decode(
-    mut data: &[u8],
-    repo: &LocalRepository,
-    private_images: bool,
-) -> Result<PatchPlan, Error> {
-    if !private_images {
-        return PatchPlan::decode(data, repo.hash());
+fn decode(data: &[u8], repo: &LocalRepository, private_images: bool) -> Result<PatchPlan, Error> {
+    if private_images {
+        PatchPlan::decode_images(data, repo.hash())
+    } else {
+        PatchPlan::decode(data, repo.hash())
     }
-    let mut plan = PatchPlan::decode(field(&mut data)?, repo.hash())?;
-    while !data.is_empty() {
-        let oid = Oid::from_bytes(repo.hash(), field(&mut data)?)?;
-        let bytes = field(&mut data)?;
-        if crate::write::hash_object(repo.hash(), crate::ObjectKind::Blob, bytes)?.oid() != oid
-            || plan.blobs.insert(oid, bytes.to_vec()).is_some()
-        {
-            return Err(malformed());
-        }
-    }
-    Ok(plan)
 }
 
 fn put_id(data: &mut Vec<u8>, id: Option<Oid>) -> Result<(), Error> {

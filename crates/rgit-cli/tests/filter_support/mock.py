@@ -13,8 +13,14 @@ def log_event(event, path=b""):
         stream.write(event + b":" + path + b"\n")
 
 
-def convert(direction, content):
+def convert(direction, content, path):
     old, new = (b"work:", b"repo:") if direction == b"clean" else (b"repo:", b"work:")
+    if path.endswith((b"-encoded.bin", b"-encoded-le.bin", b"-eol.bin")):
+        log_event(b"input-" + direction, path + b" " + content.hex().encode())
+    if path.endswith((b"-encoded.bin", b"-encoded-le.bin")):
+        bom = b"\xff\xfe" if path.endswith(b"-encoded.bin") else b""
+        old = bom + old.decode().encode("utf-16-le")
+        new = bom + new.decode().encode("utf-16-le")
     return new + content[len(old):] if content.startswith(old) else content
 
 
@@ -49,7 +55,7 @@ if command != "process":
     assert len(sys.argv) == 4
     path = os.fsencode(sys.argv[3])
     log_event(command.encode(), path)
-    sink.write(convert(command.encode(), source.read()))
+    sink.write(convert(command.encode(), source.read(), path))
     sys.exit()
 
 log_event(b"start")
@@ -93,7 +99,7 @@ while True:
         delayed[path] = content
         send(b"status=delayed\n")
     elif path in delayed:
-        assert not content
-        success(convert(direction, delayed.pop(path)))
+        assert content == (b"\xff\xfe" if path == b"delay-encoded.bin" else b"")
+        success(convert(direction, delayed.pop(path), path))
     else:
-        success(convert(direction, content))
+        success(convert(direction, content, path))

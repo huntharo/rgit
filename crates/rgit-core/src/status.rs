@@ -354,6 +354,7 @@ fn diff_entry((path, code): (Vec<u8>, u8)) -> DiffChange {
         path,
         code,
         rename: None,
+        dissimilarity: None,
     }
 }
 

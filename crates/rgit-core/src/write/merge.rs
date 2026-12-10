@@ -26,10 +26,12 @@ use super::{
 };
 
 type Blobs = BTreeMap<Oid, Vec<u8>>;
+mod directory;
 const ORIG: &[u8] = b"ORIG_HEAD";
 const MESSAGE: &[u8] = b"MERGE_MSG";
 const MODE: &[u8] = b"MERGE_MODE";
 const REBASE: &[u8] = b"rebase-merge";
+pub(super) const MAX_MERGE_HEADS: usize = 32;
 const REBASE_FILES: &[&[u8]] = &[
     b"head-name",
     b"orig-head",
@@ -156,57 +158,117 @@ impl Repository {
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<HistoryOutcome, Error> {
-        self.merge_target(target, policy, request, hooks, None)
+        self.merge_heads_with_hooks(&[target], policy, request, hooks)
     }
 
-    pub fn merge_with_verified_target(
+    pub fn merge_heads_with_hooks(
         &self,
-        target: &[u8],
+        targets: &[&[u8]],
+        policy: MergePolicy,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<HistoryOutcome, Error> {
+        self.merge_heads(targets, policy, request, hooks, None)
+    }
+
+    pub fn merge_heads_with_verified_targets(
+        &self,
+        targets: &[&[u8]],
         policy: MergePolicy,
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
         verifier: &mut crate::signing::Verifier<'_>,
     ) -> Result<HistoryOutcome, Error> {
-        self.merge_target(target, policy, request, hooks, Some(verifier))
+        self.merge_heads(targets, policy, request, hooks, Some(verifier))
     }
 
-    fn merge_target(
+    fn merge_heads(
         &self,
-        target: &[u8],
+        targets: &[&[u8]],
         policy: MergePolicy,
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
-        verifier: Option<&mut crate::signing::Verifier<'_>>,
+        mut verifier: Option<&mut crate::signing::Verifier<'_>>,
     ) -> Result<HistoryOutcome, Error> {
+        if targets.is_empty() || targets.len() > MAX_MERGE_HEADS {
+            return Err(WorkflowError::Limit("merge heads").into());
+        }
+        if targets.iter().any(|target| target.contains(&b'\n')) {
+            return Err(Error::UnsupportedCapability("newline in merge target"));
+        }
         let mut history = History::open(self, request)?;
         history.hooks = hooks;
         let (head, old) = history.start()?;
-        let target_oid = history.local.resolve_commit(target)?;
-        if let Some(verifier) = verifier {
-            let commit = history.local.store.object_database()?.read(target_oid)?;
-            if verifier.verify(ObjectKind::Commit, &commit.data)?.is_none() {
-                return Err(Error::UnsupportedCapability(
-                    "merge target has no signature",
-                ));
+        let mut candidates = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &name in targets {
+            let id = history.local.resolve_commit(name)?;
+            if seen.insert(id) {
+                if let Some(verifier) = verifier.as_deref_mut() {
+                    let commit = read_commit(&history.db, id)?;
+                    if verifier.verify(ObjectKind::Commit, &commit.data)?.is_none() {
+                        return Err(Error::UnsupportedCapability(
+                            "merge target has no signature",
+                        ));
+                    }
+                }
+                candidates.push((id, name));
             }
         }
-        let base = history.base(old, target_oid)?;
-        if base == target_oid {
-            return Ok(HistoryOutcome::UpToDate);
+        let mut remaining = Vec::new();
+        for &(id, name) in &candidates {
+            if history.is_ancestor(id, old)? {
+                continue;
+            }
+            let mut redundant = false;
+            for &(other, _) in &candidates {
+                if other != id && history.is_ancestor(id, other)? {
+                    redundant = true;
+                    break;
+                }
+            }
+            if !redundant {
+                remaining.push((id, name));
+            }
         }
-        let fast_forward = base == old && policy != MergePolicy::NoFastForward;
+        let Some(&(first, label)) = remaining.first() else {
+            return Ok(HistoryOutcome::UpToDate);
+        };
+        let fast_forward = remaining.len() == 1
+            && policy != MergePolicy::NoFastForward
+            && history.is_ancestor(old, first)?;
         if !fast_forward && policy == MergePolicy::FastForwardOnly {
             return Err(Error::UnsupportedHistory("merge is not a fast-forward"));
         }
-        let mut state = State::new(HistoryKind::Merge, head, old, vec![target_oid]);
+        let mut state = State::new(
+            HistoryKind::Merge,
+            head,
+            old,
+            remaining.iter().map(|&(id, _)| id).collect(),
+        );
         state.fast_forward = fast_forward;
         state.no_fast_forward = policy == MergePolicy::NoFastForward;
-        state.label = target.to_vec();
-        if state.label.contains(&b'\n') {
-            return Err(Error::UnsupportedCapability("newline in merge target"));
-        }
+        state.label = label.to_vec();
         state.message = if request.message.is_empty() {
-            [b"Merge branch '", target, b"'\n"].concat()
+            let mut message = if remaining.len() == 1 {
+                b"Merge branch ".to_vec()
+            } else {
+                b"Merge branches ".to_vec()
+            };
+            for (index, &(_, name)) in remaining.iter().enumerate() {
+                if index > 0 {
+                    message.extend_from_slice(if index + 1 == remaining.len() {
+                        b" and "
+                    } else {
+                        b", "
+                    });
+                }
+                message.push(b'\'');
+                message.extend_from_slice(name);
+                message.push(b'\'');
+            }
+            message.push(b'\n');
+            message
         } else {
             request.message.clone()
         };
@@ -621,6 +683,18 @@ impl State {
             .unwrap_or(ReplayAction::Pick)
     }
 
+    fn marker_contents(&self) -> Result<Vec<u8>, Error> {
+        if self.kind == HistoryKind::Merge {
+            let mut contents = Vec::new();
+            for &id in &self.todo {
+                contents.extend_from_slice(&direct(id)?);
+            }
+            Ok(contents)
+        } else {
+            direct(self.todo[self.position])
+        }
+    }
+
     fn replaying_root(&self) -> bool {
         self.root_replay && self.position == 0
     }
@@ -945,6 +1019,49 @@ impl<'a> History<'a> {
         }
     }
 
+    fn is_ancestor(&self, ancestor: Oid, tip: Oid) -> Result<bool, Error> {
+        Ok(ancestor == tip
+            || self.repo.integration_bases(ancestor.into(), tip.into())? == [ancestor.into()])
+    }
+
+    fn octopus_plan(&self, state: &State, ours: &Tree) -> Result<IntegrationPlan, Error> {
+        let mut merged = IntegrationPlan::clean(ours.clone());
+        let mut tips = vec![state.current];
+        for &tip in &state.todo {
+            let mut best = None;
+            for &parent in &tips {
+                for base in self.repo.integration_bases(parent.into(), tip.into())? {
+                    let base = base.oid();
+                    match best {
+                        Some(previous) if self.is_ancestor(base, previous)? => {}
+                        Some(previous) if !self.is_ancestor(previous, base)? => {
+                            return Err(Error::UnsupportedHistory(
+                                "multiple best octopus merge bases",
+                            ));
+                        }
+                        _ => best = Some(base),
+                    }
+                }
+            }
+            let base = best.ok_or(Error::UnsupportedHistory("unrelated integration histories"))?;
+            let mut next = IntegrationPlan::build(
+                self,
+                &self.local.tree(Some(base))?,
+                &merged.worktree,
+                &self.local.tree(Some(tip))?,
+                &state.label,
+                Some(&merged.blobs),
+            )?;
+            if !next.stages.is_empty() {
+                return Err(Error::OctopusConflict);
+            }
+            next.blobs.append(&mut merged.blobs);
+            merged = next;
+            tips.push(tip);
+        }
+        Ok(merged)
+    }
+
     fn preflight_state(&self, state: &State) -> Result<(), Error> {
         state.encode()?;
         if !self.local.store.format().reftable {
@@ -1071,7 +1188,15 @@ impl<'a> History<'a> {
         let moving = state.fast_forward
             || (state.kind == HistoryKind::Rebase && state.position == 0)
             || matches!(state.control(), Some(Control::Reset(_)));
-        let (plan, request, second) = if moving {
+        let (plan, request, second) = if state.kind == HistoryKind::Merge && state.todo.len() > 1 {
+            let mut request = self.request.clone();
+            request.message = state.message.clone();
+            (
+                self.octopus_plan(state, &ours)?,
+                Some(request),
+                Some(target),
+            )
+        } else if moving {
             (
                 IntegrationPlan::clean(self.local.tree(Some(target))?),
                 if state.replaying_root() {
@@ -1128,7 +1253,7 @@ impl<'a> History<'a> {
                 replay_label(&self.db, state.kind, target)?
             };
             (
-                IntegrationPlan::build(self, &base, &ours, &theirs, &theirs_label)?,
+                IntegrationPlan::build(self, &base, &ours, &theirs, &theirs_label, None)?,
                 Some(request),
                 second,
             )
@@ -1445,9 +1570,7 @@ impl<'a> History<'a> {
             return Err(WorkflowError::Malformed("integration phase").into());
         };
         self.local.check_head(&state.head(), Some(state.current))?;
-        if read(&self.local.git, state.kind.marker(), LIMIT)?
-            != Some(direct(state.todo[state.position])?)
-        {
+        if read(&self.local.git, state.kind.marker(), LIMIT)? != Some(state.marker_contents()?) {
             return Err(WorkflowError::Conflict(state.kind.marker().to_vec()).into());
         }
         let lock = LockFile::acquire_at(&self.local.git, b"index")?;
@@ -1552,7 +1675,21 @@ impl<'a> History<'a> {
             single_parent(&self.db, state.current)?
         };
         let mut data = [b"tree ".as_slice(), &direct(tree)?].concat();
-        for id in parent.into_iter().chain(second) {
+        let merge_heads = if state.kind == HistoryKind::Merge && second.is_some() {
+            state.todo.as_slice()
+        } else {
+            second.as_slice()
+        };
+        let mut first = parent;
+        if merge_heads.len() > 1 && !state.no_fast_forward {
+            for &head in merge_heads {
+                if self.is_ancestor(state.current, head)? {
+                    first = None;
+                    break;
+                }
+            }
+        }
+        for id in first.into_iter().chain(merge_heads.iter().copied()) {
             self.local.sync_object(id)?;
             data.extend_from_slice(b"parent ");
             data.extend_from_slice(&direct(id)?);
@@ -1712,7 +1849,7 @@ impl<'a> History<'a> {
             write_file(&dir, b"message", message)?;
             self.rebase_todo(state, &dir)?;
         }
-        write_file(git, state.kind.marker(), &direct(commit)?)
+        write_file(git, state.kind.marker(), &state.marker_contents()?)
     }
 
     fn rebase_todo(&self, state: &State, dir: &Anchor) -> Result<(), Error> {
@@ -1827,7 +1964,11 @@ impl<'a> History<'a> {
         if let Some(result) = result {
             state.current = result;
         }
-        let next = state.position + 1;
+        let next = if state.kind == HistoryKind::Merge {
+            state.todo.len()
+        } else {
+            state.position + 1
+        };
         if !state.updates.is_empty()
             && (state.position != 0 || state.root_replay)
             && !state.action(next).folds()
@@ -2151,6 +2292,7 @@ impl IntegrationPlan {
         ours: &Tree,
         theirs: &Tree,
         label: &[u8],
+        pending: Option<&Blobs>,
     ) -> Result<Self, Error> {
         let mut plan = Self::clean(Tree::new());
         let paths: BTreeSet<_> = base
@@ -2171,8 +2313,16 @@ impl IntegrationPlan {
                     stages.ours.or(stages.theirs)
                 }
                 EntryPlan::MergeBlob { mode, .. } => {
-                    let [base, ours, theirs] = [stages.base, stages.ours, stages.theirs]
-                        .map(|leaf| leaf.map(|leaf| blob(&history.db, leaf.oid)).transpose());
+                    let [base, ours, theirs] =
+                        [stages.base, stages.ours, stages.theirs].map(|leaf| {
+                            leaf.map(
+                                |leaf| match pending.and_then(|blobs| blobs.get(&leaf.oid)) {
+                                    Some(bytes) => Ok(bytes.clone()),
+                                    None => blob(&history.db, leaf.oid),
+                                },
+                            )
+                            .transpose()
+                        });
                     let (base, ours, theirs) = (
                         base?.unwrap_or_default(),
                         ours?.unwrap_or_default(),
@@ -2202,6 +2352,31 @@ impl IntegrationPlan {
             };
             if let Some(leaf) = result {
                 plan.worktree.insert((*path).clone(), leaf);
+            }
+        }
+        let moves = directory::moves(history.repo, base, ours, theirs, |entry| {
+            match pending.and_then(|blobs| blobs.get(&entry.id.oid())) {
+                Some(bytes) => Ok(bytes.clone()),
+                None => blob(&history.db, entry.id.oid()),
+            }
+        })?;
+        for movement in moves {
+            if plan.worktree.contains_key(&movement.to) || plan.stages.contains_key(&movement.from)
+            {
+                continue;
+            }
+            if let Some(leaf) = plan.worktree.remove(&movement.from) {
+                if movement.conflict {
+                    plan.stages.insert(
+                        movement.to.clone(),
+                        Stages {
+                            base: None,
+                            ours: movement.ours.then_some(leaf),
+                            theirs: (!movement.ours).then_some(leaf),
+                        },
+                    );
+                }
+                plan.worktree.insert(movement.to, leaf);
             }
         }
         // A directory and a file cannot occupy the same path. Keep the
@@ -2549,7 +2724,7 @@ pub(super) fn can_stage_resolution(repo: &Repository, git: &Anchor) -> Result<bo
             return Ok(false);
         }
         if matches!(state.phase, Phase::Stopped(_)) {
-            let expected = direct(state.todo[state.position])?;
+            let expected = state.marker_contents()?;
             if read(git, state.kind.marker(), LIMIT)? == Some(expected) {
                 return Ok(true);
             }
