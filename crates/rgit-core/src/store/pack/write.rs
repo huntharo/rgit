@@ -27,6 +27,7 @@ pub(crate) struct PackWriter<W> {
     offset: u64,
     limit: u64,
     delta: bool,
+    window: usize,
     pending: Vec<(Oid, Object)>,
     bases: [VecDeque<Base>; 4],
     #[cfg(test)]
@@ -82,11 +83,19 @@ impl<W: Write> PackWriter<W> {
             offset: 12,
             limit,
             delta: true,
+            window: WINDOW,
             pending: Vec::new(),
             bases: std::array::from_fn(|_| VecDeque::new()),
             #[cfg(test)]
             candidates: 0,
         }
+    }
+
+    pub(crate) fn with_aggressive_window(mut self, aggressive: bool) -> Self {
+        if aggressive {
+            self.window = 16;
+        }
+        self
     }
 
     pub(crate) fn without_deltas(mut self) -> Self {
@@ -172,7 +181,7 @@ impl<W: Write> PackWriter<W> {
                     depth = base.depth + 1;
                 }
             }
-            if bases.len() == WINDOW {
+            if bases.len() == self.window {
                 bases.pop_front();
             }
             bases.push_back(Base::new(self.offset, depth, object.data));

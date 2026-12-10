@@ -1,0 +1,571 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    path::Path,
+};
+
+use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
+
+use crate::{
+    BStr, Error, GraphLimits, ObjectId, Repository,
+    inspection::{decode_tree, tree_mode_bits, validate_path},
+    log_show::split_message,
+    plumbing::split_once,
+    store::odb::{ObjectDatabase, ReadSession},
+};
+
+use super::{
+    MAX_OBJECTS, MAX_PATH, MAX_TREE_PATH_BYTES, Marks, Tree, import::commit_tree, invalid,
+    load_marks, oid, write_data, write_marks, write_path,
+};
+
+#[derive(Clone, Copy, Default)]
+pub enum SignedTags {
+    #[default]
+    Abort,
+    Verbatim,
+    WarnVerbatim,
+    Strip,
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum Reencode {
+    Yes,
+    No,
+    #[default]
+    Abort,
+}
+
+#[derive(Default)]
+pub struct ExportOptions<'a> {
+    pub all: bool,
+    pub branches: bool,
+    pub tags: bool,
+    pub remotes: bool,
+    pub revisions: &'a [&'a BStr],
+    pub signed_tags: SignedTags,
+    pub reencode: Reencode,
+    pub no_data: bool,
+    pub import_marks: Option<&'a Path>,
+    pub export_marks: Option<&'a Path>,
+}
+
+impl Repository {
+    pub fn fast_export(
+        &self,
+        options: &ExportOptions<'_>,
+        mut output: impl Write,
+        mut warnings: impl Write,
+    ) -> Result<(), Error> {
+        let common = self.common_anchor()?;
+        if !self
+            .history_boundaries(&common, GraphLimits::default())?
+            .is_empty()
+        {
+            return Err(Error::UnsupportedCapability(
+                "fast-export of shallow history",
+            ));
+        }
+        let hash = self.object_hash();
+        let db = self.inner.local_object_database()?;
+        let references = self.inner.reference_names_and_ids()?;
+        let mut tips = BTreeMap::new();
+        tips.extend(
+            references
+                .iter()
+                .filter(|reference| {
+                    options.all
+                        || (options.branches && reference.name.starts_with(b"refs/heads/"))
+                        || (options.tags && reference.name.starts_with(b"refs/tags/"))
+                        || (options.remotes && reference.name.starts_with(b"refs/remotes/"))
+                })
+                .map(|r| (r.name.clone(), r.oid)),
+        );
+        let mut excluded = Vec::new();
+        for revision in options.revisions {
+            let raw: &[u8] = revision.as_ref();
+            let raw = if let Some(raw) = raw.strip_prefix(b"^") {
+                excluded.push(self.commit_id(BStr::new(raw))?.oid());
+                continue;
+            } else if let Some(at) = raw.windows(2).position(|window| window == b"..") {
+                let (left, right) = (&raw[..at], &raw[at + 2..]);
+                if right.starts_with(b".") {
+                    return Err(Error::UnsupportedCapability(
+                        "fast-export symmetric revision ranges",
+                    ));
+                }
+                let left = if left.is_empty() { b"HEAD" } else { left };
+                excluded.push(self.commit_id(BStr::new(left))?.oid());
+                if right.is_empty() { b"HEAD" } else { right }
+            } else {
+                raw
+            };
+            let id = self.resolve(BStr::new(raw))?.oid();
+            let head = self.inner.head_reference()?;
+            let name = [
+                b"".as_slice(),
+                b"refs/heads/",
+                b"refs/tags/",
+                b"refs/remotes/",
+                b"refs/",
+            ]
+            .into_iter()
+            .find_map(|prefix| {
+                let full = [prefix, raw].concat();
+                references
+                    .iter()
+                    .find(|r| r.name == full && r.oid == id)
+                    .map(|r| r.name.clone())
+            })
+            .or_else(|| (raw == b"HEAD").then_some(head.0).flatten())
+            .unwrap_or_else(|| b"refs/heads/fast-export".to_vec());
+            if let Some(prior) = tips.insert(name, id)
+                && prior != id
+            {
+                return Err(invalid(
+                    "fast-export revisions select conflicting unnamed tips",
+                ));
+            }
+        }
+        let marks = load_marks(options.import_marks, hash)?;
+        let imported = marks.iter().map(|(&key, &value)| (value, key)).collect();
+        let last_mark = marks.last_key_value().map_or(0, |(&value, _)| value);
+        let mut exporter = Exporter {
+            hash,
+            read: ReadSession::new(&db),
+            marks,
+            imported,
+            last_mark,
+            emitted: BTreeMap::new(),
+            omitted: BTreeSet::new(),
+            tags: BTreeMap::new(),
+            options,
+            work: 0,
+        };
+        exporter.exclude(excluded)?;
+
+        if let Some(stream_ref) = tips
+            .keys()
+            .find(|name| name.starts_with(b"refs/heads/"))
+            .or_else(|| tips.keys().next())
+        {
+            for &id in tips.values() {
+                exporter.history(id, stream_ref, &mut output, &mut warnings)?;
+            }
+        }
+        for (name, id) in &tips {
+            if exporter.omitted.contains(id) {
+                continue;
+            }
+            if let Some(tag) = exporter.tags.get(id) {
+                if tag != name {
+                    return Err(Error::UnsupportedCapability(
+                        "fast-export alternate ref for an annotated tag",
+                    ));
+                }
+                continue;
+            }
+            if exporter.imported.contains_key(id)
+                && exporter.read.read(*id)?.kind == ObjectKind::Tag
+            {
+                continue;
+            }
+            let reference = exporter.spelling(*id)?;
+            output.write_all(b"reset ")?;
+            output.write_all(name)?;
+            writeln!(output, "\nfrom {reference}\n")?;
+        }
+        output.flush()?;
+        write_marks(options.export_marks, &exporter.marks)
+    }
+}
+
+struct Exporter<'a> {
+    hash: HashKind,
+    read: ReadSession<&'a ObjectDatabase>,
+    options: &'a ExportOptions<'a>,
+    marks: Marks,
+    imported: BTreeMap<Oid, u32>,
+    emitted: BTreeMap<Oid, u32>,
+    last_mark: u32,
+    omitted: BTreeSet<Oid>,
+    tags: BTreeMap<Oid, Vec<u8>>,
+    work: usize,
+}
+
+impl Exporter<'_> {
+    fn known(&self, id: Oid) -> bool {
+        self.emitted.contains_key(&id) || self.imported.contains_key(&id)
+    }
+
+    fn new_mark(&mut self, id: Oid, persist: bool) -> Result<u32, Error> {
+        if self.imported.len() + self.emitted.len() >= MAX_OBJECTS {
+            return Err(invalid("fast-export mark count limit"));
+        }
+        self.last_mark = self
+            .last_mark
+            .checked_add(1)
+            .ok_or_else(|| invalid("fast-export mark number overflow"))?;
+        if persist {
+            self.marks.insert(self.last_mark, id);
+        }
+        self.emitted.insert(id, self.last_mark);
+        Ok(self.last_mark)
+    }
+
+    fn spelling(&self, id: Oid) -> Result<String, Error> {
+        if let Some(mark) = self.emitted.get(&id).or_else(|| self.imported.get(&id)) {
+            return Ok(format!(":{mark}"));
+        }
+        if self.options.no_data {
+            return Ok(ObjectId::from(id).to_string());
+        }
+        Err(invalid("missing fast-export object mark"))
+    }
+
+    fn charge(&mut self, work: usize) -> Result<(), Error> {
+        self.work = self.work.saturating_add(work);
+        if self.work > 8_000_000 {
+            return Err(invalid("fast-export history work limit"));
+        }
+        Ok(())
+    }
+
+    fn exclude(&mut self, mut pending: Vec<Oid>) -> Result<(), Error> {
+        while let Some(id) = pending.pop() {
+            if !self.omitted.insert(id) {
+                continue;
+            }
+            let object = self.read.read(id)?;
+            let parents = crate::graph::commit_parents(&object.data, self.hash)?;
+            self.charge(1 + parents.len())?;
+            pending.extend(parents.into_iter().map(ObjectId::oid));
+        }
+        Ok(())
+    }
+
+    fn history(
+        &mut self,
+        root: Oid,
+        reference: &[u8],
+        output: &mut impl Write,
+        warnings: &mut impl Write,
+    ) -> Result<(), Error> {
+        let mut visiting = BTreeSet::new();
+        let mut pending = vec![(root, false)];
+        while let Some((id, emit)) = pending.pop() {
+            if self.known(id) || self.omitted.contains(&id) {
+                continue;
+            }
+            self.charge(1)?;
+            let object = self.read.read(id)?;
+            if emit {
+                visiting.remove(&id);
+                match object.kind {
+                    ObjectKind::Commit => {
+                        self.commit(id, &object.data, reference, output)?;
+                    }
+                    ObjectKind::Tag => self.tag(id, &object.data, output, warnings)?,
+                    ObjectKind::Tree | ObjectKind::Blob => {
+                        return Err(invalid("unexpected fast-export traversal state"));
+                    }
+                }
+                continue;
+            }
+            match object.kind {
+                ObjectKind::Commit | ObjectKind::Tag => {
+                    if !visiting.insert(id) {
+                        return Err(Error::GraphCycle);
+                    }
+                    pending.push((id, true));
+                    if object.kind == ObjectKind::Commit {
+                        let parents = crate::graph::commit_parents(&object.data, self.hash)?;
+                        self.charge(parents.len())?;
+                        pending.extend(
+                            parents
+                                .into_iter()
+                                .rev()
+                                .map(|parent| (parent.oid(), false)),
+                        );
+                    } else {
+                        pending.push((tag_target(self.hash, &object.data)?, false));
+                    }
+                }
+                ObjectKind::Blob => {
+                    self.blob(id, &object.data, output)?;
+                }
+                ObjectKind::Tree => {
+                    return Err(Error::UnsupportedCapability(
+                        "fast-export of tree refs or tree tags",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn blob(&mut self, id: Oid, data: &[u8], output: &mut impl Write) -> Result<(), Error> {
+        if !self.options.no_data {
+            let mark = self.new_mark(id, false)?;
+            writeln!(output, "blob\nmark :{mark}")?;
+            write_data(output, data)?;
+        }
+        Ok(())
+    }
+
+    fn tree(&mut self, root: Oid) -> Result<Tree, Error> {
+        let mut result = Tree::new();
+        let mut pending = vec![(Vec::new(), root)];
+        let mut path_bytes = 0usize;
+        while let Some((dir, id)) = pending.pop() {
+            let object = self.read.read(id)?;
+            if object.kind != ObjectKind::Tree {
+                return Err(invalid(
+                    "fast-export tree points to an object of another kind",
+                ));
+            }
+            let rows = decode_tree(&object.data, self.hash)?;
+            self.charge(1 + rows.len())?;
+            if rows.is_empty() && !dir.is_empty() {
+                return Err(Error::UnsupportedCapability(
+                    "fast-export of nested empty trees",
+                ));
+            }
+            for row in rows {
+                let path = if dir.is_empty() {
+                    row.name.to_vec()
+                } else {
+                    [dir.as_slice(), b"/", row.name].concat()
+                };
+                path_bytes = path_bytes.saturating_add(path.len() + 1);
+                if path.len() > MAX_PATH
+                    || path_bytes > MAX_TREE_PATH_BYTES
+                    || result.len() >= MAX_OBJECTS
+                {
+                    return Err(invalid("fast-export tree path budget"));
+                }
+                validate_path(&path)?;
+                let mode = tree_mode_bits(row.mode);
+                if mode == 0o040000 {
+                    pending.push((path, row.oid));
+                } else {
+                    result.insert(path, (mode, row.oid));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn commit(
+        &mut self,
+        id: Oid,
+        bytes: &[u8],
+        reference: &[u8],
+        output: &mut impl Write,
+    ) -> Result<(), Error> {
+        let (headers, message) = split_message(bytes)?;
+        let mut author = None;
+        let mut committer = None;
+        let mut encoding = None;
+        let object_tree = commit_tree(self.hash, bytes)?;
+        let parents = crate::graph::commit_parents(bytes, self.hash)?;
+        for header in headers
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let (key, value) = split_once(header, b' ')
+                .ok_or_else(|| invalid("invalid fast-export commit header"))?;
+            match key {
+                b"tree" | b"parent" => {}
+                b"author" => author = Some(value),
+                b"committer" => committer = Some(value),
+                b"encoding" => encoding = Some(value),
+                b"gpgsig" | b"gpgsig-sha256" | b"" => {}
+                _ => {
+                    return Err(Error::UnsupportedCapability(
+                        "fast-export extra commit headers",
+                    ));
+                }
+            }
+        }
+        let (encoding, reencoded) = match (encoding, self.options.reencode) {
+            (None, _) => (None, None),
+            (Some(encoding), Reencode::No) => (Some(encoding), None),
+            (Some(_), Reencode::Abort) => {
+                return Err(invalid("fast-export commit has an encoding header"));
+            }
+            (Some(encoding), Reencode::Yes) if encoding.eq_ignore_ascii_case(b"UTF-8") => {
+                std::str::from_utf8(message)
+                    .map_err(|_| invalid("invalid UTF-8 commit message"))?;
+                (None, None)
+            }
+            (Some(encoding), Reencode::Yes)
+                if encoding.eq_ignore_ascii_case(b"ISO-8859-1")
+                    || encoding.eq_ignore_ascii_case(b"latin1") =>
+            {
+                let utf8: String = message.iter().map(|&byte| char::from(byte)).collect();
+                (None, Some(utf8.into_bytes()))
+            }
+            (Some(_), Reencode::Yes) => {
+                return Err(Error::UnsupportedCapability("fast-export commit encoding"));
+            }
+        };
+        let message = reencoded.as_deref().unwrap_or(message);
+
+        let current = self.tree(object_tree)?;
+        let first = parents
+            .first()
+            .copied()
+            .filter(|parent| !self.omitted.contains(&parent.oid()));
+        let base = if let Some(parent) = first {
+            let parent = self.read.read(parent.oid())?;
+            self.tree(commit_tree(self.hash, &parent.data)?)?
+        } else {
+            Tree::new()
+        };
+        let changed = || {
+            current
+                .iter()
+                .filter(|(name, leaf)| base.get(*name) != Some(*leaf))
+        };
+        for (_, &(mode, object)) in changed() {
+            if mode == 0o160000 || self.options.no_data || self.known(object) {
+                continue;
+            }
+            let data = self.read.read(object)?;
+            if data.kind != ObjectKind::Blob {
+                return Err(invalid("fast-export tree points to a non-blob object"));
+            }
+            self.blob(object, &data.data, output)?;
+        }
+        if first.is_none() {
+            output.write_all(b"reset ")?;
+            output.write_all(reference)?;
+            output.write_all(b"\n")?;
+        }
+        let mark = self.new_mark(id, true)?;
+        output.write_all(b"commit ")?;
+        output.write_all(reference)?;
+        writeln!(output, "\nmark :{mark}")?;
+        if let Some(author) = author {
+            write_field(output, b"author ", author)?;
+        }
+        write_field(
+            output,
+            b"committer ",
+            committer.ok_or_else(|| invalid("commit has no committer"))?,
+        )?;
+        if let Some(encoding) = encoding {
+            write_field(output, b"encoding ", encoding)?;
+        }
+        write_data(output, message)?;
+        if let Some(first) = first {
+            writeln!(output, "from {}", self.spelling(first.oid())?)?;
+        }
+        for &parent in parents.iter().skip(1) {
+            if !self.omitted.contains(&parent.oid()) {
+                writeln!(output, "merge {}", self.spelling(parent.oid())?)?;
+            }
+        }
+        for name in base.keys().filter(|name| !current.contains_key(*name)) {
+            output.write_all(b"D ")?;
+            write_path(output, name)?;
+        }
+        for (name, &(mode, object)) in changed() {
+            let reference = if mode == 0o160000 {
+                ObjectId::from(object).to_string()
+            } else {
+                self.spelling(object)?
+            };
+            write!(output, "M {mode:o} {reference} ")?;
+            write_path(output, name)?;
+        }
+        output.write_all(b"\n")?;
+        Ok(())
+    }
+
+    fn tag(
+        &mut self,
+        id: Oid,
+        bytes: &[u8],
+        output: &mut impl Write,
+        warnings: &mut impl Write,
+    ) -> Result<(), Error> {
+        let target = tag_target(self.hash, bytes)?;
+        if self.omitted.contains(&target) {
+            return Err(Error::UnsupportedCapability(
+                "fast-export tag whose target is excluded",
+            ));
+        }
+        let (headers, mut message) = split_message(bytes)?;
+        let mut name = None;
+        let mut tagger = None;
+        for header in headers
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            if let Some(value) = header.strip_prefix(b"tag ") {
+                name = Some(value);
+            } else if let Some(value) = header.strip_prefix(b"tagger ") {
+                tagger = Some(value);
+            }
+        }
+        let name = name.ok_or_else(|| invalid("tag has no name"))?;
+        let full_ref = [b"refs/tags/", name].concat();
+        rgit_kernel::refname::validate_refname(&full_ref)?;
+        self.tags.insert(id, full_ref);
+        if let Some(offset) = signature_start(message) {
+            match self.options.signed_tags {
+                SignedTags::Abort => return Err(invalid("fast-export encountered a signed tag")),
+                SignedTags::Strip => message = &message[..offset],
+                SignedTags::WarnVerbatim => {
+                    warnings.write_all(b"warning: exporting signed tag ")?;
+                    warnings.write_all(name)?;
+                    warnings.write_all(b" verbatim\n")?;
+                }
+                SignedTags::Verbatim => {}
+            }
+        }
+        let mark = self.new_mark(id, true)?;
+        write_field(output, b"tag ", name)?;
+        writeln!(output, "mark :{mark}\nfrom {}", self.spelling(target)?)?;
+        if let Some(tagger) = tagger {
+            write_field(output, b"tagger ", tagger)?;
+        }
+        write_data(output, message)
+    }
+}
+
+fn tag_target(hash: HashKind, bytes: &[u8]) -> Result<Oid, Error> {
+    let line = bytes
+        .split(|&byte| byte == b'\n')
+        .next()
+        .and_then(|line| line.strip_prefix(b"object "))
+        .ok_or_else(|| invalid("tag without target object"))?;
+    oid(hash, line)
+}
+
+fn signature_start(message: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for line in message.split_inclusive(|&byte| byte == b'\n') {
+        let line_without_lf = line.strip_suffix(b"\n").unwrap_or(line);
+        if matches!(
+            line_without_lf,
+            b"-----BEGIN PGP SIGNATURE-----"
+                | b"-----BEGIN PGP MESSAGE-----"
+                | b"-----BEGIN SIGNED MESSAGE-----"
+                | b"-----BEGIN SSH SIGNATURE-----"
+        ) {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn write_field(output: &mut impl Write, prefix: &[u8], value: &[u8]) -> Result<(), Error> {
+    output.write_all(prefix)?;
+    output.write_all(value)?;
+    output.write_all(b"\n")?;
+    Ok(())
+}

@@ -557,3 +557,149 @@ fn repack_preserves_objects_from_independent_delta_packs() -> Result {
     assert_eq!(ids(root)?, before);
     Ok(())
 }
+
+#[test]
+fn maintenance_lock_and_prefetch_preserve_reference_and_object_boundaries() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let Some(source) = fixture(hash, refs)? else {
+                continue;
+            };
+            let Some(target) = fixture(hash, refs)? else {
+                continue;
+            };
+            let path = target.path();
+            git(source.path(), &["checkout", "-b", "incoming"])?;
+            fs::write(source.path().join("tracked"), b"from remote\n")?;
+            git(source.path(), &["commit", "-qam", "remote"])?;
+            git(source.path(), &["tag", "remote-tag"])?;
+            git(
+                path,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    source.path().to_str().ok_or("fixture path")?,
+                ],
+            )?;
+            let cached = "refs/prefetch/remotes/origin/incoming";
+            let lock = path.join(".git/objects/maintenance.lock");
+            fs::write(&lock, b"foreign maintenance")?;
+            let held = rgit(path, &["maintenance", "run", "--task=prefetch"])?;
+            assert!(!held.status.success());
+            assert_eq!(fs::read(&lock)?, b"foreign maintenance");
+            assert!(
+                !git_command(path)
+                    .args(["show-ref", "--verify", cached])
+                    .output()?
+                    .status
+                    .success()
+            );
+            fs::remove_file(lock)?;
+
+            ok(path, &["maintenance", "run", "--task=prefetch"])?;
+            assert_eq!(
+                text(git(path, &["rev-parse", cached])?)?,
+                text(git(source.path(), &["rev-parse", "incoming"])?)?,
+            );
+            assert!(!path.join(".git/FETCH_HEAD").exists());
+            for absent in ["refs/remotes/origin/incoming", "refs/tags/remote-tag"] {
+                assert!(
+                    !git_command(path)
+                        .args(["show-ref", "--verify", absent])
+                        .output()?
+                        .status
+                        .success()
+                );
+            }
+            git(source.path(), &["checkout", "main"])?;
+            git(source.path(), &["branch", "-D", "incoming"])?;
+            ok(path, &["maintenance", "run", "--task=prefetch"])?;
+            assert!(
+                !git_command(path)
+                    .args(["show-ref", "--verify", cached])
+                    .output()?
+                    .status
+                    .success()
+            );
+            git(path, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gc_prune_cutoff_and_maintenance_tasks_keep_objects_addressable() -> Result {
+    let Some(fixture) = fixture("sha1", "files")? else {
+        return Ok(());
+    };
+    let root = fixture.path();
+    let old = orphan(root, "old unreachable")?;
+    let fresh = orphan(root, "fresh unreachable")?;
+    let old_path = loose_path(root, &old);
+    make_writable(&old_path)?;
+    fs::File::options()
+        .write(true)
+        .open(&old_path)?
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+    let before = ids(root)?;
+    ok(root, &["gc", "--no-prune"])?;
+    assert!(old_path.is_file());
+    ok(
+        root,
+        &[
+            "gc",
+            "--prune=2022-01-01",
+            "--keep-largest-pack",
+            "--aggressive",
+            "--quiet",
+        ],
+    )?;
+    assert!(!old_path.exists());
+    assert!(loose_path(root, &fresh).is_file());
+    assert_eq!(ids(root)?, before);
+    assert!(root.join(".git/packed-refs").is_file());
+    git(root, &["commit-graph", "verify"])?;
+
+    ok(root, &["maintenance", "run", "--task=loose-objects"])?;
+    assert!(loose_path(root, &fresh).is_file());
+    ok(root, &["maintenance", "run", "--task=loose-objects"])?;
+    assert!(!loose_path(root, &fresh).exists());
+    ok(
+        root,
+        &[
+            "maintenance",
+            "run",
+            "--task=incremental-repack",
+            "--task=pack-refs",
+            "--task=commit-graph",
+        ],
+    )?;
+    assert_eq!(ids(root)?, before);
+    pack_oracle(root)?;
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn files_ref_reader_crosses_pack_refs_publication() -> Result {
+    use lifecycle_support::crash::Paused;
+    use std::process::Command;
+
+    for hash in ["sha1", "sha256"] {
+        let Some(fixture) = fixture(hash, "files")? else {
+            continue;
+        };
+        let root = fixture.path();
+        let expected = git(root, &["show-ref"])?.stdout;
+        let mut read = Command::new(env!("CARGO_BIN_EXE_rgit"));
+        read.arg("-C").arg(root).arg("show-ref");
+        let paused = Paused::spawn(&mut read, "inspect.refs-snapshot")?;
+        ok(root, &["maintenance", "run", "--task=pack-refs"])?;
+        assert!(!root.join(".git/refs/heads/main").exists());
+        let actual = paused.release()?;
+        assert!(actual.status.success(), "{actual:?}");
+        assert_eq!(actual.stdout, expected);
+    }
+    Ok(())
+}

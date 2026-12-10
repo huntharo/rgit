@@ -31,6 +31,44 @@ pub enum Expiry {
 }
 
 impl Expiry {
+    pub fn parse(value: &str, now: i64) -> Result<Self, Error> {
+        let normalized = value.trim().to_ascii_lowercase();
+        let relative = match normalized.as_str() {
+            "never" | "false" => return Ok(Self::Never),
+            "all" => return Ok(Self::All),
+            "now" => return Ok(Self::Before(now)),
+            "yesterday" => return Ok(Self::Before(now.saturating_sub(86400))),
+            other => other
+                .split(|ch: char| ch == '.' || ch.is_ascii_whitespace())
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>(),
+        };
+        let delta = match relative.as_slice() {
+            [count, unit, "ago"] => count
+                .parse::<i64>()
+                .ok()
+                .zip(match unit.trim_end_matches('s') {
+                    "second" => Some(1),
+                    "minute" => Some(60),
+                    "hour" => Some(3600),
+                    "day" => Some(86400),
+                    "week" => Some(604800),
+                    "month" => Some(2592000),
+                    "year" => Some(31536000),
+                    _ => None,
+                })
+                .and_then(|(count, unit)| count.checked_mul(unit)),
+            _ => None,
+        };
+        let seconds = if let Some(delta) = delta {
+            now.saturating_sub(delta)
+        } else {
+            crate::dates::history_date(value)
+                .ok_or(Error::UnsupportedCapability("invalid expiry date"))?
+        };
+        Ok(Self::Before(seconds))
+    }
+
     fn includes(self, timestamp: u64) -> bool {
         match self {
             Self::Never => false,

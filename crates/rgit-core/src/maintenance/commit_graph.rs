@@ -79,18 +79,9 @@ pub(super) fn verify(storage: &Storage<'_>) -> Result<(), Error> {
         return Ok(());
     }
     check_split(storage)?;
-    let Some(raw) = read_optional(&storage.objects, PATH, MAX_METADATA)? else {
+    let Some(graph) = read_graph(storage)? else {
         return Ok(());
     };
-    let width = storage.hash.byte_len();
-    let end = raw
-        .len()
-        .checked_sub(width)
-        .ok_or_else(|| store_corrupt("truncated commit-graph"))?;
-    if loose::checksum(storage.hash, &raw[..end])?.as_bytes() != &raw[end..] {
-        return Err(crate::store::Error::Checksum("commit-graph").into());
-    }
-    let graph = commit_graph::decode(storage.hash, &raw[..end])?;
     let mut read = ReadSession::new(&storage.db);
     for commit in graph.commits {
         if read_commit(&mut read, commit.id)? != commit {
@@ -100,7 +91,61 @@ pub(super) fn verify(storage: &Storage<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_split(storage: &Storage<'_>) -> Result<(), Error> {
+fn read_graph(storage: &Storage<'_>) -> Result<Option<commit_graph::Graph>, Error> {
+    let Some(raw) = read_optional(&storage.objects, PATH, MAX_METADATA)? else {
+        return Ok(None);
+    };
+    let width = storage.hash.byte_len();
+    let end = raw
+        .len()
+        .checked_sub(width)
+        .ok_or_else(|| store_corrupt("truncated commit-graph"))?;
+    if loose::checksum(storage.hash, &raw[..end])?.as_bytes() != &raw[end..] {
+        return Err(crate::store::Error::Checksum("commit-graph").into());
+    }
+    Ok(Some(commit_graph::decode(storage.hash, &raw[..end])?))
+}
+
+pub(super) fn needs_update(storage: &Storage<'_>, threshold: usize) -> Result<bool, Error> {
+    if !storage.graph_policy()?.is_empty() {
+        return Ok(false);
+    }
+    check_split(storage)?;
+    let graph = read_graph(storage)?;
+    let known: std::collections::BTreeSet<_> = graph
+        .into_iter()
+        .flat_map(|graph| graph.commits)
+        .map(|row| row.id)
+        .collect();
+    let mut pending = Vec::new();
+    let mut read = ReadSession::new(&storage.db);
+    for (id, expected) in storage.refs()? {
+        let (id, object) = read.peel(id, None)?;
+        expect_kind(expected, object.kind)?;
+        if object.kind == ObjectKind::Commit {
+            pending.push(id);
+        }
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut edges = pending.len();
+    while let Some(id) = pending.pop() {
+        if known.contains(&id) || !visited.insert(id) {
+            continue;
+        }
+        if visited.len() >= threshold {
+            return Ok(true);
+        }
+        let commit = read_commit(&mut read, id)?;
+        edges += commit.parents.len();
+        if visited.len() >= MAX_OBJECTS || edges > MAX_EDGES {
+            return Err(crate::store::Error::Limit("commit-graph size").into());
+        }
+        pending.extend(commit.parents);
+    }
+    Ok(false)
+}
+
+pub(super) fn check_split(storage: &Storage<'_>) -> Result<(), Error> {
     if storage.objects.lstat(SPLIT)?.is_some() {
         return Err(Error::UnsupportedCapability("split commit-graph chain"));
     }

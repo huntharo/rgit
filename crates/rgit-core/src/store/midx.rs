@@ -28,6 +28,10 @@ pub(crate) struct Midx {
 }
 
 impl Midx {
+    pub(crate) fn pack_names(&self) -> &[Vec<u8>] {
+        &self.names
+    }
+
     pub(crate) fn parse(kind: HashKind, raw: Vec<u8>, pack_limit: usize) -> Result<Self, Error> {
         let body = verify_index(kind, &raw)?;
         let &[

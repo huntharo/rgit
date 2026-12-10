@@ -20,3 +20,4 @@ import RgitSpec.InspectionOutput
 import RgitSpec.Pack
 import RgitSpec.Filter
 import RgitSpec.Interactive
+import RgitSpec.RepositoryLifecycle

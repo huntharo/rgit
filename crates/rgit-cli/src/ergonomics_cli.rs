@@ -55,6 +55,8 @@ pub(crate) struct LsFilesArgs {
     #[arg(short, long)]
     unmerged: bool,
     #[arg(long)]
+    sparse: bool,
+    #[arg(long)]
     exclude_standard: bool,
     #[arg(short = 'z')]
     nul: bool,
@@ -115,6 +117,7 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                     modified: args.modified,
                     deleted: args.deleted,
                     stage: args.stage,
+                    sparse: args.sparse && prefix.is_empty(),
                     unmerged: args.unmerged,
                     exclude_standard: args.exclude_standard,
                 },

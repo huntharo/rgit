@@ -1,9 +1,12 @@
 //! Local references and revision lookup.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use rgit_kernel::refname::validate_refname;
 
-use crate::fsx::{Anchor, Kind};
+use crate::fsx::{Anchor, Kind, Meta};
 
 use super::{
     Error, HashKind, ObjectKind, Oid, Repository, odb::ReadSession, oid_from_hex, read_optional,
@@ -108,6 +111,9 @@ impl Repository {
                 ] {
                     collect(&self.git, prefix, &mut names, true, false)?;
                 }
+            }
+            if let Some(latest) = refs.replaced_packed()? {
+                names.extend(latest.keys().cloned());
             }
         }
         let mut result = Vec::new();
@@ -534,6 +540,8 @@ impl Repository {
 struct RefView<'a> {
     repo: &'a Repository,
     packed: BTreeMap<Vec<u8>, PackedRef>,
+    packed_meta: Option<Meta>,
+    replaced_packed: OnceCell<BTreeMap<Vec<u8>, PackedRef>>,
     kind: HashKind,
     table: Option<BTreeMap<Vec<u8>, Value>>,
 }
@@ -555,8 +563,7 @@ impl<'a> RefView<'a> {
                 // They are read by their workflows and omitted from ref DWIM.
                 if matches!(
                     entry.key.as_slice(),
-                    b"ORIG_HEAD"
-                        | b"AUTO_MERGE"
+                    b"AUTO_MERGE"
                         | b"CHERRY_PICK_HEAD"
                         | b"REVERT_HEAD"
                         | b"REBASE_HEAD"
@@ -586,20 +593,39 @@ impl<'a> RefView<'a> {
             return Ok(Self {
                 repo,
                 packed: BTreeMap::new(),
+                packed_meta: None,
+                replaced_packed: OnceCell::new(),
                 kind,
                 table: Some(values),
             });
         }
+        let packed_meta = repo.shared().lstat(b"packed-refs")?;
         let packed = read_optional(repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)?
             .map(|bytes| parse_packed(&bytes, kind))
             .transpose()?
             .unwrap_or_default();
+        crate::write::failpoint("inspect.refs-snapshot")?;
         Ok(Self {
             repo,
             packed,
+            packed_meta,
+            replaced_packed: OnceCell::new(),
             kind,
             table: None,
         })
+    }
+
+    fn replaced_packed(&self) -> Result<Option<&BTreeMap<Vec<u8>, PackedRef>>, Error> {
+        if self.replaced_packed.get().is_none()
+            && self.repo.shared().lstat(b"packed-refs")? != self.packed_meta
+        {
+            let latest = read_optional(self.repo.shared(), b"packed-refs", PACKED_REFS_LIMIT)?
+                .map(|bytes| parse_packed(&bytes, self.kind))
+                .transpose()?
+                .unwrap_or_default();
+            let _ = self.replaced_packed.set(latest);
+        }
+        Ok(self.replaced_packed.get())
     }
 
     fn value(&self, name: &[u8]) -> Result<Option<Value>, Error> {
@@ -613,17 +639,31 @@ impl<'a> RefView<'a> {
             self.repo.shared()
         };
         // Descending through a leaf or looking up a directory does not name a ref.
-        let packed = || self.packed.get(name).copied().map(Value::Direct);
+        let packed = || -> Result<Option<Value>, Error> {
+            if let Some(reference) = self.packed.get(name) {
+                return Ok(Some(Value::Direct(*reference)));
+            }
+            if local || !name.starts_with(b"refs/") {
+                return Ok(None);
+            }
+            // A pack-refs writer can remove the loose file after this view
+            // captured packed-refs. Check for its whole-file replacement.
+            Ok(self
+                .replaced_packed()?
+                .and_then(|latest| latest.get(name))
+                .copied()
+                .map(Value::Direct))
+        };
         match root.lstat(name) {
             Ok(Some(meta)) if meta.kind != Kind::Dir => {}
-            Ok(_) => return Ok(packed()),
+            Ok(_) => return packed(),
             Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => {
-                return Ok(packed());
+                return packed();
             }
             Err(error) => return Err(error.into()),
         }
         let Some(bytes) = read_optional(root, name, REF_LIMIT)? else {
-            return Ok(packed());
+            return packed();
         };
         let bytes = bytes.trim_ascii_end();
         if let Some(symref) = bytes.strip_prefix(b"ref:") {
@@ -654,6 +694,11 @@ impl<'a> RefView<'a> {
     }
 
     fn resolve_name(&self, name: &[u8]) -> Result<Oid, Error> {
+        if name == b"ORIG_HEAD"
+            && let Some(reference) = self.follow(name)?
+        {
+            return Ok(reference.oid);
+        }
         if name == b"HEAD" || name.starts_with(b"refs/") {
             validate_name(name)?;
             return self

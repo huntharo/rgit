@@ -65,6 +65,11 @@ def commands(argv):
 def main():
     root, phase = sys.argv[1], sys.argv[2]
     to_run = commands(sys.argv[3:])
+    stream_path = os.environ.get("RGIT_TEST_APFS_STDIN")
+    stream = None
+    if stream_path is not None:
+        with open(stream_path, "rb") as source:
+            stream = source.read()
     assert sys.platform == "darwin"
     assert phase in ("live", "final-unmap")
     libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
@@ -121,7 +126,7 @@ def main():
             f"ctime_ns {before.st_ctime_ns} {after.st_ctime_ns}"
         )
         for command in to_run:
-            stdin = None
+            stdin = stream
             if command[0] == "::stdin-yes::":
                 command = command[1:]
                 stdin = b"y\n"

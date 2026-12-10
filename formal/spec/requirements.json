@@ -1793,6 +1793,90 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::external_fetch_crash_preserves_tracking_ref_and_retries"
+    },
+    "REQ-WRITE-471": {
+      "statement": "Unpublished fast-import input leaves the original object store and refs visible.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RepositoryLifecycle.quarantine_keeps_original_store"
+    },
+    "REQ-WRITE-472": {
+      "statement": "A crash cut in the fast-import publication sequence leaves every visible ref connected to the original object store or the verified replacement pack.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RepositoryLifecycle.published_names_resolve_at_every_cut"
+    },
+    "REQ-OBJ-471": {
+      "statement": "GC keeps an unexpired loose object when pruning by age.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RepositoryLifecycle.prune_retains_unexpired"
+    },
+    "REQ-OBJ-472": {
+      "statement": "GC can remove an expired loose name only while a packed copy remains addressable.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RepositoryLifecycle.prune_preserves_addressability"
+    },
+    "REQ-OBJ-473": {
+      "statement": "C Git and rgit exchange fast streams preserving refs, merge parents, and binary data on both hashes and both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io.rs::fast_streams_round_trip_with_c_git_on_each_hash_and_ref_backend"
+    },
+    "REQ-WRITE-473": {
+      "statement": "Oversized and incomplete stream framing exposes neither objects nor refs before a checkpoint.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io.rs::malformed_streams_keep_the_object_store_private"
+    },
+    "REQ-WRITE-474": {
+      "statement": "After interruption before and after pack index publication in fast-import, retry preserves the old refs until the new pack is durable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io.rs::fast_import_aborts_at_quarantine_and_verified_pack_cuts"
+    },
+    "REQ-IDX-471": {
+      "statement": "C Git and rgit exchange native sparse-directory entries using both hashes, both ref backends, and index versions 3 and 4.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_directory_indexes_interoperate_across_hashes_ref_backends_and_index_versions"
+    },
+    "REQ-WRITE-475": {
+      "statement": "Staging and history transitions keep sparse-out paths absent and preserve untracked files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_projection_applies_through_index_and_history_workflows"
+    },
+    "REQ-OBJ-474": {
+      "statement": "GC and maintenance retain addressable replacements, respect precise prune dates, and preserve young loose objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_prune_cutoff_and_maintenance_tasks_keep_objects_addressable"
+    },
+    "REQ-WRITE-476": {
+      "statement": "Maintenance respects a foreign operation lock and prefetch writes only into its private ref namespace.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::maintenance_lock_and_prefetch_preserve_reference_and_object_boundaries"
+    },
+    "REQ-APFS-471": {
+      "statement": "Fast import updates refs while preserving changes to a separate tracked file from live and finally unmapped APFS mappings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io.rs::native_apfs_live_and_final_unmap_fast_import_preserves_tracked_bytes"
+    },
+    "REQ-WRITE-477": {
+      "statement": "A files-ref reader holding the original packed-refs snapshot observes the ref after maintenance removes its loose copy.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::files_ref_reader_crosses_pack_refs_publication"
+    },
+    "REQ-OBJ-475": {
+      "statement": "Incremental marks and signed tag policies preserve the same reference targets as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io.rs::incremental_export_and_signed_tag_policies_match_c_git"
     }
   }
 }

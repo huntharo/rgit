@@ -99,6 +99,10 @@ impl<'a> Quarantine<'a> {
         })
     }
 
+    pub(crate) fn anchor(&self) -> Result<Anchor, Error> {
+        self.directory.anchor()
+    }
+
     pub(crate) fn create_pack(&self) -> Result<File, Error> {
         self.directory.confirm()?;
         Ok(self

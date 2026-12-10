@@ -4,11 +4,15 @@ mod commit_graph;
 mod fsck;
 mod gc;
 pub mod pack_plumbing;
+mod pack_refs;
 mod repack;
+mod run;
 
 pub use clean::{CleanMode, CleanOptions};
 pub use fsck::{FsckOptions, FsckReport};
+pub use gc::{GcOptions, Prune};
 pub use repack::RepackOptions;
+pub use run::{MaintenanceOptions, Task};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -174,7 +178,7 @@ impl<'a> Storage<'a> {
     }
 
     fn index_roots(&self, git: &Anchor, roots: &mut Roots) -> Result<(), Error> {
-        for entry in self.repo.read_index_anchored(git)?.entries {
+        for entry in self.repo.read_index_raw_anchored(git)?.entries {
             if entry.mode != 0o160000 && !entry.intent_to_add {
                 // Git can use the canonical empty tree without storing it.
                 let kind = if entry.mode == 0o040000 {

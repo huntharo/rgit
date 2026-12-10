@@ -114,7 +114,7 @@ impl std::fmt::Display for AddRefusal {
             ),
             Self::SkipWorktree(path) => write!(
                 f,
-                "'{}' has the skip-worktree bit; sparse staging is unsupported",
+                "'{}' is outside the sparse checkout or marked skip-worktree",
                 show(path)
             ),
             Self::AssumeUnchanged(path) => write!(
@@ -279,8 +279,11 @@ impl Repository {
         super::object::check_object_store(anchors.common)?;
         config.resolve_conflicts = super::am::resolving(self, anchors.git)?
             || super::merge::can_stage_resolution(self, anchors.git)?;
+        let sparse = super::sparse_checkout::SparseWorking::open(self, &git)?;
         for _ in 0..2 {
-            if let Some(outcome) = self.add_attempt(&anchors, &pathspecs, config)? {
+            if let Some(outcome) =
+                self.add_attempt(&anchors, &pathspecs, config, sparse.as_ref())?
+            {
                 return Ok(outcome);
             }
         }
@@ -294,6 +297,7 @@ impl Repository {
     ) -> Result<Prepared, Error> {
         let mut config = self.add_preflight_config()?;
         config.tracked_only = true;
+        let sparse = super::sparse_checkout::SparseWorking::open(self, &anchors.git)?;
         self.prepare_add(
             &AddAnchors {
                 worktree,
@@ -302,6 +306,7 @@ impl Repository {
             },
             &[Vec::new()],
             config,
+            sparse.as_ref(),
         )?
         .ok_or_else(|| refuse(AddRefusal::IndexChanged))
     }
@@ -335,9 +340,6 @@ impl Repository {
         let flag = |key: &str, default: bool| -> Result<bool, Error> {
             Ok(self.config_bool(key)?.unwrap_or(default))
         };
-        if flag("core.sparseCheckout", false)? || flag("index.sparse", false)? {
-            return Err(Error::UnsupportedCapability("sparse checkout"));
-        }
         Ok(AddConfig {
             symlinks: flag("core.symlinks", true)?,
             filemode: flag("core.fileMode", true)?,
@@ -357,10 +359,11 @@ impl Repository {
         anchors: &AddAnchors,
         pathspecs: &[Vec<u8>],
         config: AddConfig,
+        sparse: Option<&super::sparse_checkout::SparseWorking<'_>>,
     ) -> Result<Option<AddOutcome>, Error> {
         use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication, Target};
 
-        let Some(prepared) = self.prepare_add(anchors, pathspecs, config)? else {
+        let Some(prepared) = self.prepare_add(anchors, pathspecs, config, sparse)? else {
             return Ok(None);
         };
         let hash = prepared.state.hash;
@@ -455,6 +458,7 @@ impl Repository {
         anchors: &AddAnchors,
         pathspecs: &[Vec<u8>],
         config: AddConfig,
+        sparse: Option<&super::sparse_checkout::SparseWorking<'_>>,
     ) -> Result<Option<Prepared>, Error> {
         let wt = anchors.worktree;
         // Decode exactly the bytes read through the Git directory anchor;
@@ -491,6 +495,9 @@ impl Repository {
             state: &state,
             tracked: &tracked,
             config,
+            sparse: sparse
+                .map(super::sparse_checkout::SparseWorking::rules)
+                .transpose()?,
             selected: &mut selected,
             fresh: &mut fresh,
         };
@@ -954,6 +961,7 @@ struct Expander<'a> {
     state: &'a IndexState,
     tracked: &'a BTreeMap<Vec<u8>, Tracked>,
     config: AddConfig,
+    sparse: Option<super::sparse_checkout::SparseMatcher<'a>>,
     selected: &'a mut BTreeSet<Vec<u8>>,
     fresh: &'a mut BTreeSet<Vec<u8>>,
 }
@@ -961,6 +969,7 @@ struct Expander<'a> {
 impl Expander<'_> {
     fn expand(&mut self, spec: &[u8]) -> Result<(), Error> {
         let mut any_tracked = false;
+        let mut any_sparse = false;
         let prefix = {
             let mut prefix = spec.to_vec();
             if !prefix.is_empty() {
@@ -975,12 +984,39 @@ impl Expander<'_> {
             .take_while(|(path, _)| path.starts_with(&prefix))
             .map(|(path, slot)| (path.clone(), *slot));
         for (path, slot) in exact.into_iter().chain(under) {
+            if self
+                .sparse
+                .as_mut()
+                .map(|rules| rules.includes(&path))
+                .transpose()?
+                == Some(false)
+                && !slot.conflicted
+            {
+                if path == spec {
+                    return Err(refuse(AddRefusal::SkipWorktree(path)));
+                }
+                any_sparse = true;
+                continue;
+            }
             any_tracked = true;
             check_replaceable(self.state, &path, slot, self.config.resolve_conflicts)?;
             self.selected.insert(path);
         }
 
         let located = self.locate(spec)?;
+        if !spec.is_empty()
+            && !any_tracked
+            && let Some(rules) = &mut self.sparse
+        {
+            let outside = match located {
+                Located::Entry(DiskKind::Directory) => !rules.visits_directory(spec)?,
+                Located::Missing if any_sparse => true,
+                _ => !rules.includes(spec)?,
+            };
+            if outside {
+                return Err(refuse(AddRefusal::SkipWorktree(spec.to_vec())));
+            }
+        }
         if self.config.tracked_only {
             if !any_tracked && !spec.is_empty() {
                 return Err(refuse(AddRefusal::PathspecNoMatch(spec.to_vec())));
@@ -1102,6 +1138,15 @@ impl Expander<'_> {
                 path.extend_from_slice(&name);
                 match kind {
                     Kind::Dir => {
+                        if self
+                            .sparse
+                            .as_mut()
+                            .map(|rules| rules.visits_directory(&path))
+                            .transpose()?
+                            == Some(false)
+                        {
+                            continue;
+                        }
                         if let Some(slot) = self.tracked.get(&path)
                             && let Some(position) = slot.stage0
                             && self.state.entries[position].mode == 0o160000
@@ -1121,7 +1166,15 @@ impl Expander<'_> {
                         pending.push(path);
                     }
                     Kind::File { .. } | Kind::Symlink => {
-                        if self.tracked.contains_key(&path) || self.excluded(&path, false)? {
+                        if self
+                            .sparse
+                            .as_mut()
+                            .map(|rules| rules.includes(&path))
+                            .transpose()?
+                            == Some(false)
+                            || self.tracked.contains_key(&path)
+                            || self.excluded(&path, false)?
+                        {
                             continue;
                         }
                         crate::inspection::validate_path(&path)?;
@@ -1719,6 +1772,17 @@ impl Repository {
         super::failpoint("inspect.before-index-read")?;
         let read = read_index_bytes(git)?;
         self.decode_read_index(read.as_ref())
+    }
+
+    /// Read the stored rows without expanding sparse directories.
+    pub(crate) fn read_index_raw_anchored(&self, git: &Anchor) -> Result<IndexState, Error> {
+        super::failpoint("inspect.before-index-read")?;
+        match read_index_bytes(git)? {
+            Some((bytes, modified)) => {
+                crate::inspection::decode_index(&bytes, self.object_hash(), modified)
+            }
+            None => self.decode_read_index(None),
+        }
     }
 
     fn decode_read_index(

@@ -150,11 +150,22 @@ impl IndexSnapshot {
     }
 
     pub(super) fn decode(&self, repo: &LocalRepository) -> Result<IndexState, Error> {
+        self.decode_for_projection(repo, false)
+    }
+
+    pub(super) fn decode_for_projection(
+        &self,
+        repo: &LocalRepository,
+        sparse: bool,
+    ) -> Result<IndexState, Error> {
         for (section, key) in [
             (b"core".as_slice(), b"splitindex".as_slice()),
             (b"core", b"sparsecheckout"),
             (b"index", b"sparse"),
         ] {
+            if sparse && key != b"splitindex" {
+                continue;
+            }
             for config in [Some(repo.store.config()), repo.store.worktree_config()]
                 .into_iter()
                 .flatten()
@@ -175,6 +186,15 @@ impl IndexSnapshot {
                 modified,
             },
         };
+        if index.entries.iter().any(|entry| entry.mode == 0o040000) {
+            if !sparse {
+                return Err(Error::UnsupportedCapability("sparse index"));
+            }
+            index = crate::inspection::expand_sparse_index(
+                index,
+                &repo.store.local_object_database()?,
+            )?;
+        }
         index.version = repo.index_version(self.bytes())?;
         Ok(index)
     }
@@ -202,13 +222,17 @@ impl LocalRepository {
 }
 
 pub(super) fn indexed(entries: &[StoredEntry]) -> Result<Tree, Error> {
+    indexed_projection(entries, false)
+}
+
+pub(super) fn indexed_projection(entries: &[StoredEntry], sparse: bool) -> Result<Tree, Error> {
     let mut map = BTreeMap::new();
     for entry in entries {
         if entry.stage != 0 {
             return Err(Error::UnmergedIndex);
         }
         if entry.assume_valid
-            || entry.skip_worktree
+            || (entry.skip_worktree && !sparse)
             || entry.intent_to_add
             || entry.mode == 0o160000
         {

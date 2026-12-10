@@ -8,7 +8,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::Error;
+use crate::{
+    Error,
+    reftable::{Change, LogChange, RefValue, Stack},
+};
 
 use super::{
     LockFile,
@@ -18,7 +21,8 @@ use super::{
     },
     failpoint,
     refs::create_ref_dirs,
-    switch::{Checkout, IndexSnapshot, Leaf, tree_index},
+    sparse_checkout::{SparsePaths, SparseWorking},
+    switch::{Checkout, IndexSnapshot, Leaf, encode_index, entry},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,15 +44,23 @@ impl LocalRepository {
         } else {
             Some(self.workdir()?)
         };
+        let sparse = if wt.is_some() {
+            SparseWorking::for_local(self)?
+        } else {
+            None
+        };
         let snapshot = wt.map(|_| IndexSnapshot::read(&self.git)).transpose()?;
-        let checkout = if let Some(snapshot) = &snapshot {
+        let checkout = if let (Some(snapshot), Some(wt)) = (&snapshot, wt) {
             let target = self.tree(Some(id))?;
-            let bytes = tree_index(self, snapshot.bytes(), &target)?;
             let db = self.store.object_database().map_err(boxed)?;
-            let entries = snapshot.decode(self)?.entries;
+            let input = snapshot.decode_for_projection(self, sparse.is_some())?;
+            let entries = input.entries;
             let mut source = std::collections::BTreeMap::new();
             for entry in entries {
-                if entry.skip_worktree || entry.assume_valid || entry.mode == 0o160000 {
+                if (entry.skip_worktree && sparse.is_none())
+                    || entry.assume_valid
+                    || entry.mode == 0o160000
+                {
                     return Err(Error::UnsupportedCapability("special index entries"));
                 }
                 source.insert(
@@ -59,14 +71,27 @@ impl LocalRepository {
                     },
                 );
             }
+            let paths: BTreeSet<_> = source.keys().chain(target.keys()).cloned().collect();
+            let visibility = SparsePaths::classify(sparse.as_ref(), wt, &paths)?;
+            let rows: Vec<_> = target
+                .iter()
+                .map(|(path, &leaf)| {
+                    let mut row = entry(path, leaf);
+                    row.skip_worktree = visibility.skipped.contains(path);
+                    row
+                })
+                .collect();
+            let bytes = encode_index(self.hash(), input.version, &rows)?;
             let plan = if mode == ResetMode::Hard {
-                let paths = source
-                    .keys()
-                    .chain(target.keys())
-                    .cloned()
-                    .collect::<BTreeSet<_>>();
+                let paths = paths.difference(&visibility.outside).cloned().collect();
                 Some(Checkout::new(
-                    self, wt, &source, &target, &paths, false, &db,
+                    self,
+                    Some(wt),
+                    &source,
+                    &target,
+                    &paths,
+                    false,
+                    &db,
                 )?)
             } else {
                 for leaf in target.values() {
@@ -82,6 +107,28 @@ impl LocalRepository {
         } else {
             None
         };
+        if let Some(stack) = self.store.transport_reftable()? {
+            return self.reset_reftable(&stack, &head, old, id, || {
+                let Some((bytes, plan)) = &checkout else {
+                    return Ok(());
+                };
+                let mut lock = LockFile::acquire_at(&self.git, b"index")?;
+                let snapshot = snapshot
+                    .as_ref()
+                    .ok_or(WorkflowError::Malformed("missing reset index snapshot"))?;
+                snapshot.confirm(&self.git)?;
+                lock.write_all(bytes)?;
+                lock.sync_content()?;
+                failpoint("reset.before-worktree")?;
+                lock.confirm_ownership()?;
+                if let (Some(wt), Some(plan)) = (wt, plan) {
+                    plan.apply(wt, None)?;
+                }
+                failpoint("reset.after-worktree")?;
+                lock.publish_synced()?;
+                failpoint("reset.after-index")
+            });
+        }
         let signature = self.log_identity()?;
         let orig = read(&self.git, b"ORIG_HEAD", 4096)?;
         preflight_path(&self.git, b"logs/HEAD")?;
@@ -184,5 +231,65 @@ impl LocalRepository {
             }
             .into()
         })
+    }
+    fn reset_reftable(
+        &self,
+        stack: &Stack,
+        head: &Head,
+        old: Option<rgit_kernel::oid::Oid>,
+        new: rgit_kernel::oid::Oid,
+        before_publish: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if self.git.id()? != self.common.id()? {
+            return Err(Error::UnsupportedCapability(
+                "reset in a linked reftable worktree",
+            ));
+        }
+        let direct = |id: rgit_kernel::oid::Oid| RefValue::Direct(id.as_bytes().to_vec());
+        let (name, checks) = match head {
+            Head::Branch(name) => (
+                name.clone(),
+                vec![(HEAD.to_vec(), Some(RefValue::Symbolic(name.clone())))],
+            ),
+            Head::Detached(_) => (HEAD.to_vec(), Vec::new()),
+        };
+        let mut log = self.table_log(b"reset: moving HEAD")?;
+        if let Some(old) = old {
+            log.old = old.as_bytes().to_vec();
+        }
+        log.new = new.as_bytes().to_vec();
+        let mut logs = vec![LogChange {
+            name: HEAD.to_vec(),
+            value: Some(log.clone()),
+        }];
+        if name != HEAD {
+            logs.push(LogChange {
+                name: name.clone(),
+                value: Some(log),
+            });
+        }
+        let mut changes = vec![Change {
+            name,
+            expected: old.map(direct),
+            value: direct(new),
+        }];
+        let guard = self.worktrees_lock()?;
+        let head_lock = LockFile::acquire_at(&self.git, HEAD)?;
+        self.check_head(head, old)?;
+        if let Some(old) = old {
+            changes.push(Change {
+                name: b"ORIG_HEAD".to_vec(),
+                expected: stack.reference(b"ORIG_HEAD").map_err(boxed)?,
+                value: direct(old),
+            });
+        }
+        let fold = self.store.settings().ignore_case;
+        stack
+            .update_scripting(&changes, &logs, &checks, fold, || {
+                guard.confirm_ownership()?;
+                head_lock.confirm_ownership()?;
+                before_publish().map_err(Into::into)
+            })
+            .map_err(boxed)
     }
 }

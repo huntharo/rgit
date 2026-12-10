@@ -22,7 +22,11 @@ use super::{
     rebase::interactive::{self, Control, Interactive, Pause, Runner, Step},
     rebase::{JOURNAL, LIMIT, Phase, ReplayAction, State, linear_commits, single_parent},
     refs::{create_ref_dirs, format_signature},
-    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed, validate_names},
+    sparse_checkout::{SparsePaths, SparseWorking},
+    switch::{
+        Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed_projection,
+        validate_names,
+    },
 };
 
 type Blobs = BTreeMap<Oid, Vec<u8>>;
@@ -127,7 +131,7 @@ impl Repository {
     }
 
     pub(crate) fn preflight_integration(&self, request: &CommitRequest) -> Result<(), Error> {
-        History::open(self, request)?.start().map(|_| ())
+        History::open_merge(self, request)?.start().map(|_| ())
     }
 
     pub(crate) fn integration_branch(&self) -> Result<Option<Vec<u8>>, Error> {
@@ -196,7 +200,7 @@ impl Repository {
         if targets.iter().any(|target| target.contains(&b'\n')) {
             return Err(Error::UnsupportedCapability("newline in merge target"));
         }
-        let mut history = History::open(self, request)?;
+        let mut history = History::open_merge(self, request)?;
         history.hooks = hooks;
         let (head, old) = history.start()?;
         let mut candidates = Vec::new();
@@ -508,7 +512,11 @@ impl Repository {
         hooks: Option<CommitHooks<'_>>,
         sequence: Option<&dyn Runner>,
     ) -> Result<HistoryOutcome, Error> {
-        let mut history = History::open(self, request)?;
+        let mut history = if kind == HistoryKind::Merge {
+            History::open_merge(self, request)?
+        } else {
+            History::open(self, request)?
+        };
         history.hooks = hooks;
         history.sequence = sequence;
         let guard = history.local.worktrees_lock()?;
@@ -615,7 +623,10 @@ impl Repository {
             return Ok(None);
         };
         if externally_finished(&git, &state)? {
-            let history = History::open_for_commit(self, request)?;
+            let mut history = History::open_for_commit(self, request)?;
+            if state.kind == HistoryKind::Merge {
+                history.enable_sparse()?;
+            }
             let _guard = history.local.worktrees_lock()?;
             history.clean_external_merge(&state)?;
             return Ok(None);
@@ -625,7 +636,8 @@ impl Repository {
                 "commit during integration; use --continue or --abort",
             ));
         }
-        let history = History::open_for_commit(self, request)?;
+        let mut history = History::open_for_commit(self, request)?;
+        history.enable_sparse()?;
         let _guard = history.local.worktrees_lock()?;
         if State::load(&git, self.object_hash())?
             .as_ref()
@@ -728,6 +740,7 @@ struct History<'a> {
     db: ObjectDatabase,
     request: &'a CommitRequest,
     hooks: Option<CommitHooks<'a>>,
+    sparse: Option<SparseWorking<'a>>,
     sequence: Option<&'a dyn Runner>,
 }
 
@@ -900,6 +913,39 @@ impl<'a> History<'a> {
         Self::open_for_commit(repo, request)
     }
 
+    fn open_merge(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
+        let mut history = Self::open(repo, request)?;
+        history.enable_sparse()?;
+        Ok(history)
+    }
+
+    fn enable_sparse(&mut self) -> Result<(), Error> {
+        self.sparse = SparseWorking::open(self.repo, self.repo.inner.git_anchor())?;
+        Ok(())
+    }
+
+    fn decode(&self, snapshot: &IndexSnapshot) -> Result<crate::inspection::IndexState, Error> {
+        snapshot.decode_for_projection(&self.local, self.sparse.is_some())
+    }
+
+    fn indexed(&self, snapshot: &IndexSnapshot) -> Result<Tree, Error> {
+        indexed_projection(&self.decode(snapshot)?.entries, self.sparse.is_some())
+    }
+
+    fn worktree_projection(&self, tree: &Tree) -> Result<Option<Tree>, Error> {
+        let Some(sparse) = &self.sparse else {
+            return Ok(None);
+        };
+        let mut rules = sparse.rules()?;
+        let mut visible = Tree::new();
+        for (path, &leaf) in tree {
+            if rules.includes(path)? {
+                visible.insert(path.clone(), leaf);
+            }
+        }
+        Ok(Some(visible))
+    }
+
     fn open_for_commit(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
         repo.inspection_execution_policy()?;
         repo.refuse_unsupported_commit_encoding()?;
@@ -931,6 +977,7 @@ impl<'a> History<'a> {
             db,
             request,
             hooks: None,
+            sparse: None,
             sequence: None,
         })
     }
@@ -986,12 +1033,12 @@ impl<'a> History<'a> {
             return Err(WorkflowError::Conflict(JOURNAL.to_vec()).into());
         }
         let snapshot = IndexSnapshot::read(git)?;
-        indexed(&snapshot.decode(&self.local)?.entries)?;
+        self.indexed(&snapshot)?;
         remove_file(git, JOURNAL)
     }
 
     fn clean(&self, tree: &Tree, index: &IndexSnapshot) -> Result<(), Error> {
-        let staged = indexed(&index.decode(&self.local)?.entries)?;
+        let staged = self.indexed(index)?;
         if &staged != tree {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
@@ -1004,7 +1051,13 @@ impl<'a> History<'a> {
             false,
             &self.db,
         )?;
-        checkout.require_clean_tree(&self.local, self.local.workdir()?, tree, &self.db)
+        let visible = self.worktree_projection(tree)?;
+        checkout.require_clean_tree(
+            &self.local,
+            self.local.workdir()?,
+            visible.as_ref().unwrap_or(tree),
+            &self.db,
+        )
     }
 
     fn base(&self, left: Oid, right: Oid) -> Result<Oid, Error> {
@@ -1178,7 +1231,7 @@ impl<'a> History<'a> {
         self.local.check_head(&state.head(), Some(state.current))?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         let ours = self.local.tree(Some(state.current))?;
-        if indexed(&snapshot.decode(&self.local)?.entries)? != ours {
+        if self.indexed(&snapshot)? != ours {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
         let target = match state.control() {
@@ -1259,22 +1312,46 @@ impl<'a> History<'a> {
             )
         };
         validate_names(&self.local, plan.worktree.keys().map(Vec::as_slice))?;
+        let wt = self.local.workdir()?;
+        let all_paths = ours
+            .keys()
+            .chain(plan.worktree.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let projection = SparsePaths::classify(self.sparse.as_ref(), wt, &all_paths)?;
         let bytes = plan.index(
             self.local.hash(),
             self.local.index_version(snapshot.bytes())?,
+            &projection.skipped,
         )?;
-        let paths = changed_paths(&ours, &plan.worktree);
-        let wt = self.local.workdir()?;
+        let mut paths = changed_paths(&ours, &plan.worktree);
+        paths.retain(|path| !projection.outside.contains(path) || plan.stages.contains_key(path));
+        let mut checkout_source = None;
+        if self.sparse.is_some() && !plan.stages.is_empty() {
+            let mut source = ours.clone();
+            for path in plan.stages.keys() {
+                if projection.skipped.contains(path) {
+                    source.remove(path);
+                }
+            }
+            checkout_source = Some(source);
+        }
         let mut checkout = Checkout::with_blobs(
             &self.local,
             Some(wt),
-            &ours,
+            checkout_source.as_ref().unwrap_or(&ours),
             &plan.worktree,
             &paths,
             true,
             (&self.db, Some(&plan.blobs)),
         )?;
-        checkout.require_clean_tree(&self.local, wt, &ours, &self.db)?;
+        let visible = self.worktree_projection(&ours)?;
+        checkout.require_clean_tree(
+            &self.local,
+            wt,
+            visible.as_ref().unwrap_or(&ours),
+            &self.db,
+        )?;
         Ok(Prepared {
             checkout,
             snapshot,
@@ -1509,8 +1586,8 @@ impl<'a> History<'a> {
     fn conflicts(&self) -> Result<Vec<Vec<u8>>, Error> {
         self.repo.rerere_automatic()?;
         let snap = IndexSnapshot::read(&self.local.git)?;
-        Ok(snap
-            .decode(&self.local)?
+        Ok(self
+            .decode(&snap)?
             .entries
             .into_iter()
             .filter(|entry| entry.stage != 0)
@@ -1524,7 +1601,7 @@ impl<'a> History<'a> {
         // Validate stages before calling commit hooks for a manual resolution.
         self.local.check_head(&state.head(), Some(state.current))?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
-        indexed(&snapshot.decode(&self.local)?.entries)?;
+        self.indexed(&snapshot)?;
         if supplied.is_empty() {
             hooks::read_message(&self.local.git, MESSAGE)
         } else {
@@ -1575,7 +1652,7 @@ impl<'a> History<'a> {
         }
         let lock = LockFile::acquire_at(&self.local.git, b"index")?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
-        let tree = indexed(&snapshot.decode(&self.local)?.entries)?;
+        let tree = self.indexed(&snapshot)?;
         self.repo.rerere_automatic()?;
         let merging = matches!(state.control(), Some(Control::Merge { .. }));
         let mut request = if state.kind == HistoryKind::Merge || merging {
@@ -2181,7 +2258,11 @@ impl<'a> History<'a> {
         if let Some(tree) = planned {
             source.extend(self.local.flatten_tree(&self.db, tree)?);
         }
-        for entry in snapshot.decode(&self.local)?.entries {
+        let mut conflicts = BTreeSet::new();
+        for entry in self.decode(&snapshot)?.entries {
+            if entry.stage != 0 {
+                conflicts.insert(entry.path.clone());
+            }
             source.insert(
                 entry.path.to_vec(),
                 Leaf {
@@ -2190,7 +2271,13 @@ impl<'a> History<'a> {
                 },
             );
         }
-        let paths = source.keys().chain(target.keys()).cloned().collect();
+        let paths: BTreeSet<_> = source.keys().chain(target.keys()).cloned().collect();
+        let visibility = SparsePaths::classify(self.sparse.as_ref(), wt, &paths)?;
+        let paths = paths
+            .difference(&visibility.outside)
+            .chain(conflicts.intersection(&visibility.outside))
+            .cloned()
+            .collect();
         let checkout = Checkout::new(
             &self.local,
             Some(wt),
@@ -2200,7 +2287,19 @@ impl<'a> History<'a> {
             false,
             &self.db,
         )?;
-        let bytes = super::switch::tree_index(&self.local, snapshot.bytes(), &target)?;
+        let rows: Vec<_> = target
+            .iter()
+            .map(|(path, &leaf)| {
+                let mut row = entry(path, leaf);
+                row.skip_worktree = visibility.skipped.contains(path);
+                row
+            })
+            .collect();
+        let bytes = encode_index(
+            self.local.hash(),
+            self.local.index_version(snapshot.bytes())?,
+            &rows,
+        )?;
         let head = self.local.head()?;
         let old = self.local.head_oid(&head)?;
         let head_lock = LockFile::acquire_at(git, HEAD)?;
@@ -2426,7 +2525,12 @@ impl IntegrationPlan {
         Ok(plan)
     }
 
-    fn index(&self, hash: rgit_kernel::oid::HashKind, version: u8) -> Result<Vec<u8>, Error> {
+    fn index(
+        &self,
+        hash: rgit_kernel::oid::HashKind,
+        version: u8,
+        skipped: &BTreeSet<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
         let mut entries = Vec::new();
         for (path, leaf) in &self.worktree {
             if let Some(stages) = self.stages.get(path) {
@@ -2439,7 +2543,9 @@ impl IntegrationPlan {
                     }
                 }
             } else {
-                entries.push(entry(path, *leaf));
+                let mut row = entry(path, *leaf);
+                row.skip_worktree = skipped.contains(path);
+                entries.push(row);
             }
         }
         encode_index(hash, version, &entries)

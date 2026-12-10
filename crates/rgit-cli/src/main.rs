@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use rgit_core::dates::parse_date;
 use rgit_core::transport::{
     self, CloneOptions, FetchOptions, HttpCredential, Lease, Options, PullPolicy, PushOptions,
     PushRef, PushStatus, SshCredential, TagDifference,
@@ -22,6 +23,7 @@ mod diff_cli;
 mod ergonomics_cli;
 mod external_git;
 mod external_ssh;
+mod fast_io;
 mod history_cli;
 mod investigation;
 mod log_graph;
@@ -91,6 +93,8 @@ enum Command {
     Worktrees(worktree_cli::WorktreeRoot),
     #[command(flatten)]
     Maintenance(maintenance::MaintenanceCommand),
+    FastImport(Box<fast_io::Import>),
+    FastExport(Box<fast_io::Export>),
     #[command(flatten)]
     Metadata(query_cli::MetadataCommand),
     /// Manage the sparse worktree projection.
@@ -813,6 +817,9 @@ fn run_in_directory(
     if let Some(code) = signing_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
         return Ok(code);
     }
+    if let Some(code) = fast_io::run(&cli.command, &directory, out, err)? {
+        return Ok(code);
+    }
     if let Command::Diff(args) = &cli.command {
         return args.run(&directory, &cli.config_overrides, out);
     }
@@ -832,10 +839,15 @@ fn run_in_directory(
         _ if maintenance::supported(&cli.command) => rgit_core::maintenance::discover(&directory)?,
         _ => Repository::discover(&directory)?,
     };
-    if let Some(code) = maintenance::run(&cli.command, &repo, &directory, out)? {
+    if let Some(code) =
+        maintenance::run(&cli.command, &repo, &directory, &cli.config_overrides, out)?
+    {
         return Ok(code);
     }
     match cli.command {
+        Command::FastImport(_) | Command::FastExport(_) => {
+            unreachable!("fast interchange was handled above")
+        }
         Command::External(_) => unreachable!("external command was handled by dispatch"),
         Command::TreePlumbing(_) => unreachable!("tree plumbing command was handled above"),
         Command::Patch(_) => unreachable!("patch command was handled above"),
@@ -1467,7 +1479,7 @@ fn run_local(
                 revision,
                 ..
             } = args.as_ref();
-            let repo = LocalRepository::discover(directory)?;
+            let repo = LocalRepository::discover_ergonomics(directory)?;
             let mode = if *soft {
                 ResetMode::Soft
             } else if *hard {
@@ -1696,76 +1708,6 @@ fn edited_message(text: &[u8]) -> Vec<u8> {
         .copied()
         .collect::<Vec<_>>();
     stripspace(&text)
-}
-
-/// Accept Git's internal `[@]<seconds> <±hhmm>` and ISO 8601
-/// `YYYY-MM-DD[T ]HH:MM:SS` with `Z`, `±HH:MM` or `±HHMM`.
-fn parse_date(date: &str) -> Option<(i64, i32)> {
-    let date = date.trim();
-    let offset = |zone: &str| -> Option<i32> {
-        if zone == "Z" {
-            return Some(0);
-        }
-        let sign = match zone.as_bytes().first()? {
-            b'+' => 1,
-            b'-' => -1,
-            _ => return None,
-        };
-        let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
-        if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let (hours, minutes) = (
-            digits[..2].parse::<i32>().ok()?,
-            digits[2..].parse::<i32>().ok()?,
-        );
-        (minutes < 60).then_some(sign * (hours * 60 + minutes))
-    };
-    let internal = date.strip_prefix('@').unwrap_or(date);
-    if let Some((seconds, zone)) = internal.split_once(' ')
-        && !seconds.is_empty()
-        && seconds.bytes().all(|byte| byte.is_ascii_digit())
-        && let Ok(seconds) = seconds.parse::<i64>()
-    {
-        return Some((seconds, offset(zone)?));
-    }
-    let bytes = date.as_bytes();
-    if bytes.len() < 20 || !matches!(bytes[10], b'T' | b' ') {
-        return None;
-    }
-    let number = |range: std::ops::Range<usize>| {
-        let field = date.get(range)?;
-        if !field.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        field.parse::<i64>().ok()
-    };
-    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    let separators = [bytes[4], bytes[7], bytes[13], bytes[16]];
-    if separators != [b'-', b'-', b':', b':']
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
-        return None;
-    }
-    let zone = offset(&date[19..])?;
-    // Days since the Unix epoch for a proleptic Gregorian date.
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-    let era = y.div_euclid(400);
-    let year_of_era = y - era * 400;
-    let day_of_year = (153 * m + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let local = days * 86_400 + hour * 3600 + minute * 60 + second;
-    Some((local - i64::from(zone) * 60, zone))
 }
 
 fn write_path(out: &mut impl Write, path: &Path) -> Result<()> {
@@ -2538,6 +2480,43 @@ mod tests {
                 &["rgit", "write-tree", "--missing-ok"],
                 &["rgit", "show-ref", "-d", "--hash", "--abbrev=9", "main"],
                 &["rgit", "ls-files", "-oi", "--exclude-standard"],
+                &[
+                    "rgit",
+                    "sparse-checkout",
+                    "set",
+                    "--sparse-index",
+                    "--stdin",
+                ],
+                &[
+                    "rgit",
+                    "sparse-checkout",
+                    "check-rules",
+                    "--no-cone",
+                    "-z",
+                    "--stdin",
+                ],
+                &["rgit", "gc", "--auto", "--prune=now", "--keep-largest-pack"],
+                &[
+                    "rgit",
+                    "maintenance",
+                    "run",
+                    "--auto",
+                    "--task=commit-graph",
+                ],
+                &[
+                    "rgit",
+                    "fast-import",
+                    "--done",
+                    "--export-marks=marks",
+                    "--quiet",
+                ],
+                &[
+                    "rgit",
+                    "fast-export",
+                    "--all",
+                    "--signed-tags=verbatim",
+                    "--no-data",
+                ],
                 &["rgit", "branch", "-avv", "--contains", "HEAD", "topic*"],
                 &["rgit", "branch", "-u", "origin/main"],
                 &["rgit", "ls-tree", "-r", "-t", "-l", "HEAD"],

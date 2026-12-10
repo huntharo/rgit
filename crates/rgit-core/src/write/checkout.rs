@@ -22,6 +22,7 @@ use super::{
     failpoint,
     refs::create_ref_dirs,
     restore::select_paths,
+    sparse_checkout::{SparsePaths, SparseWorking},
     switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, validate_names},
 };
 
@@ -144,6 +145,7 @@ impl LocalRepository {
     ) -> Result<(), Error> {
         self.preflight()?;
         let wt = self.workdir()?;
+        let sparse = SparseWorking::for_local(self)?;
         let stack = self.store.transport_reftable()?;
         if stack.is_some() && self.git.id()? != self.common.id()? {
             return Err(Error::UnsupportedCapability(
@@ -175,7 +177,7 @@ impl LocalRepository {
             self.require_unused(name, old == destination.head)?;
         }
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let input = snapshot.decode(self)?;
+        let input = snapshot.decode_for_projection(self, sparse.is_some())?;
         let old_tree = self.tree(old_id)?;
         let target = self.tree(Some(id))?;
         let mut source = Tree::new();
@@ -184,7 +186,7 @@ impl LocalRepository {
             .iter()
             .map(crate::inspection::StoredEntry::kernel_entry)
         {
-            check_checkout_entry(&entry)?;
+            check_checkout_entry(&entry, sparse.is_some())?;
             if entry.stage != 0 && !force {
                 return Err(Error::UnmergedIndex);
             }
@@ -219,16 +221,18 @@ impl LocalRepository {
             .map(crate::inspection::StoredEntry::kernel_entry)
             .filter(|entry| !updates.contains(entry.path))
             .collect::<Vec<_>>();
-        next.extend(
-            updates
-                .iter()
-                .filter_map(|path| target.get(path).map(|leaf| entry(path, *leaf))),
-        );
+        let visibility = SparsePaths::classify(sparse.as_ref(), wt, &updates)?;
+        next.extend(updates.iter().filter_map(|path| {
+            let mut row = entry(path, *target.get(path)?);
+            row.skip_worktree = visibility.skipped.contains(path);
+            Some(row)
+        }));
         next.sort_unstable_by_key(|entry| entry.path);
         validate_names(self, next.iter().map(|entry| entry.path))?;
         let bytes = encode_index(self.hash(), input.version, &next)?;
         let db = self.store.object_database()?;
-        let checkout = Checkout::new(self, Some(wt), &source, &target, &updates, !force, &db)?;
+        let paths = updates.difference(&visibility.outside).cloned().collect();
+        let checkout = Checkout::new(self, Some(wt), &source, &target, &paths, !force, &db)?;
         checkout.refuse_untracked_overwrites(&source)?;
         self.sync_object(id)?;
 
@@ -258,7 +262,7 @@ impl LocalRepository {
                 journal::save(
                     self,
                     (!detached_same).then_some((&old, old_id, &destination, message.as_slice())),
-                    &updates,
+                    &paths,
                     (&target, &checkout),
                     &snapshot,
                     Some(&bytes),
@@ -493,7 +497,8 @@ impl LocalRepository {
         }
         let wt = self.workdir()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let input = snapshot.decode(self)?;
+        let sparse = SparseWorking::for_local(self)?;
+        let input = snapshot.decode_for_projection(self, sparse.is_some())?;
         let mut source = Tree::new();
         let mut stages = BTreeMap::<_, BTreeMap<_, _>>::new();
         for value in input
@@ -501,7 +506,7 @@ impl LocalRepository {
             .iter()
             .map(crate::inspection::StoredEntry::kernel_entry)
         {
-            check_checkout_entry(&value)?;
+            check_checkout_entry(&value, sparse.is_some())?;
             let leaf = index_leaf(&value);
             source.entry(value.path.to_vec()).or_insert(leaf);
             stages
@@ -523,9 +528,15 @@ impl LocalRepository {
         } else {
             select_paths(paths, &source, &target)?
         };
-        let mut selected = specs.clone();
+        let visibility = SparsePaths::classify(sparse.as_ref(), wt, &specs)?;
+        let mut selected: BTreeSet<_> = specs.difference(&visibility.outside).cloned().collect();
+        if selected.is_empty() && !specs.is_empty() {
+            return Err(Error::UnsupportedCapability(
+                "checkout path outside sparse projection",
+            ));
+        }
         if revision.is_none() {
-            for path in specs {
+            for path in selected.clone() {
                 let versions = &stages[path.as_slice()];
                 if let Some(leaf) = versions.get(&0) {
                     target.insert(path, *leaf);
@@ -591,8 +602,11 @@ impl LocalRepository {
     }
 }
 
-fn check_checkout_entry(entry: &Entry<'_>) -> Result<(), Error> {
-    if entry.assume_valid || entry.skip_worktree || entry.intent_to_add || entry.stat[6] == 0o160000
+fn check_checkout_entry(entry: &Entry<'_>, sparse: bool) -> Result<(), Error> {
+    if entry.assume_valid
+        || (entry.skip_worktree && !sparse)
+        || entry.intent_to_add
+        || entry.stat[6] == 0o160000
     {
         return Err(Error::UnsupportedCapability("special index entries"));
     }

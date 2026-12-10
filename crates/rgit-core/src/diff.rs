@@ -705,6 +705,7 @@ pub(crate) struct WorktreeRead<'a> {
     pub(crate) ignorecase: bool,
     filemode: bool,
     symlinks: bool,
+    sparse: bool,
 }
 
 impl<'a> WorktreeRead<'a> {
@@ -753,6 +754,7 @@ impl<'a> WorktreeRead<'a> {
             ignorecase,
             filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
             symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
+            sparse: repo.config_bool("core.sparseCheckout")? == Some(true),
         })
     }
 
@@ -769,10 +771,13 @@ impl<'a> WorktreeRead<'a> {
         &mut self,
         entry: &IndexEntry,
     ) -> Result<Option<(u8, Option<Version>)>, Error> {
-        if entry.assume_unchanged || entry.skip_worktree {
+        if entry.assume_unchanged || (entry.skip_worktree && !self.sparse) {
             return Ok(None);
         }
         let version = self.version(entry)?;
+        if entry.skip_worktree && version.is_none() {
+            return Ok(None);
+        }
         let code = match &version {
             None => b'D',
             Some(_) if entry.intent_to_add => b'A',

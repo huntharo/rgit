@@ -1,19 +1,24 @@
-use std::{io::Write, path::Path};
+use std::{ffi::OsString, io::Write, path::Path};
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use rgit_core::{
     Repository,
-    maintenance::{CleanMode, CleanOptions, FsckOptions, RepackOptions},
+    maintenance::{
+        CleanMode, CleanOptions, FsckOptions, GcOptions, MaintenanceOptions, Prune, RepackOptions,
+        Task,
+    },
 };
 
-use crate::{Command, Result, worktree_prefix, write_entry_path};
+use crate::{Command, Result, os_bytes, worktree_prefix, write_entry_path};
 
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(crate) enum MaintenanceCommand {
     /// Resolve one revision or inspect repository paths.
     Repack(Box<Repack>),
-    Gc,
+    Gc(Box<Gc>),
+    #[command(subcommand)]
+    Maintenance(Maintenance),
     CommitGraph {
         #[command(subcommand)]
         action: CommitGraph,
@@ -32,6 +37,55 @@ pub(crate) struct Repack {
     write_midx: bool,
     #[arg(short = 'b', long = "write-bitmap-index")]
     write_bitmap: bool,
+}
+
+#[derive(Args)]
+pub(crate) struct Gc {
+    #[arg(long)]
+    auto: bool,
+    #[arg(long)]
+    aggressive: bool,
+    #[arg(long, value_name = "DATE", num_args = 0..=1, require_equals = true, default_missing_value = "2.weeks.ago")]
+    prune: Option<OsString>,
+    #[arg(long, conflicts_with = "prune")]
+    no_prune: bool,
+    #[arg(long)]
+    keep_largest_pack: bool,
+    #[arg(long = "quiet")]
+    _quiet: bool,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Maintenance {
+    Run {
+        #[arg(long)]
+        auto: bool,
+        #[arg(long = "task", value_enum)]
+        tasks: Vec<MaintenanceTask>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum MaintenanceTask {
+    Gc,
+    CommitGraph,
+    LooseObjects,
+    IncrementalRepack,
+    PackRefs,
+    Prefetch,
+}
+
+impl From<MaintenanceTask> for Task {
+    fn from(task: MaintenanceTask) -> Self {
+        match task {
+            MaintenanceTask::Gc => Self::Gc,
+            MaintenanceTask::CommitGraph => Self::CommitGraph,
+            MaintenanceTask::LooseObjects => Self::LooseObjects,
+            MaintenanceTask::IncrementalRepack => Self::IncrementalRepack,
+            MaintenanceTask::PackRefs => Self::PackRefs,
+            MaintenanceTask::Prefetch => Self::Prefetch,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -78,6 +132,7 @@ pub(crate) fn run(
     command: &Command,
     repo: &Repository,
     directory: &Path,
+    overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
     let Command::Maintenance(action) = command else {
@@ -93,8 +148,31 @@ pub(crate) fn run(
             })?;
             0
         }
-        MaintenanceCommand::Gc => {
-            repo.gc()?;
+        MaintenanceCommand::Gc(args) => {
+            let prune = match (&args.prune, args.no_prune) {
+                (_, true) => Prune::No,
+                (Some(date), false) => Prune::Date(os_bytes(date)?.as_ref()),
+                (None, false) => Prune::Configured,
+            };
+            repo.gc_with_options(GcOptions {
+                auto: args.auto,
+                aggressive: args.aggressive,
+                prune,
+                keep_largest_pack: args.keep_largest_pack,
+            })?;
+            0
+        }
+        MaintenanceCommand::Maintenance(Maintenance::Run { auto, tasks }) => {
+            let tasks = tasks.iter().copied().map(Task::from).collect::<Vec<_>>();
+            let mut transport = crate::transport_options(directory, None)?;
+            transport.config_overrides = Some(overrides.to_vec());
+            repo.maintenance(
+                &MaintenanceOptions {
+                    auto: *auto,
+                    tasks: &tasks,
+                },
+                &transport,
+            )?;
             0
         }
         MaintenanceCommand::CommitGraph {

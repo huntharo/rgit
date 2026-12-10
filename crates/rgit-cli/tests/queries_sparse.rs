@@ -542,6 +542,7 @@ fn sparse_checkout_recovers_each_publication_boundary_from_fresh_process() -> Re
             let locks = [
                 "config.lock",
                 "index.lock",
+                "config.worktree.lock",
                 "info/sparse-checkout.lock",
                 "rgit-sparse-checkout-operation.lock",
             ];
@@ -768,6 +769,130 @@ fn symbolic_ref_refusals_preserve_original_refs_and_foreign_locks() -> Result {
                 text(git(root, &["reflog", "-1", "--format=%gs", "HEAD"])?)?,
                 "move HEAD"
             );
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_directory_indexes_interoperate_across_hashes_ref_backends_and_index_versions() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            for version in ["3", "4"] {
+                let Some(fixture) = fixture(hash, backend)? else {
+                    continue;
+                };
+                let root = fixture.path();
+                sparse_fixture(root)?;
+                git(root, &["config", "index.version", version])?;
+                git(root, &["sparse-checkout", "set", "--sparse-index", "app"])?;
+                let sparse = text(git(root, &["ls-files", "--sparse", "-t"])?)?;
+                assert!(
+                    sparse.lines().any(|line| line == "S docs/"),
+                    "{hash}/{backend}/{version}: {sparse}"
+                );
+                same(root, &["status", "--porcelain"])?;
+                same(root, &["diff", "--name-only"])?;
+                expect(
+                    root,
+                    &["sparse-checkout", "set", "--sparse-index", "docs"],
+                    0,
+                )?;
+                let sparse = text(git(root, &["ls-files", "--sparse", "-t"])?)?;
+                assert!(
+                    sparse.lines().any(|line| line == "S app/"),
+                    "{hash}/{backend}/{version}: {sparse}"
+                );
+                same(root, &["ls-files", "--sparse", "--stage"])?;
+                let index = fs::read(root.join(".git/index"))?;
+                assert_eq!(index.get(7).copied(), Some(version.parse::<u8>()?));
+                assert!(index.windows(8).any(|bytes| bytes == b"sdir\0\0\0\0"));
+                same(root, &["status", "--porcelain"])?;
+                expect(root, &["sparse-checkout", "disable"], 0)?;
+                same(root, &["status", "--porcelain"])?;
+                assert_eq!(fs::read(root.join("app/src"))?, b"app/src");
+                git(root, &["fsck", "--strict"])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_projection_applies_through_index_and_history_workflows() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(fixture) = fixture(hash, backend)? else {
+                continue;
+            };
+            let root = fixture.path();
+            fs::create_dir(root.join("app"))?;
+            fs::create_dir(root.join("outside"))?;
+            fs::write(root.join("app/visible"), b"main\n")?;
+            fs::write(root.join("outside/hidden"), b"main hidden\n")?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-m", "main"])?;
+            git(root, &["switch", "-c", "side"])?;
+            fs::write(root.join("app/visible"), b"side\n")?;
+            fs::write(root.join("outside/hidden"), b"side hidden\n")?;
+            git(root, &["commit", "-am", "side"])?;
+            git(root, &["switch", "main"])?;
+
+            expect(
+                root,
+                &["sparse-checkout", "init", "--cone", "--sparse-index"],
+                0,
+            )?;
+            let mut stdin = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+                .arg("-C")
+                .arg(root)
+                .args(["sparse-checkout", "set", "--stdin"])
+                .stdin(Stdio::piped())
+                .spawn()?;
+            stdin
+                .stdin
+                .take()
+                .ok_or("missing stdin")?
+                .write_all(b"app\n")?;
+            assert!(stdin.wait()?.success());
+            let rules = expect(
+                root,
+                &[
+                    "sparse-checkout",
+                    "check-rules",
+                    "-z",
+                    "app/visible",
+                    "outside/hidden",
+                ],
+                0,
+            )?;
+            assert_eq!(rules.stdout, b"app/visible\0");
+
+            fs::write(root.join("app/visible"), b"edited\n")?;
+            assert!(!expect(root, &["diff", "--name-only"], 0)?.stdout.is_empty());
+            expect(root, &["add", "-A"], 0)?;
+            assert_eq!(
+                git(root, &["diff", "--cached", "--name-only"])?.stdout,
+                b"app/visible\n"
+            );
+            assert!(!rgit(root, &["add", "outside/hidden"])?.status.success());
+            expect(root, &["reset", "--hard", "HEAD"], 0)?;
+            same(root, &["rev-parse", "ORIG_HEAD"])?;
+            assert!(!root.join("outside/hidden").exists());
+
+            fs::create_dir_all(root.join("outside"))?;
+            fs::write(root.join("outside/untracked"), b"keep\n")?;
+            expect(root, &["switch", "side"], 0)?;
+            assert_eq!(fs::read(root.join("app/visible"))?, b"side\n");
+            assert_eq!(fs::read(root.join("outside/untracked"))?, b"keep\n");
+            assert!(!root.join("outside/hidden").exists());
+            expect(root, &["switch", "main"], 0)?;
+            expect(root, &["merge", "--ff-only", "side"], 0)?;
+            assert_eq!(fs::read(root.join("app/visible"))?, b"side\n");
+            assert_eq!(fs::read(root.join("outside/untracked"))?, b"keep\n");
+            assert!(!root.join("outside/hidden").exists());
+            same(root, &["status", "--porcelain"])?;
             git(root, &["fsck", "--strict"])?;
         }
     }

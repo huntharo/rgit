@@ -52,7 +52,9 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit clone [--depth <n>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
 | `rgit fetch [--prune] [--tags] [--depth <n>\|--unshallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
 | `rgit repack [-a] [-d] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
-| `rgit gc` | Consolidate packs, compact a reftable stack and prune redundant loose copies. |
+| `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
+| `rgit maintenance run [--auto] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
+| `rgit fast-export [--all] [<revision>...]`, `rgit fast-import [--force] [--done]` | Exchange bounded native fast-import streams with C Git. |
 | `rgit commit-graph write --reachable` | Publish a single commit-graph from HEAD and refs, including annotated tags. |
 | `rgit commit-graph verify` | Check the graph's checksum, layout, generation numbers and commit metadata. |
 | `rgit fsck [--strict] [--full] [--connectivity-only]` | Report corrupt, missing and dangling objects and validate repository metadata. Full scans are the default. |
@@ -280,8 +282,12 @@ are refused.
 Index reads verify present checksums and structural ordering; Git's all-zero
 checksum omission is accepted. Symlink and special index files are refused.
 Missing indexes are
-empty. Split and sparse indexes are explicitly unsupported. Trees and index
-paths retain byte ordering and conflict stages; malformed or unsafe paths fail.
+empty. Split indexes are refused. Sparse v3 and v4 images with an empty
+`sdir` extension use stage-zero tree entries with a trailing slash and
+SKIP_WORKTREE. Full-index consumers expand those trees from the object store.
+`ls-files --sparse --stage` lists stored directory entries without opening
+their trees when no pathspec or worktree selection is given. Trees and index
+paths retain byte ordering and conflict stages. Malformed paths fail.
 Status, diff and listing never refresh or write an index, store a Git blob, or
 acquire an index lock. Tests snapshot repository and worktree bytes around inspection;
 those snapshots do not detect same-byte rewrites or metadata-only touches.
@@ -344,8 +350,9 @@ unreferenced loose objects (existing objects, refs, index and worktree are
 unchanged). This follows the objects-before-names rule.
 
 - Repositories: bare repositories for `add` or `commit`, unsupported extensions
-  at discovery, `index.version` outside 2 through 4, split index, sparse
-  checkout or sparse index.
+  at discovery, `index.version` outside 2 through 4, and split indexes.
+  With sparse checkout enabled, add skips paths outside the rules and
+  refuses an explicitly named excluded file.
   With `core.symlinks=false` (the C Git default on Windows), a path that is or
   is tracked as a symbolic link; in-progress merge, cherry-pick, revert, rebase or
   sequencer state started by another implementation. See [History
@@ -929,15 +936,28 @@ the supported repository shapes.
   Readers reload the pack catalog up to twice when maintenance removes a
   discovered index or pack before it opens. Persistent missing MIDX packs
   and invalid pack data remain hard errors.
-- GC traverses HEAD, refs (including stash), reflogs and indexed objects.
-  It removes reachable loose copies after verifying their packed copies.
-  Unreachable loose copies observe a default 14-day grace period. Supported
-  `gc.pruneExpire` values are `now`, `never` and relative seconds, minutes,
-  hours, days or weeks with `ago`. Expired unreachable objects are retained in
-  the new pack before unlinking their loose copies. This preserves an object
-  that another writer names after the traversal snapshot. GC has no
-  reflog expiration or packed-object expiration. Reftable compaction is a
-  separate recoverable publication after object maintenance.
+- GC traverses HEAD, refs, reflogs and the index, including sparse trees
+  and supported linked worktrees. It removes reachable loose copies after
+  verifying their packed replacements. Unreachable loose copies observe a
+  14-day default grace period. `gc.pruneExpire` and `--prune` accept Git
+  timestamps, ISO dates, relative dates with `ago`, `now`, `all`, and
+  `never`. Expired unreachable objects are retained in the new pack before
+  unlinking their loose copies. This keeps objects that a concurrent writer
+  names after the root snapshot addressable. Packed unreachable objects are
+  retained. `--aggressive` grows the bounded delta window from 4 to 16.
+  Kept packs and cruft packs are preserved.
+- GC expires reflogs, packs direct files refs with peeled tag entries or
+  compacts a reftable stack, and writes the reachable commit-graph unless
+  disabled by configuration. `--auto` runs in the foreground using
+  `gc.auto` and `gc.autoPackLimit`.
+- Maintenance takes `objects/maintenance.lock` for the task sequence and
+  supports repeated `--task` options. The loose-object task first observes
+  which objects already have a packed copy, then packs a bounded batch and
+  prunes only the previously packed copies. The incremental task combines
+  the two smallest eligible packs and refreshes the MIDX. Prefetch uses the
+  native transport policy and writes only under `refs/prefetch/`, without
+  updating tracking refs, tags or `FETCH_HEAD`. Task scheduling and
+  registration are outside this scope.
 - Commit-graph writes produce generation v1 and encode octopus parents.
   Verification checks the layout and commit objects, including corrected
   dates when present and Bloom filter bounds. Split commit-graph and MIDX
@@ -1043,7 +1063,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `submodule add [-b <branch>] [--name <name>] [--force] <remote> [<path>]` | Install a module under `.git/modules/`, publish its checkout, and stage the gitlink and `.gitmodules` together in the index. |
 | `submodule update [--init] [--recursive] [--remote] [--force] [--] [<path>...]` | Materialize registered modules at the indexed commit or an advertised origin branch, with detached HEAD. |
 | `submodule deinit [-f\|--force] (--all \| <path>...)` | Clear selected checkouts and remove their local configuration while retaining absorbed repositories. Refuse dirty contents without force. |
-| `sparse-checkout init\|set\|add\|list\|reapply\|disable` | Full v2, v3 or v4 index. Cone directory selection or non-cone pattern matching, worktree projection, and index skip-worktree flags. |
+| `sparse-checkout init\|set\|add\|list\|reapply\|disable\|check-rules` | Cone and non-cone rules, stdin for set and add, NUL-framed rule queries, SKIP_WORKTREE and optional cone-mode sparse directories. |
 
 The commands support SHA-1 and SHA-256. Queries understand files and reftable
 references wherever repository discovery supports those formats. Date-ordered
@@ -1068,14 +1088,19 @@ even when the remote's default branch has advanced. Submodule-specific
 writes require an absorbed module for an existing checkout, and refuse
 worktree-specific configuration. See [the write lifecycle](decisions/0003-local-write-lifecycle.md#submodule-writes).
 
-Sparse checkout uses the configured worktree config when present. A standalone
-checkout without worktree config records the sparse flags in local config.
-Linked worktrees require an existing worktree config extension. Dirty content
-or an obstruction on a path affected by the projection refuses the operation
-before any worktree change. Gitlinks and intent-to-add entries stay in place.
-Unmerged or split indexes, sparse-directory indexes, in-progress history
-operations and checkout conversions are refused. Other rgit write commands
-retain their existing sparse-worktree capability checks.
+Sparse checkout enables `extensions.worktreeConfig` and writes its options
+to `config.worktree`. Migration refuses common `core.worktree` or
+`core.bare=true`. Dirty content and obstructions in a path being pruned
+or materialized are detected in preflight. Gitlinks and intent-to-add
+entries stay in place. Unmerged and split indexes, in-progress history
+operations and checkout conversions remain outside projection changes.
+
+Branch and path checkout, switch, add, reset, and merge use the same rules
+and preserve paths outside the worktree projection. Merge can materialize
+conflicted paths outside the rules so they can be resolved. A normal
+worktree writer can publish an expanded index while leaving `index.sparse`
+enabled. `sparse-checkout reapply` collapses eligible directories again.
+Other write commands can retain narrower index capability checks.
 
 Sparse checkout records the intended projection in `.git/rgit-sparse-checkout`
 before changing the worktree. It then publishes patterns, configuration and
@@ -1088,6 +1113,35 @@ boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
 `checkout.after-leaf`, `sparse-checkout.worktree`,
 `sparse-checkout.patterns`, `sparse-checkout.config` and
 `sparse-checkout.index`.
+
+## Fast stream interchange (PWR-451)
+
+`fast-import` handles blobs, commits, annotated tags, resets, file
+modification, deletion, copy, rename, tree clearing, byte-count and heredoc
+data, marks, checkpoints and `done` across both object formats and ref
+backends. Paths and payloads retain native bytes, including C-style quoted
+paths. A prepared pack becomes addressable before refs are published under
+their compare-and-swap locks. Before the first checkpoint an invalid stream
+leaves refs and the visible object store unchanged. Marks paths are supplied
+by the invoking process. Stream features that choose a filesystem path or
+enable forced ref updates without `--force` are refused.
+
+`fast-export` supports `--all`, `--branches`, `--tags`, `--remotes`,
+named revisions, two-dot ranges and caret exclusions. Signed tags support
+`abort`, `verbatim`, `warn-verbatim` and `strip`. `--reencode=no` keeps
+commit encoding headers. `--reencode=yes` recognizes UTF-8 and Latin-1.
+`--no-data` expects blobs to exist at the destination. Full rev-list
+option coverage, commit signature interchange, shallow histories, nested
+empty trees on export, and alternate ref names for an annotated tag are
+outside this surface.
+
+Fast import stages payloads in a private directory feeding the native
+pack writer. Command lines have a 64 KiB ceiling, individual payloads a
+64 MiB ceiling, and marks, refs, staged bytes, ancestry and tree expansion
+have independent limits. File-ref batches validate all destination refs
+before publishing the pack. An interruption during the final files-ref
+renames can leave a subset of refs advanced, each connected to durable
+objects. Reftable publishes the ref batch in one manifest replacement.
 
 ## Interactive rebase and patch selection (PWR-447)
 
@@ -1240,8 +1294,8 @@ and permits a fresh session on a later request.
 built-in conversions. `status` and worktree `diff` use the same pipeline to
 compare working files with the index. `checkout`, `switch`, `reset --hard`,
 `restore`, `merge`, `rebase`, `apply`, `am` and `archive` materialize smudged
-bytes. Existing command, layout and built-in conversion limits apply. Hard
-reset remains a files-ref operation. Archive uses the exported tree's
+bytes. Existing command, layout and built-in conversion limits apply.
+Reftable reset supports a standalone worktree. Archive uses the exported tree's
 attributes and requests smudging synchronously. Git LFS can use
 `git-lfs filter-process` or the installed `git-lfs clean -- %f` and
 `git-lfs smudge -- %f` commands. Local filter support leaves connected

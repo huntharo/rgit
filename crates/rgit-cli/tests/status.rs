@@ -737,7 +737,7 @@ fn split_index_status_is_explicitly_refused() -> Result {
 }
 
 #[test]
-fn sparse_index_status_is_explicitly_refused() -> Result {
+fn sparse_index_status_reports_only_materialized_changes() -> Result {
     let root = init("sha1")?;
     write(root.path(), "included/file", b"inside\n")?;
     write(root.path(), "excluded/file", b"outside\n")?;
@@ -749,6 +749,8 @@ fn sparse_index_status_is_explicitly_refused() -> Result {
     git(root.path(), &["sparse-checkout", "set", "included"])?;
     let entries = git(root.path(), &["ls-files", "--sparse", "--stage"])?;
     assert!(String::from_utf8_lossy(&entries.stdout).contains("040000 "));
-    refused(root.path(), "sparse")?;
+    assert!(compare(root.path(), &[])?.is_empty());
+    write(root.path(), "included/file", b"changed\n")?;
+    assert_eq!(compare(root.path(), &[])?, b" M included/file\n");
     Ok(())
 }
