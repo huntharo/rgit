@@ -282,7 +282,12 @@ pub(crate) fn finish(
     current: Option<&[u8]>,
     full: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
+    let mentions = |bytes: &[u8], tag: &[u8]| bytes.windows(4).any(|window| window == tag);
     let present = current.and_then(|bytes| {
+        // Most indexes carry neither extension; skip decoding them.
+        if !mentions(bytes, b"link") && !mentions(bytes, b"UNTR") {
+            return Some((false, false));
+        }
         let raw = decode_raw_index(bytes, hash).ok()?;
         let found = extensions(raw.extensions).ok()?;
         Some((
