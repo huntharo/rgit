@@ -73,6 +73,8 @@ struct Cli {
     command: Command,
 }
 
+const CLI_SIZE_BUDGET: usize = if cfg!(windows) { 112 } else { 104 };
+
 // Split clap’s generated builders by command family. Defer the top-level
 // argument builders so their frames are used after command registration.
 #[derive(Subcommand)]
@@ -621,6 +623,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 }
 
 fn main() -> ExitCode {
+    const { assert!(std::mem::size_of::<Cli>() <= CLI_SIZE_BUDGET) }
     let result = dispatch();
     if std::env::var_os("RGIT_TRANSPORT_TELEMETRY").is_some() {
         eprintln!(
@@ -2411,7 +2414,7 @@ mod tests {
     #[test]
     fn parsed_commands_fit_their_size_budgets() {
         for (name, bytes, limit) in [
-            ("Cli", size_of::<Cli>(), 112),
+            ("Cli", size_of::<Cli>(), CLI_SIZE_BUDGET),
             ("Command", size_of::<Command>(), 64),
             ("WorkflowCommand", size_of::<WorkflowCommand>(), 64),
             ("TransportCommand", size_of::<TransportCommand>(), 64),
@@ -2474,7 +2477,6 @@ mod tests {
         check_parser_stack(512 * 1024)
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn transport_and_plumbing_arguments_parse_on_a_quarter_mebibyte_stack() -> io::Result<()> {
         check_parser_stack(256 * 1024)

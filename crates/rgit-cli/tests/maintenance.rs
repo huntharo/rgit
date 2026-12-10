@@ -682,6 +682,136 @@ fn gc_prune_cutoff_and_maintenance_tasks_keep_objects_addressable() -> Result {
 
 #[cfg(debug_assertions)]
 #[test]
+fn gc_preserves_independent_reachability_roots_at_prune_cuts() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            for (prune, cut) in [
+                ("--prune=now", "maintenance.loose-pruned"),
+                ("--prune=2.weeks.ago", "maintenance.gc-after-repack"),
+            ] {
+                let Some(fixture) = fixture(hash, backend)? else {
+                    continue;
+                };
+                let root = fixture.path();
+                let commit =
+                    |name: &str| text(git(root, &["commit-tree", "HEAD^{tree}", "-m", name])?);
+                let head = text(git(root, &["rev-parse", "HEAD"])?)?;
+                let branch = commit("branch root")?;
+                let tag = commit("tag root")?;
+                let logged = commit("reflog root")?;
+                let replaced = commit("replacement root")?;
+                git(root, &["branch", "branch-root", &branch])?;
+                git(root, &["tag", "-a", "tag-root", &tag, "-m", "tag object"])?;
+                git(root, &["config", "gc.reflogExpire", "never"])?;
+                git(root, &["config", "gc.reflogExpireUnreachable", "never"])?;
+                git(
+                    root,
+                    &[
+                        "update-ref",
+                        "--create-reflog",
+                        "refs/heads/logged",
+                        &logged,
+                    ],
+                )?;
+                git(root, &["update-ref", "refs/heads/logged", &head])?;
+                git(
+                    root,
+                    &[
+                        "notes",
+                        "--ref=refs/notes/audit",
+                        "add",
+                        "-m",
+                        "note root",
+                        &head,
+                    ],
+                )?;
+                fs::write(root.join("tracked"), b"stash root\n")?;
+                git(root, &["stash", "push", "-m", "stash root"])?;
+                git(root, &["replace", &head, &replaced])?;
+
+                let linked = tempfile::tempdir()?;
+                if backend == "files" {
+                    let head = commit("detached worktree root")?;
+                    git(
+                        root,
+                        &[
+                            "worktree",
+                            "add",
+                            "--detach",
+                            linked.path().to_str().ok_or("linked path")?,
+                            &head,
+                        ],
+                    )?;
+                    fs::write(
+                        linked.path().join("index-only"),
+                        b"linked worktree index root\n",
+                    )?;
+                    git(linked.path(), &["add", "index-only"])?;
+                }
+                let fresh = loose_path(root, &orphan(root, "fresh unreachable")?);
+                let old = loose_path(root, &orphan(root, "expired unreachable")?);
+                make_writable(&old)?;
+                fs::File::options()
+                    .write(true)
+                    .open(&old)?
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+                let before = ids(root)?;
+                let refs = git(root, &["show-ref"])?.stdout;
+                let logs = git(
+                    root,
+                    &["reflog", "show", "--format=%H", "refs/heads/logged"],
+                )?
+                .stdout;
+                assert!(String::from_utf8_lossy(&logs).contains(&logged));
+                let index = if backend == "files" {
+                    Some(git(linked.path(), &["ls-files", "--stage"])?.stdout)
+                } else {
+                    None
+                };
+                let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+                child.arg("-C").arg(root).args(["gc", prune]);
+                lifecycle_support::crash::with_failpoint(&mut child, &format!("{cut}:abort"));
+                lifecycle_support::crash::expect_abort(&child.output()?, cut)?;
+                for name in [
+                    "maintenance.lock",
+                    "rgit-maintenance.lock",
+                    "pack/multi-pack-index.lock",
+                ] {
+                    let lock = root.join(".git/objects").join(name);
+                    if lock.exists() {
+                        fs::remove_file(lock)?;
+                    }
+                }
+                for phase in ["crash", "retry"] {
+                    if phase == "retry" {
+                        ok(root, &["gc", prune])?;
+                    }
+                    assert_eq!(ids(root)?, before, "{hash}/{backend}/{prune}/{phase}");
+                    assert_eq!(git(root, &["show-ref"])?.stdout, refs);
+                    assert_eq!(
+                        git(
+                            root,
+                            &["reflog", "show", "--format=%H", "refs/heads/logged"]
+                        )?
+                        .stdout,
+                        logs
+                    );
+                    if let Some(index) = &index {
+                        assert_eq!(&git(linked.path(), &["ls-files", "--stage"])?.stdout, index);
+                    }
+                    pack_oracle(root)?;
+                }
+                assert!(!old.exists());
+                assert_eq!(fresh.is_file(), prune == "--prune=2.weeks.ago");
+                assert!(!root.join(".git/objects/maintenance.lock").exists());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn files_ref_reader_crosses_pack_refs_publication() -> Result {
     use lifecycle_support::crash::Paused;
     use std::process::Command;

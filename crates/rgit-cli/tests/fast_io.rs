@@ -143,6 +143,63 @@ fn fast_streams_round_trip_with_c_git_on_each_hash_and_ref_backend() -> Result {
 }
 
 #[test]
+fn no_data_range_matches_c_git_for_renames_modes_and_symlinks() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let source = tempfile::tempdir()?;
+            let root = source.path();
+            if !init(root, hash, backend)? {
+                continue;
+            }
+            fs::create_dir(root.join("directory"))?;
+            fs::write(root.join("directory/old"), b"rename payload\n")?;
+            fs::write(root.join("mode"), b"mode payload\n")?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "-m", "base"])?;
+            git(root, &["branch", "base"])?;
+            git(root, &["mv", "directory/old", "renamed"])?;
+            git(root, &["update-index", "--chmod=+x", "mode"])?;
+            let mut hash_link = git_command(root);
+            hash_link.args(["hash-object", "-w", "--stdin"]);
+            let link = success(feed(hash_link, b"renamed")?).stdout;
+            let link = format!(
+                "120000,{},directory",
+                std::str::from_utf8(&link)?.trim_end()
+            );
+            git(root, &["update-index", "--add", "--cacheinfo", &link])?;
+            git(root, &["commit", "-m", "rename and mode"])?;
+
+            for selection in ["--all", "base..main"] {
+                let args = ["fast-export", "--no-data", selection];
+                let expected = git(root, &args)?.stdout;
+                let actual = success(rgit(root).args(args).output()?).stdout;
+                let mut snapshots = Vec::new();
+                for stream in [expected, actual] {
+                    assert!(!stream.split(|&b| b == b'\n').any(|line| line == b"blob"));
+                    let destination = tempfile::tempdir()?;
+                    assert!(init(destination.path(), hash, backend)?);
+                    let objects = source.path().join(".git/objects");
+                    let path = objects
+                        .to_str()
+                        .ok_or("alternate object path is not UTF-8")?;
+                    fs::write(
+                        destination.path().join(".git/objects/info/alternates"),
+                        format!("{path}\n"),
+                    )?;
+                    let mut import = git_command(destination.path());
+                    import.args(["fast-import", "--quiet"]);
+                    success(feed(import, &stream)?);
+                    git(destination.path(), &["fsck", "--strict"])?;
+                    snapshots.push(git(destination.path(), &["show-ref"])?.stdout);
+                }
+                assert_eq!(snapshots[0], snapshots[1], "{hash}/{backend}/{selection}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn malformed_streams_keep_the_object_store_private() -> Result {
     let root = tempfile::tempdir()?;
     assert!(init(root.path(), "sha1", "files")?);
@@ -182,7 +239,7 @@ fn import_replays_checkpoint_marks_and_path_edits() -> Result {
         assert!(init(root.path(), "sha1", "files")?);
     }
     let first = b"blob\nmark :1\ndata <<END\n# raw\nEND\ncommit refs/heads/main\nmark :2\ncommitter A <a@example.test> 1700000000 +0000\ndata 4\nroot\nM 644 :1 dir/a\n\ncheckpoint\n";
-    let next = b"commit refs/heads/main\nmark :3\ncommitter A <a@example.test> 1700000001 +0000\ndata 4\nnext\nfrom :2\nC dir copy\nR dir/a moved\nD copy/a\nM 644 inline z\ndata 3\nend\n\ndone\n";
+    let next = b"commit refs/heads/main\nmark :3\ncommitter A <a@example.test> 1700000001 +0000\ndata 4\nnext\nfrom :2\nC dir copy\nR dir/a moved\nD copy/a\nM 644 :1 z\nM 644 inline z\ndata 3\nend\n\ndone\n";
     let mut import = git_command(source.path());
     import.args(["fast-import", "--quiet"]);
     success(feed(import, &[first.as_slice(), next].concat())?);
@@ -306,12 +363,23 @@ fn native_apfs_live_and_final_unmap_fast_import_preserves_tracked_bytes() -> Res
 
 #[test]
 fn incremental_export_and_signed_tag_policies_match_c_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            incremental_export_and_signed_tags(hash, backend)?;
+        }
+    }
+    Ok(())
+}
+
+fn incremental_export_and_signed_tags(hash: &str, backend: &str) -> Result {
     let source = tempfile::tempdir()?;
     let target = tempfile::tempdir()?;
     let source = source.path();
     let target = target.path();
-    assert!(init(source, "sha1", "files")?);
-    assert!(init(target, "sha1", "files")?);
+    if !init(source, hash, backend)? {
+        return Ok(());
+    }
+    assert!(init(target, hash, backend)?);
     fs::write(source.join("file"), b"one\n")?;
     git(source, &["add", "file"])?;
     git(source, &["commit", "-m", "first"])?;
@@ -355,9 +423,9 @@ fn incremental_export_and_signed_tag_policies_match_c_git() -> Result {
         "object {}\ntype commit\ntag signed\ntagger Test <test@example.invalid> 1700000000 +0000\n\nmessage\n-----BEGIN PGP SIGNATURE-----\nfixture\n-----END PGP SIGNATURE-----\n",
         String::from_utf8_lossy(&tip).trim_end(),
     );
-    let mut hash = git_command(source);
-    hash.args(["hash-object", "-t", "tag", "-w", "--stdin"]);
-    let oid = success(feed(hash, raw.as_bytes())?).stdout;
+    let mut hash_tag = git_command(source);
+    hash_tag.args(["hash-object", "-t", "tag", "-w", "--stdin"]);
+    let oid = success(feed(hash_tag, raw.as_bytes())?).stdout;
     git(
         source,
         &[
@@ -372,8 +440,8 @@ fn incremental_export_and_signed_tag_policies_match_c_git() -> Result {
     for policy in ["strip", "verbatim", "warn-verbatim"] {
         let actual_target = tempfile::tempdir()?;
         let expected_target = tempfile::tempdir()?;
-        assert!(init(actual_target.path(), "sha1", "files")?);
-        assert!(init(expected_target.path(), "sha1", "files")?);
+        assert!(init(actual_target.path(), hash, backend)?);
+        assert!(init(expected_target.path(), hash, backend)?);
         let flag = format!("--signed-tags={policy}");
         let expected = git(source, &["fast-export", "--all", &flag])?;
         let actual = success(

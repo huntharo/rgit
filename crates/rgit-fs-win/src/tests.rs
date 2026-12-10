@@ -198,5 +198,8 @@ fn monitor_pipe_exchanges_bytes_and_bounds_a_silent_peer() -> io::Result<()> {
         stream.read(&mut [0]).err().map(|error| error.kind()),
         Some(io::ErrorKind::TimedOut)
     );
+    drop(server);
+    stream.end = std::time::Instant::now() + Duration::from_millis(25);
+    assert_eq!(stream.read(&mut [0])?, 0, "closed peer must report EOF");
     Ok(())
 }

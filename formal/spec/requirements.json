@@ -1,6 +1,43 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-IDX-853": {
+      "statement": "Interactive hunk navigation visits undecided hunks and bulk selection preserves prior decisions on canonicalized CRLF text without a final newline.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::patch_navigation_skips_decided_hunks_with_crlf_and_no_final_newline"
+    },
+    "REQ-MERGE-853": {
+      "statement": "Interactive rebase preserves the original merge author for both reused and edited merge messages across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::interactive_merge_message_choices_match_git"
+    },
+    "REQ-WRITE-853": {
+      "statement": "Interactive rebase recovers a persisted cursor through a fresh continue or abort while preserving the sparse worktree projection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting"
+    },
+    "REQ-OBJ-853": {
+      "statement": "Positive GnuPG trust records require a zero error token while informational records can coexist with a coherent verification result.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/signing/gpg.rs::status_accepts_informational_records_and_requires_zero_for_positive_trust"
+    },
+    "REQ-OBJ-854": {
+      "statement": "Fast export visits shared subtrees in proportion to new directory work and preserves the exported commit IDs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/fast_io/export.rs::fast_export_work_scales_with_history_and_shared_dense_subtree"
+    },
+    "REQ-FS-853": {
+      "statement": "The Windows monitor client returns EOF for a closed peer and still bounds a silent connection.",
+      "tier": "os_oracle",
+      "status": "specified",
+      "notes": "The native named-pipe oracle requires the Windows runner.",
+      "rust_symbol": "crates/rgit-fs-win/src/tests.rs::monitor_pipe_exchanges_bytes_and_bounds_a_silent_peer"
+    },
     "REQ-FS-443": {
       "statement": "Diff algorithms produce applicable patches, and copy and rewrite classification agree with C Git across both hash and reference formats.",
       "tier": "os_oracle",

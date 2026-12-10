@@ -185,3 +185,91 @@ fn write_data(out: &mut impl Write, bytes: &[u8]) -> Result<(), Error> {
     out.write_all(b"\n")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write::{InitOptions, ObjectFormat, RefFormat, init_with_ref_format};
+
+    #[test]
+    fn malformed_fast_import_batches_preserve_existing_refs_and_visible_objects()
+    -> Result<(), Error> {
+        let base = b"commit refs/heads/master\ncommitter Oracle <oracle@example.invalid> 1700000000 +0000\ndata 4\nbase\n\ndone\n";
+        let prefix = b"blob\nmark :1\ndata 4\nnext\ncommit refs/heads/master\ncommitter Oracle <oracle@example.invalid> 1700000000 +0000\ndata 4\nnext\nfrom refs/heads/master^0\nM 644 :1 path\n\n";
+        for object_format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            for refs in [RefFormat::Files, RefFormat::Reftable] {
+                let fixture = tempfile::tempdir()?;
+                let repo = init_with_ref_format(
+                    fixture.path(),
+                    &InitOptions {
+                        object_format,
+                        ..InitOptions::default()
+                    },
+                    refs,
+                )?;
+                repo.fast_import(base.as_slice(), &Default::default())?;
+                let root = repo.common_anchor()?.sub(b"objects")?;
+                let refs_before = repo.inner.exact_ref_id(b"refs/heads/master")?;
+                assert!(refs_before.is_some());
+                let mut before = root.read_dir(b"pack")?;
+                before.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                let options = ImportOptions {
+                    require_done: true,
+                    ..ImportOptions::default()
+                };
+                let mut cases = vec![
+                    (b"".to_vec(), "done"),
+                    (b"blob\ndata 67108865\n".to_vec(), "size limit"),
+                    (
+                        b"blob\ndata 99999999999999999999999999999999999\n".to_vec(),
+                        "decimal",
+                    ),
+                    (b"blob\ndata <<END\nunterminated\n".to_vec(), "delimiter"),
+                    (b"blob\nmark :0\ndata 1\nx\n".to_vec(), "mark"),
+                    (b"reset refs/heads/other\nfrom :2\n".to_vec(), "undefined"),
+                ];
+                for (path, error) in [
+                    (b"../escape".as_slice(), "path"),
+                    (b"outer/.git/config", "path"),
+                    (b"raw\0nul", "path"),
+                    (br#""escaped\000nul""#, "path"),
+                    (br#""invalid\477octal""#, "path"),
+                    (br#""invalid\07octal""#, "path"),
+                    (br#""unterminated"#, "path"),
+                ] {
+                    cases.push(([b"commit refs/heads/other\ncommitter Oracle <oracle@example.invalid> 1700000000 +0000\ndata 4\nnext\nM 644 :1 ".as_slice(), path, b"\n\ndone\n"].concat(), error));
+                }
+                for (suffix, expected) in cases {
+                    let stream = [prefix.as_slice(), suffix.as_slice()].concat();
+                    for capacity in [1, 13, 1024] {
+                        let result = repo.fast_import(
+                            BufReader::with_capacity(capacity, stream.as_slice()),
+                            &options,
+                        );
+                        let error = result
+                            .err()
+                            .ok_or_else(|| invalid("invalid stream committed"))?;
+                        let invalid_data =
+                            |err: &io::Error| err.kind() == io::ErrorKind::InvalidData;
+                        assert!(
+                            matches!(&error, Error::Io(err) if invalid_data(err))
+                                || matches!(&error, Error::Other(err) if err.downcast_ref::<io::Error>().is_some_and(invalid_data))
+                                || matches!(&error, Error::InvalidPath(_)),
+                            "{error:?}"
+                        );
+                        assert!(
+                            error.to_string().to_ascii_lowercase().contains(expected),
+                            "{object_format:?}/{refs_before:?}/{suffix:?}: {error}"
+                        );
+                        assert_eq!(repo.inner.exact_ref_id(b"refs/heads/master")?, refs_before);
+                        assert_eq!(repo.inner.exact_ref_id(b"refs/heads/other")?, None);
+                        let mut visible = root.read_dir(b"pack")?;
+                        visible.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                        assert_eq!(visible, before);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

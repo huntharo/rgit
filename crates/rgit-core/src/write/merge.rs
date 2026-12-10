@@ -131,7 +131,7 @@ impl Repository {
     }
 
     pub(crate) fn preflight_integration(&self, request: &CommitRequest) -> Result<(), Error> {
-        History::open_merge(self, request)?.start().map(|_| ())
+        History::open_projected(self, request)?.start().map(|_| ())
     }
 
     pub(crate) fn integration_branch(&self) -> Result<Option<Vec<u8>>, Error> {
@@ -200,7 +200,7 @@ impl Repository {
         if targets.iter().any(|target| target.contains(&b'\n')) {
             return Err(Error::UnsupportedCapability("newline in merge target"));
         }
-        let mut history = History::open_merge(self, request)?;
+        let mut history = History::open_projected(self, request)?;
         history.hooks = hooks;
         let (head, old) = history.start()?;
         let mut candidates = Vec::new();
@@ -358,7 +358,7 @@ impl Repository {
                 "rebase requires --root or an upstream",
             ));
         }
-        let mut history = History::open(self, request)?;
+        let mut history = History::open_projected(self, request)?;
         history.hooks = hooks;
         history.sequence = sequence;
         if sequence.is_some() && options.update_refs {
@@ -512,8 +512,8 @@ impl Repository {
         hooks: Option<CommitHooks<'_>>,
         sequence: Option<&dyn Runner>,
     ) -> Result<HistoryOutcome, Error> {
-        let mut history = if kind == HistoryKind::Merge {
-            History::open_merge(self, request)?
+        let mut history = if matches!(kind, HistoryKind::Merge | HistoryKind::Rebase) {
+            History::open_projected(self, request)?
         } else {
             History::open(self, request)?
         };
@@ -913,7 +913,7 @@ impl<'a> History<'a> {
         Self::open_for_commit(repo, request)
     }
 
-    fn open_merge(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
+    fn open_projected(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
         let mut history = Self::open(repo, request)?;
         history.enable_sparse()?;
         Ok(history)
@@ -1278,7 +1278,9 @@ impl<'a> History<'a> {
             {
                 let mut request = self.request.clone();
                 request.message = if let Some(original) = original {
-                    commit_message(&read_commit(&self.db, *original)?.data).to_vec()
+                    let original = read_commit(&self.db, *original)?;
+                    request.author = commit_author(&original.data)?;
+                    commit_message(&original.data).to_vec()
                 } else {
                     [b"Merge ".as_slice(), label, b"\n"].concat()
                 };
@@ -1669,7 +1671,13 @@ impl<'a> History<'a> {
             request.message = read(&self.local.git, MESSAGE, LIMIT)?
                 .ok_or(WorkflowError::Malformed("MERGE_MSG"))?;
         }
-        let second = if let Some(Control::Merge { label, .. }) = state.control() {
+        let second = if let Some(Control::Merge {
+            label, original, ..
+        }) = state.control()
+        {
+            if let Some(original) = original {
+                request.author = commit_author(&read_commit(&self.db, *original)?.data)?;
+            }
             Some(state.label_id(label)?)
         } else {
             (state.kind == HistoryKind::Merge).then(|| state.todo[state.position])
@@ -2677,16 +2685,19 @@ fn replay_change(
             message,
         });
     }
-    let author = headers(&data, b"author ")
-        .next()
-        .ok_or(WorkflowError::Malformed("commit author"))?;
-    let raw_author = parse_signature(author)?;
     Ok(ReplayChange {
         base: parent,
         theirs: Some(target),
-        raw_author: Some(raw_author),
+        raw_author: Some(commit_author(&data)?),
         message: commit_message(&data).to_vec(),
     })
+}
+
+fn commit_author(data: &[u8]) -> Result<Signature, Error> {
+    let author = headers(data, b"author ")
+        .next()
+        .ok_or(WorkflowError::Malformed("commit author"))?;
+    parse_signature(author)
 }
 
 fn parse_signature(raw: &[u8]) -> Result<Signature, Error> {

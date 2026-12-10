@@ -684,6 +684,7 @@ impl MonitorPipe {
 
     fn ready(
         &mut self,
+        retry_zero: bool,
         mut operation: impl FnMut(&mut File) -> io::Result<usize>,
     ) -> io::Result<usize> {
         loop {
@@ -692,7 +693,7 @@ impl MonitorPipe {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match operation(&mut self.file) {
-                Ok(0) => {}
+                Ok(0) if retry_zero => {}
                 Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
                 result => return result,
             }
@@ -729,7 +730,9 @@ impl io::Read for MonitorPipe {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.ready(|file| io::Read::read(file, bytes))
+        // File::read reports a broken pipe as EOF. A live empty pipe
+        // reports ERROR_NO_DATA in PIPE_NOWAIT mode.
+        self.ready(false, |file| io::Read::read(file, bytes))
     }
 }
 
@@ -738,7 +741,8 @@ impl io::Write for MonitorPipe {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.ready(|file| io::Write::write(file, bytes))
+        // A nonblocking write can report success without writing bytes.
+        self.ready(true, |file| io::Write::write(file, bytes))
     }
 
     fn flush(&mut self) -> io::Result<()> {

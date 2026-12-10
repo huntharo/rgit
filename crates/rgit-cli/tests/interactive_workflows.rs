@@ -159,6 +159,62 @@ fn interactive_patch_matches_git_across_storage_formats() -> Result {
 }
 
 #[test]
+fn patch_navigation_skips_decided_hunks_with_crlf_and_no_final_newline() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let git = Repo::new(hash, refs)?;
+            let native = Repo::new(hash, refs)?;
+            let text = |changed: &[usize]| {
+                (0..25)
+                    .map(|line| {
+                        if changed.contains(&line) {
+                            format!("edited {line}")
+                        } else {
+                            format!("line {line}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let after = text(&[0, 12, 24]).join("\r\n");
+            for (repo, tool) in [(&git, "git"), (&native, RGIT)] {
+                repo.write(".gitattributes", b"tracked text eol=crlf\n")?;
+                repo.write("tracked", text(&[]).join("\r\n").as_bytes())?;
+                repo.git(&["add", "."])?;
+                repo.git(&["commit", "-qm", "CRLF without final newline"])?;
+                repo.write("tracked", after.as_bytes())?;
+                for (answers, accepted) in [
+                    (b"j\ny\nk\ny\nq\n".as_slice(), &[0, 12][..]),
+                    (b"j\ny\nk\nd\n", &[12]),
+                    (b"j\nn\nk\na\n", &[0, 24]),
+                    (b"j\ny\nk\ny\ny\nq\n", &[0, 12, 24]),
+                    (b"j\nd\ny\n", &[0]),
+                ] {
+                    repo.git(&["reset", "HEAD", "--", "tracked"])?;
+                    let selection = input(
+                        repo.command(tool).args(["add", "-p", "--", "tracked"]),
+                        answers,
+                    )?;
+                    assert!(
+                        selection.status.success(),
+                        "{tool}: {}",
+                        describe(&selection)
+                    );
+                    let want = text(accepted).join("\n");
+                    let actual = repo.git(&["show", ":tracked"])?.stdout;
+                    assert_eq!(
+                        std::str::from_utf8(&actual)?,
+                        want,
+                        "{tool} {hash}/{refs}: {answers:?}"
+                    );
+                    assert_eq!(fs::read(repo.root().join("tracked"))?, after.as_bytes());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn interactive_text_patches_compose_with_conversion_and_binary_apply() -> Result {
     let utf16 = |text: &str| {
         text.encode_utf16()
@@ -217,6 +273,38 @@ fn interactive_text_patches_compose_with_conversion_and_binary_apply() -> Result
 
 #[cfg(unix)]
 #[test]
+fn interactive_patch_stages_mode_only_changes_like_git() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let git = Repo::new(hash, refs)?;
+            let native = Repo::new(hash, refs)?;
+            let mut stages = Vec::new();
+            for (repo, tool) in [(&git, "git"), (&native, RGIT)] {
+                repo.git(&["config", "core.fileMode", "true"])?;
+                fs::set_permissions(
+                    repo.root().join("tracked"),
+                    fs::Permissions::from_mode(0o755),
+                )?;
+                let output = input(
+                    repo.command(tool).args(["add", "-p", "--", "tracked"]),
+                    b"y\n",
+                )?;
+                assert!(output.status.success(), "{}", describe(&output));
+                let index = repo.git(&["ls-files", "--stage", "tracked"])?.stdout;
+                assert!(index.starts_with(b"100755 "));
+                stages.push(index);
+                assert_eq!(repo.git(&["show", ":tracked"])?.stdout, BEFORE);
+            }
+            assert_eq!(stages[0], stages[1]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn interactive_rebase_matches_git_across_storage_formats() -> Result {
     for hash in ["sha1", "sha256"] {
         for refs in ["files", "reftable"] {
@@ -249,6 +337,77 @@ mv "$1.new" "$1""#)?;
                 repo.git(&["fsck", "--strict"])?;
             }
             assert_eq!(ids[0], ids[1], "{hash}/{refs}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_autosquash_matches_git_with_duplicate_and_chained_targets() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let git = Repo::new(hash, refs)?;
+            let native = Repo::new(hash, refs)?;
+            let mut snapshots = Vec::new();
+            for (repo, tool) in [(&git, "git"), (&native, RGIT)] {
+                repo.git(&["branch", "base"])?;
+                for (path, message) in [
+                    ("first", "duplicate"),
+                    ("middle", "unrelated"),
+                    ("second", "duplicate"),
+                    ("fixup", "fixup! duplicate"),
+                    ("chain", "fixup! fixup! duplicate"),
+                    ("squash", "squash! unrelated"),
+                    (
+                        "amend",
+                        "amend! duplicate\n\nreplacement subject\n\nreplacement body",
+                    ),
+                ] {
+                    repo.write(path, path.as_bytes())?;
+                    repo.git(&["add", path])?;
+                    repo.git(&["commit", "-qm", message])?;
+                }
+                let sequence = repo.script("autosquash", "cp \"$1\" ../todo")?;
+                let editor = repo.script("squash-edit", "printf 'edited squash\\n' > \"$1\"")?;
+                checked(
+                    repo.command(tool)
+                        .args(["rebase", "-i", "--autosquash", "base"])
+                        .env("GIT_SEQUENCE_EDITOR", sequence)
+                        .env("GIT_EDITOR", editor),
+                )?;
+                let todo = fs::read_to_string(repo.dir.path().join("todo"))?;
+                let mut actions = Vec::new();
+                for line in todo
+                    .lines()
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                {
+                    let mut fields = line.split_whitespace();
+                    let action = fields.next().ok_or("missing rebase action")?;
+                    let first = fields.next().ok_or("missing rebase target")?;
+                    let (flag, id) = if first.starts_with('-') {
+                        (Some(first), fields.next().ok_or("missing rebase target")?)
+                    } else {
+                        (None, first)
+                    };
+                    let id = repo.git(&["rev-parse", id])?.stdout;
+                    actions.push((action.to_owned(), flag.map(str::to_owned), id));
+                }
+                let history = repo
+                    .git(&["log", "--format=%H %T %B", "base..HEAD"])?
+                    .stdout;
+                assert!(repo.git(&["status", "--porcelain"])?.stdout.is_empty());
+                repo.git(&["fsck", "--strict"])?;
+                snapshots.push((actions, history));
+            }
+            assert_eq!(
+                snapshots[0].0, snapshots[1].0,
+                "autosquash todo {hash}/{refs}"
+            );
+            assert_eq!(
+                snapshots[0].1, snapshots[1].1,
+                "autosquash history {hash}/{refs}"
+            );
         }
     }
     Ok(())
@@ -308,6 +467,231 @@ mv "$1.new" "$1""#,
         repo.git(&["log", "-1", "--format=%s", "HEAD^2"])?.stdout,
         b"amended\n"
     );
+    repo.git(&["fsck", "--strict"])?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_merge_message_choices_match_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let git = Repo::new(hash, refs)?;
+            let native = Repo::new(hash, refs)?;
+            let mut history = Vec::new();
+            for (repo, tool) in [(&git, "git"), (&native, RGIT)] {
+                repo.git(&["branch", "base"])?;
+                for path in ["first", "second", "third"] {
+                    repo.write(path, path.as_bytes())?;
+                    repo.git(&["add", path])?;
+                    repo.git(&["commit", "-qm", path])?;
+                }
+                let original = checked(
+                    repo.command("git")
+                        .env("GIT_AUTHOR_NAME", "Original Merge Author")
+                        .args([
+                            "commit-tree",
+                            "HEAD^{tree}",
+                            "-p",
+                            "HEAD~2",
+                            "-p",
+                            "HEAD~1",
+                            "-m",
+                            "original message",
+                        ]),
+                )?
+                .stdout;
+                let original = std::str::from_utf8(&original)?.trim_end();
+                let sequence = repo.script(
+                    "merges",
+                    &format!(
+                        r#"
+awk -v original='{original}' '/^pick / {{ id[++n]=$2 }} END {{
+    print "label basis"; print "pick", id[1]; print "label side";
+    print "reset basis"; print "pick", id[2]; print "merge -C", original, "side";
+    print "label merged"; print "reset basis"; print "pick", id[3];
+    print "merge -c", original, "merged";
+}}' "$1" > "$1.new"
+mv "$1.new" "$1""#
+                    ),
+                )?;
+                let editor =
+                    repo.script("merge-editor", "printf 'edited merge message\\n' > \"$1\"")?;
+                checked(
+                    repo.command(tool)
+                        .args(["rebase", "-i", "base"])
+                        .env("GIT_SEQUENCE_EDITOR", sequence)
+                        .env("GIT_EDITOR", editor),
+                )?;
+                for (revision, message) in [
+                    ("HEAD", b"edited merge message\n".as_slice()),
+                    ("HEAD^2", b"original message\n"),
+                ] {
+                    assert_eq!(
+                        repo.git(&["log", "-1", "--format=%s", revision])?.stdout,
+                        message
+                    );
+                }
+                history.push(String::from_utf8(
+                    repo.git(&["log", "--format=%H %T %P %an %s", "base..HEAD"])?
+                        .stdout,
+                )?);
+                repo.git(&["fsck", "--strict"])?;
+            }
+            assert_eq!(history[0], history[1], "{hash}/{refs}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            for action in ["--continue", "--abort"] {
+                let repo = Repo::new(hash, refs)?;
+                fs::create_dir(repo.root().join("hidden"))?;
+                repo.write("hidden/tracked", b"sparse bytes\n")?;
+                repo.git(&["add", "hidden/tracked"])?;
+                repo.git(&["commit", "-qm", "hidden baseline"])?;
+                repo.git(&["branch", "base"])?;
+                repo.write("topic", b"topic bytes\n")?;
+                repo.git(&["add", "topic"])?;
+                repo.git(&["commit", "-qm", "topic"])?;
+                repo.git(&["sparse-checkout", "set", "--sparse-index", "visible"])?;
+                assert!(!repo.root().join("hidden/tracked").exists());
+                let before = repo.git(&["rev-parse", "HEAD"])?.stdout;
+                let sequence = repo.script(
+                    "reword",
+                    "sed 's/^pick /reword /' \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"",
+                )?;
+                let editor = repo.script("editor", "printf 'rewritten topic\\n' > \"$1\"")?;
+                let unsafe_option = repo
+                    .command(RGIT)
+                    .args(["rebase", "-i", "--update-refs", "base"])
+                    .env("GIT_SEQUENCE_EDITOR", &sequence)
+                    .output()?;
+                assert_eq!(unsafe_option.status.code(), Some(128));
+                assert!(
+                    String::from_utf8_lossy(&unsafe_option.stderr)
+                        .contains("interactive rebase with --update-refs")
+                );
+                assert_eq!(repo.git(&["rev-parse", "HEAD"])?.stdout, before);
+                assert!(!repo.root().join(".git/rebase-merge").exists());
+                let cut = "integration.interactive-advanced";
+                let output = repo
+                    .command(RGIT)
+                    .args(["rebase", "-i", "base"])
+                    .env("GIT_SEQUENCE_EDITOR", &sequence)
+                    .env("GIT_EDITOR", &editor)
+                    .env("RGIT_FAILPOINT", format!("{cut}:abort"))
+                    .output()?;
+                lifecycle_support::crash::expect_abort(&output, cut)?;
+                let git_dir = repo.root().join(".git");
+                let locks = ["worktrees.rgit.lock", "rgit-sparse-checkout-operation.lock"]
+                    .map(|name| git_dir.join(name));
+                let before_locks = locks
+                    .iter()
+                    .map(fs::read)
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                assert!(
+                    !repo
+                        .command(RGIT)
+                        .args(["rebase", action])
+                        .output()?
+                        .status
+                        .success()
+                );
+                for (lock, bytes) in locks.iter().zip(before_locks) {
+                    assert_eq!(fs::read(lock)?, bytes);
+                    fs::remove_file(lock)?;
+                }
+                checked(
+                    repo.command(RGIT)
+                        .args(["rebase", action])
+                        .env("GIT_EDITOR", editor),
+                )?;
+                assert_eq!(
+                    repo.git(&["symbolic-ref", "HEAD"])?.stdout,
+                    b"refs/heads/main\n"
+                );
+                let after = repo.git(&["rev-parse", "HEAD"])?.stdout;
+                assert_eq!(after == before, action == "--abort");
+                assert!(repo.git(&["status", "--porcelain"])?.stdout.is_empty());
+                assert_eq!(fs::read(repo.root().join("topic"))?, b"topic bytes\n");
+                assert!(!repo.root().join("hidden/tracked").exists());
+                for entry in fs::read_dir(repo.root().join(".git"))? {
+                    let name = entry?.file_name();
+                    let name = name.to_string_lossy();
+                    assert!(!name.ends_with(".lock") && name != "rebase-merge", "{name}");
+                }
+                repo.git(&["fsck", "--strict"])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_exec_and_gpg_program_require_protected_trust_for_git_pointers() -> Result {
+    let repo = Repo::new("sha1", "files")?;
+    repo.git(&["branch", "base"])?;
+    repo.git(&["commit", "--allow-empty", "-qm", "topic"])?;
+    let exec = repo.script("exec-command", "printf 'ran\\n' > exec-ran")?;
+    let sequence = repo.script(
+        "sequence",
+        &format!("printf '\\nexec {}\\n' >> \"$1\"", exec.display()),
+    )?;
+    let gpg = repo.script("mock-gpg", r#"
+printf 'ran\n' > gpg-ran
+printf '%s\n' '[GNUPG:] SIG_CREATED D 22 8 00 1700000000 89ABCDEF0123456789ABCDEF89ABCDEF01234567' >&2
+printf '%s\n' '-----BEGIN PGP SIGNATURE-----' 'test' '-----END PGP SIGNATURE-----'"#)?;
+    repo.git(&[
+        "config",
+        "gpg.program",
+        gpg.to_str().ok_or("GnuPG path encoding")?,
+    ])?;
+    repo.git(&["config", "safe.directory", "*"])?;
+    let git_dir = repo.dir.path().join("metadata");
+    fs::rename(repo.root().join(".git"), &git_dir)?;
+    repo.write(
+        ".git",
+        format!("gitdir: {}\n", git_dir.display()).as_bytes(),
+    )?;
+    let rebase = ["rebase", "-i", "base"];
+    let commit = ["commit", "-S", "--allow-empty", "-m", "signed"];
+    let before = repo.git(&["rev-parse", "HEAD"])?.stdout;
+    for (args, marker) in [
+        (rebase.as_slice(), "exec-ran"),
+        (commit.as_slice(), "gpg-ran"),
+    ] {
+        let refused = repo
+            .command(RGIT)
+            .args(args)
+            .env("GIT_SEQUENCE_EDITOR", &sequence)
+            .output()?;
+        assert_eq!(refused.status.code(), Some(128), "{}", describe(&refused));
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("untrusted repository"),
+            "{}",
+            describe(&refused)
+        );
+        assert!(!repo.root().join(marker).exists());
+        assert!(!git_dir.join("rebase-merge").exists());
+        assert_eq!(repo.git(&["rev-parse", "HEAD"])?.stdout, before);
+    }
+    let safe = format!("safe.directory={}", repo.root().canonicalize()?.display());
+    checked(
+        repo.command(RGIT)
+            .args(["-c", &safe])
+            .args(rebase)
+            .env("GIT_SEQUENCE_EDITOR", sequence),
+    )?;
+    checked(repo.command(RGIT).args(["-c", &safe]).args(commit))?;
+    assert_eq!(fs::read(repo.root().join("exec-ran"))?, b"ran\n");
+    assert_eq!(fs::read(repo.root().join("gpg-ran"))?, b"ran\n");
     repo.git(&["fsck", "--strict"])?;
     Ok(())
 }
@@ -546,20 +930,29 @@ finally:
     os.close(slave)
     os.close(master)
 "#;
-    let run = |flags: &[&str]| {
-        checked(
-            repo.command("python3")
-                .args(["-I", "-c", pty, RGIT])
-                .args(flags)
-                .args(["log", "-n", "1"])
-                .env("TERM", "xterm")
-                .env_remove("GIT_PAGER")
-                .env_remove("PAGER"),
-        )
+    let run = |flags: &[&str], git_pager: Option<&std::path::Path>| {
+        let mut command = repo.command("python3");
+        command
+            .args(["-I", "-c", pty, RGIT])
+            .args(flags)
+            .args(["log", "-n", "1"])
+            .env("TERM", "xterm")
+            .env_remove("GIT_PAGER")
+            .env_remove("PAGER");
+        if let Some(git_pager) = git_pager {
+            command.env("GIT_PAGER", git_pager);
+        }
+        checked(&mut command)
     };
-    run(&[])?;
+    run(&[], None)?;
     assert_eq!(fs::read(repo.root().join("pager-ran"))?, b"paged\n");
-    run(&["-P"])?;
+    run(&["-P"], None)?;
     assert_eq!(fs::read(repo.root().join("pager-ran"))?, b"paged\n");
+    let env_pager = repo.script("env-pager", "printf 'environment\\n' >> pager-ran; cat")?;
+    run(&[], Some(&env_pager))?;
+    assert_eq!(
+        fs::read(repo.root().join("pager-ran"))?,
+        b"paged\nenvironment\n"
+    );
     Ok(())
 }

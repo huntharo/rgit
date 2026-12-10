@@ -313,47 +313,75 @@ impl Exporter<'_> {
         Ok(())
     }
 
-    fn tree(&mut self, root: Oid) -> Result<Tree, Error> {
-        let mut result = Tree::new();
-        let mut pending = vec![(Vec::new(), root)];
-        let mut path_bytes = 0usize;
-        while let Some((dir, id)) = pending.pop() {
-            let object = self.read.read(id)?;
-            if object.kind != ObjectKind::Tree {
-                return Err(invalid(
-                    "fast-export tree points to an object of another kind",
-                ));
+    fn tree_delta(
+        &mut self,
+        base: Option<Oid>,
+        current: Oid,
+        base_emitted: bool,
+    ) -> Result<TreeDelta, Error> {
+        let mut delta = TreeDelta::default();
+        let mut pending = vec![(Vec::new(), [base, Some(current)])];
+        let mut path_bytes = [0usize; 2];
+        let mut leaves = [0usize; 2];
+        while let Some((dir, trees)) = pending.pop() {
+            // An emitted parent has already checked the paths and tree kinds
+            // inherited unchanged by the child. Imported marks alone do not
+            // establish that those trees were checked by this exporter.
+            if base_emitted && trees[0] == trees[1] {
+                continue;
             }
-            let rows = decode_tree(&object.data, self.hash)?;
-            self.charge(1 + rows.len())?;
-            if rows.is_empty() && !dir.is_empty() {
-                return Err(Error::UnsupportedCapability(
-                    "fast-export of nested empty trees",
-                ));
-            }
-            for row in rows {
-                let path = if dir.is_empty() {
-                    row.name.to_vec()
-                } else {
-                    [dir.as_slice(), b"/", row.name].concat()
-                };
-                path_bytes = path_bytes.saturating_add(path.len() + 1);
-                if path.len() > MAX_PATH
-                    || path_bytes > MAX_TREE_PATH_BYTES
-                    || result.len() >= MAX_OBJECTS
-                {
-                    return Err(invalid("fast-export tree path budget"));
+            let mut entries = BTreeMap::new();
+            for (side, id) in trees.into_iter().enumerate() {
+                let Some(id) = id else { continue };
+                let object = self.read.read(id)?;
+                if object.kind != ObjectKind::Tree {
+                    return Err(invalid(
+                        "fast-export tree points to an object of another kind",
+                    ));
                 }
+                let rows = decode_tree(&object.data, self.hash)?;
+                self.charge(1 + rows.len())?;
+                if rows.is_empty() && !dir.is_empty() {
+                    return Err(Error::UnsupportedCapability(
+                        "fast-export of nested empty trees",
+                    ));
+                }
+                for row in rows {
+                    let len = dir.len() + row.name.len();
+                    let mode = tree_mode_bits(row.mode);
+                    path_bytes[side] = path_bytes[side].saturating_add(len + 1);
+                    leaves[side] += usize::from(mode != 0o040000);
+                    if len > MAX_PATH
+                        || path_bytes[side] > MAX_TREE_PATH_BYTES
+                        || leaves[side] > MAX_OBJECTS
+                    {
+                        return Err(invalid("fast-export tree path budget"));
+                    }
+                    entries.entry(row.name.to_vec()).or_insert([None; 2])[side] =
+                        Some((mode, row.oid));
+                }
+            }
+            for (name, entries) in entries {
+                let mut path = [dir.as_slice(), &name].concat();
                 validate_path(&path)?;
-                let mode = tree_mode_bits(row.mode);
-                if mode == 0o040000 {
-                    pending.push((path, row.oid));
-                } else {
-                    result.insert(path, (mode, row.oid));
+                let [before, after] =
+                    entries.map(|entry| entry.filter(|&(mode, _)| mode != 0o040000));
+                if before != after {
+                    if let Some(after) = after {
+                        delta.changed.insert(path.clone(), after);
+                    } else {
+                        delta.removed.insert(path.clone());
+                    }
+                }
+                let subtrees = entries
+                    .map(|entry| entry.and_then(|(mode, id)| (mode == 0o040000).then_some(id)));
+                if subtrees.iter().any(Option::is_some) {
+                    path.push(b'/');
+                    pending.push((path, subtrees));
                 }
             }
         }
-        Ok(result)
+        Ok(delta)
     }
 
     fn commit(
@@ -412,23 +440,19 @@ impl Exporter<'_> {
         };
         let message = reencoded.as_deref().unwrap_or(message);
 
-        let current = self.tree(object_tree)?;
         let first = parents
             .first()
             .copied()
             .filter(|parent| !self.omitted.contains(&parent.oid()));
-        let base = if let Some(parent) = first {
-            let parent = self.read.read(parent.oid())?;
-            self.tree(commit_tree(self.hash, &parent.data)?)?
-        } else {
-            Tree::new()
-        };
-        let changed = || {
-            current
-                .iter()
-                .filter(|(name, leaf)| base.get(*name) != Some(*leaf))
-        };
-        for (_, &(mode, object)) in changed() {
+        let base = first
+            .map(|parent| {
+                let parent = self.read.read(parent.oid())?;
+                commit_tree(self.hash, &parent.data)
+            })
+            .transpose()?;
+        let base_emitted = first.is_some_and(|id| self.emitted.contains_key(&id.oid()));
+        let delta = self.tree_delta(base, object_tree, base_emitted)?;
+        for &(mode, object) in delta.changed.values() {
             if mode == 0o160000 || self.options.no_data || self.known(object) {
                 continue;
             }
@@ -467,18 +491,18 @@ impl Exporter<'_> {
                 writeln!(output, "merge {}", self.spelling(parent.oid())?)?;
             }
         }
-        for name in base.keys().filter(|name| !current.contains_key(*name)) {
+        for name in delta.removed {
             output.write_all(b"D ")?;
-            write_path(output, name)?;
+            write_path(output, &name)?;
         }
-        for (name, &(mode, object)) in changed() {
+        for (name, (mode, object)) in delta.changed {
             let reference = if mode == 0o160000 {
                 ObjectId::from(object).to_string()
             } else {
                 self.spelling(object)?
             };
             write!(output, "M {mode:o} {reference} ")?;
-            write_path(output, name)?;
+            write_path(output, &name)?;
         }
         output.write_all(b"\n")?;
         Ok(())
@@ -536,6 +560,12 @@ impl Exporter<'_> {
     }
 }
 
+#[derive(Default)]
+struct TreeDelta {
+    removed: BTreeSet<Vec<u8>>,
+    changed: Tree,
+}
+
 fn tag_target(hash: HashKind, bytes: &[u8]) -> Result<Oid, Error> {
     let line = bytes
         .split(|&byte| byte == b'\n')
@@ -568,4 +598,83 @@ fn write_field(output: &mut impl Write, prefix: &[u8], value: &[u8]) -> Result<(
     output.write_all(value)?;
     output.write_all(b"\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write::{CommitRequest, InitOptions, Signature};
+
+    #[test]
+    fn fast_export_work_scales_with_history_and_shared_dense_subtree() -> Result<(), Error> {
+        let mut work = Vec::new();
+        for n in [8, 16, 32] {
+            let root = tempfile::tempdir()?;
+            let repo = crate::write::init(root.path(), &InitOptions::default())?;
+            let blob = repo.write_blob(b"shared\n")?;
+            let mut rows = String::new();
+            for i in 0..n {
+                rows.push_str(&format!("100644 blob {blob}\tfile-{i:02}\n"));
+            }
+            let shared = repo.mktree(rows.as_bytes(), false, false)?;
+            let signature = Signature {
+                name: b"Oracle".to_vec(),
+                email: b"oracle@example.invalid".to_vec(),
+                seconds: 1_700_000_000,
+                offset_minutes: 0,
+            };
+            let request = CommitRequest {
+                message: b"advance\n".to_vec(),
+                author: signature.clone(),
+                committer: signature,
+                allow_empty: false,
+            };
+            let mut commits = Vec::new();
+            for i in 0..n {
+                let blob = repo.write_blob(format!("{i}\n").as_bytes())?;
+                let rows = format!("040000 tree {shared}\tdense\n100644 blob {blob}\thot\n");
+                let tree = repo.mktree(rows.as_bytes(), false, false)?;
+                let parents = commits.last().copied().into_iter().collect::<Vec<_>>();
+                commits.push(repo.commit_tree(tree, &parents, &request)?);
+            }
+            let db = repo.inner.local_object_database()?;
+            let options = ExportOptions::default();
+            let mut exporter = Exporter {
+                hash: repo.object_hash(),
+                read: ReadSession::new(&db),
+                options: &options,
+                marks: Marks::new(),
+                imported: BTreeMap::new(),
+                emitted: BTreeMap::new(),
+                last_mark: 0,
+                omitted: BTreeSet::new(),
+                tags: BTreeMap::new(),
+                work: 0,
+            };
+            let mut stream = Vec::new();
+            exporter.history(
+                commits
+                    .last()
+                    .ok_or_else(|| invalid("missing test commit"))?
+                    .oid(),
+                b"refs/heads/main",
+                &mut stream,
+                &mut std::io::sink(),
+            )?;
+            assert_eq!(exporter.marks.len(), n);
+            let clone = tempfile::tempdir()?;
+            let clone = crate::write::init(clone.path(), &InitOptions::default())?;
+            clone.fast_import(stream.as_slice(), &Default::default())?;
+            assert_eq!(
+                clone.inner.exact_ref_id(b"refs/heads/main")?,
+                commits.last().map(|id| id.oid())
+            );
+            work.push(exporter.work);
+        }
+        eprintln!("fast-export work at n, 2n and 4n: {work:?}");
+        for pair in work.windows(2) {
+            assert!(pair[1] * 2 <= pair[0] * 5, "{work:?}");
+        }
+        Ok(())
+    }
 }
