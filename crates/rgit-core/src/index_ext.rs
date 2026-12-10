@@ -637,6 +637,7 @@ impl UntrackedCache {
         loop {
             dir.valid = false;
             dir.untracked.clear();
+            dir.stat = [0; STAT_LEN];
             let Some(component) = components.next() else {
                 return;
             };
@@ -710,5 +711,193 @@ fn assign(dir: &mut UntrackedDir, position: &mut usize, flags: &mut [BlockFlags]
     *position += 1;
     for child in &mut dir.dirs {
         assign(child, position, flags);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ObjectId;
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap_or(0))
+            .collect()
+    }
+
+    // Bytes C Git 2.56 wrote for `update-index --split-index` followed by
+    // replacements and deletions in a 300-entry index.
+    const GIT_LINK: &str = "ea7a6f710aa7b011604ae46d54c76de954f60e8d000000c9000000040000000200000002000000100000000000000002000000020000000000000100000000020000012300000005000000000000000300000002000000020000000000c000000000000200000002000000040000000000000003";
+
+    #[test]
+    fn link_bitmaps_round_trip_git_bytes() -> Result<(), Error> {
+        let bytes = unhex(GIT_LINK);
+        let link = Link::decode(&bytes, HashKind::Sha1)?;
+        assert_eq!(link.delete, [100, 200]);
+        let mut expected: Vec<usize> = (0..64).collect();
+        expected.extend([150, 151, 290]);
+        assert_eq!(link.replace, expected);
+        let mut encoded = Vec::new();
+        link.encode(&mut encoded)?;
+        assert_eq!(encoded, bytes);
+        // An empty bitmap is one zero run word, exactly as Git writes it.
+        let mut empty = Vec::new();
+        ewah_encode(&[], &mut empty)?;
+        assert_eq!(
+            empty,
+            unhex("000000000000000100000000000000000000000000"[..40].as_ref())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ewah_rejects_malformed_bitmaps() -> Result<(), Error> {
+        for set in [
+            &[][..],
+            &[0],
+            &[63],
+            &[64],
+            &[0, 1, 2, 3],
+            &[5, 700, 701, 9000],
+        ] {
+            let mut bytes = Vec::new();
+            ewah_encode(set, &mut bytes)?;
+            assert_eq!(ewah_decode(&mut bytes.as_slice(), usize::MAX)?, set);
+            for end in 0..bytes.len() {
+                assert!(
+                    ewah_decode(&mut &bytes[..end], usize::MAX).is_err(),
+                    "{set:?} {end}"
+                );
+            }
+            if let Some(&last) = set.last() {
+                assert!(ewah_decode(&mut bytes.as_slice(), last).is_err());
+                // A bit beyond the declared size is corruption.
+                let mut grown = bytes.clone();
+                grown[..4].copy_from_slice(&(last as u32).to_be_bytes());
+                assert!(ewah_decode(&mut grown.as_slice(), usize::MAX).is_err());
+            }
+        }
+        let mut wrong_marker = Vec::new();
+        ewah_encode(&[1, 200], &mut wrong_marker)?;
+        let end = wrong_marker.len();
+        wrong_marker[end - 4..].copy_from_slice(&7u32.to_be_bytes());
+        assert!(ewah_decode(&mut wrong_marker.as_slice(), usize::MAX).is_err());
+        Ok(())
+    }
+
+    fn oid(byte: u8) -> Oid {
+        match Oid::from_bytes(HashKind::Sha1, &[byte; 20]) {
+            Ok(oid) => oid,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    fn row(path: &str, byte: u8, size: u32) -> StoredEntry {
+        StoredEntry {
+            path: path.as_bytes().to_vec(),
+            id: ObjectId::from(oid(byte)),
+            mode: 0o100644,
+            stage: 0,
+            assume_valid: false,
+            skip_worktree: false,
+            intent_to_add: false,
+            stat: Stat {
+                size,
+                ..Stat::default()
+            },
+        }
+    }
+
+    fn names(rows: &[StoredEntry]) -> Vec<(Vec<u8>, u32)> {
+        rows.iter()
+            .map(|row| (row.path.clone(), row.stat.size))
+            .collect()
+    }
+
+    #[test]
+    fn split_and_merge_are_inverse() -> Result<(), Error> {
+        let shared: Vec<_> = ["a", "b", "c", "d"].iter().map(|p| row(p, 1, 1)).collect();
+        let next = vec![
+            row("a", 1, 1),
+            row("b", 2, 9),
+            row("bb", 3, 3),
+            row("d", 1, 1),
+            row("e", 4, 4),
+        ];
+        let base = oid(7);
+        let (main, link) = split(&next, base, &shared);
+        assert_eq!(link.delete, [2]);
+        assert_eq!(link.replace, [1]);
+        assert!(main[0].path.is_empty(), "replacements use Git's empty name");
+        let merged = merge(main, &link, shared.clone())?;
+        assert_eq!(names(&merged), names(&next));
+
+        // A replacement that renames, a bit past the base, and an entry that
+        // is both replaced and deleted are corruption.
+        let renamed = Link {
+            base,
+            delete: vec![],
+            replace: vec![0],
+        };
+        assert!(merge(vec![row("z", 1, 1)], &renamed, shared.clone()).is_err());
+        let beyond = Link {
+            base,
+            delete: vec![4],
+            replace: vec![],
+        };
+        assert!(merge(vec![], &beyond, shared.clone()).is_err());
+        let both = Link {
+            base,
+            delete: vec![0],
+            replace: vec![0],
+        };
+        assert!(merge(vec![row("", 1, 1)], &both, shared.clone()).is_err());
+        let unnamed = Link {
+            base,
+            delete: vec![],
+            replace: vec![],
+        };
+        assert!(merge(vec![row("", 1, 1)], &unnamed, shared).is_err());
+        Ok(())
+    }
+
+    // A populated cache C Git wrote for a worktree with untracked `loose`,
+    // `t/untr` and `u/v/w`, all directories valid and `u`, `u/v` check-only.
+    const GIT_UNTR: &str = "80154c6f636174696f6e202f707269766174652f746d702f636c617564652d3530312f2d55736572732d68756e746861726f2d2d7077726167656e742d776f726b74726565732d6d7868776c6b6b302d726769742f33623666393631342d343662312d343566372d626162362d3732613133623165343434362f736372617463687061642f75312c2073797374656d2044617277696e006b1af3e72b2b5ff66b1af3e72b2b5ff6010000103430def0000001f500000000000000f069ffc38019fbb4bf689604482d73e26401000010001557b4000001f5000000140000007f00000006cc30ca8b9b10bb92f8e5c96ee94348c6c4ac93e6380645f934a76b32b6ef632a02ddac70ca34450f2e67697469676e6f726500050202006c6f6f736500752f0001017400756e7472000000730001017500762f0001007600770000000005000000020000000200000000000000000000001f000000000000000500000002000000020000000000000000000000180000000000000000000000010000000000000000000000006b1af3ed2fcfb79a6b1af3ed2fcfb79a010000103430deed000001f500000000000000e06b1af3ed2fce2d656b1af3ed2fce2d65010000103430df11000001f500000000000000806b1af3e72b7a50146b1af3e72b7a5014010000103430df12000001f500000000000000606b1af3ed2fc75e8c6b1af3ed2fc75e8c0100001034310769000001f500000000000000606b1af3ed2fcbe2f86b1af3ed2fcbe2f8010000103431076a000001f5000000000000006000";
+
+    #[test]
+    fn untracked_cache_round_trips_git_bytes_and_invalidates() -> Result<(), Error> {
+        let bytes = unhex(GIT_UNTR);
+        let mut cache = UntrackedCache::decode(&bytes, HashKind::Sha1)?;
+        assert_eq!(cache.encode()?, bytes);
+        let root = cache.root.as_ref().ok_or_else(|| corrupt("root"))?;
+        assert_eq!(root.untracked, [b"loose".to_vec(), b"u/".to_vec()]);
+        assert_eq!(root.dirs.len(), 2);
+        assert!(root.valid && !root.check_only && root.dirs[1].check_only);
+        for end in 0..bytes.len() {
+            assert!(
+                UntrackedCache::decode(&bytes[..end], HashKind::Sha1).is_err(),
+                "{end}"
+            );
+        }
+
+        cache.invalidate(b"t/s/new");
+        let root = cache.root.as_ref().ok_or_else(|| corrupt("root"))?;
+        assert!(!root.valid && root.untracked.is_empty());
+        assert!(!root.dirs[0].valid && root.dirs[0].untracked.is_empty());
+        assert!(!root.dirs[0].dirs[0].valid);
+        assert!(root.dirs[1].valid, "unrelated directories stay cached");
+        let reencoded = cache.encode()?;
+        assert_eq!(UntrackedCache::decode(&reencoded, HashKind::Sha1)?, cache);
+
+        let fresh = UntrackedCache::fresh(b"/w", HashKind::Sha256);
+        let encoded = fresh.encode()?;
+        assert_eq!(
+            encoded.len(),
+            1 + untracked_ident(b"/w").len() + 72 + 4 + 64 + 11 + 1
+        );
+        assert_eq!(UntrackedCache::decode(&encoded, HashKind::Sha256)?, fresh);
+        Ok(())
     }
 }
