@@ -107,7 +107,7 @@ fn executable(settings: &SshSettings) -> io::Result<(OsString, Vec<OsString>)> {
 
 /// Parse literal words with POSIX quotes and escapes. Shell operators and
 /// expansions outside single quotes (unless escaped) are rejected.
-fn words(input: &[u8]) -> io::Result<(OsString, Vec<OsString>)> {
+pub(crate) fn words(input: &[u8]) -> io::Result<(OsString, Vec<OsString>)> {
     let mut args = Vec::new();
     let mut word = Vec::new();
     let mut quote = None;
@@ -115,14 +115,14 @@ fn words(input: &[u8]) -> io::Result<(OsString, Vec<OsString>)> {
     let mut bytes = input.iter().copied();
     while let Some(byte) = bytes.next() {
         match (quote, byte) {
-            (_, 0 | b'\r' | b'\n') => return Err(invalid("invalid SSH command byte")),
+            (_, 0 | b'\r' | b'\n') => return Err(invalid("invalid external command byte")),
             (Some(q), b) if q == b => quote = None,
             (Some(b'\''), b) => word.push(b),
             (None | Some(b'"'), b'\\') => {
                 let next = bytes
                     .next()
                     .filter(|b| !matches!(b, 0 | b'\r' | b'\n'))
-                    .ok_or_else(|| invalid("incomplete SSH command escape"))?;
+                    .ok_or_else(|| invalid("incomplete external command escape"))?;
                 if quote.is_some() && !matches!(next, b'\\' | b'"' | b'`' | b'$') {
                     word.push(b'\\');
                 }
@@ -141,14 +141,14 @@ fn words(input: &[u8]) -> io::Result<(OsString, Vec<OsString>)> {
                 None,
                 b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' | b'*' | b'?' | b'[' | b'#' | b'~',
             ) => {
-                return Err(invalid("shell syntax is unsupported in an SSH command"));
+                return Err(invalid("shell syntax is unsupported in a literal command"));
             }
             (_, b) => word.push(b),
         }
         started = true;
     }
     if quote.is_some() {
-        return Err(invalid("unterminated SSH command quote"));
+        return Err(invalid("unterminated external command quote"));
     }
     if started {
         args.push(native(word)?);
@@ -157,7 +157,7 @@ fn words(input: &[u8]) -> io::Result<(OsString, Vec<OsString>)> {
     let program = args
         .next()
         .filter(|p| !p.is_empty())
-        .ok_or_else(|| invalid("empty SSH command"))?;
+        .ok_or_else(|| invalid("empty external command"))?;
     Ok((program, args.collect()))
 }
 

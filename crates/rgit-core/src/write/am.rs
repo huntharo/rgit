@@ -443,7 +443,7 @@ fn clean_stage(local: &LocalRepository) -> Result<Tree, Error> {
         false,
         &db,
     )?;
-    checkout.require_clean_tree(wt, &stage, &db)?;
+    checkout.require_clean_tree(local, wt, &stage, &db)?;
     snapshot.confirm(&local.git)?;
     Ok(stage)
 }

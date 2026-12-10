@@ -157,6 +157,7 @@ pub mod bundle;
 pub mod check_meta;
 pub mod cherry;
 pub mod describe;
+pub mod filter;
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
 mod diff;
 mod diff_no_index;

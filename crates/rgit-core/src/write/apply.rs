@@ -413,7 +413,7 @@ impl PatchPlan {
                     &self.after,
                     &self.before,
                     &remaining,
-                    &db,
+                    (&db, Some(&self.blobs)),
                 )?
             } else {
                 Checkout::new(local, Some(wt), &source, &self.after, &remaining, true, &db)?

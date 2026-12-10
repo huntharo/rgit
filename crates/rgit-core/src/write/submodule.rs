@@ -1141,7 +1141,7 @@ fn require_clean(repo: &Repository, depth: usize) -> Result<(), Error> {
         .map(|(path, leaf)| (path.clone(), *leaf))
         .collect::<Tree>();
     let mut check = Checkout::new(&local, None, &files, &files, &BTreeSet::new(), true, &db)?;
-    check.require_clean_tree(roots.wt, &files, &db)?;
+    check.require_clean_tree(&local, roots.wt, &files, &db)?;
     let mut pending = vec![Vec::new()];
     while let Some(path) = pending.pop() {
         for (name, kind) in roots.wt.read_dir(&path)? {

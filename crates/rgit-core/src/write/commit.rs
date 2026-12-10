@@ -622,7 +622,7 @@ impl Repository {
             }
         }
         let plan = if let Some(staged) = &staged {
-            let objects = staged.blobs.iter().map(|(_, id, _)| *id).collect();
+            let objects = staged.blobs.iter().map(|blob| blob.id).collect();
             self.plan_tree_from_entries(&anchors, &staged.state.entries, &objects)?
         } else {
             self.plan_tree_from_index(&anchors)?

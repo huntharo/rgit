@@ -10,8 +10,10 @@ mod zip;
 use crate::{
     BStr, Error, ObjectId, ObjectKind, Repository,
     diff::validate_literal_paths,
+    filter::{self, Direction},
     inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
+    store::attributes::{AttributeRules, from_compiled_snapshot},
 };
 
 #[cfg(test)]
@@ -91,6 +93,18 @@ impl Repository {
             archive.entry(prefix, b'5', 0o755, b"", b"")?;
         }
         let mut objects = InspectionObjects::new(self, &common)?;
+        let mut attributes = BTreeMap::new();
+        let use_filters = filter::enabled();
+        let fold = self.inner.settings().ignore_case;
+        let info = if use_filters {
+            crate::store::read_optional(&common, b"info/attributes", crate::store::METADATA_LIMIT)?
+                .map(|bytes| AttributeRules::new(&bytes, fold, true))
+        } else {
+            None
+        };
+        let mut filter_rules =
+            usize::from(info.as_ref().is_some_and(|rules| rules.mentions(b"filter")));
+        let mut attribute_roots: Vec<(usize, Vec<u8>, bool)> = Vec::new();
         let mut selection = PathSelection::new(paths);
         let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all)];
         let mut zip_directories: Vec<(usize, Vec<u8>)> = Vec::new();
@@ -108,6 +122,15 @@ impl Repository {
                 .is_some_and(|(level, _)| *level >= depth)
             {
                 zip_directories.pop();
+            }
+            while attribute_roots
+                .last()
+                .is_some_and(|(level, _, _)| *level >= depth)
+            {
+                if let Some((_, name, has_filter)) = attribute_roots.pop() {
+                    attributes.remove(&name);
+                    filter_rules -= usize::from(has_filter);
+                }
             }
             let (selected, subtree) = selection.visit(&path, mode == TreeMode::Tree, subtree);
             if !selected {
@@ -137,11 +160,40 @@ impl Repository {
                         } else {
                             [path.as_slice(), b"/", entry.name].concat()
                         };
+                        if use_filters
+                            && entry.name == b".gitattributes"
+                            && matches!(entry.mode, TreeMode::File | TreeMode::Executable)
+                        {
+                            let data = read_kind(&mut objects, entry.oid.into(), ObjectKind::Blob)?;
+                            if data.len() > crate::store::METADATA_LIMIT {
+                                return Err(store_corrupt("Archive attributes exceed byte limit"));
+                            }
+                            let rules = AttributeRules::new(&data, fold, path.is_empty());
+                            let has_filter = rules.mentions(b"filter");
+                            filter_rules += usize::from(has_filter);
+                            attributes.insert(child.clone(), rules);
+                            attribute_roots.push((depth, child.clone(), has_filter));
+                        }
                         pending.push((child, entry.mode, entry.oid.into(), depth + 1, subtree));
                     }
                 }
                 TreeMode::File | TreeMode::Executable => {
-                    let data = read_kind(&mut objects, id, ObjectKind::Blob)?;
+                    let mut data = read_kind(&mut objects, id, ObjectKind::Blob)?;
+                    if filter_rules != 0 {
+                        let attrs =
+                            from_compiled_snapshot(&path, fold, info.as_ref(), |name, _| {
+                                attributes.get(name)
+                            })?;
+                        if let Some(filtered) = filter::convert(
+                            &self.inner,
+                            attrs.get(b"filter".as_slice()),
+                            Direction::Smudge,
+                            &path,
+                            &data,
+                        )? {
+                            data = filtered;
+                        }
+                    }
                     let permissions = if mode == TreeMode::Executable {
                         0o755
                     } else {

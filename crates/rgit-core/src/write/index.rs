@@ -171,8 +171,21 @@ enum Change {
         id: ObjectId,
         stat: Stat,
         symlink: bool,
+        filtered: Option<FilteredBlob>,
     },
     Remove,
+}
+
+struct FilteredBlob {
+    input: ObjectId,
+    data: Vec<u8>,
+}
+
+pub(super) struct PreparedBlob {
+    path: Vec<u8>,
+    pub(super) id: ObjectId,
+    symlink: bool,
+    filtered: Option<FilteredBlob>,
 }
 
 /// Everything decided in preflight, ready to publish.
@@ -180,7 +193,7 @@ pub(super) struct Prepared {
     pub(super) snapshot: Option<Vec<u8>>,
     pub(super) state: IndexState,
     /// Blobs to make durable before the index names them.
-    pub(super) blobs: Vec<(Vec<u8>, ObjectId, bool)>,
+    pub(super) blobs: Vec<PreparedBlob>,
     outcome: AddOutcome,
     pub(super) changed: bool,
 }
@@ -275,18 +288,36 @@ impl Repository {
         prepared: &Prepared,
     ) -> Result<(), Error> {
         let mut seen = HashSet::new();
-        for (path, id, symlink) in &prepared.blobs {
-            if seen.insert(*id) && !self.object_is_durable(&anchors.common, id)? {
-                let (data, _, _) = read_worktree(worktree, path, *symlink)?;
-                if super::hash_object(prepared.state.hash, ObjectKind::Blob, &data)? != *id {
-                    return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
-                }
-                if self.write_loose_object_at(&anchors.common, ObjectKind::Blob, &data)? != *id {
-                    return Err(crate::inspection::store_corrupt(
-                        "prepared staging hash mismatch",
-                    ));
-                }
+        for blob in &prepared.blobs {
+            if seen.insert(blob.id) && !self.object_is_durable(&anchors.common, &blob.id)? {
+                self.install_prepared_blob(&anchors.common, worktree, blob)?;
             }
+        }
+        Ok(())
+    }
+
+    fn install_prepared_blob(
+        &self,
+        common: &Anchor,
+        worktree: &Anchor,
+        blob: &PreparedBlob,
+    ) -> Result<(), Error> {
+        let (data, _, _) = read_worktree(worktree, &blob.path, blob.symlink)?;
+        let input = blob
+            .filtered
+            .as_ref()
+            .map_or(blob.id, |filtered| filtered.input);
+        if super::hash_object(self.object_hash(), ObjectKind::Blob, &data)? != input {
+            return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
+        }
+        let data = blob
+            .filtered
+            .as_ref()
+            .map_or(data.as_slice(), |filtered| &filtered.data);
+        if self.write_loose_object_at(common, ObjectKind::Blob, data)? != blob.id {
+            return Err(crate::inspection::store_corrupt(
+                "prepared staging hash mismatch",
+            ));
         }
         Ok(())
     }
@@ -343,9 +374,9 @@ impl Repository {
             .transpose()?;
         let mut actions = Vec::new();
         let mut paths = BTreeMap::new();
-        for (path, id, symlink) in &prepared.blobs {
-            let oid = id.oid();
-            if paths.insert(oid, (path, *symlink)).is_none() {
+        for blob in &prepared.blobs {
+            let oid = blob.id.oid();
+            if paths.insert(oid, blob).is_none() {
                 actions.push(ObjectAction::Install(oid));
             }
         }
@@ -365,13 +396,8 @@ impl Repository {
                     if self.object_is_durable(anchors.common, &id)? {
                         continue;
                     }
-                    let &(path, symlink) = paths.get(&oid).ok_or_else(invalid_plan)?;
-                    let (data, _, _) = read_worktree(anchors.worktree, path, symlink)?;
-                    let written =
-                        self.write_loose_object_at(anchors.common, ObjectKind::Blob, &data)?;
-                    if written != id {
-                        return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
-                    }
+                    let blob = paths.get(&oid).ok_or_else(invalid_plan)?;
+                    self.install_prepared_blob(anchors.common, anchors.worktree, blob)?;
                 }
                 Effect::RequireDurableObject(_) => {
                     // Installation or the already-present check above
@@ -454,6 +480,34 @@ impl Repository {
         // Snapshot every metadata file a lookup can consult before use.
         let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
         metadata.prescan(wt, pathspecs, &tracked, config.tracked_only)?;
+        if crate::filter::enabled() {
+            let mut objects = None;
+            for entry in state.entries.iter().filter(|entry| {
+                entry.stage == 0
+                    && !entry.intent_to_add
+                    && matches!(entry.mode, 0o100644 | 0o100755)
+                    && entry.path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes")
+            }) {
+                if metadata.check(&entry.path, false).is_ok()
+                    && metadata.bytes(&entry.path).is_none()
+                {
+                    let objects = match &mut objects {
+                        Some(objects) => objects,
+                        slot => slot.insert(crate::inspection::InspectionObjects::new(
+                            self,
+                            anchors.common,
+                        )?),
+                    };
+                    let (kind, data) = objects.read(entry.id)?;
+                    if kind != ObjectKind::Blob {
+                        return Err(crate::inspection::store_corrupt(
+                            "invalid indexed attributes blob",
+                        ));
+                    }
+                    metadata.insert(entry.path.clone(), data);
+                }
+            }
+        }
 
         // Expand pathspecs into tracked paths to refresh and new paths.
         let mut selected: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -473,6 +527,7 @@ impl Repository {
 
         // Read, check and hash everything that will be staged.
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
+        let mut filter_bytes = 0usize;
         for path in selected.iter().chain(fresh.iter()) {
             let is_tracked = selected.contains(path);
             let probe = probe_path(wt, path, is_tracked)?;
@@ -498,16 +553,46 @@ impl Repository {
             } else {
                 file_mode(config, existing, executable)
             };
+            let mut filtered = None;
             if !symlink {
                 let attributes = metadata.attributes(path)?;
-                if let Some(reason) = conversion_refusal(&attributes, &data, config) {
+                let attr = attributes.get(b"filter".as_slice());
+                if !crate::filter::enabled()
+                    && matches!(attr, Some(Attribute::Set | Attribute::Value(_)))
+                {
+                    return Err(refuse(AddRefusal::Conversion {
+                        path: path.clone(),
+                        reason: "a filter driver",
+                    }));
+                }
+                if let Some(output) = crate::filter::clean(&self.inner, attr, path, &data)?
+                    && output != data
+                {
+                    filter_bytes = filter_bytes.saturating_add(output.len());
+                    if filter_bytes > crate::filter::OUTPUT_LIMIT {
+                        return Err(Error::UnsupportedCapability(
+                            "staged filter output exceeds byte limit",
+                        ));
+                    }
+                    filtered = Some(FilteredBlob {
+                        input: super::hash_object(state.hash, ObjectKind::Blob, &data)?,
+                        data: output,
+                    });
+                }
+                let canonical = filtered
+                    .as_ref()
+                    .map_or(data.as_slice(), |filtered| &filtered.data);
+                if let Some(reason) = conversion_refusal(&attributes, canonical, config) {
                     return Err(refuse(AddRefusal::Conversion {
                         path: path.clone(),
                         reason,
                     }));
                 }
             }
-            let id = super::hash_object(state.hash, ObjectKind::Blob, &data)?;
+            let canonical = filtered
+                .as_ref()
+                .map_or(data.as_slice(), |filtered| &filtered.data);
+            let id = super::hash_object(state.hash, ObjectKind::Blob, canonical)?;
             changes.insert(
                 path.clone(),
                 Change::Stage {
@@ -515,6 +600,7 @@ impl Repository {
                     id,
                     stat,
                     symlink,
+                    filtered,
                 },
             );
         }
@@ -585,13 +671,6 @@ impl Repository {
             check_spelling(&state, &tracked, &changes, config)?;
         }
 
-        let blobs = changes
-            .iter()
-            .filter_map(|(path, change)| match change {
-                Change::Stage { id, symlink, .. } => Some((path.clone(), *id, *symlink)),
-                Change::Remove => None,
-            })
-            .collect();
         let changed = !changes.is_empty()
             || snapshot.as_deref().is_some_and(|bytes| {
                 let version = bytes.get(7).copied();
@@ -600,6 +679,23 @@ impl Repository {
         if changed {
             apply_changes(&mut state, &changes, snapshot.is_some());
         }
+        let blobs = changes
+            .into_iter()
+            .filter_map(|(path, change)| match change {
+                Change::Stage {
+                    id,
+                    symlink,
+                    filtered,
+                    ..
+                } => Some(PreparedBlob {
+                    path,
+                    id,
+                    symlink,
+                    filtered,
+                }),
+                Change::Remove => None,
+            })
+            .collect();
         Ok(Some(Prepared {
             snapshot,
             state,
@@ -812,9 +908,6 @@ fn conversion_refusal(
 ) -> Option<&'static str> {
     let attr = |key: &[u8]| attributes.get(key).unwrap_or(&Attribute::Unspecified);
     let enabled = |attr: &Attribute| matches!(attr, Attribute::Set | Attribute::Value(_));
-    if enabled(attr(b"filter")) {
-        return Some("a filter driver");
-    }
     if enabled(attr(b"working-tree-encoding")) {
         return Some("working-tree-encoding conversion");
     }

@@ -617,7 +617,33 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
             transport_options(&start, Some(&overrides))
                 .map_err(|error| std::io::Error::other(error.to_string()).into())
         },
-        || run_in_directory(cli, directory, out, err),
+        || {
+            if matches!(
+                cli.command,
+                Command::Workflow(
+                    WorkflowCommand::Add(_)
+                        | WorkflowCommand::Commit(_)
+                        | WorkflowCommand::Checkout(_)
+                        | WorkflowCommand::Merge(_)
+                        | WorkflowCommand::Rebase(_)
+                ) | Command::Switch(_)
+                    | Command::Reset(_)
+                    | Command::Daily(daily::DailyCommand::Restore(_))
+                    | Command::Status(_)
+                    | Command::Diff(_)
+                    | Command::Archive(_)
+            ) {
+                let overrides = cli.config_overrides.clone();
+                rgit_core::filter::with_launcher(
+                    directory.clone(),
+                    overrides.clone(),
+                    external_git::FilterLauncher { overrides },
+                    || run_in_directory(cli, directory, out, err),
+                )
+            } else {
+                run_in_directory(cli, directory, out, err)
+            }
+        },
     )
 }
 

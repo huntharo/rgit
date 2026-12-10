@@ -30,7 +30,8 @@ mod reparse;
 pub use reparse::read_symlink;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+const DIRECTORY_ACCESS: u32 =
+    FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL;
 const MAX_LEAF: usize = 255;
 // FileRenameInformationEx uses the same flag values as FILE_RENAME_INFO.
 const IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0040;
@@ -210,36 +211,25 @@ impl Directory {
     pub fn owned_by_current_user(&self) -> io::Result<bool> {
         use windows_sys::Win32::Security::{
             EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetTokenInformation,
-            OWNER_SECURITY_INFORMATION, TOKEN_USER, TokenUser,
+            OWNER_SECURITY_INFORMATION, TOKEN_OWNER, TOKEN_USER, TokenOwner, TokenUser,
         };
 
-        // SAFETY: Reopen the held directory itself, requesting access to its owner.
-        let handle = unsafe {
-            ReOpenFile(
-                self.file.as_raw_handle(),
-                READ_CONTROL,
-                SHARE_ALL,
-                FILE_FLAG_BACKUP_SEMANTICS,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: A successful ReOpenFile returned a new owned handle.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         // Aligned storage for an owner-only self-relative descriptor and a
-        // TOKEN_USER, each with one SID (at most 68 bytes).
+        // TOKEN_USER and TOKEN_OWNER, each with one SID (at most 68 bytes).
         let mut descriptor = [0_usize; 32];
-        let mut token = [0_usize; 32];
+        let mut token_user = [0_usize; 32];
+        let mut token_owner = [0_usize; 32];
+        let process_token = (-4_isize) as HANDLE;
         let mut length = 0;
         let mut owner = null_mut();
         let mut defaulted = 0;
-        // SAFETY: Both queries receive aligned, writable buffers with their
-        // full sizes. -4 is the read-only current process token pseudohandle.
-        // The returned SID pointers live in those buffers through EqualSid.
+        // SAFETY: The held directory was opened with READ_CONTROL. The queries
+        // receive aligned, writable buffers with their full sizes. -4 is the
+        // read-only current process token pseudohandle. On success the returned
+        // SID pointers live in those buffers through EqualSid.
         unsafe {
             if GetKernelObjectSecurity(
-                handle.as_raw_handle(),
+                self.file.as_raw_handle(),
                 OWNER_SECURITY_INFORMATION,
                 descriptor.as_mut_ptr().cast(),
                 size_of_val(&descriptor) as u32,
@@ -251,17 +241,27 @@ impl Directory {
                     &mut defaulted,
                 ) == 0
                 || GetTokenInformation(
-                    (-4_isize) as HANDLE,
+                    process_token,
                     TokenUser,
-                    token.as_mut_ptr().cast(),
-                    size_of_val(&token) as u32,
+                    token_user.as_mut_ptr().cast(),
+                    size_of_val(&token_user) as u32,
+                    &mut length,
+                ) == 0
+                || GetTokenInformation(
+                    process_token,
+                    TokenOwner,
+                    token_owner.as_mut_ptr().cast(),
+                    size_of_val(&token_owner) as u32,
                     &mut length,
                 ) == 0
             {
                 return Err(io::Error::last_os_error());
             }
-            let user = &*token.as_ptr().cast::<TOKEN_USER>();
-            Ok(!owner.is_null() && EqualSid(owner, user.User.Sid) != 0)
+            let user = &*token_user.as_ptr().cast::<TOKEN_USER>();
+            let default_owner = &*token_owner.as_ptr().cast::<TOKEN_OWNER>();
+            Ok(!owner.is_null()
+                && (EqualSid(owner, user.User.Sid) != 0
+                    || EqualSid(owner, default_owner.Owner) != 0))
         }
     }
 

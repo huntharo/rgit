@@ -157,7 +157,7 @@ signature contract.
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
 merge parents. Attribution may differ in ambiguous duplicate-line alignments.
 Blame and shortlog apply mailmap by default and accept `--mailmap` and
-`--no-mailmap`. Archive reads raw trees.
+`--no-mailmap`. Archive selects attributes from the exported tree.
 ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
 Archive and bundle output is buffered and bounded. Bundle filters and
 shallow bundle creation are outside this contract.
@@ -283,7 +283,7 @@ checksum omission is accepted. Symlink and special index files are refused.
 Missing indexes are
 empty. Split and sparse indexes are explicitly unsupported. Trees and index
 paths retain byte ordering and conflict stages; malformed or unsafe paths fail.
-Status, diff and listing never refresh or write an index, store a blob, or
+Status, diff and listing never refresh or write an index, store a Git blob, or
 acquire an index lock. Tests snapshot repository and worktree bytes around inspection;
 those snapshots do not detect same-byte rewrites or metadata-only touches.
 
@@ -297,9 +297,9 @@ write-enabled command's transaction or durability contract, crash recovery or
 multi-mapper interleavings. Content scanning
 costs more I/O than trusting the stat cache; no performance parity is claimed.
 
-Builtin text/EOL/ident conversions participate in comparisons. External
-clean/smudge/process filters, custom attributes/excludes paths and submodule
-worktree status are refused. Status includes untracked directory collapsing,
+Builtin text/EOL/ident conversions and clean filters participate in worktree
+comparisons. Custom attributes/excludes paths and submodule worktree status
+are refused. Status includes untracked directory collapsing,
 intent-to-add, mode/type changes and all seven conflict stage combinations.
 Status detects renames by default and accepts `--no-renames`. Status pathspecs and long human output are outside this slice.
 
@@ -356,7 +356,7 @@ unchanged). This follows the objects-before-names rule.
   repositories and gitlinks, skip-worktree and assume-unchanged entries,
   conflicted entries, and case-fold or Unicode-normalization spelling
   collisions when `core.ignorecase`/`core.precomposeunicode` is set.
-- Content: any `filter` or `working-tree-encoding` attribute; `ident` when the
+- Content: `working-tree-encoding`; `ident` when the
   content contains `$Id`; text/EOL/`core.autocrlf` settings that would convert
   the content, and `core.safecrlf=true` content it would reject. Content whose
   conversion is the identity (for example `text=auto` with LF only) is staged
@@ -578,7 +578,8 @@ The supported history is bounded to one best merge base, linear replay
 of at most 10,000 commits, and a text edit matrix of at most 16 million cells.
 Octopus merges, rename detection, interactive rebase, replay of merge
 commits, revision ranges for pick/revert, autostash, custom merge drivers
-and conflict styles, hooks, and checkout conversions are excluded. Clone,
+and conflict styles are outside this slice. Clean and smudge filters apply
+during integration. Other checkout conversion limits still apply. Clone,
 fetch and pull retain the transport capability exclusions. Replayed
 commits whose trees equal the current tree are dropped. Status and diff
 retain their command-specific contracts above, including the combined
@@ -613,8 +614,9 @@ conflict patch exclusion.
   unless forced. Ordinary `rm` checks present tracked content and staged
   changes. `mv` moves one path at a time and preserves unstaged edits. It
   rejects special files and nested repositories in a moved directory.
-  Checkout conversions, unmerged or special indexes, submodule entries,
-  and descent through symlinked parents are unsupported.
+  Restore applies clean and smudge filter support. Other checkout conversions,
+  unmerged or special indexes, submodule entries, and descent through symlinked
+  parents are unsupported.
 - **Amend.** The new commit preserves all parent IDs and the original
   author and author date unless `--reset-author` is present. A new message
   comes from `-m`, or `--no-edit` reuses the original message bytes.
@@ -1124,6 +1126,37 @@ reset, matching credential URLs, and useHttpPath. This transport accepts
 Basic helper credentials. Other helper authentication schemes and URL
 userinfo are outside the contract. See [ADR-0007](decisions/0007-hardened-external-execution.md)
 for the ownership and execution policy.
+
+## Clean and smudge filters
+
+The CLI resolves a named filter from `.gitattributes` and the Git config
+hierarchy. `filter.<driver>.process` takes precedence over single-shot
+`clean` and `smudge` commands. One process per driver handles protocol v2
+requests during the command. Checkout batches delayed smudges and retrieves
+them before worktree publication. A filter error preserves the input for an
+optional driver and fails the command for a required driver. A per-file
+`error` leaves the session usable. `abort` retires the driver for the command.
+Malformed framing or a broken pipe closes the process and permits a fresh
+session on a later request.
+
+`add` and `commit -a` store clean output. `status` and worktree `diff` compare
+clean output with the index. `checkout`, `switch`, `reset --hard`, `restore`,
+`merge`, `rebase` and `archive` materialize smudged bytes where they previously
+used blob bytes. Existing command, layout and built-in conversion limits
+apply. Hard reset remains a files-ref operation. Archive uses the exported
+tree's attributes and requests smudging synchronously. Git LFS can use
+`git-lfs filter-process` or the installed `git-lfs clean -- %f` and
+`git-lfs smudge -- %f` commands. Local filter support leaves connected
+transport execution restrictions in effect.
+
+Commands accept literal arguments with POSIX quoting and escapes.
+Single-shot `%f` substitution puts the native pathname directly in an
+argument after parsing. Pathnames containing ASCII control bytes are
+refused for this substitution. Filter output and checkout preparation are
+bounded. Checkout recovery stores filtered worktree images in a private
+journal, outside the Git object database, and replays those exact bytes
+after interruption. See [ADR-0007](decisions/0007-hardened-external-execution.md)
+for execution trust and compatibility limits.
 
 ## Repository and platform boundaries
 

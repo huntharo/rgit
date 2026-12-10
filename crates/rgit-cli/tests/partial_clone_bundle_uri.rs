@@ -672,7 +672,7 @@ fn unsupported_checkout_leaves_promised_blobs_unmaterialized() -> Result {
     fs::create_dir_all(client.join(".git/info"))?;
     fs::write(
         client.join(".git/info/attributes"),
-        b"mapped filter=external\n",
+        b"mapped working-tree-encoding=UTF-16\n",
     )?;
     let output = rgit(&client, &["checkout", "--force", "--detach", "HEAD"])?;
     assert!(!output.status.success());

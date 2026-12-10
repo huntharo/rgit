@@ -259,7 +259,7 @@ impl LocalRepository {
                     self,
                     (!detached_same).then_some((&old, old_id, &destination, message.as_slice())),
                     &updates,
-                    &target,
+                    (&target, &checkout),
                     &snapshot,
                     Some(&bytes),
                 )?;
@@ -573,7 +573,14 @@ impl LocalRepository {
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;
         checkout.confirm(wt)?;
-        journal::save(self, None, &selected, &target, &snapshot, bytes.as_deref())?;
+        journal::save(
+            self,
+            None,
+            &selected,
+            (&target, &checkout),
+            &snapshot,
+            bytes.as_deref(),
+        )?;
         checkout.apply(wt, None)?;
         failpoint("checkout.paths-after-worktree")?;
         if bytes.is_some() {
