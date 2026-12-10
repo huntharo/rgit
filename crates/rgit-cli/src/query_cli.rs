@@ -796,7 +796,7 @@ fn write_git_path(
         && format.is_none()
     {
         // Git appends the rest of the path to the configured spelling.
-        let relative = crate::native_path(hooks)?.is_relative();
+        let relative = git_relative(&crate::native_path(hooks)?);
         if relative && let Some(root) = worktree.filter(|&root| root != directory) {
             let up = relative_path(directory, root);
             let up = git_path_bytes(&up)?;
@@ -836,7 +836,7 @@ fn write_git_path(
     if format.is_none()
         && let Some((value, suffix)) = &override_path
     {
-        if value.is_relative()
+        if git_relative(value)
             && let Some(root) = worktree.filter(|&root| root != directory)
         {
             out.write_all(&git_path_bytes(&relative_path(directory, root))?)?;
@@ -853,9 +853,13 @@ fn write_git_path(
         writeln!(out)?;
         return Ok(());
     }
-    let relative_override = override_path.as_ref().map(|(value, _)| value.is_relative());
+    let relative_override = override_path.as_ref().map(|(value, _)| git_relative(value));
     let (base, suffix) = if let Some((value, suffix)) = override_path {
-        let base = worktree.unwrap_or(directory).join(value);
+        let base = if git_relative(&value) {
+            worktree.unwrap_or(directory).join(value)
+        } else {
+            value
+        };
         (base, (!suffix.is_empty()).then_some(suffix))
     } else {
         let root = dunce::canonicalize(repo.git_path_root(path))?;
@@ -927,6 +931,17 @@ fn reject_file_ancestors(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Git treats a path as absolute when it starts with a directory separator or,
+/// on Windows, a drive prefix. Rust's `is_relative` also requires a drive on
+/// Windows, so `/dev/null` would otherwise be joined onto the current drive.
+fn git_relative(path: &Path) -> bool {
+    !path.has_root()
+        && !matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
 }
 
 fn normalize_git_path(path: &Path) -> PathBuf {
