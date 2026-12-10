@@ -761,20 +761,29 @@ fn write_git_path(
             .filter(|value| !value.is_empty())
             .map(|value| (PathBuf::from(value), suffix))
     });
-    let (base, suffix) = if let Some((value, suffix)) = override_path {
-        let base = if value.is_absolute() {
-            value
-        } else if format.is_none() {
-            let root =
-                worktree.map_or_else(|| PathBuf::from("."), |root| relative_path(directory, root));
-            if root == Path::new(".") {
-                value
-            } else {
-                root.join(value)
+    // Default output retains the spelling supplied by the environment.
+    if format.is_none()
+        && let Some((value, suffix)) = &override_path
+    {
+        if value.is_relative()
+            && let Some(root) = worktree.filter(|&root| root != directory)
+        {
+            out.write_all(&git_path_bytes(&relative_path(directory, root))?)?;
+            out.write_all(b"/")?;
+        }
+        let raw: &[u8] = os_bytes(value.as_os_str())?.as_ref();
+        out.write_all(raw)?;
+        if !suffix.is_empty() {
+            if !raw.ends_with(b"/") {
+                out.write_all(b"/")?;
             }
-        } else {
-            worktree.unwrap_or(directory).join(value)
-        };
+            out.write_all(suffix)?;
+        }
+        writeln!(out)?;
+        return Ok(());
+    }
+    let (base, suffix) = if let Some((value, suffix)) = override_path {
+        let base = worktree.unwrap_or(directory).join(value);
         (base, (!suffix.is_empty()).then_some(suffix))
     } else {
         let root = dunce::canonicalize(repo.git_path_root(path))?;
