@@ -43,7 +43,7 @@ impl LocalRepository {
                 short_ref(&old),
                 new,
                 self.hash(),
-                self.table_log(b"")?,
+                self.table_log(&transfer_message(b"copied", &old, &new_full))?,
                 ReftableTransfer::Copy,
                 force,
             )?;
@@ -78,7 +78,7 @@ impl LocalRepository {
                 short_ref(&old),
                 new,
                 self.hash(),
-                self.table_log(b"")?,
+                self.table_log(&transfer_message(b"renamed", &old, &new_full))?,
                 ReftableTransfer::Rename,
                 force,
             )?;

@@ -1111,20 +1111,20 @@ impl<'a> ReftableBranches<'a> {
         if refs.get(HEAD) == Some(&RefValue::Symbolic(new.clone())) {
             return Err(WorkflowError::InUse(new).into());
         }
-        let verb: &[u8] = match kind {
-            Transfer::Copy => b"copied",
-            Transfer::Rename => b"renamed",
-        };
-        let mut entry = table_log(new.clone(), Some(id), Some(id), log);
-        if let Some(update) = entry.value.as_mut() {
-            // Reftable log messages keep the files-backend line terminator.
-            let mut message = transfer_message(verb, &old, &new);
-            message.push(b'\n');
-            update.message = message;
-        }
-        let entry = entry
+        // The caller supplies the message (C Git's `Branch: copied/renamed`).
+        let entry = table_log(new.clone(), Some(id), Some(id), log);
+        let mut entry = entry
             .value
             .ok_or(WorkflowError::Malformed("reftable log"))?;
+        // Normalize like an ordinary stack update: one subject line, ending
+        // with the newline C Git strips when it reads reftable logs.
+        let subject = entry.message.strip_suffix(b"\n").unwrap_or(&entry.message);
+        if subject.contains(&b'\n') || entry.message.contains(&0) {
+            return Err(WorkflowError::Malformed("reftable log message").into());
+        }
+        if !entry.message.is_empty() && !entry.message.ends_with(b"\n") {
+            entry.message.push(b'\n');
+        }
         self.stack
             .edit_snapshot(|table, update| {
                 let live = |table: &crate::reftable::Table, name: &[u8]| {
