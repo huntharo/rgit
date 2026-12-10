@@ -45,7 +45,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::diff_algorithms_copy_and_rewrite_outputs_match_git"
     },
     "REQ-FS-444": {
-      "statement": "Git and rgit apply each other\u2019s forward and reverse binary patches across both hash and reference formats.",
+      "statement": "Git and rgit apply each other’s forward and reverse binary patches across both hash and reference formats.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::binary_patches_apply_in_both_directions_across_formats"
@@ -57,7 +57,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::octopus_parent_order_and_conflict_refusal_match_git"
     },
     "REQ-MERGE-443": {
-      "statement": "A directory move resolves or records the adding side\u2019s conflict stage according to merge.directoryRenames.",
+      "statement": "A directory move resolves or records the adding side’s conflict stage according to merge.directoryRenames.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::directory_rename_modes_match_git_index_and_worktree"
@@ -1640,7 +1640,7 @@
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_matches_c_git_index_and_worktree_projection"
     },
     "REQ-WRITE-362": {
-      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer\u2019s lock.",
+      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer’s lock.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_recovers_each_publication_boundary_from_fresh_process"
@@ -2626,6 +2626,42 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::native_apfs_atomic_push_replaces_mapped_packed_refs"
+    },
+    "REQ-WRITE-930": {
+      "statement": "stash branch checks out a new branch at the entry's first parent, reinstates its worktree, index and untracked files, carries unrelated local edits, and drops only the selected entry with Git's output, matching C Git and interoperating with entries either tool wrote, across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_branch_matches_git_across_formats_and_tools"
+    },
+    "REQ-WRITE-931": {
+      "statement": "stash branch refuses an existing branch with Git's diagnostic, a missing entry, local changes on recorded paths, checkout-blocking edits and another writer's index lock before its first write, leaving refs, index, worktree and the foreign lock unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_branch_refuses_before_the_first_write"
+    },
+    "REQ-WRITE-932": {
+      "statement": "stash apply --index and pop --index reinstate recorded staged changes like C Git, plain apply leaves them unstaged, and an unreinstatable index refuses with Git's conflicts-in-index message before any write while keeping the entry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_apply_and_pop_index_match_git"
+    },
+    "REQ-WRITE-981": {
+      "statement": "stash push and save with --keep-index record Git's trees, leave staged changes in the index and worktree, honour the last of -k and --no-keep-index, and produce entries C Git restores with --index and vice versa.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_keep_index_matches_git"
+    },
+    "REQ-WRITE-982": {
+      "statement": "An interrupted stash branch leaves the branch checked out at the stash base with the entry still listed and holds no lock except during the final drop, and a fresh pop --index or drop reaches C Git's completed state.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_branch_interruptions_keep_the_entry_until_applied"
+    },
+    "REQ-APFS-930": {
+      "statement": "stash branch observes a same-size writable mmap edit with a closed mapper FD on a recorded path, live and after final unmap, and refuses without creating the branch or dropping the entry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::native_apfs_stash_branch_rechecks_live_and_final_unmap"
     }
   }
 }

@@ -2,3 +2,5 @@
 
 #[path = "split_index_untr_attrs_stash/split_index.rs"]
 mod split_index;
+#[path = "split_index_untr_attrs_stash/stash.rs"]
+mod stash;

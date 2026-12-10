@@ -47,7 +47,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. Listing also accepts `-i`, `--format`, `--sort`, `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at`; the filters imply `-l`. See [reference formats](#reference-formats). |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
-| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
+| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
 | `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
 | `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
@@ -793,17 +793,34 @@ conflict patch exclusion.
   destinations are outside the supported remote workflow. Remote rename
   and remove support the conventional tracking namespace on both backends,
   including packed refs, reflogs and a symbolic remote HEAD.
-- **Stash.** `push` and `save` take an optional message and `-u` or
-  `--include-untracked`. Ignored files are excluded. `list` enumerates the
+- **Stash.** `push` and `save` take an optional message, `-u` or
+  `--include-untracked`, and `-k`/`--keep-index` (the last of it and
+  `--no-keep-index` wins). Keep-index records the same entry and then
+  cleans the worktree back to the index, leaving staged changes in both.
+  Ignored files are excluded. A push whose commit equals the current stash
+  tip (same content and timestamps) adds another entry, where C Git adds
+  none. `list` enumerates the
   reflog newest first. `show` reports a diffstat against the first parent,
   and `show -p` prints its patch. Entry selectors use `stash@{n}` or an
   integer, where zero is newest. The saved commit has the original HEAD,
   a commit of the index, and an optional untracked commit as parents.
   Apply keeps pre-existing staged paths and stages files added by the
   stash. It combines compatible changes by path and refuses overlapping
-  incompatible content or index changes before applying. In-file merges,
-  `--index`, path-limited stashes and stash branches are unsupported. A conflicting or interrupted application keeps the
-  stash. Pop drops the selected entry only after successful application
+  incompatible content or index changes before applying. `apply --index`
+  and `pop --index` also reinstate the recorded staged changes. Each
+  affected index entry must still be the stash base or already the
+  recorded result. Otherwise the command fails with `conflicts in index. Try
+  without --index.` before writing. Unlike C Git, `--index` keeps unrelated
+  staged paths instead of refusing them. `stash branch <name> [<stash>]`
+  checks out a new branch at the entry's first parent, applies it with
+  `--index`, and then drops it. It refuses before creating the branch when
+  the branch exists or any path the entry records has local changes. C Git
+  creates and checks out the branch first, and then fails the application.
+  The post-checkout hook runs after the whole command. Pop, drop and branch
+  name the dropped entry as Git does (`stash@{n}` as given, otherwise
+  `refs/stash@{n}`). Apply, pop and branch print no status summary.
+  In-file merges and path-limited stashes are unsupported. A conflicting or interrupted application keeps the
+  stash. Pop and branch drop the selected entry only after successful application
   and after comparing the observed ref and log again under their locks.
 
 Worktree effects publish before the prepared index. An interrupted restore
@@ -817,7 +834,10 @@ before retry. Stash saves its ref and log before cleaning files. As with
 other files refs, the ref and reflog can disagree after a crash between
 their publication steps. Stash commands refuse this state and preserve
 both files for recovery. The locks acquired by a crashed process may
-remain at each interrupted phase under decision 0003.
+remain at each interrupted phase under decision 0003. An interrupted
+`stash branch` leaves the new branch checked out at the stash base with
+the entry still listed. Before application, finish with `stash pop
+--index`. After application, finish with `stash drop`.
 
 ## Connected commands (experimental)
 

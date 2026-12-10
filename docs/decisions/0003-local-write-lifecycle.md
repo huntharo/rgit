@@ -125,6 +125,22 @@ Pause uses `RGIT_FAILPOINT_READY` / `RGIT_FAILPOINT_RELEASE` file paths.
 | `commit.ref-locked` | commit: `HEAD.lock` and ref lock held, expected value verified, nothing logged |
 | `ref.locked` | `update_ref`: locks held, expected value verified, nothing logged |
 | `ref.logged` | reflog lines appended under the locks, reference not yet renamed |
+| `stash.before-save` | stash objects synced; stash ref, log and index locks hold the new content, nothing renamed |
+| `stash.after-save` | stash ref and log published, worktree and index not yet cleaned |
+| `stash.after-worktree` | worktree cleaned (to HEAD, or to the index with `--keep-index`), index lock not yet renamed |
+| `stash.before-apply` | apply planned and index lock held, worktree and index unchanged |
+| `stash.after-apply` | worktree changes written, index lock not yet renamed, entry still listed |
+| `stash.before-drop` | stash ref/log locks (or the reftable list lock) hold the edited stack, nothing renamed |
+| `stash.branch-before-apply` | `stash branch`: new branch published and checked out at the stash base, entry unapplied and still listed, no locks held |
+| `stash.branch-before-drop` | `stash branch`: entry applied with its index, entry still listed, no locks held |
+
+`stash branch` refuses before its first write when the branch exists, the
+entry is missing, or any path the entry records differs from HEAD in the
+index or worktree. It then runs the journaled branch checkout, applies the
+entry with `--index` (which re-confirms the stash stack under the index
+lock), and drops the entry last under the stash ref/log compare-and-swap.
+An interruption never loses the entry: before application a fresh process
+finishes with `stash pop --index`; after it, with `stash drop`.
 
 ## CLI contract (integration owner)
 

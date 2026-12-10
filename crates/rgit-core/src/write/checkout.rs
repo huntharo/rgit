@@ -112,6 +112,18 @@ impl LocalRepository {
         self.switch_checkout(request, force, true, None)
     }
 
+    /// Journaled `checkout -b <name> <start>` for `stash branch`. Returns
+    /// false when it recovered an interrupted checkout instead, so the caller
+    /// must not continue against the state it planned for.
+    pub(super) fn checkout_new_branch(&self, name: &[u8], start: &[u8]) -> Result<bool, Error> {
+        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
+        if journal::recover(self)? {
+            return Ok(false);
+        }
+        self.switch_checkout(SwitchTarget::New { name, start }, false, true, None)?;
+        Ok(true)
+    }
+
     fn destination(
         &self,
         request: SwitchTarget<'_>,
