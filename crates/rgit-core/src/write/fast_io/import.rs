@@ -1,0 +1,870 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    io::{BufRead, Read, Write},
+    path::Path,
+};
+
+use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
+use rgit_kernel::refname::validate_refname;
+
+use crate::{
+    Error, ObjectId, Repository,
+    fsx::Anchor,
+    inspection::{decode_tree, tree_mode_bits, validate_path},
+    plumbing::split_once,
+    store::{
+        loose,
+        odb::{Object, ObjectDatabase, ReadSession},
+        pack::{
+            transfer::encode_index,
+            write::{HEADER, PackWriter},
+        },
+    },
+    transport::{self, quarantine::Quarantine},
+    write::{RefAction, RefEdit, RefExpectation, failpoint, hash_object},
+};
+
+use super::{
+    MAX_DATA, MAX_LINE, MAX_OBJECTS, MAX_PATH, MAX_TREE_PATH_BYTES, Marks, Tree, data, invalid,
+    line, load_marks, mark, oid, path, write_marks,
+};
+
+const MAX_COMMANDS: usize = 10_000_000;
+const MAX_REFS: usize = 16_384;
+const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct ImportOptions<'a> {
+    pub force: bool,
+    pub require_done: bool,
+    pub import_marks: Option<&'a Path>,
+    pub export_marks: Option<&'a Path>,
+}
+
+#[derive(Debug, Default)]
+pub struct ImportStats {
+    pub objects: usize,
+    pub refs: usize,
+    pub quiet: bool,
+    pub show_stats: bool,
+}
+
+impl Repository {
+    pub fn fast_import(
+        &self,
+        mut input: impl BufRead,
+        options: &ImportOptions<'_>,
+    ) -> Result<ImportStats, Error> {
+        let hash = self.object_hash();
+        let common = self.common_anchor()?;
+        crate::write::object::check_object_store(&common)?;
+        let objects = common.sub(b"objects")?;
+        objects.sub(b"pack")?;
+        if common.lstat(b"shallow")?.is_some() || self.inner.has_replacement_refs()? {
+            return Err(Error::UnsupportedCapability(
+                "fast-import with shallow history or replacement refs",
+            ));
+        }
+        let db = self.inner.local_object_database()?;
+        let mut importer = Importer {
+            repo: self,
+            db: &db,
+            read: ReadSession::new(&db),
+            objects: &objects,
+            stage: None,
+            staged: BTreeMap::new(),
+            marks: load_marks(options.import_marks, hash)?,
+            refs: BTreeMap::new(),
+            bytes: 0,
+            commands: 0,
+            stats: ImportStats::default(),
+        };
+        let mut require_done = options.require_done;
+        let mut pending = None;
+        let mut started = false;
+        loop {
+            let command = match pending.take() {
+                Some(command) => Some(command),
+                None => next(&mut input, &mut importer.commands)?,
+            };
+            let Some(command) = command else {
+                if require_done {
+                    return Err(invalid("fast-import stream is missing done"));
+                }
+                break;
+            };
+            let (kind, field) = split_once(&command, b' ').unwrap_or((&command, b""));
+            match kind {
+                b"" if command.is_empty() => continue,
+                b"blob" if field.is_empty() => {
+                    importer.blob(&mut input)?;
+                }
+                b"commit" => pending = importer.commit(&mut input, field)?,
+                b"tag" => importer.tag(&mut input, field)?,
+                b"reset" => pending = importer.reset(&mut input, field)?,
+                b"checkpoint" if field.is_empty() => importer.publish(options)?,
+                b"done" if field.is_empty() => break,
+                b"feature" if !started => match field {
+                    b"done" => require_done = true,
+                    b"date-format=raw" => {}
+                    b"force" if options.force => {}
+                    _ => return Err(Error::UnsupportedCapability("fast-import stream feature")),
+                },
+                b"option" if !started => match field {
+                    b"git quiet" => importer.stats.quiet = true,
+                    b"git stats" => importer.stats.show_stats = true,
+                    field if !field.starts_with(b"git ") => {}
+                    _ => return Err(Error::UnsupportedCapability("fast-import stream option")),
+                },
+                _ => return Err(invalid("unknown or misplaced fast-import command")),
+            }
+            started |= !matches!(kind, b"feature" | b"option");
+        }
+        importer.publish(options)?;
+        Ok(importer.stats)
+    }
+}
+
+struct Importer<'a> {
+    repo: &'a Repository,
+    db: &'a ObjectDatabase,
+    read: ReadSession<&'a ObjectDatabase>,
+    objects: &'a Anchor,
+    stage: Option<(Quarantine<'a>, Anchor)>,
+    staged: BTreeMap<Oid, ObjectKind>,
+    marks: Marks,
+    refs: BTreeMap<Vec<u8>, RefState>,
+    bytes: u64,
+    commands: usize,
+    stats: ImportStats,
+}
+
+struct RefState {
+    before: Option<Oid>,
+    current: Option<Oid>,
+}
+
+impl Importer<'_> {
+    fn hash(&self) -> HashKind {
+        self.repo.object_hash()
+    }
+
+    fn stage(&mut self, kind: ObjectKind, bytes: &[u8]) -> Result<Oid, Error> {
+        if bytes.len() > MAX_DATA {
+            return Err(invalid("fast-import object size limit"));
+        }
+        let id = hash_object(self.hash(), kind.into(), bytes)?.oid();
+        if self.staged.contains_key(&id) {
+            return Ok(id);
+        }
+        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
+        if self.staged.len() >= MAX_OBJECTS || self.bytes > MAX_BYTES {
+            return Err(invalid("fast-import quarantine size limit"));
+        }
+        let (_, anchor) = match &mut self.stage {
+            Some(stage) => stage,
+            entry @ None => {
+                let quarantine = Quarantine::new(self.objects).map_err(transport_error)?;
+                let anchor = quarantine.anchor().map_err(transport_error)?;
+                entry.insert((quarantine, anchor))
+            }
+        };
+        let mut file = anchor.create_new(&id.to_hex()?, 0o600)?;
+        file.write_all(bytes)?;
+        self.staged.insert(id, kind);
+        Ok(id)
+    }
+
+    fn object(&mut self, id: Oid) -> Result<Object, Error> {
+        match (self.staged.get(&id), &self.stage) {
+            (Some(&kind), Some((_, anchor))) => staged_object(anchor, id, kind),
+            _ => Ok(self.read.read(id)?),
+        }
+    }
+
+    fn require(&mut self, id: Oid, kind: ObjectKind) -> Result<Object, Error> {
+        let object = self.object(id)?;
+        if object.kind != kind {
+            return Err(Error::UnexpectedKind {
+                expected: kind.into(),
+                actual: object.kind.into(),
+            });
+        }
+        Ok(object)
+    }
+
+    fn record_mark(&mut self, key: Option<u32>, id: Oid) -> Result<(), Error> {
+        if let Some(key) = key {
+            if self.marks.len() == MAX_OBJECTS && !self.marks.contains_key(&key) {
+                return Err(invalid("fast-import mark count limit"));
+            }
+            self.marks.insert(key, id);
+        }
+        Ok(())
+    }
+
+    fn reference(&mut self, raw: &[u8]) -> Result<Oid, Error> {
+        if raw.starts_with(b":") {
+            return self
+                .marks
+                .get(&mark(raw)?)
+                .copied()
+                .ok_or_else(|| invalid("undefined fast-import mark"));
+        }
+        if let Ok(id) = oid(self.hash(), raw) {
+            return Ok(id);
+        }
+        if let Some(state) = self.refs.get(raw) {
+            return state
+                .current
+                .ok_or_else(|| invalid("unset fast-import ref"));
+        }
+        let refname = raw.strip_suffix(b"^0").unwrap_or(raw);
+        if refname != raw {
+            return self.repo.resolve(crate::BStr::new(raw)).map(ObjectId::oid);
+        }
+        self.repo.resolve(crate::BStr::new(raw)).map(ObjectId::oid)
+    }
+
+    fn ref_state(&mut self, name: &[u8]) -> Result<&mut RefState, Error> {
+        if !name.starts_with(b"refs/") || name.len() > 1024 {
+            return Err(Error::InvalidRefName(name.to_vec()));
+        }
+        validate_refname(name)?;
+        let full = self.refs.len() >= MAX_REFS;
+        match self.refs.entry(name.to_vec()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                if full {
+                    return Err(invalid("fast-import reference count limit"));
+                }
+                let before = self.repo.inner.exact_ref_id(name)?;
+                // Fast-import's new branch state starts empty. Importers can
+                // explicitly start from the stored branch with <ref>^0.
+                Ok(entry.insert(RefState {
+                    before,
+                    current: None,
+                }))
+            }
+        }
+    }
+
+    fn blob(&mut self, input: &mut impl BufRead) -> Result<(), Error> {
+        let header = self.headers(input, false, false)?;
+        let id = self.stage(ObjectKind::Blob, &header.data)?;
+        self.record_mark(header.mark, id)
+    }
+
+    fn reset(&mut self, input: &mut impl BufRead, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.ref_state(name)?;
+        let mut command = next(input, &mut self.commands)?;
+        let target = match command
+            .as_deref()
+            .and_then(|line| line.strip_prefix(b"from "))
+        {
+            Some(target) => {
+                let id = self.reference(target)?;
+                self.object(id)?;
+                command = next(input, &mut self.commands)?;
+                Some(id)
+            }
+            None => None,
+        };
+        self.ref_state(name)?.current = target;
+        Ok(command)
+    }
+
+    fn tag(&mut self, input: &mut impl BufRead, name: &[u8]) -> Result<(), Error> {
+        let reference = [b"refs/tags/".as_slice(), name].concat();
+        self.ref_state(&reference)?;
+        let mut field = required(input, &mut self.commands)?;
+        let key = if let Some(raw) = field.strip_prefix(b"mark ") {
+            let key = mark(raw)?;
+            field = required(input, &mut self.commands)?;
+            Some(key)
+        } else {
+            None
+        };
+        let target = self.reference(
+            field
+                .strip_prefix(b"from ")
+                .ok_or_else(|| invalid("tag requires from"))?,
+        )?;
+        let kind = self.object(target)?.kind;
+        let header = self.headers(input, false, true)?;
+        let mut bytes = Vec::new();
+        writeln!(
+            bytes,
+            "object {}\ntype {}",
+            ObjectId::from(target),
+            crate::ObjectKind::from(kind).as_str()
+        )?;
+        field_bytes(&mut bytes, b"tag ", name)?;
+        if let Some(tagger) = header.committer {
+            field_bytes(&mut bytes, b"tagger ", &tagger)?;
+        }
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&header.data);
+        let id = self.stage(ObjectKind::Tag, &bytes)?;
+        self.record_mark(key, id)?;
+        self.ref_state(&reference)?.current = Some(id);
+        Ok(())
+    }
+
+    fn commit(&mut self, input: &mut impl BufRead, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let previous = self.ref_state(name)?.current;
+        let header = self.headers(input, true, false)?;
+        let committer = header
+            .committer
+            .as_deref()
+            .ok_or_else(|| invalid("commit requires committer"))?;
+        let author = header.author.as_deref().unwrap_or(committer);
+        let mut command = next(input, &mut self.commands)?;
+        let from = match command
+            .as_deref()
+            .and_then(|line| line.strip_prefix(b"from "))
+        {
+            Some(target) => {
+                let id = self.reference(target)?;
+                command = next(input, &mut self.commands)?;
+                Some(id)
+            }
+            None => previous,
+        };
+        let mut parents: Vec<_> = from.into_iter().collect();
+        while let Some(merge) = command
+            .as_deref()
+            .and_then(|line| line.strip_prefix(b"merge "))
+        {
+            if parents.len() == 1024 {
+                return Err(invalid("fast-import commit parent count limit"));
+            }
+            let id = self.reference(merge)?;
+            if !parents.contains(&id) {
+                parents.push(id);
+            }
+            command = next(input, &mut self.commands)?;
+        }
+        let parent = from
+            .map(|id| self.require(id, ObjectKind::Commit))
+            .transpose()?;
+        for &id in parents.iter().skip(usize::from(from.is_some())) {
+            self.require(id, ObjectKind::Commit)?;
+        }
+        let mut tree = Tree::new();
+        let mut path_bytes = 0;
+        if command.as_deref() != Some(b"deleteall")
+            && let Some(parent) = parent
+        {
+            let tree_id = commit_tree(self.hash(), &parent.data)?;
+            self.expand(tree_id, Vec::new(), &mut tree, &mut path_bytes)?;
+        }
+        while let Some(field) = command.as_deref() {
+            if field == b"" {
+                command = None;
+                break;
+            }
+            if field == b"deleteall" {
+                tree.clear();
+            } else if let Some(pathname) = field.strip_prefix(b"D ") {
+                remove(&mut tree, &path(pathname, true)?.0);
+            } else if let Some(spec) = field.strip_prefix(b"M ") {
+                self.modify(input, &mut tree, spec, &mut path_bytes)?;
+            } else if let Some(spec) = field
+                .strip_prefix(b"R ")
+                .or_else(|| field.strip_prefix(b"C "))
+            {
+                let (source, rest) = path(spec, false)?;
+                let rest = rest
+                    .strip_prefix(b" ")
+                    .ok_or_else(|| invalid("missing copy or rename destination"))?;
+                let (destination, _) = path(rest, true)?;
+                copy(
+                    &mut tree,
+                    &source,
+                    &destination,
+                    field.starts_with(b"R "),
+                    &mut path_bytes,
+                )?;
+            } else {
+                break;
+            }
+            command = next(input, &mut self.commands)?;
+        }
+        let tree_entries: Vec<_> = tree
+            .iter()
+            .map(|(path, &(mode, id))| (path.as_slice(), mode, id.into()))
+            .collect();
+        let plan = Repository::plan_trees(self.hash(), &tree_entries)?;
+        for (_, bytes) in plan.objects {
+            self.stage(ObjectKind::Tree, &bytes)?;
+        }
+        let mut bytes = Vec::new();
+        writeln!(bytes, "tree {}", plan.root)?;
+        for parent in parents {
+            writeln!(bytes, "parent {}", ObjectId::from(parent))?;
+        }
+        field_bytes(&mut bytes, b"author ", author)?;
+        field_bytes(&mut bytes, b"committer ", committer)?;
+        if let Some(encoding) = header.encoding {
+            field_bytes(&mut bytes, b"encoding ", &encoding)?;
+        }
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&header.data);
+        let id = self.stage(ObjectKind::Commit, &bytes)?;
+        self.record_mark(header.mark, id)?;
+        self.ref_state(name)?.current = Some(id);
+        Ok(command)
+    }
+
+    fn modify(
+        &mut self,
+        input: &mut impl BufRead,
+        tree: &mut Tree,
+        spec: &[u8],
+        path_bytes: &mut usize,
+    ) -> Result<(), Error> {
+        let (mode, rest) =
+            split_once(spec, b' ').ok_or_else(|| invalid("missing fast-import modify mode"))?;
+        let (reference, name) = split_once(rest, b' ')
+            .ok_or_else(|| invalid("missing fast-import modify reference"))?;
+        let (mode, kind) = match mode {
+            b"644" | b"100644" => (0o100644, Some(ObjectKind::Blob)),
+            b"755" | b"100755" => (0o100755, Some(ObjectKind::Blob)),
+            b"120000" => (0o120000, Some(ObjectKind::Blob)),
+            b"160000" => (0o160000, None),
+            b"040000" | b"40000" => (0o040000, Some(ObjectKind::Tree)),
+            _ => return Err(invalid("invalid fast-import modify mode")),
+        };
+        let name = if mode == 0o040000 && matches!(name, b"\"\"" | b"") {
+            Vec::new()
+        } else {
+            path(name, true)?.0
+        };
+        let id = if reference == b"inline" && kind == Some(ObjectKind::Blob) {
+            let header = required(input, &mut self.commands)?;
+            let payload = header
+                .strip_prefix(b"data ")
+                .ok_or_else(|| invalid("inline blob requires data"))?;
+            self.stage(ObjectKind::Blob, &data(input, payload)?)?
+        } else {
+            self.reference(reference)?
+        };
+        if name.is_empty() {
+            tree.clear();
+        } else {
+            remove(tree, &name);
+            remove_ancestors(tree, &name);
+        }
+        if kind == Some(ObjectKind::Tree) {
+            return self.expand(id, name, tree, path_bytes);
+        }
+        if let Some(kind) = kind
+            && self.staged.get(&id) != Some(&kind)
+        {
+            self.require(id, kind)?;
+        }
+        insert(tree, name, (mode, id), path_bytes)
+    }
+
+    fn expand(
+        &mut self,
+        id: Oid,
+        path: Vec<u8>,
+        tree: &mut Tree,
+        path_bytes: &mut usize,
+    ) -> Result<(), Error> {
+        let mut pending = vec![(path, id)];
+        while let Some((dir, id)) = pending.pop() {
+            let object = self.require(id, ObjectKind::Tree)?;
+            let rows = decode_tree(&object.data, self.hash())?;
+            if rows.is_empty() && !dir.is_empty() {
+                insert(tree, dir, (0o040000, id), path_bytes)?;
+                continue;
+            }
+            for row in rows {
+                let name = join_path(&dir, row.name);
+                charge(&name, path_bytes)?;
+                validate_path(&name)?;
+                let mode = tree_mode_bits(row.mode);
+                if mode == 0o040000 {
+                    pending.push((name, row.oid));
+                } else {
+                    insert(tree, name, (mode, row.oid), path_bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn headers(
+        &mut self,
+        input: &mut impl BufRead,
+        commit: bool,
+        tag: bool,
+    ) -> Result<Header, Error> {
+        let mut header = Header::default();
+        loop {
+            let bytes = required(input, &mut self.commands)?;
+            let (field, value) =
+                split_once(&bytes, b' ').ok_or_else(|| invalid("invalid fast-import header"))?;
+            if value.contains(&0) {
+                return Err(invalid("NUL in fast-import header"));
+            }
+            match field {
+                b"mark" if !tag && header.mark.is_none() => header.mark = Some(mark(value)?),
+                b"original-oid" if !header.original => {
+                    header.original = true;
+                }
+                b"author" if commit && header.author.is_none() => {
+                    signature(value)?;
+                    header.author = Some(value.to_vec());
+                }
+                b"committer" | b"tagger"
+                    if (commit && field == b"committer" || tag && field == b"tagger")
+                        && header.committer.is_none() =>
+                {
+                    signature(value)?;
+                    header.committer = Some(value.to_vec());
+                }
+                b"encoding" if commit && header.encoding.is_none() && !value.is_empty() => {
+                    header.encoding = Some(value.to_vec());
+                }
+                b"data" => {
+                    header.data = data(input, value)?;
+                    return Ok(header);
+                }
+                _ => return Err(invalid("unknown or repeated fast-import header")),
+            }
+        }
+    }
+
+    fn confirm_fast_forward(&mut self, old: Oid, new: Oid) -> Result<bool, Error> {
+        let mut pending = vec![new];
+        let mut seen = BTreeSet::new();
+        let mut remaining = MAX_COMMANDS;
+        while let Some(id) = pending.pop() {
+            if id == old {
+                return Ok(true);
+            }
+            if seen.insert(id) {
+                let commit = self.require(id, ObjectKind::Commit)?;
+                let parents = crate::graph::commit_parents(&commit.data, self.hash())?;
+                remaining = remaining
+                    .checked_sub(parents.len())
+                    .filter(|_| seen.len() <= MAX_OBJECTS)
+                    .ok_or_else(|| invalid("fast-import ancestry limit"))?;
+                pending.extend(parents.into_iter().map(ObjectId::oid));
+            }
+        }
+        Ok(false)
+    }
+
+    fn validate_graph(&mut self, edits: &[RefEdit]) -> Result<(), Error> {
+        let mut pending: Vec<_> = self
+            .staged
+            .iter()
+            .map(|(&id, &kind)| (id, Some(kind)))
+            .collect();
+        pending.extend(edits.iter().filter_map(|edit| match edit.action {
+            RefAction::Set(id) => Some((id.oid(), None)),
+            RefAction::Delete | RefAction::Verify => None,
+        }));
+        let mut visited = BTreeMap::new();
+        let mut edges = pending.len();
+        while let Some((id, expected)) = pending.pop() {
+            let kind = if let Some(&kind) = visited.get(&id) {
+                kind
+            } else {
+                let object = self.object(id)?;
+                let links =
+                    transport::object_links(self.hash(), &object).map_err(transport_error)?;
+                edges = edges.saturating_add(links.len());
+                if visited.len() >= MAX_OBJECTS || edges > MAX_COMMANDS {
+                    return Err(invalid("fast-import object connectivity limit"));
+                }
+                pending.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
+                visited.insert(id, object.kind);
+                object.kind
+            };
+            if let Some(expected) = expected
+                && expected != kind
+            {
+                return Err(Error::UnexpectedKind {
+                    expected: expected.into(),
+                    actual: kind.into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, options: &ImportOptions<'_>) -> Result<(), Error> {
+        let mut edits = Vec::new();
+        for (name, state) in &self.refs {
+            if state.current == state.before {
+                continue;
+            }
+            edits.push(RefEdit {
+                name: name.clone(),
+                action: state
+                    .current
+                    .map_or(RefAction::Delete, |id| RefAction::Set(id.into())),
+                expected: state.before.map_or(RefExpectation::MustNotExist, |id| {
+                    RefExpectation::MustEqual(id.into())
+                }),
+            });
+        }
+        for edit in &edits {
+            if let RefAction::Set(new) = edit.action {
+                if edit.name.starts_with(b"refs/heads/") {
+                    self.require(new.oid(), ObjectKind::Commit)?;
+                    if !options.force
+                        && let RefExpectation::MustEqual(old) = edit.expected
+                        && !self.confirm_fast_forward(old.oid(), new.oid())?
+                    {
+                        return Err(invalid("fast-import branch update is not a fast-forward"));
+                    }
+                } else {
+                    self.object(new.oid())?;
+                    if !options.force && matches!(edit.expected, RefExpectation::MustEqual(_)) {
+                        return Err(invalid(
+                            "fast-import would replace an existing non-branch ref",
+                        ));
+                    }
+                }
+            }
+        }
+        self.validate_graph(&edits)?;
+        let hash = self.hash();
+        let pack = if let Some((quarantine, raw)) = &self.stage {
+            let mut file = quarantine.create_pack().map_err(transport_error)?;
+            file.write_all(HEADER)?;
+            file.write_all(&(self.staged.len() as u32).to_be_bytes())?;
+            let mut writer = PackWriter::new(file, MAX_BYTES).without_deltas();
+            for (&id, &kind) in &self.staged {
+                writer.add(id, staged_object(raw, id, kind)?)?;
+            }
+            let (mut file, length, entries) = writer.finish()?;
+            let id = loose::checksum(
+                hash,
+                quarantine
+                    .open_pack()
+                    .map_err(transport_error)?
+                    .take(length),
+            )?;
+            file.write_all(id.as_bytes())?;
+            file.sync_all()?;
+            quarantine
+                .stage_index(&encode_index(id, &entries)?)
+                .map_err(transport_error)?;
+            Some((quarantine, id))
+        } else {
+            None
+        };
+
+        failpoint("fast-import.before-publication")?;
+        self.repo
+            .publish_transport_refs(&edits, false, || {
+                if let Some((quarantine, id)) = pack {
+                    quarantine.install(id)?;
+                }
+                failpoint("fast-import.objects-published")?;
+                Ok(())
+            })
+            .map_err(transport_error)?;
+        self.stats.objects += self.staged.len();
+        self.stats.refs += edits.len();
+        self.staged.clear();
+        self.stage = None;
+        self.read = ReadSession::new(self.db);
+        for state in self.refs.values_mut() {
+            state.before = state.current;
+        }
+        write_marks(options.export_marks, &self.marks)
+    }
+}
+
+#[derive(Default)]
+struct Header {
+    mark: Option<u32>,
+    original: bool,
+    author: Option<Vec<u8>>,
+    committer: Option<Vec<u8>>,
+    encoding: Option<Vec<u8>>,
+    data: Vec<u8>,
+}
+
+fn staged_object(anchor: &Anchor, id: Oid, kind: ObjectKind) -> Result<Object, Error> {
+    let (file, metadata) = anchor.open_read(&id.to_hex()?)?;
+    let mut data = Vec::new();
+    file.take(MAX_DATA as u64 + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != metadata.len
+        || data.len() > MAX_DATA
+        || hash_object(id.kind(), kind.into(), &data)?.oid() != id
+    {
+        return Err(invalid("fast-import quarantined object changed"));
+    }
+    Ok(Object { data, kind })
+}
+
+fn transport_error(error: transport::Error) -> Error {
+    match error {
+        transport::Error::Repository(error) => *error,
+        error => Error::Other(Box::new(error)),
+    }
+}
+
+pub(super) fn commit_tree(hash: HashKind, data: &[u8]) -> Result<Oid, Error> {
+    let header = data
+        .split(|&byte| byte == b'\n')
+        .next()
+        .and_then(|line| line.strip_prefix(b"tree "))
+        .ok_or_else(|| invalid("commit has no tree"))?;
+    oid(hash, header)
+}
+
+fn next(input: &mut impl BufRead, commands: &mut usize) -> Result<Option<Vec<u8>>, Error> {
+    loop {
+        *commands += 1;
+        if *commands > MAX_COMMANDS {
+            return Err(invalid("fast-import command count limit"));
+        }
+        let command = line(input, MAX_LINE)?;
+        if !command
+            .as_deref()
+            .is_some_and(|line| line.starts_with(b"#"))
+        {
+            return Ok(command);
+        }
+    }
+}
+
+fn required(input: &mut impl BufRead, commands: &mut usize) -> Result<Vec<u8>, Error> {
+    next(input, commands)?.ok_or_else(|| invalid("unexpected end of fast-import stream"))
+}
+
+fn signature(value: &[u8]) -> Result<(), Error> {
+    let end = value
+        .iter()
+        .rposition(|&byte| byte == b'>')
+        .ok_or_else(|| invalid("missing fast-import email terminator"))?;
+    let start = value[..end]
+        .iter()
+        .position(|&byte| byte == b'<')
+        .ok_or_else(|| invalid("missing fast-import email opener"))?;
+    let bad_identity = |part: &[u8]| {
+        part.iter()
+            .any(|byte| matches!(byte, 0 | b'<' | b'>' | b'\r'))
+    };
+    let date = value[end + 1..]
+        .strip_prefix(b" ")
+        .and_then(|date| std::str::from_utf8(date).ok())
+        .and_then(|date| date.split_once(' '));
+    let valid_date = date.is_some_and(|(seconds, zone)| {
+        seconds.parse::<u64>().is_ok()
+            && zone.len() == 5
+            && matches!(zone.as_bytes()[0], b'+' | b'-')
+            && zone.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+    });
+    if bad_identity(&value[..start]) || bad_identity(&value[start + 1..end]) || !valid_date {
+        return Err(invalid("invalid fast-import author, committer, or tagger"));
+    }
+    Ok(())
+}
+
+fn field_bytes(out: &mut impl Write, field: &[u8], bytes: &[u8]) -> Result<(), Error> {
+    out.write_all(field)?;
+    out.write_all(bytes)?;
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
+fn join_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    if dir.is_empty() {
+        name.to_vec()
+    } else {
+        [dir, b"/", name].concat()
+    }
+}
+
+fn charge(name: &[u8], budget: &mut usize) -> Result<(), Error> {
+    *budget = budget.saturating_add(name.len() + 1);
+    if name.len() > MAX_PATH || *budget > MAX_TREE_PATH_BYTES {
+        return Err(invalid("fast-import tree path budget"));
+    }
+    Ok(())
+}
+
+fn insert(
+    tree: &mut Tree,
+    name: Vec<u8>,
+    leaf: (u32, Oid),
+    budget: &mut usize,
+) -> Result<(), Error> {
+    charge(&name, budget)?;
+    if tree.len() >= MAX_OBJECTS {
+        return Err(invalid("fast-import tree entry limit"));
+    }
+    tree.insert(name, leaf);
+    Ok(())
+}
+
+fn below(name: &[u8]) -> Vec<u8> {
+    [name, b"/"].concat()
+}
+
+fn remove(tree: &mut Tree, name: &[u8]) {
+    tree.remove(name);
+    let prefix = below(name);
+    while let Some((path, _)) = tree.range(prefix.clone()..).next() {
+        if !path.starts_with(&prefix) {
+            break;
+        }
+        let path = path.clone();
+        tree.remove(&path);
+    }
+}
+
+fn remove_ancestors(tree: &mut Tree, name: &[u8]) {
+    for (offset, &byte) in name.iter().enumerate() {
+        if byte == b'/' {
+            tree.remove(&name[..offset]);
+        }
+    }
+}
+
+fn copy(
+    tree: &mut Tree,
+    source: &[u8],
+    destination: &[u8],
+    rename: bool,
+    budget: &mut usize,
+) -> Result<(), Error> {
+    let mut copied = Vec::new();
+    if let Some(&leaf) = tree.get(source) {
+        copied.push((destination.to_vec(), leaf));
+    } else {
+        let prefix = below(source);
+        for (name, &leaf) in tree
+            .range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+        {
+            let target = [destination, &name[source.len()..]].concat();
+            charge(&target, budget)?;
+            copied.push((target, leaf));
+        }
+    }
+    if copied.is_empty() {
+        return Err(invalid("missing fast-import copy or rename source"));
+    }
+    if rename {
+        remove(tree, source);
+    }
+    remove(tree, destination);
+    remove_ancestors(tree, destination);
+    for (name, leaf) in copied {
+        insert(tree, name, leaf, budget)?;
+    }
+    Ok(())
+}

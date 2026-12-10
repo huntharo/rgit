@@ -65,6 +65,11 @@ def commands(argv):
 def main():
     root, phase = sys.argv[1], sys.argv[2]
     to_run = commands(sys.argv[3:])
+    stream_path = os.environ.get("RGIT_TEST_APFS_STDIN")
+    stream = None
+    if stream_path is not None:
+        with open(stream_path, "rb") as source:
+            stream = source.read()
     assert sys.platform == "darwin"
     assert phase in ("live", "final-unmap")
     libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
@@ -122,7 +127,7 @@ def main():
         )
         for command in to_run:
             result = subprocess.run(
-                command, capture_output=True, timeout=30, check=False,
+                command, input=stream, capture_output=True, timeout=30, check=False,
             )
             print(f"RESULT {result.returncode} {result.stderr.hex()}")
         sys.stdout.flush()

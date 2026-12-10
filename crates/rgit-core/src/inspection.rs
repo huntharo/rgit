@@ -96,7 +96,12 @@ impl Repository {
         data: &[u8],
         modified: SystemTime,
     ) -> Result<IndexState, Error> {
-        decode_index(data, self.object_hash(), modified)
+        let index = decode_index(data, self.object_hash(), modified)?;
+        if index.entries.iter().any(|entry| entry.mode == 0o040000) {
+            expand_sparse_index(index, &self.inner.local_object_database()?)
+        } else {
+            Ok(index)
+        }
     }
 }
 
@@ -121,15 +126,11 @@ pub(crate) fn decode_index(
             (decode_native_index(body, hash, 4)?, 4)
         }
         Err(
-            error @ (KernelError::InvalidPath
+            KernelError::InvalidPath
             | KernelError::InvalidIndexEntry
-            | KernelError::UnsupportedIndexExtension),
+            | KernelError::UnsupportedIndexExtension,
         ) if body.starts_with(b"DIRC\0\0\0") && matches!(body.get(7), Some(2 | 3)) => {
-            let entries = decode_native_index(body, hash, body[7])?;
-            if error != KernelError::InvalidPath {
-                return Err(error.into());
-            }
-            (entries, body[7])
+            (decode_native_index(body, hash, body[7])?, body[7])
         }
         Err(error) => return Err(error.into()),
     };
@@ -256,7 +257,7 @@ fn read_array<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], KernelError>
 
 /// The kernel owns portable v2/v3 entries. Read the native-byte and
 /// prefix-compressed variants here, and identify split/sparse markers even
-/// when Git's placeholder entries fail portable validation.
+/// when Git's sparse-directory entries fail portable validation.
 fn decode_native_index(
     mut body: &[u8],
     hash: HashKind,
@@ -330,21 +331,20 @@ fn decode_native_index(
         entry.path = path;
         entries.push(entry);
     }
+    let mut sparse = false;
     while !body.is_empty() {
         let signature = read_array::<4>(&mut body)?;
         let size = u32::from_be_bytes(read_array(&mut body)?) as usize;
         take(&mut body, size)?;
         match &signature {
             b"link" => return Err(Error::UnsupportedCapability("split index")),
-            b"sdir" => return Err(Error::UnsupportedCapability("sparse index")),
+            b"sdir" if size == 0 && !sparse => sparse = true,
+            b"sdir" => return Err(KernelError::InvalidIndexEntry.into()),
             _ if signature[0].is_ascii_uppercase() => {}
             _ => return Err(KernelError::UnsupportedIndexExtension.into()),
         }
     }
-    if entries
-        .iter()
-        .any(|entry| !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000))
-    {
+    if !sparse && entries.iter().any(|entry| entry.mode == 0o040000) {
         return Err(KernelError::InvalidIndexEntry.into());
     }
     index::validate_order(
@@ -387,6 +387,15 @@ pub(crate) fn encode_native_index(
     version: u8,
     hash: HashKind,
 ) -> Result<Vec<u8>, Error> {
+    encode_native_index_with_sparse(entries, version, hash, false)
+}
+
+pub(crate) fn encode_native_index_with_sparse(
+    entries: &[index::Entry<'_>],
+    version: u8,
+    hash: HashKind,
+    sparse: bool,
+) -> Result<Vec<u8>, Error> {
     index::validate_order(entries)?;
     let mut bytes = b"DIRC".to_vec();
     bytes.extend_from_slice(&u32::from(version).to_be_bytes());
@@ -394,9 +403,9 @@ pub(crate) fn encode_native_index(
     bytes.extend_from_slice(&count.to_be_bytes());
     let mut previous: &[u8] = b"";
     for entry in entries {
-        validate_path(entry.path)?;
+        index_entry_path(entry)?;
         let extended = entry.skip_worktree || entry.intent_to_add;
-        if !matches!(entry.stat[6], 0o100644 | 0o100755 | 0o120000 | 0o160000)
+        if (entry.stat[6] == 0o040000 && !sparse)
             || (version == 2 && extended)
             || entry.oid.kind() != hash
         {
@@ -436,8 +445,12 @@ pub(crate) fn encode_native_index(
             bytes.resize(bytes.len() + 8 - (bytes.len() - start) % 8, 0);
         }
     }
+    let entries_end = u32::try_from(bytes.len()).map_err(|_| KernelError::Overflow)?;
+    let sparse_header = b"sdir\0\0\0\0";
+    if sparse {
+        bytes.extend_from_slice(sparse_header);
+    }
     if version == 4 && count != 0 {
-        let entries_end = u32::try_from(bytes.len()).map_err(|_| KernelError::Overflow)?;
         let extension_header = b"IEOT\0\0\0\x0c";
         bytes.extend_from_slice(extension_header);
         bytes.extend_from_slice(&1u32.to_be_bytes());
@@ -446,7 +459,8 @@ pub(crate) fn encode_native_index(
         bytes.extend_from_slice(b"EOIE");
         bytes.extend_from_slice(&((4 + hash.byte_len()) as u32).to_be_bytes());
         bytes.extend_from_slice(&entries_end.to_be_bytes());
-        bytes.extend_from_slice(hash_bytes(hash, extension_header)?.as_slice());
+        let sparse_header: &[u8] = if sparse { sparse_header } else { b"" };
+        bytes.extend_from_slice(hash_chunks(hash, &[sparse_header, extension_header])?.as_slice());
     }
     Ok(bytes)
 }
@@ -512,11 +526,14 @@ pub(crate) fn validate_index_paths<'a>(
 ) -> Result<(), Error> {
     let mut paths = BTreeMap::<&[u8], u8>::new();
     for entry in entries {
-        validate_path(&entry.path)?;
-        if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000) {
-            return Err(KernelError::InvalidIndexEntry.into());
+        let kernel_entry = entry.kernel_entry();
+        let path = index_entry_path(&kernel_entry)?;
+        let stages = paths.entry(path).or_default();
+        let stage = 1 << entry.stage;
+        if *stages & stage != 0 || (*stages != 0 && (*stages | stage) & 1 != 0) {
+            return Err(KernelError::InvalidIndexOrder.into());
         }
-        *paths.entry(&entry.path).or_default() |= 1 << entry.stage;
+        *stages |= stage;
     }
     for (path, stages) in &paths {
         for (offset, byte) in path.iter().enumerate() {
@@ -531,6 +548,83 @@ pub(crate) fn validate_index_paths<'a>(
         }
     }
     Ok(())
+}
+
+fn index_entry_path<'a>(entry: &index::Entry<'a>) -> Result<&'a [u8], Error> {
+    let path = match entry.stat[6] {
+        0o100644 | 0o100755 | 0o120000 | 0o160000 => entry.path,
+        0o040000
+            if entry.stage == 0
+                && entry.skip_worktree
+                && !entry.intent_to_add
+                && !entry.assume_valid =>
+        {
+            entry
+                .path
+                .strip_suffix(b"/")
+                .ok_or(KernelError::InvalidIndexEntry)?
+        }
+        _ => return Err(KernelError::InvalidIndexEntry.into()),
+    };
+    validate_path(path)?;
+    Ok(path)
+}
+
+pub(crate) fn expand_sparse_index(
+    mut index: IndexState,
+    db: &ObjectDatabase,
+) -> Result<IndexState, Error> {
+    const MAX_EXPANDED_ENTRIES: usize = 1_000_000;
+    const MAX_EXPANDED_PATH_BYTES: usize = 128 * 1024 * 1024;
+
+    let mut objects = ReadSession::new(db);
+    let mut expanded = Vec::new();
+    let mut path_bytes: usize = 0;
+    for entry in std::mem::take(&mut index.entries) {
+        if entry.mode != 0o040000 {
+            expanded.push(entry);
+            continue;
+        }
+        let mut pending = vec![(entry.path, entry.id.oid())];
+        while let Some((directory, id)) = pending.pop() {
+            let object = objects.read(id)?;
+            if object.kind != rgit_kernel::oid::ObjectKind::Tree {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Tree,
+                    actual: object.kind.into(),
+                });
+            }
+            for row in decode_tree(&object.data, index.hash)? {
+                let name_len = directory.len().saturating_add(row.name.len());
+                path_bytes = path_bytes.saturating_add(name_len);
+                if name_len > 4096
+                    || path_bytes > MAX_EXPANDED_PATH_BYTES
+                    || expanded.len() >= MAX_EXPANDED_ENTRIES
+                {
+                    return Err(crate::store::Error::Limit("expanded sparse index").into());
+                }
+                let path = [directory.as_slice(), row.name].concat();
+                if row.mode == tree::TreeMode::Tree {
+                    pending.push(([path.as_slice(), b"/"].concat(), row.oid));
+                } else {
+                    expanded.push(StoredEntry {
+                        path,
+                        id: row.oid.into(),
+                        mode: tree_mode_bits(row.mode),
+                        stage: 0,
+                        assume_valid: false,
+                        skip_worktree: true,
+                        intent_to_add: false,
+                        stat: Stat::default(),
+                    });
+                }
+            }
+        }
+    }
+    expanded.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
+    validate_index_paths(expanded.iter())?;
+    index.entries = expanded;
+    Ok(index)
 }
 
 pub(crate) fn entries(index: &IndexState) -> Vec<IndexEntry> {

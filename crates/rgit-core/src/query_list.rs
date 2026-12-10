@@ -20,6 +20,7 @@ pub struct FileSelection {
     pub modified: bool,
     pub deleted: bool,
     pub stage: bool,
+    pub sparse: bool,
     pub unmerged: bool,
     pub exclude_standard: bool,
 }
@@ -135,7 +136,12 @@ impl Repository {
             || opts.stage
             || opts.unmerged
             || !(opts.others || opts.modified || opts.deleted);
-        let entries = self.index_entries()?;
+        let inspect_worktree = opts.others || opts.modified || opts.deleted || opts.ignored;
+        let entries = if opts.sparse && !inspect_worktree && paths.is_empty() {
+            crate::inspection::entries(&self.read_index_raw_anchored(&self.git_dir_anchor()?)?)
+        } else {
+            self.index_entries()?
+        };
         let mut listing = FileListing {
             others: Vec::new(),
             index: Vec::new(),
@@ -146,7 +152,7 @@ impl Repository {
                     matches_path(spec, path) || store::glob::wild(spec, path, false, false)
                 })
         };
-        if !(opts.others || opts.modified || opts.deleted || opts.ignored) {
+        if !inspect_worktree {
             listing.index = entries
                 .into_iter()
                 .filter(|entry| selected(&entry.path) && (!opts.unmerged || entry.stage != 0))

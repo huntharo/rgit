@@ -430,7 +430,7 @@ fn expire_reflogs(
     out: &mut impl Write,
     args: &ReflogArgs,
 ) -> Result<u8> {
-    use rgit_core::write::reflog_expire::{ExpireOptions, Retention};
+    use rgit_core::write::reflog_expire::{ExpireOptions, Expiry, Retention};
 
     if args.count != usize::MAX || args.oneline {
         return Err("reflog show options cannot be used with expire".into());
@@ -440,7 +440,7 @@ fn expire_reflogs(
         .duration_since(UNIX_EPOCH)?
         .as_secs()
         .try_into()?;
-    let parse = |value: &str| expire_time(value, now);
+    let parse = |value: &str| Expiry::parse(value, now);
     let mut options = ExpireOptions {
         now,
         expiry: Retention {
@@ -505,45 +505,6 @@ fn expire_reflogs(
         writeln!(out)?;
     }
     Ok(0)
-}
-
-fn expire_time(value: &str, now: i64) -> Result<rgit_core::write::reflog_expire::Expiry> {
-    use rgit_core::write::reflog_expire::Expiry;
-
-    let normalized = value.trim().to_ascii_lowercase();
-    let relative = match normalized.as_str() {
-        "never" | "false" => return Ok(Expiry::Never),
-        "all" => return Ok(Expiry::All),
-        "now" => return Ok(Expiry::Before(now)),
-        "yesterday" => return Ok(Expiry::Before(now.saturating_sub(86400))),
-        other => other
-            .split(|ch: char| ch == '.' || ch.is_ascii_whitespace())
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>(),
-    };
-    let delta = match relative.as_slice() {
-        [count, unit, "ago"] => count
-            .parse::<i64>()
-            .ok()
-            .zip(match unit.trim_end_matches('s') {
-                "second" => Some(1),
-                "minute" => Some(60),
-                "hour" => Some(3600),
-                "day" => Some(86400),
-                "week" => Some(604800),
-                "month" => Some(2592000),
-                "year" => Some(31536000),
-                _ => None,
-            })
-            .and_then(|(count, unit)| count.checked_mul(unit)),
-        _ => None,
-    };
-    let seconds = if let Some(delta) = delta {
-        now.saturating_sub(delta)
-    } else {
-        crate::history_cli::history_date(value)?
-    };
-    Ok(Expiry::Before(seconds))
 }
 
 fn shortlog(

@@ -255,3 +255,41 @@ the original checkout, index and refs in place. A clean sequence uses the
 normal merge checkout, index and CAS ref publication. The journal retains
 the whole parent list, and advances directly to completion after the
 single resulting commit is published.
+
+
+## Sparse indexes, repository maintenance and fast streams (PWR-451)
+
+Sparse checkout preflights the index and affected worktree leaves, then
+holds the sparse operation, config, patterns, and index locks. Any tree
+object used by a collapsed index entry is made durable before the index
+rename. The journal records the intended rules and sparse-index setting
+before projecting the worktree. Patterns and worktree config are published
+before the common config enables the worktree extension, and the index
+is published last. A fresh `sparse-checkout reapply` can repeat that order
+after the interrupted writer's stale locks have been removed. Checkout,
+reset, add and merge use the same guarded projection when they read the
+index. The underlying worktree and ref publication rules still apply.
+
+Repository maintenance holds the objects directory's `maintenance.lock`.
+Pack and ref children keep their separate publication locks. Packed refs
+are synced and published before loose refs are removed. Each loose ref is
+checked under its own lock against the packed value and observed file
+identity. Every object removed from loose storage has a checked durable
+pack copy. Prefetch uses the same pack quarantine and expected-ref checks
+as fetch, with a dedicated ref namespace.
+
+Fast import validates framed input, tree and object kinds, ancestry,
+connectivity and proposed ref updates before installing a private pack.
+Each checkpoint commits the prefix received so far. Ref CAS is checked
+under the destination locks, then a synced pack and index become visible,
+then the refs advance. Files-ref updates can be interrupted between ref
+renames. Reftable uses one manifest rename. Marks are published separately
+through an anchored lock once the refs are visible.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `maintenance.run-locked` | The maintenance lock is held and task effects have yet to begin. |
+| `maintenance.refs-before-publish` | The packed-refs lock holds a complete snapshot. Loose refs are still visible. |
+| `maintenance.refs-after-publish` | The packed snapshot is durable. Loose refs are still visible. |
+| `fast-import.before-publication` | The verified pack and index are private. All named refs retain their prior values. |
+| `fast-import.objects-published` | The pack is addressable and destination locks are held. No ref from this batch has advanced. |

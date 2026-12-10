@@ -887,7 +887,7 @@ fn add_refuses_unsupported_index_states() -> Result {
     assert_refused(
         &root,
         &[b"tracked.txt"],
-        is("'tracked.txt' has the skip-worktree bit; sparse staging is unsupported"),
+        is("'tracked.txt' is outside the sparse checkout or marked skip-worktree"),
     )?;
     git(
         &root,

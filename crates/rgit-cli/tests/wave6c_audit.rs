@@ -190,6 +190,7 @@ fn sparse_journal_recovers_aborted_writers_across_ref_backends() -> Result {
                     "rgit-sparse-checkout-operation.lock",
                     "index.lock",
                     "config.lock",
+                    "config.worktree.lock",
                     "info/sparse-checkout.lock",
                 ] {
                     let path = gitdir.join(name);

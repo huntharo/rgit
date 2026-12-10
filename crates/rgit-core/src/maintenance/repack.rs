@@ -52,8 +52,21 @@ impl Repository {
         if options.all {
             selected.extend(&input.packed_ids);
         }
-        input.run(&storage, options, &selected, |_| options.delete)
+        input.run(
+            &storage,
+            options,
+            &selected,
+            PackStrategy::default(),
+            |_| options.delete,
+        )
     }
+}
+
+#[derive(Default)]
+pub(super) struct PackStrategy<'a> {
+    pub aggressive: bool,
+    pub keep: Option<&'a [u8]>,
+    pub retire_only: Option<&'a BTreeSet<Vec<u8>>>,
 }
 
 pub(super) struct Inputs {
@@ -141,6 +154,7 @@ impl Inputs {
         storage: &Storage<'_>,
         options: RepackOptions,
         selected: &BTreeSet<Oid>,
+        strategy: PackStrategy<'_>,
         prune: impl Fn(Oid) -> bool,
     ) -> Result<(), Error> {
         if selected.len() > MAX_OBJECTS {
@@ -172,7 +186,12 @@ impl Inputs {
         let staged = if selected.is_empty() {
             None
         } else {
-            Some(StagedPack::encode(storage, &pack, selected)?)
+            Some(StagedPack::encode(
+                storage,
+                &pack,
+                selected,
+                strategy.aggressive,
+            )?)
         };
         let mut final_packs = self.packs.clone();
         let mut retire = Vec::new();
@@ -188,6 +207,8 @@ impl Inputs {
             if options.all && options.delete {
                 for name in self.packs.keys() {
                     if *name != staged.idx_name()
+                        && Some(name.as_slice()) != strategy.keep
+                        && strategy.retire_only.is_none_or(|only| only.contains(name))
                         && !self.pack_files.contains_key(&sibling(name, b".keep"))
                         && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
                     {
@@ -313,6 +334,63 @@ impl Inputs {
         Ok(())
     }
 
+    pub(super) fn pack_count(&self) -> usize {
+        self.packs
+            .keys()
+            .filter(|name| !self.pack_files.contains_key(&sibling(name, b".keep")))
+            .count()
+    }
+
+    pub(super) fn largest_pack(&self) -> Option<(Vec<u8>, &BTreeMap<Oid, u64>)> {
+        self.packs
+            .iter()
+            .filter(|(name, _)| !self.pack_files.contains_key(&sibling(name, b".mtimes")))
+            .max_by_key(|(name, _)| {
+                self.pack_files
+                    .get(&sibling(name, b".pack"))
+                    .map(|meta| meta.len)
+            })
+            .map(|(name, rows)| (name.clone(), rows))
+    }
+
+    pub(super) fn incremental_batch(&self) -> (BTreeSet<Vec<u8>>, BTreeSet<Oid>) {
+        let mut candidates: Vec<_> = self
+            .packs
+            .iter()
+            .filter(|(name, _)| {
+                !self.pack_files.contains_key(&sibling(name, b".keep"))
+                    && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+            })
+            .collect();
+        if candidates.len() < 2 {
+            return (BTreeSet::new(), BTreeSet::new());
+        }
+        candidates.sort_by_key(|(name, _)| {
+            self.pack_files
+                .get(&sibling(name, b".pack"))
+                .map(|meta| meta.len)
+        });
+        let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        for (name, rows) in candidates.into_iter().take(2) {
+            names.insert(name.clone());
+            ids.extend(rows.keys().copied());
+        }
+        (names, ids)
+    }
+
+    pub(super) fn unindexed_packs(&self, hash: rgit_kernel::oid::HashKind) -> Result<usize, Error> {
+        let Some(bytes) = &self.midx else {
+            return Ok(self.packs.len());
+        };
+        let index = midx::Midx::parse(hash, bytes.clone(), MAX_PACKS)?;
+        Ok(self
+            .packs
+            .keys()
+            .filter(|name| !index.pack_names().contains(name))
+            .count())
+    }
+
     fn confirm_packs(&self, pack: &Anchor) -> Result<(), Error> {
         for (name, &meta) in &self.pack_files {
             check_file(pack, name, Some(meta))?;
@@ -381,6 +459,7 @@ impl<'a> StagedPack<'a> {
         storage: &Storage<'_>,
         pack: &'a Anchor,
         selected: &BTreeSet<Oid>,
+        aggressive: bool,
     ) -> Result<Self, Error> {
         let name = format!(".rgit-pack-{}", unique_suffix()).into_bytes();
         let mut file = pack.create_new(&name, 0o600)?;
@@ -392,7 +471,7 @@ impl<'a> StagedPack<'a> {
         };
         file.write_all(HEADER)?;
         file.write_all(&(selected.len() as u32).to_be_bytes())?;
-        let mut writer = PackWriter::new(file, u64::MAX);
+        let mut writer = PackWriter::new(file, u64::MAX).with_aggressive_window(aggressive);
         let mut read = ReadSession::new(&storage.db);
         for &id in selected {
             writer.add(id, read.read(id)?)?;

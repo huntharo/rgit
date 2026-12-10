@@ -1,83 +1,213 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use crate::{Error, Repository, write::failpoint};
+use crate::{
+    Error, Repository,
+    store::config,
+    write::{
+        LockFile, failpoint,
+        reflog_expire::{ExpireOptions, Expiry, Retention},
+    },
+};
 
 use super::{
     Storage, boxed,
-    repack::{Inputs, RepackOptions},
+    pack_refs::pack_refs,
+    repack::{Inputs, PackStrategy, RepackOptions},
 };
+
+#[derive(Clone, Copy, Default)]
+pub enum Prune<'a> {
+    #[default]
+    Configured,
+    No,
+    Date(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct GcOptions<'a> {
+    pub auto: bool,
+    pub aggressive: bool,
+    pub prune: Prune<'a>,
+    pub keep_largest_pack: bool,
+}
 
 impl Repository {
     pub fn gc(&self) -> Result<(), Error> {
+        self.gc_with_options(GcOptions::default())
+    }
+
+    pub fn gc_with_options(&self, options: GcOptions<'_>) -> Result<(), Error> {
         let storage = Storage::open(self)?;
-        storage.mutation_policy()?;
-        storage.deletion_policy(true)?;
-        let stack = storage.stack()?;
-        let cutoff = expiry(self.config_value("gc.pruneexpire"))?;
-        let shallow = storage.graph_policy()?;
-        let reachable = storage.closure(storage.roots()?, &shallow)?;
-        let input = Inputs::read(&storage)?;
-        let expired: std::collections::BTreeSet<_> = input
-            .loose
-            .iter()
-            .filter_map(|(&id, meta)| cutoff.filter(|&cutoff| meta.mtime < cutoff).map(|_| id))
-            .collect();
-        let mut selected = input.packed_ids.clone();
-        selected.extend(reachable.iter().copied());
-        // Preserve old unreachable objects in the replacement pack. A
-        // concurrent writer can refer to one after the root snapshot.
-        selected.extend(expired.iter().copied());
-        failpoint("maintenance.gc-before-repack")?;
-        input.run(
-            &storage,
-            RepackOptions {
-                all: true,
-                delete: true,
-                write_midx: true,
-                write_bitmap: false,
-            },
-            &selected,
-            |id| reachable.contains(&id) || expired.contains(&id),
-        )?;
-        failpoint("maintenance.gc-after-repack")?;
-        if let Some(stack) = stack {
-            stack.compact().map_err(boxed)?;
-        }
-        Ok(())
+        let guard = LockFile::acquire_at(&storage.objects, b"maintenance")?;
+        gc(&storage, options, &guard)
     }
 }
 
-fn expiry(config: Option<&[u8]>) -> Result<Option<(i64, u32)>, Error> {
+pub(super) fn gc(
+    storage: &Storage<'_>,
+    options: GcOptions<'_>,
+    guard: &LockFile,
+) -> Result<(), Error> {
+    let repo = storage.repo;
+    storage.mutation_policy()?;
+    storage.deletion_policy(true)?;
+    let shallow = storage.graph_policy()?;
+    if options.auto {
+        let loose_limit = integer(repo.config_value("gc.auto"), 6700)?;
+        let pack_limit = integer(repo.config_value("gc.autoPackLimit"), 50)?;
+        if loose_limit <= 0 {
+            return Ok(());
+        }
+        let input = Inputs::read(storage)?;
+        if input.loose.len() as i64 <= loose_limit
+            && (pack_limit <= 0 || input.pack_count() as i64 <= pack_limit)
+        {
+            return Ok(());
+        }
+    }
+
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(boxed)?;
-    let grace = match config {
-        None => Duration::from_secs(14 * 24 * 3600),
-        Some(b"never") => return Ok(None),
-        Some(b"now") => Duration::ZERO,
-        Some(bytes) => {
-            let text = std::str::from_utf8(bytes).map_err(boxed)?.replace('.', " ");
-            let mut words = text.split_ascii_whitespace();
-            let unsupported = || Error::UnsupportedCapability("gc.pruneExpire date");
-            let amount = words
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(unsupported)?;
-            let unit = match words.next().map(|unit| unit.trim_end_matches('s')) {
-                Some("second") => 1,
-                Some("minute") => 60,
-                Some("hour") => 3600,
-                Some("day") => 24 * 3600,
-                Some("week") => 7 * 24 * 3600,
-                _ => return Err(unsupported()),
-            };
-            if words.next() != Some("ago") || words.next().is_some() {
-                return Err(unsupported());
-            }
-            Duration::from_secs(amount.checked_mul(unit).ok_or_else(unsupported)?)
-        }
+    let now_seconds = i64::try_from(now.as_secs()).map_err(boxed)?;
+    let cutoff = match options.prune {
+        Prune::Configured => prune_cutoff(
+            repo.config_value("gc.pruneExpire"),
+            now_seconds,
+            now.subsec_nanos(),
+        )?,
+        Prune::No => None,
+        Prune::Date(value) => prune_cutoff(Some(value), now_seconds, now.subsec_nanos())?,
     };
-    Ok(now
-        .checked_sub(grace)
-        .map(|time| (time.as_secs() as i64, time.subsec_nanos())))
+    let reflogs = reflog_options(repo, now_seconds)?;
+    let pack = match repo.config_value("gc.packRefs") {
+        Some(b"notbare") => !repo.is_bare(),
+        _ => repo.config_bool("gc.packRefs")?.unwrap_or(true),
+    };
+    let graph = repo.config_bool("gc.writeCommitGraph")?.unwrap_or(true);
+    let bitmap = repo.config_bool("repack.writeBitmaps")?.unwrap_or(true);
+    if graph && shallow.is_empty() {
+        super::commit_graph::check_split(storage)?;
+    }
+    // Check the original roots before expiring anything, including linked
+    // worktrees and entries that may need to be opened from a sparse index.
+    let reachable = storage.closure(storage.roots()?, &shallow)?;
+    let input = Inputs::read(storage)?;
+    let expired: BTreeSet<_> = input
+        .loose
+        .iter()
+        .filter_map(|(&id, meta)| cutoff.filter(|&cutoff| meta.mtime < cutoff).map(|_| id))
+        .collect();
+    let mut selected = input.packed_ids.clone();
+    selected.extend(reachable.iter().copied());
+    // Preserve reachability if a concurrent writer names an expired object
+    // after the snapshot. Every removed loose name has a durable packed copy.
+    selected.extend(expired.iter().copied());
+    let keep = if options.keep_largest_pack {
+        input.largest_pack().map(|(name, rows)| {
+            selected.retain(|id| !rows.contains_key(id));
+            name
+        })
+    } else {
+        None
+    };
+
+    guard.confirm_ownership()?;
+    failpoint("maintenance.gc-before-repack")?;
+    input.run(
+        storage,
+        RepackOptions {
+            all: true,
+            delete: true,
+            write_midx: true,
+            write_bitmap: bitmap,
+        },
+        &selected,
+        PackStrategy {
+            keep: keep.as_deref(),
+            aggressive: options.aggressive,
+            ..PackStrategy::default()
+        },
+        |id| reachable.contains(&id) || expired.contains(&id),
+    )?;
+    failpoint("maintenance.gc-after-repack")?;
+    guard.confirm_ownership()?;
+    repo.expire_reflogs(&[], &reflogs)?;
+    if pack {
+        pack_refs(storage)?;
+    }
+    if graph {
+        repo.write_commit_graph()?;
+    }
+    Ok(())
+}
+
+pub(super) fn integer(value: Option<&[u8]>, default: i64) -> Result<i64, Error> {
+    value.map_or(Ok(default), |bytes| {
+        std::str::from_utf8(bytes)
+            .map_err(boxed)?
+            .trim()
+            .parse()
+            .map_err(boxed)
+    })
+}
+
+fn prune_cutoff(value: Option<&[u8]>, now: i64, nanos: u32) -> Result<Option<(i64, u32)>, Error> {
+    let date = value.map_or(Ok("2.weeks.ago"), |bytes| {
+        std::str::from_utf8(bytes).map_err(boxed)
+    })?;
+    let expiry = Expiry::parse(date, now)?;
+    Ok(match expiry {
+        Expiry::Never => None,
+        Expiry::All => Some((i64::MAX, u32::MAX)),
+        Expiry::Before(seconds) => Some((
+            seconds,
+            if date.eq_ignore_ascii_case("now") {
+                nanos
+            } else {
+                0
+            },
+        )),
+    })
+}
+
+fn reflog_options(repo: &Repository, now: i64) -> Result<ExpireOptions, Error> {
+    let mut options = ExpireOptions {
+        now,
+        all: true,
+        ..ExpireOptions::default()
+    };
+    let mut scoped = std::collections::BTreeMap::<Vec<u8>, Retention>::new();
+    for entry in std::iter::once(repo.inner.config())
+        .chain(repo.inner.worktree_config())
+        .flat_map(config::Config::entries)
+    {
+        if entry.section.as_ref() != b"gc" {
+            continue;
+        }
+        let unreachable = match entry.name.as_slice() {
+            b"reflogexpire" => false,
+            b"reflogexpireunreachable" => true,
+            _ => continue,
+        };
+        let value = entry
+            .value
+            .as_deref()
+            .ok_or(Error::UnsupportedCapability("missing reflog expiry value"))?;
+        let expiry = Expiry::parse(std::str::from_utf8(value).map_err(boxed)?, now)?;
+        let retention = match &entry.subsection {
+            Some(name) => scoped.entry(name.to_vec()).or_default(),
+            None => &mut options.configured,
+        };
+        if unreachable {
+            retention.unreachable = Some(expiry);
+        } else {
+            retention.expire = Some(expiry);
+        }
+    }
+    options.scoped = scoped.into_iter().collect();
+    Ok(options)
 }

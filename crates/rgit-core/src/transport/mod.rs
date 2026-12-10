@@ -20,7 +20,7 @@ pub use transfer::{
     CloneOptions, FetchOptions, FetchOutcome, PullPolicy, TagDifference, clone, clone_with, fetch,
     fetch_with, prune, pull, pull_with_hooks, remote_names,
 };
-pub(crate) use transfer::{clone_submodule, fetch_submodule};
+pub(crate) use transfer::{clone_submodule, fetch_submodule, prefetch};
 mod ssh;
 mod wire;
 pub use rgit_kernel::ssh_argv::Variant as SshVariant;

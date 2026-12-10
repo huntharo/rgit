@@ -1,12 +1,14 @@
 //! Full-index sparse checkout. The journal records the desired projection
 //! before changing files and survives until config, patterns and index agree.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::SystemTime;
 
-use crate::fsx::Kind;
-use crate::inspection::validate_path;
+use crate::fsx::{Anchor, Kind};
+use crate::inspection::{
+    Stat, StoredEntry, encode_native_index_with_sparse, hash_bytes, validate_path,
+};
 use crate::store::{config::Config, glob, ignore::trim_line};
-use crate::{Error, Repository};
+use crate::{Error, ObjectKind, Repository};
 
 use super::branch::{WorkflowError, parents, preflight_path, read, sync_parent};
 use super::switch::{Checkout, Leaf, check_attributes, check_content, validate_names};
@@ -29,10 +31,17 @@ pub enum SparseAction<'a> {
     Disable,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct SparseOptions {
+    pub sparse_index: Option<bool>,
+    pub skip_checks: bool,
+}
+
 #[derive(Eq, PartialEq)]
 struct Projection {
     enabled: bool,
     cone: bool,
+    sparse: bool,
     bytes: Vec<u8>,
 }
 
@@ -41,21 +50,26 @@ impl Projection {
         let (flags, bytes) = bytes
             .split_at_checked(2)
             .ok_or(WorkflowError::Malformed("sparse checkout journal"))?;
-        let (enabled, cone) = match flags {
-            b"11" => (true, true),
-            b"10" => (true, false),
-            b"00" => (false, false),
+        let (enabled, cone, sparse) = match flags {
+            b"21" => (true, true, true),
+            b"11" => (true, true, false),
+            b"10" => (true, false, false),
+            b"00" => (false, false, false),
             _ => return Err(WorkflowError::Malformed("sparse checkout journal flags").into()),
         };
         Ok(Self {
             enabled,
             cone,
+            sparse,
             bytes: bytes.to_vec(),
         })
     }
 
     fn journal(&self) -> Vec<u8> {
-        let flags = [b'0' + u8::from(self.enabled), b'0' + u8::from(self.cone)];
+        let flags = [
+            b'0' + u8::from(self.enabled) + u8::from(self.sparse),
+            b'0' + u8::from(self.cone),
+        ];
         [&flags, self.bytes.as_slice()].concat()
     }
 
@@ -83,6 +97,116 @@ impl Projection {
     }
 }
 
+pub(super) struct SparseWorking<'a> {
+    projection: Projection,
+    fold: bool,
+    _guard: LockFile<'a>,
+}
+
+impl<'a> SparseWorking<'a> {
+    pub(super) fn open(repo: &Repository, git: &'a Anchor) -> Result<Option<Self>, Error> {
+        if git.lstat(JOURNAL)?.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "pending sparse checkout; run sparse-checkout reapply",
+            ));
+        }
+        if repo.config_bool("core.sparseCheckout")? != Some(true) {
+            if repo.config_bool("index.sparse")? == Some(true) {
+                return Err(Error::UnsupportedCapability(
+                    "sparse index without an enabled sparse checkout",
+                ));
+            }
+            return Ok(None);
+        }
+        let guard = LockFile::acquire_at(git, OPERATION)?;
+        if git.lstat(JOURNAL)?.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "pending sparse checkout; run sparse-checkout reapply",
+            ));
+        }
+        let bytes = read(git, PATTERNS, LIMIT)?.ok_or(Error::UnsupportedCapability(
+            "missing sparse checkout patterns",
+        ))?;
+        let projection = Projection {
+            enabled: true,
+            cone: repo.sparse_checkout_cone()?,
+            sparse: false,
+            bytes,
+        };
+        Ok(Some(Self {
+            projection,
+            fold: repo.inner.settings().ignore_case,
+            _guard: guard,
+        }))
+    }
+
+    pub(super) fn for_local(repo: &'a LocalRepository) -> Result<Option<Self>, Error> {
+        Self::open(
+            &Repository {
+                inner: repo.store.clone(),
+            },
+            &repo.git,
+        )
+    }
+
+    pub(super) fn rules(&self) -> Result<SparseMatcher<'_>, Error> {
+        Ok(SparseMatcher {
+            matcher: self.projection.matcher(self.fold)?,
+            fold: self.fold,
+            budget: glob::budget(),
+        })
+    }
+}
+
+pub(super) struct SparseMatcher<'a> {
+    matcher: Matcher<'a>,
+    fold: bool,
+    budget: usize,
+}
+
+impl SparseMatcher<'_> {
+    pub(super) fn includes(&mut self, path: &[u8]) -> Result<bool, Error> {
+        self.matcher.includes(path, self.fold, &mut self.budget)
+    }
+
+    pub(super) fn visits_directory(&mut self, path: &[u8]) -> Result<bool, Error> {
+        Ok(path.is_empty()
+            || !matches!(&self.matcher, Matcher::Cone(_))
+            || self.includes(&[path, b"/_"].concat())?)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SparsePaths {
+    pub(super) outside: BTreeSet<Vec<u8>>,
+    pub(super) skipped: BTreeSet<Vec<u8>>,
+}
+
+impl SparsePaths {
+    pub(super) fn classify<'a>(
+        working: Option<&SparseWorking<'_>>,
+        wt: &Anchor,
+        paths: impl IntoIterator<Item = &'a Vec<u8>>,
+    ) -> Result<Self, Error> {
+        let mut result = Self::default();
+        if let Some(working) = working {
+            let mut rules = working.rules()?;
+            for path in paths {
+                if rules.includes(path)? {
+                    continue;
+                }
+                let present = crate::status::tracked_parents(wt, path, |_| Ok(()))?
+                    && wt.lstat(path)?.is_some();
+                result.outside.insert(path.clone());
+                if !present {
+                    result.skipped.insert(path.clone());
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
 impl Repository {
     pub fn sparse_checkout_cone(&self) -> Result<bool, Error> {
         Ok(!self.config_bool("core.sparseCheckout")?.unwrap_or(false)
@@ -107,7 +231,9 @@ impl Repository {
             .config_bool("core.sparseCheckoutCone")?
             .unwrap_or(false)
         {
-            return Ok(Cone::parse(&bytes, false)?.selected.into_iter().collect());
+            let mut selected: Vec<_> = Cone::parse(&bytes, false)?.selected.into_iter().collect();
+            selected.sort_unstable();
+            return Ok(selected);
         }
         Ok(lines(&bytes)
             .filter(|line| !line.is_empty())
@@ -115,7 +241,55 @@ impl Repository {
             .collect())
     }
 
+    pub fn sparse_check_rules(
+        &self,
+        mode: Option<bool>,
+        rules: Option<&[Vec<u8>]>,
+        paths: &[Vec<u8>],
+    ) -> Result<Vec<usize>, Error> {
+        let (cone, bytes) = if let Some(rules) = rules {
+            let cone = mode.unwrap_or(true);
+            (cone, new_patterns(cone, rules, b"")?)
+        } else {
+            let git = self.git_dir_anchor()?;
+            if git.lstat(JOURNAL)?.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "pending sparse checkout; run sparse-checkout reapply",
+                ));
+            }
+            let bytes = read(&git, PATTERNS, LIMIT)?
+                .ok_or(WorkflowError::Malformed("sparse checkout patterns"))?;
+            (mode.unwrap_or(self.sparse_checkout_cone()?), bytes)
+        };
+        let projection = Projection {
+            enabled: true,
+            cone,
+            sparse: false,
+            bytes,
+        };
+        let fold = self.inner.settings().ignore_case;
+        let matcher = projection.matcher(fold)?;
+        let mut budget = glob::budget();
+        let mut result = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let path = path.strip_suffix(b"/").unwrap_or(path);
+            validate_path(path)?;
+            if matcher.includes(path, fold, &mut budget)? {
+                result.push(index);
+            }
+        }
+        Ok(result)
+    }
+
     pub fn sparse_checkout(&self, action: SparseAction<'_>) -> Result<(), Error> {
+        self.sparse_checkout_with_options(action, SparseOptions::default())
+    }
+
+    pub fn sparse_checkout_with_options(
+        &self,
+        action: SparseAction<'_>,
+        options: SparseOptions,
+    ) -> Result<(), Error> {
         let repo = LocalRepository::from_store(crate::store::Repository::discover_transport(
             self.work_dir().ok_or(Error::UnsupportedCapability(
                 "sparse checkout without a worktree",
@@ -125,32 +299,25 @@ impl Repository {
         let wt = repo.wt.as_ref().ok_or(Error::UnsupportedCapability(
             "sparse checkout without a worktree",
         ))?;
-        let worktree_config = repo.store.format().worktree_config;
-        if !worktree_config && repo.store.git_dir() != repo.store.common_dir() {
-            return Err(Error::UnsupportedCapability(
-                "linked sparse checkout requires extensions.worktreeConfig",
-            ));
-        }
-        let (config_root, config_name) = if worktree_config {
-            (&repo.git, b"config.worktree".as_slice())
-        } else {
-            (&repo.common, b"config".as_slice())
-        };
-
-        let config_bytes = read(config_root, config_name, LIMIT)?;
-        let config = Config::parse(config_bytes.clone().unwrap_or_default())?;
-        for key in ["core.splitIndex", "index.sparse"] {
-            if self.config_bool(key)? == Some(true) {
-                return Err(Error::UnsupportedCapability(
-                    "split or sparse-directory index",
-                ));
-            }
+        if self.config_bool("core.splitIndex")? == Some(true) {
+            return Err(Error::UnsupportedCapability("split index"));
         }
         let index_bytes = read(&repo.git, INDEX, INDEX_LIMIT)?;
         let patterns = read(&repo.git, PATTERNS, LIMIT)?;
         let pending = read(&repo.git, JOURNAL, LIMIT + 2)?;
         let enabled = self.config_bool("core.sparseCheckout")?.unwrap_or(false);
         let cone = self.sparse_checkout_cone()?;
+        if options.sparse_index == Some(true)
+            && !match action {
+                SparseAction::Init(mode) | SparseAction::Set(mode, _) => mode.unwrap_or(cone),
+                SparseAction::Add(_) | SparseAction::Reapply | SparseAction::Disable => cone,
+            }
+        {
+            return Err(Error::UnsupportedCapability(
+                "sparse index requires cone mode",
+            ));
+        }
+        let sparse = self.config_bool("index.sparse")?.unwrap_or(false);
         let projection = if let Some(bytes) = &pending {
             if !matches!(action, SparseAction::Reapply) {
                 return Err(Error::UnsupportedCapability(
@@ -159,8 +326,45 @@ impl Repository {
             }
             Projection::parse(bytes)?
         } else {
-            plan_projection(action, enabled, cone, patterns.as_deref())?
+            plan_projection(
+                action,
+                enabled,
+                cone,
+                patterns.as_deref(),
+                options.sparse_index.unwrap_or(sparse),
+            )?
         };
+        let worktree_config = repo.store.format().worktree_config;
+        let upgrade = !worktree_config && projection.enabled;
+        let common_config = if upgrade {
+            let bytes = read(&repo.common, b"config", LIMIT)?;
+            let config = Config::parse(bytes.clone().unwrap_or_default())?;
+            if config.get(b"core", None, b"worktree").is_some()
+                || config.boolean(b"core", b"bare")? == Some(true)
+            {
+                return Err(Error::UnsupportedCapability(
+                    "sparse worktree config migration with core.worktree or core.bare",
+                ));
+            }
+            let mut updated = config.raw().to_vec();
+            if !updated.is_empty() && !updated.ends_with(b"\n") {
+                updated.push(b'\n');
+            }
+            updated.extend_from_slice(b"[extensions]\n\tworktreeConfig = true\n");
+            if updated.len() > LIMIT {
+                return Err(WorkflowError::Limit("sparse checkout config bytes").into());
+            }
+            Some((bytes, updated))
+        } else {
+            None
+        };
+        let (config_root, config_name) = if worktree_config || upgrade {
+            (&repo.git, b"config.worktree".as_slice())
+        } else {
+            (&repo.common, b"config".as_slice())
+        };
+        let config_bytes = read(config_root, config_name, LIMIT)?;
+        let config = Config::parse(config_bytes.clone().unwrap_or_default())?;
         let fold = repo.store.settings().ignore_case;
         let matcher = projection.matcher(fold)?;
         let mut match_budget = glob::budget();
@@ -171,6 +375,7 @@ impl Repository {
             Vec::new()
         };
         if projection.cone
+            && !options.skip_checks
             && let SparseAction::Set(_, names) | SparseAction::Add(names) = action
         {
             for name in names {
@@ -258,23 +463,64 @@ impl Repository {
             config_output.extend_from_slice(b"\n\tsparseCheckoutCone = ");
             config_output.extend_from_slice(boolean(projection.cone));
             config_output.push(b'\n');
-            if config_output.len() > LIMIT {
-                return Err(WorkflowError::Limit("sparse checkout config bytes").into());
-            }
         }
-        let index_output = index_changed
-            .then(|| {
-                let version = self.index_write_version(index_bytes.as_deref())?;
-                let entries: Vec<_> = entries.iter().map(|entry| entry.kernel_entry()).collect();
-                super::switch::encode_index(self.object_hash(), version, &entries)
-            })
-            .transpose()?;
+        if config.boolean(b"index", b"sparse")?.unwrap_or(sparse) != projection.sparse {
+            if !config_output.is_empty() && !config_output.ends_with(b"\n") {
+                config_output.push(b'\n');
+            }
+            config_output.extend_from_slice(b"[index]\n\tsparse = ");
+            config_output.extend_from_slice(boolean(projection.sparse));
+            config_output.push(b'\n');
+        }
+        if config_output.len() > LIMIT {
+            return Err(WorkflowError::Limit("sparse checkout config bytes").into());
+        }
+        let mut trees = BTreeMap::new();
+        let version = self.index_write_version(index_bytes.as_deref())?;
+        let index_output = if projection.sparse {
+            let Matcher::Cone(cone) = &matcher else {
+                return Err(Error::UnsupportedCapability(
+                    "sparse index requires cone mode",
+                ));
+            };
+            let collapsed = collapse_entries(entries, cone, fold, self.object_hash(), &mut trees)?;
+            let rows: Vec<_> = collapsed.iter().map(StoredEntry::kernel_entry).collect();
+            let mut bytes =
+                encode_native_index_with_sparse(&rows, version.max(3), self.object_hash(), true)?;
+            bytes.extend_from_slice(hash_bytes(self.object_hash(), &bytes)?.as_slice());
+            Some(bytes)
+        } else if index_changed
+            || sparse
+            || pending.is_some()
+            || matches!(action, SparseAction::Disable)
+        {
+            let rows: Vec<_> = entries.iter().map(StoredEntry::kernel_entry).collect();
+            Some(super::switch::encode_index(
+                self.object_hash(),
+                version,
+                &rows,
+            )?)
+        } else {
+            None
+        };
+        let index_output = index_output.filter(|bytes| index_bytes.as_ref() != Some(bytes));
 
         preflight_path(&repo.git, PATTERNS)?;
         preflight_path(&repo.git, JOURNAL)?;
         preflight_path(&repo.git, INDEX)?;
         preflight_path(config_root, config_name)?;
+        if upgrade {
+            preflight_path(&repo.common, b"config")?;
+        }
         let operation = LockFile::acquire_at(&repo.git, OPERATION)?;
+        let mut common_config_lock = if let Some((_, updated)) = &common_config {
+            let mut lock = LockFile::acquire_at(&repo.common, b"config")?;
+            lock.write_all(updated)?;
+            lock.sync_content()?;
+            Some(lock)
+        } else {
+            None
+        };
         let mut config_lock = LockFile::acquire_at(config_root, config_name)?;
         let mut index_lock = LockFile::acquire_at(&repo.git, INDEX)?;
         if repo.git.mkdir(b"info")? {
@@ -282,6 +528,11 @@ impl Repository {
         }
         let mut pattern_lock = LockFile::acquire_at(&repo.git, PATTERNS)?;
         let confirm = || {
+            if let Some((previous, _)) = &common_config
+                && read(&repo.common, b"config", LIMIT)? != *previous
+            {
+                return Err(WorkflowError::Conflict(b"config".to_vec()).into());
+            }
             if read(config_root, config_name, LIMIT)? != config_bytes
                 || read(&repo.git, PATTERNS, LIMIT)? != patterns
                 || read(&repo.git, JOURNAL, LIMIT + 2)? != pending
@@ -308,6 +559,12 @@ impl Repository {
         failpoint("sparse-checkout.prepared")?;
         confirm()?;
         checkout.confirm(wt)?;
+        for (id, bytes) in trees {
+            let written = self.write_loose_object_at(&repo.common, ObjectKind::Tree, &bytes)?;
+            if id != written {
+                return Err(WorkflowError::Malformed("sparse tree ID").into());
+            }
+        }
         if pending.is_none() {
             let mut journal = LockFile::acquire_at(&repo.git, JOURNAL)?;
             journal.write_all(&projection.journal())?;
@@ -318,6 +575,9 @@ impl Repository {
             .lstat(JOURNAL)?
             .ok_or(WorkflowError::Malformed("missing sparse checkout journal"))?;
         operation.confirm_ownership()?;
+        if let Some(lock) = &common_config_lock {
+            lock.confirm_ownership()?;
+        }
         config_lock.confirm_ownership()?;
         index_lock.confirm_ownership()?;
         pattern_lock.confirm_ownership()?;
@@ -355,6 +615,9 @@ impl Repository {
             if config_output.as_slice() != config.raw() {
                 config_lock.publish_synced()?;
             }
+            if let Some(lock) = common_config_lock.take() {
+                lock.publish_synced()?;
+            }
             failpoint("sparse-checkout.config")?;
             if index_output.is_some() {
                 index_lock.publish_synced()?;
@@ -377,6 +640,75 @@ impl Repository {
     }
 }
 
+fn collapse_entries(
+    entries: Vec<StoredEntry>,
+    cone: &Cone,
+    fold: bool,
+    hash: rgit_kernel::oid::HashKind,
+    trees: &mut BTreeMap<crate::ObjectId, Vec<u8>>,
+) -> Result<Vec<StoredEntry>, Error> {
+    let mut collapsed = Vec::new();
+    let mut entries = entries.into_iter().peekable();
+    while let Some(entry) = entries.next() {
+        let lower;
+        let path = if fold {
+            lower = entry.path.to_ascii_lowercase();
+            lower.as_slice()
+        } else {
+            &entry.path
+        };
+        let mut outside = None;
+        for ancestor in parents(path) {
+            if cone.selected.contains(ancestor) {
+                break;
+            }
+            if !cone.parents.contains(ancestor) {
+                let len = ancestor.len() + 1;
+                // Case-folded parents can have a different spelling in the
+                // raw index. Process the literal directory as one group.
+                outside = Some(entry.path[..len].to_vec());
+                break;
+            }
+        }
+        let Some(directory) = outside else {
+            collapsed.push(entry);
+            continue;
+        };
+        let mut group = vec![entry];
+        while entries
+            .peek()
+            .is_some_and(|entry| entry.path.starts_with(&directory))
+        {
+            if let Some(entry) = entries.next() {
+                group.push(entry);
+            }
+        }
+        if group.iter().any(|entry| {
+            !entry.skip_worktree || entry.stage != 0 || entry.assume_valid || entry.intent_to_add
+        }) {
+            collapsed.extend(group);
+            continue;
+        }
+        let relative: Vec<_> = group
+            .iter()
+            .map(|entry| (&entry.path[directory.len()..], entry.mode, entry.id))
+            .collect();
+        let plan = Repository::plan_trees(hash, &relative)?;
+        trees.extend(plan.objects);
+        collapsed.push(StoredEntry {
+            path: directory,
+            id: plan.root,
+            mode: 0o040000,
+            stage: 0,
+            assume_valid: false,
+            skip_worktree: true,
+            intent_to_add: false,
+            stat: Stat::default(),
+        });
+    }
+    Ok(collapsed)
+}
+
 fn boolean(value: bool) -> &'static [u8] {
     if value { b"true" } else { b"false" }
 }
@@ -386,6 +718,7 @@ fn plan_projection(
     enabled: bool,
     cone: bool,
     previous: Option<&[u8]>,
+    sparse: bool,
 ) -> Result<Projection, Error> {
     let old = previous.unwrap_or(ROOT_RULES);
     let (enabled, cone, bytes) = match action {
@@ -414,6 +747,7 @@ fn plan_projection(
     Ok(Projection {
         enabled,
         cone,
+        sparse: sparse && enabled && cone,
         bytes,
     })
 }
@@ -488,8 +822,8 @@ fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 struct Cone {
-    selected: BTreeSet<Vec<u8>>,
-    parents: BTreeSet<Vec<u8>>,
+    selected: HashSet<Vec<u8>>,
+    parents: HashSet<Vec<u8>>,
 }
 
 impl Cone {
@@ -497,8 +831,8 @@ impl Cone {
         let bytes = bytes
             .strip_prefix(ROOT_RULES)
             .ok_or(WorkflowError::Malformed("cone sparse checkout root rules"))?;
-        let mut selected = BTreeSet::new();
-        let mut parent_only = BTreeSet::new();
+        let mut selected = HashSet::new();
+        let mut parent_only = HashSet::new();
         for line in lines(bytes).filter(|line| !line.is_empty()) {
             let (rule, set) = if let Some(rule) = line
                 .strip_prefix(b"!/")
@@ -572,7 +906,7 @@ impl Matcher<'_> {
                 let Some(dir) = dirs.next() else {
                     return Ok(true);
                 };
-                let mut contains = |set: &BTreeSet<Vec<u8>>, name: &[u8]| {
+                let mut contains = |set: &HashSet<Vec<u8>>, name: &[u8]| {
                     *budget = budget
                         .checked_sub(1)
                         .ok_or(crate::store::Error::Limit("cone directory probes"))?;
@@ -619,6 +953,7 @@ mod tests {
             let projection = Projection {
                 enabled: true,
                 cone: true,
+                sparse: false,
                 bytes,
             };
             let matcher = projection.matcher(false)?;

@@ -60,7 +60,8 @@ pub fn fetch_with(
     fetch: FetchOptions<'_>,
     options: &Options,
 ) -> Result<FetchOutcome, Error> {
-    fetch_with_heads(repo, remote, fetch, options, None).map(|(outcome, _)| outcome)
+    fetch_with_heads(&repo.0, remote, fetch, options, FetchDestination::Tracking)
+        .map(|(outcome, _)| outcome)
 }
 
 pub fn prune(
@@ -78,7 +79,7 @@ pub fn prune(
         ));
     }
     let mut edits = BTreeMap::new();
-    plan_prune(&local_refs(&repo.0)?, &announced, &specs, &mut edits);
+    plan_prune(&local_refs(&repo.0)?, &announced, &specs, &mut edits, false);
     let edits: Vec<_> = edits.into_values().collect();
     repo.0
         .publish_transport_refs(&edits, false, || options.cancellation.check())?;
@@ -94,14 +95,67 @@ pub fn remote_names(repo: &super::TransportRepository) -> Vec<Vec<u8>> {
         .collect()
 }
 
+enum FetchDestination<'a> {
+    Tracking,
+    Integrate(&'a [u8]),
+    Prefetch,
+}
+
+pub(crate) fn prefetch(repo: &Repository, options: &Options) -> Result<(), Error> {
+    let remotes = super::configuration(repo)
+        .filter(|entry| entry.section.as_ref() == b"remote" && entry.name == b"url")
+        .filter_map(|entry| entry.subsection.as_deref())
+        .collect::<BTreeSet<_>>();
+    for name in remotes {
+        let skip = super::configuration(repo)
+            .filter(|entry| {
+                entry.section.as_ref() == b"remote"
+                    && entry.subsection.as_deref() == Some(name)
+                    && matches!(
+                        entry.name.as_slice(),
+                        b"skipfetchall" | b"skipdefaultupdate"
+                    )
+            })
+            .last()
+            .map(crate::store::config::boolean)
+            .transpose()?;
+        if skip == Some(true) {
+            continue;
+        }
+        fetch_with_heads(
+            repo,
+            name,
+            FetchOptions {
+                prune: true,
+                ..FetchOptions::default()
+            },
+            options,
+            FetchDestination::Prefetch,
+        )?;
+    }
+    Ok(())
+}
+
+fn prefetch_ref(name: &[u8]) -> Vec<u8> {
+    [
+        b"refs/prefetch/".as_slice(),
+        name.strip_prefix(b"refs/").unwrap_or(name),
+    ]
+    .concat()
+}
+
 fn fetch_with_heads(
-    repo: &super::TransportRepository,
+    repo: &Repository,
     remote: &[u8],
     fetch: FetchOptions<'_>,
     options: &Options,
-    branch: Option<&[u8]>,
+    destination: FetchDestination<'_>,
 ) -> Result<(FetchOutcome, Option<ObjectId>), Error> {
-    let repo = &repo.0;
+    let branch = match destination {
+        FetchDestination::Integrate(branch) => Some(branch),
+        FetchDestination::Tracking | FetchDestination::Prefetch => None,
+    };
+    let prefetch = matches!(destination, FetchDestination::Prefetch);
     let (url, remote_name) = approve(Some(repo), remote, false, options)?;
     let filter = match (fetch.filter, remote_name.as_deref()) {
         (Some(filter), Some(_)) => Some(Filter::parse(filter)?),
@@ -145,7 +199,8 @@ fn fetch_with_heads(
     let mut integration_target = None;
     for reference in &announced.refs {
         let Some(new) = reference.id else { continue };
-        let mut fetch_ref = specs.is_empty() && reference.name.starts_with(b"refs/heads/");
+        let mut fetch_ref =
+            !prefetch && specs.is_empty() && reference.name.starts_with(b"refs/heads/");
         if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
             if Some(short) == branch {
                 integration_target = Some(new);
@@ -153,6 +208,7 @@ fn fetch_with_heads(
             }
             for spec in &specs {
                 if let Some(name) = spec.destination(&reference.name) {
+                    let name = if prefetch { prefetch_ref(&name) } else { name };
                     let old = local.get(&name).copied();
                     if old != Some(new) {
                         fetch_ref = true;
@@ -168,7 +224,7 @@ fn fetch_with_heads(
                     fetch_ref |= depth != Depth::Keep;
                 }
             }
-        } else if reference.name.starts_with(b"refs/tags/") {
+        } else if !prefetch && reference.name.starts_with(b"refs/tags/") {
             if fetch.tags {
                 fetch_ref = true;
                 if !local.contains_key(&reference.name) {
@@ -186,13 +242,13 @@ fn fetch_with_heads(
         return Err(Error::Protocol("remote branch not advertised"));
     }
     if fetch.prune && remote_name.is_some() {
-        plan_prune(&local, &announced, &specs, &mut updates);
+        plan_prune(&local, &announced, &specs, &mut updates, prefetch);
     }
     let bundle_enabled = match options.bundle_uri {
         Some(enabled) => enabled,
         None => repo.config_bool("transfer.bundleuri")?.unwrap_or(false),
     };
-    let bundles = bundle_uri::plan(&mut peer, None, bundle_enabled, filter)?;
+    let bundles = bundle_uri::plan(&mut peer, None, !prefetch && bundle_enabled, filter)?;
     if !bundles.is_empty()
         && (depth != Depth::Keep || !shallow::read(repo, repo.inner.shared())?.is_empty())
     {
@@ -315,6 +371,7 @@ fn plan_prune(
     announced: &RemoteRefs,
     specs: &[TrackingSpec<'_>],
     edits: &mut BTreeMap<Vec<u8>, RefEdit>,
+    prefetch: bool,
 ) {
     let present: BTreeSet<_> = announced
         .refs
@@ -325,9 +382,16 @@ fn plan_prune(
                 .iter()
                 .filter_map(|spec| spec.destination(&reference.name))
         })
+        .map(|name| if prefetch { prefetch_ref(&name) } else { name })
         .collect();
     for (name, &id) in local {
-        if specs.iter().any(|spec| spec.tracks(name))
+        let target = if prefetch {
+            name.strip_prefix(b"refs/prefetch/")
+                .map(|suffix| [b"refs/".as_slice(), suffix].concat())
+        } else {
+            Some(name.clone())
+        };
+        if target.is_some_and(|target| specs.iter().any(|spec| spec.tracks(&target)))
             && !name.ends_with(b"/HEAD")
             && !present.contains(name)
         {
@@ -397,8 +461,13 @@ pub fn pull_with_hooks(
     let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
     let name = [b"refs/heads/".as_slice(), short].concat();
     rgit_kernel::refname::validate_refname(&name).map_err(crate::Error::from)?;
-    let (_, target) =
-        fetch_with_heads(repo, remote, FetchOptions::default(), options, Some(short))?;
+    let (_, target) = fetch_with_heads(
+        &repo.0,
+        remote,
+        FetchOptions::default(),
+        options,
+        FetchDestination::Integrate(short),
+    )?;
     let target = target
         .ok_or(Error::Protocol("remote branch not advertised"))?
         .to_string();

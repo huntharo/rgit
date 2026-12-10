@@ -160,6 +160,7 @@ pub mod describe;
 pub mod filter;
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
 mod conversion;
+pub mod dates;
 mod diff;
 mod diff_no_index;
 pub mod diff_options;

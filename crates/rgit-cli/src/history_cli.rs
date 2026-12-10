@@ -16,7 +16,7 @@ use rgit_core::{
     store::{self, HashKind},
 };
 
-use crate::{Command, Result, os_bytes, parse_date, query_cli};
+use crate::{Command, Result, os_bytes, query_cli};
 
 #[derive(Subcommand)]
 pub enum HistoryCommand {
@@ -85,65 +85,8 @@ impl FilterArgs {
 }
 
 pub(crate) fn history_date(value: &str) -> Result<i64> {
-    let value = value.trim();
-    if let Ok(seconds) = value.strip_prefix('@').unwrap_or(value).parse() {
-        return Ok(seconds);
-    }
-    iso_seconds(value).ok_or_else(|| format!("invalid history date '{value}'").into())
-}
-
-fn iso_seconds(value: &str) -> Option<i64> {
-    if value
-        .as_bytes()
-        .get(0..10)
-        .is_some_and(|part| part[4] == b'-' && part[7] == b'-')
-    {
-        let (year, month, day) = (
-            value.get(..4)?.parse::<u32>().ok()?,
-            value.get(5..7)?.parse::<usize>().ok()?,
-            value.get(8..10)?.parse::<u32>().ok()?,
-        );
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let days = [
-            31,
-            28 + u32::from(leap),
-            31,
-            30,
-            31,
-            30,
-            31,
-            31,
-            30,
-            31,
-            30,
-            31,
-        ];
-        if day == 0 || day > *days.get(month.checked_sub(1)?)? {
-            return None;
-        }
-        if value.len() == 10 {
-            return parse_date(&format!("{value}T00:00:00Z")).map(|(seconds, _)| seconds);
-        }
-        let (clock, mut zone) = if value.as_bytes().get(16) == Some(&b':') {
-            (value.get(..19)?, value.get(19..)?)
-        } else {
-            (value.get(..16)?, value.get(16..)?)
-        };
-        if let Some(fraction) = zone.strip_prefix('.') {
-            let end = fraction.bytes().take_while(u8::is_ascii_digit).count();
-            if end == 0 {
-                return None;
-            }
-            zone = &fraction[end..];
-        }
-        let zone = if zone.is_empty() { "Z" } else { zone };
-        let suffix = if clock.len() == 16 { ":00" } else { "" };
-        parse_date(&format!("{clock}{suffix}{zone}")).map(|(seconds, _)| seconds)
-    } else if value.starts_with('@') {
-        parse_date(value).map(|(seconds, _)| seconds)
-    } else {
-        None
-    }
+    rgit_core::dates::history_date(value)
+        .ok_or_else(|| format!("invalid history date '{value}'").into())
 }
 
 #[derive(Args)]

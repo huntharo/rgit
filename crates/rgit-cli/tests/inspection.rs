@@ -455,7 +455,7 @@ fn unsafe_index_paths_and_inconsistent_entries_are_refused() -> Result {
 }
 
 #[test]
-fn split_and_sparse_indexes_fail_explicitly() -> Result {
+fn split_indexes_fail_explicitly_and_sparse_indexes_expand() -> Result {
     let root = fixture("sha1")?;
     git(root.path(), &["update-index", "--split-index"])?;
     refused(root.path(), &["ls-files"], Some("split index"))?;
@@ -489,7 +489,12 @@ fn split_and_sparse_indexes_fail_explicitly() -> Result {
             "included",
         ],
     )?;
-    refused(sparse.path(), &["ls-files"], Some("sparse index"))?;
+    for args in [&["ls-files"][..], &["ls-files", "--sparse", "--stage"]] {
+        assert_eq!(
+            git(sparse.path(), args)?.stdout,
+            rgit(sparse.path(), args)?.stdout
+        );
+    }
     Ok(())
 }
 
