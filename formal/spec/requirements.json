@@ -895,10 +895,10 @@
       "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::patch_round_trip_matches_c_git_tree_and_mail_metadata"
     },
     "REQ-FS-381": {
-      "statement": "Tracked and committed search agree with C Git across both hash and reference formats for common basic expressions.",
+      "statement": "Grep selects committed, indexed, tracked or untracked regular files with the same tested line and file results as C Git across both hash and reference formats.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::grep_matches_c_git_and_skips_binary_content"
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::grep_sources_and_output_match_c_git_across_storage_formats"
     },
     "REQ-DAG-370": {
       "statement": "A bisect score is at least as high as the score of every eligible candidate in the range.",
@@ -2061,6 +2061,72 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/server_services.rs::credential_store_duplicates_and_invalid_lines_match_c_git"
+    },
+    "REQ-OBJ-478": {
+      "statement": "A bundle v3 capability key and value are separated by an equals byte.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/bundle.rs::capability_delimiter",
+      "lean_theorem": "RgitSpec.Bundle.delimiter_not_in_key",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace equals with colon."
+    },
+    "REQ-OBJ-479": {
+      "statement": "Bundle v3 capability keys admit exactly lowercase ASCII letters and hyphen.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/bundle.rs::capability_key_byte",
+      "lean_theorem": "RgitSpec.Bundle.key_bytes_are_visible",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore."
+    },
+    "REQ-OBJ-480": {
+      "statement": "Bundle v3 capability values admit exactly visible ASCII bytes.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/bundle.rs::capability_value_byte",
+      "lean_theorem": "RgitSpec.Bundle.value_bytes_exclude_line_terminators",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit ASCII space."
+    },
+    "REQ-WRITE-482": {
+      "statement": "Interactive rebase obeys update-ref todo steps, keeping stacked refs at their prior values until completion and skipping branches checked out in another worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::interactive_update_refs_matches_git_across_storage_formats"
+    },
+    "REQ-WRITE-483": {
+      "statement": "Sparse stash retains the index and worktree projection and independently readable stash trees, including staged and untracked content.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_directory_stash_matches_git_snapshots_and_index"
+    },
+    "REQ-WRITE-484": {
+      "statement": "Sparse stash retains the saved snapshot across interrupted save and application and preserves sparse-directory entries on retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_stash_recovery_preserves_saved_state_and_skip_bits"
+    },
+    "REQ-APFS-482": {
+      "statement": "Sparse stash captures edits through live and finally unmapped APFS mappings while preserving sparse index rows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::native_apfs_sparse_stash_captures_live_and_final_unmap"
+    },
+    "REQ-OBJ-481": {
+      "statement": "Filtered bundle v3 payloads exchange with C Git and install with matching object sets and promisor markers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_zip_bundle.rs::filtered_v3_bundles_exchange_with_git_across_storage_formats"
+    },
+    "REQ-REFTABLE-482": {
+      "statement": "Maintenance retains objects from linked-worktree HEADs, index entries and per-worktree reftable refs across prune interruptions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::gc_preserves_independent_reachability_roots_at_prune_cuts"
+    },
+    "REQ-OBJ-483": {
+      "statement": "Revision quoting works without a repository, and superproject discovery requires a gitlink from the enclosing worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::rev_parse_quotes_without_discovery_and_detects_the_immediate_superproject"
     }
   }
 }

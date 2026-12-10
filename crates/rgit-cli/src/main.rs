@@ -374,8 +374,18 @@ struct RebaseArgs {
         conflicts_with = "rebase_recovery"
     )]
     no_keep_empty: bool,
-    #[arg(long, conflicts_with = "rebase_recovery")]
+    #[arg(
+        long,
+        overrides_with = "no_update_refs",
+        conflicts_with = "rebase_recovery"
+    )]
     update_refs: bool,
+    #[arg(
+        long,
+        overrides_with = "update_refs",
+        conflicts_with = "rebase_recovery"
+    )]
+    no_update_refs: bool,
     #[arg(required_unless_present_any = ["root", "resume", "skip", "abort", "edit_todo", "interactive"], conflicts_with = "rebase_recovery", value_name = "UPSTREAM")]
     upstream_or_branch: Option<OsString>,
     #[arg(conflicts_with_all = ["root", "rebase_recovery"])]
@@ -572,8 +582,10 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         }
         if global_value {
             global_value = false;
-        } else if arg == "-C" && !matches!(command.as_deref(), Some("diff" | "show" | "log"))
+        } else if arg == "-C"
+            && !matches!(command.as_deref(), Some("diff" | "show" | "log" | "grep"))
             || command.is_none() && arg == "-c"
+            || command.as_deref() == Some("grep") && (arg == "-e" || arg == "--regexp")
         {
             global_value = true;
         } else if arg == "--" {
@@ -595,6 +607,26 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             match command {
                 None if !text.starts_with('-') => command = Some(text.to_owned()),
+                Some(ref name) if name == "grep" => {
+                    // Clap inherits the global -C directory option. Git uses
+                    // the same spelling for context after the grep command.
+                    if let Some((flags, count)) = text
+                        .strip_prefix('-')
+                        .and_then(|short| short.split_once('C'))
+                        && flags.bytes().all(|flag| b"nliLcvFEw".contains(&flag))
+                    {
+                        if !flags.is_empty() {
+                            args.push(format!("-{flags}").into());
+                        }
+                        if count.is_empty() {
+                            global_value = true;
+                            arg = "--context".into();
+                        } else {
+                            arg = format!("--context={}", count.strip_prefix('=').unwrap_or(count))
+                                .into();
+                        }
+                    }
+                }
                 Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree") => {
                     if name == "diff"
                         && let Some(value) = text
@@ -1111,7 +1143,7 @@ fn run_in_directory(
         Command::Workflow(WorkflowCommand::Rebase(args)) => {
             let request = integration_request(&repo, &[])?;
             let action = args.recovery.action();
-            let settings = if args.interactive
+            let settings = if action.is_none()
                 || args.edit_todo
                 || matches!(action, Some(HistoryAction::Continue | HistoryAction::Skip))
             {
@@ -1165,6 +1197,14 @@ fn run_in_directory(
                         arg(&args.branch)?,
                     )
                 };
+                let update_refs = if args.update_refs || args.no_update_refs {
+                    args.update_refs
+                } else {
+                    external_git::setting(&settings, b"rebase", None, b"updaterefs")
+                        .map(|setting| setting.entry.boolean())
+                        .transpose()?
+                        .unwrap_or(false)
+                };
                 repo.rebase_with_runner(
                     RebaseOptions {
                         upstream,
@@ -1173,7 +1213,7 @@ fn run_in_directory(
                         root: args.root,
                         autosquash: args.autosquash,
                         keep_empty: !args.no_keep_empty,
-                        update_refs: args.update_refs,
+                        update_refs,
                     },
                     &request,
                     hooks,
@@ -2551,6 +2591,24 @@ mod tests {
                 &["rgit", "merge", "first", "second"],
                 &["rgit", "--no-pager", "log", "--color=always"],
                 &["rgit", "rebase", "-i", "--autosquash", "base"],
+                &["rgit", "grep", "-Ewn", "--context=1", "alpha|beta", "HEAD"],
+                &[
+                    "rgit",
+                    "bundle",
+                    "create",
+                    "--version=3",
+                    "backup.bundle",
+                    "--all",
+                    "--filter=blob:none",
+                ],
+                &[
+                    "rgit",
+                    "rev-parse",
+                    "--git-path",
+                    "index",
+                    "--symbolic-full-name",
+                    "HEAD",
+                ],
                 &["rgit", "restore", "-p", "--source=HEAD", "--", "path"],
                 &["rgit", "merge", "--verify-signatures", "first", "second"],
                 &["rgit", "commit-graph", "verify"],

@@ -154,7 +154,7 @@ pub(super) fn gc(
     )?;
     failpoint("maintenance.gc-after-repack")?;
     guard.confirm_ownership()?;
-    repo.expire_reflogs(&[], &reflogs)?;
+    repo.expire_maintenance_reflogs(&reflogs)?;
     if pack {
         pack_refs(storage)?;
     }

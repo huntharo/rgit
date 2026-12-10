@@ -1,0 +1,389 @@
+//! Bounded Thompson NFA for byte-oriented extended regular expressions.
+
+use std::collections::BinaryHeap;
+
+use super::{Atom, Error, charge, parse_class, word_end, word_start};
+
+const MAX_PATTERN: usize = 4096;
+const MAX_DEPTH: usize = 64;
+const MAX_STATES: usize = 8192;
+
+fn invalid() -> Error {
+    Error::UnsupportedCapability("invalid or unsupported extended grep expression")
+}
+
+enum Expr {
+    Atom(Atom),
+    Start,
+    End,
+    Sequence(Vec<Self>),
+    Alternatives(Vec<Self>),
+    Repeat(Box<Self>, usize, Option<usize>),
+}
+
+struct Parser<'a> {
+    input: &'a [u8],
+    fold: bool,
+}
+
+impl Parser<'_> {
+    fn normalize(&self, byte: u8) -> u8 {
+        if self.fold {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.input.first() == Some(&byte) {
+            self.input = &self.input[1..];
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expression(&mut self, depth: usize) -> Result<Expr, Error> {
+        if depth > MAX_DEPTH {
+            return Err(invalid());
+        }
+        let mut alternatives = vec![self.sequence(depth)?];
+        while self.eat(b'|') {
+            alternatives.push(self.sequence(depth)?);
+        }
+        Ok(Expr::Alternatives(alternatives))
+    }
+
+    fn sequence(&mut self, depth: usize) -> Result<Expr, Error> {
+        let mut sequence = Vec::new();
+        while let Some((&byte, rest)) = self.input.split_first() {
+            if matches!(byte, b')' | b'|') {
+                break;
+            }
+            self.input = rest;
+            let term = match byte {
+                b'(' => {
+                    let group = self.expression(depth + 1)?;
+                    if !self.eat(b')') {
+                        return Err(invalid());
+                    }
+                    group
+                }
+                b'.' => Expr::Atom(Atom::Any),
+                b'^' => Expr::Start,
+                b'$' => Expr::End,
+                b'[' => {
+                    let fold = self.fold;
+                    Expr::Atom(parse_class(&mut self.input, |byte| {
+                        if fold {
+                            byte.to_ascii_lowercase()
+                        } else {
+                            byte
+                        }
+                    })?)
+                }
+                b'\\' => {
+                    let (&escaped, rest) = self.input.split_first().ok_or_else(invalid)?;
+                    if escaped.is_ascii_digit() {
+                        return Err(invalid());
+                    }
+                    self.input = rest;
+                    Expr::Atom(Atom::Byte(self.normalize(escaped)))
+                }
+                b'*' | b'+' | b'?' | b'{' => return Err(invalid()),
+                _ => Expr::Atom(Atom::Byte(self.normalize(byte))),
+            };
+            sequence.push(self.quantified(term)?);
+        }
+        Ok(Expr::Sequence(sequence))
+    }
+
+    fn quantified(&mut self, term: Expr) -> Result<Expr, Error> {
+        let (min, max) = if self.eat(b'*') {
+            (0, None)
+        } else if self.eat(b'+') {
+            (1, None)
+        } else if self.eat(b'?') {
+            (0, Some(1))
+        } else if self.eat(b'{') {
+            let min = self.number()?.ok_or_else(invalid)?;
+            let max = if self.eat(b',') {
+                self.number()?
+            } else {
+                Some(min)
+            };
+            if !self.eat(b'}') || max.is_some_and(|max| max < min) {
+                return Err(invalid());
+            }
+            (min, max)
+        } else {
+            return Ok(term);
+        };
+        if matches!(term, Expr::Start | Expr::End) {
+            return Err(invalid());
+        }
+        Ok(Expr::Repeat(Box::new(term), min, max))
+    }
+
+    fn number(&mut self) -> Result<Option<usize>, Error> {
+        let mut n = None;
+        while let Some((&digit @ b'0'..=b'9', rest)) = self.input.split_first() {
+            let next = n.unwrap_or(0) * 10 + usize::from(digit - b'0');
+            if next > MAX_STATES {
+                return Err(invalid());
+            }
+            n = Some(next);
+            self.input = rest;
+        }
+        Ok(n)
+    }
+}
+
+enum State {
+    Accept,
+    Byte(Atom, usize),
+    Branch(usize, usize),
+    Start(usize),
+    End(usize),
+}
+
+#[derive(Clone, Copy)]
+enum Condition {
+    Always,
+    Start,
+    End,
+}
+
+pub(crate) struct Regex {
+    states: Vec<State>,
+    start: usize,
+    reverse: Vec<Vec<(usize, Condition)>>,
+}
+
+impl Regex {
+    pub(super) fn compile(raw: &[u8], fold: bool) -> Result<Self, Error> {
+        if raw.len() > MAX_PATTERN {
+            return Err(invalid());
+        }
+        let mut parser = Parser { input: raw, fold };
+        let expr = parser.expression(0)?;
+        if !parser.input.is_empty() {
+            return Err(invalid());
+        }
+        let mut states = vec![State::Accept];
+        let mut expansion_budget = MAX_STATES;
+        let start = emit(&expr, 0, &mut states, &mut expansion_budget)?;
+        Ok(Self::new(states, start))
+    }
+
+    pub(super) fn from_basic(
+        start: bool,
+        end: bool,
+        atoms: Vec<(Atom, bool)>,
+    ) -> Result<Self, Error> {
+        let mut states = vec![State::Accept];
+        let mut next = if end {
+            push(&mut states, State::End(0))?
+        } else {
+            0
+        };
+        for (atom, star) in atoms.into_iter().rev() {
+            if star {
+                let branch = states.len();
+                let take = branch + 1;
+                push(&mut states, State::Branch(take, next))?;
+                push(&mut states, State::Byte(atom, branch))?;
+                next = branch;
+            } else {
+                next = push(&mut states, State::Byte(atom, next))?;
+            }
+        }
+        if start {
+            next = push(&mut states, State::Start(next))?;
+        }
+        Ok(Self::new(states, next))
+    }
+
+    fn new(states: Vec<State>, start: usize) -> Self {
+        let mut reverse = vec![Vec::new(); states.len()];
+        for (index, state) in states.iter().enumerate() {
+            match *state {
+                State::Branch(left, right) => {
+                    reverse[left].push((index, Condition::Always));
+                    reverse[right].push((index, Condition::Always));
+                }
+                State::Start(next) => reverse[next].push((index, Condition::Start)),
+                State::End(next) => reverse[next].push((index, Condition::End)),
+                State::Accept | State::Byte(_, _) => {}
+            }
+        }
+        Self {
+            states,
+            start,
+            reverse,
+        }
+    }
+
+    pub(super) fn matches(
+        &self,
+        line: &[u8],
+        seen: &mut Vec<bool>,
+        budget: &mut usize,
+        word: bool,
+    ) -> Result<bool, Error> {
+        charge(budget, self.states.len().saturating_mul(line.len() + 1))?;
+        if word {
+            return self.longest_word_match(line, budget);
+        }
+        seen.resize(self.states.len(), false);
+        let mut pending = Vec::new();
+        let mut next = Vec::new();
+        for offset in 0..=line.len() {
+            seen.fill(false);
+            pending.push(self.start);
+            let byte = line.get(offset).copied();
+            if self.step(&mut pending, &mut next, seen, offset, byte) {
+                return Ok(true);
+            }
+            std::mem::swap(&mut pending, &mut next);
+        }
+        Ok(false)
+    }
+
+    fn step(
+        &self,
+        pending: &mut Vec<usize>,
+        next: &mut Vec<usize>,
+        seen: &mut [bool],
+        offset: usize,
+        byte: Option<u8>,
+    ) -> bool {
+        while let Some(index) = pending.pop() {
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
+            match &self.states[index] {
+                State::Accept => return true,
+                State::Branch(left, right) => {
+                    pending.push(*left);
+                    pending.push(*right);
+                }
+                State::Byte(atom, dest) if byte.is_some_and(|byte| atom.accepts(byte)) => {
+                    next.push(*dest)
+                }
+                State::Start(dest) if offset == 0 => pending.push(*dest),
+                State::End(dest) if byte.is_none() => pending.push(*dest),
+                State::Byte(_, _) | State::Start(_) | State::End(_) => {}
+            }
+        }
+        false
+    }
+
+    fn longest_word_match(&self, line: &[u8], budget: &mut usize) -> Result<bool, Error> {
+        // Git checks word boundaries against the longest match at a given
+        // start. Work backwards so overlapping matches share their suffixes.
+        let mut at = vec![None; self.states.len()];
+        let mut after = at.clone();
+        let mut pending = BinaryHeap::new();
+        for start in (0..=line.len()).rev() {
+            at.fill(None);
+            pending.push((start, 0));
+            if let Some(&byte) = line.get(start) {
+                for (slot, state) in self.states.iter().enumerate() {
+                    if let State::Byte(atom, dest) = state
+                        && let Some(end) = after[*dest]
+                        && atom.accepts(byte)
+                    {
+                        pending.push((end, slot));
+                    }
+                }
+            }
+            while let Some((end, slot)) = pending.pop() {
+                charge(budget, 1)?;
+                if at[slot].is_some() {
+                    continue;
+                }
+                // Larger endpoints are visited first, including through
+                // zero-width cycles. Each state is finalized once per byte.
+                at[slot] = Some(end);
+                for &(from, condition) in &self.reverse[slot] {
+                    let enabled = match condition {
+                        Condition::Always => true,
+                        Condition::Start => start == 0,
+                        Condition::End => start == line.len(),
+                    };
+                    if enabled && at[from].is_none() {
+                        pending.push((end, from));
+                    }
+                }
+            }
+            if word_start(line, start)
+                && at[self.start].is_some_and(|end| end > start && word_end(line, end))
+            {
+                return Ok(true);
+            }
+            std::mem::swap(&mut at, &mut after);
+        }
+        Ok(false)
+    }
+}
+
+fn push(states: &mut Vec<State>, state: State) -> Result<usize, Error> {
+    if states.len() == MAX_STATES {
+        return Err(invalid());
+    }
+    let index = states.len();
+    states.push(state);
+    Ok(index)
+}
+
+fn emit(
+    expression: &Expr,
+    mut end: usize,
+    states: &mut Vec<State>,
+    budget: &mut usize,
+) -> Result<usize, Error> {
+    // Empty and nested repetitions must consume expansion budget too.
+    *budget = budget.checked_sub(1).ok_or_else(invalid)?;
+    match expression {
+        Expr::Atom(atom) => push(states, State::Byte(atom.clone(), end)),
+        Expr::Start => push(states, State::Start(end)),
+        Expr::End => push(states, State::End(end)),
+        Expr::Alternatives(parts) => {
+            let mut branch = end;
+            for (index, part) in parts.iter().enumerate() {
+                let start = emit(part, end, states, budget)?;
+                branch = if index == 0 {
+                    start
+                } else {
+                    push(states, State::Branch(branch, start))?
+                };
+            }
+            Ok(branch)
+        }
+        Expr::Sequence(parts) => {
+            for part in parts.iter().rev() {
+                end = emit(part, end, states, budget)?;
+            }
+            Ok(end)
+        }
+        Expr::Repeat(term, min, max) => {
+            if let Some(max) = max {
+                for _ in *min..*max {
+                    let maybe = emit(term, end, states, budget)?;
+                    end = push(states, State::Branch(maybe, end))?;
+                }
+            } else {
+                let branch = push(states, State::Branch(end, end))?;
+                let loop_start = emit(term, branch, states, budget)?;
+                states[branch] = State::Branch(loop_start, end);
+                end = branch;
+            }
+            for _ in 0..*min {
+                end = emit(term, end, states, budget)?;
+            }
+            Ok(end)
+        }
+    }
+}

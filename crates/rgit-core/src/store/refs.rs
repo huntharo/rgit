@@ -212,6 +212,12 @@ impl Repository {
         name: &[u8],
         strict: bool,
     ) -> Result<Option<Vec<u8>>, Error> {
+        self.reference_full_name(name)?
+            .map(|full| self.shorten_reference_with_mode(&full, strict))
+            .transpose()
+    }
+
+    pub(crate) fn reference_full_name(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         let view = RefView::open(self)?;
         let expanded = self.revision_alias(name, &view)?;
         let name = expanded.as_deref().unwrap_or(name);
@@ -220,12 +226,7 @@ impl Repository {
             if validate_name(&full).is_err() || view.value(&full)?.is_none() {
                 continue;
             }
-            let target = self.symbolic_reference(&full, true)?;
-            if full == b"HEAD" && target.is_none() {
-                return Ok(Some(full));
-            }
-            let full = target.unwrap_or(full);
-            return Ok(Some(self.shorten_reference_with_mode(&full, strict)?));
+            return Ok(Some(self.symbolic_reference(&full, true)?.unwrap_or(full)));
         }
         Ok(None)
     }

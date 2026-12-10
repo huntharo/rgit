@@ -141,6 +141,19 @@ impl Repository {
         refs: &[&BStr],
         options: &ExpireOptions,
     ) -> Result<Vec<ExpireDecision>, Error> {
+        self.expire_reflogs_in(refs, options, false)
+    }
+
+    pub(crate) fn expire_maintenance_reflogs(&self, options: &ExpireOptions) -> Result<(), Error> {
+        self.expire_reflogs_in(&[], options, true).map(|_| ())
+    }
+
+    fn expire_reflogs_in(
+        &self,
+        refs: &[&BStr],
+        options: &ExpireOptions,
+        allow_shared_reftable_only: bool,
+    ) -> Result<Vec<ExpireDecision>, Error> {
         if refs.is_empty() && !options.all {
             return Ok(Vec::new());
         }
@@ -163,7 +176,8 @@ impl Repository {
         };
         if let Some(stack) = self.inner.transport_reftable()? {
             if self.git_dir() != self.common_dir()
-                || options.all
+                || !allow_shared_reftable_only
+                    && options.all
                     && common
                         .lstat(b"worktrees")?
                         .is_some_and(|meta| meta.kind == Kind::Dir)

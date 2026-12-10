@@ -423,60 +423,68 @@ fn pack_publication_retries_preserve_foreign_locks_and_exact_object_contents() -
 fn interrupted_rebase_ref_publication_resumes_with_cas() -> Result {
     for hash in HASHES {
         for backend in BACKENDS {
-            let temp = tempfile::tempdir()?;
-            let root = dunce::canonicalize(temp.path())?;
-            if !init(&root, hash, backend)? {
-                continue;
-            }
-            commit(&root, "base", b"base\n", "base")?;
-            git(&root, &["switch", "-c", "topic"])?;
-            commit(&root, "topic", b"new\n", "topic")?;
-            git(&root, &["branch", "stacked"])?;
-            commit(&root, "tip", b"tip\n", "tip")?;
-            git(&root, &["switch", "main"])?;
-            commit(&root, "main", b"new base\n", "main")?;
-            let prior = rev(&root, "stacked")?;
-            let main = rev(&root, "main")?;
-            let interrupted = native(&root)
-                .env(
-                    "RGIT_FAILPOINT",
-                    "integration.rebase-before-update-refs:error",
-                )
-                .args(["rebase", "--update-refs", "main", "topic"])
-                .output()?;
-            assert_eq!(interrupted.status.code(), Some(128), "{interrupted:?}");
-            assert_eq!(rev(&root, "stacked")?, prior);
-            git(&root, &["branch", "-f", "stacked", "main"])?;
-            let refused = native(&root).args(["rebase", "--continue"]).output()?;
-            assert_eq!(refused.status.code(), Some(128), "{refused:?}");
-            assert_eq!(rev(&root, "stacked")?, main);
-            git(
-                &root,
-                &[
-                    "branch",
-                    "-f",
-                    "stacked",
-                    std::str::from_utf8(&prior)?.trim(),
-                ],
-            )?;
+            for interactive in [false, true] {
+                let temp = tempfile::tempdir()?;
+                let root = dunce::canonicalize(temp.path())?;
+                if !init(&root, hash, backend)? {
+                    continue;
+                }
+                commit(&root, "base", b"base\n", "base")?;
+                git(&root, &["switch", "-c", "topic"])?;
+                commit(&root, "topic", b"new\n", "topic")?;
+                git(&root, &["branch", "stacked"])?;
+                commit(&root, "tip", b"tip\n", "tip")?;
+                git(&root, &["switch", "main"])?;
+                commit(&root, "main", b"new base\n", "main")?;
+                let prior = rev(&root, "stacked")?;
+                let main = rev(&root, "main")?;
+                let mut rebase = vec!["rebase"];
+                if interactive {
+                    rebase.push("-i");
+                }
+                rebase.extend(["--update-refs", "main", "topic"]);
+                let interrupted = native(&root)
+                    .env("GIT_SEQUENCE_EDITOR", ":")
+                    .env(
+                        "RGIT_FAILPOINT",
+                        "integration.rebase-before-update-refs:error",
+                    )
+                    .args(rebase)
+                    .output()?;
+                assert_eq!(interrupted.status.code(), Some(128), "{interrupted:?}");
+                assert_eq!(rev(&root, "stacked")?, prior);
+                git(&root, &["branch", "-f", "stacked", "main"])?;
+                let refused = native(&root).args(["rebase", "--continue"]).output()?;
+                assert_eq!(refused.status.code(), Some(128), "{refused:?}");
+                assert_eq!(rev(&root, "stacked")?, main);
+                git(
+                    &root,
+                    &[
+                        "branch",
+                        "-f",
+                        "stacked",
+                        std::str::from_utf8(&prior)?.trim(),
+                    ],
+                )?;
 
-            let crashed = native(&root)
-                .env("RGIT_FAILPOINT", "integration.rebase-after-update-refs")
-                .args(["rebase", "--continue"])
-                .output()?;
-            assert!(!crashed.status.success());
-            assert_ne!(rev(&root, "stacked")?, prior);
-            // The child has exited. Only its operation guard remains owned by
-            // the interrupted process after the committed ref batch.
-            fs::remove_file(root.join(".git/worktrees.rgit.lock"))?;
-            ok(&mut native(&root), &["rebase", "--continue"])?;
-            assert_eq!(rev(&root, "stacked")?, rev(&root, "HEAD^")?);
-            assert_eq!(
-                git(&root, &["symbolic-ref", "HEAD"])?.stdout,
-                b"refs/heads/topic\n"
-            );
-            assert!(!root.join(".git/rgit-integration").exists());
-            git(&root, &["fsck", "--strict"])?;
+                let crashed = native(&root)
+                    .env("RGIT_FAILPOINT", "integration.rebase-after-update-refs")
+                    .args(["rebase", "--continue"])
+                    .output()?;
+                assert!(!crashed.status.success());
+                assert_ne!(rev(&root, "stacked")?, prior);
+                // The child has exited. Only its operation guard remains owned by
+                // the interrupted process after the committed ref batch.
+                fs::remove_file(root.join(".git/worktrees.rgit.lock"))?;
+                ok(&mut native(&root), &["rebase", "--continue"])?;
+                assert_eq!(rev(&root, "stacked")?, rev(&root, "HEAD^")?);
+                assert_eq!(
+                    git(&root, &["symbolic-ref", "HEAD"])?.stdout,
+                    b"refs/heads/topic\n"
+                );
+                assert!(!root.join(".git/rgit-integration").exists());
+                git(&root, &["fsck", "--strict"])?;
+            }
         }
     }
     Ok(())

@@ -28,6 +28,12 @@ def main():
     if args.dry_run:
         check_structure(here, request)
     mutations = [
+        ("src/bundle.rs", "byte == b'='", "byte == b':'",
+         dag_receipt.with_name("bundle-delimiter-mutant.json")),
+        ("src/bundle.rs", "(byte == b'-')", "(byte == b'_')",
+         dag_receipt.with_name("bundle-key-mutant.json")),
+        ("src/bundle.rs", "(byte > 32)", "(byte >= 32)",
+         dag_receipt.with_name("bundle-value-mutant.json")),
         ("src/commit_graph.rs", "first & 128 != 0", "first & 64 != 0",
          dag_receipt.with_name("commit-graph-mutant.json")),
         ("src/pack.rs", "(byte >> 4) & 7", "(byte >> 4) & 3",

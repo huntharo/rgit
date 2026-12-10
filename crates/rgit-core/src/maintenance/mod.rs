@@ -22,7 +22,7 @@ use crate::{
     Error, GraphLimits, ObjectId, Repository,
     fsx::{Anchor, Kind, Meta},
     inspection::store_corrupt,
-    reftable::{Record, Stack},
+    reftable::{Record, RefValue, Stack},
     status::join,
     store::{
         bitmap::ObjectLinks,
@@ -173,14 +173,7 @@ impl<'a> Storage<'a> {
         let stack = self.stack()?;
         let reftable = stack.is_some();
         if let Some(stack) = stack {
-            if let Some(table) = stack.snapshot().map_err(boxed)? {
-                for entry in table.logs {
-                    if let Record::Log(Some(log)) = entry.record {
-                        push_root(roots, Oid::from_bytes(self.hash, &log.old)?, None)?;
-                        push_root(roots, Oid::from_bytes(self.hash, &log.new)?, None)?;
-                    }
-                }
-            }
+            self.table_roots(&stack, roots, false)?;
         } else {
             self.file_logs(&self.common, roots)?;
             if self.common.id()? != self.git.id()? {
@@ -202,15 +195,65 @@ impl<'a> Storage<'a> {
                 }
                 let git = self.common.sub(&join(b"worktrees", &name))?;
                 if reftable {
-                    return Err(Error::UnsupportedCapability(
-                        "maintenance roots in linked reftable worktrees",
-                    ));
-                }
-                if let Some(head) = self.repo.inspection_ref(&git, &self.common, b"HEAD")? {
-                    push_root(roots, head.oid(), Some(ObjectKind::Commit))?;
+                    let hash = match self.hash {
+                        HashKind::Sha1 => crate::reftable::Hash::Sha1,
+                        HashKind::Sha256 => crate::reftable::Hash::Sha256,
+                    };
+                    // A symbolic HEAD's shared branch is already in refs().
+                    // A detached HEAD or worktree-local ref lives in this stack.
+                    let table = Stack::open_at(&git, hash).map_err(boxed)?;
+                    self.table_roots(&table, roots, true)?;
+                } else {
+                    if let Some(head) = self.repo.inspection_ref(&git, &self.common, b"HEAD")? {
+                        push_root(roots, head.oid(), Some(ObjectKind::Commit))?;
+                    }
+                    self.file_logs(&git, roots)?;
                 }
                 self.index_roots(&git, roots)?;
-                self.file_logs(&git, roots)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn table_roots(&self, stack: &Stack, roots: &mut Roots, linked: bool) -> Result<(), Error> {
+        let table = stack.snapshot().map_err(boxed)?;
+        if linked
+            && !table.as_ref().is_some_and(|table| {
+                table.refs.iter().any(|entry| {
+                    entry.key == b"HEAD"
+                        && matches!(
+                            entry.record,
+                            Record::Ref {
+                                value: RefValue::Direct(_) | RefValue::Symbolic(_),
+                                ..
+                            }
+                        )
+                })
+            })
+        {
+            return Err(store_corrupt("linked worktree reftable is missing HEAD"));
+        }
+        if let Some(table) = table {
+            for entry in table
+                .refs
+                .into_iter()
+                .filter(|entry| linked && (entry.key == b"HEAD" || entry.key.starts_with(b"refs/")))
+            {
+                if let Record::Ref {
+                    value: RefValue::Direct(id) | RefValue::Peeled(id, _),
+                    ..
+                } = entry.record
+                {
+                    let expected = (entry.key == b"HEAD" || entry.key.starts_with(b"refs/heads/"))
+                        .then_some(ObjectKind::Commit);
+                    push_root(roots, Oid::from_bytes(self.hash, &id)?, expected)?;
+                }
+            }
+            for entry in table.logs {
+                if let Record::Log(Some(log)) = entry.record {
+                    push_root(roots, Oid::from_bytes(self.hash, &log.old)?, None)?;
+                    push_root(roots, Oid::from_bytes(self.hash, &log.new)?, None)?;
+                }
             }
         }
         Ok(())

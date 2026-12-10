@@ -243,7 +243,7 @@ fn scripting_and_notes_match_c_git_across_backends() -> Result {
 }
 
 #[test]
-fn grep_matches_c_git_and_skips_binary_content() -> Result {
+fn grep_sources_and_output_match_c_git_across_storage_formats() -> Result {
     for hash in FORMATS {
         for backend in ["files", "reftable"] {
             let temp = tempfile::tempdir()?;
@@ -257,7 +257,17 @@ fn grep_matches_c_git_and_skips_binary_content() -> Result {
                 b"alpha\nBETA\nabbbc\nabbbcZ\ninfix\nax",
             )?;
             fs::write(root.join("other"), b"other\nalpha\nbxx\n")?;
+            fs::write(root.join("empty"), b"")?;
+            fs::write(root.join(".gitignore"), b"ignored\n")?;
+            fs::write(root.join("overlap"), b"x---\nab-BbA0b\na--b\n")?;
             commit(root, "base")?;
+            git(root, &["tag", "base"])?;
+            fs::write(root.join("untracked"), b"alpha\n")?;
+            fs::write(root.join("ignored"), b"alpha\n")?;
+            fs::write(
+                root.join("other"),
+                b"before\nalpha\nafter\ngap\nword alpha\n",
+            )?;
             for args in [
                 &["grep", "-in", "^b[a-z]*$"][..],
                 &[
@@ -267,12 +277,41 @@ fn grep_matches_c_git_and_skips_binary_content() -> Result {
                 &["grep", "-n", "ab*[c]$"],
                 &["grep", "-n", "ab*c*Z$"],
                 &["grep", "-F", "unmatched"],
+                &[
+                    "grep",
+                    "-nEw",
+                    "(ab{2,4}c|alpha|b[a-z]+)",
+                    "HEAD",
+                    "base",
+                    "--",
+                    "dir/*",
+                ],
+                &["grep", "-nEi", "^(ALPHA|be(t|s)+a)$"],
+                &["grep", "-nEw", "z*"],
+                &["grep", "-nEw", "[a-b]+.", "--", "overlap"],
+                &["grep", "-nw", "[a-b]*.", "--", "overlap"],
+                &["grep", "-nFw", "-e", "--", "--", "overlap"],
+                &["grep", "-v", "-e", "alpha", "-e", "ab*c"],
+                &["grep", "-L", "alpha"],
+                &["grep", "-n", "--heading", "--break", "-A1", "-B1", "alpha"],
+                &["grep", "-n", "-C1", "alpha", "HEAD", "base", "--", "*"],
+                &["grep", "--cached", "alpha"],
+                &["grep", "--untracked", "alpha"],
+                &["grep", "--no-index", "alpha"],
+                &["grep", "-F", "alpha", "dir/*"],
             ] {
                 same(root, args)?;
             }
+            same(&root.join("dir"), &["grep", "-n", "alpha", "HEAD"])?;
             fs::write(root.join("dir/leaf"), b"alpha\n\0binary")?;
-            assert!(rg(root, &["grep", "-F", "alpha", "--", "dir"], b"", 1)?.is_empty());
+            for flag in ["-F", "-c", "-l", "-L"] {
+                same(root, &["grep", flag, "alpha", "--", "dir"])?;
+            }
+            // A committed-tree search remains independent of removed worktree files.
+            fs::remove_dir_all(root.join("dir"))?;
+            same(root, &["grep", "-n", "alpha", "HEAD", "--", "dir"])?;
             rg(root, &["grep", "bad["], b"", 128)?;
+            rg(root, &["grep", "-E", "(bad"], b"", 128)?;
         }
     }
     Ok(())

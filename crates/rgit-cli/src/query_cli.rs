@@ -252,9 +252,17 @@ pub fn run(
             0
         }
         Command::RevList(args) => rev_list(&discover()?, out, args, None)?,
-        Command::Metadata(MetadataCommand::RevParse(args)) => {
-            rev_parse(&discover()?, directory, out, &args.args)?
-        }
+        Command::Metadata(MetadataCommand::RevParse(args)) => match args.args.split_first() {
+            Some((flag, operands)) if flag == "--sq-quote" => {
+                quote_revision_args(out, operands)?;
+                0
+            }
+            Some((flag, [])) if flag == "--local-env-vars" => {
+                write_local_env_vars(out)?;
+                0
+            }
+            _ => rev_parse(&discover()?, directory, out, &args.args)?,
+        },
         Command::Metadata(MetadataCommand::SymbolicRef(args)) => {
             symbolic_ref(&discover()?, out, args)?
         }
@@ -478,6 +486,34 @@ enum PathFormat {
     Absolute,
 }
 
+#[derive(Clone, Copy)]
+enum SymbolicName {
+    Full,
+    Abbreviated { strict: bool },
+}
+
+fn quote_revision_args(out: &mut impl Write, args: &[OsString]) -> Result<()> {
+    for arg in args {
+        out.write_all(b" '")?;
+        let bytes: &[u8] = os_bytes(arg)?.as_ref();
+        for &byte in bytes {
+            if matches!(byte, b'\'' | b'!') {
+                out.write_all(&[b'\'', b'\\', byte, b'\''])?;
+            } else {
+                out.write_all(&[byte])?;
+            }
+        }
+        out.write_all(b"'")?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+fn write_local_env_vars(out: &mut impl Write) -> Result<()> {
+    out.write_all(b"GIT_ALTERNATE_OBJECT_DIRECTORIES\nGIT_CONFIG\nGIT_CONFIG_PARAMETERS\nGIT_CONFIG_COUNT\nGIT_OBJECT_DIRECTORY\nGIT_DIR\nGIT_WORK_TREE\nGIT_IMPLICIT_WORK_TREE\nGIT_GRAFT_FILE\nGIT_INDEX_FILE\nGIT_NO_REPLACE_OBJECTS\nGIT_REPLACE_REF_BASE\nGIT_PREFIX\nGIT_SHALLOW_FILE\nGIT_COMMON_DIR\n")?;
+    Ok(())
+}
+
 fn rev_parse(
     repo: &Repository,
     directory: &Path,
@@ -496,7 +532,8 @@ fn rev_parse(
     let mut path_format = None;
     let mut candidates = Vec::new();
     let mut flags = true;
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         let raw: &[u8] = os_bytes(arg)?.as_ref();
         let operand = match (flags, raw) {
             (true, b"--verify") => {
@@ -513,11 +550,19 @@ fn rev_parse(
                 false
             }
             (true, b"--abbrev-ref") => {
-                symbolic = Some(warn_ambiguous_refs(repo));
+                symbolic = Some(SymbolicName::Abbreviated {
+                    strict: warn_ambiguous_refs(repo),
+                });
                 false
             }
             (true, b"--abbrev-ref=strict" | b"--abbrev-ref=loose") => {
-                symbolic = Some(raw == b"--abbrev-ref=strict");
+                symbolic = Some(SymbolicName::Abbreviated {
+                    strict: raw == b"--abbrev-ref=strict",
+                });
+                false
+            }
+            (true, b"--symbolic-full-name") => {
+                symbolic = Some(SymbolicName::Full);
                 false
             }
             (true, b"--end-of-options") => {
@@ -589,6 +634,31 @@ fn rev_parse(
                 }
                 false
             }
+            (true, b"--git-path") => {
+                let path = args.next().ok_or("--git-path requires an argument")?;
+                write_git_path(repo, directory, worktree, path_format, os_bytes(path)?, out)?;
+                false
+            }
+            (true, b"--show-superproject-working-tree") => {
+                if let Some(root) = repo.superproject_worktree()? {
+                    write_path(out, &root)?;
+                }
+                false
+            }
+            (true, b"--show-cdup") => {
+                if let Some(root) = worktree {
+                    let prefix = directory.strip_prefix(root)?;
+                    for _ in prefix.components() {
+                        out.write_all(b"../")?;
+                    }
+                    writeln!(out)?;
+                }
+                false
+            }
+            (true, b"--local-env-vars") => {
+                write_local_env_vars(out)?;
+                false
+            }
             (true, b"--show-prefix") => {
                 if worktree.is_some() {
                     let prefix = worktree_prefix(repo, directory)?;
@@ -632,7 +702,9 @@ fn rev_parse(
             }
             (true, raw) if raw.starts_with(b"--short=") => {
                 verify = true;
-                short = Some(Some(std::str::from_utf8(&raw[8..])?.parse::<usize>()?));
+                short = Some(Some(
+                    std::str::from_utf8(&raw[8..])?.parse::<usize>()?.max(4),
+                ));
                 false
             }
             (true, raw) if raw != b"-" && raw.starts_with(b"-") => {
@@ -668,14 +740,121 @@ fn rev_parse(
     Ok(0)
 }
 
+fn write_git_path(
+    repo: &Repository,
+    directory: &Path,
+    worktree: Option<&Path>,
+    format: Option<PathFormat>,
+    path: &[u8],
+    out: &mut impl Write,
+) -> Result<()> {
+    let override_key = match path {
+        b"index" => Some(("GIT_INDEX_FILE", &b""[..])),
+        b"info/grafts" => Some(("GIT_GRAFT_FILE", &b""[..])),
+        b"objects" => Some(("GIT_OBJECT_DIRECTORY", &b""[..])),
+        path => path
+            .strip_prefix(b"objects/")
+            .map(|suffix| ("GIT_OBJECT_DIRECTORY", suffix)),
+    };
+    let override_path = override_key.and_then(|(var, suffix)| {
+        std::env::var_os(var)
+            .filter(|value| !value.is_empty())
+            .map(|value| (PathBuf::from(value), suffix))
+    });
+    // Default output retains the spelling supplied by the environment.
+    if format.is_none()
+        && let Some((value, suffix)) = &override_path
+    {
+        if value.is_relative()
+            && let Some(root) = worktree.filter(|&root| root != directory)
+        {
+            out.write_all(&git_path_bytes(&relative_path(directory, root))?)?;
+            out.write_all(b"/")?;
+        }
+        let raw: &[u8] = os_bytes(value.as_os_str())?.as_ref();
+        out.write_all(raw)?;
+        if !suffix.is_empty() {
+            if !raw.ends_with(b"/") {
+                out.write_all(b"/")?;
+            }
+            out.write_all(suffix)?;
+        }
+        writeln!(out)?;
+        return Ok(());
+    }
+    let (base, suffix) = if let Some((value, suffix)) = override_path {
+        let base = worktree.unwrap_or(directory).join(value);
+        (base, (!suffix.is_empty()).then_some(suffix))
+    } else {
+        let root = dunce::canonicalize(repo.git_path_root(path))?;
+        let base = if format.is_none()
+            && (root == directory || worktree.is_some_and(|worktree| root.starts_with(worktree)))
+        {
+            relative_path(directory, &root)
+        } else {
+            root
+        };
+        (base, Some(path))
+    };
+    let mut bytes = Vec::new();
+    if base != Path::new(".") || suffix.is_none() {
+        bytes.extend_from_slice(&git_path_bytes(&base)?);
+        if suffix.is_some() && !bytes.ends_with(b"/") {
+            bytes.push(b'/');
+        }
+    }
+    if let Some(suffix) = suffix {
+        bytes.extend_from_slice(suffix);
+    }
+    if let Some(format) = format {
+        let path = crate::native_path(&bytes)?;
+        let path = if matches!(format, PathFormat::Absolute)
+            || worktree.is_some()
+            || directory == repo.git_dir()
+        {
+            normalize_git_path(&path)
+        } else {
+            path
+        };
+        return write_query_path(
+            out,
+            directory,
+            &path,
+            matches!(format, PathFormat::Relative),
+            false,
+        );
+    }
+    out.write_all(&bytes)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn normalize_git_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            _ => normalized.push(component),
+        }
+    }
+    normalized
+}
+
 fn revision(
     repo: &Repository,
     out: &mut impl Write,
     raw: &[u8],
-    symbolic: Option<bool>,
+    symbolic: Option<SymbolicName>,
     quiet: bool,
     short: Option<Option<usize>>,
 ) -> Result<()> {
+    let (excluded, raw) = raw
+        .strip_prefix(b"^")
+        .map_or((false, raw), |name| (true, name));
     let name = raw
         .split(|&byte| matches!(byte, b'^' | b'~'))
         .next()
@@ -692,13 +871,25 @@ fn revision(
             return Ok(());
         }
     }
-    if let Some(strict) = symbolic {
-        if let Some(name) = repo.revision_short_ref_with_mode(raw, strict)? {
+    if let Some(symbolic) = symbolic {
+        let name = match symbolic {
+            SymbolicName::Full => repo.revision_full_ref(raw)?,
+            SymbolicName::Abbreviated { strict } => {
+                repo.revision_short_ref_with_mode(raw, strict)?
+            }
+        };
+        if let Some(name) = name {
+            if excluded {
+                out.write_all(b"^")?;
+            }
             out.write_all(&name)?;
             writeln!(out)?;
         }
     } else {
         let id = repo.resolve(BStr::new(raw))?;
+        if excluded {
+            out.write_all(b"^")?;
+        }
         if let Some(length) = short {
             writeln!(out, "{}", repo.abbreviate_to(id, length)?)?;
         } else {

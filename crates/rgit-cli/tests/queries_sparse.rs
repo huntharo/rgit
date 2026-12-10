@@ -166,7 +166,30 @@ fn queries_match_c_git_across_hashes_and_refs() -> Result {
                 ],
                 &["rev-parse", "--abbrev-ref", "HEAD", "side", "HEAD^"],
                 &["rev-parse", "--short=11", "HEAD"],
+                &["rev-parse", "--short=1", "HEAD"],
                 &["rev-parse", "--short", "HEAD", "side"],
+                &["rev-parse", "--verify", "^HEAD"],
+                &["rev-parse", "--verify", "-q", "no-revision"],
+                &["rev-parse", "--abbrev-ref=strict", "origin/main", "HEAD"],
+                &["rev-parse", "--abbrev-ref=loose", "origin/main", "HEAD"],
+                &[
+                    "rev-parse",
+                    "--symbolic-full-name",
+                    "HEAD",
+                    "@",
+                    "^side",
+                    "HEAD~0",
+                    "v0",
+                ],
+                &["rev-parse", "--local-env-vars", "--is-shallow-repository"],
+                &[
+                    "rev-parse",
+                    "--git-path",
+                    "index",
+                    "--git-path",
+                    "objects",
+                    "--show-cdup",
+                ],
                 &["symbolic-ref", "--short", "HEAD"],
                 &["symbolic-ref", "-q", "refs/heads/side"],
             ] {
@@ -178,6 +201,9 @@ fn queries_match_c_git_across_hashes_and_refs() -> Result {
                     "rev-parse",
                     "--git-dir",
                     "--git-common-dir",
+                    "--git-path",
+                    "index",
+                    "--show-cdup",
                     "--show-prefix",
                     "--is-inside-work-tree",
                     "--is-inside-git-dir",
@@ -191,8 +217,42 @@ fn queries_match_c_git_across_hashes_and_refs() -> Result {
                         "--git-dir",
                         "--git-common-dir",
                         "--show-prefix",
+                        "--show-cdup",
+                        "--git-path",
+                        "index",
                         "--is-inside-work-tree",
                         "--is-inside-git-dir",
+                    ],
+                )?;
+                let linked = tempfile::tempdir()?;
+                git(
+                    root,
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        linked.path().to_str().ok_or("linked path")?,
+                        "side",
+                    ],
+                )?;
+                same(
+                    linked.path(),
+                    &[
+                        "rev-parse",
+                        "--git-common-dir",
+                        "--git-path",
+                        "index",
+                        "--git-path",
+                        "objects/info",
+                        "--git-path",
+                        "logs/HEAD",
+                        "--git-path",
+                        "refs/worktree/topic",
+                        "--git-path",
+                        "info/sparse-checkout",
+                        "--path-format=relative",
+                        "--git-path",
+                        "config",
                     ],
                 )?;
             }
@@ -235,6 +295,75 @@ fn queries_match_c_git_across_hashes_and_refs() -> Result {
             git(root, &["fsck", "--strict"])?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn rev_parse_quotes_without_discovery_and_detects_the_immediate_superproject() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    same(
+        root,
+        &[
+            "rev-parse",
+            "--sq-quote",
+            "a b",
+            "a'b!",
+            "",
+            "--",
+            "trailing",
+        ],
+    )?;
+    same(root, &["rev-parse", "--local-env-vars"])?;
+    git(root, &["init", "-qb", "main"])?;
+    for current in [
+        root.to_path_buf(),
+        root.join(".git"),
+        root.join(".git/objects"),
+    ] {
+        same(
+            &current,
+            &["rev-parse", "--show-cdup", "--git-path", "HEAD"],
+        )?;
+        for format in ["--path-format=absolute", "--path-format=relative"] {
+            same(
+                &current,
+                &["rev-parse", format, "--git-path", "info/../objects"],
+            )?;
+        }
+    }
+    let args = [
+        "rev-parse",
+        "--git-path",
+        "index",
+        "--git-path",
+        "info/grafts",
+        "--git-path",
+        "objects/info",
+    ];
+    let objects = dunce::canonicalize(root.join(".git/objects"))?;
+    let expected = git_command(root)
+        .args(args)
+        .env("GIT_INDEX_FILE", "custom.index")
+        .env("GIT_GRAFT_FILE", "custom.grafts")
+        .env("GIT_OBJECT_DIRECTORY", &objects)
+        .output()?;
+    let actual = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .current_dir(root)
+        .args(args)
+        .env("GIT_INDEX_FILE", "custom.index")
+        .env("GIT_GRAFT_FILE", "custom.grafts")
+        .env("GIT_OBJECT_DIRECTORY", &objects)
+        .output()?;
+    assert_eq!(actual.status.code(), expected.status.code());
+    assert_eq!(actual.stdout, expected.stdout);
+    let child = root.join("child");
+    fs::create_dir(&child)?;
+    git(&child, &["init", "-qb", "main"])?;
+    git(&child, &["commit", "--allow-empty", "-qm", "child"])?;
+    same(&child, &["rev-parse", "--show-superproject-working-tree"])?;
+    git(root, &["add", "child"])?;
+    same(&child, &["rev-parse", "--show-superproject-working-tree"])?;
     Ok(())
 }
 
@@ -925,7 +1054,7 @@ fn sparse_directory_indexes_interoperate_across_hashes_ref_backends_and_index_ve
 }
 
 #[test]
-fn sparse_rebase_preserves_hidden_paths_and_stash_refusal_keeps_the_index() -> Result {
+fn sparse_rebase_preserves_hidden_paths() -> Result {
     for hash in ["sha1", "sha256"] {
         for backend in ["files", "reftable"] {
             let Some(native) = fixture(hash, backend)? else {
@@ -955,18 +1084,202 @@ fn sparse_rebase_preserves_hidden_paths_and_stash_refusal_keeps_the_index() -> R
             assert!(!root.join("docs/deep").exists());
             same(root, &["status", "--porcelain"])?;
             git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
 
-            expect(root, &["sparse-checkout", "reapply"], 0)?;
-            fs::write(root.join("app/src"), b"dirty\n")?;
-            let index_path = root.join(".git/index");
-            let before = fs::read(&index_path)?;
-            assert!(before.windows(8).any(|bytes| bytes == b"sdir\0\0\0\0"));
-            let refs = git(root, &["show-ref"])?.stdout;
-            let refused = expect(root, &["stash", "push", "-m", "sparse"], 128)?;
-            assert!(String::from_utf8_lossy(&refused.stderr).contains("split or sparse index"));
-            assert_eq!(fs::read(index_path)?, before);
-            assert_eq!(git(root, &["show-ref"])?.stdout, refs);
-            assert_eq!(fs::read(root.join("app/src"))?, b"dirty\n");
+#[test]
+fn sparse_directory_stash_matches_git_snapshots_and_index() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(native) = fixture(hash, backend)? else {
+                continue;
+            };
+            let Some(control) = fixture(hash, backend)? else {
+                continue;
+            };
+            let mut checkpoints = Vec::new();
+            for (root, use_git) in [(control.path(), true), (native.path(), false)] {
+                sparse_fixture(root)?;
+                git(root, &["sparse-checkout", "set", "--sparse-index", "app"])?;
+                let stash = |args: &[&str]| {
+                    if use_git {
+                        git(root, args)
+                    } else {
+                        expect(root, args, 0)
+                    }
+                };
+                let shape =
+                    || git(root, &["ls-files", "--sparse", "-t", "--stage"]).map(|out| out.stdout);
+                let initial = shape()?;
+                assert!(
+                    initial
+                        .windows(b"\tdocs/".len())
+                        .any(|bytes| bytes == b"\tdocs/")
+                );
+                for text in [b"first dirty\n".as_slice(), b"second dirty\n"] {
+                    fs::write(root.join("app/src"), b"staged\n")?;
+                    git(root, &["add", "app/src"])?;
+                    fs::write(root.join("app/src"), text)?;
+                    fs::write(root.join("app/extra"), b"untracked\n")?;
+                    stash(&[
+                        "stash",
+                        "push",
+                        "-u",
+                        "-m",
+                        std::str::from_utf8(text)?.trim(),
+                    ])?;
+                    assert_eq!(shape()?, initial);
+                    assert!(!root.join("app/extra").exists());
+                    assert!(!root.join("docs/deep").exists());
+                }
+                let patch = if use_git {
+                    git(root, &["-c", "core.abbrev=no", "stash", "show", "-p"])?
+                } else {
+                    stash(&["stash", "show", "-p"])?
+                };
+                let mut rows = vec![stash(&["stash", "list"])?.stdout, patch.stdout];
+                for rev in ["stash", "stash^2", "stash^3"] {
+                    rows.push(git(root, &["ls-tree", "-r", rev])?.stdout);
+                }
+                stash(&["stash", "apply", "stash@{1}"])?;
+                assert_eq!(fs::read(root.join("app/src"))?, b"first dirty\n");
+                assert_eq!(fs::read(root.join("app/extra"))?, b"untracked\n");
+                assert_eq!(shape()?, initial);
+                git(root, &["restore", "app/src"])?;
+                fs::remove_file(root.join("app/extra"))?;
+                stash(&["stash", "pop"])?;
+                assert_eq!(fs::read(root.join("app/src"))?, b"second dirty\n");
+                assert_eq!(shape()?, initial);
+                stash(&["stash", "drop"])?;
+                assert!(stash(&["stash", "list"])?.stdout.is_empty());
+                let index = fs::read(root.join(".git/index"))?;
+                assert!(index.windows(8).any(|bytes| bytes == b"sdir\0\0\0\0"));
+                git(root, &["fsck", "--strict"])?;
+                checkpoints.push(rows);
+            }
+            assert_eq!(checkpoints[0], checkpoints[1], "{hash}/{backend}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn sparse_stash_recovery_preserves_saved_state_and_skip_bits() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(native) = fixture(hash, backend)? else {
+                continue;
+            };
+            let root = native.path();
+            sparse_fixture(root)?;
+            git(root, &["sparse-checkout", "set", "--sparse-index", "app"])?;
+            let index = git(root, &["ls-files", "--sparse", "-t", "--stage"])?.stdout;
+            fs::write(root.join("app/src"), b"captured dirty bytes\n")?;
+            for (args, cut) in [
+                (&["stash", "push", "-m", "crash"][..], "stash.after-save"),
+                (&["stash", "pop"][..], "stash.after-apply"),
+            ] {
+                let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+                child.arg("-C").arg(root).args(args);
+                lifecycle_support::crash::with_failpoint(&mut child, &format!("{cut}:abort"));
+                lifecycle_support::crash::expect_abort(&child.output()?, cut)?;
+                assert_eq!(
+                    git(root, &["show", "stash:app/src"])?.stdout,
+                    b"captured dirty bytes\n"
+                );
+                assert_eq!(fs::read(root.join("app/src"))?, b"captured dirty bytes\n");
+                assert_eq!(
+                    git(root, &["ls-files", "--sparse", "-t", "--stage"])?.stdout,
+                    index
+                );
+                for name in [
+                    "HEAD.lock",
+                    "refs/heads/main.lock",
+                    "packed-refs.lock",
+                    "index.lock",
+                    "rgit-sparse-checkout-operation.lock",
+                ] {
+                    let lock = root.join(".git").join(name);
+                    if lock.is_file() {
+                        fs::remove_file(lock)?;
+                    }
+                }
+                git(root, &["restore", "app/src"])?;
+            }
+            expect(root, &["stash", "pop"], 0)?;
+            assert_eq!(fs::read(root.join("app/src"))?, b"captured dirty bytes\n");
+            assert_eq!(
+                git(root, &["ls-files", "--sparse", "-t", "--stage"])?.stdout,
+                index
+            );
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_apfs_sparse_stash_captures_live_and_final_unmap() -> Result {
+    let helper =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lifecycle_support/apfs_write_gate.py");
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            for phase in ["live", "final-unmap"] {
+                let Some(native) = fixture(hash, backend)? else {
+                    continue;
+                };
+                let root = native.path();
+                sparse_fixture(root)?;
+                let original = b"before\n";
+                fs::write(root.join("mapped"), original)?;
+                git(root, &["add", "mapped"])?;
+                git(root, &["commit", "-qm", "mapped"])?;
+                git(root, &["sparse-checkout", "set", "--sparse-index", "app"])?;
+                let initial = git(root, &["ls-files", "--sparse", "-t", "--stage"])?.stdout;
+                let result = std::process::Command::new("python3")
+                    .current_dir(root)
+                    .arg("-I")
+                    .arg(&helper)
+                    .arg(root)
+                    .arg(phase)
+                    .args([
+                        "::command::",
+                        env!("CARGO_BIN_EXE_rgit"),
+                        "stash",
+                        "push",
+                        "-m",
+                        "mapped",
+                    ])
+                    .output()?;
+                let report = String::from_utf8(result.stdout)?;
+                assert!(
+                    result.status.success(),
+                    "{result:?}",
+                    result = result.status
+                );
+                if report.contains("STATUS SKIP") && std::env::var_os("CI").is_none() {
+                    eprintln!("{report}");
+                    continue;
+                }
+                assert!(
+                    report.contains("STATUS PASS APFS") && report.contains("RESULT 0 "),
+                    "{report}"
+                );
+                let changed = original.iter().map(|byte| byte ^ 1).collect::<Vec<_>>();
+                assert_eq!(fs::read(root.join("mapped"))?, original);
+                assert_eq!(git(root, &["show", "stash:mapped"])?.stdout, changed);
+                expect(root, &["stash", "pop"], 0)?;
+                assert_eq!(fs::read(root.join("mapped"))?, changed);
+                assert_eq!(
+                    git(root, &["ls-files", "--sparse", "-t", "--stage"])?.stdout,
+                    initial
+                );
+                git(root, &["fsck", "--strict"])?;
+            }
         }
     }
     Ok(())
