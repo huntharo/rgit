@@ -31,6 +31,46 @@ pub(crate) enum ObjectCommand {
     Grep(Box<Grep>),
     Notes(Box<Notes>),
     Replace(Box<Replace>),
+    /// Run a three-way file merge, inside or outside a repository.
+    MergeFile(Box<MergeFile>),
+    /// Clean up message text, optionally stripping or adding comments.
+    Stripspace(Box<Stripspace>),
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("merge_style").args(["diff3", "zdiff3"])))]
+#[command(group(clap::ArgGroup::new("merge_favor").args(["ours", "theirs", "union"])))]
+pub struct MergeFile {
+    #[arg(short = 'p', long)]
+    stdout: bool,
+    /// Accepted for compatibility; conflicts are reported by the exit code.
+    #[arg(short = 'q', long)]
+    _quiet: bool,
+    #[arg(short = 'L', value_name = "LABEL")]
+    labels: Vec<OsString>,
+    #[arg(long)]
+    diff3: bool,
+    #[arg(long)]
+    zdiff3: bool,
+    #[arg(long)]
+    ours: bool,
+    #[arg(long)]
+    theirs: bool,
+    #[arg(long)]
+    union: bool,
+    #[arg(long, value_name = "N", default_value_t = 7)]
+    marker_size: usize,
+    current: PathBuf,
+    base: PathBuf,
+    other: PathBuf,
+}
+
+#[derive(Args)]
+pub struct Stripspace {
+    #[arg(short = 's', long, conflicts_with = "comment_lines")]
+    strip_comments: bool,
+    #[arg(short = 'c', long)]
+    comment_lines: bool,
 }
 
 #[derive(Args)]
@@ -80,8 +120,11 @@ pub struct UpdateRef {
 pub struct ForEachRef {
     #[arg(long)]
     count: Option<usize>,
-    #[arg(long, allow_hyphen_values = true)]
-    sort: Vec<String>,
+    #[command(flatten)]
+    filters: crate::ref_format::RefFilterArgs,
+    /// Sort and filter refs case-insensitively.
+    #[arg(long)]
+    ignore_case: bool,
     #[arg(long, default_value = "%(objectname) %(objecttype)\t%(refname)")]
     format: String,
     patterns: Vec<OsString>,
@@ -95,14 +138,25 @@ pub struct CatFile {
     size: bool,
     #[arg(short = 'p', group = "object_mode")]
     pretty: bool,
-    #[arg(long, group = "object_mode")]
-    batch: bool,
-    #[arg(long, group = "object_mode")]
-    batch_check: bool,
+    /// Print object information and contents for each stdin name.
+    #[arg(long, group = "object_mode", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "FORMAT")]
+    batch: Option<String>,
+    /// Print object information for each stdin name.
+    #[arg(long, group = "object_mode", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "FORMAT")]
+    batch_check: Option<String>,
+    /// Read `contents <object>`, `info <object>` and `flush` commands.
+    #[arg(long, group = "object_mode", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "FORMAT")]
+    batch_command: Option<String>,
     #[arg(long)]
     batch_all_objects: bool,
     #[arg(long, requires = "batch_all_objects")]
     unordered: bool,
+    /// Flush output only when the batch ends or a `flush` command arrives.
+    #[arg(long)]
+    buffer: bool,
+    /// NUL-delimited batch input and output.
+    #[arg(short = 'Z')]
+    nul: bool,
     mode_or_object: Option<OsString>,
     object: Option<OsString>,
 }
@@ -287,10 +341,16 @@ pub fn run(
         }
         ObjectCommand::ForEachRef(args) => crate::ref_format::run(
             &Repository::discover_scripting(directory)?,
-            &args.format,
-            &args.sort,
-            args.count,
-            &bytes(&args.patterns)?,
+            &crate::ref_format::Listing {
+                source: rgit_core::ref_format::RefSource::All,
+                format: &args.format,
+                filters: &args.filters,
+                ignore_case: args.ignore_case,
+                count: args.count,
+                patterns: &bytes(&args.patterns)?,
+                directory,
+                overrides,
+            },
             out,
         )?,
         ObjectCommand::UpdateRef(args) => {
@@ -304,8 +364,84 @@ pub fn run(
             replace(&Repository::discover_scripting(directory)?, args, out)?
         }
         ObjectCommand::Grep(args) => return grep(directory, args, out).map(Some),
+        ObjectCommand::MergeFile(args) => return merge_file(directory, args, out).map(Some),
+        ObjectCommand::Stripspace(args) => {
+            let repo = crate::metadata_cli::optional_repo(directory)?;
+            let config = rgit_core::trailers::Config::load(repo.as_ref(), directory, overrides)?;
+            let input = stdin_bytes()?;
+            let output = if args.comment_lines {
+                rgit_core::text_plumbing::comment_lines(&input, config.comment())
+            } else {
+                rgit_core::text_plumbing::stripspace(
+                    &input,
+                    args.strip_comments.then(|| config.comment()),
+                )
+            };
+            out.write_all(&output)?;
+        }
     }
     Ok(Some(0))
+}
+
+/// Exit with the conflict count (at most 127), 255 when an input cannot be
+/// merged, or 129 for too many labels, as Git's `merge-file` does.
+fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Result<u8> {
+    use rgit_core::text_plumbing::{
+        ConflictStyle, Favor, FileOptions, merge_text, read_merge_input, replace_merged_file,
+    };
+    if args.labels.len() > 3 {
+        eprintln!("error: too many labels on the command line");
+        return Ok(129);
+    }
+    let paths = [&args.current, &args.base, &args.other];
+    let mut inputs = Vec::with_capacity(3);
+    for path in paths {
+        match read_merge_input(&directory.join(path)) {
+            Ok(input) => inputs.push(input),
+            Err(error) => {
+                eprintln!("error: Could not read {}: {error}", path.display());
+                return Ok(255);
+            }
+        }
+    }
+    let defaults = paths.map(|path| path.as_os_str().to_os_string());
+    let mut labels = Vec::with_capacity(3);
+    for (index, default) in defaults.iter().enumerate() {
+        labels.push(os_bytes(args.labels.get(index).unwrap_or(default))?);
+    }
+    let options = FileOptions {
+        style: if args.diff3 {
+            ConflictStyle::Diff3
+        } else if args.zdiff3 {
+            ConflictStyle::Zdiff3
+        } else {
+            ConflictStyle::Merge
+        },
+        favor: if args.ours {
+            Favor::Ours
+        } else if args.theirs {
+            Favor::Theirs
+        } else if args.union {
+            Favor::Union
+        } else {
+            Favor::None
+        },
+        labels: [labels[0].as_ref(), labels[1].as_ref(), labels[2].as_ref()],
+        marker_width: args.marker_size,
+    };
+    let merged = match merge_text(&inputs[1].data, &inputs[0].data, &inputs[2].data, &options) {
+        Ok(merged) => merged,
+        Err(error) => {
+            eprintln!("error: {error}: {}", args.current.display());
+            return Ok(255);
+        }
+    };
+    if args.stdout {
+        out.write_all(&merged.output)?;
+    } else {
+        replace_merged_file(&directory.join(&args.current), &inputs[0], &merged.output)?;
+    }
+    Ok(merged.conflicts.min(127) as u8)
 }
 
 pub(crate) fn stdin_bytes() -> Result<Vec<u8>> {
@@ -365,21 +501,174 @@ fn hash_object(directory: &Path, args: &HashObject, out: &mut impl Write) -> Res
     Ok(())
 }
 
+/// One piece of a `--batch=<format>` template.
+enum BatchPiece {
+    Text(Vec<u8>),
+    Name,
+    Kind,
+    Size,
+    DiskSize,
+    Rest,
+}
+
+fn batch_format(text: &str) -> Result<Vec<BatchPiece>> {
+    let text = if text.is_empty() {
+        "%(objectname) %(objecttype) %(objectsize)"
+    } else {
+        text
+    };
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("%(") {
+        pieces.push(BatchPiece::Text(rest.as_bytes()[..start].to_vec()));
+        let (atom, after) = rest[start + 2..]
+            .split_once(')')
+            .ok_or("malformed cat-file batch format")?;
+        pieces.push(match atom {
+            "objectname" => BatchPiece::Name,
+            "objecttype" => BatchPiece::Kind,
+            "objectsize" => BatchPiece::Size,
+            "objectsize:disk" => BatchPiece::DiskSize,
+            "rest" => BatchPiece::Rest,
+            other => return Err(format!("unknown format element: {other}").into()),
+        });
+        rest = after;
+    }
+    pieces.push(BatchPiece::Text(rest.as_bytes().to_vec()));
+    Ok(pieces)
+}
+
+struct Batch<'a> {
+    reader: ObjectReader<'a>,
+    pieces: Vec<BatchPiece>,
+    splits_rest: bool,
+    delimiter: u8,
+    buffer: bool,
+}
+
+impl Batch<'_> {
+    fn write(
+        &mut self,
+        object: &rgit_core::plumbing::Object,
+        rest: &[u8],
+        contents: bool,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        for piece in &self.pieces {
+            match piece {
+                BatchPiece::Text(text) => out.write_all(text)?,
+                BatchPiece::Name => write!(out, "{}", object.id)?,
+                BatchPiece::Kind => write!(out, "{}", object.kind)?,
+                BatchPiece::Size => write!(out, "{}", object.data.len())?,
+                BatchPiece::DiskSize => write!(
+                    out,
+                    "{}",
+                    self.reader.disk_size(object.id)?.unwrap_or_default()
+                )?,
+                BatchPiece::Rest => out.write_all(rest)?,
+            }
+        }
+        out.write_all(&[self.delimiter])?;
+        if contents {
+            out.write_all(&object.data)?;
+            out.write_all(&[self.delimiter])?;
+        }
+        Ok(())
+    }
+
+    /// Answer one request for `name`; an unresolved name prints `missing`.
+    fn answer(&mut self, request: &[u8], contents: bool, out: &mut impl Write) -> Result<()> {
+        let (name, rest) = if self.splits_rest {
+            match request.iter().position(u8::is_ascii_whitespace) {
+                Some(at) => (&request[..at], request[at + 1..].trim_ascii_start()),
+                None => (request, &[][..]),
+            }
+        } else {
+            (request, &[][..])
+        };
+        if let Some(object) = self.reader.get(BStr::new(name))? {
+            self.write(&object, rest, contents, out)?;
+        } else {
+            out.write_all(request)?;
+            out.write_all(b" missing")?;
+            out.write_all(&[self.delimiter])?;
+        }
+        if !self.buffer {
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Run one `--batch-command` line.
+    fn command(&mut self, line: &[u8], out: &mut impl Write) -> Result<()> {
+        let (command, argument) = match line.iter().position(|&b| b == b' ') {
+            Some(at) => (&line[..at], Some(&line[at + 1..])),
+            None => (line, None),
+        };
+        match command {
+            b"contents" | b"info" => {
+                let argument = argument.filter(|value| !value.is_empty()).ok_or_else(|| {
+                    format!("{} requires arguments", String::from_utf8_lossy(command))
+                })?;
+                self.answer(argument, command == b"contents", out)
+            }
+            b"flush" => {
+                if !self.buffer {
+                    return Err("flush is only for --buffer mode".into());
+                }
+                if argument.is_some() {
+                    return Err("flush takes no arguments".into());
+                }
+                out.flush()?;
+                Ok(())
+            }
+            _ => Err(format!("unknown command: '{}'", String::from_utf8_lossy(line)).into()),
+        }
+    }
+}
+
 fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<()> {
-    if args.batch_all_objects && !(args.batch || args.batch_check) {
+    let mode = args
+        .batch
+        .as_deref()
+        .map(|format| (format, true, false))
+        .or(args
+            .batch_check
+            .as_deref()
+            .map(|format| (format, false, false)))
+        .or(args
+            .batch_command
+            .as_deref()
+            .map(|format| (format, false, true)));
+    if args.batch_all_objects && !(args.batch.is_some() || args.batch_check.is_some()) {
         return Err("--batch-all-objects requires --batch or --batch-check".into());
     }
-    if args.batch || args.batch_check {
+    if mode.is_none() && (args.buffer || args.nul) {
+        return Err("'--buffer' and '-Z' require a batch mode".into());
+    }
+    if let Some((format, contents, commands)) = mode {
         if args.mode_or_object.is_some() || args.object.is_some() {
             return Err("cat-file batch mode takes object names from stdin".into());
         }
-        let mut reader = ObjectReader::new(repo)?;
+        let pieces = batch_format(format)?;
+        // Commands take the whole argument as the object name.
+        let splits_rest = !commands && pieces.iter().any(|piece| matches!(piece, BatchPiece::Rest));
+        let mut batch = Batch {
+            reader: ObjectReader::new(repo)?,
+            pieces,
+            splits_rest,
+            delimiter: if args.nul { b'\0' } else { b'\n' },
+            buffer: args.buffer,
+        };
         if args.batch_all_objects {
             for id in repo.all_object_ids(args.unordered)? {
-                write_batch_object(&reader.by_id(id)?, args.batch, out)?;
+                let object = batch.reader.by_id(id)?;
+                batch.write(&object, b"", contents, out)?;
             }
+            out.flush()?;
             return Ok(());
         }
+        let delimiter = batch.delimiter;
         let mut stdin = io::stdin().lock();
         let mut pending = Vec::new();
         let mut chunk = vec![0; 8192];
@@ -392,29 +681,40 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
             pending.extend_from_slice(&chunk[..count]);
             let last = if count == 0 {
                 pending.len()
-            } else if let Some(last) = chunk[..count].iter().rposition(|&byte| byte == b'\n') {
+            } else if let Some(last) = chunk[..count].iter().rposition(|&byte| byte == delimiter) {
                 start + last
             } else {
                 continue;
             };
-            let names = pending[..last].split(|&byte| byte == b'\n');
-            // A hint over commands already read from stdin. Resolve requests
-            // in order so a later miss cannot hide an earlier valid result.
-            let _ = reader.prefetch_exact(names.clone());
-            for name in names {
-                if let Some(object) = reader.get(BStr::new(name))? {
-                    write_batch_object(&object, args.batch, out)?;
+            let records = pending[..last].split(|&byte| byte == delimiter);
+            let names = records.clone().filter_map(|record| {
+                if commands {
+                    record
+                        .strip_prefix(b"contents ")
+                        .or_else(|| record.strip_prefix(b"info "))
                 } else {
-                    out.write_all(name)?;
-                    out.write_all(b" missing\n")?;
+                    Some(record)
                 }
-                out.flush()?;
+            });
+            // A hint over requests already read from stdin. Resolve them in
+            // order so a later miss cannot hide an earlier valid result.
+            let _ = batch.reader.prefetch_exact(names);
+            for record in records {
+                if count == 0 && record.is_empty() {
+                    continue;
+                }
+                if commands {
+                    batch.command(record, out)?;
+                } else {
+                    batch.answer(record, contents, out)?;
+                }
             }
             if count == 0 {
                 break;
             }
             pending.drain(..=last);
         }
+        out.flush()?;
         return Ok(());
     }
     let first = os_bytes(
@@ -450,19 +750,6 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
                 .ok_or("cat-file requires a type and object")?,
         )?;
         out.write_all(&repo.object_data(object, parse_kind(first.as_ref())?)?)?;
-    }
-    Ok(())
-}
-
-fn write_batch_object(
-    object: &rgit_core::plumbing::Object,
-    contents: bool,
-    out: &mut impl Write,
-) -> Result<()> {
-    writeln!(out, "{} {} {}", object.id, object.kind, object.data.len())?;
-    if contents {
-        out.write_all(&object.data)?;
-        out.write_all(b"\n")?;
     }
     Ok(())
 }

@@ -38,7 +38,6 @@ mod patch_cli;
 mod plumbing_cli;
 mod porcelain_v2;
 mod pretty;
-mod pretty_date;
 mod query_cli;
 mod ref_format;
 mod server_cli;
@@ -2654,6 +2653,28 @@ mod tests {
                 &["rgit", "unpack-objects", "-nq", "--strict"],
                 &["rgit", "pack-objects", "--stdout", "--revs", "--all"],
                 &["rgit", "multi-pack-index", "verify"],
+                &["rgit", "index-pack", "--stdin", "-v", "--fix-thin"],
+                &["rgit", "unpack-objects", "-r", "-q"],
+                &["rgit", "pack-objects", "--stdout", "--revs", "--thin"],
+                &[
+                    "rgit",
+                    "merge-file",
+                    "-p",
+                    "--zdiff3",
+                    "-L",
+                    "a",
+                    "-L",
+                    "b",
+                    "-L",
+                    "c",
+                    "x",
+                    "y",
+                    "z",
+                ],
+                &["rgit", "stripspace", "--comment-lines"],
+                &["rgit", "update-index", "--unresolve", "path"],
+                &["rgit", "checkout", "-m", "--", "path"],
+                &["rgit", "check-attr", "--cached", "-a", "--", "path"],
                 &["rgit", "describe", "--all", "--first-parent", "HEAD"],
                 &["rgit", "name-rev", "--tags", "--name-only", "HEAD"],
                 &["rgit", "reflog", "expire", "--dry-run", "--all"],

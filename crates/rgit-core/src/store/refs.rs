@@ -295,6 +295,22 @@ impl Repository {
         }
     }
 
+    /// Immediate symbolic targets of the named refs, read from one ref view.
+    /// Direct and absent refs are omitted.
+    pub(crate) fn symbolic_targets<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
+        let refs = RefView::open(self)?;
+        let mut targets = BTreeMap::new();
+        for name in names {
+            if let Some(Value::Symbolic(target)) = refs.value(name)? {
+                targets.insert(name.to_vec(), target);
+            }
+        }
+        Ok(targets)
+    }
+
     pub(crate) fn raw_ref_exists(&self, name: &[u8]) -> Result<bool, Error> {
         if validate_name(name).is_err() {
             return Ok(false);

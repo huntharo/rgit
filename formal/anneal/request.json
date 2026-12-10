@@ -21,6 +21,7 @@
       "src/pktline.rs",
       "src/refname.rs",
       "src/reftable.rs",
+      "src/resolve_undo.rs",
       "src/ssh_argv.rs",
       "src/sshsig.rs",
       "src/transport.rs",

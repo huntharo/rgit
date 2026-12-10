@@ -162,6 +162,7 @@ pub mod fsmonitor;
 
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
 mod conversion;
+pub mod date_format;
 pub mod dates;
 mod diff;
 mod diff_no_index;
@@ -187,6 +188,7 @@ pub mod mailmap;
 pub mod maintenance;
 pub mod name_rev;
 pub mod range_diff;
+pub mod ref_format;
 pub mod ref_validation;
 pub mod reflog;
 pub mod rev_list;
@@ -204,6 +206,7 @@ mod fsx;
 pub mod reftable;
 pub mod store;
 pub mod submodule;
+pub mod text_plumbing;
 pub mod trailers;
 pub mod transport;
 pub mod write;
@@ -426,7 +429,7 @@ impl Repository {
         self.config_value(key).map(<[u8]>::to_vec)
     }
 
-    pub(crate) fn config_bool(&self, key: &str) -> Result<Option<bool>, Error> {
+    pub fn config_bool(&self, key: &str) -> Result<Option<bool>, Error> {
         self.config_entry(key).map_or(Ok(None), |(config, entry)| {
             Ok(config.boolean(&entry.section, &entry.name)?)
         })

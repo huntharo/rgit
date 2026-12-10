@@ -222,6 +222,369 @@ pub fn merge_blob_with_marker_width(
     })
 }
 
+/// How `merge_file` presents a conflicting region.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConflictStyle {
+    /// Split conflicts at lines both sides share, then join conflicts that
+    /// are separated by at most three lines or by lines without ASCII
+    /// letters or digits.
+    #[default]
+    Merge,
+    /// Show the base text between the two sides, without refinement.
+    Diff3,
+    /// Show the base text, moving lines shared at both ends outside markers.
+    Zdiff3,
+}
+
+/// Resolve every conflicting region in favor of one side, or both.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Favor {
+    #[default]
+    None,
+    Ours,
+    Theirs,
+    Union,
+}
+
+/// Inputs that shape `merge_file` output; labels are ours, base, theirs.
+#[derive(Clone, Copy, Debug)]
+pub struct FileOptions<'a> {
+    pub style: ConflictStyle,
+    pub favor: Favor,
+    pub labels: [&'a [u8]; 3],
+    pub marker_width: usize,
+}
+
+/// Merged text and the number of conflict marker groups it contains.
+#[derive(Debug, Eq, PartialEq)]
+pub struct FileMerge {
+    pub output: Vec<u8>,
+    pub conflicts: usize,
+}
+
+enum Chunk<'a> {
+    /// Resolved text plus each side's rendition of the same base region.
+    Stable {
+        output: Vec<&'a [u8]>,
+        ours: Vec<&'a [u8]>,
+        theirs: Vec<&'a [u8]>,
+    },
+    Conflict {
+        base: Vec<&'a [u8]>,
+        left: Vec<&'a [u8]>,
+        right: Vec<&'a [u8]>,
+    },
+}
+
+/// Three-way merge text for `merge-file` and conflict re-creation. The
+/// caller rejects binary input. The work bound matches [`merge_blob`].
+pub fn merge_file(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    options: &FileOptions<'_>,
+) -> Result<FileMerge, MergeError> {
+    let clean = |output: &[u8]| FileMerge {
+        output: output.to_vec(),
+        conflicts: 0,
+    };
+    if ours == theirs || theirs == base {
+        return Ok(clean(ours));
+    }
+    if ours == base {
+        return Ok(clean(theirs));
+    }
+    let eol: &[u8] = if first_line_ending(ours)
+        .or_else(|| first_line_ending(theirs))
+        .is_some_and(|line| line.ends_with(b"\r\n"))
+    {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+    let base: Vec<_> = base.split_inclusive(|&byte| byte == b'\n').collect();
+    let ours: Vec<_> = ours.split_inclusive(|&byte| byte == b'\n').collect();
+    let theirs: Vec<_> = theirs.split_inclusive(|&byte| byte == b'\n').collect();
+    let mut work = 0;
+    let chunks = three_way_chunks(&base, &ours, &theirs, &mut work)?;
+    let chunks = match options.style {
+        ConflictStyle::Merge => coalesce(zealous(chunks, &mut work)?),
+        ConflictStyle::Diff3 => chunks,
+        ConflictStyle::Zdiff3 => trim_ends(chunks),
+    };
+    let width = options.marker_width.clamp(1, 1024);
+    let mut output = Vec::new();
+    let mut conflicts = 0;
+    for chunk in chunks {
+        match chunk {
+            Chunk::Stable { output: lines, .. } => append(&mut output, &lines),
+            Chunk::Conflict { base, left, right } => match options.favor {
+                Favor::Ours => append(&mut output, &left),
+                Favor::Theirs => append(&mut output, &right),
+                Favor::Union => {
+                    append(&mut output, &left);
+                    if !output.is_empty() && !output.ends_with(b"\n") {
+                        output.extend_from_slice(eol);
+                    }
+                    append(&mut output, &right);
+                }
+                Favor::None => {
+                    conflicts += 1;
+                    file_marker(&mut output, b'<', width, options.labels[0], eol);
+                    append(&mut output, &left);
+                    if options.style != ConflictStyle::Merge {
+                        file_marker(&mut output, b'|', width, options.labels[1], eol);
+                        append(&mut output, &base);
+                    }
+                    file_marker(&mut output, b'=', width, b"", eol);
+                    append(&mut output, &right);
+                    file_marker(&mut output, b'>', width, options.labels[2], eol);
+                }
+            },
+        }
+    }
+    Ok(FileMerge { output, conflicts })
+}
+
+fn first_line_ending(data: &[u8]) -> Option<&[u8]> {
+    data.split_inclusive(|&byte| byte == b'\n')
+        .next()
+        .filter(|line| line.ends_with(b"\n"))
+}
+
+fn file_marker(output: &mut Vec<u8>, marker: u8, width: usize, label: &[u8], eol: &[u8]) {
+    if !output.is_empty() && !output.ends_with(b"\n") {
+        output.extend_from_slice(eol);
+    }
+    output.resize(output.len() + width, marker);
+    if !label.is_empty() {
+        output.push(b' ');
+        output.extend_from_slice(label);
+    }
+    output.extend_from_slice(eol);
+}
+
+fn push_stable<'a>(
+    chunks: &mut Vec<Chunk<'a>>,
+    output: &[&'a [u8]],
+    ours: &[&'a [u8]],
+    theirs: &[&'a [u8]],
+) {
+    if output.is_empty() && ours.is_empty() && theirs.is_empty() {
+        return;
+    }
+    if let Some(Chunk::Stable {
+        output: previous,
+        ours: previous_ours,
+        theirs: previous_theirs,
+    }) = chunks.last_mut()
+    {
+        previous.extend_from_slice(output);
+        previous_ours.extend_from_slice(ours);
+        previous_theirs.extend_from_slice(theirs);
+        return;
+    }
+    chunks.push(Chunk::Stable {
+        output: output.to_vec(),
+        ours: ours.to_vec(),
+        theirs: theirs.to_vec(),
+    });
+}
+
+/// Git's file merge treats changes that touch, not only overlap, as one
+/// conflicting region.
+fn apart(left: &Edit, right: &Edit) -> bool {
+    left.base.end < right.base.start
+}
+
+/// Split the merge into resolved and conflicting regions in base order.
+fn three_way_chunks<'a>(
+    base: &[&'a [u8]],
+    ours: &[&'a [u8]],
+    theirs: &[&'a [u8]],
+    work: &mut usize,
+) -> Result<Vec<Chunk<'a>>, MergeError> {
+    let ours_edits = edits(base, ours, work)?;
+    let theirs_edits = edits(base, theirs, work)?;
+    let (mut oi, mut ti, mut position) = (0, 0, 0);
+    let mut chunks = Vec::new();
+    while oi < ours_edits.len() || ti < theirs_edits.len() {
+        match (ours_edits.get(oi), theirs_edits.get(ti)) {
+            (Some(o), Some(t)) if !apart(o, t) && !apart(t, o) => {
+                let start = o.base.start.min(t.base.start);
+                let mut end = o.base.end.max(t.base.end);
+                let (os, ts) = (oi, ti);
+                oi += 1;
+                ti += 1;
+                loop {
+                    let previous = (oi, ti);
+                    while let Some(edit) = ours_edits.get(oi).filter(|e| e.base.start <= end) {
+                        end = end.max(edit.base.end);
+                        oi += 1;
+                    }
+                    while let Some(edit) = theirs_edits.get(ti).filter(|e| e.base.start <= end) {
+                        end = end.max(edit.base.end);
+                        ti += 1;
+                    }
+                    if previous == (oi, ti) {
+                        break;
+                    }
+                }
+                let unchanged = &base[position..start];
+                push_stable(&mut chunks, unchanged, unchanged, unchanged);
+                let left = render(base, ours, &ours_edits[os..oi], start..end);
+                let right = render(base, theirs, &theirs_edits[ts..ti], start..end);
+                if left == right {
+                    push_stable(&mut chunks, &left, &left, &right);
+                } else {
+                    chunks.push(Chunk::Conflict {
+                        base: base[start..end].to_vec(),
+                        left,
+                        right,
+                    });
+                }
+                position = end;
+            }
+            (Some(o), other) if other.is_none_or(|t| apart(o, t)) => {
+                let unchanged = &base[position..o.base.start];
+                push_stable(&mut chunks, unchanged, unchanged, unchanged);
+                let side = &ours[o.side.clone()];
+                push_stable(&mut chunks, side, side, &base[o.base.clone()]);
+                position = o.base.end;
+                oi += 1;
+            }
+            (_, Some(t)) => {
+                let unchanged = &base[position..t.base.start];
+                push_stable(&mut chunks, unchanged, unchanged, unchanged);
+                let side = &theirs[t.side.clone()];
+                push_stable(&mut chunks, side, &base[t.base.clone()], side);
+                position = t.base.end;
+                ti += 1;
+            }
+            _ => break,
+        }
+    }
+    let rest = &base[position..];
+    push_stable(&mut chunks, rest, rest, rest);
+    Ok(chunks)
+}
+
+/// Move lines that both sides share out of each conflict.
+fn zealous<'a>(chunks: Vec<Chunk<'a>>, work: &mut usize) -> Result<Vec<Chunk<'a>>, MergeError> {
+    let mut refined = Vec::new();
+    for chunk in chunks {
+        let (base, left, right) = match chunk {
+            Chunk::Conflict { base, left, right } => (base, left, right),
+            Chunk::Stable {
+                output,
+                ours,
+                theirs,
+            } => {
+                push_stable(&mut refined, &output, &ours, &theirs);
+                continue;
+            }
+        };
+        let differences = edits(&left, &right, work)?;
+        let mut position = (0, 0);
+        for edit in &differences {
+            let shared = &left[position.0..edit.base.start];
+            push_stable(&mut refined, shared, shared, shared);
+            refined.push(Chunk::Conflict {
+                base: base.clone(),
+                left: left[edit.base.clone()].to_vec(),
+                right: right[edit.side.clone()].to_vec(),
+            });
+            position = (edit.base.end, edit.side.end);
+        }
+        let shared = &left[position.0..];
+        push_stable(&mut refined, shared, shared, shared);
+    }
+    Ok(refined)
+}
+
+fn has_alnum(lines: &[&[u8]]) -> bool {
+    lines
+        .iter()
+        .any(|line| line.iter().any(u8::is_ascii_alphanumeric))
+}
+
+/// Join conflicts separated by a short or punctuation-only resolved run.
+fn coalesce(chunks: Vec<Chunk<'_>>) -> Vec<Chunk<'_>> {
+    let mut result: Vec<Chunk<'_>> = Vec::new();
+    let mut pending = chunks.into_iter().peekable();
+    while let Some(chunk) = pending.next() {
+        let joinable = matches!(
+            (&chunk, result.last(), pending.peek()),
+            (
+                Chunk::Stable { output, .. },
+                Some(Chunk::Conflict { .. }),
+                Some(Chunk::Conflict { .. })
+            ) if output.len() <= 3 || !has_alnum(output)
+        );
+        match chunk {
+            Chunk::Stable { ours, theirs, .. } if joinable => {
+                if let (
+                    Some(Chunk::Conflict { left, right, .. }),
+                    Some(Chunk::Conflict {
+                        left: next_left,
+                        right: next_right,
+                        ..
+                    }),
+                ) = (result.last_mut(), pending.next())
+                {
+                    left.extend_from_slice(&ours);
+                    left.extend_from_slice(&next_left);
+                    right.extend_from_slice(&theirs);
+                    right.extend_from_slice(&next_right);
+                }
+            }
+            Chunk::Conflict { base, left, right } => {
+                if let Some(Chunk::Conflict {
+                    left: previous_left,
+                    right: previous_right,
+                    ..
+                }) = result.last_mut()
+                {
+                    previous_left.extend_from_slice(&left);
+                    previous_right.extend_from_slice(&right);
+                } else {
+                    result.push(Chunk::Conflict { base, left, right });
+                }
+            }
+            stable => result.push(stable),
+        }
+    }
+    result
+}
+
+/// Keep the whole base but show only the differing middle of each side.
+fn trim_ends(chunks: Vec<Chunk<'_>>) -> Vec<Chunk<'_>> {
+    let mut result = Vec::new();
+    for chunk in chunks {
+        match chunk {
+            Chunk::Conflict { base, left, right } => {
+                let prefix = common_prefix(&left, &right);
+                let suffix = common_suffix(&left[prefix..], &right[prefix..]);
+                let head = &left[..prefix];
+                push_stable(&mut result, head, head, head);
+                result.push(Chunk::Conflict {
+                    base,
+                    left: left[prefix..left.len() - suffix].to_vec(),
+                    right: right[prefix..right.len() - suffix].to_vec(),
+                });
+                let tail = &left[left.len() - suffix..];
+                push_stable(&mut result, tail, tail, tail);
+            }
+            Chunk::Stable {
+                output,
+                ours,
+                theirs,
+            } => push_stable(&mut result, &output, &ours, &theirs),
+        }
+    }
+    result
+}
+
 struct Edit {
     base: Range<usize>,
     side: Range<usize>,
@@ -394,5 +757,287 @@ mod audit_scaling_tests {
             huge <= large.saturating_mul(20),
             "10x disjoint lines performed {huge} matrix visits after {large}"
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_file_tests {
+    use alloc::vec::Vec;
+
+    use super::{ConflictStyle, Favor, FileOptions, MergeError, merge_file};
+
+    fn run(
+        base: &str,
+        ours: &str,
+        theirs: &str,
+        style: ConflictStyle,
+        favor: Favor,
+    ) -> Result<(Vec<u8>, usize), MergeError> {
+        let lines = |text: &str| -> Vec<u8> {
+            text.split(' ')
+                .flat_map(|line| line.bytes().chain(Some(b'\n')))
+                .collect()
+        };
+        let options = FileOptions {
+            style,
+            favor,
+            labels: [b"o", b"b", b"t"],
+            marker_width: 7,
+        };
+        let merged = merge_file(&lines(base), &lines(ours), &lines(theirs), &options)?;
+        Ok((merged.output, merged.conflicts))
+    }
+
+    fn shown(output: &[u8]) -> Vec<u8> {
+        output
+            .iter()
+            .map(|&byte| if byte == b'\n' { b' ' } else { byte })
+            .collect()
+    }
+
+    /// Expected text is C Git 2.56 `merge-file -p` output with newlines shown
+    /// as spaces, captured from independent fixtures.
+    #[test]
+    fn styles_and_favors_match_recorded_git_output() -> Result<(), MergeError> {
+        use ConflictStyle::{Diff3, Merge, Zdiff3};
+        use Favor::{None as Plain, Ours, Theirs, Union};
+        let cases: &[(&str, &str, &str, ConflictStyle, Favor, &str, usize)] = &[
+            (
+                "1 2 3 4 5",
+                "1 A 3 4 X",
+                "1 B 3 4 Y",
+                Merge,
+                Plain,
+                "1 <<<<<<< o A 3 4 X ======= B 3 4 Y >>>>>>> t ",
+                1,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 A 3 4 X",
+                "1 B 3 4 Y",
+                Diff3,
+                Plain,
+                "1 <<<<<<< o A ||||||| b 2 ======= B >>>>>>> t 3 4 <<<<<<< o X ||||||| b 5 ======= Y >>>>>>> t ",
+                2,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 A 3 4 X",
+                "1 B 3 4 Y",
+                Zdiff3,
+                Plain,
+                "1 <<<<<<< o A ||||||| b 2 ======= B >>>>>>> t 3 4 <<<<<<< o X ||||||| b 5 ======= Y >>>>>>> t ",
+                2,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 A 3 4 X",
+                "1 B 3 4 Y",
+                Merge,
+                Ours,
+                "1 A 3 4 X ",
+                0,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 A 3 4 X",
+                "1 B 3 4 Y",
+                Merge,
+                Theirs,
+                "1 B 3 4 Y ",
+                0,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 A 3 4 X",
+                "1 B 3 4 Y",
+                Merge,
+                Union,
+                "1 A 3 4 X B 3 4 Y ",
+                0,
+            ),
+            (
+                "1 2 g0 g1 g2 g3 5 6",
+                "1 A g0 g1 g2 g3 X 6",
+                "1 B g0 g1 g2 g3 Y 6",
+                Merge,
+                Plain,
+                "1 <<<<<<< o A ======= B >>>>>>> t g0 g1 g2 g3 <<<<<<< o X ======= Y >>>>>>> t 6 ",
+                2,
+            ),
+            (
+                "1 2 } } } } } 5 6",
+                "1 A } } } } } X 6",
+                "1 B } } } } } Y 6",
+                Merge,
+                Plain,
+                "1 <<<<<<< o A } } } } } X ======= B } } } } } Y >>>>>>> t 6 ",
+                1,
+            ),
+            (
+                "1 2 } } k } } 5 6",
+                "1 A } } k } } X 6",
+                "1 B } } k } } Y 6",
+                Merge,
+                Plain,
+                "1 <<<<<<< o A ======= B >>>>>>> t } } k } } <<<<<<< o X ======= Y >>>>>>> t 6 ",
+                2,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 x c1 c2 c3 c4 y 5",
+                "1 p c1 c2 c3 c4 q 5",
+                Merge,
+                Plain,
+                "1 <<<<<<< o x ======= p >>>>>>> t c1 c2 c3 c4 <<<<<<< o y ======= q >>>>>>> t 5 ",
+                2,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 x c1 c2 c3 c4 y 5",
+                "1 p c1 c2 c3 c4 q 5",
+                Zdiff3,
+                Plain,
+                "1 <<<<<<< o x c1 c2 c3 c4 y ||||||| b 2 3 4 ======= p c1 c2 c3 c4 q >>>>>>> t 5 ",
+                1,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 x c1 c2 c3 c4 y 5",
+                "1 p c1 c2 c3 c4 q 5",
+                Merge,
+                Union,
+                "1 x p c1 c2 c3 c4 y q 5 ",
+                0,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 same x 5",
+                "1 same y 5",
+                Merge,
+                Plain,
+                "1 same <<<<<<< o x ======= y >>>>>>> t 5 ",
+                1,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 same x 5",
+                "1 same y 5",
+                Diff3,
+                Plain,
+                "1 <<<<<<< o same x ||||||| b 2 3 4 ======= same y >>>>>>> t 5 ",
+                1,
+            ),
+            (
+                "1 2 3 4 5",
+                "1 same x 5",
+                "1 same y 5",
+                Zdiff3,
+                Plain,
+                "1 same <<<<<<< o x ||||||| b 2 3 4 ======= y >>>>>>> t 5 ",
+                1,
+            ),
+            (
+                "1 2 g 5 6",
+                "1 A G X 6",
+                "1 B g Y 6",
+                Merge,
+                Plain,
+                "1 <<<<<<< o A G X ======= B g Y >>>>>>> t 6 ",
+                1,
+            ),
+            (
+                "1 2 g1 g2 g3 g4 5 6",
+                "1 A G1 g2 g3 g4 X 6",
+                "1 B g1 g2 g3 g4 Y 6",
+                Merge,
+                Plain,
+                "1 <<<<<<< o A G1 g2 g3 g4 X ======= B g1 g2 g3 g4 Y >>>>>>> t 6 ",
+                1,
+            ),
+            (
+                "1 2 3",
+                "1 3",
+                "1 B 3",
+                Diff3,
+                Plain,
+                "1 <<<<<<< o ||||||| b 2 ======= B >>>>>>> t 3 ",
+                1,
+            ),
+            (
+                "1 3",
+                "1 A 3",
+                "1 B 3",
+                Diff3,
+                Plain,
+                "1 <<<<<<< o A ||||||| b ======= B >>>>>>> t 3 ",
+                1,
+            ),
+            (
+                "1 2 3",
+                "1 x c y 3",
+                "1 c 3",
+                Merge,
+                Plain,
+                "1 <<<<<<< o x c y ======= c >>>>>>> t 3 ",
+                1,
+            ),
+            (
+                "1 2 3 4",
+                "1 2a 3 4",
+                "1 2a 3 4b",
+                Diff3,
+                Plain,
+                "1 2a 3 4b ",
+                0,
+            ),
+        ];
+        for &(base, ours, theirs, style, favor, expected, conflicts) in cases {
+            let (output, count) = run(base, ours, theirs, style, favor)?;
+            assert_eq!(
+                (shown(&output), count),
+                (expected.as_bytes().to_vec(), conflicts),
+                "{base} / {ours} / {theirs} {style:?} {favor:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn crlf_inputs_use_crlf_markers() -> Result<(), MergeError> {
+        let options = FileOptions {
+            style: ConflictStyle::Diff3,
+            favor: Favor::None,
+            labels: [b"o", b"b", b"t"],
+            marker_width: 3,
+        };
+        let merged = merge_file(
+            b"1\r\n2\r\n3\r\n",
+            b"1\r\nA\r\n3\r\n",
+            b"1\r\nB\r\n3\r\n",
+            &options,
+        )?;
+        assert_eq!(
+            merged.output,
+            b"1\r\n<<< o\r\nA\r\n||| b\r\n2\r\n===\r\nB\r\n>>> t\r\n3\r\n"
+        );
+        assert_eq!(merged.conflicts, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unterminated_lines_gain_a_newline_before_markers() -> Result<(), MergeError> {
+        let options = FileOptions {
+            style: ConflictStyle::Merge,
+            favor: Favor::None,
+            labels: [b"o", b"b", b"t"],
+            marker_width: 7,
+        };
+        let merged = merge_file(b"1\n2\n", b"1\n2\nnonl", b"1\n2\nother", &options)?;
+        assert_eq!(
+            merged.output,
+            b"1\n2\n<<<<<<< o\nnonl\n=======\nother\n>>>>>>> t\n"
+        );
+        Ok(())
     }
 }

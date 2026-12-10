@@ -2349,6 +2349,186 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/submodules.rs::native_apfs_live_and_final_unmap_update_refuses_dirty_mapping"
+    },
+    "REQ-IDX-860": {
+      "statement": "Undoing a resolution without an earlier record restores exactly the removed conflict stages and consumes the record.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.ResolveUndo.unresolve_restores_resolved_conflict"
+    },
+    "REQ-IDX-861": {
+      "statement": "Recording and restoring resolve-undo stages for one path never changes another path's index state or record.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.ResolveUndo.resolve_and_unresolve_preserve_other_paths"
+    },
+    "REQ-IDX-862": {
+      "statement": "A later resolution replaces only the record slots whose stages it removed.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.ResolveUndo.record_slots_prefer_removed"
+    },
+    "REQ-IDX-863": {
+      "statement": "Unresolve leaves a still-conflicted path unchanged even when an older record exists.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.ResolveUndo.unresolve_keeps_live_conflicts"
+    },
+    "REQ-IDX-864": {
+      "statement": "Rebuilding the index from trees discards every resolve-undo record.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.ResolveUndo.rebuild_discards_records"
+    },
+    "REQ-IDX-865": {
+      "statement": "The REUC payload codec round-trips sorted records with absent stages on SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/resolve_undo.rs::seeded_records_round_trip_on_both_hashes"
+    },
+    "REQ-IDX-866": {
+      "statement": "Truncated, empty, non-octal and oversized REUC fields are typed errors, and unsorted records are refused on encode.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/resolve_undo.rs::malformed_payloads_are_typed_errors"
+    },
+    "REQ-IDX-867": {
+      "statement": "rgit and C Git record, preserve, restore, re-create and discard resolve-undo data identically across hashes, ref backends and index versions 2 to 4, and each reads the other's records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::resolve_undo_records_interoperate_across_formats_and_index_versions"
+    },
+    "REQ-IDX-868": {
+      "statement": "Staging a resolution during a stopped rgit merge records the conflict stages and the commit keeps them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::staging_a_resolution_during_an_rgit_merge_records_and_keeps_resolve_undo"
+    },
+    "REQ-IDX-869": {
+      "statement": "check-attr including --cached, check-ignore, check-mailmap and count-objects match C Git output and exit codes on both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::attribute_ignore_mailmap_and_count_queries_match_git"
+    },
+    "REQ-MERGE-860": {
+      "statement": "merge_file reproduces recorded C Git output for merge, diff3 and zdiff3 styles and ours, theirs and union favors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/merge.rs::styles_and_favors_match_recorded_git_output"
+    },
+    "REQ-MERGE-861": {
+      "statement": "merge-file agrees with C Git on a seeded three-way corpus within the documented alignment bound, writes in place and uses Git's error exit codes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::merge_file_matches_git_outputs_and_exit_codes"
+    },
+    "REQ-OBJ-860": {
+      "statement": "Message cleanup is idempotent and never leaves blank edges, repeated blank lines or trailing whitespace.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/text_plumbing.rs::stripspace_is_idempotent_and_normalized"
+    },
+    "REQ-OBJ-861": {
+      "statement": "stripspace matches C Git in every mode inside and outside repositories, honoring core.commentChar.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::stripspace_matches_git_inside_and_outside_repositories"
+    },
+    "REQ-OBJ-862": {
+      "statement": "Thin packs complete with --fix-thin in both directions, and recovering unpack writes the same objects as C Git before failing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::thin_packs_fix_thin_and_recovering_unpack_interoperate"
+    },
+    "REQ-REFTABLE-860": {
+      "statement": "symbolic-ref reads, creates, updates with reflog reasons and deletes match C Git on files and reftable refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::symbolic_ref_reads_writes_and_deletes_match_git_on_both_backends"
+    },
+    "REQ-WRITE-860": {
+      "statement": "Interrupted unresolve, checkout -m, rm and merge-file publications keep the old index or file, remove only their own lock and preserve a foreign lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::interrupted_resolve_undo_and_merge_file_writes_keep_old_state"
+    },
+    "REQ-APFS-860": {
+      "statement": "Unresolve, checkout -m, symbolic-ref and merge-file publish correctly with a live or finally unmapped writable APFS mapping.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::native_apfs_resolve_undo_symbolic_ref_and_merge_file_live_and_final_unmap"
+    },
+    "REQ-OBJ-910": {
+      "statement": "Reference format conditionals with equals and notequals select complementary branches, and whitespace-only tests are false.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RefFormat.equals_notequals_complement"
+    },
+    "REQ-OBJ-911": {
+      "statement": "refname:lstrip and the complementary rstrip keep a partition of the name's components.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RefFormat.strip_partition"
+    },
+    "REQ-DAG-910": {
+      "statement": "--left-only and --right-only partition a symmetric range.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RefFormat.left_right_partition_symmetric_range"
+    },
+    "REQ-OBJ-912": {
+      "statement": "Seeded nested %(if)/%(then)/%(else)/%(end) formats render as an independent evaluation model predicts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/ref_format.rs::conditional_rendering_matches_the_model"
+    },
+    "REQ-OBJ-913": {
+      "statement": "for-each-ref name, object, tracking, push, contents, trailer, person, date, conditional and alignment atoms match C Git across SHA-1/SHA-256 and files/reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::for_each_ref_atoms_match_git"
+    },
+    "REQ-OBJ-914": {
+      "statement": "for-each-ref merged, contains, points-at, ignore-case, sort and count selection matches C Git across hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::for_each_ref_filters_sorting_and_case_match_git"
+    },
+    "REQ-OBJ-915": {
+      "statement": "branch --format and tag --format listings, filters and sorts match C Git, including a detached HEAD row.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::branch_and_tag_formats_match_git"
+    },
+    "REQ-DAG-911": {
+      "statement": "rev-list topo, date and author-date orders, left/right and cherry markings, boundary and ancestry-path output match C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::rev_list_orders_and_markings_match_git"
+    },
+    "REQ-DAG-912": {
+      "statement": "Seeded symmetric ranges with content-identical replays produce the --left-right --cherry-mark marks predicted by a set model and C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::left_right_cherry_mark_matches_a_set_model"
+    },
+    "REQ-OBJ-916": {
+      "statement": "rev-list object walks, objects-edge, blob and tree filters and disk usage match C Git for loose and packed objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::rev_list_object_walks_filters_and_disk_usage_match_git"
+    },
+    "REQ-OBJ-917": {
+      "statement": "rev-list --missing reports or skips absent objects as C Git does, and fails without a policy.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::rev_list_missing_objects_match_git"
+    },
+    "REQ-OBJ-918": {
+      "statement": "cat-file --batch-command, --buffer, -Z, custom batch formats and --batch-all-objects match C Git for loose and packed objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::cat_file_batch_modes_match_git"
     }
   }
 }

@@ -124,6 +124,12 @@ impl<'a> ObjectReader<'a> {
         }
     }
 
+    /// Bytes the stored object occupies: a loose file's length or a packed
+    /// record's length. `None` when the object is absent.
+    pub fn disk_size(&mut self, id: ObjectId) -> Result<Option<u64>, Error> {
+        self.objects.disk_size(id)
+    }
+
     pub fn by_id(&mut self, id: ObjectId) -> Result<Object, Error> {
         let (kind, data) = self.objects.read(id)?;
         Ok(Object { id, kind, data })

@@ -188,7 +188,7 @@ impl<'a> SparseWorking<'a> {
             &mut trees,
         )?;
         let rows: Vec<_> = rows.iter().map(StoredEntry::kernel_entry).collect();
-        let mut bytes = encode_native_index_with_sparse(&rows, version.max(3), hash, true)?;
+        let mut bytes = encode_native_index_with_sparse(&rows, version.max(3), hash, true, &[])?;
         bytes.extend_from_slice(hash_bytes(hash, &bytes)?.as_slice());
         for (id, data) in trees {
             let written =
@@ -528,8 +528,13 @@ impl Repository {
             };
             let collapsed = collapse_entries(entries, cone, fold, self.object_hash(), &mut trees)?;
             let rows: Vec<_> = collapsed.iter().map(StoredEntry::kernel_entry).collect();
-            let mut bytes =
-                encode_native_index_with_sparse(&rows, version.max(3), self.object_hash(), true)?;
+            let mut bytes = encode_native_index_with_sparse(
+                &rows,
+                version.max(3),
+                self.object_hash(),
+                true,
+                &[],
+            )?;
             bytes.extend_from_slice(hash_bytes(self.object_hash(), &bytes)?.as_slice());
             Some(bytes)
         } else if index_changed

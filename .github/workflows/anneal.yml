@@ -4,44 +4,59 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Pull requests share one group per PR and cancel superseded runs. Every other
+# run is keyed by its commit, so merged `main` verification is never cancelled.
 concurrency:
-  group: anneal-${{ github.ref }}
-  cancel-in-progress: true
+  group: anneal-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
+    # Keep this name: it is the reported check. Pull requests that change no
+    # Anneal input finish successfully after the path check; `main` pushes and
+    # manual runs always verify in full.
     name: Verify kernel MIR (Profile v2)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - name: Check whether Anneal inputs changed
+        id: paths
+        run: python3 scripts/ci-changed-paths.py anneal
       - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        if: steps.paths.outputs.run == 'true'
         id: anneal-cache
         with:
           path: ~/.cargo/bin/cargo-anneal
           key: cargo-anneal-0.2.0-alpha.16-rustc-1.100.1-${{ runner.os }}-${{ runner.arch }}
       - name: Install pinned Rust toolchain
+        if: steps.paths.outputs.run == 'true'
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install pinned Anneal release
-        if: steps.anneal-cache.outputs.cache-hit != 'true'
+        if: steps.paths.outputs.run == 'true' && steps.anneal-cache.outputs.cache-hit != 'true'
         run: cargo +1.100.1 install --locked --version '=0.2.0-alpha.16' cargo-anneal
       - name: Set up Anneal
+        if: steps.paths.outputs.run == 'true'
         run: cargo +1.100.1 anneal setup --clear-old
       - name: Verify and inspect the selected unit
+        if: steps.paths.outputs.run == 'true'
         run: |
           mkdir -p target/anneal-receipts
           cargo anneal verify --request formal/anneal/request.json --receipt-out target/anneal-receipts/kernel.json
           cargo anneal inspect target/anneal-receipts/kernel.json
       - name: Reject kernel mutations
+        if: steps.paths.outputs.run == 'true'
         run: python3 formal/anneal/check_mutations.py --jobs 4 --receipt-out target/anneal-receipts/dag-mutant.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
+        if: always() && steps.paths.outputs.run == 'true'
         with:
           name: anneal-receipts-v3
           path: target/anneal-receipts/*.json

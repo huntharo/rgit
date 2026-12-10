@@ -4,13 +4,26 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Pull requests share one group per PR, so a rebase, force-push or follow-up
+# commit cancels the superseded run. Every other run gets a group keyed by its
+# commit, so merged `main` builds are never cancelled or replaced by a later
+# merge (a shared group would still drop all but one pending run).
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # CI builds are never reused incrementally. Line tables keep backtrace file
+  # and line numbers while skipping most debuginfo, which shrinks compile, link
+  # and cache size. Debug assertions and overflow checks are unchanged.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   policy:
@@ -22,11 +35,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: python3 scripts/check-policy.py
+      - run: python3 scripts/ci-changed-paths.py --self-test
+      - name: Restore loccount 2.29
+        id: loccount-cache
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: ~/.cache/rgit-ci/loccount-2.29
+          key: loccount-2.29-6fe73b03734517b73276cf21dad71c196602640d-${{ runner.os }}-${{ runner.arch }}
       - name: Install loccount 2.29
         id: loccount
         continue-on-error: true
+        env:
+          CACHED: ${{ steps.loccount-cache.outputs.cache-hit }}
         run: |
-          if command -v loccount >/dev/null && [[ "$(loccount -V)" == 'loccount 2.29' ]]; then
+          bin="$HOME/.cache/rgit-ci/loccount-2.29"
+          if [[ "$CACHED" == true ]] && [[ "$("$bin/loccount" -V)" == 'loccount 2.29' ]]; then
+            echo "$bin" >> "$GITHUB_PATH"
             exit 0
           fi
           git init "$RUNNER_TEMP/loccount"
@@ -36,7 +60,17 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/loccount-python"
           "$RUNNER_TEMP/loccount-python/bin/python3" -m pip install 'PyYAML==6.0.3'
           PATH="$RUNNER_TEMP/loccount-python/bin:$PATH" make -C "$RUNNER_TEMP/loccount" loccount
-          echo "$RUNNER_TEMP/loccount" >> "$GITHUB_PATH"
+          [[ "$("$RUNNER_TEMP/loccount/loccount" -V)" == 'loccount 2.29' ]]
+          mkdir -p "$bin"
+          cp "$RUNNER_TEMP/loccount/loccount" "$bin/loccount"
+          echo "$bin" >> "$GITHUB_PATH"
+          echo built=true >> "$GITHUB_OUTPUT"
+      - name: Save loccount 2.29
+        if: steps.loccount.outputs.built == 'true'
+        uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        with:
+          path: ~/.cache/rgit-ci/loccount-2.29
+          key: ${{ steps.loccount-cache.outputs.cache-primary-key }}
       - name: Record LOC report
         env:
           LOCCOUNT_INSTALL: ${{ steps.loccount.outcome }}
@@ -68,6 +102,10 @@ jobs:
           persist-credentials: false
       - run: rustup show
       - run: cargo fmt --all -- --check
+      # Pull requests restore the cache that `main` saved; only `main` writes it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-deny and cargo-about
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
@@ -82,27 +120,73 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Failpoints must stay inert in optimized builds even with the feature on.
       - run: cargo test --release -p rgit-core --features failpoints --lib --locked release_build_ignores_failpoint_environment
+  # The Linux matrix starts immediately for the fastest test feedback.
   test:
     name: Test (${{ matrix.os }}, Rust ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        rust: ["1.94.1"]
-        include:
-          - os: ubuntu-latest
-            rust: "1.88.0"
+        os: [ubuntu-latest]
+        rust: ["1.94.1", "1.88.0"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          fetch-depth: 2
           persist-credentials: false
-      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
-      - run: git --version
-      - run: cargo +${{ matrix.rust }} test --workspace --locked --no-fail-fast -- --nocapture
+      - name: Classify changed paths
+        id: paths
+        run: python3 scripts/ci-changed-paths.py rust-tests
+      - if: steps.paths.outputs.run == 'true'
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
+      - if: steps.paths.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rust-${{ matrix.rust }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: steps.paths.outputs.run == 'true'
+        run: git --version
+      - if: steps.paths.outputs.run == 'true'
+        run: cargo +${{ matrix.rust }} test --workspace --locked --no-fail-fast -- --nocapture
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
+  # macOS (10x) and Windows (2x) runners start only after policy, formatting,
+  # Clippy (which compiles every test target) and the dependency audit pass, so
+  # those failures never spend cross-platform runner minutes. The job name
+  # matches the Linux matrix so the required status checks are unchanged.
+  test-cross:
+    name: Test (${{ matrix.os }}, Rust ${{ matrix.rust }})
+    needs: [policy, style]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        rust: ["1.94.1"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify changed paths
+        id: paths
+        # Windows runners provide `python`; `python3` may be the Store stub.
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci-changed-paths.py rust-tests
+      - if: steps.paths.outputs.run == 'true'
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
+      - if: steps.paths.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rust-${{ matrix.rust }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: steps.paths.outputs.run == 'true'
+        run: git --version
+      - if: steps.paths.outputs.run == 'true'
+        run: cargo +${{ matrix.rust }} test --workspace --locked --no-fail-fast -- --nocapture
         env:
           GIT_CONFIG_NOSYSTEM: "1"
           GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
       - name: Check Windows FFI lint rules
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.paths.outputs.run == 'true'
         run: cargo +${{ matrix.rust }} clippy -p rgit-fs-win --all-targets --locked -- -D warnings

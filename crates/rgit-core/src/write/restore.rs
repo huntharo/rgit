@@ -11,7 +11,7 @@ use super::{
     LockFile,
     branch::{LocalRepository, WorkflowError},
     failpoint,
-    switch::{Checkout, IndexSnapshot, Tree, indexed, tree_index, validate_names},
+    switch::{Checkout, IndexSnapshot, Tree, indexed, tree_index_with, validate_names},
 };
 
 impl LocalRepository {
@@ -26,7 +26,8 @@ impl LocalRepository {
         let worktree = worktree || !staged;
         let wt = self.workdir()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let source = indexed(&snapshot.decode(self)?.entries)?;
+        let state = snapshot.decode(self)?;
+        let source = indexed(&state.entries)?;
         let db = self.store.object_database()?;
         let target = match revision {
             Some(revision) => {
@@ -60,7 +61,12 @@ impl LocalRepository {
             &db,
         )?;
         plan.refuse_untracked_overwrites(&source)?;
-        let lock = prepare_index(self, &snapshot, staged.then_some(&new_index))?;
+        let lock = prepare_index_with(
+            self,
+            &snapshot,
+            staged.then_some(&new_index),
+            &state.resolve_undo.records,
+        )?;
         failpoint("restore.before-worktree")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;
@@ -116,8 +122,18 @@ pub(super) fn prepare_index<'a>(
     snapshot: &IndexSnapshot,
     tree: Option<&Tree>,
 ) -> Result<LockFile<'a>, Error> {
+    prepare_index_with(repo, snapshot, tree, &[])
+}
+
+/// [`prepare_index`] for a projection that keeps resolve-undo `records`.
+pub(super) fn prepare_index_with<'a>(
+    repo: &'a LocalRepository,
+    snapshot: &IndexSnapshot,
+    tree: Option<&Tree>,
+    records: &[rgit_kernel::resolve_undo::Record],
+) -> Result<LockFile<'a>, Error> {
     let bytes = tree
-        .map(|tree| tree_index(repo, snapshot.bytes(), tree))
+        .map(|tree| tree_index_with(repo, snapshot.bytes(), tree, records))
         .transpose()?;
     prepare_index_bytes(repo, snapshot, bytes.as_deref())
 }

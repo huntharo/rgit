@@ -20,6 +20,7 @@ pub mod path;
 pub mod pktline;
 pub mod refname;
 pub mod reftable;
+pub mod resolve_undo;
 pub mod ssh_argv;
 pub mod sshsig;
 pub mod transport;

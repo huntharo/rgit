@@ -4,10 +4,20 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# Pull requests share one group per PR and cancel superseded runs. Every other
+# run is keyed by its commit, so merged `main` audits are never cancelled.
+concurrency:
+  group: formal-spec-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# No Lean cache: the whole job takes about 30 seconds (elan and Lean download
+# 14 s, both `lake build` steps 8 s), so restoring a Lean toolchain cache would
+# cost about as much as it saves. Revisit if the spec gains Lake dependencies.
 jobs:
   formal-spec:
     name: Lean build and traceability audit

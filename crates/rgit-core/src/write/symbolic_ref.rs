@@ -147,8 +147,8 @@ impl Repository {
         }
         if let Some(log) = log {
             validate_signature(&log.committer)?;
-            if log.message.is_empty() || log.message.iter().any(|b| matches!(b, 0 | b'\r' | b'\n'))
-            {
+            // Git logs a HEAD switch without `-m` using an empty message.
+            if log.message.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
                 return Err(Error::UnsupportedCapability(
                     "invalid symbolic-ref reflog message",
                 ));
