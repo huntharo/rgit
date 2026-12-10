@@ -570,6 +570,9 @@ fn end_is_escaped(spec: &[u8]) -> bool {
     spec.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
+/// Builds one requirement from an attribute name.
+type AttrConstructor = fn(Vec<u8>) -> AttrRequirement;
+
 fn parse_attrs(spec: &[u8], escaped_close: bool) -> Result<Vec<AttrRequirement>, PathspecError> {
     let fields: Vec<&[u8]> = spec
         .split(|&b| b == b' ')
@@ -581,7 +584,7 @@ fn parse_attrs(spec: &[u8], escaped_close: bool) -> Result<Vec<AttrRequirement>,
     let mut result = Vec::new();
     let last = fields.len() - 1;
     for (number, field) in fields.into_iter().enumerate() {
-        let (name, requirement, valued): (&[u8], fn(Vec<u8>) -> AttrRequirement, bool) =
+        let (name, requirement, valued): (&[u8], AttrConstructor, bool) =
             if let Some(name) = field.strip_prefix(b"-") {
                 (name, AttrRequirement::Unset, false)
             } else if let Some(name) = field.strip_prefix(b"!") {

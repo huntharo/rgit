@@ -1310,7 +1310,7 @@ fn run_in_directory(
                 path.starts_with(b":") || path.iter().any(|byte| b"*?[\\".contains(byte))
             });
             if magic {
-                let specs: Vec<&BStr> = paths.iter().map(|path| BStr::new(path)).collect();
+                let specs: Vec<&BStr> = paths.iter().map(BStr::new).collect();
                 let result = repo
                     .add_with_options(&specs, rgit_core::write::AddOptions { update, all, force });
                 if let Err(rgit_core::Error::Other(error)) = &result

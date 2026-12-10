@@ -435,7 +435,7 @@ fn bytes_are_preserved_and_unsafe_components_refused() -> Result<(), Error> {
             bad.to_vec()
         };
         assert!(
-            Pathspecs::new(&[bad.clone()]).is_err(),
+            Pathspecs::new(std::slice::from_ref(&bad)).is_err(),
             "{}",
             String::from_utf8_lossy(&bad)
         );

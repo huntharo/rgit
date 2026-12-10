@@ -594,29 +594,9 @@ fn partial_stash_failpoints_recover_with_independent_oracle() -> Result {
         assert!(root.join(".git/index.lock").exists(), "{hash}/{backend}");
         let retry = rgit(&root, &args)?;
         assert!(!retry.status.success(), "a held lock must refuse the retry");
-        fs::remove_file(root.join(".git/index.lock"))?;
-        fs::remove_file(root.join(".git/HEAD.lock")).ok();
-        for stale in [
-            "refs/stash.lock",
-            "logs/refs/stash.lock",
-            "packed-refs.lock",
-        ] {
-            fs::remove_file(root.join(".git").join(stale)).ok();
-        }
-        for entry in fs::read_dir(root.join(".git/refs/heads"))? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "lock") {
-                fs::remove_file(path)?;
-            }
-        }
-        if backend == "reftable" {
-            for entry in fs::read_dir(root.join(".git/reftable"))? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|ext| ext == "lock") {
-                    fs::remove_file(path)?;
-                }
-            }
-        }
+        // Operator recovery after confirming the writer exited.
+        let removed = remove_locks(&root.join(".git"))?;
+        assert!(removed >= 2, "{hash}/{backend}: {removed} locks");
         assert_eq!(porcelain(&root)?, before, "{hash}/{backend} crash");
         assert!(git_ok(&root, &["stash", "list"])?.is_empty());
         let retry = rgit(&root, &args)?;
@@ -629,4 +609,21 @@ fn partial_stash_failpoints_recover_with_independent_oracle() -> Result {
         git_ok(&root, &["fsck", "--strict"])?;
     }
     Ok(())
+}
+
+fn remove_locks(dir: &Path) -> Result<usize> {
+    let mut removed = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            if path.file_name().is_some_and(|name| name != "objects") {
+                removed += remove_locks(&path)?;
+            }
+        } else if path.extension().is_some_and(|ext| ext == "lock") {
+            fs::remove_file(path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
