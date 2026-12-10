@@ -347,8 +347,19 @@ impl<'a> LockFile<'a> {
                 tests::after_rename_hook();
                 #[cfg(not(windows))]
                 {
+                    super::failpoint("lock.renamed-unverified")
+                        .map_err(|source| unsynced(target_display.clone(), source))?;
                     let observed = root.lstat(target_rel).ok().flatten();
-                    if observed.and_then(|meta| Identity::of_id(meta.id)) != Some(self.identity) {
+                    // Our lock was released by the rename, so a successor
+                    // writer may already have taken the lock and replaced
+                    // (or removed) the target. That successor observed our
+                    // publication, which happened inside the held directory.
+                    // The outcome is uncertain only when the root no longer
+                    // reaches that directory, not merely when the target
+                    // changed after us (PWR-504).
+                    if observed.and_then(|meta| Identity::of_id(meta.id)) != Some(self.identity)
+                        && !self.parent_reachable_from_root()
+                    {
                         return Err(Error::Other(Box::new(LockPublishedUnreachableError {
                             target: target_display,
                             observed: observed.map(|meta| (meta.id.volume, meta.id.index)),
@@ -529,9 +540,11 @@ impl std::error::Error for LockPublishedUnsyncedError {
 }
 
 /// The lock was renamed over its target inside the held parent directory,
-/// but afterwards the root anchor does not reach our file at the target's
-/// name: the parent was moved or replaced, or another writer replaced the
-/// target after us. The content was published inside the original directory,
+/// but afterwards the root anchor does not reach that directory at its name
+/// (it was moved or replaced), so it does not reach our file at the target's
+/// name either. A target replaced by a later writer while the held directory
+/// stays reachable is not this error: that writer took the lock after our
+/// publication. The content was published inside the original directory,
 /// which may no longer be reachable at that name; the outcome is uncertain,
 /// not "unchanged", and nothing is rolled back. Returned inside
 /// [`Error::Other`].
@@ -559,8 +572,8 @@ impl std::fmt::Display for LockPublishedUnreachableError {
         write!(
             f,
             "renamed the lock over {} inside its original directory, but that name no \
-             longer reaches the published file (the directory was moved or replaced, or \
-             another writer replaced the target); the outcome is uncertain",
+             longer reaches the published file (the directory was moved or replaced); \
+             the outcome is uncertain",
             self.target.display()
         )
     }
@@ -1556,6 +1569,70 @@ mod tests {
         assert_eq!(std::fs::read(heads.join("main"))?, b"decoy");
         assert_eq!(decoy_before()?.len(), 1);
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// PWR-504: the rename releases our lock, so a successor writer can take
+    /// it and replace (or remove) the target before our post-rename identity
+    /// check runs. The successor observed our publication inside the
+    /// reachable directory; reporting `LockPublishedUnreachableError` here
+    /// was the `reftable_lifecycle` CI flake. The interleaving is forced
+    /// deterministically at the exact window with the test-only hook, for a
+    /// root-level target and a nested one, replacement and removal.
+    #[cfg(unix)]
+    #[test]
+    fn anchored_lock_superseded_by_successor_after_rename_is_published() -> Result<(), Error> {
+        use crate::fsx::Root;
+        for (target, remove) in [
+            ("index", false),
+            ("refs/heads/main", false),
+            ("reftable/tables.list", false),
+            ("refs/heads/main", true),
+        ] {
+            let dir = scratch("lock-successor")?;
+            let path = dir.join(target);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, b"old")?;
+            let anchor = Anchor::open(&dir, Root::GitDir)?;
+            let mut lock = LockFile::acquire_at(&anchor, target.as_bytes())?;
+            lock.write_all(b"ours")?;
+            let (successor_dir, successor_path) = (dir.clone(), path.clone());
+            let successor = std::rc::Rc::new(std::cell::Cell::new(false));
+            let ran = successor.clone();
+            AFTER_RENAME.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    // The successor read our published content under its lock.
+                    let seen = std::fs::read(&successor_path);
+                    assert_eq!(seen.ok().as_deref(), Some(&b"ours"[..]));
+                    let anchor = Anchor::open(&successor_dir, Root::GitDir);
+                    let committed = anchor.and_then(|anchor| {
+                        let mut next = LockFile::acquire_at(&anchor, target.as_bytes())?;
+                        if remove {
+                            std::fs::remove_file(&successor_path)?;
+                            drop(next);
+                            Ok(())
+                        } else {
+                            next.write_all(b"successor")?;
+                            next.commit()
+                        }
+                    });
+                    assert!(committed.is_ok(), "{committed:?}");
+                    ran.set(true);
+                }));
+            });
+            let result = lock.commit();
+            assert!(successor.get(), "{target}: the interleaving did not run");
+            assert!(result.is_ok(), "{target} remove={remove}: {result:?}");
+            if remove {
+                assert!(!path.exists(), "{target}");
+            } else {
+                assert_eq!(std::fs::read(&path)?, b"successor", "{target}");
+            }
+            assert!(!dir.join(format!("{target}.lock")).exists(), "{target}");
+            std::fs::remove_dir_all(&dir)?;
+        }
         Ok(())
     }
 

@@ -576,7 +576,8 @@ impl Repository {
         mailmap: Option<&Mailmap>,
     ) -> Result<Vec<HistoryEntry>, Error> {
         let paths = options.paths;
-        let topo = options.graph;
+        // Like Git, line history implies topological order (PWR-504).
+        let topo = options.graph || options.line_trace.is_some();
         let walk = &options.walk;
         let limit = walk.max_count.unwrap_or(usize::MAX);
         validate_pathspecs(paths)?;
@@ -585,7 +586,7 @@ impl Repository {
                 "--follow requires one file path",
             ));
         }
-        if topo && walk.reverse {
+        if options.graph && walk.reverse {
             return Err(Error::UnsupportedCapability(
                 "--graph and --reverse are incompatible",
             ));
@@ -682,7 +683,7 @@ impl Repository {
                     .transpose()?
                     .unwrap_or_default();
                 line_trace::walk(
-                    &mut changes.objects,
+                    &mut changes,
                     &nodes,
                     tips[0].0,
                     &excluded,

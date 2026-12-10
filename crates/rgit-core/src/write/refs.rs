@@ -990,8 +990,8 @@ impl std::error::Error for RefPublishedUnsyncedError {
 
 /// The reference's lock WAS renamed over it inside the directory held since
 /// the lock was taken, but afterwards the reference's name no longer reaches
-/// the published file (the directory was moved or replaced, or another writer
-/// replaced the reference). The state is uncertain, never "not updated", and
+/// the published file (the directory was moved or replaced). A reference
+/// replaced by a later writer is not this error. The state is uncertain, never "not updated", and
 /// nothing is rolled back. If `logged()`, its reflogs record the update.
 /// Returned inside [`Error::Other`].
 #[derive(Debug)]

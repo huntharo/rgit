@@ -107,6 +107,9 @@ impl GitModules {
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let config = Config::parse(bytes.to_vec())?;
         let mut modules: Vec<ModuleEntry> = Vec::new();
+        // Name to record index: one lookup per entry keeps parsing linear in
+        // untrusted repository content (PWR-504).
+        let mut by_name = std::collections::HashMap::<&[u8], usize>::new();
         for entry in config.entries() {
             if !entry.section.eq_ignore_ascii_case(b"submodule") {
                 // Git never consults other sections of this file.
@@ -117,16 +120,13 @@ impl GitModules {
                 .as_deref()
                 .ok_or_else(|| store_corrupt("Missing submodule name"))?;
             validate_name(name)?;
-            let index = match modules.iter().position(|module| module.name == name) {
-                Some(index) => index,
-                None => {
-                    modules.push(ModuleEntry {
-                        name: name.to_vec(),
-                        ..ModuleEntry::default()
-                    });
-                    modules.len() - 1
-                }
-            };
+            let index = *by_name.entry(name).or_insert_with(|| {
+                modules.push(ModuleEntry {
+                    name: name.to_vec(),
+                    ..ModuleEntry::default()
+                });
+                modules.len() - 1
+            });
             let module = &mut modules[index];
             let value = entry.value.as_deref();
             let text = || value.ok_or_else(|| store_corrupt("Missing .gitmodules value"));
@@ -425,6 +425,46 @@ mod tests {
     use super::*;
 
     type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    /// PWR-504 n/8n probe: `.gitmodules` comes from untrusted repository
+    /// content and is parsed by `status` and `diff`. Each entry used to scan
+    /// every record before it (O(n^2) in the number of sections); with a
+    /// name index the parse grows linearly. Linear growth is about 8x here,
+    /// quadratic about 64x; the best of three runs absorbs timer noise.
+    #[test]
+    fn parse_scales_linearly_in_module_count() -> Result {
+        let fixture = |count: usize| {
+            let mut bytes = Vec::new();
+            for index in 0..count {
+                bytes.extend_from_slice(
+                    format!(
+                        "[submodule \"module-{index:06}\"]\n\tpath = deps/m{index:06}\n\turl = ../m{index:06}.git\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            bytes
+        };
+        let time = |bytes: &[u8], count: usize| -> std::result::Result<f64, Error> {
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                let parsed = GitModules::parse(bytes)?;
+                best = best.min(start.elapsed().as_secs_f64());
+                assert_eq!(parsed.modules.len(), count);
+            }
+            Ok(best)
+        };
+        let (small, large) = (2_000, 16_000);
+        let small_time = time(&fixture(small), small)?;
+        let large_time = time(&fixture(large), large)?;
+        let ratio = large_time / small_time.max(1e-6);
+        assert!(
+            ratio < 24.0,
+            "8x modules took {ratio:.1}x as long ({small_time:.4}s -> {large_time:.4}s)"
+        );
+        Ok(())
+    }
 
     #[test]
     fn parse_serialize_round_trip() -> Result {
