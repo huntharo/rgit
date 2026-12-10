@@ -17,6 +17,7 @@ use crate::{
 use super::{
     Cancellation, Error, Options, RemoteRef, RemoteRefs, check_configuration,
     client::Connection,
+    promisor::Filter,
     quarantine::{check_store, links},
     shallow::{self, Boundaries, Depth},
     wire,
@@ -25,6 +26,15 @@ use super::{
 pub(super) enum Peer<'a> {
     Network(Box<Connection<'a>>),
     Local(Box<Repository>, &'a Cancellation),
+}
+
+pub(super) struct FetchRequest<'a> {
+    pub hash: HashKind,
+    pub wants: &'a BTreeSet<Oid>,
+    pub previous: &'a Boundaries,
+    pub depth: Depth,
+    pub filter: Option<Filter>,
+    pub haves: &'a BTreeSet<Oid>,
 }
 
 impl<'a> Peer<'a> {
@@ -64,40 +74,50 @@ impl<'a> Peer<'a> {
     }
 
     pub(super) fn list(&mut self) -> Result<RemoteRefs, Error> {
+        self.list_for_fetch(false)
+    }
+
+    pub(super) fn list_for_fetch(&mut self, filter: bool) -> Result<RemoteRefs, Error> {
         let result = match self {
-            Self::Network(connection) => wire::ls_refs(connection),
+            Self::Network(connection) => wire::ls_refs(connection, filter),
             Self::Local(repo, cancel) => list(repo, cancel),
         };
         self.cancel().finish(result)
     }
 
+    pub(super) fn bundle_uris(&mut self) -> Result<Vec<Vec<u8>>, Error> {
+        match self {
+            Self::Network(connection) => wire::bundle_uris(connection),
+            Self::Local(_, _) => Ok(Vec::new()),
+        }
+    }
+
     pub(super) fn fetch(
         &mut self,
-        hash: HashKind,
-        wants: &BTreeSet<Oid>,
-        previous: &Boundaries,
-        depth: Depth,
+        plan: &FetchRequest<'_>,
         tags: &[&RemoteRef],
         out: &mut impl Write,
     ) -> Result<Boundaries, Error> {
         match self {
-            Self::Network(connection) => wire::fetch(
-                connection,
-                hash,
-                wants,
-                previous,
-                depth,
-                !tags.is_empty(),
-                out,
-            ),
+            Self::Network(connection) => wire::fetch(connection, plan, !tags.is_empty(), out),
             Self::Local(repo, cancel) => {
-                let boundaries = select_boundaries(repo, wants, previous, depth, cancel)?;
+                if repo.object_hash() != plan.hash {
+                    return Err(Error::Protocol(
+                        "remote object format differs from local repository",
+                    ));
+                }
+                let boundaries =
+                    select_boundaries(repo, plan.wants, plan.previous, plan.depth, cancel)?;
                 let pack = super::push::encode_pack(
                     repo,
-                    wants.iter().copied(),
+                    plan.wants.iter().copied(),
                     &boundaries,
                     tags,
-                    true,
+                    super::push::PackSelection {
+                        ofs_delta: true,
+                        filter: plan.filter,
+                        haves: plan.haves,
+                    },
                     cancel,
                 )?;
                 out.write_all(&pack)?;
@@ -109,7 +129,7 @@ impl<'a> Peer<'a> {
 
 pub(super) fn list(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRefs, Error> {
     let (branch, head) = repo.inner.head_reference()?;
-    let db = repo.inner.object_database()?;
+    let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
     let mut refs = vec![RemoteRef {
         name: b"HEAD".to_vec(),
@@ -155,7 +175,7 @@ fn select_boundaries(
     if depth == Depth::Keep && next.is_empty() && source.is_empty() {
         return Ok(next);
     }
-    let db = repo.inner.object_database()?;
+    let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
     let mut pending = VecDeque::new();
     for &id in wants {

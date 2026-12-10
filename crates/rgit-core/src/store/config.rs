@@ -282,7 +282,7 @@ fn integer(value: &[u8]) -> Option<i64> {
     i64::try_from(signed.checked_mul(multiplier)?).ok()
 }
 
-fn boolean(entry: &Entry) -> Result<bool, Error> {
+pub(crate) fn boolean(entry: &Entry) -> Result<bool, Error> {
     let Some(value) = entry.value.as_deref() else {
         return Ok(true);
     };
@@ -331,7 +331,7 @@ impl Config {
             );
             let v1 = matches!(
                 entry.name.as_slice(),
-                b"objectformat" | b"refstorage" | b"relativeworktrees"
+                b"objectformat" | b"refstorage" | b"relativeworktrees" | b"partialclone"
             );
             let known_v1 = v1 || entry.name == b"compatobjectformat";
             if if version == 0 {

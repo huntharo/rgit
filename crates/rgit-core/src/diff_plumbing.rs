@@ -306,6 +306,15 @@ fn collect_stats(
     rows: &mut [RawDiff],
     versions: &mut BTreeMap<Vec<u8>, Version>,
 ) -> Result<(), Error> {
+    objects.prefetch(rows.iter().flat_map(|row| {
+        [row.old, row.new]
+            .into_iter()
+            .flatten()
+            .filter(|endpoint| {
+                !endpoint.id.is_null() && matches!(endpoint.mode, 0o100644 | 0o100755 | 0o120000)
+            })
+            .map(|endpoint| endpoint.id)
+    }))?;
     for row in rows {
         if row.status == b'U' {
             return Err(Error::UnsupportedCapability(

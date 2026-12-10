@@ -28,6 +28,14 @@ pub struct Object {
 
 impl Repository {
     pub fn object_database(&self) -> Result<ObjectDatabase, Error> {
+        let mut db = self.local_object_database()?;
+        if crate::transport::promisor::configured(self) {
+            db.promisor = Some(Box::new(self.clone()));
+        }
+        Ok(db)
+    }
+
+    pub(crate) fn local_object_database(&self) -> Result<ObjectDatabase, Error> {
         ObjectDatabase::open(self.shared(), self.format().hash)
     }
 }
@@ -37,6 +45,7 @@ impl Repository {
 pub struct ObjectDatabase {
     objects: Anchor,
     kind: HashKind,
+    promisor: Option<Box<Repository>>,
 }
 
 impl ObjectDatabase {
@@ -45,7 +54,15 @@ impl ObjectDatabase {
         if objects.lstat(b"info/alternates")?.is_some() {
             return Err(Error::Unsupported("object alternates"));
         }
-        Ok(Self { objects, kind })
+        Ok(Self {
+            objects,
+            kind,
+            promisor: None,
+        })
+    }
+
+    pub(crate) fn prefetch(&self, ids: impl IntoIterator<Item = Oid>) -> Result<(), Error> {
+        ReadSession::new(self).prefetch(ids)
     }
 
     pub fn read(&self, oid: Oid) -> Result<Object, Error> {
@@ -64,6 +81,12 @@ impl ObjectDatabase {
         let mut session = ReadSession::new(self);
         session.peel(oid, None)
     }
+}
+
+fn loose_path(oid: Oid) -> Result<Vec<u8>, Error> {
+    let mut path = oid.to_hex()?;
+    path.insert(2, b'/');
+    Ok(path)
 }
 
 #[derive(Default)]
@@ -93,6 +116,56 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn read_packed(&mut self, oid: Oid) -> Result<Object, Error> {
+        match self.read_packed_local(oid) {
+            Err(Error::MissingObject(missing))
+                if missing == oid && self.db.borrow().promisor.is_some() =>
+            {
+                self.prefetch([oid])?;
+                if let Some(object) = loose::read(&self.db.borrow().objects, oid)? {
+                    return Ok(object);
+                }
+                self.read_packed_local(oid)
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) fn prefetch(&mut self, ids: impl IntoIterator<Item = Oid>) -> Result<(), Error> {
+        if self.db.borrow().promisor.is_none() {
+            return Ok(());
+        }
+        // Another process may already have installed a promised pack.
+        self.catalog = None;
+        let mut missing = BTreeSet::new();
+        for oid in ids {
+            if !self.contains_local(oid)? {
+                missing.insert(oid);
+            }
+        }
+        if let Some(repo) = &self.db.borrow().promisor {
+            crate::transport::promisor::fetch_missing(repo, missing)?;
+        }
+        self.catalog = None;
+        Ok(())
+    }
+
+    pub(crate) fn contains_local(&mut self, oid: Oid) -> Result<bool, Error> {
+        let db = self.db.borrow();
+        if oid.kind() != db.kind {
+            return Err(Error::Malformed("object ID for this repository"));
+        }
+        if db.objects.lstat(&loose_path(oid)?)?.is_some() {
+            return Ok(true);
+        }
+        self.with_catalog(|_, catalog| {
+            Ok(match catalog {
+                Some(catalog) => catalog.lookup(oid)?.is_some(),
+                None => false,
+            })
+        })
+    }
+
+    fn read_packed_local(&mut self, oid: Oid) -> Result<Object, Error> {
         self.with_catalog(|db, catalog| {
             let catalog = catalog.ok_or(Error::MissingObject(oid))?;
             let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;

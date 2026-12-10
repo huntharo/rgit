@@ -85,6 +85,22 @@ impl<'a> ObjectReader<'a> {
         })
     }
 
+    /// Batch already-known full object names. Revision expressions can be
+    /// resolved individually without driving a second graph walk here.
+    pub fn prefetch_exact<'b>(
+        &mut self,
+        names: impl IntoIterator<Item = &'b [u8]>,
+    ) -> Result<(), Error> {
+        let width = self.repo.object_hash().byte_len() * 2;
+        self.objects.prefetch(
+            names
+                .into_iter()
+                .filter(|name| name.len() == width && name.iter().all(u8::is_ascii_hexdigit))
+                .filter_map(|name| ObjectId::from_hex(&name.to_ascii_lowercase()).ok())
+                .filter(|id| !id.is_null()),
+        )
+    }
+
     pub fn get(&mut self, revision: &BStr) -> Result<Option<Object>, Error> {
         let id = match self.repo.resolve(revision) {
             Ok(id) => id,

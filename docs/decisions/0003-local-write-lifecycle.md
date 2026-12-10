@@ -162,9 +162,31 @@ clearing only locks owned by the interrupted process.
 | `submodule.add-before-publication` | Module checkout published, superproject index and metadata preimages visible |
 | `submodule.add-before-index` | Worktree metadata published, both staged entries still absent from the index |
 | `submodule.deinit-before-config` | Worktree cleared, local configuration still visible |
-| `bundle.before-pack-install` | Bundle pack and index staged in object quarantine |
-| `transport.pack-before-index` | Complete pack durable, pack index still private |
 
+
+## Partial packs and bundle seeds
+
+Filtered fetch verifies every advertised tip, checks each present object's
+link types, and permits absent reachable objects according to the negotiated
+filter. Lazy fetch verifies every explicitly requested object ID. A partial
+transfer publishes its promisor config under a compare-and-swap lock before
+installing the first partial pack. Under the pack index lock, a synced marker
+is published by no-replace rename before the pack is linked and its index is
+renamed. A crash can leave an orphan marker or a marked, unindexed pack. An
+independent reader can still see the previous indexed ODB and refs.
+
+Bundle bytes are downloaded into a private anchored directory and passed
+through the bundle verifier and pack quarantine. Advertised bundle tips feed
+negotiation after verification. Remote tracking refs follow the ordinary
+fetch transaction. The clone checkout and all seed packs stay in the private
+clone directory until its final rename.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `transport.promisor-before-pack` | Config and marker are durable. The new pack and index are still private. |
+| `transport.pack-before-index` | The complete pack is durable. Any required marker is already visible, and the index remains private. |
+| `bundle-uri.before-quarantine` | Downloaded bytes remain private. The verifier has installed no pack from this download. |
+| `bundle.before-pack-install` | The bundle passed verification. Its pack and index remain in quarantine. |
 
 ## Bitmap and rerere publication
 
