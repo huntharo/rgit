@@ -10,7 +10,7 @@ const MAX_DEPTH: usize = 24;
 const QUICK_DISTANCE: usize = 32;
 const HISTOGRAM_OCCURRENCES: usize = 64;
 
-pub(super) fn align<T: Eq + Hash>(old: &[T], new: &[T], kind: DiffAlgorithm) -> Vec<DiffOp> {
+pub(crate) fn align<T: Eq + Hash>(old: &[T], new: &[T], kind: DiffAlgorithm) -> Vec<DiffOp> {
     let mut intern = HashMap::new();
     let mut next = 0;
     let [old, new] = [old, new].map(|lines| {

@@ -8,7 +8,8 @@ use std::{
 use crate::{
     BStr, Error, GraphLimits, IndexEntry, ObjectId, ObjectKind, Repository,
     diff::{diff_blob, render_change, render_patch},
-    grep::Pattern,
+    diff_options::{ContentDiff, TextChanges, is_binary},
+    grep::{Pattern, extended::Regex},
     inspection::{InspectionObjects, decode_tree, store_corrupt, tree_mode_bits, validate_path},
     log_show::{
         Commit, CommitDiff, Decorate, FileChange, HistoryDiff, HistoryEntry, HistoryOptions,
@@ -19,6 +20,9 @@ use crate::{
     rev_list::RevListOptions,
     store::odb::ReadSession,
 };
+
+mod line_trace;
+pub use line_trace::LineTrace;
 
 #[derive(Default)]
 pub struct FilterOptions {
@@ -299,11 +303,47 @@ impl TreeChanges {
 }
 
 pub(crate) struct Pickaxe {
-    needle: Vec<u8>,
-    prefix: Vec<usize>,
-    fold: bool,
+    pattern: Occurrences,
     counts: HashMap<ObjectId, usize>,
     bytes: usize,
+}
+
+enum Occurrences {
+    Literal {
+        needle: Vec<u8>,
+        prefix: Vec<usize>,
+        fold: bool,
+    },
+    Regex {
+        pattern: Regex,
+        fold: bool,
+        work: usize,
+    },
+}
+
+enum ChangeFilter {
+    Count(Pickaxe),
+    Lines {
+        pattern: Pattern,
+        work: usize,
+        bytes: usize,
+        states: Vec<bool>,
+        folded: Option<Vec<u8>>,
+    },
+}
+
+const PICKAXE_BYTE_LIMIT: usize = 512 * 1024 * 1024;
+const PICKAXE_WORK_LIMIT: usize = 128 * 1024 * 1024;
+
+fn track_blob_bytes(total: &mut usize, count: usize) -> Result<(), Error> {
+    *total = total.saturating_add(count);
+    if *total > PICKAXE_BYTE_LIMIT {
+        return Err(Error::GraphLimit {
+            resource: "pickaxe blob bytes",
+            limit: PICKAXE_BYTE_LIMIT,
+        });
+    }
+    Ok(())
 }
 
 impl Pickaxe {
@@ -327,9 +367,11 @@ impl Pickaxe {
             prefix[i] = n + usize::from(needle[n] == needle[i]);
         }
         Ok(Self {
-            needle,
-            prefix,
-            fold,
+            pattern: Occurrences::Literal {
+                needle,
+                prefix,
+                fold,
+            },
             counts: HashMap::new(),
             bytes: 0,
         })
@@ -347,29 +389,6 @@ impl Pickaxe {
         Ok(self.count(objects, old)? != self.count(objects, new)?)
     }
 
-    fn filter(
-        &mut self,
-        objects: &mut InspectionObjects,
-        changes: Changes,
-        keep_all: bool,
-    ) -> Result<Changes, Error> {
-        let mut matching = Changes::new();
-        if keep_all {
-            for row in changes.values() {
-                if self.matches(objects, row.before.as_ref(), row.after.as_ref())? {
-                    return Ok(changes);
-                }
-            }
-        } else {
-            for (path, row) in changes {
-                if self.matches(objects, row.before.as_ref(), row.after.as_ref())? {
-                    matching.insert(path, row);
-                }
-            }
-        }
-        Ok(matching)
-    }
-
     fn count(
         &mut self,
         objects: &mut InspectionObjects,
@@ -382,32 +401,153 @@ impl Pickaxe {
             return Ok(count);
         }
         let data = diff_blob(objects, entry)?.data;
-        self.bytes += data.len();
-        if self.bytes > 512 * 1024 * 1024 {
-            return Err(Error::GraphLimit {
-                resource: "pickaxe blob bytes",
-                limit: 512 * 1024 * 1024,
-            });
-        }
-        let mut matched = 0;
-        let mut count = 0;
-        for byte in data {
-            let byte = if self.fold {
-                byte.to_ascii_lowercase()
-            } else {
-                byte
-            };
-            while matched > 0 && self.needle[matched] != byte {
-                matched = self.prefix[matched - 1];
+        track_blob_bytes(&mut self.bytes, data.len())?;
+        let count = match &mut self.pattern {
+            Occurrences::Regex {
+                pattern,
+                fold,
+                work,
+            } => pattern.count(&data, *fold, work)?,
+            Occurrences::Literal {
+                needle,
+                prefix,
+                fold,
+            } => {
+                let mut matched = 0;
+                let mut count = 0;
+                for byte in data {
+                    let byte = if *fold {
+                        byte.to_ascii_lowercase()
+                    } else {
+                        byte
+                    };
+                    while matched > 0 && needle[matched] != byte {
+                        matched = prefix[matched - 1];
+                    }
+                    matched += usize::from(needle[matched] == byte);
+                    if matched == needle.len() {
+                        count += 1;
+                        matched = 0;
+                    }
+                }
+                count
             }
-            matched += usize::from(self.needle[matched] == byte);
-            if matched == self.needle.len() {
-                count += 1;
-                matched = 0;
-            }
-        }
+        };
         self.counts.insert(entry.id, count);
         Ok(count)
+    }
+}
+
+impl ChangeFilter {
+    fn compile(options: &HistoryOptions<'_>) -> Result<Option<Self>, Error> {
+        let fold = options.filters.ignore_case;
+        if let Some(expression) = options.pickaxe_lines {
+            return Ok(Some(Self::Lines {
+                pattern: Pattern::Extended(Regex::compile(expression, fold)?),
+                work: PICKAXE_WORK_LIMIT,
+                bytes: 0,
+                states: Vec::new(),
+                folded: fold.then(Vec::new),
+            }));
+        }
+        options
+            .pickaxe
+            .map(|needle| {
+                if options.pickaxe_regex {
+                    if needle.is_empty() {
+                        return Err(Error::UnsupportedCapability(
+                            "pickaxe requires a nonempty string",
+                        ));
+                    }
+                    Ok(Self::Count(Pickaxe {
+                        pattern: Occurrences::Regex {
+                            pattern: Regex::compile(needle, fold)?,
+                            fold,
+                            work: PICKAXE_WORK_LIMIT,
+                        },
+                        counts: HashMap::new(),
+                        bytes: 0,
+                    }))
+                } else {
+                    Pickaxe::new(needle, fold).map(Self::Count)
+                }
+            })
+            .transpose()
+    }
+
+    fn filter(
+        &mut self,
+        objects: &mut InspectionObjects,
+        changes: Changes,
+        keep_all: bool,
+    ) -> Result<Changes, Error> {
+        let mut matching = Changes::new();
+        if keep_all {
+            for row in changes.values() {
+                if self.matches(objects, row)? {
+                    return Ok(changes);
+                }
+            }
+        } else {
+            for (path, row) in changes {
+                if self.matches(objects, &row)? {
+                    matching.insert(path, row);
+                }
+            }
+        }
+        Ok(matching)
+    }
+
+    fn matches(&mut self, objects: &mut InspectionObjects, row: &Change) -> Result<bool, Error> {
+        let old = row.before.as_ref();
+        let new = row.after.as_ref();
+        match self {
+            Self::Count(pickaxe) => pickaxe.matches(objects, old, new),
+            Self::Lines {
+                pattern,
+                work,
+                bytes,
+                states,
+                folded,
+            } => {
+                if old.map(|entry| entry.id) == new.map(|entry| entry.id) {
+                    return Ok(false);
+                }
+                let mut data = |entry: Option<&IndexEntry>| {
+                    entry
+                        .filter(|entry| entry.mode != 0o160000)
+                        .map(|entry| diff_blob(objects, entry).map(|blob| blob.data))
+                        .transpose()
+                        .map(Option::unwrap_or_default)
+                };
+                let (old, new) = (data(old)?, data(new)?);
+                track_blob_bytes(bytes, old.len().saturating_add(new.len()))?;
+                if !is_binary(&old, &new) {
+                    let diff = TextChanges::new(
+                        &old,
+                        &new,
+                        &ContentDiff {
+                            context: 0,
+                            ..ContentDiff::default()
+                        },
+                    );
+                    for line in diff.changed_lines() {
+                        let line = line.strip_suffix(b"\n").unwrap_or(line);
+                        let line = if let Some(buffer) = folded {
+                            buffer.clear();
+                            buffer.extend(line.iter().map(u8::to_ascii_lowercase));
+                            buffer.as_slice()
+                        } else {
+                            line
+                        };
+                        if pattern.matches(line, states, work)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -451,16 +591,24 @@ impl Repository {
             ));
         }
         let mut filter = options.filters.compile()?;
-        let mut pickaxe = options
-            .pickaxe
-            .map(|needle| Pickaxe::new(needle, options.filters.ignore_case))
-            .transpose()?;
+        let mut pickaxe = ChangeFilter::compile(options)?;
         let common = self.common_anchor()?;
         let limits = GraphLimits::default();
         let shallow = self.history_boundaries(&common, limits)?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut changes = TreeChanges::new(self)?;
         let (tips, exclude) = self.log_tips(revisions, walk)?;
+        if options.line_trace.is_some()
+            && (tips.len() != 1
+                || !paths.is_empty()
+                || options.follow
+                || pickaxe.is_some()
+                || options.diff == HistoryDiff::Stat)
+        {
+            return Err(Error::UnsupportedCapability(
+                "-L requires one starting revision and no path, follow, pickaxe or stat options",
+            ));
+        }
         let mut sources = HashMap::new();
         for (index, (tip, _)) in tips.iter().enumerate() {
             sources.entry(*tip).or_insert(index);
@@ -525,6 +673,30 @@ impl Repository {
             }
         }
 
+        let mut trace = options
+            .line_trace
+            .map(|spec| {
+                let algorithm = self
+                    .config_value("diff.algorithm")
+                    .map(crate::diff_options::DiffAlgorithm::parse)
+                    .transpose()?
+                    .unwrap_or_default();
+                line_trace::walk(
+                    &mut changes.objects,
+                    &nodes,
+                    tips[0].0,
+                    &excluded,
+                    spec,
+                    line_trace::TraceOptions {
+                        first_parent: walk.first_parent,
+                        style: options.diff,
+                        algorithm,
+                        abbreviation: options.abbreviation.unwrap_or(7),
+                    },
+                )
+            })
+            .transpose()?;
+
         let mut visible = HashMap::new();
         let mut children = HashMap::<_, usize>::new();
         pending.extend(tips.iter().rev().map(|(id, _)| *id));
@@ -551,6 +723,13 @@ impl Repository {
             let tracked = followed.get(&id).cloned();
             let active = tracked.as_ref().map_or(paths, std::slice::from_ref);
             let tree = node.tree;
+            if let Some(trace) = &trace {
+                let Some(entry) = trace.get(&id) else {
+                    continue;
+                };
+                show = entry.output.is_some();
+                parents.clone_from(&entry.parents);
+            }
             if !active.is_empty() {
                 if parents.is_empty() {
                     show = !changes.between(None, tree, active)?.is_empty();
@@ -637,7 +816,8 @@ impl Repository {
                 )?
             {
                 let paths = followed.get(&id).map_or(paths, std::slice::from_ref);
-                let mut pair = if (!merge || walk.first_parent)
+                let mut pair = if trace.is_none()
+                    && (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some())
                 {
                     changes.between(
@@ -686,7 +866,12 @@ impl Repository {
                     if skip > 0 {
                         skip -= 1;
                     } else {
-                        let (diff, files) = if classified
+                        let (diff, files) = if let Some(trace) = &mut trace {
+                            trace
+                                .get_mut(&id)
+                                .and_then(|row| row.output.take())
+                                .ok_or_else(|| store_corrupt("Missing selected line history"))?
+                        } else if classified
                             && options.diff != HistoryDiff::None
                             && !options.follow
                             && pickaxe.is_none()

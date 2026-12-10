@@ -185,8 +185,10 @@ impl<'a> Inputs<'a> {
         };
         let transaction = LockFile::acquire_at(&storage.objects, b"rgit-maintenance")?;
         storage.mutation_policy()?;
-        storage.objects.mkdir(b"pack")?;
-        storage.objects.sync()?;
+        let created_pack_dir = storage.objects.mkdir(b"pack")?;
+        if created_pack_dir {
+            storage.objects.sync()?;
+        }
         let pack = storage.objects.sub(b"pack")?;
         let mut midx_lock = LockFile::acquire_at(&pack, MIDX)?;
         if crate::store::read_optional(&pack, MIDX, MAX_METADATA)? != self.midx {
@@ -309,6 +311,16 @@ impl<'a> Inputs<'a> {
             midx_lock.write_all(bytes)?;
             midx_lock.sync_content()?;
         }
+        if !created_pack_dir
+            && (staged.is_some()
+                || midx.is_some()
+                || bitmap.is_some()
+                || options.delete && !self.loose.is_empty())
+        {
+            // An existing directory could have just been created by another
+            // writer. Make its name durable before publishing or pruning.
+            storage.objects.sync()?;
+        }
         transaction.confirm_ownership()?;
         self.confirm_packs(&pack)?;
         if let Some(staged) = &staged {
@@ -356,7 +368,7 @@ impl<'a> Inputs<'a> {
         for name in retire {
             self.retire(&pack, name)?;
         }
-        if options.delete {
+        if options.delete && !self.loose.is_empty() {
             // The verified pack was synced and its index has been published.
             // Reload the inventory before unlinking any loose names.
             let mut read = ReadSession::new(&storage.db);

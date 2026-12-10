@@ -66,7 +66,7 @@ mod update_ref;
 mod worktree;
 
 pub use crate::fsx::Hardening as FilesystemHardening;
-pub use bisect::{BisectAction, BisectMark, BisectOutcome};
+pub use bisect::{BisectAction, BisectMark, BisectOutcome, BisectRunner, BisectTerms};
 pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
 pub use checkout::{CheckoutStage, SwitchTarget};
 pub use commit::{AmendRequest, CommitHooks, CommitOutcome, CommitRequest, Signature};

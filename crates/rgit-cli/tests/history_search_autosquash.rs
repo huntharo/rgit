@@ -97,6 +97,79 @@ fn clean(root: &Path) -> Result {
 }
 
 #[test]
+fn power_log_filters_and_numeric_line_history_match_git() -> Result {
+    for hash in HASHES {
+        for backend in BACKENDS {
+            let Some(repo) = repository(hash, backend)? else {
+                continue;
+            };
+            let root = repo.path();
+            commit(root, "tracked", b" 1\n needle 42 \n 3\n 4\n", "add")?;
+            commit(
+                root,
+                "tracked",
+                b" 1\n needle 43 \n 3\n 4\n",
+                "replace match",
+            )?;
+            commit(
+                root,
+                "tracked",
+                b" 0\n 1\n needle 43 \n 3\n 4\n",
+                "insert above range",
+            )?;
+            commit(
+                root,
+                "tracked",
+                b" 0\n 1\n needle 43 \n extra\n 3\n 4\n",
+                "insert within range",
+            )?;
+            commit(
+                root,
+                "tracked",
+                b" 0\n 1\n needle 43 needle 44 \n extra\n 3\n 4\n",
+                "add match",
+            )?;
+            for args in [
+                &["log", "--format=%s", "-Sneedle"][..],
+                &[
+                    "log",
+                    "--format=%s",
+                    "-Sneedle[[:space:]]{1,2}(42|43|44)",
+                    "--pickaxe-regex",
+                ],
+                &["log", "--format=%s", "-Gneedle[[:space:]]+[0-9]{2}"],
+                &["log", "--format=%s", "-G^ 1$"],
+                &["log", "--oneline", "-L3,5:tracked"],
+                &["log", "--oneline", "-L3,+3:tracked"],
+                &["log", "--format=%s", "-s", "-L3,5:tracked"],
+                &["log", "--oneline", "-L3,+1:tracked", "HEAD~1"],
+            ] {
+                same(root, args)?;
+            }
+            commit(root, "anchors", b"x\n", "add newline-terminated file")?;
+            commit(root, "anchors", b"x\nx", "append unterminated line")?;
+            for pattern in ["-S$", "-S^", "-S^$"] {
+                same(
+                    root,
+                    &[
+                        "log",
+                        "--format=%s",
+                        "--pickaxe-regex",
+                        pattern,
+                        "--",
+                        "anchors",
+                    ],
+                )?;
+            }
+            git(root, &["mv", "tracked", "renamed"])?;
+            git(root, &["commit", "-m", "exact rename"])?;
+            same(root, &["log", "--format=%s", "--follow", "renamed"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn filters_and_history_output_match_c_git() -> Result {
     for hash in HASHES {
         for backend in BACKENDS {

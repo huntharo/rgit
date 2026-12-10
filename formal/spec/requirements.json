@@ -948,6 +948,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::blame_reflog_shortlog_and_revision_diff_match_c_git"
     },
+    "REQ-WRITE-897": {
+      "statement": "Bisect maps exit status zero to old, 125 to skip, other positive statuses through 127 to new, and statuses outside that range to no mark.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Investigation.bisect_test_status_protocol"
+    },
+    "REQ-FS-461": {
+      "statement": "Custom bisect terms, their persisted state, and automated bisect results interoperate with C Git across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::bisect_custom_terms_and_run_interoperate_with_git"
+    },
+    "REQ-FS-462": {
+      "statement": "Numeric line history, rename following, regex match counts, and matching changed lines agree with C Git on independent fixtures across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::power_log_filters_and_numeric_line_history_match_git"
+    },
+    "REQ-WRITE-481": {
+      "statement": "Interrupted sessions with custom terms recover the recorded ref and state changes with either reference backend.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::custom_bisect_terms_recover_across_ref_backends"
+    },
+    "REQ-FS-894": {
+      "statement": "Bisect run requires a protected safe.directory grant for a standalone .git pointer, and a repository-local allowance grants no authority.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::bisect_run_requires_protected_trust_for_git_pointers"
+    },
     "REQ-OBJ-370": {
       "statement": "C Git and rgit interchange full and incremental bundles across both hashes, with prerequisite enforcement before publication.",
       "tier": "os_oracle",
@@ -1750,7 +1780,7 @@
       "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::ssh_signing_round_trips_with_git_across_object_and_reference_formats"
     },
     "REQ-WRITE-377": {
-      "statement": "C Git and rgit observe the same registrations after lock, unlock, move, repair and prune.",
+      "statement": "C Git and rgit observe the same registrations after lock, unlock, move, repair, prune and double-forced removal.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::worktree_lifecycle_matches_independent_git"

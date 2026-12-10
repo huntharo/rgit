@@ -169,7 +169,7 @@ impl LocalRepository {
         })
     }
 
-    pub(super) fn hash(&self) -> HashKind {
+    pub fn hash(&self) -> HashKind {
         self.store.format().hash
     }
 

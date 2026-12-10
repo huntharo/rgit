@@ -346,6 +346,44 @@ impl rgit_core::write::RebaseRunner for RebaseLauncher<'_> {
     }
 }
 
+pub(crate) struct BisectLauncher<'a, W> {
+    child: Command,
+    args: &'a [OsString],
+    out: &'a mut W,
+}
+
+impl<'a, W: io::Write> BisectLauncher<'a, W> {
+    pub(crate) fn new(
+        repo: &Repository,
+        settings: &[Setting],
+        overrides: &[OsString],
+        args: &'a [OsString],
+        out: &'a mut W,
+    ) -> Result<Self> {
+        require_trust(repo, settings)?;
+        let root = repo.work_dir().ok_or("bisect run requires a worktree")?;
+        let (program, tail) = args
+            .split_first()
+            .ok_or("bisect run requires a test command")?;
+        let mut child = literal_command(program, root)?;
+        repository_env(&mut child, root, Some(repo), overrides, false)?;
+        child.args(tail);
+        Ok(Self { child, args, out })
+    }
+}
+
+impl<W: io::Write> rgit_core::write::BisectRunner for BisectLauncher<'_, W> {
+    fn test(&mut self, _candidate: rgit_core::ObjectId) -> io::Result<i32> {
+        write!(self.out, "running")?;
+        for arg in self.args {
+            write!(self.out, " {arg:?}")?;
+        }
+        writeln!(self.out)?;
+        self.out.flush()?;
+        Ok(self.child.status()?.code().unwrap_or(-1))
+    }
+}
+
 pub fn discover(directory: &Path) -> Result<Option<Repository>> {
     match Repository::discover_history(directory) {
         Ok(repo) => Ok(Some(repo)),

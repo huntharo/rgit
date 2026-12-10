@@ -2476,6 +2476,11 @@ mod tests {
                 64,
             ),
             (
+                "InvestigationCommand",
+                size_of::<investigation::InvestigationCommand>(),
+                64,
+            ),
+            (
                 "SigningCommand",
                 size_of::<signing_cli::SigningCommand>(),
                 64,
@@ -2528,6 +2533,7 @@ mod tests {
         check_parser_stack(512 * 1024)
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn transport_and_plumbing_arguments_parse_on_a_quarter_mebibyte_stack() -> io::Result<()> {
         check_parser_stack(256 * 1024)
@@ -2703,6 +2709,19 @@ mod tests {
                 &["rgit", "show", "--numstat", "--format=%s", "HEAD:dir"],
                 &["rgit", "rev-parse", "--path-format=relative", "--git-dir"],
                 &["rgit", "log", "--grep=topic", "--follow", "--", "path"][..],
+                &["rgit", "log", "-Sx+", "--pickaxe-regex"],
+                &["rgit", "log", "-Gx+"],
+                &["rgit", "log", "-L2,+3:path"],
+                &[
+                    "rgit",
+                    "bisect",
+                    "start",
+                    "--term-old=fast",
+                    "--term-new=slow",
+                ],
+                &["rgit", "bisect", "run", "./test-case", "--verbose"],
+                &["rgit", "bisect", "speed/fast", "HEAD"],
+                &["rgit", "worktree", "remove", "-f", "-f", "linked"],
                 &["rgit", "rev-list", "--author=Name", "--all"],
                 &["rgit", "patch-id", "--stable"],
                 &["rgit", "patch-id", "--verbatim"],

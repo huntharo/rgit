@@ -614,6 +614,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }],
             index_budget: 0,
             verified: false,
+            decode: None,
         };
         let entries = catalog.pack_order(0).map_err(Error::from)?;
         if entries.len() > pack::transfer::MAX_OBJECTS {
@@ -834,6 +835,7 @@ struct Catalog {
     slots: Vec<Slot>,
     index_budget: usize,
     verified: bool,
+    decode: Option<pack::DecodeBuffers>,
 }
 
 impl Catalog {
@@ -907,6 +909,7 @@ impl Catalog {
             slots,
             index_budget: INDEX_BUDGET,
             verified: false,
+            decode: None,
         }))
     }
 
@@ -1014,7 +1017,12 @@ impl Catalog {
     }
 
     fn read(&mut self, slot: usize, entry: Entry) -> Result<(pack::Kind, Vec<u8>), CatalogError> {
-        Ok(self.open_pack(slot)?.read(entry)?)
+        let mut decode = self.decode.take().unwrap_or_default();
+        let result = self.open_pack(slot)?.read(entry, &mut decode);
+        if result.is_ok() {
+            self.decode = Some(decode);
+        }
+        result.map_err(CatalogError::from)
     }
 }
 

@@ -358,6 +358,10 @@ fn archives_extract_modes_symlinks_and_pax_paths() -> Result {
 
 fn history(root: &Path, hash: &str) -> Result<Vec<String>> {
     init(root, hash, "files")?;
+    bisect_commits(root)
+}
+
+fn bisect_commits(root: &Path) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for i in 0..7 {
         text(
@@ -368,6 +372,212 @@ fn history(root: &Path, hash: &str) -> Result<Vec<String>> {
         ids.push(rev(root, "HEAD")?);
     }
     Ok(ids)
+}
+
+#[test]
+fn bisect_runner_probe() -> Result {
+    let Some(mode) = std::env::var_os("RGIT_TEST_BISECT_PROBE") else {
+        return Ok(());
+    };
+    let mode = mode.to_str().ok_or("test mode must be UTF-8")?;
+    let code = if mode == "threshold" {
+        let text = fs::read_to_string("mapped")?;
+        let n = text
+            .trim()
+            .strip_prefix("number ")
+            .ok_or("unexpected bisect fixture")?
+            .parse::<u32>()?;
+        i32::from(n >= 4)
+    } else {
+        mode.parse()?
+    };
+    std::process::exit(code)
+}
+
+fn invoke_bisect_run(root: &Path, config: &[&str], mode: &str) -> Result<Output> {
+    let exe = std::env::current_exe()?;
+    Ok(Command::new(env!("CARGO_BIN_EXE_rgit"))
+        .arg("-C")
+        .arg(root)
+        .args(config)
+        .args(["bisect", "run"])
+        .arg(exe)
+        .args(["--exact", "bisect_runner_probe"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("RGIT_TEST_BISECT_PROBE", mode)
+        .output()?)
+}
+
+#[test]
+fn bisect_custom_terms_and_run_interoperate_with_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            if !init(root, hash, backend)? {
+                continue;
+            }
+            let ids = bisect_commits(root)?;
+            let start = [
+                "bisect",
+                "start",
+                "--term-old=fast",
+                "--term-new=slow",
+                "HEAD",
+                "HEAD~6",
+            ];
+            invoke(root, &start, 0)?;
+            assert_eq!(fs::read(root.join(".git/BISECT_TERMS"))?, b"slow\nfast\n");
+            for args in [
+                &["bisect", "terms"][..],
+                &["bisect", "terms", "--term-old"],
+                &["bisect", "terms", "--term-new"],
+                &["bisect", "log"],
+            ] {
+                compare(root, args)?;
+            }
+            git(root, &["bisect", "fast"])?;
+            let before = git(root, &["bisect", "log"])?.stdout;
+            let head = rev(root, "HEAD")?;
+            let stopped = invoke_bisect_run(root, &[], "128")?;
+            assert_eq!(stopped.status.code(), Some(128), "{stopped:?}");
+            assert_eq!(git(root, &["bisect", "log"])?.stdout, before);
+            assert_eq!(rev(root, "HEAD")?, head);
+            let result = invoke_bisect_run(root, &[], "threshold")?;
+            assert!(result.status.success(), "{result:?}");
+            let expected = format!("{} is the first 'slow' commit", ids[4]);
+            assert!(String::from_utf8(result.stdout)?.contains(&expected));
+            assert_eq!(rev(root, "refs/bisect/slow")?, ids[4]);
+            git(root, &["bisect", "reset"])?;
+
+            git(root, &start)?;
+            let exe = std::env::current_exe()?;
+            let search = std::env::var_os("PATH").unwrap_or_default();
+            let search = std::env::join_paths(
+                std::iter::once(exe.parent().ok_or("test executable parent")?.to_path_buf())
+                    .chain(std::env::split_paths(&search)),
+            )?;
+            let oracle = git_command(root)
+                .args(["bisect", "run"])
+                .arg(exe.file_name().ok_or("test executable name")?)
+                .args(["--exact", "bisect_runner_probe"])
+                .env("PATH", search)
+                .env("RGIT_TEST_BISECT_PROBE", "threshold")
+                .output()?;
+            assert!(oracle.status.success(), "{oracle:?}");
+            assert!(String::from_utf8(oracle.stdout)?.contains(&expected));
+            invoke(root, &["bisect", "reset"], 0)?;
+
+            git(root, &start)?;
+            let skipped = invoke_bisect_run(root, &[], "125")?;
+            assert_eq!(skipped.status.code(), Some(2), "{skipped:?}");
+            let log = git(root, &["bisect", "log"])?.stdout;
+            assert!(
+                log.windows(b"git bisect skip ".len())
+                    .any(|window| window == b"git bisect skip ")
+            );
+            invoke(root, &["bisect", "reset"], 0)?;
+
+            invoke(
+                root,
+                &["bisect", "start", "--term-good=quick", "--term-bad=late"],
+                0,
+            )?;
+            assert_eq!(
+                invoke(root, &["bisect", "terms", "--term-good"], 0)?.stdout,
+                b"quick\n"
+            );
+            invoke(root, &["bisect", "quick", &ids[0]], 0)?;
+            invoke(root, &["bisect", "late", &ids[6]], 0)?;
+            let bad = invoke_bisect_run(root, &[], "127")?;
+            assert!(bad.status.success(), "{bad:?}");
+            assert_eq!(rev(root, "refs/bisect/late")?, ids[1]);
+            invoke(root, &["bisect", "reset"], 0)?;
+            git(root, &["fsck", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bisect_run_requires_protected_trust_for_git_pointers() -> Result {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("checkout");
+    fs::create_dir(&root)?;
+    history(&root, "sha1")?;
+    invoke(&root, &["bisect", "start", "HEAD", "HEAD~6"], 0)?;
+    git(&root, &["config", "safe.directory", "*"])?;
+    let metadata = fixture.path().join("metadata");
+    fs::rename(root.join(".git"), &metadata)?;
+    fs::write(
+        root.join(".git"),
+        format!("gitdir: {}\n", metadata.display()),
+    )?;
+    let before = fs::read(metadata.join("BISECT_LOG"))?;
+    let refused = invoke_bisect_run(&root, &[], "threshold")?;
+    assert_eq!(refused.status.code(), Some(128), "{refused:?}");
+    assert!(String::from_utf8(refused.stderr)?.contains("untrusted repository"));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(fs::read(metadata.join("BISECT_LOG"))?, before);
+    let safe = format!("safe.directory={}", root.canonicalize()?.display());
+    let allowed = invoke_bisect_run(&root, &["-c", &safe], "threshold")?;
+    assert!(allowed.status.success(), "{allowed:?}");
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn custom_bisect_terms_recover_across_ref_backends() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            for cut in [
+                "bisect.after-journal",
+                "bisect.after-head",
+                "bisect.after-state-file",
+                "bisect.before-journal-removal",
+            ] {
+                let fixture = tempfile::tempdir()?;
+                let root = fixture.path();
+                if !init(root, hash, backend)? {
+                    continue;
+                }
+                let ids = bisect_commits(root)?;
+                let actual = Command::new(env!("CARGO_BIN_EXE_rgit"))
+                    .arg("-C")
+                    .arg(root)
+                    .args([
+                        "bisect",
+                        "start",
+                        "--term-old=speed/fast",
+                        "--term-new=speed/slow",
+                        "HEAD",
+                        "HEAD~6",
+                    ])
+                    .env("RGIT_FAILPOINT", format!("{cut}:error"))
+                    .output()?;
+                assert_eq!(
+                    actual.status.code(),
+                    Some(128),
+                    "{hash}/{backend} {cut}: {actual:?}"
+                );
+                assert!(root.join(".git/rgit-bisect").is_file(), "{cut}");
+                let replayed = invoke(root, &["bisect", "speed/fast"], 0)?;
+                assert!(
+                    replayed.stdout.starts_with(b"Recovered"),
+                    "{cut}: {replayed:?}"
+                );
+                assert_eq!(rev(root, "HEAD")?, ids[3]);
+                assert_eq!(rev(root, "refs/bisect/speed/slow")?, ids[6]);
+                compare(root, &["bisect", "terms"])?;
+                git(root, &["bisect", "reset"])?;
+                git(root, &["fsck", "--strict"])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

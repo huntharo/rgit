@@ -49,6 +49,30 @@ theorem replay_preserves_foreign_state {α : Type} [DecidableEq α]
     replayFile old next actual = none := by
   simp [replayFile, differentOld, differentNext]
 
+inductive TestMark where
+  | old | new | skip
+  deriving DecidableEq
+
+def testMark (code : Int) : Option TestMark :=
+  if code = 0 then some .old
+  else if code = 125 then some .skip
+  else if 0 < code ∧ code ≤ 127 then some .new
+  else none
+
+theorem bisect_test_status_protocol (code : Int) :
+    (testMark 0 = some .old) ∧ (testMark 125 = some .skip) ∧
+    ((0 < code ∧ code ≤ 127 ∧ code ≠ 125) → testMark code = some .new) ∧
+    ((code < 0 ∨ 127 < code) → testMark code = none) := by
+  refine ⟨rfl, rfl, ?_, ?_⟩
+  · intro ⟨positive, bounded, ordinary⟩
+    have nonzero : code ≠ 0 := by omega
+    simp [testMark, nonzero, ordinary, positive, bounded]
+  · intro stopped
+    have nonzero : code ≠ 0 := by omega
+    have ordinary : code ≠ 125 := by omega
+    have outOfRange : ¬(0 < code ∧ code ≤ 127) := by omega
+    simp [testMark, nonzero, ordinary, outOfRange]
+
 /-- Files expiry holds the ref lock across both renames. A fresh observer can
 see the old ref with the retained log if the process stops between renames. -/
 inductive ExpiryCut

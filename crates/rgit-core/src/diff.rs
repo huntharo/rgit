@@ -460,7 +460,7 @@ pub(crate) fn report_pair(
                         ..*pair
                     },
                     &request.content,
-                    None,
+                    PatchText::Default,
                 )?;
                 render_pair(
                     &mut report.diff.patch,
@@ -470,14 +470,14 @@ pub(crate) fn report_pair(
                         ..*pair
                     },
                     &request.content,
-                    None,
+                    PatchText::Default,
                 )?;
             } else {
                 render_pair(
                     &mut report.diff.patch,
                     pair,
                     &request.content,
-                    text.as_ref(),
+                    text.as_ref().map_or(PatchText::Default, PatchText::Aligned),
                 )?;
             }
         }
@@ -708,6 +708,9 @@ pub(crate) struct WorktreeRead<'a> {
     snapshot: MetadataSnapshot,
     conversion: crate::conversion::Config,
     warnings: Option<Vec<(Vec<u8>, &'static str)>>,
+    read_buffer: Vec<u8>,
+    #[cfg(not(windows))]
+    last_directory: Option<(Vec<u8>, Anchor, crate::fsx::FileId)>,
     monitor: crate::fsmonitor::Dirty,
     pub(crate) ignorecase: bool,
     filemode: bool,
@@ -763,6 +766,9 @@ impl<'a> WorktreeRead<'a> {
             snapshot,
             conversion: crate::conversion::Config::read(&repo.inner)?,
             warnings: None,
+            read_buffer: Vec::new(),
+            #[cfg(not(windows))]
+            last_directory: None,
             monitor: crate::fsmonitor::Dirty::default(),
             ignorecase,
             filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
@@ -802,7 +808,19 @@ impl<'a> WorktreeRead<'a> {
             Some(_) if entry.intent_to_add => b'A',
             Some(new) if entry.mode & 0o170000 != new.mode & 0o170000 => b'T',
             Some(new) if entry.id != new.id || entry.mode != new.mode => b'M',
-            _ => return Ok(None),
+            Some(_) => {
+                if let Some(Version {
+                    mode: 0o100644 | 0o100755,
+                    mut data,
+                    ..
+                }) = version
+                    && data.capacity() <= 1024 * 1024
+                {
+                    data.clear();
+                    self.read_buffer = data;
+                }
+                return Ok(None);
+            }
         };
         Ok(Some((code, version)))
     }
@@ -843,16 +861,8 @@ impl<'a> WorktreeRead<'a> {
         let (directory, leaf) = {
             crate::inspection::validate_path(path)?;
             if let Some(end) = path.iter().rposition(|&byte| byte == b'/') {
-                let directory = match self.anchor.sub(&path[..end]) {
-                    Ok(directory) => directory,
-                    Err(error) => {
-                        // Disambiguate a missing/replaced directory from an
-                        // unsafe symlink or special entry only on the slow path.
-                        if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
-                            return Ok(None);
-                        }
-                        return Err(error);
-                    }
+                let Some(directory) = self.tracked_directory(path, end)? else {
+                    return Ok(None);
                 };
                 (directory, &path[end + 1..])
             } else {
@@ -938,6 +948,31 @@ impl<'a> WorktreeRead<'a> {
         Ok(Some((Version { mode, data, id }, stat)))
     }
 
+    #[cfg(not(windows))]
+    fn tracked_directory(&mut self, path: &[u8], end: usize) -> Result<Option<Anchor>, Error> {
+        let parent = &path[..end];
+        if let Some((name, directory, id)) = &self.last_directory
+            && name == parent
+            && matches!(self.anchor.lstat(parent), Ok(Some(meta)) if meta.kind == Kind::Dir && meta.id == *id)
+        {
+            return Ok(Some(directory.clone()));
+        }
+        match self.anchor.sub(parent) {
+            Ok(directory) => {
+                self.last_directory = Some((parent.to_vec(), directory.clone(), directory.id()?));
+                Ok(Some(directory))
+            }
+            Err(error) => {
+                self.last_directory = None;
+                // Disambiguate a missing/replaced directory from an unsafe ancestor.
+                if crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
+                    return Err(error);
+                }
+                Ok(None)
+            }
+        }
+    }
+
     fn convert(
         &mut self,
         mut file: impl Read,
@@ -946,7 +981,7 @@ impl<'a> WorktreeRead<'a> {
         let attrs = self.snapshot.attributes(&entry.path)?;
         let attr = |name: &[u8]| attrs.get(name).unwrap_or(&Attribute::Unspecified);
         let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
-        let mut data = Vec::new();
+        let mut data = std::mem::take(&mut self.read_buffer);
         file.read_to_end(&mut data)?;
         let filtered = crate::filter::clean(
             &self.repo.inner,
@@ -1061,7 +1096,40 @@ pub(crate) fn render_change(
         copy: false,
         dissimilarity: None,
     };
-    render_pair(output, &pair, &ContentDiff::default(), None)
+    render_pair(output, &pair, &ContentDiff::default(), PatchText::Default)
+}
+
+pub(crate) fn render_line_trace(
+    output: &mut Vec<u8>,
+    path: &[u8],
+    old: Option<&Version>,
+    new: &Version,
+    hunks: &[u8],
+    abbreviation: usize,
+) -> Result<(), Error> {
+    render_pair(
+        output,
+        &DiffPair {
+            from: path,
+            to: path,
+            old,
+            new: Some(new),
+            rename: None,
+            copy: false,
+            dissimilarity: None,
+        },
+        &ContentDiff {
+            abbreviation: Some(abbreviation),
+            ..ContentDiff::default()
+        },
+        PatchText::Traced(hunks),
+    )
+}
+
+enum PatchText<'a> {
+    Default,
+    Aligned(&'a TextChanges<'a>),
+    Traced(&'a [u8]),
 }
 
 pub(crate) fn render_classified(
@@ -1110,7 +1178,7 @@ fn render_pair(
     output: &mut Vec<u8>,
     pair: &DiffPair<'_>,
     options: &ContentDiff,
-    text: Option<&TextChanges<'_>>,
+    text: PatchText<'_>,
 ) -> Result<(), Error> {
     let DiffPair {
         from,
@@ -1182,7 +1250,7 @@ fn render_pair(
     writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
     let old_data = old.map_or(&[][..], |version| version.data.as_slice());
     let new_data = new.map_or(&[][..], |version| version.data.as_slice());
-    if old_data == new_data || text.is_some_and(TextChanges::is_empty) {
+    if old_data == new_data || matches!(text, PatchText::Aligned(changes) if changes.is_empty()) {
         return Ok(());
     }
     let old_label = if old.is_some() {
@@ -1211,20 +1279,22 @@ fn render_pair(
     output.extend_from_slice(b"\n+++ ");
     output.extend_from_slice(new_label);
     output.push(b'\n');
-    if let Some(text) = text {
-        text.write_patch(output)?;
-    } else if options.abbreviation.is_none()
-        && options.context == 3
-        && options.whitespace == crate::diff_options::Whitespace::Exact
-        && !options.ignore_blank_lines
-        && options.algorithm.is_none()
-    {
-        let diff = similar::TextDiff::from_lines(old_data, new_data);
-        for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
-            hunk.to_writer(&mut *output)?;
+    match text {
+        PatchText::Aligned(text) => text.write_patch(output)?,
+        PatchText::Traced(hunks) => output.extend_from_slice(hunks),
+        PatchText::Default
+            if options.abbreviation.is_none()
+                && options.context == 3
+                && options.whitespace == crate::diff_options::Whitespace::Exact
+                && !options.ignore_blank_lines
+                && options.algorithm.is_none() =>
+        {
+            let diff = similar::TextDiff::from_lines(old_data, new_data);
+            for hunk in diff.unified_diff().context_radius(3).iter_hunks() {
+                hunk.to_writer(&mut *output)?;
+            }
         }
-    } else {
-        TextChanges::new(old_data, new_data, options).write_patch(output)?;
+        PatchText::Default => TextChanges::new(old_data, new_data, options).write_patch(output)?,
     }
     Ok(())
 }

@@ -565,6 +565,8 @@ impl<'a> RefView<'a> {
                 if matches!(
                     entry.key.as_slice(),
                     b"AUTO_MERGE"
+                        | b"BISECT_EXPECTED_REV"
+                        | b"BISECT_HEAD"
                         | b"CHERRY_PICK_HEAD"
                         | b"REVERT_HEAD"
                         | b"REBASE_HEAD"
