@@ -53,6 +53,8 @@ pub enum WorktreeTarget<'a> {
         start: Option<&'a [u8]>,
     },
     Detached(Option<&'a [u8]>),
+    /// Attach the new worktree to an unborn branch with an empty index.
+    Orphan(&'a [u8]),
 }
 
 struct Linked {
@@ -208,7 +210,21 @@ impl LocalRepository {
     /// Add a linked checkout, attempting a reflink for each identical regular
     /// worktree file. Missing reflink support falls back to verified blob bytes.
     pub fn add_worktree(&self, path: &Path, target: WorktreeTarget<'_>) -> Result<(), Error> {
+        self.add_worktree_with(path, target, None)
+    }
+
+    /// Add a linked checkout. `lock` publishes the registration already
+    /// locked with that reason (empty for C Git's default reason).
+    pub fn add_worktree_with(
+        &self,
+        path: &Path,
+        target: WorktreeTarget<'_>,
+        lock: Option<&[u8]>,
+    ) -> Result<(), Error> {
         self.preflight()?;
+        if lock.is_some_and(|reason| reason.contains(&0) || reason.len() >= 4096) {
+            return Err(WorkflowError::Malformed("worktree lock reason").into());
+        }
         let (parent, leaf, path) = destination(path)?;
         if path.starts_with(self.common.display_path()) || path.starts_with(self.git.display_path())
         {
@@ -222,6 +238,7 @@ impl LocalRepository {
         {
             return Err(Error::AlreadyExists(path));
         }
+        let orphan = matches!(target, WorktreeTarget::Orphan(_));
         let (head, id, create) = match target {
             WorktreeTarget::Auto(Some(revision)) => {
                 let name = branch_name(revision);
@@ -250,12 +267,27 @@ impl LocalRepository {
                 let id = self.resolve_commit(revision.unwrap_or(HEAD))?;
                 (Head::Detached(id), id, false)
             }
+            WorktreeTarget::Orphan(branch) => {
+                let name = branch_name(branch)?;
+                self.require_unused(&name, false)?;
+                if self.direct_ref(&name)?.is_some() {
+                    return Err(WorkflowError::BranchExists(name).into());
+                }
+                // The placeholder object ID is never published: an orphan
+                // worktree names an unborn branch and logs nothing.
+                (
+                    Head::Branch(name),
+                    Oid::from_bytes(self.hash(), &vec![0; self.hash().byte_len()])?,
+                    false,
+                )
+            }
         };
+        let checkout_id = (!orphan).then_some(id);
         let shared_stack = self.store.transport_reftable()?;
         let main_head = self.head()?;
         if let Head::Branch(name) = &head {
             self.require_unused(name, false)?;
-            if create {
+            if create || orphan {
                 if shared_stack.is_some() {
                     for existing in self.store.references()? {
                         let existing = existing.name;
@@ -274,7 +306,7 @@ impl LocalRepository {
                 }
             }
         }
-        let target = self.tree(Some(id))?;
+        let target = self.tree(checkout_id)?;
         let index = tree_index(self, None, &target)?;
         let db = self.store.object_database().map_err(boxed)?;
         let paths = target.keys().cloned().collect::<BTreeSet<_>>();
@@ -284,7 +316,7 @@ impl LocalRepository {
         let guard = self.worktrees_lock()?;
         let head_guard = LockFile::acquire_at(&self.git, HEAD)?;
         let mut branch_guard = match (&head, create) {
-            _ if shared_stack.is_some() => None,
+            _ if shared_stack.is_some() || orphan => None,
             (Head::Branch(name), true) => {
                 self.prepare_branch(name)?;
                 Some(self.lock_branch(name, None)?)
@@ -318,6 +350,18 @@ impl LocalRepository {
             put(admin, b"gitdir", &[backlink.as_slice(), b"\n"].concat())?;
             put(admin, b"commondir", b"../..\n")?;
             put(admin, b"index", &index)?;
+            if let Some(reason) = lock {
+                let reason: &[u8] = if reason.is_empty() {
+                    b"added with --lock"
+                } else {
+                    reason
+                };
+                let mut bytes = reason.to_vec();
+                if !bytes.ends_with(b"\n") {
+                    bytes.push(b'\n');
+                }
+                put(admin, b"locked", &bytes)?;
+            }
             if shared_stack.is_some() {
                 admin.mkdir(b"reftable")?;
                 admin.mkdir(b"refs")?;
@@ -332,6 +376,14 @@ impl LocalRepository {
                     &signature,
                     b"checkout: linked worktree",
                 )?;
+                let logs = if orphan {
+                    Vec::new()
+                } else {
+                    vec![LogChange {
+                        name: HEAD.to_vec(),
+                        value: Some(parse_log(self.hash(), &log)?),
+                    }]
+                };
                 stack
                     .update(
                         &[Change {
@@ -339,24 +391,23 @@ impl LocalRepository {
                             expected: None,
                             value: table_head(&head),
                         }],
-                        &[LogChange {
-                            name: HEAD.to_vec(),
-                            value: Some(parse_log(self.hash(), &log)?),
-                        }],
+                        &logs,
                     )
                     .map_err(boxed)?;
                 admin.sub(b"refs")?.sync()?;
             } else {
                 put(admin, HEAD, &head.encode()?)?;
-                super::refs::create_ref_dirs(admin, b"logs/HEAD")?;
-                self.append_log(
-                    admin,
-                    HEAD,
-                    None,
-                    id,
-                    &signature,
-                    b"checkout: linked worktree",
-                )?;
+                if !orphan {
+                    super::refs::create_ref_dirs(admin, b"logs/HEAD")?;
+                    self.append_log(
+                        admin,
+                        HEAD,
+                        None,
+                        id,
+                        &signature,
+                        b"checkout: linked worktree",
+                    )?;
+                }
             }
             wt.sync()?;
             admin.sync()?;
@@ -369,13 +420,13 @@ impl LocalRepository {
             confirm_root(&parent)?;
             if let Head::Branch(name) = &head {
                 self.require_unused(name, false)?;
-                self.check_branch(name, (!create).then_some(id))?;
+                self.check_branch(name, (!create).then_some(id).filter(|_| !orphan))?;
             }
             confirm_destination(&parent, &leaf, existing.map(|meta| meta.id))?;
             if let Some(lock) = &branch_guard {
                 lock.confirm_ownership()?;
             }
-            if let (Some(stack), Head::Branch(name)) = (&shared_stack, &head) {
+            if let (Some(stack), Head::Branch(name), false) = (&shared_stack, &head, orphan) {
                 self.sync_object(id)?;
                 let target = RefValue::Direct(id.as_bytes().to_vec());
                 let mut logs = Vec::new();

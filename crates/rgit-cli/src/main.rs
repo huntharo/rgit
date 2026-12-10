@@ -22,6 +22,7 @@ use rgit_core::write::{
 use rgit_core::{BStr, GraphLimits, Repository, UntrackedMode};
 
 mod blame_cli;
+mod config_cli;
 mod credential_cli;
 mod daily;
 mod diff_cli;
@@ -680,7 +681,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         } else if arg == "-C"
             && !matches!(
                 command.as_deref(),
-                Some("diff" | "show" | "log" | "grep" | "blame")
+                Some("diff" | "show" | "log" | "grep" | "blame" | "branch")
             )
             || command.is_none() && arg == "-c"
             || command.as_deref() == Some("grep") && (arg == "-e" || arg == "--regexp")
@@ -689,6 +690,11 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         } else if arg == "--" {
             flags = false;
         } else if let Some(text) = arg.to_str() {
+            // `branch -C` force-copies; clap reserves -C for the directory.
+            if command.as_deref() == Some("branch") && text == "-C" {
+                args.push("--force-copy".into());
+                continue;
+            }
             if matches!(command.as_deref(), Some("diff" | "show" | "log"))
                 && let Some((long, suffix)) = [("-B", "--break-rewrites"), ("-C", "--find-copies")]
                     .into_iter()

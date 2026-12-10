@@ -267,27 +267,7 @@ impl LocalRepository {
     }
 
     pub fn rename_branch_ergonomic(&self, old: Option<&[u8]>, new: &[u8]) -> Result<(), Error> {
-        let Some(stack) = self.store.transport_reftable()? else {
-            return self.rename_branch(old, new);
-        };
-        self.preflight()?;
-        let _guard = self.worktrees_lock()?;
-        let head = self.head()?;
-        let old = old
-            .or(match &head {
-                Head::Branch(name) => Some(short_ref(name)),
-                Head::Detached(_) => None,
-            })
-            .ok_or(WorkflowError::Malformed("detached HEAD cannot be renamed"))?;
-        let full_old = branch_name(old)?;
-        self.require_unused(&full_old, head == Head::Branch(full_old.clone()))?;
-        let db = self.store.object_database()?;
-        super::ReftableBranches::new(&stack, &db).rename(
-            old,
-            new,
-            self.hash(),
-            self.table_log(b"branch: renamed")?,
-        )
+        self.move_branch(old, new, false)
     }
 
     pub(super) fn table_log(&self, message: &[u8]) -> Result<crate::reftable::LogUpdate, Error> {

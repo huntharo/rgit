@@ -118,6 +118,8 @@ mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
 | `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. |
 | `branch [-a\|-r] [-v\|-vv] [--list] [-i] [--format=<format>] [--sort=<key>...] [--merged [<commit>]] [--no-merged [<commit>]] [--contains [<commit>]] [--no-contains [<commit>]] [--points-at <object>] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--format`, `--sort`, `--points-at`, `--no-contains`, `-i` and combined filters use the [reference format](#reference-formats) engine; a detached HEAD row always comes first. `-v` with those options is refused unless `--format` is given. `--show-current` prints the attached branch name. |
 | `branch -u <upstream> [<branch>]`, `branch --unset-upstream [<branch>]` | Replace or remove the repository-local tracking configuration through one `config.lock` publication. |
+| `branch -c\|-C\|--copy [<old>] <new>`, `branch -m\|-M [<old>] <new>` | Copy or rename a branch with its reflog and `branch.<old>.*` settings. See [branch copies](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508). |
+| `branch --edit-description [<branch>]` | Edit `branch.<name>.description` in the configured editor. |
 
 `@{u}` and `@{upstream}` resolve the configured upstream of the current or
 named branch. Remote upstreams use the configured fetch refspec. `@{-N}`
@@ -1595,6 +1597,97 @@ stale lock or private prune directory. Signed object publication uses the
 existing commit and tag locks and failpoints. An interrupted write may leave
 an unreachable signed object.
 
+## Config queries, branch copies, worktree extensions and diff checks (PWR-508)
+
+`config` reads support `--get`, `--get-all`, `--get-regexp <key-regex>
+[<value-regex>]`, `--get-urlmatch <section>[.<key>] <url>` and `--list`.
+The `config <key>` form without a value reads the key. A value pattern
+prefixed with `!` selects non-matching values. Key patterns are POSIX
+extended expressions. The section and name parts of a key pattern are
+case-folded. Subsections stay case-sensitive. An invalid pattern exits with
+status 6. `--name-only`, `-z`/`--null`, `--show-origin` and `--show-scope`
+format reads. `--default <value>` applies only to `--get`.
+
+`--type=bool|int|bool-or-int|path|expiry-date|color` (and `--bool`, `--int`,
+`--bool-or-int`, `--path`, `--expiry-date`) canonicalize read values. Integers
+accept C-style radix prefixes and `k`, `m` and `g` units. Expiry dates accept
+`never`, `now`, `all`, Unix seconds, `<n>.<unit>.ago` and ISO dates. Colors
+render ANSI SGR sequences, including 256-color and `#rrggbb` values. Typed
+writes store canonical booleans and integers, and store other types as given
+after validation. `--file <path>` and `--blob <revision:path>` read one source
+in the command scope. Origins are reported as `file:<path>` and
+`blob:<revision:path>`. `--file` edits use the same lock and compare-and-swap
+protocol as repository config. Blob writes are refused.
+
+`--get-urlmatch` follows the git-config URL rules. Scheme, host and
+port must match, with default ports normalized. A `*` host label matches one
+label. A path matches at a slash boundary. A longer matching path wins, then
+a configured user name. A tie goes to the later entry, and the plain
+`<section>.<key>` has the lowest precedence. Percent-encoded unreserved bytes
+and dot segments are normalized before matching.
+
+Diagnostic wording for typed values can differ from C Git. Exit statuses
+match.
+
+`branch -c`, `--copy` and `-C` copy a branch. The new branch gets the source
+reflog, then one `Branch: copied <old> to <new>` entry. Copied
+`branch.<old>.*` settings are written in a new section after the source's
+last setting. `branch -m` and `-M` move the reflog and rename the
+`branch.<old>` section headers. Their reflog entry is `Branch: renamed <old>
+to <new>`, also written to `HEAD` for the current branch. `-C` and `-M`
+replace an existing branch only if no worktree has it checked out. With the
+files backend, the replaced reflog is overwritten by the source history. With
+reftable, the replaced branch's entries are kept and the source history is
+merged by update index. Both behaviors match C Git.
+
+A files copy holds `worktrees.rgit`, `HEAD`, the new ref, `packed-refs`,
+the source ref and reflog locks. It publishes the new reflog and then the
+reference by lock-then-rename. Reftable copies and renames publish the ref,
+reflogs and `HEAD` in one stack replacement. The configuration then follows
+through one `config.lock` publication. An interruption between the two leaves
+the complete reference without its settings, which is reported as an
+interrupted copy. Copying a branch onto itself is a no-op; C Git
+appends a self-copy reflog entry.
+
+| Failpoint | Observable state |
+| --- | --- |
+| `branch.copy-before-publish` | Files copy: new ref and reflog locks are written but not renamed; refs, reflogs and config are unchanged. |
+| `branch.reftable-before-publish` | Reftable copy or rename: the stack is locked; refs and reflogs are unchanged. |
+| `config.before-publish` (during a copy or rename) | The new ref and reflog are published; branch settings are not yet copied. |
+
+`branch --edit-description` opens the description with C Git's template in
+the editor chosen by the audited launcher (`GIT_EDITOR`, `core.editor`,
+`VISUAL`, `EDITOR`). Comment lines and surrounding blank lines are stripped.
+An empty result removes the description.
+
+`worktree add --orphan [-b <branch>] <path>` registers a worktree on an
+unborn branch with an empty index and no reflog. Without `-b`, the path's
+final component names the branch. `--orphan` refuses a start commit and an
+existing branch. `worktree add --lock [--reason <text>]` writes the `locked`
+marker into the private registration before publication. Its default reason
+is `added with --lock`. `worktree prune [-n] [-v] [--expire <time>]` reports
+removals on standard error and never removes a locked or present worktree.
+That invariant is proven as REQ-WRITE-375.
+
+`diff --check` applies `core.whitespace` (including `-c` overrides) and the
+`whitespace` attribute for each path. Supported classes are `blank-at-eol`,
+`space-before-tab`, `indent-with-non-tab`, `tab-in-indent`, `blank-at-eof`,
+`trailing-space`, `cr-at-eol` and `tabwidth=<n>`. A set attribute enables
+every class except `tab-in-indent` and `cr-at-eol`. An unset attribute
+disables them. A string attribute starts from the defaults. Leftover conflict
+markers are always reported. Combining `tab-in-indent` with
+`indent-with-non-tab` is refused. Attributes come from the worktree and
+index. A bare repository uses `core.whitespace` only.
+
+`diff --color-moved[=no|default|plain|blocks|zebra|dimmed-zebra]` and
+`diff.colorMoved` color moved lines when color is active. Moves are detected
+across all files in the patch. `plain` colors any line whose exact content is
+removed and added elsewhere. The block modes group moved lines greedily and
+ignore blocks with fewer than 20 alphanumeric bytes. `zebra` (the default)
+alternates the color of adjacent blocks. `dimmed-zebra` dims interior lines.
+Git's default moved colors are used. `--color-moved-ws` and custom
+`color.diff.*Moved` colors are not supported.
+
 ## Configuration and client extensions
 
 `rgit config` accepts `--system`, `--global`, `--local`, and `--worktree`
@@ -1777,7 +1870,9 @@ so ambiguous or low-overlap pairs can differ from C Git.
 `--patience` and `--histogram`, or the repository's `diff.algorithm` setting.
 Explicit options override configuration. Large adversarial inputs may use
 a coarse replacement hunk after the alignment work budget. `--check` reports
-added conflict markers and whitespace errors.
+added conflict markers and whitespace errors under `core.whitespace` and the
+`whitespace` attribute. `--color-moved[=<mode>]` colors moved lines (see
+[PWR-508](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508)).
 It sets exit-status bit 2. `--exit-code` and `--no-index` set bit 1 when
 differences are found.
 
