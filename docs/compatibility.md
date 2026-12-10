@@ -414,8 +414,9 @@ they drop it, and under `keep` or no setting they keep it. When a write
 adds or removes a tracked path, every cached directory from the root to
 that path's parent is marked invalid and its untracked list cleared, so Git
 rescans exactly those directories. A cache rgit cannot decode is replaced
-by a fresh one. rgit's status ignores the cache and always scans the
-worktree, so a stale or foreign cache cannot change its results.
+by a fresh one. By default rgit's status scans the whole worktree. Under
+`rgit.trustStatCache=true` it reuses the cache as described below, and the
+directories these writers invalidated are rescanned.
 
 Differences: `--test-untracked-cache` runs rgit's own six directory-mtime
 checks in a scratch directory named `.rgit-mtime-test-*`; the failure report

@@ -222,7 +222,7 @@ pub(crate) fn decode_index(
         modified,
         fsmonitor: crate::fsmonitor::index_token(raw.extensions),
         resolve_undo,
-        extensions: IndexExtensions::retain(extensions),
+        extensions: IndexExtensions::retain(raw.extensions),
     })
 }
 
