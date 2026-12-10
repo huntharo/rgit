@@ -2,7 +2,7 @@
 //! differential, failpoint and native APFS oracles against black-box C Git.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -559,7 +559,7 @@ fn test_untracked_cache_reports_like_c_git() -> Result {
 #[cfg(target_os = "macos")]
 #[test]
 fn native_apfs_live_and_final_unmap_split_index_add() -> Result {
-    let helper: PathBuf =
+    let helper: std::path::PathBuf =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lifecycle_support/apfs_write_gate.py");
     for (hash, backend) in MATRIX {
         for phase in ["live", "final-unmap"] {
