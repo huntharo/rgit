@@ -12,13 +12,14 @@ use crate::{
     fsx::{Anchor, Root},
     write::{
         self, InitOptions, LocalRepository, LockFile, ObjectFormat, RefAction, RefEdit,
-        RefExpectation, ResetMode,
+        RefExpectation, RefFormat, ResetMode,
     },
 };
 
 use super::{
-    Error, Options, RemoteRef, RemoteRefs, approve,
-    local::Peer,
+    Error, Options, RemoteRef, RemoteRefs, approve, bundle_uri,
+    local::{FetchRequest, Peer},
+    promisor::{self, Filter},
     quarantine::{PrivateDir, Quarantine, Validation, preflight},
     shallow::{self, Depth},
 };
@@ -37,7 +38,8 @@ pub struct FetchOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct FetchOptions {
+pub struct FetchOptions<'a> {
+    pub filter: Option<&'a [u8]>,
     pub prune: bool,
     pub tags: bool,
     pub depth: Option<NonZeroU32>,
@@ -55,7 +57,7 @@ pub fn fetch(
 pub fn fetch_with(
     repo: &super::TransportRepository,
     remote: &[u8],
-    fetch: FetchOptions,
+    fetch: FetchOptions<'_>,
     options: &Options,
 ) -> Result<FetchOutcome, Error> {
     fetch_with_heads(repo, remote, fetch, options, None).map(|(outcome, _)| outcome)
@@ -95,12 +97,23 @@ pub fn remote_names(repo: &super::TransportRepository) -> Vec<Vec<u8>> {
 fn fetch_with_heads(
     repo: &super::TransportRepository,
     remote: &[u8],
-    fetch: FetchOptions,
+    fetch: FetchOptions<'_>,
     options: &Options,
     branch: Option<&[u8]>,
 ) -> Result<(FetchOutcome, Option<ObjectId>), Error> {
     let repo = &repo.0;
     let (url, remote_name) = approve(Some(repo), remote, false, options)?;
+    let filter = match (fetch.filter, remote_name.as_deref()) {
+        (Some(filter), Some(_)) => Some(Filter::parse(filter)?),
+        (Some(filter), None) => {
+            Filter::parse(filter)?;
+            return Err(Error::Protocol(
+                "filtered fetch requires a configured remote",
+            ));
+        }
+        (None, Some(name)) => promisor::remote_filter(repo, name)?,
+        (None, None) => None,
+    };
     let root = preflight(repo)?;
     let local = local_refs(repo)?;
     let specs = remote_name
@@ -120,7 +133,7 @@ fn fetch_with_heads(
     };
     validate_depth(depth)?;
     let mut peer = Peer::open(&url, options, Some(repo))?;
-    let announced = peer.list()?;
+    let announced = peer.list_for_fetch(filter.is_some())?;
     let mut refs = Vec::new();
     let mut optional_tags = Vec::new();
     let mut updates = BTreeMap::new();
@@ -175,6 +188,17 @@ fn fetch_with_heads(
     if fetch.prune && remote_name.is_some() {
         plan_prune(&local, &announced, &specs, &mut updates);
     }
+    let bundle_enabled = match options.bundle_uri {
+        Some(enabled) => enabled,
+        None => repo.config_bool("transfer.bundleuri")?.unwrap_or(false),
+    };
+    let bundles = bundle_uri::plan(&mut peer, None, bundle_enabled, filter)?;
+    if !bundles.is_empty()
+        && (depth != Depth::Keep || !shallow::read(repo, repo.inner.shared())?.is_empty())
+    {
+        return Err(Error::Protocol("bundle seeding requires complete history"));
+    }
+    let haves = bundle_uri::seed(repo, &root, bundles, options, remote_name.as_deref())?;
     let tags = tag_differences(&local, &announced.refs);
     let updates = receive(
         repo,
@@ -185,6 +209,8 @@ fn fetch_with_heads(
             optional_tags,
             updates,
             depth,
+            filter: filter.zip(remote_name.as_deref()),
+            haves,
         },
     )?;
     Ok((
@@ -406,6 +432,9 @@ pub struct CloneOptions<'a> {
     pub depth: Option<NonZeroU32>,
     pub single_branch: bool,
     pub branch: Option<&'a [u8]>,
+    pub filter: Option<&'a [u8]>,
+    pub bundle_uri: Option<&'a str>,
+    pub ref_format: RefFormat,
 }
 
 pub fn clone(
@@ -424,6 +453,9 @@ pub fn clone(
             depth: None,
             single_branch: false,
             branch: None,
+            filter: None,
+            bundle_uri: None,
+            ref_format: RefFormat::Files,
         },
         options,
     )
@@ -435,6 +467,8 @@ pub fn clone_with(
     clone: CloneOptions<'_>,
     options: &Options,
 ) -> Result<Repository, Error> {
+    let filter = clone.filter.map(Filter::parse).transpose()?;
+    let explicit_bundle = clone.bundle_uri.map(bundle_uri::validate).transpose()?;
     let (url, _) = approve(None, remote, false, options)?;
     let depth = clone.depth.map_or(Depth::Keep, Depth::Limit);
     validate_depth(depth)?;
@@ -454,7 +488,16 @@ pub fn clone_with(
     }
 
     let mut peer = Peer::open(&url, options, None)?;
-    let announced = peer.list()?;
+    let announced = peer.list_for_fetch(filter.is_some())?;
+    let bundles = bundle_uri::plan(
+        &mut peer,
+        explicit_bundle,
+        options.bundle_uri.unwrap_or(false),
+        filter,
+    )?;
+    if !bundles.is_empty() && depth != Depth::Keep {
+        return Err(Error::Protocol("bundle seeding requires complete history"));
+    }
     let head = announced
         .refs
         .iter()
@@ -551,7 +594,7 @@ pub fn clone_with(
 
     let temporary = PrivateDir::new(&parent, ".rgit-clone-")?;
     let path = temporary.path()?;
-    let repo = write::init(
+    let repo = write::init_with_ref_format(
         &path,
         &InitOptions {
             object_format: match announced.object_format {
@@ -561,8 +604,22 @@ pub fn clone_with(
             bare: clone.bare,
             initial_branch: initial.to_vec(),
         },
+        clone.ref_format,
     )?;
+    let git = repo.inner.git_anchor();
+    let (mut config, _) = git.open_read(b"config")?;
+    let mut contents = Vec::new();
+    config.read_to_end(&mut contents)?;
+    drop(config);
+    contents.extend_from_slice(&config_append);
+    let mut config = LockFile::acquire_at(git, b"config")?;
+    config.write_all(&contents)?;
+    config.commit()?;
+    // Release the initialized repository's handles before reopening it.
+    drop(repo);
+    let repo = Repository::discover_history(&path)?;
     let root = preflight(&repo)?;
+    let haves = bundle_uri::seed(&repo, &root, bundles, options, Some(b"origin"))?;
     let mut refs = Vec::new();
     let mut optional_tags = Vec::new();
     let mut updates = BTreeMap::new();
@@ -610,6 +667,8 @@ pub fn clone_with(
             optional_tags,
             updates,
             depth,
+            filter: filter.map(|filter| (filter, b"origin".as_slice())),
+            haves,
         },
     )?;
     if !clone.bare
@@ -621,7 +680,6 @@ pub fn clone_with(
         let target = [&tracking[..], short].concat();
         repo.edit_symbolic_ref(b"refs/remotes/origin/HEAD", Some(&target), None)?;
     }
-    let git = repo.inner.git_anchor();
     if branch.is_none()
         && let Some(head) = checkout_id
     {
@@ -631,28 +689,50 @@ pub fn clone_with(
                 "clone branch or tag does not name a commit",
             ));
         }
-        let mut lock = LockFile::acquire_at(git, b"HEAD")?;
-        lock.write_all(format!("{head}\n").as_bytes())?;
-        lock.commit()?;
+        if let Some(stack) = repo.inner.transport_reftable()? {
+            use crate::reftable::{Change, RefValue};
+            stack
+                .update(
+                    &[Change {
+                        name: b"HEAD".to_vec(),
+                        expected: Some(RefValue::Symbolic(
+                            [b"refs/heads/".as_slice(), initial].concat(),
+                        )),
+                        value: RefValue::Direct(head.as_bytes().to_vec()),
+                    }],
+                    &[],
+                )
+                .map_err(|error| crate::Error::Other(Box::new(error)))?;
+        } else {
+            let mut lock = LockFile::acquire_at(repo.inner.git_anchor(), b"HEAD")?;
+            lock.write_all(format!("{head}\n").as_bytes())?;
+            lock.commit()?;
+        }
     }
     if clone.checkout
         && !clone.bare
         && let Some(head) = checkout_id
     {
-        LocalRepository::discover(&path)?.reset(ResetMode::Hard, head.to_string().as_bytes())?;
+        if filter.is_some() {
+            promisor::prepare_checkout(&Repository::discover_history(&path)?, head, options)?;
+        }
+        let revision = head.to_string().into_bytes();
+        match clone.ref_format {
+            RefFormat::Files => {
+                LocalRepository::discover(&path)?.reset(ResetMode::Hard, &revision)?
+            }
+            RefFormat::Reftable => Repository::discover_history(&path)?.read_tree(
+                write::ReadTreeMode::Reset,
+                &[revision],
+                true,
+            )?,
+        }
     }
-    let (mut config, _) = git.open_read(b"config")?;
-    let mut contents = Vec::new();
-    config.read_to_end(&mut contents)?;
-    contents.extend_from_slice(&config_append);
-    let mut config = LockFile::acquire_at(git, b"config")?;
-    config.write_all(&contents)?;
-    config.commit()?;
     options.cancellation.check()?;
     write::failpoint("transport.clone-before-publish")?;
     drop((root, repo));
     temporary.publish(name)?;
-    Repository::discover(destination).map_err(Error::from)
+    Repository::discover_history(&destination).map_err(Error::from)
 }
 
 struct Receive<'a> {
@@ -660,6 +740,8 @@ struct Receive<'a> {
     optional_tags: Vec<&'a RemoteRef>,
     updates: BTreeMap<Vec<u8>, RefEdit>,
     depth: Depth,
+    filter: Option<(Filter, &'a [u8])>,
+    haves: BTreeSet<rgit_kernel::oid::Oid>,
 }
 
 fn receive(
@@ -671,8 +753,8 @@ fn receive(
     let cancel = peer.cancel();
     let common = repo.inner.shared();
     let previous = shallow::read(repo, common)?;
-    let destination = (!previous.is_empty())
-        .then(|| repo.inner.object_database())
+    let destination = (!previous.is_empty() || !plan.haves.is_empty())
+        .then(|| repo.inner.local_object_database())
         .transpose()?;
     let mut available = shallow::Boundaries::new();
     if let Some(db) = &destination {
@@ -701,17 +783,27 @@ fn receive(
     }
     if wants.is_empty() {
         let updates: Vec<_> = plan.updates.into_values().collect();
-        repo.publish_transport_refs(&updates, false, || cancel.check())?;
+        repo.publish_transport_refs(&updates, false, || {
+            cancel.check()?;
+            if let Some((filter, remote)) = plan.filter {
+                promisor::install_config(repo, remote, filter)?;
+            }
+            Ok(())
+        })?;
         return Ok(updates.into_iter().map(|edit| edit.name).collect());
     }
     let quarantine = Quarantine::new(root)?;
     let mut file = quarantine.create_pack()?;
     let hash = repo.object_hash();
     let next = cancel.finish(peer.fetch(
-        hash,
-        &wants,
-        &available,
-        plan.depth,
+        &FetchRequest {
+            hash,
+            wants: &wants,
+            previous: &available,
+            depth: plan.depth,
+            filter: plan.filter.map(|(filter, _)| filter),
+            haves: &plan.haves,
+        },
         &plan.optional_tags,
         &mut file,
     ))?;
@@ -725,6 +817,8 @@ fn receive(
             boundaries: &next,
             previous: &available,
             destination: destination.as_ref(),
+            filter: plan.filter.map(|(filter, _)| filter),
+            wants: &wants,
         },
         cancel,
     ))?;
@@ -741,11 +835,14 @@ fn receive(
     let updates: Vec<_> = plan.updates.into_values().collect();
     repo.publish_transport_refs(&updates, false, || {
         cancel.check()?;
+        if let Some((filter, remote)) = plan.filter {
+            promisor::install_config(repo, remote, filter)?;
+        }
         if introduction {
             // A boundary may safely name an unreferenced object before its
             // pack index becomes visible. Once the index is visible, every
             // shallow object in it already has a boundary.
-            quarantine.install_with(pack, || {
+            quarantine.install_with(pack, plan.filter.is_some(), || {
                 staged.publish()?;
                 write::failpoint("transport.shallow-after-additions")?;
                 Ok(())
@@ -755,7 +852,7 @@ fn receive(
                 shallow::Change::stage(repo, common, &expanded, &next)?.publish()?;
             }
         } else {
-            quarantine.install(pack)?;
+            quarantine.install_with(pack, plan.filter.is_some(), || Ok(()))?;
             write::failpoint("transport.shallow-after-index")?;
             // Keep the previous cut until its missing ancestry is indexed.
             staged.publish()?;
@@ -902,6 +999,8 @@ pub(crate) fn clone_submodule(
             optional_tags: Vec::new(),
             updates,
             depth: Depth::Keep,
+            filter: None,
+            haves: BTreeSet::new(),
         },
     )?;
     if let Some(default) = refs
@@ -979,6 +1078,8 @@ pub(crate) fn fetch_submodule(
             optional_tags: Vec::new(),
             updates,
             depth: Depth::Keep,
+            filter: None,
+            haves: BTreeSet::new(),
         },
     )?;
     Ok(tip)

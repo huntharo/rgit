@@ -22,7 +22,10 @@ use crate::{
             write::{HEADER, PackWriter},
         },
     },
-    transport::quarantine::{Quarantine, links},
+    transport::{
+        promisor::Filter,
+        quarantine::{Quarantine, links},
+    },
     write::{failpoint, object::check_object_store},
 };
 
@@ -35,6 +38,7 @@ pub struct BundleHeader {
     pub prerequisites: Vec<ObjectId>,
     pub heads: Vec<Reference>,
     hash: HashKind,
+    pub(crate) filter: Option<Filter>,
 }
 
 impl BundleHeader {
@@ -57,7 +61,7 @@ impl Repository {
                 "creating a bundle from shallow history",
             ));
         }
-        let db = self.inner.object_database()?;
+        let db = self.inner.local_object_database()?;
         let mut reader = ReadSession::new(&db);
         let refs = self.references()?;
         let mut heads = BTreeMap::new();
@@ -118,7 +122,7 @@ impl Repository {
         let hash = self.object_hash();
         exclusions.sort_unstable();
         exclusions.dedup();
-        let excluded = closure(hash, &mut reader, exclusions.clone())?;
+        let excluded = closure(hash, &mut reader, exclusions.clone(), None)?;
         heads.retain(|_, id| !excluded.contains_key(id));
         if heads.is_empty() {
             return Err(store_corrupt("Cannot create an empty bundle"));
@@ -133,6 +137,7 @@ impl Repository {
             &mut done,
             |id, object| pack.add(id, object),
             &excluded,
+            None,
         )?;
         // A pack can reuse trees/blobs from any explicitly excluded commit.
         // Advertise those commits even if they are outside the positive DAG.
@@ -159,17 +164,36 @@ impl Repository {
     /// Check the header, prerequisite closure, checksum, deltas and connectivity.
     pub fn verify_bundle(&self, mut file: File) -> Result<BundleHeader, Error> {
         let header = BundleHeader::read(&mut file)?;
+        if header.filter.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "filtered bundle verification requires a partial transfer",
+            ));
+        }
         self.decode_bundle(&header, file)?;
         Ok(header)
     }
 
     /// Validate and publish objects through pack quarantine, without updating refs.
-    pub fn unbundle(&self, mut file: File) -> Result<BundleHeader, Error> {
+    pub fn unbundle(&self, file: File) -> Result<BundleHeader, Error> {
+        self.unbundle_transport(file, None, || Ok(()))
+    }
+
+    pub(crate) fn unbundle_transport(
+        &self,
+        mut file: File,
+        filter: Option<Filter>,
+        configure: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<BundleHeader, Error> {
         let common = self.common_anchor()?;
         check_object_store(&common)?;
         let objects = common.sub(b"objects")?;
         objects.sub(b"pack")?;
         let header = BundleHeader::read(&mut file)?;
+        if header.filter.is_some() && header.filter != filter {
+            return Err(Error::UnsupportedCapability(
+                "bundle filter differs from the requested transfer",
+            ));
+        }
         let (indexed, input) = self.decode_bundle(&header, file)?;
         let thin = indexed.records.iter().any(|record| {
             record
@@ -193,7 +217,12 @@ impl Repository {
         drop(destination);
         staging.stage_index(&index).map_err(boxed)?;
         failpoint("bundle.before-pack-install")?;
-        staging.install(hash).map_err(boxed)?;
+        if header.filter.is_some() {
+            configure()?;
+        }
+        staging
+            .install_with(hash, header.filter.is_some(), || Ok(()))
+            .map_err(boxed)?;
         Ok(header)
     }
 
@@ -216,12 +245,13 @@ impl Repository {
         {
             return Err(store_corrupt("Bundle pack size exceeds limit"));
         }
-        let db = self.inner.object_database()?;
+        let db = self.inner.local_object_database()?;
         let mut reader = ReadSession::new(&db);
         let prerequisites = closure(
             hash,
             &mut reader,
             header.prerequisites.iter().map(|id| id.oid()).collect(),
+            header.filter,
         )?;
         // Bound and snapshot the bundle payload before validating its links.
         let mut input = Vec::new();
@@ -249,9 +279,12 @@ impl Repository {
             let edges = links(hash, object).map_err(boxed)?;
             edge_count = edge_count.saturating_add(edges.len());
             if edge_count > MAX_LINKS
-                || edges
-                    .iter()
-                    .any(|&(target, expected)| kind(target) != Some(expected))
+                || edges.iter().any(|&(target, expected)| match kind(target) {
+                    Some(kind) => kind != expected,
+                    None => !header
+                        .filter
+                        .is_some_and(|filter| filter.may_omit(expected)),
+                })
             {
                 return Err(store_corrupt(
                     "Bundle references missing or mistyped objects",
@@ -289,6 +322,7 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
     };
     let mut hash = HashKind::Sha1;
     let mut explicit_hash = false;
+    let mut filter = None;
     let mut prerequisites = BTreeSet::new();
     let mut heads = Vec::new();
     let mut names = BTreeSet::new();
@@ -299,7 +333,17 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
             break;
         }
         if row.starts_with(b"@") {
-            if !v3 || explicit_hash || !heads.is_empty() || !prerequisites.is_empty() {
+            if !v3 || !heads.is_empty() || !prerequisites.is_empty() {
+                return Err(malformed());
+            }
+            if let Some(spec) = row.strip_prefix(b"@filter=") {
+                if filter.is_some() {
+                    return Err(malformed());
+                }
+                filter = Some(Filter::parse(spec).map_err(boxed)?);
+                continue;
+            }
+            if explicit_hash {
                 return Err(malformed());
             }
             hash = match row {
@@ -341,6 +385,7 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
     }
     Ok(BundleHeader {
         hash,
+        filter,
         prerequisites: prerequisites.into_iter().collect(),
         heads,
     })
@@ -359,6 +404,7 @@ fn closure(
     hash: HashKind,
     reader: &mut ReadSession<impl std::borrow::Borrow<crate::store::odb::ObjectDatabase>>,
     roots: Vec<Oid>,
+    filter: Option<Filter>,
 ) -> Result<BTreeMap<Oid, ObjectKind>, Error> {
     let pending = roots
         .into_iter()
@@ -372,6 +418,7 @@ fn closure(
         &mut closure,
         |_, _| Ok(()),
         &BTreeMap::new(),
+        filter,
     )?;
     Ok(closure)
 }
@@ -383,6 +430,7 @@ fn walk(
     seen: &mut BTreeMap<Oid, ObjectKind>,
     mut visit: impl FnMut(Oid, &Object) -> Result<(), Error>,
     exclude: &BTreeMap<Oid, ObjectKind>,
+    filter: Option<Filter>,
 ) -> Result<(), Error> {
     let mut count = 0usize;
     let mut bytes = 0u64;
@@ -393,7 +441,16 @@ fn walk(
             }
             continue;
         }
-        let object = reader.read(id)?;
+        let object = match reader.read(id) {
+            Err(crate::store::Error::MissingObject(missing))
+                if missing == id
+                    && expected
+                        .is_some_and(|kind| filter.is_some_and(|filter| filter.may_omit(kind))) =>
+            {
+                continue;
+            }
+            result => result?,
+        };
         if expected.is_some_and(|expected| expected != object.kind) {
             return Err(store_corrupt("Bundle object link type mismatch"));
         }
@@ -537,7 +594,9 @@ mod tests {
                     let header = [version, capability, &oid, b" refs/heads/main\n\n"].concat();
                     let accepted = (version[3] == b'2' && capability.is_empty() && width == 40)
                         || (version[3] == b'3'
-                            && ((capability.is_empty() || capability == b"@object-format=sha1\n")
+                            && ((capability.is_empty()
+                                || capability == b"@object-format=sha1\n"
+                                || capability == b"@filter=blob:none\n")
                                 && width == 40
                                 || capability == b"@object-format=sha256\n" && width == 64));
                     assert_eq!(

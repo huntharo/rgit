@@ -331,7 +331,7 @@ impl Config {
             );
             let v1 = matches!(
                 entry.name.as_slice(),
-                b"objectformat" | b"refstorage" | b"relativeworktrees"
+                b"objectformat" | b"refstorage" | b"relativeworktrees" | b"partialclone"
             );
             let known_v1 = v1 || entry.name == b"compatobjectformat";
             if if version == 0 {

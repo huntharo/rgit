@@ -73,6 +73,60 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::applypatch_hooks_can_edit_and_reject_a_staged_patch"
     },
+    "REQ-TRANSPORT-480": {
+      "statement": "Filtered clone preserves promise metadata and interoperates with C Git in both object formats and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/partial_clone_bundle_uri.rs::partial_clones_interoperate_with_git_across_hashes_and_ref_backends"
+    },
+    "REQ-TRANSPORT-481": {
+      "statement": "Protocol v2 rejects unadvertised fetch filters and can later retrieve promised tree and blob IDs over Smart HTTP.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::smart_http_filtered_clone_and_exact_oid_fetch_interoperate_with_c_git"
+    },
+    "REQ-TRANSPORT-482": {
+      "statement": "The injected SSH runner retrieves missing promised trees and blobs for ordinary object reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::partial_clone_uses_the_injected_ssh_runner_for_lazy_reads"
+    },
+    "REQ-TRANSPORT-483": {
+      "statement": "Bundle URI validation refuses disallowed schemes, traversal, authority ambiguity and parameter-injection classes before dialing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/bundle_uri.rs::bundle_urls_fail_closed_across_scheme_and_parameter_classes"
+    },
+    "REQ-TRANSPORT-484": {
+      "statement": "Opt-in HTTPS bundle seeding verifies bytes before use, bounds range reassembly to a single representation, and fetches the incremental origin pack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::bundle_uri_is_opt_in_and_seeds_incremental_fetch_over_https"
+    },
+    "REQ-TRANSPORT-485": {
+      "statement": "Smart HTTPS requests and concurrent bundle range requests share one process-wide platform trust initialization.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/client.rs::platform_verification_is_lazy_and_has_a_process_wide_budget"
+    },
+    "REQ-WRITE-480": {
+      "statement": "A partial fetch interruption leaves every published pack marked and preserves the old tracking tip until the pack is indexed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/partial_clone_bundle_uri.rs::partial_fetch_crash_leaves_no_unmarked_pack_and_preserves_tracking"
+    },
+    "REQ-APFS-480": {
+      "statement": "Filtered fetch and lazy materialization preserve mmap edits and the existing index both live and after final unmap on native APFS.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/partial_clone_bundle_uri.rs::native_apfs_partial_fetch_and_materialization_preserve_live_and_unmapped_edits"
+    },
+    "REQ-APFS-481": {
+      "statement": "Bundle seeding and incremental fetch preserve the native APFS worktree and index preimages with the mapper live and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::native_apfs_bundle_seed_preserves_live_and_unmapped_worktree_edits"
+    },
     "REQ-WRITE-460": {
       "statement": "A submodule add publishes its metadata and gitlink together in the index and can resume after interruption.",
       "tier": "os_oracle",

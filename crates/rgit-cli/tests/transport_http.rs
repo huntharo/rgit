@@ -34,10 +34,21 @@ enum Fault {
     BasicAuth(bool),
 }
 
+struct BundleFixture {
+    url: String,
+    contents: Vec<u8>,
+    requests: Vec<String>,
+    fetches: Vec<Vec<u8>>,
+    pack_bytes: Vec<usize>,
+    ignore_ranges: bool,
+    rotate: bool,
+}
+
 struct Server {
     url: String,
     stop: Arc<AtomicBool>,
     fault: Arc<Mutex<Fault>>,
+    bundles: Arc<Mutex<Option<BundleFixture>>>,
     thread: Option<JoinHandle<std::result::Result<(), String>>>,
 }
 
@@ -53,10 +64,12 @@ impl Server {
         let url = format!("{scheme}://{}/server.git", listener.local_addr()?);
         let stop = Arc::new(AtomicBool::new(false));
         let fault = Arc::new(Mutex::new(Fault::None));
+        let bundles = Arc::new(Mutex::new(None));
         let root = root.to_path_buf();
         let thread = {
             let stop = Arc::clone(&stop);
             let fault = Arc::clone(&fault);
+            let bundles = Arc::clone(&bundles);
             thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
@@ -73,12 +86,12 @@ impl Server {
                                         return Ok(());
                                     }
                                     let mut tls = rustls::StreamOwned::new(connection, socket);
-                                    serve(&mut tls, &root, &fault)?;
+                                    serve(&mut tls, &root, &fault, &bundles)?;
                                     tls.conn.send_close_notify();
                                     tls.flush()?;
                                     Ok(())
                                 } else {
-                                    serve(&mut socket, &root, &fault)
+                                    serve(&mut socket, &root, &fault, &bundles)
                                 }
                             })();
                             result.map_err(|error| format!("CGI fixture: {error}"))?;
@@ -96,6 +109,7 @@ impl Server {
             url,
             stop,
             fault,
+            bundles,
             thread: Some(thread),
         })
     }
@@ -119,7 +133,12 @@ impl Drop for Server {
     }
 }
 
-fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Result {
+fn serve(
+    mut socket: impl Read + Write,
+    root: &Path,
+    fault: &Mutex<Fault>,
+    bundles: &Mutex<Option<BundleFixture>>,
+) -> Result {
     let mut request = BufReader::new(&mut socket);
     let mut first = String::new();
     request.read_line(&mut first)?;
@@ -131,6 +150,8 @@ fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Re
     let mut content_type = String::new();
     let mut length = 0;
     let mut authorized = false;
+    let mut range = String::new();
+    let mut if_range = String::new();
     loop {
         let mut line = String::new();
         if request.read_line(&mut line)? == 0 {
@@ -147,6 +168,8 @@ fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Re
             "authorization" => authorized = value.trim() == "Basic YWxpY2U6c2VjcmV0",
             "content-type" => content_type = value.trim().to_owned(),
             "content-length" => length = value.trim().parse()?,
+            "range" => range = value.trim().to_owned(),
+            "if-range" => if_range = value.trim().to_owned(),
             _ => {}
         }
     }
@@ -158,6 +181,70 @@ fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Re
     }
     let mut data = vec![0; length];
     request.read_exact(&mut data)?;
+    let mut bundle = bundles.lock().unwrap();
+    let bundle = bundle.as_mut();
+    if let Some(bundle) = bundle.as_ref()
+        && data
+            .windows(b"command=bundle-uri".len())
+            .any(|word| word == b"command=bundle-uri")
+    {
+        let mut packet = Vec::new();
+        for row in [
+            "bundle.version=1".to_owned(),
+            "bundle.mode=all".to_owned(),
+            "bundle.heuristic=creationToken".to_owned(),
+            "bundle.seed.creationToken=1".to_owned(),
+            format!("bundle.seed.uri={}", bundle.url),
+        ] {
+            writeln!(&mut packet, "{:04x}{row}", row.len() + 5)?;
+        }
+        packet.extend_from_slice(b"0000");
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-upload-pack-result\r\nContent-Length: {}\r\n\r\n",
+            packet.len()
+        )?;
+        socket.write_all(&packet)?;
+        return Ok(());
+    }
+    if path == "/source.bundle" {
+        let bundle = bundle.ok_or("bundle fixture missing")?;
+        bundle.requests.push(format!("{method} {range}"));
+        let len = bundle.contents.len();
+        if method == "HEAD" {
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nAccept-Ranges: bytes\r\nETag: \"seed\"\r\nContent-Length: {len}\r\n\r\n"
+            )?;
+            return Ok(());
+        }
+        if !bundle.ignore_ranges
+            && let Some(range) = range.strip_prefix("bytes=")
+        {
+            assert_eq!(if_range, "\"seed\"");
+            let (start, end) = range.split_once('-').ok_or("invalid range")?;
+            let (start, end) = (start.parse::<usize>()?, end.parse::<usize>()?);
+            let version = if bundle.rotate { "rotated" } else { "seed" };
+            write!(
+                socket,
+                "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: bytes {start}-{end}/{len}\r\nETag: \"{version}\"\r\nContent-Length: {}\r\n\r\n",
+                end + 1 - start
+            )?;
+            if !bundle.rotate {
+                socket.write_all(&bundle.contents[start..=end])?;
+            }
+            return Ok(());
+        }
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n"
+        )?;
+        // A client that asked for a range may close the fallback response.
+        if range.is_empty() {
+            socket.write_all(&bundle.contents)?;
+        }
+        return Ok(());
+    }
     let mut cgi = git_command(root);
     cgi.arg("http-backend")
         .env("GIT_PROJECT_ROOT", root)
@@ -190,11 +277,30 @@ fn serve(mut socket: impl Read + Write, root: &Path, fault: &Mutex<Fault>) -> Re
         .ok_or("missing CGI headers")?;
     let headers = &response.stdout[..offset + 2];
     let mut body = response.stdout[offset + 4..].to_vec();
+    if let Some(bundle) = bundle {
+        if method == "GET" && body.starts_with(b"000eversion 2\n") {
+            let last = body.len() - 4;
+            body.splice(last..last, *b"000fbundle-uri\n");
+        }
+        if data
+            .windows(b"command=fetch".len())
+            .any(|s| s == b"command=fetch")
+        {
+            bundle.fetches.push(data.clone());
+            bundle.pack_bytes.push(body.len());
+        }
+    }
     let action = if data
         .windows(b"command=fetch".len())
         .any(|s| s == b"command=fetch")
     {
-        std::mem::take(&mut *fault.lock().unwrap())
+        let mut fault = fault.lock().unwrap();
+        // Authentication is a server policy, unlike one-shot pack faults.
+        if matches!(*fault, Fault::BasicAuth(_)) {
+            Fault::None
+        } else {
+            std::mem::take(&mut *fault)
+        }
     } else {
         Fault::None
     };
@@ -545,13 +651,13 @@ fn execution_capabilities_refuse_before_dial_or_write() -> Result {
     Ok(())
 }
 
-#[test]
-fn smart_https_requires_trusted_certificate_and_matching_hostname() -> Result {
+const TEST_CA: &[u8] = include_bytes!("transport_fixtures/test-ca.der");
+const TEST_LEAF: &[u8] = include_bytes!("transport_fixtures/test-loopback.der");
+// Public fixture key for the loopback-only test service.
+const TEST_KEY: &[u8] = include_bytes!("transport_fixtures/test-loopback.pkcs8");
+
+fn loopback_tls() -> Result<Arc<rustls::ServerConfig>> {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-    const TEST_CA: &[u8] = include_bytes!("transport_fixtures/test-ca.der");
-    const TEST_LEAF: &[u8] = include_bytes!("transport_fixtures/test-loopback.der");
-    // Public fixture key for the loopback-only test service.
-    const TEST_KEY: &[u8] = include_bytes!("transport_fixtures/test-loopback.pkcs8");
     #[expect(deprecated, reason = "the fixture uses the client's ring provider")]
     let provider = rustls::crypto::ring::default_provider();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -561,7 +667,12 @@ fn smart_https_requires_trusted_certificate_and_matching_hostname() -> Result {
             vec![CertificateDer::from(TEST_LEAF)],
             PrivatePkcs8KeyDer::from(TEST_KEY).into(),
         )?;
-    let config = Arc::new(config);
+    Ok(Arc::new(config))
+}
+
+#[test]
+fn smart_https_requires_trusted_certificate_and_matching_hostname() -> Result {
+    let config = loopback_tls()?;
     for hash in ["sha1", "sha256"] {
         let source = fixture(hash)?;
         git(source.path(), &["clone", "--bare", ".", "server.git"])?;
@@ -1166,19 +1277,20 @@ fn smart_http_credentials_query_store_and_erase_through_the_cli() -> Result {
     );
     let global = root.join("credential-config");
     fs::write(&global, settings)?;
-    let run = || {
+    let run = |directory: &Path, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_rgit"))
             .args(["-C"])
-            .arg(root)
+            .arg(directory)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", &global)
             .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_NO_LAZY_FETCH")
             .env_remove("GIT_CONFIG_PARAMETERS")
-            .args(["ls-remote", &server.url])
+            .args(args)
             .output()
     };
     server.fault(Fault::BasicAuth(true));
-    let good = run()?;
+    let good = run(root, &["ls-remote", &server.url])?;
     assert!(
         good.status.success(),
         "{}",
@@ -1197,12 +1309,486 @@ fn smart_http_credentials_query_store_and_erase_through_the_cli() -> Result {
 
     server.fault(Fault::BasicAuth(false));
     fs::remove_file(root.join("requests"))?;
-    let rejected = run()?;
+    let rejected = run(root, &["ls-remote", &server.url])?;
     assert!(!rejected.status.success());
     assert_eq!(
         fs::read_to_string(root.join("requests"))?,
         format!("get\n{context}\nerase\n{context}password=secret\n\n")
     );
+    // The CLI must also carry its helper options into on-demand object reads.
+    server.fault(Fault::BasicAuth(true));
+    let remote = root.join("server.git");
+    git(&remote, &["config", "uploadpack.allowFilter", "true"])?;
+    git(
+        &remote,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    )?;
+    let filtered = run(
+        root,
+        &["clone", "-n", "--filter=blob:none", &server.url, "filtered"],
+    )?;
+    assert!(
+        filtered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    let clone = root.join("filtered");
+    assert!(!clone.join("requests").exists());
+    let read = run(&clone, &["cat-file", "blob", "HEAD:file.txt"])?;
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(read.stdout, fs::read(root.join("file.txt"))?);
+    assert_eq!(
+        fs::read_to_string(clone.join("requests"))?,
+        format!("get\n{context}\nstore\n{context}password=secret\n\n")
+    );
+    assert!(!clone.join("forbidden-ran").exists());
+    server.finish();
+    Ok(())
+}
+
+#[test]
+fn smart_http_filtered_clone_and_exact_oid_fetch_interoperate_with_c_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        let source = fixture(hash)?;
+        let root = source.path();
+        git(root, &["clone", "--bare", ".", "server.git"])?;
+        let remote = root.join("server.git");
+        let server = Server::new(root)?;
+        let denied = rgit(
+            root,
+            &["clone", "--filter=blob:none", &server.url, "denied"],
+        )?;
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("fetch filter"));
+        assert!(!root.join("denied").exists());
+        git(&remote, &["config", "uploadpack.allowFilter", "true"])?;
+        git(
+            &remote,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        )?;
+        for filter in ["blob:none", "tree:0"] {
+            let path = root.join(filter.replace(':', "-"));
+            let dest = path.to_str().ok_or("fixture path encoding")?;
+            let output = rgit(
+                root,
+                &["clone", "-n", "--filter", filter, &server.url, dest],
+            )?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let show = rgit(&path, &["show", "HEAD:file.txt"])?;
+            assert!(
+                show.status.success(),
+                "{}",
+                String::from_utf8_lossy(&show.stderr)
+            );
+            assert_eq!(show.stdout, fs::read(root.join("file.txt"))?);
+            git(&path, &["fsck", "--strict"])?;
+        }
+        server.finish();
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_uri_is_opt_in_and_seeds_incremental_fetch_over_https() -> Result {
+    let fixture = fixture("sha1")?;
+    let root = fixture.path();
+    // Independent and deterministic incompressible payload for the fanout threshold.
+    let mut rng = 13u64;
+    let mut contents = vec![0; 5 * 1024 * 1024];
+    for chunk in contents.chunks_exact_mut(8) {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        chunk.copy_from_slice(&rng.to_ne_bytes());
+    }
+    fs::write(root.join("large"), contents)?;
+    git(root, &["add", "large"])?;
+    git(root, &["commit", "-m", "seed"])?;
+    let seed = String::from_utf8(git(root, &["rev-parse", "HEAD"])?.stdout)?
+        .trim()
+        .to_owned();
+    git(root, &["bundle", "create", "source.bundle", "main"])?;
+    fs::write(root.join("new"), b"incremental\n")?;
+    git(root, &["add", "new"])?;
+    git(root, &["commit", "-m", "later tip"])?;
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    let server = Server::with_tls(root, Some(loopback_tls()?))?;
+    let url = server.url.replace("/server.git", "/source.bundle");
+    *server.bundles.lock().unwrap() = Some(BundleFixture {
+        url: url.clone(),
+        contents: fs::read(root.join("source.bundle"))?,
+        requests: Vec::new(),
+        fetches: Vec::new(),
+        pack_bytes: Vec::new(),
+        ignore_ranges: false,
+        rotate: false,
+    });
+    let mut options = Options {
+        https_roots: vec![TEST_CA.to_vec()],
+        ..Options::default()
+    };
+    let plain = root.join("plain");
+    transport::clone(server.url.as_bytes(), &plain, false, false, &options)?;
+    assert!(
+        server
+            .bundles
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .requests
+            .is_empty()
+    );
+
+    options.bundle_uri = Some(true);
+    let ranged = root.join("ranged");
+    transport::clone(server.url.as_bytes(), &ranged, false, false, &options)?;
+    {
+        let guard = server.bundles.lock().unwrap();
+        let log = guard.as_ref().unwrap();
+        assert_eq!(log.requests.len(), 3);
+        assert_eq!(
+            log.requests
+                .iter()
+                .filter(|line| line.starts_with("GET bytes="))
+                .count(),
+            2
+        );
+        let have = format!("have {seed}\n");
+        assert!(
+            log.fetches[1]
+                .windows(have.len())
+                .any(|bytes| bytes == have.as_bytes())
+        );
+        assert!(log.pack_bytes[1] < log.pack_bytes[0] / 100);
+    }
+    assert_eq!(
+        git(&ranged, &["show-ref"])?.stdout,
+        git(&plain, &["show-ref"])?.stdout
+    );
+    git(&ranged, &["fsck", "--strict"])?;
+
+    server
+        .bundles
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .ignore_ranges = true;
+    let single = root.join("single");
+    transport::clone(server.url.as_bytes(), &single, false, false, &options)?;
+    assert_eq!(
+        snapshot(&ranged, &ranged.join(".git/objects"))?,
+        snapshot(&single, &single.join(".git/objects"))?
+    );
+
+    {
+        let mut guard = server.bundles.lock().unwrap();
+        let fixture = guard.as_mut().unwrap();
+        fixture.ignore_ranges = false;
+        fixture.rotate = true;
+    }
+    let mismatch = root.join("mismatch");
+    assert!(matches!(
+        transport::clone(server.url.as_bytes(), &mismatch, false, false, &options),
+        Err(Error::BundleChanged)
+    ));
+    assert!(!mismatch.exists());
+
+    #[cfg(debug_assertions)]
+    {
+        server.bundles.lock().unwrap().as_mut().unwrap().rotate = false;
+        for cut in [
+            "bundle-uri.before-quarantine",
+            "bundle.before-pack-install",
+            "transport.pack-before-index",
+        ] {
+            let isolated = tempfile::tempdir_in(root)?;
+            let target = isolated.path().join("private");
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "bundle_uri_failpoint_child"])
+                .env("RGIT_BUNDLE_TEST_TARGET", &target)
+                .env("RGIT_BUNDLE_TEST_REMOTE", &server.url)
+                .env("RGIT_BUNDLE_TEST_URI", &url)
+                .env("RGIT_FAILPOINT", cut)
+                .output()?;
+            assert!(!output.status.success(), "{cut}");
+            assert!(!target.exists(), "{cut}");
+            let mut scratch = fs::read_dir(isolated.path())?;
+            let staged = scratch
+                .next()
+                .ok_or("interrupted clone was not staged")??
+                .path();
+            assert!(scratch.next().is_none());
+            let packs = fs::read_dir(staged.join(".git/objects/pack"))?
+                .collect::<std::io::Result<Vec<_>>>()?;
+            assert!(
+                packs
+                    .iter()
+                    .all(|entry| entry.path().extension().is_none_or(|ext| ext != "idx"))
+            );
+            assert_eq!(
+                packs
+                    .iter()
+                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pack"))
+                    .count(),
+                usize::from(cut == "transport.pack-before-index")
+            );
+            let refs = git_command(&staged).args(["show-ref", "--head"]).output()?;
+            assert_eq!(refs.status.code(), Some(1));
+            assert!(refs.stdout.is_empty());
+            git(&staged, &["fsck", "--strict"])?;
+        }
+    }
+
+    {
+        let mut guard = server.bundles.lock().unwrap();
+        let fixture = guard.as_mut().unwrap();
+        fixture.rotate = false;
+        *fixture
+            .contents
+            .last_mut()
+            .ok_or("bundle unexpectedly empty")? ^= 1;
+    }
+    let corrupted = root.join("corrupted");
+    assert!(transport::clone(server.url.as_bytes(), &corrupted, false, false, &options).is_err());
+    assert!(!corrupted.exists());
+    server.finish();
+    Ok(())
+}
+
+#[cfg(any(debug_assertions, target_os = "macos"))]
+#[test]
+fn bundle_uri_failpoint_child() -> Result {
+    let Some(target) = std::env::var_os("RGIT_BUNDLE_TEST_TARGET") else {
+        return Ok(());
+    };
+    if std::env::var_os("RGIT_BUNDLE_TEST_FETCH").is_some() {
+        let repo = transport::TransportRepository::discover(Path::new(&target))?;
+        transport::fetch(
+            &repo,
+            b"origin",
+            &Options {
+                https_roots: vec![TEST_CA.to_vec()],
+                ..Options::default()
+            },
+        )?;
+        return Ok(());
+    }
+    let url = std::env::var("RGIT_BUNDLE_TEST_REMOTE")?;
+    let bundle = std::env::var("RGIT_BUNDLE_TEST_URI")?;
+    transport::clone_with(
+        url.as_bytes(),
+        Path::new(&target),
+        transport::CloneOptions {
+            bare: false,
+            checkout: false,
+            depth: None,
+            single_branch: false,
+            branch: None,
+            filter: None,
+            bundle_uri: Some(&bundle),
+            ref_format: rgit_core::write::RefFormat::Files,
+        },
+        &Options {
+            https_roots: vec![TEST_CA.to_vec()],
+            ..Options::default()
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_apfs_bundle_seed_preserves_live_and_unmapped_worktree_edits() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            for phase in ["live", "final-unmap"] {
+                let fixture = fixture(hash)?;
+                let root = fixture.path();
+                fs::write(root.join("mapped"), b"original".repeat(4096))?;
+                git(root, &["add", "mapped"])?;
+                git(root, &["commit", "-m", "original"])?;
+                git(root, &["clone", "--ref-format", refs, ".", "receiver"])?;
+                let receiver = root.join("receiver");
+                let saved = fs::read(receiver.join(".git/index"))?;
+                let old = git(&receiver, &["rev-parse", "HEAD"])?.stdout;
+                fs::write(root.join("seed"), b"seed content")?;
+                git(root, &["add", "seed"])?;
+                git(root, &["commit", "-m", "seed"])?;
+                git(root, &["bundle", "create", "source.bundle", "main"])?;
+                git(root, &["commit", "--allow-empty", "-m", "incremental"])?;
+                git(root, &["clone", "--bare", ".", "server.git"])?;
+                let server = Server::with_tls(root, Some(loopback_tls()?))?;
+                *server.bundles.lock().unwrap() = Some(BundleFixture {
+                    url: server.url.replace("/server.git", "/source.bundle"),
+                    contents: fs::read(root.join("source.bundle"))?,
+                    requests: Vec::new(),
+                    fetches: Vec::new(),
+                    pack_bytes: Vec::new(),
+                    ignore_ranges: false,
+                    rotate: false,
+                });
+                git(&receiver, &["remote", "set-url", "origin", &server.url])?;
+                git(&receiver, &["config", "transfer.bundleURI", "true"])?;
+                let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/lifecycle_support/apfs_write_gate.py");
+                let output = std::process::Command::new("python3")
+                    .arg("-I")
+                    .arg(helper)
+                    .arg(&receiver)
+                    .arg(phase)
+                    .arg("::command::")
+                    .arg(std::env::current_exe()?)
+                    .args(["--exact", "bundle_uri_failpoint_child"])
+                    .env("RGIT_BUNDLE_TEST_TARGET", &receiver)
+                    .env("RGIT_BUNDLE_TEST_FETCH", "1")
+                    .output()?;
+                let evidence = String::from_utf8(output.stdout)?;
+                if evidence.contains("STATUS SKIP") && std::env::var_os("CI").is_none() {
+                    eprintln!("{hash}/{refs}: {evidence}");
+                    continue;
+                }
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(
+                    evidence.contains("STATUS PASS") && evidence.contains("RESULT 0 "),
+                    "{evidence}"
+                );
+                assert_eq!(
+                    fs::read(receiver.join("mapped"))?,
+                    b"original"
+                        .repeat(4096)
+                        .into_iter()
+                        .map(|byte| byte ^ 1)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(fs::read(receiver.join(".git/index"))?, saved);
+                assert_eq!(git(&receiver, &["rev-parse", "HEAD"])?.stdout, old);
+                assert_eq!(
+                    git(&receiver, &["rev-parse", "origin/main"])?.stdout,
+                    git(root, &["rev-parse", "HEAD"])?.stdout
+                );
+                assert!(
+                    !server
+                        .bundles
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .requests
+                        .is_empty()
+                );
+                git(&receiver, &["fsck", "--strict"])?;
+                server.finish();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn filtered_bundle_seeding_keeps_omitted_objects_promised() -> Result {
+    let fixture = fixture("sha256")?;
+    let root = fixture.path();
+    git(
+        root,
+        &[
+            "bundle",
+            "create",
+            "--version=3",
+            "source.bundle",
+            "--filter=blob:none",
+            "main",
+        ],
+    )?;
+    let original = fs::read(root.join("file.txt"))?;
+    fs::write(root.join("file.txt"), b"after seed")?;
+    git(root, &["add", "file.txt"])?;
+    git(root, &["commit", "-m", "post-bundle tip"])?;
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    let origin = root.join("server.git");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"])?;
+    git(
+        &origin,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    )?;
+    let server = Server::with_tls(root, Some(loopback_tls()?))?;
+    let url = server.url.replace("/server.git", "/source.bundle");
+    *server.bundles.lock().unwrap() = Some(BundleFixture {
+        url: url.clone(),
+        contents: fs::read(root.join("source.bundle"))?,
+        requests: Vec::new(),
+        fetches: Vec::new(),
+        pack_bytes: Vec::new(),
+        ignore_ranges: false,
+        rotate: false,
+    });
+    let options = || Options {
+        https_roots: vec![TEST_CA.to_vec()],
+        ..Options::default()
+    };
+    let mut clone = transport::CloneOptions {
+        bare: false,
+        checkout: false,
+        depth: None,
+        single_branch: false,
+        branch: None,
+        filter: None,
+        bundle_uri: Some(&url),
+        ref_format: rgit_core::write::RefFormat::Reftable,
+    };
+    let rejected = root.join("unfiltered");
+    assert!(transport::clone_with(server.url.as_bytes(), &rejected, clone, &options()).is_err());
+    assert!(!rejected.exists());
+    clone.filter = Some(b"blob:none");
+    let target = root.join("filtered");
+    let repo = transport::clone_with(server.url.as_bytes(), &target, clone, &options())?;
+    let missing = git(
+        &target,
+        &["rev-list", "--objects", "--missing=print", "HEAD"],
+    )?
+    .stdout;
+    let old = String::from_utf8(git(root, &["rev-parse", "HEAD~:file.txt"])?.stdout)?;
+    assert!(
+        String::from_utf8_lossy(&missing)
+            .lines()
+            .any(|line| line.strip_prefix('?') == Some(old.trim()))
+    );
+    for entry in fs::read_dir(target.join(".git/objects/pack"))? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "pack")
+        {
+            assert!(
+                path.with_extension("promisor").is_file(),
+                "{}",
+                path.display()
+            );
+        }
+    }
+    git(&target, &["fsck", "--strict"])?;
+    let contents = transport::with_promisor_options(
+        move || Ok(options()),
+        || {
+            repo.object_data(
+                rgit_core::BStr::new(b"HEAD~:file.txt"),
+                rgit_core::ObjectKind::Blob,
+            )
+        },
+    )?;
+    assert_eq!(contents, original);
     server.finish();
     Ok(())
 }

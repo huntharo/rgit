@@ -1,6 +1,9 @@
 //! Repository roots from the gitrepository-layout and git-worktree formats.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use crate::fsx::{self, Anchor, Hardening, Kind, Root};
 
@@ -19,12 +22,13 @@ enum Entry {
     Submodule,
 }
 
+#[derive(Clone)]
 pub struct Repository {
     pub(super) git: Anchor,
     pub(super) common: Option<Anchor>,
     pub(super) worktree: Option<Anchor>,
-    config: Config,
-    worktree_config: Option<Config>,
+    config: Arc<Config>,
+    worktree_config: Option<Arc<Config>>,
     format: Format,
     settings: Settings,
 }
@@ -233,8 +237,8 @@ impl Repository {
             git,
             common,
             worktree: worktree.filter(|_| !settings.bare),
-            config,
-            worktree_config,
+            config: Arc::new(config),
+            worktree_config: worktree_config.map(Arc::new),
             format,
             settings,
         })
@@ -282,7 +286,7 @@ impl Repository {
     }
 
     pub fn worktree_config(&self) -> Option<&Config> {
-        self.worktree_config.as_ref()
+        self.worktree_config.as_deref()
     }
 
     pub fn format(&self) -> Format {

@@ -512,3 +512,38 @@ fn ssh_program_detection_and_variant_override_match_client_arguments() -> Result
     assert_eq!(shim.argv()?[7][0], b"ssh");
     Ok(())
 }
+
+#[test]
+fn partial_clone_uses_the_injected_ssh_runner_for_lazy_reads() -> Result {
+    let shim = Shim::new()?;
+    let source = shim.path("source");
+    let client = shim.path("client");
+    init(&source, "sha256", "reftable", false)?;
+    commit(&source, "lazy SSH bytes")?;
+    git(&source, &["config", "uploadpack.allowFilter", "true"])?;
+    git(
+        &source,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    )?;
+    let url = format!("git@example.test:{}", source.display());
+    let ssh = shim.path("ssh");
+    success(shim.command(shim.root.path()).env("RGIT_SSH", &ssh).args([
+        "clone",
+        "--filter=tree:0",
+        "--no-checkout",
+        &url,
+        "client",
+    ]))?;
+    let before = shim.argv()?.len();
+    assert_eq!(
+        success(
+            shim.command(&client)
+                .env("RGIT_SSH", &ssh)
+                .args(["show", "HEAD:file"])
+        )?
+        .stdout,
+        b"lazy SSH bytes",
+    );
+    assert_eq!(shim.argv()?.len(), before + 2);
+    Ok(())
+}

@@ -12,6 +12,7 @@ use rgit_kernel::{
 use super::{
     Cancellation, Error, RemoteRef, RemoteRefs, SshService as Service,
     client::Connection,
+    local::FetchRequest,
     shallow::{Boundaries, Depth},
 };
 
@@ -114,6 +115,8 @@ struct Capabilities {
     unborn: bool,
     fetch: bool,
     shallow: bool,
+    filter: bool,
+    bundle_uri: bool,
 }
 
 fn capabilities(
@@ -135,6 +138,8 @@ fn capabilities(
         unborn: false,
         fetch: false,
         shallow: false,
+        filter: false,
+        bundle_uri: false,
     };
     let mut keys = BTreeSet::new();
     for line in &lines[1..] {
@@ -152,7 +157,9 @@ fn capabilities(
             b"fetch" => {
                 result.fetch = true;
                 result.shallow = value.split(|&b| b == b' ').any(|item| item == b"shallow");
+                result.filter = value.split(|&b| b == b' ').any(|item| item == b"filter");
             }
+            b"bundle-uri" => result.bundle_uri = true,
             b"object-format" => {
                 result.hash = hash_kind(value)?;
                 result.advertise_hash = true;
@@ -176,7 +183,10 @@ fn command(cap: &Capabilities, name: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(request)
 }
 
-fn ls_request(cap: &Capabilities) -> Result<Vec<u8>, Error> {
+fn ls_request(cap: &Capabilities, filter: bool) -> Result<Vec<u8>, Error> {
+    if filter && (!cap.fetch || !cap.filter) {
+        return Err(Error::FilterUnsupported);
+    }
     if !cap.ls_refs {
         return Err(Error::Protocol("server omitted ls-refs capability"));
     }
@@ -190,12 +200,12 @@ fn ls_request(cap: &Capabilities) -> Result<Vec<u8>, Error> {
     Ok(request)
 }
 
-pub(super) fn ls_refs(conn: &mut Connection<'_>) -> Result<RemoteRefs, Error> {
+pub(super) fn ls_refs(conn: &mut Connection<'_>, filter: bool) -> Result<RemoteRefs, Error> {
     let mut reader = Reader::new(conn.cancel());
     let (cap, lines) = match conn {
         Connection::Http(http) => {
             let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
-            let request = ls_request(&cap)?;
+            let request = ls_request(&cap, filter)?;
             let mut response = http.request(Service::Upload, Some(&request))?;
             let lines = reader.lines(&mut response)?;
             http_end(&mut response)?;
@@ -203,7 +213,7 @@ pub(super) fn ls_refs(conn: &mut Connection<'_>) -> Result<RemoteRefs, Error> {
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
             let cap = capabilities(&mut reader, stream, false)?;
-            stream.write_all(&ls_request(&cap)?)?;
+            stream.write_all(&ls_request(&cap, filter)?)?;
             let lines = reader.lines(stream)?;
             stream.write_all(b"0000")?;
             Ok((cap, lines))
@@ -259,22 +269,61 @@ pub(super) fn ls_refs(conn: &mut Connection<'_>) -> Result<RemoteRefs, Error> {
     })
 }
 
+pub(super) fn bundle_uris(conn: &mut Connection<'_>) -> Result<Vec<Vec<u8>>, Error> {
+    let mut reader = Reader::new(conn.cancel());
+    let request = |cap: &Capabilities| -> Result<Option<Vec<u8>>, Error> {
+        if !cap.bundle_uri {
+            return Ok(None);
+        }
+        let mut bytes = command(cap, b"bundle-uri")?;
+        bytes.extend_from_slice(b"0000");
+        Ok(Some(bytes))
+    };
+    match conn {
+        Connection::Http(http) => {
+            let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
+            let Some(request) = request(&cap)? else {
+                return Ok(Vec::new());
+            };
+            let mut response = http.request(Service::Upload, Some(&request))?;
+            let lines = reader.lines(&mut response)?;
+            http_end(&mut response)?;
+            Ok(lines)
+        }
+        Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
+            let cap = capabilities(&mut reader, stream, false)?;
+            let Some(request) = request(&cap)? else {
+                stream.write_all(b"0000")?;
+                return Ok(Vec::new());
+            };
+            stream.write_all(&request)?;
+            let lines = reader.lines(stream)?;
+            stream.write_all(b"0000")?;
+            Ok(lines)
+        }),
+    }
+}
+
 fn fetch_request(
     cap: &Capabilities,
-    hash: HashKind,
-    wants: &BTreeSet<Oid>,
-    previous: &Boundaries,
-    depth: Depth,
+    plan: &FetchRequest<'_>,
     include_tag: bool,
 ) -> Result<Vec<u8>, Error> {
+    let FetchRequest {
+        hash,
+        wants,
+        previous,
+        depth,
+        filter,
+        haves,
+    } = *plan;
     if !cap.fetch || cap.hash != hash {
         return Err(Error::Protocol(
             "server changed fetch capability or object format",
         ));
     }
     let mut request = command(cap, b"fetch")?;
-    // Send no haves and ask for no thin pack. The entire requested graph can be
-    // validated in isolation before publication.
+    // Never request a thin pack. Only verified bundle tips are used as haves.
     pktline::append(&mut request, b"no-progress\n")?;
     pktline::append(&mut request, b"ofs-delta\n")?;
     if include_tag {
@@ -295,6 +344,16 @@ fn fetch_request(
     if let Some(limit) = limit {
         pktline::append(&mut request, format!("deepen {limit}\n").as_bytes())?;
     }
+    if let Some(filter) = filter {
+        if !cap.filter {
+            return Err(Error::FilterUnsupported);
+        }
+        pktline::append(&mut request, format!("filter {filter}\n").as_bytes())?;
+    }
+    for oid in haves {
+        let hex = oid.to_hex().map_err(crate::Error::from)?;
+        pktline::append(&mut request, &[b"have ", hex.as_slice(), b"\n"].concat())?;
+    }
     for oid in wants {
         let hex = oid.to_hex().map_err(crate::Error::from)?;
         pktline::append(&mut request, &[b"want ", hex.as_slice(), b"\n"].concat())?;
@@ -306,10 +365,7 @@ fn fetch_request(
 
 pub(super) fn fetch(
     conn: &mut Connection<'_>,
-    hash: HashKind,
-    wants: &BTreeSet<Oid>,
-    previous: &Boundaries,
-    depth: Depth,
+    plan: &FetchRequest<'_>,
     include_tag: bool,
     out: &mut impl Write,
 ) -> Result<Boundaries, Error> {
@@ -317,23 +373,16 @@ pub(super) fn fetch(
     match conn {
         Connection::Http(http) => {
             let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
-            let request = fetch_request(&cap, hash, wants, previous, depth, include_tag)?;
+            let request = fetch_request(&cap, plan, include_tag)?;
             let mut response = http.request(Service::Upload, Some(&request))?;
-            let next = fetch_response(&mut reader, &mut response, out, &cap, previous)?;
+            let next = fetch_response(&mut reader, &mut response, out, &cap, plan.previous)?;
             http_end(&mut response)?;
             Ok(next)
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
             let cap = capabilities(&mut reader, stream, false)?;
-            stream.write_all(&fetch_request(
-                &cap,
-                hash,
-                wants,
-                previous,
-                depth,
-                include_tag,
-            )?)?;
-            let next = fetch_response(&mut reader, stream, out, &cap, previous)?;
+            stream.write_all(&fetch_request(&cap, plan, include_tag)?)?;
+            let next = fetch_response(&mut reader, stream, out, &cap, plan.previous)?;
             stream.write_all(b"0000")?;
             Ok(next)
         }),

@@ -27,7 +27,7 @@ use crate::fsx::Anchor;
 pub use discover::Repository;
 pub use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
 
-const METADATA_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -46,6 +46,7 @@ pub enum Error {
     HashMismatch(Oid),
     Collision,
     MissingObject(Oid),
+    Promisor(Oid, Box<crate::transport::Error>),
     MissingRef(Vec<u8>),
     InvalidRef(Vec<u8>),
     RefCycle,
@@ -86,6 +87,11 @@ impl fmt::Display for Error {
             Self::MissingObject(oid) => {
                 write!(f, "missing object {}", oid.as_bytes().escape_ascii())
             }
+            Self::Promisor(oid, source) => write!(
+                f,
+                "could not fetch promised object {}: {source}",
+                crate::ObjectId::from(*oid)
+            ),
             Self::MissingRef(name) => write!(f, "missing reference {}", name.escape_ascii()),
             Self::InvalidRef(name) => write!(f, "invalid reference {}", name.escape_ascii()),
             Self::RefCycle => f.write_str("symbolic reference cycle"),
@@ -103,6 +109,7 @@ impl std::error::Error for Error {
         match self {
             Self::Filesystem(err) => Some(err),
             Self::Io(err) => Some(err),
+            Self::Promisor(_, err) => Some(err.as_ref()),
             _ => None,
         }
     }

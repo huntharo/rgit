@@ -387,6 +387,14 @@ impl Repository {
             .collect::<BTreeSet<_>>();
         let mut result = CommitDiff::default();
         let mut objects = InspectionObjects::new(self, common)?;
+        objects.prefetch(paths.iter().flat_map(|path| {
+            let (old, new) = (old.get(*path), new.get(*path));
+            [old, new]
+                .into_iter()
+                .flatten()
+                .filter(move |entry| old != new && entry.mode != 0o160000)
+                .map(|entry| entry.id)
+        }))?;
         for path in paths {
             let (old, new) = (old.get(path), new.get(path));
             if old == new {

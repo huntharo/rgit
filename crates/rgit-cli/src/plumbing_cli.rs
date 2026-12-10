@@ -279,17 +279,38 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
             return Ok(());
         }
         let mut stdin = io::stdin().lock();
-        let mut input = Vec::new();
-        while stdin.read_until(b'\n', &mut input)? != 0 {
-            let name = input.strip_suffix(b"\n").unwrap_or(&input);
-            if let Some(object) = reader.get(BStr::new(name))? {
-                write_batch_object(&object, args.batch, out)?;
-            } else {
-                out.write_all(name)?;
-                out.write_all(b" missing\n")?;
+        let mut pending = Vec::new();
+        let mut chunk = vec![0; 8192];
+        loop {
+            let count = stdin.read(&mut chunk)?;
+            if count == 0 && pending.is_empty() {
+                break;
             }
-            out.flush()?;
-            input.clear();
+            pending.extend_from_slice(&chunk[..count]);
+            let last = if count == 0 {
+                pending.len()
+            } else if let Some(last) = pending.iter().rposition(|&byte| byte == b'\n') {
+                last
+            } else {
+                continue;
+            };
+            let names = pending[..last].split(|&byte| byte == b'\n');
+            // A hint over commands already read from stdin. Resolve requests
+            // in order so a later miss cannot hide an earlier valid result.
+            let _ = reader.prefetch_exact(names.clone());
+            for name in names {
+                if let Some(object) = reader.get(BStr::new(name))? {
+                    write_batch_object(&object, args.batch, out)?;
+                } else {
+                    out.write_all(name)?;
+                    out.write_all(b" missing\n")?;
+                }
+                out.flush()?;
+            }
+            if count == 0 {
+                break;
+            }
+            pending.drain(..=last);
         }
         return Ok(());
     }

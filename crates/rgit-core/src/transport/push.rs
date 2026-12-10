@@ -518,7 +518,7 @@ fn receive_local(
             })
             .collect();
         let required: Vec<_> = refs.iter().collect();
-        let db = repo.inner.object_database()?;
+        let db = repo.inner.local_object_database()?;
         let (pack_id, _) = quarantine.validate(
             repo.object_hash(),
             Validation {
@@ -527,6 +527,8 @@ fn receive_local(
                 boundaries: &boundaries,
                 previous: &boundaries,
                 destination: Some(&db),
+                filter: None,
+                wants: &BTreeSet::new(),
             },
             cancel,
         )?;
@@ -560,10 +562,27 @@ fn push_pack(
         .filter(|id| !ObjectId::from(*id).is_null())
         .peekable();
     if roots.peek().is_some() {
-        encode_pack(repo, roots, boundaries, &[], ofs_delta, cancel)
+        encode_pack(
+            repo,
+            roots,
+            boundaries,
+            &[],
+            PackSelection {
+                ofs_delta,
+                filter: None,
+                haves: &BTreeSet::new(),
+            },
+            cancel,
+        )
     } else {
         Ok(Vec::new())
     }
+}
+
+pub(super) struct PackSelection<'a> {
+    pub ofs_delta: bool,
+    pub filter: Option<super::promisor::Filter>,
+    pub haves: &'a BTreeSet<Oid>,
 }
 
 pub(super) fn encode_pack(
@@ -571,14 +590,15 @@ pub(super) fn encode_pack(
     roots: impl Iterator<Item = Oid>,
     boundaries: &Boundaries,
     tags: &[&RemoteRef],
-    ofs_delta: bool,
+    selection: PackSelection<'_>,
     cancel: &Cancellation,
 ) -> Result<Vec<u8>, Error> {
     let hash = repo.object_hash();
-    let db = repo.inner.object_database()?;
+    let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
     let mut visited = BTreeSet::new();
-    let mut todo: Vec<_> = roots.collect();
+    let roots: BTreeSet<_> = roots.collect();
+    let mut todo: Vec<_> = roots.iter().copied().collect();
     let mut annotated = BTreeMap::<_, Vec<_>>::new();
     for tag in tags {
         if let (Some(id), Some(target)) = (tag.id, tag.peeled) {
@@ -590,18 +610,25 @@ pub(super) fn encode_pack(
     let mut pack = HEADER.to_vec();
     pack.extend_from_slice(&[0; 4]);
     let mut writer = PackWriter::new(pack, (wire::MAX_PACK - hash.byte_len()) as u64);
-    if !ofs_delta {
+    if !selection.ofs_delta {
         writer = writer.without_deltas();
     }
     while let Some(oid) = todo.pop() {
         cancel.check()?;
-        if !visited.insert(oid) {
+        if selection.haves.contains(&oid) || !visited.insert(oid) {
             continue;
         }
         if visited.len() > 262_144 {
             return Err(Error::Protocol("transfer pack exceeds object count limit"));
         }
         let object = reader.read(oid)?;
+        if !roots.contains(&oid)
+            && selection
+                .filter
+                .is_some_and(|filter| filter.omits(object.kind, object.data.len()))
+        {
+            continue;
+        }
         raw += object.data.len();
         if raw > wire::MAX_PACK {
             return Err(Error::Protocol("transfer pack exceeds inflated size limit"));
@@ -611,7 +638,13 @@ pub(super) fn encode_pack(
         if edges > 4_000_000 {
             return Err(Error::Protocol("transfer pack exceeds object link limit"));
         }
-        todo.extend(links.into_iter().map(|(oid, _)| oid));
+        todo.extend(links.into_iter().filter_map(|(oid, kind)| {
+            (roots.contains(&oid)
+                || !selection
+                    .filter
+                    .is_some_and(|filter| filter.omits_without_size(kind)))
+            .then_some(oid)
+        }));
         if let Some(tags) = annotated.remove(&oid) {
             todo.extend(tags);
         }

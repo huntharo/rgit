@@ -460,8 +460,19 @@ impl InspectionObjects {
     pub(crate) fn new(repo: &Repository, common: &Anchor) -> Result<Self, Error> {
         Ok(Self {
             objects: common.sub(b"objects")?,
-            packed: ReadSession::new(ObjectDatabase::open(common, repo.object_hash())?),
+            packed: ReadSession::new(repo.inner.object_database()?),
         })
+    }
+
+    pub(crate) fn prefetch(
+        &mut self,
+        ids: impl IntoIterator<Item = ObjectId>,
+    ) -> Result<(), Error> {
+        Ok(self.packed.prefetch(
+            ids.into_iter()
+                .filter(|id| !id.is_empty_tree())
+                .map(ObjectId::oid),
+        )?)
     }
 
     pub(crate) fn tree(&mut self, mut id: ObjectId, kind: HashKind) -> Result<Vec<u8>, Error> {
