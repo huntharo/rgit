@@ -47,17 +47,20 @@ pub enum SparseCheckout {
         index: IndexMode,
     },
     Disable,
-    CheckRules {
-        #[command(flatten)]
-        mode: Mode,
-        #[arg(long)]
-        rules_file: Option<PathBuf>,
-        #[arg(short)]
-        z: bool,
-        #[arg(long, conflicts_with = "paths")]
-        stdin: bool,
-        paths: Vec<OsString>,
-    },
+    CheckRules(Box<CheckRules>),
+}
+
+#[derive(Args)]
+pub struct CheckRules {
+    #[command(flatten)]
+    mode: Mode,
+    #[arg(long)]
+    rules_file: Option<PathBuf>,
+    #[arg(short)]
+    z: bool,
+    #[arg(long, conflicts_with = "paths")]
+    stdin: bool,
+    paths: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -155,13 +158,14 @@ pub fn run(
             repo.sparse_checkout_with_options(SparseAction::Reapply, index.options(false))?;
         }
         SparseCheckout::Disable => repo.sparse_checkout(SparseAction::Disable)?,
-        SparseCheckout::CheckRules {
-            mode,
-            rules_file,
-            z,
-            stdin,
-            paths,
-        } => {
+        SparseCheckout::CheckRules(args) => {
+            let CheckRules {
+                mode,
+                rules_file,
+                z,
+                stdin,
+                paths,
+            } = args.as_ref();
             let rules = rules_file
                 .as_ref()
                 .map(|path| {
