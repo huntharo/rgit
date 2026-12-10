@@ -554,9 +554,6 @@ fn dispatch() -> Result<u8> {
         let directory = dunce::canonicalize(&cli.directory)?;
         let repo = external_git::discover(&directory)?;
         let settings = external_git::settings(&directory, repo.as_ref(), &cli.config_overrides)?;
-        if let Some(repo) = &repo {
-            external_git::require_trust(repo, &settings)?;
-        }
         let alias = settings.iter().rev().find(|setting| {
             let entry = &setting.entry;
             entry.section.as_ref() == b"alias"
@@ -572,6 +569,11 @@ fn dispatch() -> Result<u8> {
                 &cli.config_overrides,
             );
         };
+        if !alias.protected()
+            && let Some(repo) = &repo
+        {
+            external_git::require_trust(repo, &settings)?;
+        }
         if visited.len() == 32 || !visited.insert(key.to_ascii_lowercase()) {
             return Err("Git alias recursion limit or cycle".into());
         }

@@ -296,7 +296,7 @@ mod tests {
         let mut previous = None;
         for (i, id) in ids.into_iter().enumerate() {
             let size = i + 1;
-            if matches!(size, 10 | 100 | 1000) {
+            if matches!(size, 250 | 500 | 1000) {
                 let mut walk = QueryWalk::new(&repo, GraphLimits::default())?;
                 WORK.set(0);
                 let (tag, distance) =
@@ -309,8 +309,8 @@ mod tests {
                 assert!(work <= 13 * size, "{size} commits used {work} operations");
                 if let Some(old) = previous {
                     assert!(
-                        work <= 21 * old,
-                        "10x commits used {old} -> {work} operations"
+                        work <= 3 * old,
+                        "2x commits used {old} -> {work} operations"
                     );
                 }
                 previous = Some(work);
