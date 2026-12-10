@@ -79,7 +79,10 @@ fn interpreter() -> Option<PathBuf> {
 }
 
 fn quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+    let path = path.to_string_lossy();
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 fn fixture(
@@ -137,7 +140,7 @@ fn mock_filters_match_git_across_hashes_and_ref_backends() -> Result {
         return Ok(());
     };
     let temp = tempfile::tempdir()?;
-    let base = temp.path().canonicalize()?;
+    let base = dunce::canonicalize(temp.path())?;
     for hash in ["sha1", "sha256"] {
         for refs in ["files", "reftable"] {
             for process in [false, true] {
@@ -275,7 +278,7 @@ fn protected_safe_directory_is_required_for_filter_execution_from_a_pointer() ->
         return Ok(());
     };
     let tmp = tempfile::tempdir()?;
-    let base = tmp.path().canonicalize()?;
+    let base = dunce::canonicalize(tmp.path())?;
     let root = base.join("worktree");
     let log = fixture(&root, &python, "sha1", "files", true)?;
     let separate = base.join("gitdir");
