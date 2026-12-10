@@ -684,8 +684,7 @@ impl MonitorPipe {
 
     fn ready(
         &mut self,
-        retry_zero: bool,
-        mut operation: impl FnMut(&mut File) -> io::Result<usize>,
+        mut operation: impl FnMut(&mut File) -> io::Result<Option<usize>>,
     ) -> io::Result<usize> {
         loop {
             let now = std::time::Instant::now();
@@ -693,9 +692,10 @@ impl MonitorPipe {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match operation(&mut self.file) {
-                Ok(0) if retry_zero => {}
+                Ok(Some(count)) => return Ok(count),
+                Ok(None) => {}
                 Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
-                result => return result,
+                Err(error) => return Err(error),
             }
             std::thread::sleep((self.end - now).min(Duration::from_millis(2)));
         }
@@ -730,9 +730,32 @@ impl io::Read for MonitorPipe {
         if bytes.is_empty() {
             return Ok(0);
         }
-        // File::read reports a broken pipe as EOF. A live empty pipe
-        // reports ERROR_NO_DATA in PIPE_NOWAIT mode.
-        self.ready(false, |file| io::Read::read(file, bytes))
+        self.ready(|file| {
+            let len = bytes.len().min(u32::MAX as usize) as u32;
+            let mut count = 0;
+            // SAFETY: the owned handle is synchronous and remains live for the
+            // call. The slice and count provide writable storage of the specified sizes.
+            let success = unsafe {
+                ReadFile(
+                    file.as_raw_handle(),
+                    bytes.as_mut_ptr(),
+                    len,
+                    &mut count,
+                    null_mut(),
+                )
+            };
+            if success != 0 {
+                return Ok((count != 0).then_some(count as usize));
+            }
+            // File::read folds both ERROR_NO_DATA and ERROR_BROKEN_PIPE into EOF.
+            // Preserve the raw error for the retry loop and translate peer closure here.
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                Ok(Some(0))
+            } else {
+                Err(error)
+            }
+        })
     }
 }
 
@@ -742,7 +765,7 @@ impl io::Write for MonitorPipe {
             return Ok(0);
         }
         // A nonblocking write can report success without writing bytes.
-        self.ready(true, |file| io::Write::write(file, bytes))
+        self.ready(|file| io::Write::write(file, bytes).map(|count| (count != 0).then_some(count)))
     }
 
     fn flush(&mut self) -> io::Result<()> {
