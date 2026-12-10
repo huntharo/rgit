@@ -907,10 +907,27 @@ fn add_refuses_unsupported_index_states() -> Result {
         &["update-index", "--no-assume-unchanged", "tracked.txt"],
     )?;
 
+    // A split index whose shared base is missing fails closed.
     git(&root, &["update-index", "--split-index"])?;
+    let parked = temp.path().join("parked-shared");
+    fs::create_dir_all(&parked)?;
+    for entry in fs::read_dir(root.join(".git"))? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("sharedindex.")
+        {
+            fs::rename(entry.path(), parked.join(entry.file_name()))?;
+        }
+    }
     assert_refused(&root, &[b"new.txt"], |error| {
-        matches!(error, Error::UnsupportedCapability(_))
+        matches!(error, Error::Other(_))
     })?;
+    for entry in fs::read_dir(&parked)? {
+        let entry = entry?;
+        fs::rename(entry.path(), root.join(".git").join(entry.file_name()))?;
+    }
     git(&root, &["update-index", "--no-split-index"])?;
 
     git(&root, &["config", "core.sparseCheckout", "true"])?;
