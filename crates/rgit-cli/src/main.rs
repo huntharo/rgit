@@ -441,6 +441,9 @@ struct CloneArgs {
     bare: bool,
     #[arg(short = 'n', long)]
     no_checkout: bool,
+    /// Copy local objects without sharing source inodes.
+    #[arg(long = "no-hardlinks")]
+    _no_hardlinks: bool,
     #[arg(long)]
     depth: Option<NonZeroU32>,
     #[arg(long)]
@@ -2004,6 +2007,7 @@ fn run_transport(
                 target,
                 bare,
                 no_checkout,
+                _no_hardlinks: _,
                 depth,
                 server,
                 cut,

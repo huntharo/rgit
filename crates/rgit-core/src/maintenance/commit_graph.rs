@@ -9,7 +9,11 @@ use crate::{
     Error, Repository,
     inspection::store_corrupt,
     log_show,
-    store::{loose, odb::ReadSession, read_optional},
+    store::{
+        loose,
+        odb::{Object, ReadSession},
+        read_optional,
+    },
 };
 
 use super::{MAX_EDGES, MAX_METADATA, MAX_OBJECTS, Storage, checksummed, expect_kind, publish};
@@ -17,63 +21,71 @@ use super::{MAX_EDGES, MAX_METADATA, MAX_OBJECTS, Storage, checksummed, expect_k
 const PATH: &[u8] = b"info/commit-graph";
 const SPLIT: &[u8] = b"info/commit-graphs/commit-graph-chain";
 
+pub(super) type CommitCache = BTreeMap<Oid, Result<Commit, Error>>;
+
 impl Repository {
     pub fn write_commit_graph(&self) -> Result<(), Error> {
-        let storage = Storage::open(self)?;
-        storage.mutation_policy()?;
-        if !storage.graph_policy()?.is_empty()
-            || !crate::replace::for_reads(&self.inner)?.is_empty()
-        {
-            return Ok(());
-        }
-        check_split(&storage)?;
-        let previous = read_optional(&storage.objects, PATH, MAX_METADATA)?;
-
-        let mut read = ReadSession::new(&storage.db);
-        let mut pending = Vec::new();
-        for (id, expected) in storage.refs()? {
-            let (id, object) = read.peel(id, None)?;
-            expect_kind(expected, object.kind)?;
-            if object.kind == ObjectKind::Commit {
-                pending.push(id);
-            }
-        }
-        let mut commits = BTreeMap::new();
-        let mut edges = pending.len();
-        while let Some(id) = pending.pop() {
-            if commits.contains_key(&id) {
-                continue;
-            }
-            let commit = read_commit(&mut read, id)?;
-            edges += commit.parents.len();
-            if commits.len() >= MAX_OBJECTS || edges > MAX_EDGES {
-                return Err(crate::store::Error::Limit("commit-graph size").into());
-            }
-            pending.extend(commit.parents.iter().copied());
-            commits.insert(id, commit);
-        }
-        if commits.is_empty() {
-            return Ok(());
-        }
-        let commits = commits.into_values().collect::<Vec<_>>();
-        let bytes = checksummed(storage.hash, commit_graph::encode(storage.hash, &commits)?)?;
-        if bytes.len() > MAX_METADATA {
-            return Err(crate::store::Error::Limit("commit-graph size").into());
-        }
-        storage.objects.mkdir(b"info")?;
-        storage.objects.sync()?;
-        publish(
-            &storage.objects,
-            PATH,
-            previous.as_deref(),
-            &bytes,
-            "maintenance.graph-before-publish",
-        )
+        write(&Storage::open(self)?, CommitCache::new())
     }
 
     pub fn verify_commit_graph(&self) -> Result<(), Error> {
         verify(&Storage::open(self)?)
     }
+}
+
+pub(super) fn write(storage: &Storage<'_>, mut cached: CommitCache) -> Result<(), Error> {
+    storage.mutation_policy()?;
+    if !storage.graph_policy()?.is_empty()
+        || !crate::replace::for_reads(&storage.repo.inner)?.is_empty()
+    {
+        return Ok(());
+    }
+    check_split(storage)?;
+    let previous = read_optional(&storage.objects, PATH, MAX_METADATA)?;
+
+    let mut read = ReadSession::new(&storage.db);
+    let mut pending = Vec::new();
+    for (id, expected) in storage.refs()? {
+        let (id, object) = read.peel(id, None)?;
+        expect_kind(expected, object.kind)?;
+        if object.kind == ObjectKind::Commit {
+            pending.push(id);
+        }
+    }
+    let mut commits = BTreeMap::new();
+    let mut edges = pending.len();
+    while let Some(id) = pending.pop() {
+        if commits.contains_key(&id) {
+            continue;
+        }
+        let commit = match cached.remove(&id) {
+            Some(commit) => commit?,
+            None => read_commit(&mut read, id)?,
+        };
+        edges += commit.parents.len();
+        if commits.len() >= MAX_OBJECTS || edges > MAX_EDGES {
+            return Err(crate::store::Error::Limit("commit-graph size").into());
+        }
+        pending.extend(commit.parents.iter().copied());
+        commits.insert(id, commit);
+    }
+    if commits.is_empty() {
+        return Ok(());
+    }
+    let commits = commits.into_values().collect::<Vec<_>>();
+    let bytes = checksummed(storage.hash, commit_graph::encode(storage.hash, &commits)?)?;
+    if bytes.len() > MAX_METADATA {
+        return Err(crate::store::Error::Limit("commit-graph size").into());
+    }
+    storage.objects.mkdir(b"info")?;
+    storage.objects.sync()?;
+    publish(
+        &storage.objects,
+        PATH,
+        previous.as_deref(),
+        &bytes,
+        "maintenance.graph-before-publish",
+    )
 }
 
 pub(super) fn verify(storage: &Storage<'_>) -> Result<(), Error> {
@@ -158,7 +170,10 @@ fn read_commit(
     read: &mut ReadSession<&crate::store::odb::ObjectDatabase>,
     id: Oid,
 ) -> Result<Commit, Error> {
-    let object = read.read(id)?;
+    decode_commit(id, &read.read(id)?)
+}
+
+pub(super) fn decode_commit(id: Oid, object: &Object) -> Result<Commit, Error> {
     expect_kind(Some(ObjectKind::Commit), object.kind)?;
     let commit = log_show::Commit::parse(&object.data, id.kind())?;
     let time = u64::try_from(commit.committer.seconds)

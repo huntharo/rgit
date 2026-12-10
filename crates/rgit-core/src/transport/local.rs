@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    fs::File,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -35,6 +36,11 @@ pub(super) struct FetchRequest<'a> {
     pub depth: Depth<'a>,
     pub filter: Option<Filter>,
     pub haves: &'a BTreeSet<Oid>,
+}
+
+pub(super) struct FetchedPack {
+    pub(super) boundaries: Boundaries,
+    pub(super) index: Option<Vec<u8>>,
 }
 
 impl<'a> Peer<'a> {
@@ -92,14 +98,36 @@ impl<'a> Peer<'a> {
         }
     }
 
+    pub(super) fn complete_pack(&self) -> Result<Option<(File, Vec<u8>)>, Error> {
+        let Self::Local(repo, cancel) = self else {
+            return Ok(None);
+        };
+        cancel.check()?;
+        if super::promisor::configured(&repo.inner)
+            || !shallow::read(repo, repo.inner.shared())?.is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(repo
+            .inner
+            .local_object_database()?
+            .single_pack(wire::MAX_PACK as u64)?)
+    }
+
     pub(super) fn fetch(
         &mut self,
         plan: &FetchRequest<'_>,
         tags: &[&RemoteRef],
         out: &mut impl Write,
-    ) -> Result<Boundaries, Error> {
+    ) -> Result<FetchedPack, Error> {
         match self {
-            Self::Network(connection) => wire::fetch(connection, plan, !tags.is_empty(), out),
+            Self::Network(connection) => {
+                let boundaries = wire::fetch(connection, plan, !tags.is_empty(), out)?;
+                Ok(FetchedPack {
+                    boundaries,
+                    index: None,
+                })
+            }
             Self::Local(repo, cancel) => {
                 if repo.object_hash() != plan.hash {
                     return Err(Error::Protocol(
@@ -108,7 +136,7 @@ impl<'a> Peer<'a> {
                 }
                 let boundaries =
                     select_boundaries(repo, plan.wants, plan.previous, plan.depth, cancel)?;
-                let pack = super::push::encode_pack(
+                let (pack, hash, entries) = super::push::build_pack(
                     repo,
                     plan.wants.iter().copied(),
                     &boundaries,
@@ -121,8 +149,12 @@ impl<'a> Peer<'a> {
                     },
                     cancel,
                 )?;
+                let index = store::pack::transfer::encode_index(hash, &entries)?;
                 out.write_all(&pack)?;
-                Ok(boundaries)
+                Ok(FetchedPack {
+                    boundaries,
+                    index: Some(index),
+                })
             }
         }
     }

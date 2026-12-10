@@ -198,12 +198,21 @@ impl Dir {
     }
 
     fn parent<'a>(&'a self, rel: &'a [u8]) -> Result<Parent<'a>, Error> {
-        let parts = components(rel)?;
-        let (name, leading) = parts
-            .split_last()
-            .ok_or_else(|| Error::InvalidPath(rel.to_vec()))?;
+        let (prefix, name) = match rel.iter().rposition(|&byte| byte == b'/') {
+            Some(end) => (Some(&rel[..end]), &rel[end + 1..]),
+            None => (None, rel),
+        };
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&0) {
+            return Err(Error::InvalidPath(rel.to_vec()));
+        }
+        let owned = if let Some(prefix) = prefix {
+            let leading = components(prefix).map_err(|_| Error::InvalidPath(rel.to_vec()))?;
+            self.descend(&leading)?
+        } else {
+            None
+        };
         Ok(Parent {
-            owned: self.descend(leading)?,
+            owned,
             base: self.fd.as_fd(),
             name,
         })

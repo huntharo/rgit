@@ -729,10 +729,15 @@ impl<'a> WorktreeRead<'a> {
         let ignorecase = repo.config_bool("core.ignorecase")?.unwrap_or(false);
         let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
         snapshot.read_directory(anchor, b"")?;
+        let mut scanned = BTreeSet::new();
         for entry in entries {
-            crate::status::tracked_parents(anchor, &entry.path, |directory| {
-                snapshot.read_directory(anchor, directory).map(drop)
-            })?;
+            if let Some(end) = entry.path.iter().rposition(|&byte| byte == b'/')
+                && scanned.insert(&entry.path[..end])
+            {
+                crate::status::tracked_parents(anchor, &entry.path, |directory| {
+                    snapshot.read_directory(anchor, directory).map(drop)
+                })?;
+            }
         }
         for directory in directories {
             snapshot.read_directory(anchor, directory)?;
@@ -834,10 +839,37 @@ impl<'a> WorktreeRead<'a> {
         refresh: bool,
     ) -> Result<Option<(Version, Stat)>, Error> {
         let path = &entry.path;
-        if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
-            return Ok(None);
-        }
-        let Some(meta) = self.anchor.lstat(path)? else {
+        #[cfg(not(windows))]
+        let (directory, leaf) = {
+            crate::inspection::validate_path(path)?;
+            if let Some(end) = path.iter().rposition(|&byte| byte == b'/') {
+                let directory = match self.anchor.sub(&path[..end]) {
+                    Ok(directory) => directory,
+                    Err(error) => {
+                        // Disambiguate a missing/replaced directory from an
+                        // unsafe symlink or special entry only on the slow path.
+                        if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
+                            return Ok(None);
+                        }
+                        return Err(error);
+                    }
+                };
+                (directory, &path[end + 1..])
+            } else {
+                (self.anchor.clone(), path.as_slice())
+            }
+        };
+        #[cfg(windows)]
+        let (directory, leaf) = {
+            // NTFS may deny ancestor renames while a descendant directory
+            // handle is open. Resolve each operation from the worktree root
+            // so a read does not hold that handle between lookups.
+            if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
+                return Ok(None);
+            }
+            (self.anchor.clone(), path.as_slice())
+        };
+        let Some(meta) = directory.lstat(leaf)? else {
             return Ok(None);
         };
         crate::write::failpoint("inspect.before-leaf-open")?;
@@ -847,8 +879,8 @@ impl<'a> WorktreeRead<'a> {
         let (mode, data) = match meta.kind {
             Kind::Dir => return Ok(None),
             Kind::Symlink => {
-                let target = self.anchor.read_link(path)?;
-                if self.anchor.lstat(path)? != Some(meta) {
+                let target = directory.read_link(leaf)?;
+                if directory.lstat(leaf)? != Some(meta) {
                     return Err(changed());
                 }
                 if refresh {
@@ -857,7 +889,7 @@ impl<'a> WorktreeRead<'a> {
                 (0o120000, target)
             }
             Kind::File { .. } => {
-                let (mut file, opened) = self.anchor.open_read(path)?;
+                let (mut file, opened) = directory.open_read(leaf)?;
                 if opened.id != meta.id || refresh && opened != meta {
                     return Err(changed());
                 }
@@ -877,7 +909,7 @@ impl<'a> WorktreeRead<'a> {
                     (mode, data)
                 };
                 if refresh {
-                    if self.anchor.lstat(path)? != Some(meta) {
+                    if directory.lstat(leaf)? != Some(meta) {
                         return Err(changed());
                     }
                     stat = refresh_stat(meta);

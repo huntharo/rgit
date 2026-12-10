@@ -427,7 +427,7 @@ fn retrieve(
             filter,
             haves: &empty,
         };
-        let boundaries = match peer.fetch(&request, &[], &mut file) {
+        let fetched = match peer.fetch(&request, &[], &mut file) {
             // A server may have disabled filter advertisement since clone.
             Err(Error::FilterUnsupported) => {
                 filter = None;
@@ -436,7 +436,7 @@ fn retrieve(
             }
             result => result?,
         };
-        if !boundaries.is_empty() {
+        if !fetched.boundaries.is_empty() {
             return Err(Error::Protocol(
                 "promisor object fetch returned shallow boundaries",
             ));

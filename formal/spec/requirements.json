@@ -2025,6 +2025,42 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/server_services.rs::receive_failpoint_refusal_releases_locks_and_retries"
+    },
+    "REQ-OBJ-901": {
+      "statement": "Repack can retain an independently generated delta pack with identical bytes and object inventory across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/maintenance.rs::already_packed_deltas_are_reused_without_changing_the_pack"
+    },
+    "REQ-TRANSPORT-043": {
+      "statement": "Local clone copies a verified pack into independent files and retains selected-closure semantics for file URLs. Abrupt interruption before the destination rename leaves no clone at the destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::packed_local_clone_copies_the_verified_pack_across_formats"
+    },
+    "REQ-APFS-459": {
+      "statement": "Packed local clone refuses corrupt bytes during live and final-unmap APFS mappings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::native_apfs_packed_clone_refuses_live_and_final_unmapped_corruption"
+    },
+    "REQ-TRANSPORT-044": {
+      "statement": "Empty upload and receive repositories interoperate with C Git and atomic receive policy refusals preserve every ref.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::empty_service_and_receive_policy_match_c_git"
+    },
+    "REQ-TRANSPORT-045": {
+      "statement": "Native service advertisements emit one packet per additional ref and fragmented pack reads grow with the transferred data.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::service_advertisements_and_pack_io_scale_with_refs_and_objects"
+    },
+    "REQ-FS-460": {
+      "statement": "Credential-store preserves C Git lookup and rewrite behavior for duplicate matching records and malformed lines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::credential_store_duplicates_and_invalid_lines_match_c_git"
     }
   }
 }

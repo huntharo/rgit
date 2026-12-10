@@ -25,8 +25,9 @@ use crate::{
     reftable::{Record, Stack},
     status::join,
     store::{
+        bitmap::ObjectLinks,
         loose,
-        odb::{ObjectDatabase, ReadSession},
+        odb::{Object, ObjectDatabase, ReadSession},
         read_optional,
     },
     write::LockFile,
@@ -48,6 +49,39 @@ std::thread_local! {
 }
 
 type Roots = Vec<(Oid, Option<ObjectKind>)>;
+
+#[derive(Default)]
+struct Reachable {
+    links: ObjectLinks,
+    commits: commit_graph::CommitCache,
+}
+
+impl Reachable {
+    /// Keep a bounded amount of metadata observed during physical pack
+    /// verification. The closure walk still validates every expected type.
+    fn remember(&mut self, oid: Oid, object: &Object, edges_left: &mut usize) {
+        if self.links.len() >= 16_384
+            || *edges_left == 0
+            || object.data.len() > 1024 * 1024
+            || self.links.contains_key(&oid)
+        {
+            return;
+        }
+        let Ok(links) = crate::transport::object_links(oid.kind(), object) else {
+            // A reachable malformed object is diagnosed by the normal walk.
+            return;
+        };
+        if links.len() > *edges_left {
+            return;
+        }
+        *edges_left -= links.len();
+        if object.kind == ObjectKind::Commit {
+            self.commits
+                .insert(oid, commit_graph::decode_commit(oid, object));
+        }
+        self.links.insert(oid, (object.kind, links));
+    }
+}
 
 struct Storage<'a> {
     repo: &'a Repository,
@@ -266,34 +300,53 @@ impl<'a> Storage<'a> {
         Ok(result)
     }
 
-    fn closure(&self, mut roots: Roots, shallow: &BTreeSet<Oid>) -> Result<BTreeSet<Oid>, Error> {
+    fn closure(
+        &self,
+        mut roots: Roots,
+        shallow: &BTreeSet<Oid>,
+        capture_commits: bool,
+        mut known: Reachable,
+    ) -> Result<Reachable, Error> {
         let mut read = ReadSession::new(&self.db);
-        let mut seen = BTreeMap::new();
+        let mut reached = Reachable::default();
         let mut edges = roots.len();
         while let Some((oid, expected)) = roots.pop() {
-            let actual = match seen.get(&oid) {
-                Some(&kind) => kind,
+            let actual = match reached.links.get(&oid) {
+                Some(&(kind, _)) => kind,
                 None => {
-                    let object = read.read(oid)?;
-                    let mut links =
-                        crate::transport::object_links(self.hash, &object).map_err(boxed)?;
+                    let (kind, mut links) = if let Some(entry) = known.links.remove(&oid) {
+                        if capture_commits && let Some(commit) = known.commits.remove(&oid) {
+                            reached.commits.insert(oid, commit);
+                        }
+                        entry
+                    } else {
+                        let object = read.read(oid)?;
+                        let links =
+                            crate::transport::object_links(self.hash, &object).map_err(boxed)?;
+                        if capture_commits && object.kind == ObjectKind::Commit {
+                            reached
+                                .commits
+                                .insert(oid, commit_graph::decode_commit(oid, &object));
+                        }
+                        (object.kind, links)
+                    };
                     if shallow.contains(&oid) {
                         links.retain(|&(_, kind)| kind != ObjectKind::Commit);
                     }
                     edges += links.len();
-                    if seen.len() >= MAX_OBJECTS || edges > MAX_EDGES {
+                    if reached.links.len() >= MAX_OBJECTS || edges > MAX_EDGES {
                         return Err(crate::store::Error::Limit("reachable object graph").into());
                     }
-                    roots.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
-                    seen.insert(oid, object.kind);
-                    object.kind
+                    roots.extend(links.iter().map(|&(id, kind)| (id, Some(kind))));
+                    reached.links.insert(oid, (kind, links));
+                    kind
                 }
             };
             expect_kind(expected, actual)?;
         }
         #[cfg(test)]
         REACHABILITY_EDGES.set(edges);
-        Ok(seen.into_keys().collect())
+        Ok(reached)
     }
 }
 

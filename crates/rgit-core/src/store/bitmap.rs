@@ -80,6 +80,7 @@ pub(crate) fn encode(
     layout: &Layout,
     roots: &[Oid],
     midx: bool,
+    known: Option<&ObjectLinks>,
 ) -> Result<Option<Vec<u8>>, crate::Error> {
     let count = layout.ids.len();
     if count > MAX_OBJECTS {
@@ -91,13 +92,19 @@ pub(crate) fn encode(
     let mut read = ReadSession::new(db);
     let mut edges = 0;
     for (row, &id) in layout.ids.iter().enumerate() {
-        let object = read.read(id)?;
-        types[slot(object.kind)].set(inverse[row]);
+        let loaded;
+        let (kind, children) = if let Some(entry) = known.and_then(|known| known.get(&id)) {
+            (entry.0, entry.1.as_slice())
+        } else {
+            let object = read.read(id)?;
+            loaded = crate::transport::object_links(checksum.kind(), &object)
+                .map_err(|err| crate::Error::Other(Box::new(err)))?;
+            (object.kind, loaded.as_slice())
+        };
+        types[slot(kind)].set(inverse[row]);
         let mut links = Vec::new();
-        for (child, _) in crate::transport::object_links(checksum.kind(), &object)
-            .map_err(|err| crate::Error::Other(Box::new(err)))?
-        {
-            let Ok(index) = layout.ids.binary_search(&child) else {
+        for (child, _) in children {
+            let Ok(index) = layout.ids.binary_search(child) else {
                 // A bitmap declares full closure. Shallow or incomplete packs
                 // therefore cannot publish a bitmap.
                 return Ok(None);
@@ -171,6 +178,8 @@ pub(crate) fn encode(
     out.extend_from_slice(trailer.as_bytes());
     Ok(Some(out))
 }
+
+pub(crate) type ObjectLinks = BTreeMap<Oid, (ObjectKind, Vec<(Oid, ObjectKind)>)>;
 
 struct Entry<'a> {
     offset: usize,

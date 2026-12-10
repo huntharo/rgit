@@ -83,6 +83,13 @@ boundaries whose objects are available. References are published after the
 pack and shallow metadata. A newly cloned repository
 is assembled privately and renamed into place as one directory.
 
+An unfiltered, complete local clone may copy a single pack and its index
+from anchored handles. Its private pack passes the same digest, object
+identity, connectivity and advertised-ref checks before the index and
+references publish. For `file://`, the verified pack must match the selected
+object closure. The clone directory rename remains the first visibility of
+the copied repository at its destination.
+
 | Interruption | State visible to another process |
 | --- | --- |
 | Validation fails, prepublication cancellation, ref CAS fails, or a lock is held | Previous objects and refs. Handled failures remove their private files and owned locks. |

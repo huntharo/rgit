@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     Error, Repository,
-    store::config,
+    store::{config, odb::Object},
     write::{
         LockFile, failpoint,
         reflog_expire::{ExpireOptions, Expiry, Retention},
@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    Storage, boxed,
+    Reachable, Storage, boxed,
     pack_refs::pack_refs,
     repack::{Inputs, PackStrategy, RepackOptions},
 };
@@ -55,19 +55,25 @@ pub(super) fn gc(
     storage.mutation_policy()?;
     storage.deletion_policy(true)?;
     let shallow = storage.graph_policy()?;
-    if options.auto {
+    let mut packed = Reachable::default();
+    let mut edges_left = 65_536;
+    let mut observe = |id, object: &Object| packed.remember(id, object, &mut edges_left);
+    let auto_input = if options.auto {
         let loose_limit = integer(repo.config_value("gc.auto"), 6700)?;
         let pack_limit = integer(repo.config_value("gc.autoPackLimit"), 50)?;
         if loose_limit <= 0 {
             return Ok(());
         }
-        let input = Inputs::read(storage)?;
+        let input = Inputs::read_visiting(storage, &mut observe)?;
         if input.loose.len() as i64 <= loose_limit
             && (pack_limit <= 0 || input.pack_count() as i64 <= pack_limit)
         {
             return Ok(());
         }
-    }
+        Some(input)
+    } else {
+        None
+    };
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -92,17 +98,29 @@ pub(super) fn gc(
     if graph && shallow.is_empty() {
         super::commit_graph::check_split(storage)?;
     }
+    let input = match auto_input {
+        Some(input) => input,
+        None => Inputs::read_visiting(storage, &mut observe)?,
+    };
+    // A pack retired during an inventory retry may already have been visited.
+    // Use only objects still present in the final inventory.
+    packed.links.retain(|id, _| input.packed_ids.contains(id));
+    packed.commits.retain(|id, _| packed.links.contains_key(id));
     // Check the original roots before expiring anything, including linked
     // worktrees and entries that may need to be opened from a sparse index.
-    let reachable = storage.closure(storage.roots()?, &shallow)?;
-    let input = Inputs::read(storage)?;
+    let reachable = storage.closure(
+        storage.roots()?,
+        &shallow,
+        graph && shallow.is_empty(),
+        packed,
+    )?;
     let expired: BTreeSet<_> = input
         .loose
         .iter()
         .filter_map(|(&id, meta)| cutoff.filter(|&cutoff| meta.mtime < cutoff).map(|_| id))
         .collect();
     let mut selected = input.packed_ids.clone();
-    selected.extend(reachable.iter().copied());
+    selected.extend(reachable.links.keys().copied());
     // Preserve reachability if a concurrent writer names an expired object
     // after the snapshot. Every removed loose name has a durable packed copy.
     selected.extend(expired.iter().copied());
@@ -129,9 +147,10 @@ pub(super) fn gc(
         PackStrategy {
             keep: keep.as_deref(),
             aggressive: options.aggressive,
+            known_links: Some(&reachable.links),
             ..PackStrategy::default()
         },
-        |id| reachable.contains(&id) || expired.contains(&id),
+        |id| reachable.links.contains_key(&id) || expired.contains(&id),
     )?;
     failpoint("maintenance.gc-after-repack")?;
     guard.confirm_ownership()?;
@@ -140,7 +159,7 @@ pub(super) fn gc(
         pack_refs(storage)?;
     }
     if graph {
-        repo.write_commit_graph()?;
+        super::commit_graph::write(storage, reachable.commits)?;
     }
     Ok(())
 }

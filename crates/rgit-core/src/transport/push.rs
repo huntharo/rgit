@@ -615,6 +615,17 @@ pub(super) fn encode_pack(
     selection: PackSelection<'_>,
     cancel: &Cancellation,
 ) -> Result<Vec<u8>, Error> {
+    Ok(build_pack(repo, roots, boundaries, tags, selection, cancel)?.0)
+}
+
+pub(super) fn build_pack(
+    repo: &Repository,
+    roots: impl Iterator<Item = Oid>,
+    boundaries: &Boundaries,
+    tags: &[&RemoteRef],
+    selection: PackSelection<'_>,
+    cancel: &Cancellation,
+) -> Result<(Vec<u8>, Oid, crate::store::pack::write::Entries), Error> {
     let hash = repo.object_hash();
     let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
@@ -690,5 +701,5 @@ pub(super) fn encode_pack(
     pack[8..12].copy_from_slice(&(entries.len() as u32).to_be_bytes());
     let digest = checksum(hash, pack.as_slice())?;
     pack.extend_from_slice(digest.as_bytes());
-    Ok(pack)
+    Ok((pack, digest, entries))
 }

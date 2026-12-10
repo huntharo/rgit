@@ -75,15 +75,26 @@ pub(crate) fn checksum(kind: HashKind, mut input: impl Read) -> Result<Oid, Erro
 }
 
 pub(super) fn verify(oid: Oid, object: &Object) -> Result<(), Error> {
-    let header = ObjectHeader {
-        kind: object.kind,
-        size: object.data.len(),
-    }
-    .encode()?;
-    if checksum(oid.kind(), header.as_slice().chain(object.data.as_slice()))? != oid {
+    if object_id(oid.kind(), object.kind, &object.data)? != oid {
         return Err(Error::HashMismatch(oid));
     }
     Ok(())
+}
+
+pub(super) fn object_id(
+    kind: HashKind,
+    object: super::ObjectKind,
+    data: &[u8],
+) -> Result<Oid, Error> {
+    let header = ObjectHeader {
+        kind: object,
+        size: data.len(),
+    }
+    .encode()?;
+    let mut hash = Checksum::new(kind);
+    hash.update(&header);
+    hash.update(data);
+    hash.finish()
 }
 
 /// Inflate exactly one complete zlib stream. The bounded scratch buffer also

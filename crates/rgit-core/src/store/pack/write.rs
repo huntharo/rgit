@@ -9,7 +9,10 @@ use rgit_kernel::oid::{ObjectKind, Oid};
 
 use crate::{Error, store::odb::Object, write::object::compress_object};
 
-use super::transfer::{full_object_header, object_header};
+use super::{
+    CompressedRecord, Kind,
+    transfer::{full_object_header, object_header},
+};
 
 const BATCH: usize = 128;
 const WINDOW: usize = 4;
@@ -43,7 +46,7 @@ struct Base {
     offset: u64,
     depth: u8,
     data: Vec<u8>,
-    blocks: HashMap<[u8; BLOCK], usize>,
+    blocks: HashMap<u128, usize>,
 }
 
 impl Base {
@@ -51,10 +54,10 @@ impl Base {
         #[cfg(test)]
         DELTA_BYTES.with(|work| work.set(work.get() + data.len()));
         let mut blocks = HashMap::with_capacity(data.len() / BLOCK);
-        for (index, bytes) in data.chunks_exact(BLOCK).enumerate() {
-            let mut key = [0; BLOCK];
-            key.copy_from_slice(bytes);
-            blocks.entry(key).or_insert(index * BLOCK);
+        for (index, bytes) in data.as_chunks::<BLOCK>().0.iter().enumerate() {
+            blocks
+                .entry(u128::from_ne_bytes(*bytes))
+                .or_insert(index * BLOCK);
         }
         Self {
             offset,
@@ -112,6 +115,37 @@ impl<W: Write> PackWriter<W> {
             self.flush()?;
         }
         Ok(())
+    }
+
+    pub(in crate::store) fn reuse_record(
+        &mut self,
+        id: Oid,
+        record: &CompressedRecord,
+        base: Option<(Oid, u8)>,
+    ) -> Result<Option<u8>, Error> {
+        if self.entries.contains_key(&id) {
+            return Ok(None);
+        }
+        if matches!(record.kind, Kind::Object(_)) {
+            self.write_record(id, record.bytes())?;
+            return Ok(Some(0));
+        }
+        let Some((base, depth)) = base.filter(|&(_, depth)| depth < MAX_DEPTH) else {
+            return Ok(None);
+        };
+        let Some(&(offset, _)) = self.entries.get(&base) else {
+            return Ok(None);
+        };
+        if matches!(record.kind, Kind::Reference(_)) {
+            self.write_record(id, record.bytes())?;
+        } else {
+            let mut bytes = Vec::with_capacity(record.bytes().len());
+            object_header(&mut bytes, 6, record.size);
+            offset_bytes(&mut bytes, self.offset - offset);
+            bytes.extend_from_slice(record.data());
+            self.write_record(id, &bytes)?;
+        }
+        Ok(Some(depth + 1))
     }
 
     fn flush(&mut self) -> Result<(), Error> {
@@ -186,14 +220,18 @@ impl<W: Write> PackWriter<W> {
             }
             bases.push_back(Base::new(self.offset, depth, object.data));
         }
+        self.write_record(id, &record)
+    }
+
+    fn write_record(&mut self, id: Oid, record: &[u8]) -> Result<(), Error> {
         let end = self
             .offset
             .checked_add(record.len() as u64)
             .filter(|&end| end <= self.limit)
             .ok_or(crate::store::Error::Limit("pack size"))?;
-        self.output.write_all(&record)?;
+        self.output.write_all(record)?;
         self.entries
-            .insert(id, (self.offset, crc32fast::hash(&record)));
+            .insert(id, (self.offset, crc32fast::hash(record)));
         self.offset = end;
         Ok(())
     }
@@ -258,7 +296,7 @@ fn make_delta(base: &Base, target: &[u8]) -> Vec<u8> {
     while let Some(block) = target[position..].first_chunk::<BLOCK>() {
         #[cfg(test)]
         DELTA_BYTES.with(|work| work.set(work.get() + BLOCK));
-        let Some(&offset) = base.blocks.get(block) else {
+        let Some(&offset) = base.blocks.get(&u128::from_ne_bytes(*block)) else {
             position += 1;
             continue;
         };

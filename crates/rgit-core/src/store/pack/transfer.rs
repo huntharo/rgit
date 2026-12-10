@@ -6,17 +6,18 @@ use std::{
     io::{self, BufRead, BufReader, Read},
 };
 
-use rgit_kernel::oid::ObjectHeader;
-
 use super::{
     COMPRESSED_LIMIT, Error, HashKind, Kind, Oid, PACK_HEADER, apply_delta, checksum,
     inflate_stream, read_header,
 };
-use crate::store::{loose::Checksum, odb::Object};
+use crate::store::{
+    loose::{Checksum, object_id},
+    odb::Object,
+};
 
-const MAX_OBJECTS: usize = 262_144;
-const MAX_INFLATED: usize = 512 * 1024 * 1024;
-const MAX_DEPTH: u8 = 64;
+pub(in crate::store) const MAX_OBJECTS: usize = 262_144;
+pub(in crate::store) const MAX_INFLATED: usize = 512 * 1024 * 1024;
+pub(in crate::store) const MAX_DEPTH: u8 = 64;
 
 pub(crate) struct IndexedPack {
     pub hash: Oid,
@@ -253,12 +254,7 @@ fn index_transfer(
                 }
                 _ => return Err(Error::Limit("pack delta depth")),
             };
-            let header = ObjectHeader {
-                kind,
-                size: data.len(),
-            }
-            .encode()?;
-            let oid = checksum(hash, header.as_slice().chain(data.as_slice()))?;
+            let oid = object_id(hash, kind, &data)?;
             rows[row] = Some((oid, depth));
             records[row].delta = base.map(|(id, _)| (id, depth));
             depths.insert(oid, depth);

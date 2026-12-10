@@ -71,6 +71,195 @@ fn commit(root: &Path, revision: &str) -> Result {
 }
 
 #[test]
+fn packed_local_clone_copies_the_verified_pack_across_formats() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            init(root, "packed", hash, backend, false)?;
+            let source = root.join("packed");
+            for revision in ["first", "second", "third"] {
+                commit(&source, revision)?;
+            }
+            git(&source, &["tag", "-am", "tagged", "annotated", "HEAD~1"])?;
+            git(&source, &["repack", "-ad"])?;
+            git(&source, &["prune-packed"])?;
+            let source_pack = source.join(".git/objects/pack");
+            let names = fs::read_dir(&source_pack)?.collect::<std::io::Result<Vec<_>>>()?;
+            let names = names
+                .iter()
+                .map(|entry| entry.file_name())
+                .filter(|name| {
+                    matches!(
+                        Path::new(name).extension().and_then(|ext| ext.to_str()),
+                        Some("idx" | "pack")
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(names.len(), 2);
+            let format = format!("--ref-format={backend}");
+            run(
+                root,
+                &[
+                    "clone",
+                    "--no-hardlinks",
+                    "--no-checkout",
+                    &format,
+                    "./packed",
+                    "ours",
+                ],
+            )?;
+            git(
+                root,
+                &[
+                    "clone",
+                    "--no-hardlinks",
+                    "--no-checkout",
+                    &format,
+                    "./packed",
+                    "git",
+                ],
+            )?;
+            let ours = root.join("ours");
+            let cgit = root.join("git");
+            for reference in ["HEAD", "origin/main", "refs/tags/annotated^{}"] {
+                assert_eq!(ref_id(&ours, reference)?, ref_id(&cgit, reference)?);
+            }
+            for name in names {
+                let original = source_pack.join(&name);
+                let copied = ours.join(".git/objects/pack").join(&name);
+                assert_eq!(fs::read(&copied)?, fs::read(&original)?);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    assert_ne!(fs::metadata(copied)?.ino(), fs::metadata(original)?.ino());
+                }
+            }
+            git(&ours, &["fsck", "--full", "--strict"])?;
+            run(&ours, &["fsck", "--full"])?;
+
+            let url = file_url(&source)?;
+            run(root, &["clone", "--no-checkout", &format, &url, "url-copy"])?;
+            let pack_hash = fs::read_dir(&source_pack)?
+                .collect::<std::io::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|entry| entry.file_name())
+                .find(|name| Path::new(name).extension().is_some_and(|ext| ext == "pack"))
+                .ok_or("source pack")?;
+            assert!(
+                root.join("url-copy/.git/objects/pack")
+                    .join(pack_hash)
+                    .is_file()
+            );
+
+            // Each interruption leaves the destination unpublished and the
+            // original source available for a fresh clone.
+            #[cfg(debug_assertions)]
+            for point in [
+                "transport.pack-validated",
+                "transport.pack-before-index",
+                "transport.clone-before-publish",
+            ] {
+                use std::process::Command;
+                let output = Command::new(env!("CARGO_BIN_EXE_rgit"))
+                    .arg("-C")
+                    .arg(root)
+                    .args(["clone", "--no-checkout", &format, "./packed", "retry"])
+                    .env("RGIT_FAILPOINT", format!("{point}:abort"))
+                    .output()?;
+                lifecycle_support::crash::expect_abort(&output, point)?;
+                assert!(!root.join("retry").exists());
+                git(&source, &["fsck", "--full", "--strict"])?;
+            }
+            #[cfg(debug_assertions)]
+            run(
+                root,
+                &["clone", "--no-checkout", &format, "./packed", "retry"],
+            )?;
+
+            // file:// transfers only the selected closure, even when the
+            // source stores more than that closure in its one pack.
+            fs::write(source.join("other-object"), b"not a clone ref target")?;
+            let extra =
+                String::from_utf8(git(&source, &["hash-object", "-w", "other-object"])?.stdout)?;
+            let extra = extra.trim_end();
+            git(&source, &["update-ref", "refs/custom/object", extra])?;
+            git(&source, &["repack", "-ad"])?;
+            run(
+                root,
+                &["clone", "--no-checkout", &format, &url, "url-selected"],
+            )?;
+            git(
+                root,
+                &["clone", "--no-checkout", &format, &url, "git-url-selected"],
+            )?;
+            for name in ["url-selected", "git-url-selected"] {
+                assert!(
+                    !git_command(&root.join(name))
+                        .args(["cat-file", "-e", extra])
+                        .output()?
+                        .status
+                        .success(),
+                    "{name} copied an object outside the selected closure"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_apfs_packed_clone_refuses_live_and_final_unmapped_corruption() -> Result {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    let helper =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lifecycle_support/apfs_write_gate.py");
+    for hash in ["sha1", "sha256"] {
+        for phase in ["live", "final-unmap"] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            init(root, "source", hash, "files", false)?;
+            let source = root.join("source");
+            commit(&source, "before mapping")?;
+            git(&source, &["repack", "-ad"])?;
+            run(root, &["clone", "--no-checkout", "./source", "control"])?;
+            let pack = fs::read_dir(source.join(".git/objects/pack"))?
+                .collect::<std::io::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|entry| entry.path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "pack"))
+                .ok_or("fixture pack")?;
+            let mapped = root.join("mapped");
+            fs::hard_link(&pack, &mapped)?;
+            fs::set_permissions(&mapped, fs::Permissions::from_mode(0o600))?;
+            let child = Command::new("python3")
+                .args(["-I"])
+                .arg(&helper)
+                .arg(root)
+                .args([phase, "::command::", env!("CARGO_BIN_EXE_rgit"), "-C"])
+                .arg(root)
+                .args(["clone", "--no-checkout", "./source", "damaged"])
+                .output()?;
+            assert!(child.status.success(), "{child:?}");
+            let evidence = String::from_utf8(child.stdout)?;
+            if evidence.contains("STATUS SKIP") {
+                eprintln!("{evidence}");
+                continue;
+            }
+            eprintln!("{evidence}");
+            assert!(
+                evidence.contains("STATUS PASS") && evidence.contains("RESULT 128 "),
+                "{evidence}"
+            );
+            assert!(!root.join("damaged").exists());
+            git(&root.join("control"), &["fsck", "--full", "--strict"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn local_shallow_transport_matches_c_git() -> Result {
     for hash in ["sha1", "sha256"] {
         for backend in ["files", "reftable"] {
