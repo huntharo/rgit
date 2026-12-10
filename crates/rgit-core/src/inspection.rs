@@ -1,6 +1,4 @@
-use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use rgit_kernel::oid::{HashKind, Oid};
