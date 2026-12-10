@@ -547,7 +547,11 @@ fn rev_list_and_log_graph_filters_match_c_git() -> Result {
             for args in rev_list {
                 let mut full = vec!["rev-list"];
                 full.extend_from_slice(args);
-                same(root, &full)?;
+                if args.contains(&"--boundary") && !args.contains(&"--count") {
+                    same_boundary_set(root, &full)?;
+                } else {
+                    same(root, &full)?;
+                }
             }
             for args in log {
                 let mut full = vec!["log", "--no-decorate"];
@@ -556,6 +560,24 @@ fn rev_list_and_log_graph_filters_match_c_git() -> Result {
             }
         }
     }
+    Ok(())
+}
+
+/// Listed commits keep their exact order; boundary (`-`) rows compare as a
+/// set because C Git's order among several of them is not graph-defined.
+fn same_boundary_set(root: &Path, args: &[&str]) -> Result {
+    let expected = git_command(root).args(args).output()?;
+    let actual = rgit(root, args)?;
+    assert_eq!(actual.status.code(), expected.status.code(), "{args:?}");
+    let split = |output: &Output| {
+        let (mut boundary, listed): (Vec<String>, Vec<String>) = text(output)
+            .lines()
+            .map(str::to_owned)
+            .partition(|line| line.starts_with('-'));
+        boundary.sort();
+        (listed, boundary)
+    };
+    assert_eq!(split(&actual), split(&expected), "{args:?}");
     Ok(())
 }
 

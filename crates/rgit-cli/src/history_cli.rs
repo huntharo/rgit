@@ -177,10 +177,6 @@ impl GraphArgs {
         }
         Ok(())
     }
-
-    pub fn cherry(&self) -> bool {
-        self.cherry
-    }
 }
 
 #[derive(Args)]

@@ -1652,7 +1652,10 @@ successful `-n` sequence leaves no `MERGE_MSG`. Every commit of a sequence
 is checked against `-m` before the first write, where C Git may apply
 earlier commits first. `--fork-point` reads the values a reflog moved the
 reference to, not the values it moved from. `log --graph --boundary` is
-refused, and `log` boundary entries carry no diff. `ls-files -i -o
+refused, and `log` boundary entries carry no diff. The set of boundary
+commits matches C Git, but C Git's order among several of them follows
+its object table rather than the graph, so rgit's order (excluded parents
+newest first, then unshown reachable parents) can differ. `ls-files -i -o
 --directory` does not repeat the files of an ignored directory after the
 directory row. Invalid `-m` values are argument errors (exit 2).
 
