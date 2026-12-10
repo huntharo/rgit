@@ -469,7 +469,9 @@ fn publish(
     lock.write_all(data)?;
     lock.sync_content()?;
     crate::write::failpoint(pause)?;
-    lock.publish_synced()
+    // C Git writes commit-graph files read-only; Windows needs the explicit
+    // replacement flag to rename over them.
+    lock.publish_replacing_readonly()
 }
 
 #[cfg(test)]
