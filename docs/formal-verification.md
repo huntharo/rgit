@@ -106,7 +106,9 @@ different claims about the same behavior.
    `--allow-sorry-in-proof`, unpinned Lean, unsandboxed elaboration, assumed
    stubs and other verification relaxations. Keep baseline receipts and
    retained artifacts with the CI run. Review assurance changes against the
-   previous receipt when replacing evidence.
+   previous receipt when replacing evidence. CI verifies every `main` push
+   and every pull request that changes an Anneal input; see
+   [CI path gates](ci.md#ordering-and-path-gates).
 
 The [pinned Anneal alpha guide](https://github.com/google/anneal/blob/7661de86150356a69dab18e3c8be57418b61fc76/docs/alpha.md)
 describes capture and receipt verification. Its
