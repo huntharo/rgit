@@ -209,7 +209,8 @@ patch staging uses the existing apply publication and recovery boundaries.
 The signing adapter takes an exact detached payload and returns bounded
 stdout and stderr. Core requires `SIG_CREATED` and the matching armor
 for signing. Verification requires concordant `GOODSIG` and `VALIDSIG`
-records, a sufficient trust level, and successful process exit. Revoked,
+records, a sufficient trust level, and successful process exit. Positive trust
+records must report a zero error token. Revoked,
 expired, malformed and conflicting results fail verification. Verification
 passes the signature in a private temporary file and the payload on stdin.
 Supported protocol shapes follow [GnuPG's status protocol](https://github.com/gpg/gnupg/blob/master/doc/DETAILS)

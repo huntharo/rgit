@@ -1,5 +1,7 @@
 //! C Git interoperability, independent reachability and sparse recovery oracles.
 #[allow(dead_code)]
+mod lifecycle_support;
+#[allow(dead_code)]
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -581,6 +583,65 @@ fn sparse_checkout_recovers_each_publication_boundary_from_fresh_process() -> Re
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn sparse_reapply_and_disable_recover_across_hash_and_ref_backends() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            for action in ["reapply", "disable"] {
+                let Some(actual) = fixture(hash, backend)? else {
+                    continue;
+                };
+                let Some(expected) = fixture(hash, backend)? else {
+                    continue;
+                };
+                for root in [actual.path(), expected.path()] {
+                    sparse_fixture(root)?;
+                    git(root, &["sparse-checkout", "set", "--sparse-index", "app"])?;
+                    fs::create_dir_all(root.join("other"))?;
+                    fs::write(root.join("other/untracked"), b"leave this alone\n")?;
+                }
+                git(expected.path(), &["sparse-checkout", action])?;
+                let root = actual.path();
+                let cut = "sparse-checkout.config";
+                let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+                command
+                    .arg("-C")
+                    .arg(root)
+                    .args(["sparse-checkout", action]);
+                lifecycle_support::crash::with_failpoint(&mut command, &format!("{cut}:abort"));
+                lifecycle_support::crash::expect_abort(&command.output()?, cut)?;
+                assert!(root.join(".git/rgit-sparse-checkout").exists());
+                for lock in [
+                    "index.lock",
+                    "config.worktree.lock",
+                    "info/sparse-checkout.lock",
+                    "rgit-sparse-checkout-operation.lock",
+                ] {
+                    let lock = root.join(".git").join(lock);
+                    if lock.exists() {
+                        fs::remove_file(lock)?;
+                    }
+                }
+                expect(root, &["sparse-checkout", "reapply"], 0)?;
+                assert_eq!(
+                    projection(root)?,
+                    projection(expected.path())?,
+                    "{hash}/{backend}/{action}"
+                );
+                assert_eq!(
+                    fs::read(root.join("other/untracked"))?,
+                    b"leave this alone\n"
+                );
+                assert!(!root.join(".git/rgit-sparse-checkout").exists());
+                same(root, &["status", "--porcelain"])?;
+                git(root, &["fsck", "--strict"])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_apfs_live_and_final_unmap_sparse_checkout_refuses_dirty_file() -> Result {
@@ -624,6 +685,42 @@ fn native_apfs_live_and_final_unmap_sparse_checkout_refuses_dirty_file() -> Resu
             assert_eq!(fs::read(root.join(".git/config"))?, config);
             assert!(!root.join(".git/rgit-sparse-checkout").exists());
             eprintln!("PASS native APFS sparse checkout {hash} {phase}");
+
+            fs::write(root.join("mapped"), &baseline)?;
+            git(
+                root,
+                &["commit", "--allow-empty", "-qm", "replay candidate"],
+            )?;
+            git(root, &["sparse-checkout", "set", "--sparse-index", "app"])?;
+            let index = fs::read(root.join(".git/index"))?;
+            assert!(index.windows(8).any(|bytes| bytes == b"sdir\0\0\0\0"));
+            let head = git(root, &["rev-parse", "HEAD"])?.stdout;
+            let out = std::process::Command::new("python3")
+                .arg(&helper)
+                .arg(root)
+                .arg(phase)
+                .args(["::command::", env!("CARGO_BIN_EXE_rgit"), "-C"])
+                .arg(root)
+                .args(["rebase", "-i", "HEAD^"])
+                .env("GIT_SEQUENCE_EDITOR", ":")
+                .output()?;
+            assert!(out.status.success(), "{out:?}");
+            let stdout = String::from_utf8(out.stdout)?;
+            assert!(stdout.contains("STATUS PASS APFS"), "{stdout}");
+            assert!(
+                stdout.lines().any(|line| line
+                    .strip_prefix("RESULT 128 ")
+                    .is_some_and(|stderr| stderr.contains("6d6170706564"))),
+                "{stdout}"
+            );
+            assert_eq!(fs::read(root.join(".git/index"))?, index);
+            assert_eq!(git(root, &["rev-parse", "HEAD"])?.stdout, head);
+            assert_eq!(
+                fs::read(root.join("mapped"))?,
+                baseline.iter().map(|byte| byte ^ 1).collect::<Vec<_>>()
+            );
+            assert!(!root.join(".git/rebase-merge").exists());
+            eprintln!("PASS native APFS sparse rebase {hash} {phase}");
         }
     }
     Ok(())
@@ -786,7 +883,15 @@ fn sparse_directory_indexes_interoperate_across_hashes_ref_backends_and_index_ve
                 let root = fixture.path();
                 sparse_fixture(root)?;
                 git(root, &["config", "index.version", version])?;
+                git(root, &["config", "index.threads", "2"])?;
                 git(root, &["sparse-checkout", "set", "--sparse-index", "app"])?;
+                let index = fs::read(root.join(".git/index"))?;
+                for extension in [b"TREE", b"sdir", b"EOIE", b"IEOT"] {
+                    assert!(
+                        index.windows(4).any(|bytes| bytes == extension),
+                        "missing C Git extension {extension:?} ({hash}/{backend}/{version})"
+                    );
+                }
                 let sparse = text(git(root, &["ls-files", "--sparse", "-t"])?)?;
                 assert!(
                     sparse.lines().any(|line| line == "S docs/"),
@@ -814,6 +919,54 @@ fn sparse_directory_indexes_interoperate_across_hashes_ref_backends_and_index_ve
                 assert_eq!(fs::read(root.join("app/src"))?, b"app/src");
                 git(root, &["fsck", "--strict"])?;
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_rebase_preserves_hidden_paths_and_stash_refusal_keeps_the_index() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let Some(native) = fixture(hash, backend)? else {
+                continue;
+            };
+            let Some(control) = fixture(hash, backend)? else {
+                continue;
+            };
+            for repo in [&native, &control] {
+                let root = repo.path();
+                sparse_fixture(root)?;
+                git(root, &["switch", "-c", "topic"])?;
+                fs::write(root.join("app/src"), b"topic change\n")?;
+                git(root, &["commit", "-qam", "topic"])?;
+                git(root, &["switch", "main"])?;
+                fs::write(root.join("docs/deep"), b"hidden upstream change\n")?;
+                git(root, &["commit", "-qam", "upstream"])?;
+                git(root, &["switch", "topic"])?;
+                git(root, &["sparse-checkout", "set", "--sparse-index", "app"])?;
+            }
+            let root = native.path();
+            git(control.path(), &["rebase", "main"])?;
+            expect(root, &["rebase", "main"], 0)?;
+            assert_eq!(projection(root)?, projection(control.path())?);
+            let tree = |root: &Path| git(root, &["ls-tree", "-r", "HEAD"]).map(|out| out.stdout);
+            assert_eq!(tree(root)?, tree(control.path())?);
+            assert!(!root.join("docs/deep").exists());
+            same(root, &["status", "--porcelain"])?;
+            git(root, &["fsck", "--strict"])?;
+
+            expect(root, &["sparse-checkout", "reapply"], 0)?;
+            fs::write(root.join("app/src"), b"dirty\n")?;
+            let index_path = root.join(".git/index");
+            let before = fs::read(&index_path)?;
+            assert!(before.windows(8).any(|bytes| bytes == b"sdir\0\0\0\0"));
+            let refs = git(root, &["show-ref"])?.stdout;
+            let refused = expect(root, &["stash", "push", "-m", "sparse"], 128)?;
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("split or sparse index"));
+            assert_eq!(fs::read(index_path)?, before);
+            assert_eq!(git(root, &["show-ref"])?.stdout, refs);
+            assert_eq!(fs::read(root.join("app/src"))?, b"dirty\n");
         }
     }
     Ok(())

@@ -266,7 +266,7 @@ before projecting the worktree. Patterns and worktree config are published
 before the common config enables the worktree extension, and the index
 is published last. A fresh `sparse-checkout reapply` can repeat that order
 after the interrupted writer's stale locks have been removed. Checkout,
-reset, add and merge use the same guarded projection when they read the
+reset, add, merge and rebase use the same guarded projection when they read the
 index. The underlying worktree and ref publication rules still apply.
 
 Repository maintenance holds the objects directory's `maintenance.lock`.

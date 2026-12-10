@@ -42,7 +42,7 @@ pub(crate) enum InvestigationCommand {
     /// Exchange native Git bundles.
     Bundle {
         #[command(subcommand)]
-        command: BundleCommand,
+        command: Box<BundleCommand>,
     },
     /// Export a committed tree as tar or gzip-compressed tar.
     Archive(Box<ArchiveArgs>),

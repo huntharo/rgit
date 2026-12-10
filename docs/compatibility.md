@@ -1146,12 +1146,12 @@ or materialized are detected in preflight. Gitlinks and intent-to-add
 entries stay in place. Unmerged and split indexes, in-progress history
 operations and checkout conversions remain outside projection changes.
 
-Branch and path checkout, switch, add, reset, and merge use the same rules
-and preserve paths outside the worktree projection. Merge can materialize
-conflicted paths outside the rules so they can be resolved. A normal
-worktree writer can publish an expanded index while leaving `index.sparse`
+Branch and path checkout, switch, add, reset, merge and rebase use the same
+rules and preserve paths outside the worktree projection. Merge and rebase
+can materialize conflicted paths outside the rules so they can be resolved.
+A normal worktree writer can publish an expanded index while leaving `index.sparse`
 enabled. `sparse-checkout reapply` collapses eligible directories again.
-Other write commands can retain narrower index capability checks.
+Stash still refuses a sparse index before publication.
 
 Sparse checkout records the intended projection in `.git/rgit-sparse-checkout`
 before changing the worktree. It then publishes patterns, configuration and
@@ -1186,6 +1186,9 @@ option coverage, commit signature interchange, shallow histories, nested
 empty trees on export, and alternate ref names for an annotated tag are
 outside this surface.
 
+The exporter visits changed directories and skips identical subtrees already
+validated through an emitted parent. Changed paths share a bounded work budget.
+
 Fast import stages payloads in a private directory feeding the native
 pack writer. Command lines have a 64 KiB ceiling, individual payloads a
 64 MiB ceiling, and marks, refs, staged bytes, ancestry and tree expansion
@@ -1201,7 +1204,8 @@ An omitted upstream uses the current branch's tracking configuration.
 Commands are `pick`, `reword`, `edit`, `squash`, `fixup` (including `-c`
 and `-C`), `drop`, `break`, `exec`, `label`, `reset`, and `merge`, with
 their Git single-letter aliases. `merge` accepts one earlier label and
-optional `-c` or `-C` to take a commit message. `--edit-todo` edits remaining
+optional `-c` or `-C` to take the source commit's message and author. `-c`
+opens the message for editing. `--edit-todo` edits remaining
 steps. At an `edit` stop, stage the desired changes and use `commit --amend`
 before `--continue`. The private journal records step progress, labels,
 and rewrites. `--abort` restores the original checkout, and `--skip` skips
@@ -1216,7 +1220,9 @@ commit into multiple commits at an `edit` stop, and shell grammar in
 
 `add -p`, `reset -p`, `checkout -p`, and `restore -p` select text hunks
 from regular tracked files with `y`, `n`, `q`, `a`, `d`, `s`, `j`,
-`k`, and `?`. Selections verify the captured destination bytes before
+`k`, and `?`. Navigation with `j` and `k` visits undecided hunks. The `a`
+and `d` commands apply to the current and later undecided hunks in the
+file. Selections verify the captured destination bytes before
 publication. Recovery uses the existing apply journal and its prepared
 images. A two-destination patch requires corresponding index and
 worktree preimages to agree. Interactive selection skips binary paths.

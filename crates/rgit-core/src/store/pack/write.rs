@@ -39,7 +39,7 @@ pub(crate) struct PackWriter<W> {
 
 #[cfg(test)]
 std::thread_local! {
-    static DELTA_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DELTA_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Base {

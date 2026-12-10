@@ -140,6 +140,11 @@ fn parse(raw: &[u8]) -> Result<Status<'_>, Error> {
                     b"TRUST_ULTIMATE" => Trust::Ultimate,
                     _ => Trust::Undefined,
                 };
+                if trust >= Trust::Marginal
+                    && fields.split(|&byte| byte == b' ').next() != Some(b"0")
+                {
+                    return Err(input("invalid GnuPG positive trust record"));
+                }
                 if status.trust.replace(trust).is_some() {
                     return Err(input("duplicate GnuPG trust record"));
                 }
@@ -277,5 +282,31 @@ mod tests {
         let mut mismatch = complete;
         mismatch[b"[GNUPG:] GOODSIG ".len()] = b'0';
         assert!(verified(&mismatch, Trust::Undefined).is_err());
+    }
+
+    #[test]
+    fn status_accepts_informational_records_and_requires_zero_for_positive_trust() {
+        let advice = b"world\n[GNUPG:] NEWSIG\r\n[GNUPG:] FUTURE_INFORMATION fields\n";
+        let success = [advice, GOOD, VALID].concat();
+        for (record, trust) in [
+            (b"TRUST_UNDEFINED 123 shell".as_slice(), Trust::Undefined),
+            (b"TRUST_MARGINAL 0 pgp", Trust::Marginal),
+            (b"TRUST_FULLY 0 shell", Trust::Fully),
+            (
+                b"TRUST_ULTIMATE 0 direct user@example.invalid",
+                Trust::Ultimate,
+            ),
+        ] {
+            let stream = [success.as_slice(), b"[GNUPG:] ", record, b"\r\n"].concat();
+            assert!(verified(&stream, trust).is_ok(), "{record:?}");
+        }
+        for record in [
+            b"TRUST_MARGINAL 1 pgp".as_slice(),
+            b"TRUST_FULLY 153 shell",
+            b"TRUST_ULTIMATE",
+        ] {
+            let stream = [success.as_slice(), b"[GNUPG:] ", record, b"\n"].concat();
+            assert!(verified(&stream, Trust::Undefined).is_err(), "{record:?}");
+        }
     }
 }
