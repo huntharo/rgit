@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, io::Write};
 use rgit_kernel::tree::TreeMode;
 use zlib_rs::{Deflate, DeflateFlush, Status};
 
+mod subst;
 mod zip;
 
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
     filter::{self, Direction},
     inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
-    store::attributes::{AttributeRules, from_compiled_snapshot},
+    store::attributes::{Attribute, AttributeCache, AttributeRules, from_compiled_entry},
 };
 
 #[cfg(test)]
@@ -31,6 +32,23 @@ pub enum ArchiveFormat {
     Zip,
 }
 
+/// Archive options beyond the format, prefix and path selection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArchiveOptions {
+    /// Read `export-ignore`, `export-subst` and conversion attributes from
+    /// worktree `.gitattributes` files and `info/attributes` instead of the
+    /// archived tree.
+    pub worktree_attributes: bool,
+}
+
+/// Where archive attributes come from.
+enum AttributeSource {
+    /// `.gitattributes` blobs met while walking the archived tree.
+    Tree(BTreeMap<Vec<u8>, AttributeRules>),
+    /// Worktree `.gitattributes` files, read through the anchored cache.
+    Worktree(AttributeCache),
+}
+
 impl Repository {
     pub fn archive(
         &self,
@@ -38,6 +56,19 @@ impl Repository {
         prefix: &[u8],
         paths: &[Vec<u8>],
         format: ArchiveFormat,
+    ) -> Result<Vec<u8>, Error> {
+        self.archive_with(revision, prefix, paths, format, ArchiveOptions::default())
+    }
+
+    /// Encode an archive, omitting `export-ignore` paths and expanding
+    /// `$Format:...$` in `export-subst` files when a commit is archived.
+    pub fn archive_with(
+        &self,
+        revision: &BStr,
+        prefix: &[u8],
+        paths: &[Vec<u8>],
+        format: ArchiveFormat,
+        options: ArchiveOptions,
     ) -> Result<Vec<u8>, Error> {
         validate_literal_paths(paths)?;
         if !prefix.is_empty() {
@@ -56,15 +87,22 @@ impl Repository {
         let id = self.resolve(revision)?;
         let db = self.inner.object_database()?;
         let (id, root) = db.peel_tags(id.oid())?;
+        let mut substitution = None;
         let (tree, time, comment) = match ObjectKind::from(root.kind) {
             ObjectKind::Tree => (ObjectId::from(id), 0, None),
             ObjectKind::Commit => {
                 let commit = Commit::parse(&root.data, self.object_hash())?;
-                (
+                let result = (
                     commit.tree,
                     commit.committer.seconds,
                     Some(ObjectId::from(id).to_string()),
-                )
+                );
+                substitution = Some(subst::Substitution::new(
+                    self,
+                    ObjectId::from(id),
+                    root.data.clone(),
+                ));
+                result
             }
             actual => {
                 return Err(Error::UnexpectedKind {
@@ -93,18 +131,30 @@ impl Repository {
             archive.entry(prefix, b'5', 0o755, b"", b"")?;
         }
         let mut objects = InspectionObjects::new(self, &common)?;
-        let mut attributes = BTreeMap::new();
+        let mut attributes = if options.worktree_attributes {
+            AttributeSource::Worktree(AttributeCache::default())
+        } else {
+            AttributeSource::Tree(BTreeMap::new())
+        };
         let conversion = crate::conversion::Config::read(&self.inner)?;
         let fold = self.inner.settings().ignore_case;
-        let info =
-            crate::store::read_optional(&common, b"info/attributes", crate::store::METADATA_LIMIT)?
-                .map(|bytes| AttributeRules::new(&bytes, fold, true));
+        let info = match attributes {
+            AttributeSource::Tree(_) => crate::store::read_optional(
+                &common,
+                b"info/attributes",
+                crate::store::METADATA_LIMIT,
+            )?
+            .map(|bytes| AttributeRules::new(&bytes, fold, true)),
+            AttributeSource::Worktree(_) => None,
+        };
         let mut attribute_roots: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut selection = PathSelection::new(paths);
-        let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all)];
+        // The last field marks an export-ignored subtree that is still walked
+        // (without output) only so explicit paths beneath it count as matched.
+        let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all, false)];
         let mut zip_directories: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut visited = 0usize;
-        while let Some((path, mode, id, depth, subtree)) = pending.pop() {
+        while let Some((path, mode, id, depth, subtree, ignored)) = pending.pop() {
             visited += 1;
             if depth > 256 || visited > 1_000_000 {
                 return Err(store_corrupt("Archive tree traversal limit exceeded"));
@@ -122,12 +172,60 @@ impl Repository {
                 .last()
                 .is_some_and(|(level, _)| *level >= depth)
             {
-                if let Some((_, name)) = attribute_roots.pop() {
-                    attributes.remove(&name);
+                if let (Some((_, name)), AttributeSource::Tree(rules)) =
+                    (attribute_roots.pop(), &mut attributes)
+                {
+                    rules.remove(&name);
                 }
             }
             let (selected, subtree) = selection.visit(&path, mode == TreeMode::Tree, subtree);
             if !selected {
+                continue;
+            }
+            let tree_entry = mode == TreeMode::Tree;
+            let attrs = if ignored || path.is_empty() {
+                BTreeMap::new()
+            } else {
+                match &mut attributes {
+                    AttributeSource::Tree(rules) => {
+                        from_compiled_entry(&path, tree_entry, fold, info.as_ref(), |name, _| {
+                            rules.get(name)
+                        })?
+                    }
+                    AttributeSource::Worktree(cache) => {
+                        let query = if tree_entry {
+                            [path.as_slice(), b"/"].concat()
+                        } else {
+                            path.clone()
+                        };
+                        cache.query(&self.inner, &query, false, |_| Ok(None))?.0
+                    }
+                }
+            };
+            // Only a set `export-ignore` omits; `export-ignore=<value>` does not.
+            let ignored =
+                ignored || attrs.get(b"export-ignore".as_slice()) == Some(&Attribute::Set);
+            if ignored {
+                if !path.is_empty() {
+                    // Directory members still appear when every child is ignored.
+                    for (_, directory) in zip_directories.drain(..) {
+                        archive.entry(&directory, b'5', 0o755, b"", b"")?;
+                    }
+                }
+                if tree_entry && !selection.specs.is_empty() {
+                    let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
+                    for entry in decode_tree(&data, self.object_hash())?.into_iter().rev() {
+                        let child = [path.as_slice(), b"/", entry.name].concat();
+                        pending.push((
+                            child,
+                            entry.mode,
+                            entry.oid.into(),
+                            depth + 1,
+                            subtree,
+                            true,
+                        ));
+                    }
+                }
                 continue;
             }
             let name = [prefix, &path].concat();
@@ -154,24 +252,31 @@ impl Repository {
                         } else {
                             [path.as_slice(), b"/", entry.name].concat()
                         };
-                        if entry.name == b".gitattributes"
+                        if let AttributeSource::Tree(rules) = &mut attributes
+                            && entry.name == b".gitattributes"
                             && matches!(entry.mode, TreeMode::File | TreeMode::Executable)
                         {
                             let data = read_kind(&mut objects, entry.oid.into(), ObjectKind::Blob)?;
                             if data.len() > crate::store::METADATA_LIMIT {
                                 return Err(store_corrupt("Archive attributes exceed byte limit"));
                             }
-                            let rules = AttributeRules::new(&data, fold, path.is_empty());
-                            attributes.insert(child.clone(), rules);
+                            let compiled = AttributeRules::new(&data, fold, path.is_empty());
+                            rules.insert(child.clone(), compiled);
                             attribute_roots.push((depth, child.clone()));
                         }
-                        pending.push((child, entry.mode, entry.oid.into(), depth + 1, subtree));
+                        pending.push((
+                            child,
+                            entry.mode,
+                            entry.oid.into(),
+                            depth + 1,
+                            subtree,
+                            false,
+                        ));
                     }
                 }
                 TreeMode::File | TreeMode::Executable => {
-                    let attrs = from_compiled_snapshot(&path, fold, info.as_ref(), |name, _| {
-                        attributes.get(name)
-                    })?;
+                    // Checkout order: line endings, ident and encoding, then
+                    // the smudge filter, then export-subst on the result.
                     let rule = crate::conversion::Conversion::new(conversion, &attrs)?;
                     let data = rule.checkout(read_kind(&mut objects, id, ObjectKind::Blob)?)?;
                     let filtered = filter::convert(
@@ -181,7 +286,12 @@ impl Repository {
                         &path,
                         &data,
                     )?;
-                    let data = filtered.unwrap_or(data);
+                    let mut data = filtered.unwrap_or(data);
+                    if let Some(substitution) = &mut substitution
+                        && attrs.get(b"export-subst".as_slice()) == Some(&Attribute::Set)
+                    {
+                        data = substitution.expand(&data)?;
+                    }
                     let permissions = if mode == TreeMode::Executable {
                         0o755
                     } else {

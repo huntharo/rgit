@@ -1186,7 +1186,6 @@ fn check_attribute_bytes(
                 || (merging
                     && matches!(name, b"merge" | b"conflict-marker-size")
                     && !default_lfs_merge)
-                || name == b"ident"
             {
                 return Err(Error::UnsupportedCapability("checkout content conversion"));
             }

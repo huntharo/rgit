@@ -1350,7 +1350,6 @@ impl<'a> WorktreeRead<'a> {
         entry: &IndexEntry,
     ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
         let attrs = self.snapshot.attributes(&entry.path)?;
-        let attr = |name: &[u8]| attrs.get(name).unwrap_or(&Attribute::Unspecified);
         let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
         let mut data = std::mem::take(&mut self.read_buffer);
         file.read_to_end(&mut data)?;
@@ -1360,10 +1359,7 @@ impl<'a> WorktreeRead<'a> {
             &entry.path,
             &data,
         )?;
-        let mut data = conversion.encoding.decode(filtered.unwrap_or(data))?;
-        if attr(b"ident") == &Attribute::Set {
-            data = collapse_ident(&data);
-        }
+        let data = conversion.encoding.decode(filtered.unwrap_or(data))?;
         let keep = conversion.automatic_crlf(&data)
             && !entry.intent_to_add
             && entry.mode != 0o120000
@@ -1388,32 +1384,6 @@ fn refresh_stat(meta: Meta) -> Stat {
         stat.ino = meta.id.index as u32;
     }
     stat
-}
-
-fn collapse_ident(data: &[u8]) -> Vec<u8> {
-    use bstr::ByteSlice;
-    let mut output = Vec::with_capacity(data.len());
-    let mut rest = data;
-    while let Some(start) = rest.find(b"$Id:") {
-        output.extend_from_slice(&rest[..start]);
-        let value = &rest[start + 4..];
-        match value.iter().position(|&byte| matches!(byte, b'$' | b'\n')) {
-            Some(end) if value[end] == b'$' => {
-                output.extend_from_slice(b"$Id$");
-                rest = &value[end + 1..];
-            }
-            Some(end) => {
-                output.extend_from_slice(&rest[start..start + 5 + end]);
-                rest = &value[end + 1..];
-            }
-            None => {
-                rest = &rest[start..];
-                break;
-            }
-        }
-    }
-    output.extend_from_slice(rest);
-    output
 }
 
 pub(crate) fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {

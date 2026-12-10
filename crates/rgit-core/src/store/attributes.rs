@@ -195,6 +195,18 @@ pub(crate) fn from_compiled_snapshot<T: Borrow<AttributeRules>>(
     path: &[u8],
     fold: bool,
     info: Option<T>,
+    get: impl FnMut(&[u8], bool) -> Option<T>,
+) -> Result<Attributes, Error> {
+    from_compiled_entry(path, false, fold, info, get)
+}
+
+/// Evaluate a file or, with `directory`, a directory path in a compiled
+/// snapshot so directory-only patterns such as `dir/` can match.
+pub(crate) fn from_compiled_entry<T: Borrow<AttributeRules>>(
+    path: &[u8],
+    directory: bool,
+    fold: bool,
+    info: Option<T>,
     mut get: impl FnMut(&[u8], bool) -> Option<T>,
 ) -> Result<Attributes, Error> {
     let mut sources = Vec::new();
@@ -207,7 +219,7 @@ pub(crate) fn from_compiled_snapshot<T: Borrow<AttributeRules>>(
     if let Some(rules) = info {
         sources.push((0, rules));
     }
-    evaluate(path, false, fold, &sources)
+    evaluate(path, directory && !path.is_empty(), fold, &sources)
 }
 
 fn evaluate<T: Borrow<AttributeRules>>(

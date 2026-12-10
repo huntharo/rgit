@@ -856,13 +856,23 @@ fn add_refuses_ignored_symlinked_nested_and_special_paths() -> Result {
 
 #[test]
 fn add_refuses_paths_that_need_unsupported_conversion() -> Result {
-    for attributes in [b"*.txt filter=lfs\n".as_slice(), b"*.txt ident\n"] {
+    {
         let temp = tempdir()?;
         let root = committed_repo(&temp)?;
-        fs::write(root.join(".gitattributes"), attributes)?;
+        fs::write(root.join(".gitattributes"), b"*.txt filter=lfs\n")?;
         fs::write(root.join("new.txt"), b"$Id$\n")?;
         assert_refused(&root, &[b"new.txt"], conversion)?;
     }
+    // `ident` is a supported built-in conversion: keywords collapse on add.
+    let temp = tempdir()?;
+    let root = committed_repo(&temp)?;
+    fs::write(root.join(".gitattributes"), b"*.txt ident\n")?;
+    fs::write(root.join("new.txt"), b"$Id: expanded $\n")?;
+    add(&Repository::discover(&root)?, &[b"new.txt"])?;
+    assert_eq!(
+        git(&root, &["cat-file", "-p", ":new.txt"])?.stdout,
+        b"$Id$\n"
+    );
     let temp = tempdir()?;
     let root = committed_repo(&temp)?;
     git(&root, &["config", "core.autocrlf", "true"])?;

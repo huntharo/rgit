@@ -196,7 +196,7 @@ signature contract.
 | `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
 | `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
-| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
+| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
@@ -225,7 +225,22 @@ different parent line than C Git. `blame.markIgnoredLines` and
 output lists entries in final-line order. Uncommitted lines use the current
 time with a `+0000` offset.
 Blame and shortlog apply mailmap by default and accept `--mailmap` and
-`--no-mailmap`. Archive selects attributes from the exported tree.
+`--no-mailmap`. Archive selects attributes from the exported tree and
+`info/attributes`. With `--worktree-attributes` it reads only worktree
+`.gitattributes` files and `info/attributes`, without falling back to the
+tree or index, as C Git does. `export-ignore` (set or any value) omits a file
+or a whole directory, including directory-only patterns; an explicit path
+under an ignored entry still counts as matched and contributes no members.
+`export-subst` (set only) expands `$Format:<format>$` in commit and tag
+archives after conversion and smudging; the format runs to the next `$`, even
+across lines, and tree archives are not substituted. Supported placeholders
+are `%H %h %T %t %P %p`, author and committer `n e N E l L d D i I t s`,
+`%d %D %s %f %b %B %e %n %% %m %x<hh>`, the `+`, `-` and space modifiers,
+colors (expanded to nothing) and reflog selectors (empty). Mailmap
+placeholders read the worktree `.mailmap` and `mailmap.*` configuration but
+not command-line `-c` overrides. Relative and human dates, signature,
+layout, `%(describe)`, `%(decorate)` and `%(trailers)` placeholders are
+refused before any output; other spellings stay literal, as in C Git.
 ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
 Archive and bundle output is buffered and bounded. Bundle creation selects
 v3 for SHA-256, `--version=3`, or a supported filter. Supported filters are
@@ -521,9 +536,9 @@ unchanged). This follows the objects-before-names rule.
   repositories and gitlinks, skip-worktree and assume-unchanged entries,
   conflicted entries, and case-fold or Unicode-normalization spelling
   collisions when `core.ignorecase`/`core.precomposeunicode` is set.
-- Content: unsupported or malformed encodings, `ident` when the content
-  contains `$Id`, irreversible line-ending conversion with
-  `core.safecrlf=true`, and executable filters outside the CLI launch policy.
+- Content: unsupported or malformed encodings, irreversible line-ending
+  conversion with `core.safecrlf=true`, and executable filters outside the CLI
+  launch policy.
 - Commit: unmerged or intent-to-add entries, gitlinks, a HEAD outside
   `refs/heads/`, symbolic or symlinked branch refs, identities containing `<`,
   `>`, newline or NUL, a NUL in the message, and an unchanged tree without
@@ -688,7 +703,7 @@ and archive apply line-ending expansion before encoding output. Symlink
 targets stay byte-preserving.
 
 Supported attributes are `text`, `-text`, `text=auto`, `eol=lf`,
-`eol=crlf` and `working-tree-encoding`. Repository-local `core.autocrlf`,
+`eol=crlf`, `working-tree-encoding` and `ident`. Repository-local `core.autocrlf`,
 `core.eol` and `core.safecrlf` are supported. Automatic classification
 preserves binary content and respects pre-existing CRLF blobs in the index.
 `core.safecrlf=true` rejects an irreversible line-ending conversion during
@@ -704,6 +719,22 @@ Some C Git builds lack names for the explicit BOM aliases. Malformed UTF,
 incorrect BOMs, and other encodings are refused. The built-in encoding
 codec runs in Rust. Configured filter drivers use the existing trusted
 launcher and its required-driver policy.
+
+A set `ident` (not `ident=<value>`) applies to text and binary content.
+Check-in replaces each `$Id:<value>$` whose value stays on one line with
+`$Id$`; an unterminated or multi-line candidate is kept. Checkout replaces
+`$Id$` and each single-line `$Id:<value>$` with `$Id: <blob> $`, naming the
+canonical blob with 40 hexadecimal digits for SHA-1 or 64 for SHA-256. The
+keyword step runs after decoding and before line-ending normalization on
+check-in, and after line-ending expansion and before encoding on checkout.
+A file whose blob holds a foreign expansion therefore reads as modified after
+checkout, as in C Git. Sparse checkout still refuses paths with any active
+built-in conversion, including `ident`. rgit status re-cleans content, so a
+worktree file whose expanded keyword changed length but collapses to the
+indexed blob is clean; C Git reports it modified from the size change alone.
+`checkout -- <paths>` from the index rewrites the file but keeps the entry's
+previous stat data, so C Git may report an expanded file as modified until a
+command such as `reset --hard` rewrites the index.
 
 With a configured filter, check-in sends working-tree bytes to the clean
 driver before decoding to UTF-8 and normalizing line endings. Checkout,
@@ -1681,7 +1712,8 @@ compare working files with the index. `checkout`, `switch`, `reset --hard`,
 `restore`, `merge`, `rebase`, `apply`, `am` and `archive` materialize smudged
 bytes. Existing command, layout and built-in conversion limits apply.
 Reftable reset supports a standalone worktree. Archive uses the exported tree's
-attributes and requests smudging synchronously. Git LFS can use
+attributes, or worktree attributes with `--worktree-attributes`, and requests
+smudging synchronously before `export-subst` expansion. Git LFS can use
 `git-lfs filter-process` or the installed `git-lfs clean -- %f` and
 `git-lfs smudge -- %f` commands. Local filter support leaves connected
 transport execution restrictions in effect.

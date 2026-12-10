@@ -613,12 +613,6 @@ impl Repository {
             if let Some(warning) = warning {
                 outcome.warnings.push((path.clone(), warning));
             }
-            if let Some(reason) = conversion_refusal(&attributes, &canonical) {
-                return Err(refuse(AddRefusal::Conversion {
-                    path: path.clone(),
-                    reason,
-                }));
-            }
             let id = super::hash_object(state.hash, ObjectKind::Blob, &canonical)?;
             let filtered = filter_input.map(|input| {
                 filter_bytes = filter_bytes.saturating_add(canonical.len());
@@ -942,25 +936,6 @@ fn check_spelling(
         }
     }
     Ok(())
-}
-
-/// Refuse external filters and keyword expansion before staging.
-fn conversion_refusal(
-    attributes: &BTreeMap<Vec<u8>, Attribute>,
-    data: &[u8],
-) -> Option<&'static str> {
-    let attr = |key: &[u8]| attributes.get(key).unwrap_or(&Attribute::Unspecified);
-    let enabled = |attr: &Attribute| matches!(attr, Attribute::Set | Attribute::Value(_));
-    if enabled(attr(b"ident")) && contains(data, b"$Id") {
-        return Some("ident keyword collapsing");
-    }
-    None
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 struct Expander<'a> {
