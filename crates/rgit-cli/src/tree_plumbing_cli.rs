@@ -14,6 +14,7 @@ use rgit_core::{ObjectId, Repository};
 use crate::{Command, Result, investigation, os_bytes, write_entry_path};
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum TreePlumbingCommand {
     /// Merge two commit trees without touching the index or worktree.
     MergeTree(Box<MergeTreeArgs>),

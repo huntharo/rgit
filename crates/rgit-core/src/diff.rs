@@ -136,6 +136,37 @@ impl Repository {
         paths: &[Vec<u8>],
         request: &DiffRequest<'_>,
     ) -> Result<DiffReport, Error> {
+        self.diff_report_inner(source, paths, request, false)
+    }
+
+    pub(crate) fn interactive_patch_report(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+    ) -> Result<DiffReport, Error> {
+        self.diff_report_inner(
+            source,
+            paths,
+            &DiffRequest {
+                style: HistoryDiff::Patch,
+                renames: None,
+                similarity: SimilarityOptions::default(),
+                content: ContentDiff::default(),
+                filter: &DiffFilter::default(),
+                raw: true,
+                check: false,
+            },
+            true,
+        )
+    }
+
+    fn diff_report_inner(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        request: &DiffRequest<'_>,
+        interactive: bool,
+    ) -> Result<DiffReport, Error> {
         use DiffSource::{HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees};
         let mut options = *request;
         if options.content.algorithm.is_none() {
@@ -310,6 +341,14 @@ impl Repository {
                         .map(|entry| diff_blob(&mut objects, entry))
                         .transpose()?
                 };
+                if interactive
+                    && is_binary(
+                        old.as_ref().map_or(b"".as_slice(), |version| &version.data),
+                        new.as_ref().map_or(b"".as_slice(), |version| &version.data),
+                    )
+                {
+                    continue;
+                }
                 let display = change.rename.as_ref().map_or_else(
                     || change.path.clone(),
                     |rename| rename_stat_path(&rename.from, path),
@@ -342,7 +381,7 @@ impl Repository {
                     path: change.path.clone(),
                     from: change.rename.as_ref().map(|rename| rename.from.clone()),
                     old: old_entry.map(|entry| endpoint(entry, false)),
-                    new: new_entry.map(|entry| endpoint(entry, worktree)),
+                    new: new_entry.map(|entry| endpoint(entry, worktree && !interactive)),
                     status: change.code,
                     similarity: change
                         .rename
@@ -920,7 +959,7 @@ fn collapse_ident(data: &[u8]) -> Vec<u8> {
     output
 }
 
-fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+pub(crate) fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let bytes: Vec<_> = prefix.iter().chain(path).copied().collect();
     if bytes
         .iter()

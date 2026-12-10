@@ -15,6 +15,7 @@ use rgit_core::{
 use crate::{Result, history_cli, os_bytes, write_entry_path};
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum WorktreeRoot {
     /// Manage linked worktrees.
     Worktree(Box<WorktreeArgs>),

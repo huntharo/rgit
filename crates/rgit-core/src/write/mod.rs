@@ -76,6 +76,7 @@ pub use lock::{
 };
 pub use merge::{HistoryAction, HistoryKind, HistoryOutcome, MergePolicy, RebaseOptions};
 pub use merge_tree::{MergeTree, MergeTreeMessage};
+pub use rebase::interactive::Runner as RebaseRunner;
 pub use refs::{
     RefExpectation, RefLog, RefLoggedNotPublishedError, RefPublishedUnreachableError,
     RefPublishedUnsyncedError, RefUpdate, ReflogAppendError,

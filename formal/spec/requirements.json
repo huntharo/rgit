@@ -55,6 +55,48 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::filters_compose_with_crlf_and_utf16_and_replay_private_images"
     },
+    "REQ-WRITE-506": {
+      "statement": "Interactive rebase dispatches an exec only with an executable literal command and repository trust, after retiring that step in the durable cursor.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Interactive.exec_requires_trust_and_records_successor"
+    },
+    "REQ-WRITE-507": {
+      "statement": "Interactive patch selection stages canonical text and restores its physical encoding while ordinary apply still accepts Git binary patches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::interactive_text_patches_compose_with_conversion_and_binary_apply"
+    },
+    "REQ-WRITE-503": {
+      "statement": "Interactive patch publication requires the captured destination preimage.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Interactive.patch_selection_requires_captured_preimage"
+    },
+    "REQ-OBJ-447": {
+      "statement": "An external signature requires a successful process and coherent machine-readable signature and trust evidence.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Interactive.status_and_exit_must_agree"
+    },
+    "REQ-WRITE-504": {
+      "statement": "An interrupted exec dispatch does not replay the command when the operator continues.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::interactive_rebase_exec_is_not_retried_after_interruption"
+    },
+    "REQ-WRITE-505": {
+      "statement": "Patch recovery publishes the journaled selected bytes and preserves unselected worktree edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::interactive_patch_recovers_the_selected_index_image"
+    },
+    "REQ-APFS-447": {
+      "statement": "Interactive patch selection sees live and final-unmap APFS writes, and rebase refuses the resulting dirty worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::native_apfs_interactive_patch_and_rebase_gates"
+    },
     "REQ-WRITE-496": {
       "statement": "A required filter failure prevents preparation of a publication image.",
       "tier": "lean_spec",

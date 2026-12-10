@@ -379,6 +379,16 @@ impl Repository {
         )
     }
 
+    /// Read the commit message for an amend editor.
+    pub fn commit_message(&self, revision: &crate::BStr) -> Result<Vec<u8>, Error> {
+        let id = self.commit_id(revision)?;
+        let (_, raw) = self
+            .inner
+            .object_database()?
+            .peel(id.oid(), ObjectKind::Commit.kernel())?;
+        Ok(crate::log_show::split_message(&raw.data)?.1.to_vec())
+    }
+
     /// Generate the title of a fixup or squash commit before the commit writes.
     pub fn commit_marker_message(
         &self,
@@ -457,7 +467,7 @@ impl Repository {
         )
     }
 
-    fn commit_signer(&self, signing: Signing<'_>) -> Result<Option<Signer>, Error> {
+    fn commit_signer<'a>(&self, signing: Signing<'a>) -> Result<Option<Signer<'a>>, Error> {
         let enabled = matches!(signing, Signing::Config)
             && self.config_bool("commit.gpgSign")?.unwrap_or(false);
         Signer::new(&self.inner, signing, enabled)
@@ -469,7 +479,7 @@ impl Repository {
         author: Option<&Signature>,
         committer: &Signature,
         mode: CommitMode,
-        signer: Option<&Signer>,
+        signer: Option<&Signer<'_>>,
         hook_options: Option<CommitHooks<'_>>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let CommitMode {
@@ -491,7 +501,16 @@ impl Repository {
         // the commit and before the first object write.
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
-        self.refuse_in_progress(&anchors.git)?;
+        let edit_guard =
+            if amend && !all && super::merge::rebase_edit_paused(&anchors.git, self.object_hash())?
+            {
+                Some(super::branch::lock_worktrees(&anchors.common)?)
+            } else {
+                None
+            };
+        let allow_rebase_edit = edit_guard.is_some()
+            && super::merge::rebase_edit_paused(&anchors.git, self.object_hash())?;
+        self.refuse_in_progress(&anchors.git, allow_rebase_edit)?;
         self.refuse_unsupported_commit_encoding()?;
 
         let hash = self.object_hash();
@@ -533,6 +552,11 @@ impl Repository {
         let previous = parent
             .map(|id| self.parent_commit(&anchors, id))
             .transpose()?;
+        if allow_rebase_edit && reference != b"HEAD" {
+            return Err(Error::UnsupportedHistory(
+                "rebase edit requires detached HEAD",
+            ));
+        }
         let parent_tree = previous
             .as_ref()
             .map(|data| object_link(data, b"tree ", hash))
@@ -820,13 +844,16 @@ impl Repository {
         Ok(object.data)
     }
 
-    fn refuse_in_progress(&self, git: &Anchor) -> Result<(), Error> {
-        if super::merge::integration_in_progress(git, self.object_hash())? {
+    fn refuse_in_progress(&self, git: &Anchor, allow_rebase_edit: bool) -> Result<(), Error> {
+        if !allow_rebase_edit && super::merge::integration_in_progress(git, self.object_hash())? {
             return Err(Error::UnsupportedCapability(
                 "in-progress history integration",
             ));
         }
         for (name, what) in IN_PROGRESS {
+            if *name == "rebase-merge" && allow_rebase_edit {
+                continue;
+            }
             if git.lstat(name.as_bytes())?.is_some() {
                 return Err(Error::UnsupportedCapability(what));
             }

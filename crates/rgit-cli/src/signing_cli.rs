@@ -7,10 +7,83 @@ use std::{
 use clap::{Args, Subcommand};
 use rgit_core::{
     ObjectKind, Repository,
-    signing::{Signing, Verified, Verifier},
+    signing::{Signing, Verified, Verifier, gpg},
 };
 
-use crate::{Command, Result, os_bytes};
+use crate::{
+    Command, Result,
+    external_git::{self, GpgLauncher, setting},
+    os_bytes,
+};
+
+pub(crate) fn configured<'a>(
+    requested: Signing<'a>,
+    runner: &'a GpgLauncher<'_>,
+    section: &[u8],
+    annotated: bool,
+) -> Result<Signing<'a>> {
+    let get = |section, key| setting(runner.settings, section, None, key);
+    let enabled =
+        |name| -> Result<bool> { get(section, name).map_or(Ok(false), |s| Ok(s.entry.boolean()?)) };
+    let key = match requested {
+        Signing::Off => return Ok(Signing::Off),
+        Signing::Config
+            if !(enabled(b"gpgsign")?
+                || section == b"tag" && annotated && enabled(b"forcesignannotated")?) =>
+        {
+            return Ok(Signing::Off);
+        }
+        Signing::Key(key) => Some(key),
+        Signing::On | Signing::Config => {
+            get(b"user", b"signingkey").and_then(|setting| setting.entry.value.as_deref())
+        }
+        Signing::Ssh(_) | Signing::External { .. } => return Ok(requested),
+    };
+    let format = get(b"gpg", b"format").map_or(b"openpgp".as_slice(), |s| {
+        s.entry.value.as_deref().unwrap_or_default()
+    });
+    let format = match format.to_ascii_lowercase().as_slice() {
+        b"ssh" => return Ok(Signing::Ssh(key)),
+        b"openpgp" => gpg::Format::OpenPgp,
+        b"x509" => gpg::Format::X509,
+        _ => return Err("unsupported gpg.format".into()),
+    };
+    runner.program(format)?;
+    if key.is_some_and(|key| key.is_empty() || key.iter().any(u8::is_ascii_control)) {
+        return Err("invalid signing key id".into());
+    }
+    Ok(Signing::External {
+        format,
+        key,
+        runner,
+    })
+}
+
+pub(crate) fn verifier<'a>(
+    repo: &'a Repository,
+    runner: &'a GpgLauncher<'_>,
+    default_trust: gpg::Trust,
+) -> Result<Verifier<'a>> {
+    let trust = match setting(runner.settings, b"gpg", None, b"mintrustlevel")
+        .map(|s| {
+            s.entry
+                .value
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        })
+        .as_deref()
+    {
+        None => default_trust,
+        Some(b"undefined") => gpg::Trust::Undefined,
+        Some(b"never") => gpg::Trust::Never,
+        Some(b"marginal") => gpg::Trust::Marginal,
+        Some(b"fully") => gpg::Trust::Fully,
+        Some(b"ultimate") => gpg::Trust::Ultimate,
+        Some(_) => return Err("unsupported gpg.minTrustLevel".into()),
+    };
+    Ok(Verifier::new(repo).with_gpg(runner, trust))
+}
 
 #[derive(Args)]
 pub(crate) struct CommitSigning {
@@ -41,9 +114,9 @@ impl CommitSigning {
 
 #[derive(Subcommand)]
 pub(crate) enum SigningCommand {
-    /// Verify SSH signatures on commits.
+    /// Verify signatures on commits.
     VerifyCommit(Box<VerifyArgs>),
-    /// Verify SSH signatures on annotated tags.
+    /// Verify signatures on annotated tags.
     VerifyTag(Box<VerifyArgs>),
 }
 
@@ -59,29 +132,53 @@ pub(crate) struct VerifyArgs {
     objects: Vec<OsString>,
 }
 
-pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+pub(crate) fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let (kind, args) = match command {
         Command::Signing(SigningCommand::VerifyCommit(args)) => (ObjectKind::Commit, args),
         Command::Signing(SigningCommand::VerifyTag(args)) => (ObjectKind::Tag, args),
         _ => return Ok(None),
     };
     let repo = Repository::discover_history(directory)?;
-    let mut verifier = Verifier::new(&repo);
+    let settings = external_git::settings(directory, Some(&repo), overrides)?;
+    let runner = GpgLauncher {
+        repo: &repo,
+        settings: &settings,
+    };
+    let mut verifier = verifier(&repo, &runner, gpg::Trust::Undefined)?;
     let mut diagnostics = io::stderr().lock();
     let mut status = 0;
     for name in &args.objects {
         let result = verifier.read(os_bytes(name)?, kind);
-        let result = match result {
+        let (result, gpg_raw) = match result {
             Ok(object) => {
                 if args.verbose {
                     out.write_all(&verifier.payload(kind, &object.data)?)?;
                 }
-                verifier.verify(kind, &object.data)
+                let result = verifier.verify(kind, &object.data);
+                let mut raw = verifier.raw_gpg_records().peekable();
+                let has_records = args.raw && raw.peek().is_some();
+                if has_records {
+                    for record in raw {
+                        diagnostics.write_all(b"[GNUPG:] ")?;
+                        diagnostics.write_all(record)?;
+                        diagnostics.write_all(b"\n")?;
+                    }
+                }
+                (result, has_records)
             }
-            Err(error) => Err(error),
+            Err(error) => (Err(error), false),
         };
-        // SSH diagnostics are already human-readable in raw mode.
-        if !report(&mut diagnostics, result, true, args.raw)? {
+        let valid = if gpg_raw {
+            matches!(result, Ok(Some(_)))
+        } else {
+            report(&mut diagnostics, result, true, args.raw)?
+        };
+        if !valid {
             status = 1;
         }
     }
@@ -96,6 +193,21 @@ fn report(
     raw: bool,
 ) -> Result<bool> {
     match result {
+        Ok(Some(Verified {
+            format: Some(format),
+            principal,
+            fingerprint,
+            ..
+        })) => {
+            writeln!(
+                out,
+                "Good {} signature for {} with key {}",
+                format.name(),
+                principal.escape_default(),
+                fingerprint
+            )?;
+            Ok(true)
+        }
         Ok(Some(verified)) => {
             writeln!(
                 out,
@@ -107,7 +219,7 @@ fn report(
         Ok(None) if !required => Ok(true),
         Ok(None) => {
             if !raw {
-                writeln!(out, "No SSH signature")?;
+                writeln!(out, "No signature")?;
             }
             Ok(false)
         }

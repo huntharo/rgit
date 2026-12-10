@@ -14,6 +14,7 @@ use rgit_core::{
 use crate::{Command, Result};
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum PackPlumbing {
     CountObjects(Box<CountObjects>),
     VerifyPack(Box<VerifyPack>),

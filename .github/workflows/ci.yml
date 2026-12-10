@@ -100,6 +100,9 @@ jobs:
       - run: rustup toolchain install ${{ matrix.rust }} --profile minimal --component clippy
       - run: git --version
       - run: cargo +${{ matrix.rust }} test --workspace --locked --no-fail-fast -- --nocapture
+        env:
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/rgit-empty-global-config
       - name: Check Windows FFI lint rules
         if: runner.os == 'Windows'
         run: cargo +${{ matrix.rust }} clippy -p rgit-fs-win --all-targets --locked -- -D warnings

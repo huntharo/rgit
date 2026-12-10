@@ -1,12 +1,6 @@
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    ffi::OsString,
-    io::{self, IsTerminal, Write},
-    path::Path,
-};
+use std::{cell::RefCell, collections::HashMap, ffi::OsString, io::Write, path::Path};
 
-use clap::{Args, ValueEnum};
+use clap::Args;
 use rgit_core::{
     ObjectId, ObjectKind, Repository,
     log_show::{
@@ -18,7 +12,12 @@ use rgit_core::{
 };
 
 use crate::{
-    Result, log_graph::Graph, pretty_date::Date, signing_cli, write_entry_path, write_quoted_path,
+    Result,
+    log_graph::Graph,
+    pretty_date::Date,
+    signing_cli,
+    terminal::{self, Color, ColorArgs},
+    write_entry_path, write_quoted_path,
 };
 
 #[derive(Args)]
@@ -34,19 +33,12 @@ pub(crate) struct PrettyArgs {
     pub(crate) abbrev: Option<usize>,
     #[arg(long)]
     no_abbrev_commit: bool,
-    #[arg(long, num_args = 0..=1, default_missing_value = "always", require_equals = true, default_value = "auto")]
-    color: Color,
+    #[command(flatten)]
+    color: ColorArgs,
     #[arg(long, visible_alias = "use-mailmap", overrides_with = "no_mailmap")]
     mailmap: bool,
     #[arg(long, visible_alias = "no-use-mailmap", overrides_with = "mailmap")]
     no_mailmap: bool,
-}
-
-#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
-enum Color {
-    Never,
-    Auto,
-    Always,
 }
 
 #[derive(Clone, Copy)]
@@ -68,6 +60,7 @@ pub(crate) struct Format<'a> {
     abbreviate_header: bool,
     abbreviation: Option<usize>,
     color: Color,
+    patch_color: bool,
     terminal: bool,
     repo: &'a Repository,
     mailmap: Mailmap,
@@ -145,8 +138,12 @@ impl PrettyArgs {
             date_selected: self.date.is_some(),
             abbreviate_header: self.oneline && !self.no_abbrev_commit,
             abbreviation: self.abbrev,
-            color: self.color,
-            terminal: io::stdout().is_terminal(),
+            color: self.color.mode(b"ui", directory, Some(repo), overrides)?,
+            patch_color: self
+                .color
+                .mode(b"diff", directory, Some(repo), overrides)?
+                .enabled(),
+            terminal: terminal::is_terminal(),
             repo,
             short_ids: RefCell::new(HashMap::new()),
             abbreviation_view: RefCell::new(None),
@@ -690,7 +687,7 @@ fn append_diff(
         write_entry_path(out, &change.path, false, false)?;
     }
     match stats {
-        StatFormat::Full => diff(out, changes),
+        StatFormat::Full => diff_colored(out, changes, format.patch_color),
         StatFormat::Short => shortstat(out, &changes.stats),
         StatFormat::Numstat => {
             for row in &changes.stats {
@@ -836,7 +833,15 @@ fn decorate(out: &mut impl Write, entry: &HistoryEntry, wrapped: bool) -> Result
 }
 
 pub fn diff(out: &mut impl Write, changes: &CommitDiff) -> Result<()> {
-    out.write_all(&changes.patch)?;
+    diff_colored(out, changes, false)
+}
+
+pub(crate) fn diff_colored(out: &mut impl Write, changes: &CommitDiff, color: bool) -> Result<()> {
+    if color {
+        terminal::patch(out, &changes.patch)?;
+    } else {
+        out.write_all(&changes.patch)?;
+    }
     if changes.stats.is_empty() {
         return Ok(());
     }

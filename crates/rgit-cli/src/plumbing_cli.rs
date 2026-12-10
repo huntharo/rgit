@@ -18,6 +18,7 @@ use crate::{
 };
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum ObjectCommand {
     /// Read object metadata and contents.
     CatFile(Box<CatFile>),
