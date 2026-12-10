@@ -58,7 +58,13 @@ impl Repository {
     }
 
     /// Return the administrative directory that owns a Git-relative path.
+    ///
+    /// Mirrors Git's shared-directory table: a trailing `.lock` is ignored,
+    /// shared directories match on a `/` boundary and shared files match
+    /// exactly. Everything else, including `modules`, `reftable` and
+    /// `gc.log`, belongs to the current worktree.
     pub fn git_path_root(&self, path: &[u8]) -> &Path {
+        let path = path.strip_suffix(b".lock").unwrap_or(path);
         let within = |directory: &[u8]| {
             path == directory
                 || path
@@ -69,6 +75,7 @@ impl Repository {
             b"refs/bisect".as_slice(),
             b"refs/worktree",
             b"refs/rewritten",
+            b"logs/HEAD",
             b"logs/refs/bisect",
             b"logs/refs/worktree",
             b"logs/refs/rewritten",
@@ -76,28 +83,21 @@ impl Repository {
         ];
         let shared = [
             b"branches".as_slice(),
+            b"common",
             b"hooks",
             b"info",
-            b"logs/refs",
+            b"logs",
+            b"lost-found",
             b"objects",
             b"refs",
             b"remotes",
             b"rr-cache",
+            b"svn",
             b"worktrees",
-            b"modules",
-            b"reftable",
         ];
         if !private.into_iter().any(within)
             && (shared.into_iter().any(within)
-                || matches!(
-                    path,
-                    b"config"
-                        | b"packed-refs"
-                        | b"shallow"
-                        | b"gc.pid"
-                        | b"gc.log"
-                        | b"maintenance.lock"
-                ))
+                || matches!(path, b"config" | b"packed-refs" | b"shallow" | b"gc.pid"))
         {
             self.common_dir()
         } else {

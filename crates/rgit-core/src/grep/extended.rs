@@ -2,7 +2,7 @@
 
 use std::collections::BinaryHeap;
 
-use super::{Atom, Error, charge, parse_class, word_end, word_start};
+use super::{Atom, Error, charge, parse_class, platform_escape, word_end, word_start};
 
 const MAX_PATTERN: usize = 4096;
 const MAX_DEPTH: usize = 64;
@@ -85,7 +85,7 @@ impl Parser<'_> {
                 }
                 b'\\' => {
                     let (&escaped, rest) = self.input.split_first().ok_or_else(invalid)?;
-                    if escaped.is_ascii_digit() {
+                    if platform_escape(escaped) {
                         return Err(invalid());
                     }
                     self.input = rest;

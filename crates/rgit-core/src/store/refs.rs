@@ -186,6 +186,14 @@ impl Repository {
             .position(|&b| matches!(b, b'^' | b'~'))
             .unwrap_or(revision.len());
         let name = &revision[..end];
+        // `@{-N}` names a previous branch by its short name, which Git then
+        // resolves like any other shorthand. Resolution reports a bad alias.
+        let previous = if name.starts_with(b"@{-") {
+            self.checkout_alias(name).ok().flatten()
+        } else {
+            None
+        };
+        let name = previous.as_deref().unwrap_or(name);
         if name == b"HEAD"
             || name == b"@"
             || name.starts_with(b"refs/")
@@ -308,7 +316,15 @@ impl Repository {
 
         let refs = RefView::open(self)?;
         let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
-        collect(self.shared(), b"refs", &mut names, true, false)?;
+        // From a linked worktree, the shared refs directory also holds the
+        // main worktree's private refs, which this view cannot resolve.
+        collect(
+            self.shared(),
+            b"refs",
+            &mut names,
+            true,
+            self.common.is_some(),
+        )?;
         names.insert(b"HEAD".to_vec());
         let mut values = BTreeMap::new();
         for name in names {

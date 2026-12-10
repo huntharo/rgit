@@ -208,7 +208,20 @@ impl Repository {
         // Retaining the original exclusion roots also covers shared objects
         // whose prerequisite commit is not an immediate parent of a tip.
         for id in exclusions {
-            writeln!(output, "-{} prerequisite", ObjectId::from(id))?;
+            // Git comments each prerequisite with its commit subject.
+            let object = reader.read(id)?;
+            let message = object
+                .data
+                .windows(2)
+                .position(|pair| pair == b"\n\n")
+                .map_or(&[][..], |start| &object.data[start + 2..]);
+            write!(output, "-{}", ObjectId::from(id))?;
+            let subject = crate::shortlog::subject(message);
+            if !subject.is_empty() {
+                output.push(b' ');
+                output.extend_from_slice(&subject);
+            }
+            output.push(b'\n');
         }
         for (name, oid) in head_order
             .into_iter()
