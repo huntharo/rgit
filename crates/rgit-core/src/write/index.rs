@@ -1619,6 +1619,54 @@ impl MetadataSnapshot {
         Ok(())
     }
 
+    pub(crate) fn is_scanned(&self, directory: &[u8]) -> bool {
+        self.scanned.contains(directory)
+    }
+
+    /// `read_directory` through a held handle for `directory`. Returns
+    /// whether the directory was newly read.
+    pub(crate) fn read_directory_held(
+        &mut self,
+        handle: &Anchor,
+        directory: &[u8],
+    ) -> Result<bool, Error> {
+        if !self.scanned.insert(directory.to_vec()) {
+            return Ok(false);
+        }
+        for name in [&b".gitignore"[..], b".gitattributes"] {
+            if let Some(bytes) = read_metadata_leaf(handle, name)? {
+                self.insert(join(directory, name), bytes);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `read_directory` from a held handle and its listing: a name absent from
+    /// the listing (compared ASCII case-insensitively, as a case-insensitive
+    /// volume would resolve it) costs no lookup.
+    pub(crate) fn read_listed_directory(
+        &mut self,
+        handle: &Anchor,
+        directory: &[u8],
+        listing: &[(Vec<u8>, Kind)],
+    ) -> Result<bool, Error> {
+        if !self.scanned.insert(directory.to_vec()) {
+            return Ok(false);
+        }
+        for name in [&b".gitignore"[..], b".gitattributes"] {
+            if !listing
+                .iter()
+                .any(|(entry, _)| entry.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            if let Some(bytes) = read_metadata_leaf(handle, name)? {
+                self.insert(join(directory, name), bytes);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn insert(&mut self, relative: Vec<u8>, bytes: Vec<u8>) {
         let name = relative.rsplit(|&byte| byte == b'/').next();
         match name {
@@ -1795,6 +1843,7 @@ impl Repository {
             None => Ok(IndexState {
                 fsmonitor: None,
                 resolve_undo: Default::default(),
+                extensions: Default::default(),
                 entries: Vec::new(),
                 hash: self.object_hash(),
                 version: 2,

@@ -6,6 +6,15 @@ use crate::fsx::{Anchor, Kind};
 use crate::inspection::{entries, validate_path};
 use crate::{Error, IndexEntry, ObjectId, Rename, Repository};
 
+mod cache_tree;
+mod stat_cache;
+mod trust;
+mod untracked_cache;
+
+pub(crate) use stat_cache::DirCache;
+use stat_cache::Verification;
+use trust::Trust;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub enum UntrackedMode {
     None,
@@ -83,7 +92,8 @@ pub struct TrackedStatus {
 }
 
 impl Repository {
-    /// Compare anchored worktree content without trusting stat-cache matches.
+    /// Compare anchored worktree content. Stat data and filesystem monitor
+    /// replies are trusted only with the `rgit.trustStatCache` opt-in.
     pub fn status(&self, untracked: UntrackedMode) -> Result<Vec<StatusEntry>, Error> {
         let report = self.status_report(StatusOptions {
             untracked,
@@ -134,22 +144,38 @@ impl Repository {
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
         let state = self.read_index_anchored(&git)?;
+        let verification = Verification::read(self)?;
+        let hash = self.object_hash();
         let entries = entries(&state);
         let (head_name, head_id) = self.inner.head_reference()?;
         let id = head_id.map(ObjectId::from);
-        let head = id
-            .map(|id| self.tree_entries_at(&common, id))
-            .transpose()?
-            .unwrap_or_default();
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let head = match id {
+            Some(id) => {
+                // Without a usable `TREE` extension, hashing the index's
+                // trees is far cheaper than reading all of HEAD's.
+                let cache_tree = match state
+                    .extensions
+                    .cache_tree
+                    .as_deref()
+                    .and_then(|data| cache_tree::CacheTree::parse(data, hash))
+                {
+                    Some(cache_tree) => cache_tree,
+                    None => cache_tree::CacheTree::from_index(&entries, hash)?,
+                };
+                cache_tree::head_view(&mut objects, id, hash, &entries, Some(&cache_tree))?
+            }
+            None => cache_tree::HeadView::empty(),
+        };
         let branch = options
             .branch
             .then(|| self.status_branch(head_name, id))
             .transpose()?;
-        let old = stage_zero(&head);
-        let index = stage_zero(&entries);
         let mut probe = None;
         let mut ignore_modes = BTreeMap::new();
-        for entry in head.iter().chain(&entries) {
+        // Gitlinks inside directories the cache-tree shares with HEAD are
+        // also index rows, so HEAD's remaining rows and the index cover all.
+        for entry in head.entries.iter().chain(&entries) {
             if entry.mode == GITLINK && entry.stage == 0 && !ignore_modes.contains_key(&entry.path)
             {
                 let probe = match &mut probe {
@@ -165,26 +191,63 @@ impl Repository {
             }
         }
         let hidden = |path: &[u8]| ignore_modes.get(path) == Some(&IgnoreSubmodules::All);
-        let mut staged = staged_changes(&head, &entries)
+        let mut staged = staged_against(&head, &entries)
             .into_iter()
             .filter(|(path, _)| !hidden(path))
             .map(diff_entry)
             .collect::<Vec<_>>();
-        let walk = walk_worktree(&wt)?;
-        let mut worktree = WorktreeRead::new(
-            self,
-            &wt,
-            &common,
-            &entries,
-            walk.iter()
-                .filter(|item| item.kind == Kind::Dir && !item.nested)
-                .map(|item| item.path.as_slice()),
-        )?;
-        worktree.set_monitor(crate::fsmonitor::refresh(
-            self,
-            &git,
-            state.fsmonitor.as_ref(),
-        ));
+        let mut worktree = WorktreeRead::new_lazy(self, &wt, &common, &entries)?;
+        let monitor = crate::fsmonitor::precise(self, &git, state.fsmonitor.as_ref());
+        // Reported paths always recheck metadata while reading content.
+        worktree.set_monitor(monitor.clone().unwrap_or_default());
+        let trust = match verification {
+            Verification::StatCache => Some(Trust::new(
+                self,
+                &state,
+                monitor.as_ref(),
+                worktree.ignorecase,
+            )?),
+            Verification::Content => None,
+        };
+        // Classify untracked paths before opening any tracked file, so the
+        // listing reflects the worktree as it stood when status began.
+        let (untracked, ignored) = if matches!(options.untracked, UntrackedMode::None) {
+            // Nothing below the root is listed when untracked files are hidden.
+            (BTreeSet::new(), BTreeSet::new())
+        } else {
+            let cached = match &trust {
+                Some(trust)
+                    if matches!(options.untracked, UntrackedMode::Normal) && !options.ignored =>
+                {
+                    trust.untracked_from_cache(
+                        self,
+                        &wt,
+                        &common,
+                        &state,
+                        &entries,
+                        &mut worktree,
+                    )?
+                }
+                _ => None,
+            };
+            match cached {
+                Some(untracked) => (untracked, BTreeSet::new()),
+                None => {
+                    let walk = walk_worktree_with(&wt, |directory, handle, listing| {
+                        worktree.read_listed(handle, directory, listing)
+                    })?;
+                    untracked_paths(
+                        &entries,
+                        options.untracked,
+                        options.ignored,
+                        &walk,
+                        worktree.ignorecase,
+                        |path, directory| worktree.is_ignored(path, directory),
+                    )?
+                }
+            }
+        };
+        let mut dirs = DirCache::new(&wt);
         let mut conflicts = BTreeMap::new();
         let mut working_modes = BTreeMap::new();
         let mut added_versions = BTreeMap::new();
@@ -192,9 +255,9 @@ impl Repository {
         let mut submodules = BTreeMap::new();
         let absent = StatusVersion {
             mode: 0,
-            id: ObjectId::null(self.object_hash()),
+            id: ObjectId::null(hash),
         };
-        for entry in &entries {
+        for (position, entry) in entries.iter().enumerate() {
             if entry.stage != 0 {
                 let slots = conflicts.entry(entry.path.as_slice()).or_insert([None; 3]);
                 slots[(entry.stage - 1) as usize] = Some(entry);
@@ -216,11 +279,11 @@ impl Repository {
                         continue;
                     }
                     GitlinkObservation::Unpopulated => continue,
-                    GitlinkObservation::Populated(state) => {
+                    GitlinkObservation::Populated(observed) => {
                         let flags = SubmoduleFlags {
-                            commit_changed: state.head != entry.id,
-                            modified: state.modified,
-                            untracked: state.untracked,
+                            commit_changed: observed.head != entry.id,
+                            modified: observed.modified,
+                            untracked: observed.untracked,
                         };
                         if flags != SubmoduleFlags::default() {
                             working_modes.insert(entry.path.as_slice(), GITLINK);
@@ -231,6 +294,13 @@ impl Repository {
                     }
                     GitlinkObservation::Replaced => {}
                 }
+            }
+            // Gitlinks are never trusted from stat data.
+            if entry.mode != GITLINK
+                && let Some(trust) = &trust
+                && trust.unchanged(position, entry, &state.entries[position].stat, &mut dirs)
+            {
+                continue;
             }
             if let Some((code, version)) = worktree.change(entry)? {
                 working_modes.insert(
@@ -246,9 +316,20 @@ impl Repository {
                 unstaged.push(diff_entry((entry.path.clone(), code)));
             }
         }
+        drop(dirs);
         let mut pairs = BTreeMap::new();
         if let Some(threshold) = options.rename_threshold {
-            let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+            let old: BTreeMap<&[u8], &IndexEntry> = staged
+                .iter()
+                .filter_map(|change| head.get(&change.path, &entries))
+                .map(|entry| (entry.path.as_slice(), entry))
+                .collect();
+            let index: BTreeMap<&[u8], &IndexEntry> = staged
+                .iter()
+                .chain(&unstaged)
+                .filter_map(|change| stage_zero_entry(&entries, &change.path))
+                .map(|entry| (entry.path.as_slice(), entry))
+                .collect();
             let renames = detect_renames(&staged, &old, &index, threshold, |entry| {
                 Ok(diff_blob(&mut objects, entry)?.data)
             })?;
@@ -300,15 +381,17 @@ impl Repository {
                 .as_ref()
                 .map_or(path.as_slice(), |rename| &rename.from);
             let index_path = if y == b'R' { source } else { path.as_slice() };
-            let index_mode = index.get(index_path).map_or(0, |entry| entry.mode);
+            let index_entry = stage_zero_entry(&entries, index_path);
+            let index_mode = index_entry.map_or(0, |entry| entry.mode);
             tracked.insert(
                 path.clone(),
                 TrackedStatus {
-                    head: old.get(source).map_or(absent, |entry| (*entry).into()),
-                    index: index
-                        .get(index_path)
+                    head: head
+                        .get(source, &entries)
+                        .map_or(absent, |entry| entry.into()),
+                    index: index_entry
                         .filter(|entry| !entry.intent_to_add)
-                        .map_or(absent, |entry| (*entry).into()),
+                        .map_or(absent, |entry| entry.into()),
                     worktree_mode: working_modes
                         .get(path.as_slice())
                         .copied()
@@ -376,14 +459,6 @@ impl Repository {
                 );
             }
         }
-        let (untracked, ignored) = untracked_paths(
-            &entries,
-            options.untracked,
-            options.ignored,
-            &walk,
-            worktree.ignorecase,
-            |path, directory| worktree.is_ignored(path, directory),
-        )?;
         Ok(StatusReport {
             branch,
             tracked: tracked.into_values().collect(),
@@ -438,6 +513,57 @@ impl Repository {
         }
         Ok(())
     }
+}
+
+/// The stage-zero row for `path` in sorted index rows.
+fn stage_zero_entry<'a>(entries: &'a [IndexEntry], path: &[u8]) -> Option<&'a IndexEntry> {
+    let position = entries.partition_point(|entry| entry.path.as_slice() < path);
+    entries
+        .get(position)
+        .filter(|entry| entry.path == path && entry.stage == 0)
+}
+
+/// `staged_changes` as a merge of sorted HEAD rows with the index rows
+/// outside ranges the cache-tree proved identical to HEAD.
+fn staged_against(head: &cache_tree::HeadView, index: &[IndexEntry]) -> Vec<(Vec<u8>, u8)> {
+    let rows = head.outside_shared(index);
+    let old = &head.entries;
+    let (mut a, mut b) = (0, 0);
+    let mut changes = Vec::new();
+    while a < rows.len() || b < old.len() {
+        let path = match (rows.get(a), old.get(b)) {
+            (Some(row), Some(head)) => row.path.as_slice().min(head.path.as_slice()),
+            (Some(row), None) => row.path.as_slice(),
+            (None, Some(head)) => head.path.as_slice(),
+            (None, None) => break,
+        };
+        let mut staged = None;
+        let mut conflicted = false;
+        while let Some(row) = rows.get(a).filter(|row| row.path == path) {
+            if row.stage != 0 {
+                conflicted = true;
+            } else if !row.intent_to_add {
+                staged = Some(*row);
+            }
+            a += 1;
+        }
+        let before = old.get(b).filter(|head| head.path == path);
+        if before.is_some() {
+            b += 1;
+        }
+        if conflicted {
+            continue;
+        }
+        let code = match (before, staged) {
+            (None, Some(_)) => b'A',
+            (Some(_), None) => b'D',
+            (Some(old), Some(new)) if old.mode & 0o170000 != new.mode & 0o170000 => b'T',
+            (Some(old), Some(new)) if old.id != new.id || old.mode != new.mode => b'M',
+            _ => continue,
+        };
+        changes.push((path.to_vec(), code));
+    }
+    changes
 }
 
 fn stage_zero(entries: &[IndexEntry]) -> BTreeMap<&[u8], &IndexEntry> {
@@ -500,18 +626,76 @@ pub(crate) struct WalkEntry {
     pub(crate) nested: bool,
 }
 
+/// Refuse pathological trees explicitly rather than exhaust memory. Large
+/// checkouts (over a million files plus their directories) stay well below.
+const MAX_WALK_ENTRIES: usize = 32 * 1024 * 1024;
+
 /// Record anchored directory observations once. Ignored directories are
 /// included so their metadata is checked, but nested repositories are opaque.
 pub(crate) fn walk_worktree(anchor: &Anchor) -> Result<Vec<WalkEntry>, Error> {
+    walk_worktree_with(anchor, |_, _, _| Ok(()))
+}
+
+/// `walk_worktree`, showing `visit` each listed non-nested directory with
+/// its held handle and listing before its children are recorded.
+pub(crate) fn walk_worktree_with(
+    anchor: &Anchor,
+    mut visit: impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
+) -> Result<Vec<WalkEntry>, Error> {
     let mut entries = Vec::new();
-    let mut pending = vec![None];
-    while let Some(parent) = pending.pop() {
-        let directory = parent.map_or(&[][..], |index: usize| {
-            let item: &WalkEntry = &entries[index];
-            item.path.as_slice()
-        });
-        for (name, kind) in anchor.read_dir(directory)? {
-            if entries.len() >= 1_000_000 {
+    walk_into(
+        anchor,
+        anchor.clone(),
+        b"",
+        &mut entries,
+        &mut visit,
+        &|_, _| false,
+    )?;
+    Ok(entries)
+}
+
+/// List `directory` through `handle` and, depth first, each directory below
+/// it, appending rows (the first level has no parent). Each child directory
+/// is opened without following links from its held parent (Unix) or from
+/// the root, and is opaque when its listing holds `.git`. `skip` drops a
+/// first-level child and everything below it.
+pub(crate) fn walk_into(
+    root: &Anchor,
+    handle: Anchor,
+    directory: &[u8],
+    entries: &mut Vec<WalkEntry>,
+    visit: &mut impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
+    skip: &impl Fn(&[u8], Kind) -> bool,
+) -> Result<(), Error> {
+    let mut pending: Vec<(Option<usize>, Anchor)> = vec![(None, handle)];
+    while let Some((index, base)) = pending.pop() {
+        let (path, held) = match index {
+            None => (directory.to_vec(), base),
+            Some(index) => {
+                let path = entries[index].path.clone();
+                #[cfg(unix)]
+                let held = {
+                    let leaf = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+                    base.sub(leaf)?
+                };
+                #[cfg(not(unix))]
+                let held = base.sub(&path)?;
+                (path, held)
+            }
+        };
+        let listing = held.read_dir_types(b"")?;
+        if let Some(index) = index
+            && nested(&held, &listing)?
+        {
+            entries[index].nested = true;
+            continue;
+        }
+        visit(&path, &held, &listing)?;
+        // Windows resolves each directory from the root rather than holding
+        // ancestor handles across the walk.
+        let base = if cfg!(unix) { &held } else { root };
+        for (name, kind) in listing {
+            if entries.len() >= MAX_WALK_ENTRIES {
                 return Err(Error::UnsupportedCapability(
                     "worktree inspection entry limit",
                 ));
@@ -520,23 +704,37 @@ pub(crate) fn walk_worktree(anchor: &Anchor) -> Result<Vec<WalkEntry>, Error> {
                 continue;
             }
             // The parent path is owned by the walk and stays byte-exact.
-            let directory = parent.map_or(&[][..], |index| entries[index].path.as_slice());
-            let path = join(directory, &name);
-            validate_path(&path)?;
-            let nested = kind == Kind::Dir && anchor.lstat(&join(&path, b".git"))?.is_some();
-            if kind == Kind::Dir && !nested {
+            let child = join(&path, &name);
+            validate_path(&child)?;
+            if index.is_none() && skip(&child, kind) {
+                continue;
+            }
+            if kind == Kind::Dir {
                 crate::write::failpoint("inspect.before-untracked-descend")?;
-                pending.push(Some(entries.len()));
+                pending.push((Some(entries.len()), base.clone()));
             }
             entries.push(WalkEntry {
-                path,
-                parent,
+                path: child,
+                parent: index,
                 kind,
-                nested,
+                nested: false,
             });
         }
     }
-    Ok(entries)
+    Ok(())
+}
+
+/// A directory is a nested repository when it holds `.git` (of any type).
+/// A case variant is resolved by lookup, as a case-insensitive volume would.
+fn nested(handle: &Anchor, listing: &[(Vec<u8>, Kind)]) -> Result<bool, Error> {
+    let mut variant = false;
+    for (name, _) in listing {
+        if name == b".git" {
+            return Ok(true);
+        }
+        variant |= name.eq_ignore_ascii_case(b".git");
+    }
+    Ok(variant && handle.lstat(b".git")?.is_some())
 }
 
 type OtherPaths = (BTreeSet<Vec<u8>>, BTreeSet<Vec<u8>>);
@@ -547,6 +745,47 @@ pub(crate) fn untracked_paths(
     include_ignored: bool,
     walk: &[WalkEntry],
     ignorecase: bool,
+    is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+) -> Result<OtherPaths, Error> {
+    if matches!(mode, UntrackedMode::None) {
+        return Ok((BTreeSet::new(), BTreeSet::new()));
+    }
+    let indexed: BTreeSet<_> = entries
+        .iter()
+        .map(|entry| untracked_key(&entry.path, ignorecase))
+        .collect();
+    classify_untracked(
+        mode,
+        include_ignored,
+        walk,
+        ignorecase,
+        false,
+        |key| indexed.contains(key),
+        |prefix| {
+            indexed
+                .range::<[u8], _>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some_and(|candidate| candidate.starts_with(prefix))
+        },
+        is_ignored,
+    )
+}
+
+/// Classify walk rows below a directory that is ignored when
+/// `root_ignored`. `is_tracked` receives a folded path; `has_tracked_below`
+/// a folded directory path with a trailing slash.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_untracked(
+    mode: UntrackedMode,
+    include_ignored: bool,
+    walk: &[WalkEntry],
+    ignorecase: bool,
+    root_ignored: bool,
+    is_tracked: impl Fn(&[u8]) -> bool,
+    has_tracked_below: impl Fn(&[u8]) -> bool,
     mut is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
 ) -> Result<OtherPaths, Error> {
     let mut ignored_paths = BTreeSet::new();
@@ -554,18 +793,15 @@ pub(crate) fn untracked_paths(
     if matches!(mode, UntrackedMode::None) {
         return Ok((untracked, ignored_paths));
     }
-    let indexed: BTreeSet<_> = entries
-        .iter()
-        .map(|entry| untracked_key(&entry.path, ignorecase))
-        .collect();
     let mut states = Vec::with_capacity(walk.len());
     for (index, item) in walk.iter().enumerate() {
-        let (parent_ignored, mut collapsed, mut ignored_dir) =
-            item.parent.map_or((false, None, None), |i| states[i]);
+        let (parent_ignored, mut collapsed, mut ignored_dir) = item
+            .parent
+            .map_or((root_ignored, None, None), |i| states[i]);
         let is_dir = item.kind == Kind::Dir;
         let ignored = parent_ignored || is_ignored(&item.path, is_dir)?;
         let key = untracked_key(&item.path, ignorecase);
-        let tracked = indexed.contains(key.as_ref());
+        let tracked = is_tracked(key.as_ref());
         if is_dir
             && matches!(mode, UntrackedMode::Normal)
             && ((!ignored && collapsed.is_none())
@@ -573,14 +809,7 @@ pub(crate) fn untracked_paths(
         {
             let mut prefix = key.into_owned();
             prefix.push(b'/');
-            if !indexed
-                .range::<[u8], _>((
-                    std::ops::Bound::Included(prefix.as_slice()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .next()
-                .is_some_and(|candidate| candidate.starts_with(&prefix))
-            {
+            if !has_tracked_below(&prefix) {
                 if ignored {
                     ignored_dir = Some(index);
                 } else {

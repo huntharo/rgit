@@ -68,7 +68,9 @@ def measure(argv, env):
         raise RuntimeError(f"{Path(argv[0]).name} exited {child.returncode}: {stderr.strip()}")
     scale = 1 if platform.system() == "Darwin" else 1024
     tls_init = re.search(r"^rgit-transport tls_inits=(\d+)$", stderr, re.MULTILINE)
-    return {"seconds": elapsed, "peak_rss_mib": usage.ru_maxrss * scale / (1024 ** 2),
+    return {"seconds": elapsed, "cpu_seconds": usage.ru_utime + usage.ru_stime,
+            "user_seconds": usage.ru_utime, "system_seconds": usage.ru_stime,
+            "peak_rss_mib": usage.ru_maxrss * scale / (1024 ** 2),
             "tls_inits": int(tls_init[1]) if tls_init else None}
 
 
@@ -379,6 +381,7 @@ def benchmark(args, root):
                                    f"{m['range_requests']:g} ranges  {m['tls_handshakes']:g} TLS  "
                                    f"{inits} TLS inits")
                     print(f"{operation:15} {label:4} {phase:5} {m['seconds']:.4f} s  "
+                          f"{m['cpu_seconds']:.4f} cpu-s  "
                           f"{m['peak_rss_mib']:.1f} MiB{details}", flush=True)
     finally:
         stop(https)
@@ -388,6 +391,66 @@ def benchmark(args, root):
             "git": git([args.git, "--version"], env).decode().strip(),
             "bundle_bytes": bundle.stat().st_size, "bundle_padded": padded,
             "latency_ms": args.latency_ms, "stream_mbps": args.stream_mbps, "rows": rows}
+
+
+STATUS_VARIANTS = {
+    "status": ["status", "--porcelain=v1"],
+    "status-uno": ["status", "--porcelain=v1", "--untracked-files=no"],
+    "status-v2-branch": ["status", "--porcelain=v2", "--branch"],
+}
+STATUS_CONFIG = ("core.fsmonitor", "core.untrackedcache", "core.trustctime", "core.checkstat",
+                 "index.version", "index.skiphash", "feature.manyfiles", "rgit.truststatcache")
+
+
+def existing_repo_status(args):
+    """Measure status in place on an existing checkout without cloning it.
+
+    Both tools run with optional locks disabled, so neither refreshes or
+    rewrites the index during measurement. Prime the index stat data with one
+    ordinary `git status` beforehand so C Git does not rehash racy entries.
+    """
+    repo = args.existing_repo
+    env = isolated_env(repo)
+    env.pop("GIT_SSL_CAINFO", None)
+    env.pop("RGIT_HTTP_CA_DER", None)
+    env.pop("RGIT_TRANSPORT_TELEMETRY", None)
+    # No personal excludes file: rgit does not read one, and C Git's
+    # untracked cache is only reusable when none was consulted.
+    env["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="rgit-bench-xdg-")
+    revision = git([args.git, "-C", repo, "rev-parse", "HEAD"], env).decode().strip()
+    config = {}
+    for key in STATUS_CONFIG:
+        result = subprocess.run([args.git, "-C", str(repo), "config", "--local", "--get", key],
+                                env=env, capture_output=True, check=False)
+        config[key] = result.stdout.decode("utf-8", "replace").strip() or None
+    index = repo / ".git" / "index"
+    tracked = len(git([args.git, "-C", repo, "ls-files", "-z"], env).split(b"\0")) - 1
+    rows = []
+    for variant in args.status_variants:
+        outputs = {}
+        for label, binary in (("rgit", args.rgit), ("git", args.git)):
+            argv = [binary, "-C", str(repo), *STATUS_VARIANTS[variant]]
+            outputs[label] = subprocess.run(argv, env=env, capture_output=True,
+                                            check=True).stdout
+            # The primer above is the warm-up; every sample is a fresh process.
+            trials = [measure(argv, env) for _ in range(args.samples)]
+            m = medians(trials)
+            rows.append({"operation": variant, "implementation": label, "phase": "warm",
+                         "median": m, "samples": trials})
+            print(f"{variant:17} {label:4} {m['seconds']:.4f} s  {m['cpu_seconds']:.4f} cpu-s "
+                  f"(user {m['user_seconds']:.4f}, sys {m['system_seconds']:.4f})  "
+                  f"{m['peak_rss_mib']:.1f} MiB", flush=True)
+        if args.require_same_output and outputs["rgit"] != outputs["git"]:
+            raise RuntimeError(f"{variant}: rgit and C Git output differ")
+        by = {row["implementation"]: row["median"] for row in rows if row["operation"] == variant}
+        if by["git"]["cpu_seconds"]:
+            reduction = 100 * (1 - by["rgit"]["cpu_seconds"] / by["git"]["cpu_seconds"])
+            print(f"{variant:17} CPU reduction vs C Git: {reduction:.1f}%  "
+                  f"wall speedup: {by['git']['seconds'] / by['rgit']['seconds']:.1f}x", flush=True)
+    return {"repository": str(repo), "revision": revision, "platform": platform.platform(),
+            "tracked_files": tracked, "index_bytes": index.stat().st_size if index.exists() else None,
+            "config": config, "rgit": args.rgit,
+            "git": git([args.git, "--version"], env).decode().strip(), "rows": rows}
 
 
 def main():
@@ -403,12 +466,29 @@ def main():
     parser.add_argument("--latency-ms", type=float, default=0)
     parser.add_argument("--stream-mbps", type=float, default=0)
     parser.add_argument("--json", type=Path, help="write raw samples and metadata")
+    parser.add_argument("--existing-repo", type=Path,
+                        help="measure status in place on this checkout instead of cloning --repo")
+    parser.add_argument("--status-only", action="store_true",
+                        help="with --existing-repo, the only supported mode: status variants")
+    parser.add_argument("--status-variants", nargs="+", choices=tuple(STATUS_VARIANTS),
+                        default=("status", "status-uno"))
+    parser.add_argument("--require-same-output", action="store_true",
+                        help="fail when rgit and C Git print different status bytes")
     args = parser.parse_args()
     if not hasattr(os, "wait4"):
         parser.error("per-child peak RSS requires Unix wait4")
     if args.samples < 1 or not 0 <= args.min_bundle_mib <= 64 or min(args.latency_ms, args.stream_mbps) < 0:
         parser.error("invalid sample count or transport parameters")
     args.samples = 1 if args.quick else args.samples
+    if args.existing_repo or args.status_only:
+        if not args.existing_repo:
+            parser.error("--status-only requires --existing-repo")
+        args.existing_repo = args.existing_repo.resolve()
+        data = existing_repo_status(args)
+        if args.json:
+            args.json.parent.mkdir(parents=True, exist_ok=True)
+            args.json.write_text(json.dumps(data, indent=2) + "\n")
+        return
     args.repo = args.repo.resolve()
     with tempfile.TemporaryDirectory(prefix="rgit-bench-") as scratch:
         data = benchmark(args, Path(scratch))
