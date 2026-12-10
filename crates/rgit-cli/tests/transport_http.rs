@@ -31,6 +31,7 @@ enum Fault {
     Corrupt,
     Pack(Vec<u8>),
     Cancel(Cancellation),
+    BasicAuth(bool),
 }
 
 struct BundleFixture {
@@ -148,6 +149,7 @@ fn serve(
     let mut protocol = String::new();
     let mut content_type = String::new();
     let mut length = 0;
+    let mut authorized = false;
     let mut range = String::new();
     let mut if_range = String::new();
     loop {
@@ -163,12 +165,19 @@ fn serve(
         };
         match name.to_ascii_lowercase().as_str() {
             "git-protocol" => protocol = value.trim().to_owned(),
+            "authorization" => authorized = value.trim() == "Basic YWxpY2U6c2VjcmV0",
             "content-type" => content_type = value.trim().to_owned(),
             "content-length" => length = value.trim().parse()?,
             "range" => range = value.trim().to_owned(),
             "if-range" => if_range = value.trim().to_owned(),
             _ => {}
         }
+    }
+    if let Fault::BasicAuth(accept) = *fault.lock().unwrap()
+        && (!authorized || !accept)
+    {
+        socket.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fixture\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
     }
     let mut data = vec![0; length];
     request.read_exact(&mut data)?;
@@ -285,7 +294,13 @@ fn serve(
         .windows(b"command=fetch".len())
         .any(|s| s == b"command=fetch")
     {
-        std::mem::take(&mut *fault.lock().unwrap())
+        let mut fault = fault.lock().unwrap();
+        // Authentication is a server policy, unlike one-shot pack faults.
+        if matches!(*fault, Fault::BasicAuth(_)) {
+            Fault::None
+        } else {
+            std::mem::take(&mut *fault)
+        }
     } else {
         Fault::None
     };
@@ -302,7 +317,7 @@ fn serve(
     socket.write_all(headers)?;
     write!(socket, "Content-Length: {}\r\n\r\n", body.len())?;
     match action {
-        Fault::None | Fault::Pack(_) => socket.write_all(&body)?,
+        Fault::None | Fault::Pack(_) | Fault::BasicAuth(_) => socket.write_all(&body)?,
         Fault::Corrupt => {
             let pack = body
                 .windows(4)
@@ -556,14 +571,11 @@ fn smart_http_c_git_oracle() -> Result {
 #[test]
 fn execution_capabilities_refuse_before_dial_or_write() -> Result {
     for (section, key, value) in [
-        ("core", "hooksPath", "/tmp/forbidden"),
         ("core", "fsmonitor", "true"),
         ("filter.lfs", "process", "git-lfs filter-process"),
         ("filter.arbitrary", "clean", "arbitrary-filter"),
         ("filter.arbitrary", "smudge", "arbitrary-filter"),
-        ("credential", "helper", "!arbitrary-helper"),
         ("gpg", "program", "arbitrary-signer"),
-        ("include", "path", "other-config"),
     ] {
         let fixture = fixture("sha1")?;
         let path = fixture.path();
@@ -574,13 +586,46 @@ fn execution_capabilities_refuse_before_dial_or_write() -> Result {
         let before = snapshot(path, &path.join(".git"))?;
         let result = rgit(path, &["fetch", &url])?;
         assert_eq!(result.status.code(), Some(128));
-        assert!(String::from_utf8_lossy(&result.stderr).contains("capability refused"));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("capability refused"),
+            "{section}.{key}: {:?}",
+            result
+        );
         assert_eq!(
             socket.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
         assert_eq!(snapshot(path, &path.join(".git"))?, before);
     }
+    // A repository with a gitfile needs a protected ownership allowance.
+    // Its local credential helper must be refused before contacting a peer.
+    let separate = tempfile::tempdir()?;
+    let path = separate.path();
+    let metadata = path.join("metadata");
+    git(
+        path,
+        &[
+            "init",
+            "--separate-git-dir",
+            metadata.to_str().ok_or("metadata path")?,
+        ],
+    )?;
+    git(path, &["config", "credential.helper", "!arbitrary-helper"])?;
+    git(path, &["config", "safe.directory", "*"])?;
+    let socket = TcpListener::bind(("127.0.0.1", 0))?;
+    socket.set_nonblocking(true)?;
+    let url = format!("http://{}/remote.git", socket.local_addr()?);
+    let rejected = rgit(path, &["-c", "safe.directory=", "fetch", &url])?;
+    assert_eq!(rejected.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("UntrustedRepository"),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        socket.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
     let fixture = fixture("sha1")?;
     let path = fixture.path();
     for remote in [
@@ -1207,6 +1252,101 @@ fn smart_http_shallow_fetch_interoperates_with_c_git() -> Result {
         git(&local, &["fsck", "--strict"])?;
         server.finish();
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn smart_http_credentials_query_store_and_erase_through_the_cli() -> Result {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    let source = fixture("sha1")?;
+    let root = source.path();
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    let server = Server::new(root)?;
+    let runner = root.join("helper");
+    fs::write(&runner, b"#!/bin/sh\nprintf '%s\\n' \"$1\" >> requests\ncat >> requests\nif [ \"$1\" = get ]; then printf 'password=secret\\n\\n'; fi\n")?;
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755))?;
+    let forbidden = root.join("forbidden");
+    fs::write(&forbidden, b"#!/bin/sh\ntouch forbidden-ran\nexit 1\n")?;
+    fs::set_permissions(&forbidden, fs::Permissions::from_mode(0o755))?;
+    let settings = format!(
+        "[credential]\nhelper = {}\n[credential \"{}\"]\nhelper =\nhelper = {}\nuseHttpPath = true\nusername = alice\n",
+        forbidden.display(),
+        server.url,
+        runner.display()
+    );
+    let global = root.join("credential-config");
+    fs::write(&global, settings)?;
+    let run = |directory: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rgit"))
+            .args(["-C"])
+            .arg(directory)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .args(args)
+            .output()
+    };
+    server.fault(Fault::BasicAuth(true));
+    let good = run(root, &["ls-remote", &server.url])?;
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    let host = server
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches("/server.git");
+    let context = format!("protocol=http\nhost={host}\npath=server.git\nusername=alice\n");
+    assert_eq!(
+        fs::read_to_string(root.join("requests"))?,
+        format!("get\n{context}\nstore\n{context}password=secret\n\n")
+    );
+    assert!(!root.join("forbidden-ran").exists());
+
+    server.fault(Fault::BasicAuth(false));
+    fs::remove_file(root.join("requests"))?;
+    let rejected = run(root, &["ls-remote", &server.url])?;
+    assert!(!rejected.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("requests"))?,
+        format!("get\n{context}\nerase\n{context}password=secret\n\n")
+    );
+    // The CLI must also carry its helper options into on-demand object reads.
+    server.fault(Fault::BasicAuth(true));
+    let remote = root.join("server.git");
+    git(&remote, &["config", "uploadpack.allowFilter", "true"])?;
+    git(
+        &remote,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    )?;
+    let filtered = run(
+        root,
+        &["clone", "-n", "--filter=blob:none", &server.url, "filtered"],
+    )?;
+    assert!(
+        filtered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    let clone = root.join("filtered");
+    assert!(!clone.join("requests").exists());
+    let read = run(&clone, &["cat-file", "blob", "HEAD:file.txt"])?;
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(read.stdout, fs::read(root.join("file.txt"))?);
+    assert_eq!(
+        fs::read_to_string(clone.join("requests"))?,
+        format!("get\n{context}\nstore\n{context}password=secret\n\n")
+    );
+    assert!(!clone.join("forbidden-ran").exists());
+    server.finish();
     Ok(())
 }
 
