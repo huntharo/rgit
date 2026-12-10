@@ -265,7 +265,11 @@ impl Repository {
         let mut pathspecs = Vec::with_capacity(paths.len());
         let mut lenient = Vec::with_capacity(paths.len());
         if let Some(filter) = &filter {
-            for item in filter.items().iter().filter(|item| !item.magic.exclude) {
+            for item in filter
+                .items()
+                .iter()
+                .filter(|item| !item.magic.exclude && !item.is_unmatchable())
+            {
                 if item.is_plain() && !item.has_wildcards() {
                     pathspecs.push(normalize_pathspec(BStr::new(&item.canonical()))?);
                     lenient.push(false);

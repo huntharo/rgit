@@ -137,6 +137,9 @@ pub struct Pathspec {
     pub pattern: Vec<u8>,
     /// Leading pattern bytes contributed by the current directory.
     pub prefix_len: usize,
+    /// A literal name this platform cannot store (for example `a:b` on
+    /// Windows): harmless, but it can never match a worktree path.
+    unmatchable: bool,
 }
 
 /// Bytes that end short-form magic without being magic.
@@ -285,6 +288,7 @@ impl Pathspec {
             attrs,
             pattern,
             prefix_len,
+            unmatchable: false,
         })
     }
 
@@ -394,8 +398,17 @@ impl Pathspec {
         None
     }
 
+    /// Whether this item names nothing this platform can store; it then
+    /// selects no path and gives `add` nothing to look up on disk.
+    pub fn is_unmatchable(&self) -> bool {
+        self.unmatchable
+    }
+
     /// Match one file path, ignoring attribute requirements.
     fn match_path(&self, path: &[u8]) -> Option<MatchKind> {
+        if self.unmatchable {
+            return None;
+        }
         if let Some(kind) = self.literal_matches(path) {
             return Some(kind);
         }
@@ -447,6 +460,9 @@ impl Pathspec {
     /// Whether this item selects the whole directory `dir` (no trailing
     /// slash), as untracked-directory collapsing needs.
     fn match_directory(&self, dir: &[u8]) -> bool {
+        if self.unmatchable {
+            return false;
+        }
         let pattern = &self.pattern;
         if pattern.is_empty() {
             return true;
@@ -968,9 +984,11 @@ fn compile_items(specs: &[Vec<u8>]) -> Result<Vec<Pathspec>, Error> {
                 attrs: Vec::new(),
                 pattern,
                 prefix_len: 0,
+                unmatchable: false,
             }
         };
-        validate_item(&item)?;
+        let mut item = item;
+        item.unmatchable = !validate_item(&item)?;
         items.push(item);
     }
     Ok(items)
@@ -978,10 +996,11 @@ fn compile_items(specs: &[Vec<u8>]) -> Result<Vec<Pathspec>, Error> {
 
 /// Reject paths that could never name a tracked entry safely: `.git`
 /// aliases, `.`/`..` components and empty components in the literal part.
-fn validate_item(item: &Pathspec) -> Result<(), Error> {
+/// Returns whether the item can match at all on this platform.
+fn validate_item(item: &Pathspec) -> Result<bool, Error> {
     let pattern = item.pattern.strip_suffix(b"/").unwrap_or(&item.pattern);
     if pattern.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let literal = if item.has_wildcards() {
         let first = pattern[item.prefix_len.min(pattern.len())..]
@@ -990,23 +1009,38 @@ fn validate_item(item: &Pathspec) -> Result<(), Error> {
             .map_or(pattern.len(), |at| at + item.prefix_len);
         match pattern[..first].iter().rposition(|&b| b == b'/') {
             Some(slash) => &pattern[..slash],
-            None => return Ok(()),
+            None => return Ok(true),
         }
     } else {
         pattern
     };
     if literal.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     if item.is_plain() {
         // Literal paths keep the platform filename policy they always had.
-        crate::inspection::validate_path(literal)
-    } else {
-        // A magic item only has to be safe: `.git` aliases, `.`/`..` and
-        // empty components refuse, while a name this platform cannot store
-        // (`:(literal)a*` on Windows) simply matches nothing.
-        crate::inspection::validate_git_path(literal)
+        crate::inspection::validate_path(literal)?;
+        return Ok(true);
     }
+    // A magic item only has to be safe: `.git` aliases, `.`/`..` and empty
+    // components refuse. A name this platform cannot store (`:` and `\` on
+    // Windows, as in `GIT_LITERAL_PATHSPECS=1 ':(glob)*.c'`) is harmless and
+    // simply matches nothing, as in C Git.
+    if crate::inspection::validate_git_path(literal).is_ok() {
+        return Ok(true);
+    }
+    let portable: Vec<u8> = literal
+        .iter()
+        .map(|&byte| {
+            if matches!(byte, b':' | b'\\') {
+                b'_'
+            } else {
+                byte
+            }
+        })
+        .collect();
+    crate::inspection::validate_git_path(&portable)?;
+    Ok(false)
 }
 
 #[cfg(test)]
