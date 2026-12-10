@@ -41,7 +41,8 @@ impl Rng {
 }
 
 /// Names that form prefix, sibling, case and file/directory overlaps, plus
-/// bytes the portable rules reject but native Unix paths accept.
+/// bytes the portable rules reject but native Unix paths accept. Only the
+/// names native to this platform are generated (see `native_names`).
 const NAMES: &[&[u8]] = &[
     b"a",
     b"a-b",
@@ -58,14 +59,26 @@ const NAMES: &[&[u8]] = &[
     b"\xc3\xa9t\xc3\xa9",
 ];
 
+/// The `NAMES` this platform accepts as path components. Windows refuses
+/// backslash and colon, so generated indexes there stay mostly valid; the
+/// byte mutations still exercise refusal on every platform.
+fn native_names() -> Vec<&'static [u8]> {
+    NAMES
+        .iter()
+        .copied()
+        .filter(|name| crate::inspection::native_component_ok(name))
+        .collect()
+}
+
 fn path(rng: &mut Rng) -> Vec<u8> {
+    let names = native_names();
     let depth = 1 + rng.below(4);
     let mut path = Vec::new();
     for level in 0..depth {
         if level != 0 {
             path.push(b'/');
         }
-        path.extend_from_slice(NAMES[rng.below(NAMES.len())]);
+        path.extend_from_slice(names[rng.below(names.len())]);
     }
     // Mostly distinct leaf names; the rest form file/directory conflicts.
     if !rng.chance(12) {
