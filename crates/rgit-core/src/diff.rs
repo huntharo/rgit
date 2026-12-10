@@ -839,21 +839,34 @@ impl<'a> WorktreeRead<'a> {
         refresh: bool,
     ) -> Result<Option<(Version, Stat)>, Error> {
         let path = &entry.path;
-        crate::inspection::validate_path(path)?;
-        let (directory, leaf) = if let Some(end) = path.iter().rposition(|&byte| byte == b'/') {
-            let directory = match self.anchor.sub(&path[..end]) {
-                Ok(directory) => directory,
-                Err(error) => {
-                    // Disambiguate a missing/replaced directory from an
-                    // unsafe symlink or special entry only on the slow path.
-                    if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
-                        return Ok(None);
+        #[cfg(not(windows))]
+        let (directory, leaf) = {
+            crate::inspection::validate_path(path)?;
+            if let Some(end) = path.iter().rposition(|&byte| byte == b'/') {
+                let directory = match self.anchor.sub(&path[..end]) {
+                    Ok(directory) => directory,
+                    Err(error) => {
+                        // Disambiguate a missing/replaced directory from an
+                        // unsafe symlink or special entry only on the slow path.
+                        if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
+                            return Ok(None);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
-            (directory, &path[end + 1..])
-        } else {
+                };
+                (directory, &path[end + 1..])
+            } else {
+                (self.anchor.clone(), path.as_slice())
+            }
+        };
+        #[cfg(windows)]
+        let (directory, leaf) = {
+            // NTFS may deny ancestor renames while a descendant directory
+            // handle is open. Resolve each operation from the worktree root
+            // so a read does not hold that handle between lookups.
+            if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
+                return Ok(None);
+            }
             (self.anchor.clone(), path.as_slice())
         };
         let Some(meta) = directory.lstat(leaf)? else {
