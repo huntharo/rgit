@@ -401,15 +401,36 @@ Status, diff and listing never refresh or write an index, store a Git blob, or
 acquire an index lock. Tests snapshot repository and worktree bytes around inspection;
 those snapshots do not detect same-byte rewrites or metadata-only touches.
 
-Status deliberately compares tracked file content even when stat metadata and
-fsmonitor flags claim a file is unchanged. Explicit assume-unchanged and
-skip-worktree flags remain user opt-outs. Native APFS tests use closed file
-descriptors and writable shared mappings: one inspection occurs with the
-mapping live, another in a fresh process after final unmap. This establishes
-the initial read-only detection behavior; it does not establish a future
-write-enabled command's transaction or durability contract, crash recovery or
-multi-mapper interleavings. Content scanning
-costs more I/O than trusting the stat cache; no performance parity is claimed.
+By default, status deliberately compares tracked file content even when stat
+metadata and fsmonitor flags claim a file is unchanged. Explicit
+assume-unchanged and skip-worktree flags remain user opt-outs. Native APFS
+tests use closed file descriptors and writable shared mappings: one
+inspection occurs with the mapping live, another in a fresh process after
+final unmap. This establishes the initial read-only detection behavior; it
+does not establish a future write-enabled command's transaction or
+durability contract, crash recovery or multi-mapper interleavings. Content
+scanning costs more I/O than trusting the stat cache.
+
+The repository-local setting `rgit.trustStatCache=true` opts in to C Git's
+trade-off ([ADR-0008](decisions/0008-opt-in-status-stat-trust.md)).
+Status then trusts recorded stat data that matches and is not racily clean.
+`core.trustctime` and `core.checkStat=minimal` apply. With a precise
+filesystem monitor reply and a decodable `FSMN` bitmap, status also trusts
+monitor-valid rows that the monitor did not report. In normal mode without
+`--ignored`, it reuses the `UNTR` untracked cache when its identity,
+exclude sources and directory list still match. It rescans directories
+that are reported or whose stat data changed. A changed `.gitignore` falls
+back to the full walk. Under this setting, a shared-mapping write that
+preserves size, times and inode is not seen, as in C Git. Status never
+refreshes the index or its extensions; C Git keeps them current. rgit reads
+no global excludes file, so it does not reuse a cache that consulted one.
+Stat comparisons include nanoseconds, so rgit can read a file that a
+seconds-only C Git build trusts.
+
+Status compares HEAD with the index through the `TREE` extension. It skips
+any directory whose cache-tree node equals HEAD's tree. Without a usable
+extension, it hashes the index's trees in memory and reads HEAD only where
+they differ.
 
 Builtin text/EOL/ident conversions and clean filters participate in worktree
 comparisons. Custom attributes/excludes paths are refused. Status inspects
@@ -434,8 +455,11 @@ Before reading worktree content or attribute/ignore metadata, inspection rejects
 symlinked tracked parents, special tracked leaves and symlink/special metadata
 files. Status conservatively scans directory entries, including ignored
 directories, without following symlinks or descending into nested repositories.
-It refuses more than 1,000,000 entries or metadata files over 8 MiB. This may
-refuse a repository that Git accepts and makes `-uno` traverse directories too.
+It refuses more than 33,554,432 entries or metadata files over 8 MiB. This may
+refuse a repository that Git accepts. `-uno` lists no directories. With
+`--ignored`, a directory whose entries are all ignored is listed file by file;
+C Git collapses it to the directory. Porcelain v2 sorts unmerged rows with
+the other tracked rows by path; C Git lists them after the changed rows.
 Preflight is not a race-free filesystem sandbox: a concurrent writer can replace
 paths between checks and reads. Race-resistant file access remains a requirement
 before claiming safe inspection of actively hostile worktrees.
@@ -1756,7 +1780,11 @@ names. Pack maintenance, fsck, and push transfer the original object bytes.
 
 `status` and worktree `diff` use filesystem monitor paths to validate the
 metadata of reported dirty paths during refresh. Clean and unreported
-paths are still read through the anchored worktree scan. Built-in mode
+paths are still read through the anchored worktree scan, unless
+`rgit.trustStatCache` is set (see [Index, status and
+diffs](#index-status-and-diffs)). The builtin daemon closes its connection
+after replying. On macOS the client tolerates the resulting `EINVAL` when it
+re-arms its read deadline. Built-in mode
 queries an existing daemon using the local socket or Windows named pipe.
 Hook mode uses the audited CLI launcher after the repository ownership
 check. Unavailable monitors, malformed replies, and repositories outside

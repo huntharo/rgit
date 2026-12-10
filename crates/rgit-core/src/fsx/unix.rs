@@ -229,6 +229,10 @@ impl Dir {
         })
     }
 
+    pub(crate) fn meta(&self) -> Result<Meta, Error> {
+        Ok(meta_of(&rustix::fs::fstat(&self.fd).map_err(io)?))
+    }
+
     pub(crate) fn lstat(&self, rel: &[u8]) -> Result<Option<Meta>, Error> {
         let parent = match self.parent(rel) {
             Ok(parent) => parent,
@@ -288,6 +292,39 @@ impl Dir {
                 // Removed since the directory was read.
                 Err(Errno::NOENT) => continue,
                 Err(error) => return Err(io(error)),
+            };
+            entries.push((name.to_vec(), kind));
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn read_dir_types(&self, rel: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
+        let held;
+        let fd = if rel.is_empty() {
+            self.fd.as_fd()
+        } else {
+            held = self.sub(rel)?;
+            held.fd.as_fd()
+        };
+        let mut entries = Vec::new();
+        for entry in rustix::fs::Dir::read_from(fd).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            let kind = match entry.file_type() {
+                FileType::RegularFile => Kind::File { executable: false },
+                FileType::Directory => Kind::Dir,
+                FileType::Symlink => Kind::Symlink,
+                FileType::Unknown => {
+                    match rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) => meta_of(&stat).kind,
+                        Err(Errno::NOENT) => continue,
+                        Err(error) => return Err(io(error)),
+                    }
+                }
+                _ => Kind::Other,
             };
             entries.push((name.to_vec(), kind));
         }

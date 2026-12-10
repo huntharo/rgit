@@ -2475,6 +2475,55 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::cat_file_batch_modes_match_git"
+    },
+    "REQ-IDX-971": {
+      "statement": "With rgit.trustStatCache, status trusts matching non-racy stat data as C Git does, honoring core.trustctime and core.checkStat; by default it reads tracked content.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::stat_cache_trust_is_opt_in_and_follows_git"
+    },
+    "REQ-IDX-972": {
+      "statement": "Under stat-cache trust, an entry whose modification time is not older than the index is read, so a same-second edit is reported.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::racily_clean_entries_are_read_under_trust"
+    },
+    "REQ-IDX-973": {
+      "statement": "Status with untracked files hidden never descends into worktree directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::untracked_files_no_never_walks"
+    },
+    "REQ-IDX-974": {
+      "statement": "Status reuses C Git's untracked cache only while it is provably current, rescanning changed directories and falling back on exclude changes, and matches C Git as the cache goes stale.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::untracked_cache_follows_git_as_it_goes_stale"
+    },
+    "REQ-IDX-975": {
+      "statement": "Under stat-cache trust, status trusts monitor-valid rows that a precise monitor reply does not report and rereads reported paths, directories and full-scan replies, matching C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::precise_monitor_replies_are_trusted_like_git"
+    },
+    "REQ-IDX-976": {
+      "statement": "A builtin fsmonitor daemon reply followed by an immediate close is consumed rather than discarded.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::daemon_reply_followed_by_close_is_used",
+      "notes": "Regression for macOS EINVAL when re-arming the read deadline on a shut-down socket."
+    },
+    "REQ-IDX-977": {
+      "statement": "Without a TREE extension, status computes index tree IDs in memory and reports staged changes and conflicts exactly as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status_trust.rs::staged_changes_without_a_cache_tree_follow_git"
+    },
+    "REQ-IDX-978": {
+      "statement": "The linear validation of sorted index paths accepts and rejects exactly what the general validator does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/inspection.rs::sorted_fast_path_matches_general_validation"
     }
   }
 }
