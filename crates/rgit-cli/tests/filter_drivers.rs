@@ -16,9 +16,13 @@ const MOCK: &str = include_str!("filter_support/mock.py");
 
 fn cli(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rgit"));
+    command.arg("-C").arg(root);
+    fixture_env(&mut command, root);
     command
-        .arg("-C")
-        .arg(root)
+}
+
+fn fixture_env(command: &mut Command, root: &Path) {
+    command
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
         .env("GIT_CONFIG_COUNT", "0")
@@ -29,7 +33,6 @@ fn cli(root: &Path) -> Command {
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z");
-    command
 }
 
 fn checked(command: &mut Command) -> Result<Output> {
@@ -533,6 +536,7 @@ fn native_apfs_live_and_final_unmap_filter_gates() -> Result {
                     run(&root, &["commit", "-qam", "topic"])?;
                     run(&root, &["switch", "main"])?;
                     let mut command = Command::new(&python);
+                    fixture_env(&mut command, &root);
                     command.arg(&helper).arg(&root).arg(phase);
                     for args in [
                         &["diff", "--quiet"][..],
