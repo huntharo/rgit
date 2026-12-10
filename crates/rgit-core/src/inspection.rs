@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use rgit_kernel::oid::{HashKind, Oid};
-use rgit_kernel::{KernelError, index, tree};
+use rgit_kernel::{KernelError, index, resolve_undo, tree};
 use sha2::{Digest, Sha256};
 
 use crate::fsx::Anchor;
@@ -169,13 +169,124 @@ pub(crate) fn decode_index(
         Err(error) => return Err(error.into()),
     };
     validate_index_paths(entries.iter())?;
+    let resolve_undo = ResolveUndo::decode(extensions, hash, &entries)?;
     Ok(IndexState {
         entries,
         hash,
         version,
         modified,
         fsmonitor: crate::fsmonitor::index_token(extensions),
+        resolve_undo,
     })
+}
+
+/// Resolve-undo (`REUC`) records and the conflict stages present when the
+/// index was read. Writers that edit the index in place record every
+/// conflict stage they removed; writers that rebuild it from trees drop it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResolveUndo {
+    pub records: Vec<resolve_undo::Record>,
+    conflicts: Vec<resolve_undo::Record>,
+}
+
+impl ResolveUndo {
+    fn decode(extensions: &[u8], hash: HashKind, entries: &[StoredEntry]) -> Result<Self, Error> {
+        let mut records = Vec::new();
+        let mut rest = extensions;
+        while !rest.is_empty() {
+            let signature = read_array::<4>(&mut rest)?;
+            let size = u32::from_be_bytes(read_array(&mut rest)?) as usize;
+            let data = take(&mut rest, size)?;
+            if signature == resolve_undo::SIGNATURE {
+                for record in resolve_undo::decode(data, hash)? {
+                    validate_path(&record.path)?;
+                    resolve_undo::upsert(&mut records, record);
+                }
+            }
+        }
+        let mut conflicts: Vec<resolve_undo::Record> = Vec::new();
+        for entry in entries.iter().filter(|entry| matches!(entry.stage, 1..=3)) {
+            let slot = Some((entry.mode, entry.id.oid()));
+            match conflicts.last_mut() {
+                Some(record) if record.path == entry.path => {
+                    record.stages[usize::from(entry.stage - 1)] = slot;
+                }
+                _ => {
+                    let mut stages = [None; 3];
+                    stages[usize::from(entry.stage - 1)] = slot;
+                    conflicts.push(resolve_undo::Record {
+                        path: entry.path.clone(),
+                        stages,
+                    });
+                }
+            }
+        }
+        Ok(Self { records, conflicts })
+    }
+
+    /// Remove the record for `path` so its stages can be restored.
+    pub(crate) fn take(&mut self, path: &[u8]) -> Option<resolve_undo::Record> {
+        resolve_undo::take_record(&mut self.records, path)
+    }
+
+    /// The records to publish with `next`: every conflict stage read from
+    /// the old index and absent from `next` replaces that record slot.
+    pub(crate) fn after<'a>(
+        &self,
+        next: impl IntoIterator<Item = (&'a [u8], u8)>,
+    ) -> Vec<resolve_undo::Record> {
+        let mut records = self.records.clone();
+        if self.conflicts.is_empty() {
+            return records;
+        }
+        let present: BTreeSet<(&[u8], u8)> = next.into_iter().collect();
+        for conflict in &self.conflicts {
+            let mut removed = [None; 3];
+            for (stage, slot) in conflict.stages.iter().enumerate() {
+                if slot.is_some() && !present.contains(&(conflict.path.as_slice(), stage as u8 + 1))
+                {
+                    removed[stage] = *slot;
+                }
+            }
+            if removed.iter().all(Option::is_none) {
+                continue;
+            }
+            let mut record = resolve_undo::take_record(&mut records, &conflict.path).unwrap_or(
+                resolve_undo::Record {
+                    path: conflict.path.clone(),
+                    stages: [None; 3],
+                },
+            );
+            for (slot, value) in record.stages.iter_mut().zip(removed) {
+                if value.is_some() {
+                    *slot = value;
+                }
+            }
+            resolve_undo::upsert(&mut records, record);
+        }
+        records
+    }
+
+    /// The records to publish with kernel entries `next`.
+    pub(crate) fn after_entries(&self, next: &[index::Entry<'_>]) -> Vec<resolve_undo::Record> {
+        self.after(next.iter().map(|entry| (entry.path, entry.stage)))
+    }
+}
+
+/// Frame records as a complete `REUC` extension, or nothing when empty.
+pub(crate) fn resolve_undo_extension(
+    records: &[resolve_undo::Record],
+    hash: HashKind,
+) -> Result<Vec<u8>, Error> {
+    if records.is_empty() {
+        return Ok(Vec::new());
+    }
+    let payload = resolve_undo::encode(records, hash)?;
+    let size = u32::try_from(payload.len()).map_err(|_| KernelError::Overflow)?;
+    let mut bytes = resolve_undo::SIGNATURE.to_vec();
+    bytes.extend_from_slice(&size.to_be_bytes());
+    bytes.extend_from_slice(&payload);
+    Ok(bytes)
 }
 
 /// The local index snapshot retains entries and the optional monitor token.
@@ -185,6 +296,7 @@ pub(crate) struct IndexState {
     pub version: u8,
     pub modified: SystemTime,
     pub fsmonitor: Option<crate::fsmonitor::Token>,
+    pub resolve_undo: ResolveUndo,
 }
 
 pub(crate) struct StoredEntry {
@@ -424,14 +536,17 @@ pub(crate) fn encode_native_index(
     version: u8,
     hash: HashKind,
 ) -> Result<Vec<u8>, Error> {
-    encode_native_index_with_sparse(entries, version, hash, false)
+    encode_native_index_with_sparse(entries, version, hash, false, &[])
 }
 
+/// Encode entries followed by `extra` (complete, framed optional extensions),
+/// the sparse marker, and for version 4 the offset table and end marker.
 pub(crate) fn encode_native_index_with_sparse(
     entries: &[index::Entry<'_>],
     version: u8,
     hash: HashKind,
     sparse: bool,
+    extra: &[u8],
 ) -> Result<Vec<u8>, Error> {
     index::validate_order(entries)?;
     let mut bytes = b"DIRC".to_vec();
@@ -483,6 +598,15 @@ pub(crate) fn encode_native_index_with_sparse(
         }
     }
     let entries_end = u32::try_from(bytes.len()).map_err(|_| KernelError::Overflow)?;
+    let mut headers: Vec<&[u8]> = Vec::new();
+    let mut rest = extra;
+    while !rest.is_empty() {
+        let header = take(&mut rest, 8)?;
+        let size = u32::from_be_bytes(read_array(&mut &header[4..])?) as usize;
+        take(&mut rest, size)?;
+        headers.push(header);
+    }
+    bytes.extend_from_slice(extra);
     let sparse_header = b"sdir\0\0\0\0";
     if sparse {
         bytes.extend_from_slice(sparse_header);
@@ -496,8 +620,11 @@ pub(crate) fn encode_native_index_with_sparse(
         bytes.extend_from_slice(b"EOIE");
         bytes.extend_from_slice(&((4 + hash.byte_len()) as u32).to_be_bytes());
         bytes.extend_from_slice(&entries_end.to_be_bytes());
-        let sparse_header: &[u8] = if sparse { sparse_header } else { b"" };
-        bytes.extend_from_slice(hash_chunks(hash, &[sparse_header, extension_header])?.as_slice());
+        if sparse {
+            headers.push(sparse_header);
+        }
+        headers.push(extension_header);
+        bytes.extend_from_slice(hash_chunks(hash, &headers)?.as_slice());
     }
     Ok(bytes)
 }
@@ -974,6 +1101,80 @@ mod native_index_tests {
                 bad_len[offset + 4..offset + 8].copy_from_slice(&u32::MAX.to_be_bytes());
                 assert!(decode(bad_len).is_err(), "{hash:?} extension at {offset}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_undo_extension_survives_every_index_version() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let oid = hash_bytes(hash, b"entry")?.oid();
+            let mut stat = [0; 10];
+            stat[6] = 0o100644;
+            let entries = [index::Entry {
+                stat,
+                oid,
+                path: b"resolved",
+                stage: 0,
+                assume_valid: false,
+                skip_worktree: false,
+                intent_to_add: false,
+            }];
+            let records = vec![resolve_undo::Record {
+                path: b"resolved".to_vec(),
+                stages: [None, Some((0o100644, oid)), Some((0o100755, oid))],
+            }];
+            let extra = resolve_undo_extension(&records, hash)?;
+            for version in [2, 3, 4] {
+                let mut data =
+                    encode_native_index_with_sparse(&entries, version, hash, false, &extra)?;
+                if version == 4 {
+                    // The end-of-index marker hashes the REUC and IEOT headers.
+                    let eoie = data.len() - (12 + hash.byte_len());
+                    let reuc = data
+                        .windows(4)
+                        .position(|window| window == b"REUC")
+                        .ok_or(KernelError::Truncated)?;
+                    let ieot = eoie - 20;
+                    let expected =
+                        hash_chunks(hash, &[&data[reuc..reuc + 8], &data[ieot..ieot + 8]])?;
+                    assert_eq!(&data[eoie + 12..], expected.as_slice());
+                }
+                data.extend_from_slice(hash_bytes(hash, &data)?.as_slice());
+                let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH)?;
+                assert_eq!(decoded.resolve_undo.records, records, "v{version}");
+                // An in-place edit keeps the record; the conflict snapshot is empty.
+                let kept = decoded.resolve_undo.after_entries(&entries);
+                assert_eq!(kept, records);
+            }
+            // Removing conflict stages records exactly the removed slots.
+            let conflict: Vec<_> = [1u8, 3]
+                .map(|stage| index::Entry {
+                    stage,
+                    ..entries[0]
+                })
+                .into_iter()
+                .collect();
+            let mut data = encode_native_index(&conflict, 2, hash)?;
+            data.extend_from_slice(hash_bytes(hash, &data)?.as_slice());
+            let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH)?;
+            let after = decoded.resolve_undo.after_entries(&entries);
+            assert_eq!(
+                after,
+                vec![resolve_undo::Record {
+                    path: b"resolved".to_vec(),
+                    stages: [Some((0o100644, oid)), None, Some((0o100644, oid))],
+                }]
+            );
+            let mut malformed = encode_native_index_with_sparse(
+                &entries,
+                2,
+                hash,
+                false,
+                b"REUC\0\0\0\x04x\x000\0",
+            )?;
+            malformed.extend_from_slice(hash_bytes(hash, &malformed)?.as_slice());
+            assert!(decode_index(&malformed, hash, SystemTime::UNIX_EPOCH).is_err());
         }
         Ok(())
     }

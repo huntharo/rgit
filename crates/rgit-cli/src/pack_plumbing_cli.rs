@@ -49,6 +49,11 @@ pub(crate) struct VerifyPack {
 pub(crate) struct IndexPack {
     #[arg(long)]
     stdin: bool,
+    /// Accepted for compatibility; rgit reports no progress.
+    #[arg(short = 'v')]
+    _verbose: bool,
+    #[arg(long, requires = "stdin")]
+    fix_thin: bool,
     #[arg(short = 'o')]
     output: Option<PathBuf>,
     #[arg(long)]
@@ -63,6 +68,8 @@ pub(crate) struct UnpackObjects {
     dry_run: bool,
     #[arg(short)]
     quiet: bool,
+    #[arg(short = 'r')]
+    recover: bool,
     #[arg(long)]
     strict: bool,
 }
@@ -79,6 +86,8 @@ pub(crate) struct PackObjects {
     all: bool,
     #[arg(long)]
     delta_base_offset: bool,
+    #[arg(long, requires_all = ["stdout", "revs"])]
+    thin: bool,
     #[arg(short)]
     quiet: bool,
 }
@@ -121,11 +130,12 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                     Some(pack) => Some(output_index(pack, index)?),
                     None => index,
                 };
-                let id = repository()?.index_pack_stream(
+                let id = repository()?.index_pack_stream_with(
                     io::stdin().lock(),
                     pack.as_deref(),
                     index.as_deref(),
                     args.strict,
+                    args.fix_thin,
                 )?;
                 writeln!(out, "pack\t{id}")?;
             } else {
@@ -139,7 +149,12 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
             }
         }
         PackPlumbing::UnpackObjects(args) => {
-            repository()?.unpack_objects(io::stdin().lock(), args.dry_run, args.strict)?;
+            repository()?.unpack_objects_with(
+                io::stdin().lock(),
+                args.dry_run,
+                args.strict,
+                args.recover,
+            )?;
         }
         PackPlumbing::PackObjects(args) => {
             let pack = repository()?.pack_objects(
@@ -148,6 +163,7 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                     revisions: args.revs,
                     all: args.all,
                     delta_base_offset: args.delta_base_offset,
+                    thin: args.thin,
                 },
             )?;
             if let Some(base) = &args.base {

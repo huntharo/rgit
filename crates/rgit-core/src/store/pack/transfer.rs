@@ -96,7 +96,28 @@ pub(crate) fn index_pack_from(
     check: impl FnMut() -> io::Result<()>,
     external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
 ) -> Result<IndexedPack, Error> {
-    index_transfer(input, Some(len), len, true, hash, check, external)
+    index_transfer(input, Some(len), len, true, hash, check, external, false)
+}
+
+/// Decode as many objects as possible from a damaged pack: skip unreadable
+/// records, ignore the trailer checksum and skip objects whose delta bases
+/// are unavailable. The returned index is not meaningful.
+pub(crate) fn recover_pack_objects(
+    input: impl Read,
+    len: u64,
+    hash: HashKind,
+    external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
+) -> Result<IndexedPack, Error> {
+    index_transfer(
+        input,
+        Some(len),
+        len,
+        false,
+        hash,
+        || Ok(()),
+        external,
+        true,
+    )
 }
 
 /// Decode exactly one self-delimiting pack from a live session. A stateful
@@ -109,9 +130,20 @@ pub(crate) fn index_live_pack(
     check: impl FnMut() -> io::Result<()>,
     external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
 ) -> Result<IndexedPack, Error> {
-    index_transfer(input, None, limit, require_eof, hash, check, external)
+    index_transfer(
+        input,
+        None,
+        limit,
+        require_eof,
+        hash,
+        check,
+        external,
+        false,
+    )
 }
 
+// One private decoder serves the file, live-session and recovery entry points.
+#[allow(clippy::too_many_arguments)]
 fn index_transfer(
     input: impl Read,
     expected: Option<u64>,
@@ -120,6 +152,7 @@ fn index_transfer(
     hash: HashKind,
     mut check: impl FnMut() -> io::Result<()>,
     mut external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
+    recover: bool,
 ) -> Result<IndexedPack, Error> {
     let width = hash.byte_len();
     let end = limit
@@ -139,20 +172,37 @@ fn index_transfer(
     let mut records = Vec::with_capacity(count);
     let mut stored = 0usize;
     let mut offsets = BTreeMap::new();
-    for row in 0..count {
+    let mut truncated = false;
+    for _ in 0..count {
         check()?;
         let offset = file.position;
         file.crc.reset();
         let limit = (end - offset).min(COMPRESSED_LIMIT as u64);
         let mut reader = (&mut file).take(limit);
-        let (kind, size) = read_header(&mut reader, offset, hash)?;
-        if size > MAX_INFLATED - stored {
-            return Err(Error::Limit("inflated pack size"));
-        }
-        let bytes = inflate_stream(&mut reader, size)?;
-        if bytes.len() != size {
-            return Err(Error::Malformed("pack object size"));
-        }
+        let parsed = (|| {
+            let (kind, size) = read_header(&mut reader, offset, hash)?;
+            if size > MAX_INFLATED - stored {
+                return Err(Error::Limit("inflated pack size"));
+            }
+            let bytes = inflate_stream(&mut reader, size)?;
+            if bytes.len() != size {
+                return Err(Error::Malformed("pack object size"));
+            }
+            Ok((kind, size, bytes))
+        })();
+        let (kind, size, bytes) = match parsed {
+            Ok(parsed) => parsed,
+            // Skip the damaged record; the next one starts wherever its zlib
+            // stream ended, so later intact records remain readable.
+            Err(_) if recover => {
+                if file.position >= end {
+                    truncated = true;
+                    break;
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         stored += size;
         let record_len = limit - reader.limit();
         let crc = std::mem::take(&mut file.crc).finalize();
@@ -164,20 +214,26 @@ fn index_transfer(
             delta: None,
             contents: Some((kind, bytes)),
         });
-        offsets.insert(offset, row);
+        offsets.insert(offset, records.len() - 1);
     }
-    if expected.is_some() && file.position != end {
+    if !recover && expected.is_some() && file.position != end {
         return Err(Error::Malformed("unconsumed pack bytes"));
     }
     let pack_hash = file.hash.finish()?;
-    let mut trailer = [0; 32];
-    file.reader.read_exact(&mut trailer[..width])?;
-    if pack_hash.as_bytes() != &trailer[..width] {
-        return Err(Error::Checksum("received pack"));
+    if !truncated {
+        let mut trailer = [0; 32];
+        let read = file.reader.read_exact(&mut trailer[..width]);
+        if !recover {
+            read?;
+            if pack_hash.as_bytes() != &trailer[..width] {
+                return Err(Error::Checksum("received pack"));
+            }
+        }
     }
     if require_eof && file.reader.read(&mut [0])? != 0 {
         return Err(Error::Malformed("pack grew during read"));
     }
+    let count = records.len();
     let mut rows = vec![None; count];
     let mut objects = BTreeMap::<Oid, Object>::new();
     let mut depths = BTreeMap::new();
@@ -198,12 +254,11 @@ fn index_transfer(
                 .ok_or(Error::Malformed("pack record resolved twice"))?;
             let base = match kind {
                 Kind::Object(_) => None,
-                Kind::Offset(offset) => {
-                    let index = offsets
-                        .get(offset)
-                        .ok_or(Error::Malformed("delta base offset"))?;
-                    rows[*index]
-                }
+                Kind::Offset(offset) => match offsets.get(offset) {
+                    Some(index) => rows[*index],
+                    None if recover => None,
+                    None => return Err(Error::Malformed("delta base offset")),
+                },
                 Kind::Reference(base) => {
                     if let Some(&depth) = depths.get(base) {
                         Some((*base, depth))
@@ -243,7 +298,14 @@ fn index_transfer(
                         .get(&oid)
                         .or_else(|| external_objects.get(&oid).and_then(Option::as_ref))
                         .ok_or(Error::Malformed("missing delta base"))?;
-                    let inflated = apply_delta(&object.data, data)?;
+                    let inflated = match apply_delta(&object.data, data) {
+                        Ok(inflated) => inflated,
+                        Err(_) if recover => {
+                            records[row].contents = None;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     stored -= data.len();
                     if inflated.len() > MAX_INFLATED - stored {
                         return Err(Error::Limit("inflated delta size"));
@@ -258,22 +320,30 @@ fn index_transfer(
             rows[row] = Some((oid, depth));
             records[row].delta = base.map(|(id, _)| (id, depth));
             depths.insert(oid, depth);
-            if objects.insert(oid, Object { kind, data }).is_some() {
+            if objects.insert(oid, Object { kind, data }).is_some() && !recover {
                 return Err(Error::Malformed("duplicate object in pack"));
             }
         }
         if pending.len() == before {
+            if recover {
+                missing = Vec::new();
+                break;
+            }
             return Err(Error::Malformed("cyclic or missing pack delta base"));
         }
         missing = pending;
     }
-    if !missing.is_empty() {
+    if !missing.is_empty() && !recover {
         return Err(Error::Limit("pack delta resolution"));
     }
     let mut entries = BTreeMap::new();
     let mut stats = Vec::with_capacity(count);
     for (resolved, record) in rows.into_iter().zip(records) {
-        let (oid, _) = resolved.ok_or(Error::Malformed("missing indexed object"))?;
+        let (oid, _) = match resolved {
+            Some(resolved) => resolved,
+            None if recover => continue,
+            None => return Err(Error::Malformed("missing indexed object")),
+        };
         entries.insert(oid, (record.offset, record.crc));
         stats.push(PackRecord {
             id: oid,

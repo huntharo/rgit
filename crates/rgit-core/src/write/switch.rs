@@ -181,6 +181,7 @@ impl IndexSnapshot {
             Some(bytes) => crate::inspection::decode_index(bytes, hash, modified)?,
             None => IndexState {
                 fsmonitor: None,
+                resolve_undo: Default::default(),
                 version: 2,
                 hash,
                 entries: Vec::new(),
@@ -226,6 +227,35 @@ pub(super) fn indexed(entries: &[StoredEntry]) -> Result<Tree, Error> {
     indexed_projection(entries, false)
 }
 
+/// Stage-zero leaves plus the set of paths that still have conflict stages.
+pub(super) fn indexed_with_conflicts(
+    entries: &[StoredEntry],
+) -> Result<(Tree, BTreeSet<Vec<u8>>), Error> {
+    let mut conflicted = BTreeSet::new();
+    let mut map = BTreeMap::new();
+    for entry in entries {
+        if entry.stage != 0 {
+            conflicted.insert(entry.path.clone());
+            continue;
+        }
+        if entry.assume_valid
+            || entry.skip_worktree
+            || entry.intent_to_add
+            || entry.mode == 0o160000
+        {
+            return Err(Error::UnsupportedCapability("special index entries"));
+        }
+        map.insert(
+            entry.path.to_vec(),
+            Leaf {
+                mode: entry.mode,
+                oid: entry.id.oid(),
+            },
+        );
+    }
+    Ok((map, conflicted))
+}
+
 pub(super) fn indexed_projection(entries: &[StoredEntry], sparse: bool) -> Result<Tree, Error> {
     let mut map = BTreeMap::new();
     for entry in entries {
@@ -255,8 +285,19 @@ pub(super) fn encode_index(
     requested: u8,
     entries: &[Entry<'_>],
 ) -> Result<Vec<u8>, Error> {
+    encode_index_with(hash, requested, entries, &[])
+}
+
+/// Encode an index that keeps resolve-undo `records` for the entries.
+pub(super) fn encode_index_with(
+    hash: HashKind,
+    requested: u8,
+    entries: &[Entry<'_>],
+    records: &[rgit_kernel::resolve_undo::Record],
+) -> Result<Vec<u8>, Error> {
+    let extra = crate::inspection::resolve_undo_extension(records, hash)?;
     let mut body = if requested == 4 {
-        crate::inspection::encode_native_index(entries, requested, hash)?
+        crate::inspection::encode_native_index_with_sparse(entries, requested, hash, false, &extra)?
     } else {
         let extended = entries
             .iter()
@@ -266,7 +307,7 @@ pub(super) fn encode_index(
         } else {
             Version::V2
         };
-        match index::encode_body(entries, version, hash) {
+        let mut body = match index::encode_body(entries, version, hash) {
             Ok(body) => body,
             #[cfg(unix)]
             Err(rgit_kernel::KernelError::InvalidPath) => crate::inspection::encode_native_index(
@@ -275,7 +316,9 @@ pub(super) fn encode_index(
                 hash,
             )?,
             Err(error) => return Err(error.into()),
-        }
+        };
+        body.extend_from_slice(&extra);
+        body
     };
     body.extend_from_slice(crate::inspection::hash_bytes(hash, &body)?.as_slice());
     Ok(body)
@@ -286,11 +329,21 @@ pub(super) fn tree_index(
     current: Option<&[u8]>,
     tree: &Tree,
 ) -> Result<Vec<u8>, Error> {
+    tree_index_with(repo, current, tree, &[])
+}
+
+/// Encode a stage-zero tree projection that keeps resolve-undo `records`.
+pub(super) fn tree_index_with(
+    repo: &LocalRepository,
+    current: Option<&[u8]>,
+    tree: &Tree,
+    records: &[rgit_kernel::resolve_undo::Record],
+) -> Result<Vec<u8>, Error> {
     let entries = tree
         .iter()
         .map(|(path, leaf)| entry(path, *leaf))
         .collect::<Vec<_>>();
-    encode_index(repo.hash(), repo.index_version(current)?, &entries)
+    encode_index_with(repo.hash(), repo.index_version(current)?, &entries, records)
 }
 
 pub(super) fn entry(path: &[u8], leaf: Leaf) -> Entry<'_> {

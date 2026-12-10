@@ -124,15 +124,16 @@ pub(super) fn inflate_buffered(
     loop {
         let available = (limit - output.len() + 1).min(scratch.len());
         let before = stream.total_in();
-        let status = stream
-            .decompress(
-                input.fill_buf()?,
-                &mut scratch[..available],
-                InflateFlush::NoFlush,
-            )
-            .map_err(Error::Inflate)?;
+        let status = stream.decompress(
+            input.fill_buf()?,
+            &mut scratch[..available],
+            InflateFlush::NoFlush,
+        );
         let read = (stream.total_in() - before) as usize;
+        // Consume what zlib read even on failure, so pack recovery can
+        // resume at the byte after a stream whose final check failed.
         input.consume(read);
+        let status = status.map_err(Error::Inflate)?;
         let written = stream.total_out() as usize - output.len();
         if written > limit - output.len() {
             return Err(Error::Limit("inflated object size"));

@@ -106,6 +106,12 @@ pub struct UpdateIndexArgs {
     remove: bool,
     #[arg(long, conflicts_with_all = ["chmod", "skip_worktree", "no_skip_worktree", "assume_unchanged", "no_assume_unchanged"])]
     force_remove: bool,
+    /// Restore conflict stages recorded in the resolve-undo extension.
+    #[arg(long, conflicts_with_all = [
+        "refresh", "index_info", "force_remove", "chmod", "skip_worktree",
+        "no_skip_worktree", "assume_unchanged", "no_assume_unchanged"
+    ])]
+    unresolve: bool,
     #[arg(long)]
     cacheinfo: Vec<OsString>,
     #[arg(long, value_parser = ["+x", "-x"], allow_hyphen_values = true)]
@@ -425,7 +431,9 @@ fn update_index(repo: &Repository, directory: &Path, args: &UpdateIndexArgs) -> 
     let skip_worktree = flag(args.skip_worktree, args.no_skip_worktree);
     let assume_unchanged = flag(args.assume_unchanged, args.no_assume_unchanged);
     for path in &paths {
-        if args.force_remove {
+        if args.unresolve {
+            edits.push(IndexEdit::Unresolve(path));
+        } else if args.force_remove {
             edits.push(IndexEdit::Remove(path));
         } else {
             if (skip_worktree.is_none() && assume_unchanged.is_none()) || args.chmod.is_some() {

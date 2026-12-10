@@ -31,6 +31,46 @@ pub(crate) enum ObjectCommand {
     Grep(Box<Grep>),
     Notes(Box<Notes>),
     Replace(Box<Replace>),
+    /// Run a three-way file merge, inside or outside a repository.
+    MergeFile(Box<MergeFile>),
+    /// Clean up message text, optionally stripping or adding comments.
+    Stripspace(Box<Stripspace>),
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("merge_style").args(["diff3", "zdiff3"])))]
+#[command(group(clap::ArgGroup::new("merge_favor").args(["ours", "theirs", "union"])))]
+pub struct MergeFile {
+    #[arg(short = 'p', long)]
+    stdout: bool,
+    /// Accepted for compatibility; conflicts are reported by the exit code.
+    #[arg(short = 'q', long)]
+    _quiet: bool,
+    #[arg(short = 'L', value_name = "LABEL")]
+    labels: Vec<OsString>,
+    #[arg(long)]
+    diff3: bool,
+    #[arg(long)]
+    zdiff3: bool,
+    #[arg(long)]
+    ours: bool,
+    #[arg(long)]
+    theirs: bool,
+    #[arg(long)]
+    union: bool,
+    #[arg(long, value_name = "N", default_value_t = 7)]
+    marker_size: usize,
+    current: PathBuf,
+    base: PathBuf,
+    other: PathBuf,
+}
+
+#[derive(Args)]
+pub struct Stripspace {
+    #[arg(short = 's', long, conflicts_with = "comment_lines")]
+    strip_comments: bool,
+    #[arg(short = 'c', long)]
+    comment_lines: bool,
 }
 
 #[derive(Args)]
@@ -304,8 +344,84 @@ pub fn run(
             replace(&Repository::discover_scripting(directory)?, args, out)?
         }
         ObjectCommand::Grep(args) => return grep(directory, args, out).map(Some),
+        ObjectCommand::MergeFile(args) => return merge_file(directory, args, out).map(Some),
+        ObjectCommand::Stripspace(args) => {
+            let repo = crate::metadata_cli::optional_repo(directory)?;
+            let config = rgit_core::trailers::Config::load(repo.as_ref(), directory, overrides)?;
+            let input = stdin_bytes()?;
+            let output = if args.comment_lines {
+                rgit_core::text_plumbing::comment_lines(&input, config.comment())
+            } else {
+                rgit_core::text_plumbing::stripspace(
+                    &input,
+                    args.strip_comments.then(|| config.comment()),
+                )
+            };
+            out.write_all(&output)?;
+        }
     }
     Ok(Some(0))
+}
+
+/// Exit with the conflict count (at most 127), 255 when an input cannot be
+/// merged, or 129 for too many labels, as Git's `merge-file` does.
+fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Result<u8> {
+    use rgit_core::text_plumbing::{
+        ConflictStyle, Favor, FileOptions, merge_text, read_merge_input, replace_merged_file,
+    };
+    if args.labels.len() > 3 {
+        eprintln!("error: too many labels on the command line");
+        return Ok(129);
+    }
+    let paths = [&args.current, &args.base, &args.other];
+    let mut inputs = Vec::with_capacity(3);
+    for path in paths {
+        match read_merge_input(&directory.join(path)) {
+            Ok(input) => inputs.push(input),
+            Err(error) => {
+                eprintln!("error: Could not read {}: {error}", path.display());
+                return Ok(255);
+            }
+        }
+    }
+    let defaults = paths.map(|path| path.as_os_str().to_os_string());
+    let mut labels = Vec::with_capacity(3);
+    for (index, default) in defaults.iter().enumerate() {
+        labels.push(os_bytes(args.labels.get(index).unwrap_or(default))?);
+    }
+    let options = FileOptions {
+        style: if args.diff3 {
+            ConflictStyle::Diff3
+        } else if args.zdiff3 {
+            ConflictStyle::Zdiff3
+        } else {
+            ConflictStyle::Merge
+        },
+        favor: if args.ours {
+            Favor::Ours
+        } else if args.theirs {
+            Favor::Theirs
+        } else if args.union {
+            Favor::Union
+        } else {
+            Favor::None
+        },
+        labels: [labels[0].as_ref(), labels[1].as_ref(), labels[2].as_ref()],
+        marker_width: args.marker_size,
+    };
+    let merged = match merge_text(&inputs[1].data, &inputs[0].data, &inputs[2].data, &options) {
+        Ok(merged) => merged,
+        Err(error) => {
+            eprintln!("error: {error}: {}", args.current.display());
+            return Ok(255);
+        }
+    };
+    if args.stdout {
+        out.write_all(&merged.output)?;
+    } else {
+        replace_merged_file(&directory.join(&args.current), &inputs[0], &merged.output)?;
+    }
+    Ok(merged.conflicts.min(127) as u8)
 }
 
 pub(crate) fn stdin_bytes() -> Result<Vec<u8>> {
