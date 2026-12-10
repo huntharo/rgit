@@ -65,7 +65,6 @@ pub(super) fn install_object(
 ) -> Result<ObjectId, Error> {
     let id = hash_object(hash, kind, data)?;
     let objects = common.sub(b"objects")?;
-    let (fanout, name) = loose_names(&id)?;
     if existing_loose(&objects, &id)? {
         return Ok(id);
     }
@@ -76,6 +75,31 @@ pub(super) fn install_object(
             Err(error) => return Err(error.into()),
         }
     }
+    install_loose(common, &objects, id, kind, data)
+}
+
+/// Materialize an object whose ID and bytes were verified in quarantine.
+pub(crate) fn materialize_verified(
+    common: &Anchor,
+    objects: &Anchor,
+    id: ObjectId,
+    kind: ObjectKind,
+    data: &[u8],
+) -> Result<(), Error> {
+    if !existing_loose(objects, &id)? {
+        install_loose(common, objects, id, kind, data)?;
+    }
+    Ok(())
+}
+
+fn install_loose(
+    common: &Anchor,
+    objects: &Anchor,
+    id: ObjectId,
+    kind: ObjectKind,
+    data: &[u8],
+) -> Result<ObjectId, Error> {
+    let (fanout, name) = loose_names(&id)?;
     super::failpoint("object.before-fanout")?;
     if objects.mkdir(&fanout)? {
         objects.sync()?;

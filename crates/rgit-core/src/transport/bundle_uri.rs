@@ -275,16 +275,24 @@ pub(super) fn seed(
             pending.remove(ready.ok_or(Error::Protocol("bundle prerequisites are unavailable"))?);
         options.cancellation.check()?;
         failpoint("bundle-uri.before-quarantine")?;
-        let header = repo.unbundle_transport(scratch.open_read(&name)?.0, filter, || {
-            let remote = promisor_remote.ok_or(crate::Error::UnsupportedCapability(
-                "filtered bundle requires a named promisor remote",
-            ))?;
-            let filter = filter.ok_or(crate::Error::UnsupportedCapability(
-                "filtered bundle requires a filter",
-            ))?;
-            super::promisor::install_config(repo, remote, filter)
-                .map_err(|error| crate::Error::Other(Box::new(error)))
-        })?;
+        let header = options.cancellation.finish(
+            repo.unbundle_transport(
+                scratch.open_read(&name)?.0,
+                filter,
+                Some(&options.cancellation),
+                || {
+                    let remote = promisor_remote.ok_or(crate::Error::UnsupportedCapability(
+                        "filtered bundle requires a named promisor remote",
+                    ))?;
+                    let filter = filter.ok_or(crate::Error::UnsupportedCapability(
+                        "filtered bundle requires a filter",
+                    ))?;
+                    super::promisor::install_config(repo, remote, filter)
+                        .map_err(|error| crate::Error::Other(Box::new(error)))
+                },
+            )
+            .map_err(Error::from),
+        )?;
         for head in header.heads {
             if db.read(head.id.oid())?.kind == ObjectKind::Commit {
                 haves.insert(head.id.oid());

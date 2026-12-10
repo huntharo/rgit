@@ -88,12 +88,15 @@ pub(crate) fn configured(repo: &store::Repository) -> bool {
     repo.config()
         .get(b"extensions", None, b"partialclone")
         .is_some()
-        || repo.config().entries().iter().any(|entry| {
-            entry.section.as_ref() == b"remote"
-                && entry.subsection.is_some()
-                && entry.name == b"promisor"
-                && !matches!(boolean(entry), Ok(false))
-        })
+        || std::iter::once(repo.config())
+            .chain(repo.worktree_config())
+            .flat_map(Config::entries)
+            .any(|entry| {
+                entry.section.as_ref() == b"remote"
+                    && entry.subsection.is_some()
+                    && entry.name == b"promisor"
+                    && !matches!(boolean(entry), Ok(false))
+            })
 }
 
 pub(super) fn remote_filter(repo: &Repository, remote: &[u8]) -> Result<Option<Filter>, Error> {
@@ -148,7 +151,11 @@ pub(super) fn install_config(
         b"partialclonefilter",
         filter.as_bytes(),
     )?;
-    if edits.is_empty() && add.is_empty() {
+    let common = repo.inner.shared();
+    let mut lock = LockFile::acquire_at(common, b"config")?;
+    let disk = store::read_optional(common, b"config", store::METADATA_LIMIT)?;
+    if edits.is_empty() && add.is_empty() && disk.as_deref() == Some(current.raw()) {
+        lock.confirm_ownership()?;
         return Ok(());
     }
     edits.sort_by_key(|(range, _)| range.start);
@@ -160,15 +167,14 @@ pub(super) fn install_config(
         offset = range.end;
     }
     bytes.extend_from_slice(&current.raw()[offset..]);
-    bytes.push(b'\n');
-    bytes.extend(add);
+    if !add.is_empty() {
+        bytes.push(b'\n');
+        bytes.extend(add);
+    }
     if bytes.len() > store::METADATA_LIMIT {
         return Err(store::Error::Limit("repository config").into());
     }
     Config::parse(bytes.clone())?.format(true)?;
-    let common = repo.inner.shared();
-    let mut lock = LockFile::acquire_at(common, b"config")?;
-    let disk = store::read_optional(common, b"config", store::METADATA_LIMIT)?;
     if disk.as_deref() == Some(&bytes) {
         return Ok(());
     }
@@ -209,6 +215,14 @@ pub(crate) fn fetch_missing(
     repo: &store::Repository,
     missing: BTreeSet<Oid>,
 ) -> Result<(), store::Error> {
+    fetch_missing_with(repo, missing, None)
+}
+
+pub(super) fn fetch_missing_with(
+    repo: &store::Repository,
+    missing: BTreeSet<Oid>,
+    options: Option<&Options>,
+) -> Result<(), store::Error> {
     let Some(&first) = missing.first() else {
         return Ok(());
     };
@@ -230,51 +244,103 @@ pub(crate) fn fetch_missing(
                 "promisor lazy fetch is disabled by GIT_NO_LAZY_FETCH",
             ));
         }
+        let repo = Repository {
+            inner: repo.clone(),
+        };
+        if let Some(options) = options {
+            return fetch_from_remotes(&repo, missing, options);
+        }
         let provider = OPTIONS.with(|slot| slot.borrow().clone());
         let options = match provider {
             Some(provider) => provider()?,
             None => Options::default(),
         };
-        let repo = Repository {
-            inner: repo.clone(),
-        };
-        let config = repo.inner.config();
-        let default = config
-            .get(b"extensions", None, b"partialclone")
-            .and_then(|entry| entry.value.as_deref());
-        let mut remotes = BTreeSet::new();
-        for entry in config.entries() {
-            if entry.section.as_ref() == b"remote"
-                && entry.name == b"promisor"
-                && let Some(name) = entry.subsection.as_deref()
-                && config
-                    .get(b"remote", Some(name), b"promisor")
-                    .is_some_and(|last| std::ptr::eq(entry, last))
-                && boolean(entry)?
-            {
-                remotes.insert(name);
-            }
-        }
-        let mut failure = Error::PromisorUnavailable;
-        for remote in remotes
-            .into_iter()
-            .filter(|name| Some(*name) != default)
-            .chain(default)
-        {
-            if config.get(b"remote", Some(remote), b"url").is_none() {
-                continue;
-            }
-            match retrieve(&repo, remote, &missing, &options) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    options.cancellation.check()?;
-                    failure = error;
-                }
-            }
-        }
-        Err(failure)
+        fetch_from_remotes(&repo, missing, &options)
     });
     result.map_err(|error| store::Error::Promisor(first, Box::new(error)))
+}
+
+fn fetch_from_remotes(
+    repo: &Repository,
+    missing: BTreeSet<Oid>,
+    options: &Options,
+) -> Result<(), Error> {
+    let default = repo
+        .inner
+        .config()
+        .get(b"extensions", None, b"partialclone")
+        .and_then(|entry| entry.value.as_deref());
+    let mut flags = std::collections::BTreeMap::new();
+    let mut urls = BTreeSet::new();
+    for entry in configuration(repo) {
+        if entry.section.as_ref() == b"remote"
+            && let Some(name) = entry.subsection.as_deref()
+        {
+            match entry.name.as_slice() {
+                b"promisor" => {
+                    flags.insert(name, entry);
+                }
+                b"url" => {
+                    urls.insert(name);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut remotes = Vec::new();
+    for (name, entry) in flags {
+        if Some(name) != default && urls.contains(name) && boolean(entry)? {
+            remotes.push(name);
+        }
+    }
+    remotes.extend(default.filter(|name| urls.contains(name)));
+    if remotes.is_empty() {
+        return Err(Error::PromisorUnavailable);
+    }
+    let db = repo.inner.local_object_database()?;
+    let mut reader = store::odb::ReadSession::new(&db);
+    let mut ids = missing.into_iter().peekable();
+    while ids.peek().is_some() {
+        let mut batches = vec![ids.by_ref().take(4096).collect::<BTreeSet<_>>()];
+        while let Some(mut batch) = batches.pop() {
+            let mut failure = None;
+            for remote in &remotes {
+                options.cancellation.check()?;
+                match retrieve(repo, remote, &batch, options) {
+                    Ok(()) => {
+                        batch.clear();
+                        break;
+                    }
+                    Err(error) => failure = Some(error),
+                }
+                // A candidate can have installed objects in a successful prefix.
+                for id in std::mem::take(&mut batch) {
+                    if !reader.contains_local(id)? {
+                        batch.insert(id);
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            if batch.len() == 1 || remotes.len() == 1 {
+                return Err(failure.unwrap_or(Error::PromisorUnavailable));
+            }
+            // Some servers reject the entire request if one want is absent.
+            // Split only failed requests, down to individual wants if needed.
+            let middle = batch
+                .iter()
+                .nth(batch.len() / 2)
+                .copied()
+                .ok_or(Error::PromisorUnavailable)?;
+            batches.push(batch.split_off(&middle));
+            batches.push(batch);
+        }
+    }
+    Ok(())
 }
 
 /// Materialize the initial checkout using the clone's explicit transport
@@ -294,10 +360,6 @@ pub(super) fn prepare_checkout(
         .into_iter()
         .find_map(|(id, kind)| (kind == ObjectKind::Tree).then_some(id))
         .ok_or(Error::Protocol("checkout commit has no tree"))?;
-    if !reader.contains_local(tree)? {
-        retrieve(repo, b"origin", &BTreeSet::from([tree]), options)?;
-        reader = store::odb::ReadSession::new(&db);
-    }
     trees.push(tree);
     let mut links = 0;
     while let Some(id) = trees.pop() {
@@ -305,7 +367,14 @@ pub(super) fn prepare_checkout(
         if !seen.insert(id) {
             continue;
         }
-        let tree = reader.read(id)?;
+        let tree = match reader.read(id) {
+            Err(store::Error::MissingObject(missing)) if missing == id => {
+                retrieve(repo, b"origin", &BTreeSet::from([id]), options)?;
+                reader = store::odb::ReadSession::new(&db);
+                reader.read(id)?
+            }
+            result => result?,
+        };
         if seen.len() > 262_144 || tree.kind != ObjectKind::Tree {
             return Err(Error::Protocol("invalid or excessive checkout trees"));
         }
@@ -374,7 +443,7 @@ fn retrieve(
         }
         file.sync_all()?;
         drop(file);
-        let (pack, _) = quarantine.validate(
+        let (pack, _) = quarantine.verify(
             repo.object_hash(),
             Validation {
                 required: &[],
@@ -383,12 +452,48 @@ fn retrieve(
                 previous: &empty,
                 destination: Some(&destination),
                 filter,
+                follow_seed_tags: false,
                 wants: &wants,
             },
             cancel,
         )?;
         cancel.check()?;
-        quarantine.install_with(pack, true, || Ok(()))?;
+        let mut reader = store::odb::ReadSession::new(&destination);
+        for (oid, object) in pack.objects {
+            cancel.check()?;
+            if !reader.contains_local(oid)? {
+                crate::write::object::materialize_verified(
+                    repo.inner.shared(),
+                    &root,
+                    oid.into(),
+                    object.kind.into(),
+                    &object.data,
+                )?;
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_promisor_configuration_still_checks_the_locked_preimage() -> Result<(), Error> {
+        let dir = tempfile::tempdir()?;
+        let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
+        install_config(&repo, b"origin", Filter::BlobNone)?;
+        let stale = Repository::discover(dir.path())?;
+        let local = crate::write::LocalRepository::discover(dir.path())?;
+        local.config_unset(b"remote.origin.promisor", false)?;
+        assert!(matches!(
+            install_config(&stale, b"origin", Filter::BlobNone),
+            Err(Error::Protocol(
+                "repository config changed during partial fetch"
+            ))
+        ));
+        assert!(local.config_get(b"remote.origin.promisor")?.is_empty());
+        Ok(())
+    }
 }

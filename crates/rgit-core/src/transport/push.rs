@@ -268,7 +268,7 @@ pub fn push_with(
     let transfer = match Peer::open(&url, options, Some(repo))? {
         Peer::Network(mut connection) => wire::push(&mut connection, &boundaries, |remote| {
             let (updates, outcomes) = prepare(remote)?;
-            let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, cancel)?;
+            let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, options)?;
             Ok((updates, pack, outcomes))
         }),
         Peer::Local(destination, _) => {
@@ -282,7 +282,7 @@ pub fn push_with(
                 ofs_delta: true,
             };
             let (updates, outcomes) = prepare(&remote)?;
-            let pack = push_pack(repo, &updates, &boundaries, true, cancel)?;
+            let pack = push_pack(repo, &updates, &boundaries, true, options)?;
             receive_local(&destination, &updates, &pack, cancel).map(|acks| (acks, outcomes))
         }
     };
@@ -528,6 +528,7 @@ fn receive_local(
                 previous: &boundaries,
                 destination: Some(&db),
                 filter: None,
+                follow_seed_tags: false,
                 wants: &BTreeSet::new(),
             },
             cancel,
@@ -554,7 +555,7 @@ fn push_pack(
     updates: &[ReceiveUpdate],
     boundaries: &Boundaries,
     ofs_delta: bool,
-    cancel: &Cancellation,
+    options: &Options,
 ) -> Result<Vec<u8>, Error> {
     let mut roots = updates
         .iter()
@@ -571,8 +572,9 @@ fn push_pack(
                 ofs_delta,
                 filter: None,
                 haves: &BTreeSet::new(),
+                promisor_options: Some(options),
             },
-            cancel,
+            &options.cancellation,
         )
     } else {
         Ok(Vec::new())
@@ -583,6 +585,7 @@ pub(super) struct PackSelection<'a> {
     pub ofs_delta: bool,
     pub filter: Option<super::promisor::Filter>,
     pub haves: &'a BTreeSet<Oid>,
+    pub promisor_options: Option<&'a Options>,
 }
 
 pub(super) fn encode_pack(
@@ -621,7 +624,21 @@ pub(super) fn encode_pack(
         if visited.len() > 262_144 {
             return Err(Error::Protocol("transfer pack exceeds object count limit"));
         }
-        let object = reader.read(oid)?;
+        let object = match reader.read(oid) {
+            Err(crate::store::Error::MissingObject(missing))
+                if missing == oid
+                    && selection.promisor_options.is_some()
+                    && super::promisor::configured(&repo.inner) =>
+            {
+                super::promisor::fetch_missing_with(
+                    &repo.inner,
+                    BTreeSet::from([oid]),
+                    selection.promisor_options,
+                )?;
+                reader.read(oid)?
+            }
+            result => result?,
+        };
         if !roots.contains(&oid)
             && selection
                 .filter

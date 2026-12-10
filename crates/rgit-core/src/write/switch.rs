@@ -423,6 +423,14 @@ impl Checkout {
                 .map_err(boxed)?
                 .unwrap_or(!cfg!(windows)),
         };
+        if (cfg!(windows) || !repo.store.settings().symlinks)
+            && paths
+                .iter()
+                .any(|path| target.get(path).is_some_and(|leaf| leaf.mode == 0o120000))
+        {
+            return Err(Error::UnsupportedCapability("checkout symbolic links"));
+        }
+        check_attributes(repo, wt, target, paths, objects)?;
         db.prefetch(paths.iter().flat_map(|path| {
             [
                 target.get(path),
@@ -435,12 +443,8 @@ impl Checkout {
         }))
         .map_err(super::branch::boxed)?;
         let mut loaded = 0usize;
-        check_attributes(repo, wt, target, paths, objects)?;
         for path in paths {
             if let Some(&leaf) = target.get(path) {
-                if leaf.mode == 0o120000 && (cfg!(windows) || !repo.store.settings().symlinks) {
-                    return Err(Error::UnsupportedCapability("checkout symbolic links"));
-                }
                 let change = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
                     loaded = loaded.saturating_add(data.len());
                     if loaded > DATA_LIMIT {
