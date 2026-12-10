@@ -2127,6 +2127,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::rev_parse_quotes_without_discovery_and_detects_the_immediate_superproject"
+    },
+    "REQ-OBJ-490": {
+      "statement": "A config section header name admits exactly ASCII alphanumerics, hyphen and the legacy subsection dot.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::section_name_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.section_name_byte_excludes_delimiters",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit slash."
+    },
+    "REQ-OBJ-491": {
+      "statement": "A config variable name starts with exactly an ASCII letter.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::key_first_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.key_first_byte_continues_name",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit the punctuation between Z and underscore."
+    },
+    "REQ-OBJ-492": {
+      "statement": "Config variable names and dotless section names admit exactly ASCII alphanumerics and hyphen.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::key_name_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.key_name_byte_excludes_syntax",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore."
+    },
+    "REQ-OBJ-493": {
+      "statement": "A loose object header declares its payload size with exactly the ASCII decimal digits.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::header_size_digit",
+      "lean_theorem": "RgitSpec.ObjectRecords.size_digit_excludes_header_delimiters",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit colon."
+    },
+    "REQ-OBJ-494": {
+      "statement": "Identity names and emails refuse exactly NUL, line feed and the angle brackets.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::identity_forbidden_byte",
+      "lean_theorem": "RgitSpec.ObjectRecords.identity_admitted_bytes_keep_one_field",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace the closing angle bracket with equals."
+    },
+    "REQ-OBJ-495": {
+      "statement": "Reflog messages copy every byte verbatim except NUL, which ends the message, and space, tab, line feed and carriage return, which collapse.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::reflog_message_byte",
+      "lean_theorem": "RgitSpec.ObjectRecords.reflog_message_byte_is_single_line",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Preserve tab and collapse vertical tab."
     }
   }
 }

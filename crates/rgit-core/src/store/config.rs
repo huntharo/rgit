@@ -2,6 +2,8 @@
 
 use std::{ops::Range, sync::Arc};
 
+use rgit_kernel::config::{key_first_byte, key_name_byte, section_name_byte};
+
 use super::{Error, HashKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +79,8 @@ impl Config {
                 continue;
             }
             let (section, subsection) = section.as_ref().ok_or_else(syntax)?;
-            let key_end = line.iter().take_while(|&&b| name_byte(b)).count();
-            if key_end == 0 || !line[0].is_ascii_alphabetic() {
+            let key_end = line.iter().take_while(|&&b| key_name_byte(b)).count();
+            if key_end == 0 || !key_first_byte(line[0]) {
                 return Err(syntax());
             }
             let name = line[..key_end].to_ascii_lowercase();
@@ -147,10 +149,6 @@ fn trailing_trivia(line: &[u8]) -> usize {
     line.len() - line.trim_ascii_end().len()
 }
 
-fn name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-'
-}
-
 fn trim_start(bytes: &[u8]) -> &[u8] {
     bytes.trim_ascii_start()
 }
@@ -183,7 +181,7 @@ type Section = (Arc<[u8]>, Option<Arc<[u8]>>);
 
 fn parse_section(line: &[u8]) -> Option<(Section, &[u8])> {
     let mut cursor = 1;
-    while line.get(cursor).is_some_and(|&b| name_byte(b) || b == b'.') {
+    while line.get(cursor).copied().is_some_and(section_name_byte) {
         cursor += 1;
     }
     let name = &line[1..cursor];

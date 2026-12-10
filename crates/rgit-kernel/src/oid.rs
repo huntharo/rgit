@@ -1,6 +1,6 @@
 //! Object IDs and the uncompressed loose-object representation.
 
-use crate::{KernelError, buffer};
+use crate::{KernelError, buffer, object::header_size_digit};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,7 +147,7 @@ impl ObjectHeader {
         let mut size: usize = 0;
         while end < bytes.len() && bytes[end] != 0 {
             let digit = bytes[end];
-            if !digit.is_ascii_digit() || (end > start && bytes[start] == b'0') {
+            if !header_size_digit(digit) || (end > start && bytes[start] == b'0') {
                 return Err(KernelError::InvalidObjectHeader);
             }
             size = size

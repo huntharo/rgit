@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
+use rgit_kernel::object::reflog_message_byte;
 use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication};
 
 use crate::store::HashKind;
@@ -888,7 +889,7 @@ pub(super) fn reflog_line(old: ObjectId, new: ObjectId, log: &RefLog) -> Vec<u8>
     let mut message = Vec::new();
     let mut was_space = true;
     for &byte in log.message.iter().take_while(|&&byte| byte != 0) {
-        let space = matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+        let space = !reflog_message_byte(byte);
         if was_space && space {
             continue;
         }

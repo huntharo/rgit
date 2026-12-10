@@ -121,3 +121,50 @@ fn trailing_slash_requires_a_directory() -> Result {
     assert_eq!(listed, b"dir/inner.txt\nfile.txt\n");
     Ok(())
 }
+
+/// Native oracle for `rgit_kernel::object::reflog_message_byte`: a reflog
+/// message containing every non-NUL byte beside whitespace runs is stored
+/// with the same bytes as C Git's normalization.
+#[cfg(unix)]
+#[test]
+fn reflog_message_bytes_match_c_git_for_every_byte() -> Result {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempdir()?;
+    let mut message = b" \t\r\nlead".to_vec();
+    for byte in 1..=u8::MAX {
+        message.extend_from_slice(&[byte, b'.', b' ', b'\t', byte, b'\r', b'\n', b'|']);
+    }
+    message.extend_from_slice(b"tail \t\r\n");
+    let mut logs = Vec::new();
+    for name in ["expected", "actual"] {
+        let repo = twin(root.path(), name)?;
+        git(&repo, &["commit", "-q", "-m", "base"])?;
+        let mut command = if name == "expected" {
+            let mut command = git_command(&repo);
+            command.envs(IDENTITY);
+            command
+        } else {
+            rgit_command(&repo)
+        };
+        let status = command
+            .args(["update-ref", "-m"])
+            .arg(OsStr::from_bytes(&message))
+            .args(["refs/heads/probe", "HEAD"])
+            .status()?;
+        assert!(status.success(), "{name} update-ref failed");
+        let log = fs::read(repo.join(".git/logs/refs/heads/probe"))?;
+        let tab = log
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .ok_or("reflog line without a message")?;
+        logs.push(log[tab..].to_vec());
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&logs[1]),
+        String::from_utf8_lossy(&logs[0])
+    );
+    assert_eq!(logs[1], logs[0]);
+    Ok(())
+}

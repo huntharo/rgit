@@ -22,3 +22,5 @@ import RgitSpec.Filter
 import RgitSpec.Interactive
 import RgitSpec.RepositoryLifecycle
 import RgitSpec.Bundle
+import RgitSpec.ConfigSyntax
+import RgitSpec.ObjectRecords

@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use rgit_kernel::config::{key_first_byte, key_name_byte};
+
 use crate::{
     Error,
     store::config::{Config, Entry},
@@ -199,7 +201,7 @@ fn split_key(key: &[u8]) -> Result<Key<'_>, Error> {
             .map_or((None, rest), |i| (Some(&rest[..i]), &rest[i + 1..]));
         if valid_name(section)
             && valid_name(name)
-            && name[0].is_ascii_alphabetic()
+            && key_first_byte(name[0])
             && subsection.is_none_or(|subsection| !subsection.iter().any(|b| b"\r\n\0".contains(b)))
         {
             return Ok((section, subsection, name));
@@ -214,7 +216,7 @@ fn split_once(value: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
 }
 
 fn valid_name(name: &[u8]) -> bool {
-    !name.is_empty() && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    !name.is_empty() && name.iter().copied().all(key_name_byte)
 }
 
 fn matches(entry: &Entry, section: &[u8], subsection: Option<&[u8]>, name: &[u8]) -> bool {
