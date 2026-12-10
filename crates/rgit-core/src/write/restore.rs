@@ -119,10 +119,18 @@ pub(super) fn prepare_index<'a>(
     let bytes = tree
         .map(|tree| tree_index(repo, snapshot.bytes(), tree))
         .transpose()?;
+    prepare_index_bytes(repo, snapshot, bytes.as_deref())
+}
+
+pub(super) fn prepare_index_bytes<'a>(
+    repo: &'a LocalRepository,
+    snapshot: &IndexSnapshot,
+    bytes: Option<&[u8]>,
+) -> Result<LockFile<'a>, Error> {
     let mut lock = LockFile::acquire_at(&repo.git, b"index")?;
     snapshot.confirm(&repo.git)?;
     if let Some(bytes) = bytes {
-        lock.write_all(&bytes)?;
+        lock.write_all(bytes)?;
         lock.sync_content()?;
     }
     Ok(lock)

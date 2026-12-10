@@ -127,6 +127,8 @@ pub struct ShortlogArgs {
 #[derive(Subcommand)]
 pub enum BundleCommand {
     Create {
+        #[arg(long, value_name = "VERSION")]
+        version: Option<u8>,
         file: PathBuf,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         revisions: Vec<OsString>,
@@ -679,10 +681,14 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
             BundleHeader::read(&mut File::open(directory.join(file))?)?,
             bytes(refs)?,
         ),
-        BundleCommand::Create { file, revisions } => {
+        BundleCommand::Create {
+            version,
+            file,
+            revisions,
+        } => {
             let repo = Repository::discover_history(directory)?;
             let revisions = bytes(revisions)?;
-            let bundle = repo.create_bundle(&revisions)?;
+            let bundle = repo.create_bundle_version(&revisions, *version)?;
             if file.as_os_str() == "-" {
                 out.write_all(&bundle)?;
             } else {
@@ -693,14 +699,19 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
         BundleCommand::Verify { file, quiet } => {
             let repo = Repository::discover_history(directory)?;
             let header = repo.verify_bundle(File::open(directory.join(file))?)?;
+            eprintln!("{} is okay", file.display());
             if *quiet {
                 return Ok(0);
             }
-            writeln!(
-                out,
-                "The bundle contains these {} refs:",
-                header.heads.len()
-            )?;
+            if header.heads.len() == 1 {
+                writeln!(out, "The bundle contains this ref:")?;
+            } else {
+                writeln!(
+                    out,
+                    "The bundle contains these {} refs:",
+                    header.heads.len()
+                )?;
+            }
             for head in &header.heads {
                 write!(out, "{} ", head.id)?;
                 out.write_all(&head.name)?;
@@ -709,14 +720,26 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
             if header.prerequisites.is_empty() {
                 writeln!(out, "The bundle records a complete history.")?;
             } else {
-                writeln!(
-                    out,
-                    "The bundle requires these {} refs:",
-                    header.prerequisites.len()
-                )?;
-                for id in header.prerequisites {
-                    writeln!(out, "{id}")?;
+                if header.prerequisites.len() == 1 {
+                    writeln!(out, "The bundle requires this ref:")?;
+                } else {
+                    writeln!(
+                        out,
+                        "The bundle requires these {} refs:",
+                        header.prerequisites.len()
+                    )?;
                 }
+                for id in &header.prerequisites {
+                    writeln!(out, "{id} ")?;
+                }
+            }
+            writeln!(
+                out,
+                "The bundle uses this hash algorithm: {}",
+                header.object_format()
+            )?;
+            if let Some(filter) = header.filter() {
+                writeln!(out, "The bundle uses this filter: {filter}")?;
             }
             return Ok(0);
         }

@@ -344,6 +344,90 @@ mv "$1.new" "$1""#)?;
 
 #[cfg(unix)]
 #[test]
+fn interactive_update_refs_matches_git_across_storage_formats() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            for use_config in [false, true] {
+                let control = Repo::new(hash, refs)?;
+                let native = Repo::new(hash, refs)?;
+                let mut refs_after = Vec::new();
+                for (repo, tool) in [(&control, "git"), (&native, RGIT)] {
+                    repo.git(&["branch", "base"])?;
+                    for name in ["first", "second", "tip"] {
+                        repo.write(name, name.as_bytes())?;
+                        repo.git(&["add", name])?;
+                        repo.git(&["commit", "-qm", name])?;
+                        if name != "tip" {
+                            repo.git(&["branch", &format!("stack-{name}")])?;
+                        }
+                    }
+                    repo.git(&["branch", "held", "stack-first"])?;
+                    let linked = repo.dir.path().join("linked");
+                    repo.git(&[
+                        "worktree",
+                        "add",
+                        linked.to_str().ok_or("linked path")?,
+                        "held",
+                    ])?;
+                    let before = repo
+                        .git(&["rev-parse", "stack-first", "stack-second", "held"])?
+                        .stdout;
+                    let original = repo.git(&["rev-parse", "held"])?.stdout;
+                    let title = repo.script("message", "printf 'rewritten first\\n' > \"$1\"")?;
+                    let sequence = repo.script(
+                        "sequence",
+                        r#"
+                        test "$(grep -c '^update-ref refs/heads/stack-' "$1")" = 2
+                        if grep -q '^update-ref refs/heads/held' "$1"; then exit 1; fi
+                        awk '/^pick / && ++n == 1 { $1="reword" }
+                             /^update-ref refs\/heads\/stack-first$/ { print; print "break"; next }
+                             { print }' "$1" > "$1.new"
+                        mv "$1.new" "$1"
+                    "#,
+                    )?;
+                    let mut args = vec!["rebase", "-i"];
+                    if use_config {
+                        repo.git(&["config", "rebase.updateRefs", "true"])?;
+                    } else {
+                        args.push("--update-refs");
+                    }
+                    args.push("base");
+                    checked(
+                        repo.command(tool)
+                            .args(args)
+                            .env("GIT_SEQUENCE_EDITOR", &sequence)
+                            .env("GIT_EDITOR", &title),
+                    )?;
+                    assert_eq!(
+                        repo.git(&["rev-parse", "stack-first", "stack-second", "held"])?
+                            .stdout,
+                        before
+                    );
+                    checked(repo.command(tool).args(["rebase", "--continue"]))?;
+                    assert_eq!(repo.git(&["rev-parse", "held"])?.stdout, original);
+                    assert_eq!(
+                        repo.git(&["rev-parse", "stack-first", "stack-second"])?
+                            .stdout,
+                        repo.git(&["rev-parse", "HEAD~2", "HEAD~1"])?.stdout
+                    );
+                    assert_eq!(
+                        repo.git(&["reflog", "show", "-1", "--format=%gs", "stack-first"])?
+                            .stdout,
+                        b"rewritten during rebase\n"
+                    );
+                    assert!(!repo.root().join(".git/rebase-merge").exists());
+                    repo.git(&["fsck", "--strict"])?;
+                    refs_after.push(repo.git(&["show-ref"])?.stdout);
+                }
+                assert_eq!(refs_after[0], refs_after[1], "{hash}/{refs}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn interactive_autosquash_matches_git_with_duplicate_and_chained_targets() -> Result {
     for hash in ["sha1", "sha256"] {
         for refs in ["files", "reftable"] {
@@ -559,6 +643,8 @@ fn interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting() -> R
                 repo.write("topic", b"topic bytes\n")?;
                 repo.git(&["add", "topic"])?;
                 repo.git(&["commit", "-qm", "topic"])?;
+                repo.git(&["branch", "stacked"])?;
+                repo.git(&["commit", "--allow-empty", "-qm", "tip"])?;
                 repo.git(&["sparse-checkout", "set", "--sparse-index", "visible"])?;
                 assert!(!repo.root().join("hidden/tracked").exists());
                 let before = repo.git(&["rev-parse", "HEAD"])?.stdout;
@@ -567,22 +653,11 @@ fn interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting() -> R
                     "sed 's/^pick /reword /' \"$1\" > \"$1.new\"; mv \"$1.new\" \"$1\"",
                 )?;
                 let editor = repo.script("editor", "printf 'rewritten topic\\n' > \"$1\"")?;
-                let unsafe_option = repo
-                    .command(RGIT)
-                    .args(["rebase", "-i", "--update-refs", "base"])
-                    .env("GIT_SEQUENCE_EDITOR", &sequence)
-                    .output()?;
-                assert_eq!(unsafe_option.status.code(), Some(128));
-                assert!(
-                    String::from_utf8_lossy(&unsafe_option.stderr)
-                        .contains("interactive rebase with --update-refs")
-                );
-                assert_eq!(repo.git(&["rev-parse", "HEAD"])?.stdout, before);
-                assert!(!repo.root().join(".git/rebase-merge").exists());
+                let stacked = repo.git(&["rev-parse", "stacked"])?.stdout;
                 let cut = "integration.interactive-advanced";
                 let output = repo
                     .command(RGIT)
-                    .args(["rebase", "-i", "base"])
+                    .args(["rebase", "-i", "--update-refs", "base"])
                     .env("GIT_SEQUENCE_EDITOR", &sequence)
                     .env("GIT_EDITOR", &editor)
                     .env("RGIT_FAILPOINT", format!("{cut}:abort"))
@@ -618,6 +693,10 @@ fn interactive_rebase_recovers_a_durable_cursor_by_continuing_or_aborting() -> R
                 );
                 let after = repo.git(&["rev-parse", "HEAD"])?.stdout;
                 assert_eq!(after == before, action == "--abort");
+                assert_eq!(
+                    repo.git(&["rev-parse", "stacked"])?.stdout == stacked,
+                    action == "--abort"
+                );
                 assert!(repo.git(&["status", "--porcelain"])?.stdout.is_empty());
                 assert_eq!(fs::read(repo.root().join("topic"))?, b"topic bytes\n");
                 assert!(!repo.root().join("hidden/tracked").exists());
@@ -774,13 +853,23 @@ fn native_apfs_interactive_patch_and_rebase_gates() -> Result {
                     repo.git(&["add", "mapped"])?;
                     repo.git(&["commit", "-qm", "mapped"])?;
                     repo.git(&["commit", "--allow-empty", "-qm", "topic"])?;
+                    repo.git(&["branch", "stacked"])?;
+                    repo.git(&["commit", "--allow-empty", "-qm", "tip"])?;
+                    let prior = repo.git(&["rev-parse", "stacked"])?.stdout;
                     let output = checked(
                         repo.command("python3")
                             .arg("-I")
                             .arg(&helper)
                             .arg(repo.root())
                             .arg(phase)
-                            .args(["::command::", RGIT, "rebase", "-i", "HEAD^"])
+                            .args([
+                                "::command::",
+                                RGIT,
+                                "rebase",
+                                "-i",
+                                "--update-refs",
+                                "HEAD~2",
+                            ])
                             .args([
                                 "::command::",
                                 "::stdin-yes::",
@@ -817,6 +906,7 @@ fn native_apfs_interactive_patch_and_rebase_gates() -> Result {
                     assert_eq!(repo.git(&["show", ":mapped"])?.stdout, changed);
                     assert_eq!(repo.git(&["show", "HEAD:mapped"])?.stdout, original);
                     assert_eq!(fs::read(repo.root().join("mapped"))?, original);
+                    assert_eq!(repo.git(&["rev-parse", "stacked"])?.stdout, prior);
                     assert!(!repo.root().join(".git/rgit-integration").exists());
                 }
             }

@@ -404,6 +404,95 @@ fn bundle_filters_heads_and_verifies_pack_across_backends() -> Result {
     Ok(())
 }
 
+#[test]
+fn filtered_v3_bundles_exchange_with_git_across_storage_formats() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let (_tmp, root) = native_fixture()?;
+            let source = root.join("source");
+            if !init(&source, hash, refs)? {
+                continue;
+            }
+            let tip = commit(&source, b"test blob with enough bytes to be filtered\n")?;
+            let blob = String::from_utf8(git(&source, &["rev-parse", "HEAD:mapped"])?.stdout)?;
+            let tree = String::from_utf8(git(&source, &["rev-parse", "HEAD^{tree}"])?.stdout)?;
+            for filter in [
+                "blob:none",
+                "blob:limit=10",
+                "tree:0",
+                "blob:limit=200",
+                "none",
+            ] {
+                let path = root.join("data.bundle");
+                let file = path.to_str().ok_or("bundle file")?;
+                let filter_arg = format!("--filter={filter}");
+                let mut args = vec!["bundle", "create", "--version=3", file, "--all"];
+                if filter != "none" {
+                    args.push(&filter_arg);
+                }
+                for (i, native_creates) in [true, false].into_iter().enumerate() {
+                    match native_creates {
+                        true => {
+                            run(&source, &args, 0)?;
+                        }
+                        false => {
+                            git(&source, &args)?;
+                        }
+                    }
+                    let contents = fs::read(&path)?;
+                    assert!(contents.starts_with(
+                        format!("# v3 git bundle\n@object-format={hash}\n").as_bytes()
+                    ));
+                    let receiver = root.join(format!("receiver-{i}-{filter}").replace(':', "-"));
+                    assert!(init(&receiver, hash, refs)?);
+                    let verify = ["bundle", "verify", file];
+                    assert_eq!(
+                        run(&receiver, &verify, 0)?.stdout,
+                        git(&receiver, &verify)?.stdout
+                    );
+                    let heads = ["bundle", "list-heads", file];
+                    let advertised = git(&receiver, &heads)?.stdout;
+                    assert_eq!(run(&receiver, &heads, 0)?.stdout, advertised);
+                    let unbundle = ["bundle", "unbundle", file];
+                    let output = match native_creates {
+                        true => git(&receiver, &unbundle)?,
+                        false => run(&receiver, &unbundle, 0)?,
+                    };
+                    assert_eq!(output.stdout, advertised);
+                    let objects = git(
+                        &receiver,
+                        &[
+                            "cat-file",
+                            "--batch-all-objects",
+                            "--batch-check=%(objectname)",
+                        ],
+                    )?;
+                    let ids = String::from_utf8(objects.stdout)?;
+                    assert!(ids.lines().any(|id| id == tip));
+                    assert_eq!(ids.lines().any(|id| id == tree.trim()), filter != "tree:0");
+                    assert_eq!(
+                        ids.lines().any(|id| id == blob.trim()),
+                        matches!(filter, "blob:limit=200" | "none")
+                    );
+                    let promisor = fs::read_dir(receiver.join(".git/objects/pack"))?
+                        .collect::<std::io::Result<Vec<_>>>()?
+                        .iter()
+                        .any(|entry| {
+                            entry
+                                .path()
+                                .extension()
+                                .is_some_and(|ext| ext == "promisor")
+                        });
+                    assert_eq!(promisor, filter != "none");
+                    git(&receiver, &["fsck", "--strict"])?;
+                    fs::remove_file(&path)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn add_resume_keeps_metadata_and_gitlink_in_one_index_publication() -> Result {

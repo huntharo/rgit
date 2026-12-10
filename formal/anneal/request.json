@@ -7,10 +7,11 @@
     "edition": "2024",
     "target": "x86_64-unknown-linux-gnu",
     "source_files": [
-      "src/lib.rs",
+      "src/bundle.rs",
       "src/commit_graph.rs",
       "src/dag.rs",
       "src/index.rs",
+      "src/lib.rs",
       "src/merge.rs",
       "src/oid.rs",
       "src/pack.rs",
@@ -28,6 +29,9 @@
   "scope": {
     "kind": "selected_unit",
     "roots": [
+      "bundle::capability_delimiter",
+      "bundle::capability_key_byte",
+      "bundle::capability_value_byte",
       "commit_graph::last_edge",
       "dag::reached_from_both",
       "merge::binary_byte",

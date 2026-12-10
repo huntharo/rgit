@@ -29,6 +29,36 @@ pub struct SubmoduleStatus {
 }
 
 impl Repository {
+    /// Locate the enclosing worktree that has this repository as a gitlink.
+    pub fn superproject_worktree(&self) -> Result<Option<PathBuf>, Error> {
+        let Some(worktree) = self.work_dir() else {
+            return Ok(None);
+        };
+        for parent in worktree.ancestors().skip(1) {
+            let root = Anchor::open(parent, crate::fsx::Root::Worktree)?;
+            if root.lstat(b".git")?.is_none() {
+                continue;
+            }
+            let enclosing = Self::discover_queries(parent)?;
+            let prefix = worktree
+                .strip_prefix(parent)
+                .map_err(|error| Error::Other(Box::new(error)))?;
+            let mut path = Vec::new();
+            for part in prefix.components() {
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(native_bytes(part.as_os_str())?);
+            }
+            return Ok(enclosing
+                .index_entries()?
+                .iter()
+                .any(|entry| entry.mode == GITLINK && entry.path == path)
+                .then(|| parent.to_path_buf()));
+        }
+        Ok(None)
+    }
+
     pub fn submodule_status(&self, recursive: bool) -> Result<Vec<SubmoduleStatus>, Error> {
         let mut result = Vec::new();
         self.inspect_submodules(recursive, &[], 0, &mut result)?;

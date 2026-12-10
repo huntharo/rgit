@@ -47,7 +47,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
-| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files-backend stash entries. |
+| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
 | `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
 | `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
 | `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
@@ -152,7 +152,7 @@ signature contract.
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
 | `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
-| `bundle create <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
+| `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
 | `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
@@ -161,8 +161,11 @@ merge parents. Attribution may differ in ambiguous duplicate-line alignments.
 Blame and shortlog apply mailmap by default and accept `--mailmap` and
 `--no-mailmap`. Archive selects attributes from the exported tree.
 ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
-Archive and bundle output is buffered and bounded. Bundle filters and
-shallow bundle creation are outside this contract.
+Archive and bundle output is buffered and bounded. Bundle creation selects
+v3 for SHA-256, `--version=3`, or a supported filter. Supported filters are
+`blob:none`, `blob:limit=<bytes>`, and `tree:0`. Filtered unbundle installs a
+promisor pack. A later operation that needs an omitted object still requires
+a source for that object. Shallow bundle creation is unsupported.
 
 Bisect scores each candidate by the smaller half of the remaining range,
 counting each reachable commit once. Skipped commits remain in the range but
@@ -182,7 +185,7 @@ worktree or index values. C Git can resume or reset a completed transition.
 | `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path bytes and apply the working-tree conversion rules. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. |
 | `format-patch [-o <dir>\|--stdout] [-n <count>] [<base>..<tip>\|<revision>]` | Emit deterministic UTF-8 patch mail for linear history, with per-commit diffstats. By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [--continue\|--skip\|--abort] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages. Files refs, SHA-1 and SHA-256, and a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. |
-| `grep [-n] [-i] [-l\|-c] [-F] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked regular worktree files or committed trees. Exit 0 on matches, 1 on no match, and 128 on a search error. Skip files containing NUL. Case folding and character classes are ASCII. |
+| `grep [-n] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-E] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, and 128 on a search error. |
 | `notes [--ref <ref>] [list\|show\|add\|append\|copy\|edit\|remove\|prune\|merge]` | Read flat and hexadecimal fanout notes trees and write standard notes commits on both ref backends. Notes accept `-m` and `-F`, default to HEAD, and select the ref from `--ref`, `GIT_NOTES_REF`, `core.notesRef`, then `refs/notes/commits`. |
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
 | `hash-object [-w] [-t <type>] (--stdin\|<file>...)` | Hash raw object bytes and optionally store a loose object. Uses the repository hash, or SHA-1 outside a repository. |
@@ -207,9 +210,13 @@ commits and empty commits are outside this slice. Reports and patch rendering
 can differ in whitespace and hunk selection.
 
 Basic grep expressions support literals, dot, brackets and ASCII classes,
-anchors, and repetition with `*`. Grouping, backreferences, and regex
-alternation are outside this slice. Paths after `--` are literal paths or
-directory prefixes. Search and patch context matching have fixed work budgets.
+anchors, and repetition with `*`. Extended expressions add grouping,
+alternation and bounded repetition. Word boundaries and case folding are
+ASCII. Repeated `-e` patterns form alternatives. Backreferences and Boolean
+pattern operators are unsupported. Paths accept literal names, directory
+prefixes and globs. Search and patch context matching have fixed work budgets.
+Grep counts lines present in the file. Some C Git regex searches can also
+report a zero-length match after the final newline.
 
 Files-ref batches prepare all checks and acquire publication locks before
 committing. Each files-ref rename remains separately visible to readers and
@@ -844,7 +851,8 @@ persistent creation-token caches, and seeding shallow history are outside this
 contract. Invalid bundle URLs, inconsistent ranges, unverified bundles, and
 unsatisfied prerequisites fail the operation. A fetch may retain an earlier
 verified seed pack if a later step fails. Standalone `bundle verify` and
-`bundle unbundle` still require complete bundles.
+`bundle unbundle` recognize the supported v3 filters without consulting a
+remote.
 
 Push defaults to the current branch and prefers its configured push remote.
 Push accepts branch or tag mappings, deletions and `--tags`. A plain push
@@ -925,9 +933,12 @@ marks each side, `--cherry-mark` marks or counts patches that appear on both
 sides, and `--cherry-pick` omits both copies. Patch comparison uses the
 same stable patch signatures as `cherry`.
 
-With `rebase --update-refs`, eligible local branches follow rewritten
-commits. Branches checked out in another worktree are skipped. The rebase
-journal retains expected and rewritten OIDs for the final CAS transaction.
+With `rebase --update-refs` or `rebase.updateRefs=true`, eligible local branches
+follow rewritten commits. Branches checked out in another worktree are
+skipped. `--no-update-refs` overrides the configuration. In interactive
+mode, `update-ref` todo steps record the current replay tip at their position.
+The rebase journal retains expected and rewritten OIDs for the final CAS
+transaction.
 A reftable batch publishes together. Files refs publish individually after
 all locks and expectations are checked. After interruption during final ref
 publication, `--continue` recognizes refs already at their expected rewritten
@@ -988,7 +999,8 @@ the supported repository shapes.
   discovered index or pack before it opens. Persistent missing MIDX packs
   and invalid pack data remain hard errors.
 - GC traverses HEAD, refs, reflogs and the index, including sparse trees
-  and supported linked worktrees. It removes reachable loose copies after
+  and linked worktrees on both ref backends when run from the main worktree.
+  It removes reachable loose copies after
   verifying their packed replacements. Unreachable loose copies observe a
   14-day default grace period. `gc.pruneExpire` and `--prune` accept Git
   timestamps, ISO dates, relative dates with `ago`, `now`, `all`, and
@@ -998,9 +1010,10 @@ the supported repository shapes.
   retained. `--aggressive` grows the bounded delta window from 4 to 16.
   Kept packs and cruft packs are preserved.
 - GC expires reflogs, packs direct files refs with peeled tag entries or
-  compacts a reftable stack, and writes the reachable commit-graph unless
+  compacts the main reftable stack, and writes the reachable commit-graph unless
   disabled by configuration. `--auto` runs in the foreground using
-  `gc.auto` and `gc.autoPackLimit`.
+  `gc.auto` and `gc.autoPackLimit`. Linked reftable worktree logs contribute
+  reachability roots and retain their entries during GC.
 - Maintenance takes `objects/maintenance.lock` for the task sequence and
   supports repeated `--task` options. The loose-object task first observes
   which objects already have a packed copy, then packs a bounded batch and
@@ -1104,7 +1117,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `interpret-trailers [--trailer <key>[=:]<value>] [--where <position>] [--if-exists <action>] [--if-missing <action>] [--only-trailers] [--only-input] [--unfold] [--parse] [--in-place] [<file>...]` | Read or edit the final trailer block and preserve any patch after the divider. In-place edits use a lock and atomic rename. External trailer commands are refused. |
 | `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
 | `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--count`, `--objects`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
-| `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, abbreviated ref names, per-worktree and shared Git directories, worktree prefix, location predicates, and hash/ref formats. |
+| `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
 | `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
 | `check-attr [-a] [-z] [--stdin] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. Named attributes include unspecified values. |
@@ -1151,7 +1164,10 @@ rules and preserve paths outside the worktree projection. Merge and rebase
 can materialize conflicted paths outside the rules so they can be resolved.
 A normal worktree writer can publish an expanded index while leaving `index.sparse`
 enabled. `sparse-checkout reapply` collapses eligible directories again.
-Stash still refuses a sparse index before publication.
+Stash records complete trees while leaving absent skipped paths outside the
+worktree. Cleanup preserves the sparse-directory index. Applying a stash may
+materialize changed paths outside the current cone, expanding the affected
+sparse-directory entries.
 
 Sparse checkout records the intended projection in `.git/rgit-sparse-checkout`
 before changing the worktree. It then publishes patterns, configuration and
@@ -1202,7 +1218,7 @@ objects. Reftable publishes the ref batch in one manifest replacement.
 `rebase -i [<upstream>]` opens a todo for the selected linear commits.
 An omitted upstream uses the current branch's tracking configuration.
 Commands are `pick`, `reword`, `edit`, `squash`, `fixup` (including `-c`
-and `-C`), `drop`, `break`, `exec`, `label`, `reset`, and `merge`, with
+and `-C`), `drop`, `break`, `exec`, `label`, `reset`, `merge`, and `update-ref`, with
 their Git single-letter aliases. `merge` accepts one earlier label and
 optional `-c` or `-C` to take the source commit's message and author. `-c`
 opens the message for editing. `--edit-todo` edits remaining
@@ -1213,8 +1229,8 @@ stopped conflict steps. A failed or interrupted `exec` can be continued or
 skipped. See [ADR-0007](decisions/0007-hardened-external-execution.md).
 
 Interactive mode accepts explicit commit IDs in the todo. A root rebase
-without `--onto` must start with the original root commit. Interactive
-`--update-refs`, automatic reconstruction of merge topology, splitting a
+without `--onto` must start with the original root commit. Automatic
+reconstruction of merge topology, splitting a
 commit into multiple commits at an `edit` stop, and shell grammar in
 `exec` are outside this slice.
 

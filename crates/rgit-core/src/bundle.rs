@@ -7,6 +7,7 @@ use std::{
 };
 
 use rgit_kernel::{
+    bundle::{capability_delimiter, capability_key_byte, capability_value_byte},
     oid::{HashKind, ObjectKind, Oid},
     refname::validate_refname,
 };
@@ -43,6 +44,17 @@ pub struct BundleHeader {
 }
 
 impl BundleHeader {
+    pub fn object_format(&self) -> &'static str {
+        match self.hash {
+            HashKind::Sha1 => "sha1",
+            HashKind::Sha256 => "sha256",
+        }
+    }
+
+    pub fn filter(&self) -> Option<impl std::fmt::Display> {
+        self.filter
+    }
+
     /// Read the header and leave the file positioned at the start of the pack.
     pub fn read(file: &mut File) -> Result<Self, Error> {
         let mut reader = BufReader::new(file.take(MAX_HEADER));
@@ -55,6 +67,14 @@ impl BundleHeader {
 
 impl Repository {
     pub fn create_bundle(&self, revisions: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+        self.create_bundle_version(revisions, None)
+    }
+
+    pub fn create_bundle_version(
+        &self,
+        revisions: &[Vec<u8>],
+        version: Option<u8>,
+    ) -> Result<Vec<u8>, Error> {
         let common = self.common_anchor()?;
         check_object_store(&common)?;
         if common.lstat(b"shallow")?.is_some() {
@@ -66,7 +86,14 @@ impl Repository {
         let mut reader = ReadSession::new(&db);
         let refs = self.references()?;
         let mut heads = BTreeMap::new();
+        let mut head_order = Vec::new();
+        let mut advertise = |name: Vec<u8>, id| {
+            if heads.insert(name.clone(), id).is_none() {
+                head_order.push(name);
+            }
+        };
         let mut exclusions = Vec::new();
+        let mut filter = None;
         for arg in revisions {
             match arg.as_slice() {
                 b"--all" | b"--branches" | b"--tags" => {
@@ -75,14 +102,20 @@ impl Repository {
                             || (arg == b"--branches" && reference.name.starts_with(b"refs/heads/"))
                             || (arg == b"--tags" && reference.name.starts_with(b"refs/tags/"))
                         {
-                            heads.insert(reference.name.clone(), reference.id.oid());
+                            advertise(reference.name.clone(), reference.id.oid());
                         }
                     }
                     if arg == b"--all"
                         && let Some(id) = self.inner.head_id()?
                     {
-                        heads.insert(b"HEAD".to_vec(), id);
+                        advertise(b"HEAD".to_vec(), id);
                     }
+                }
+                arg if arg.starts_with(b"--filter=") => {
+                    if filter.is_some() {
+                        return Err(Error::UnsupportedCapability("multiple bundle filters"));
+                    }
+                    filter = Some(Filter::parse(&arg[9..]).map_err(boxed)?);
                 }
                 arg if arg.starts_with(b"-") => {
                     return Err(Error::UnsupportedCapability("bundle revision option"));
@@ -116,11 +149,21 @@ impl Repository {
                         })
                         .ok_or(Error::UnsupportedCapability("bundle tips must name refs"))?
                     };
-                    heads.insert(full, id);
+                    advertise(full, id);
                 }
             }
         }
         let hash = self.object_hash();
+        let version = version.unwrap_or(if hash == HashKind::Sha1 && filter.is_none() {
+            2
+        } else {
+            3
+        });
+        if version != 3 && !(version == 2 && hash == HashKind::Sha1 && filter.is_none()) {
+            return Err(Error::UnsupportedCapability(
+                "bundle version for this object format or filter",
+            ));
+        }
         exclusions.sort_unstable();
         exclusions.dedup();
         let excluded = closure(
@@ -143,20 +186,34 @@ impl Repository {
             &mut done,
             |id, object| pack.add(id, object),
             &excluded,
-            &mut WalkChecks::default(),
+            &mut WalkChecks {
+                filter,
+                omit_present: true,
+                ..WalkChecks::default()
+            },
         )?;
         // A pack can reuse trees/blobs from any explicitly excluded commit.
         // Advertise those commits even if they are outside the positive DAG.
-        let mut output = match hash {
-            HashKind::Sha1 => b"# v2 git bundle\n".to_vec(),
-            HashKind::Sha256 => b"# v3 git bundle\n@object-format=sha256\n".to_vec(),
+        let mut output = if version == 2 {
+            b"# v2 git bundle\n".to_vec()
+        } else {
+            match hash {
+                HashKind::Sha1 => b"# v3 git bundle\n@object-format=sha1\n".to_vec(),
+                HashKind::Sha256 => b"# v3 git bundle\n@object-format=sha256\n".to_vec(),
+            }
         };
+        if let Some(filter) = filter {
+            writeln!(output, "@filter={filter}")?;
+        }
         // Retaining the original exclusion roots also covers shared objects
         // whose prerequisite commit is not an immediate parent of a tip.
         for id in exclusions {
             writeln!(output, "-{} prerequisite", ObjectId::from(id))?;
         }
-        for (name, oid) in heads {
+        for (name, oid) in head_order
+            .into_iter()
+            .filter_map(|name| heads.get(&name).copied().map(|id| (name, id)))
+        {
             write!(output, "{} ", ObjectId::from(oid))?;
             output.extend_from_slice(&name);
             output.push(b'\n');
@@ -170,24 +227,29 @@ impl Repository {
     /// Check the header, prerequisite closure, checksum, deltas and connectivity.
     pub fn verify_bundle(&self, mut file: File) -> Result<BundleHeader, Error> {
         let header = BundleHeader::read(&mut file)?;
-        if header.filter.is_some() {
-            return Err(Error::UnsupportedCapability(
-                "filtered bundle verification requires a partial transfer",
-            ));
-        }
         self.decode_bundle(&header, file, None)?;
         Ok(header)
     }
 
     /// Validate and publish objects through pack quarantine, without updating refs.
     pub fn unbundle(&self, file: File) -> Result<BundleHeader, Error> {
-        self.unbundle_transport(file, None, None, || Ok(()))
+        self.install_bundle(file, None, None, || Ok(()))
     }
 
     pub(crate) fn unbundle_transport(
         &self,
-        mut file: File,
+        file: File,
         filter: Option<Filter>,
+        cancellation: Option<&Cancellation>,
+        configure: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<BundleHeader, Error> {
+        self.install_bundle(file, Some(filter), cancellation, configure)
+    }
+
+    fn install_bundle(
+        &self,
+        mut file: File,
+        transfer_filter: Option<Option<Filter>>,
         cancellation: Option<&Cancellation>,
         configure: impl FnOnce() -> Result<(), Error>,
     ) -> Result<BundleHeader, Error> {
@@ -196,7 +258,8 @@ impl Repository {
         let objects = common.sub(b"objects")?;
         objects.sub(b"pack")?;
         let header = BundleHeader::read(&mut file)?;
-        if header.filter.is_some() && header.filter != filter {
+        if header.filter.is_some() && transfer_filter.is_some_and(|filter| header.filter != filter)
+        {
             return Err(Error::UnsupportedCapability(
                 "bundle filter differs from the requested transfer",
             ));
@@ -370,26 +433,38 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
         if row.is_empty() {
             break;
         }
-        if row.starts_with(b"@") {
+        if let Some(capability) = row.strip_prefix(b"@") {
             if !v3 || !heads.is_empty() || !prerequisites.is_empty() {
                 return Err(malformed());
             }
-            if let Some(spec) = row.strip_prefix(b"@filter=") {
-                if filter.is_some() {
-                    return Err(malformed());
-                }
-                filter = Some(Filter::parse(spec).map_err(boxed)?);
-                continue;
-            }
-            if explicit_hash {
+            let separator = capability
+                .iter()
+                .copied()
+                .position(capability_delimiter)
+                .ok_or_else(malformed)?;
+            let (key, value) = (&capability[..separator], &capability[separator + 1..]);
+            if key.is_empty()
+                || value.is_empty()
+                || !key.iter().copied().all(capability_key_byte)
+                || !value.iter().copied().all(capability_value_byte)
+            {
                 return Err(malformed());
             }
-            hash = match row {
-                b"@object-format=sha1" => HashKind::Sha1,
-                b"@object-format=sha256" => HashKind::Sha256,
+            match key {
+                b"filter" if filter.is_none() => {
+                    filter = Some(Filter::parse(value).map_err(boxed)?)
+                }
+                b"object-format" if !explicit_hash => {
+                    hash = match value {
+                        b"sha1" => HashKind::Sha1,
+                        b"sha256" => HashKind::Sha256,
+                        _ => return Err(Error::UnsupportedCapability("bundle object format")),
+                    };
+                    explicit_hash = true;
+                }
+                b"filter" | b"object-format" => return Err(malformed()),
                 _ => return Err(Error::UnsupportedCapability("bundle capability")),
-            };
-            explicit_hash = true;
+            }
             continue;
         }
         let prerequisite = row.starts_with(b"-");
@@ -448,6 +523,7 @@ fn check_cancel(cancellation: Option<&Cancellation>) -> Result<(), Error> {
 #[derive(Default)]
 struct WalkChecks<'a> {
     filter: Option<Filter>,
+    omit_present: bool,
     cancellation: Option<&'a Cancellation>,
     omitted: BTreeMap<Oid, ObjectKind>,
 }
@@ -507,7 +583,11 @@ fn walk(
     let mut bytes = 0u64;
     while let Some((id, expected)) = pending.pop() {
         check_cancel(checks.cancellation)?;
-        if let Some(&kind) = exclude.get(&id).or_else(|| seen.get(&id)) {
+        if let Some(&kind) = exclude
+            .get(&id)
+            .or_else(|| seen.get(&id))
+            .or_else(|| expected.and_then(|_| checks.omitted.get(&id)))
+        {
             if expected.is_some_and(|expected| expected != kind) {
                 return Err(store_corrupt("Bundle object link type mismatch"));
             }
@@ -524,6 +604,15 @@ fn walk(
         };
         if expected.is_some_and(|expected| expected != object.kind) {
             return Err(store_corrupt("Bundle object link type mismatch"));
+        }
+        if expected.is_some()
+            && checks.omit_present
+            && checks
+                .filter
+                .is_some_and(|filter| filter.omits(object.kind, object.data.len()))
+        {
+            checks.omit(id, object.kind)?;
+            continue;
         }
         let edges = links(hash, &object).map_err(boxed)?;
         count += edges.len();

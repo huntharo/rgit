@@ -10,6 +10,16 @@ open Trusted.MirAst Trusted.MirSemantics
 
 def byte (n : Nat) : Val := .scalar ⟨.i8, false, BitVec.ofNat 128 n⟩
 
+/-- The first equals sign separates the capability name from its value. -/
+def bundleDelimiter (n : Nat) : Val := .bool (n == 61)
+
+/-- Bundle capability names use lowercase ASCII letters and hyphen. -/
+def bundleKeyByte (n : Nat) : Val :=
+  .bool (n == 45 || decide (97 ≤ n ∧ n ≤ 122))
+
+/-- Capability values use the visible ASCII alphabet, without space or DEL. -/
+def bundleValueByte (n : Nat) : Val := .bool (decide (33 ≤ n ∧ n ≤ 126))
+
 /-- The upper half of the byte alphabet marks the final octopus parent. -/
 def terminalEdge (n : Nat) : Val := .bool (decide (128 ≤ n))
 
@@ -101,6 +111,9 @@ noncomputable def returnsByteFunction (p : Program) (identity : String) (result 
 
 noncomputable def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
+    returnsByteFunction p "rust-path-v1::bundle::capability_delimiter" bundleDelimiter ∧
+    returnsByteFunction p "rust-path-v1::bundle::capability_key_byte" bundleKeyByte ∧
+    returnsByteFunction p "rust-path-v1::bundle::capability_value_byte" bundleValueByte ∧
     returnsByteFunction p "rust-path-v1::commit_graph::last_edge" terminalEdge ∧
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
     returnsByteFunction p "rust-path-v1::merge::binary_byte" mergeBinary ∧

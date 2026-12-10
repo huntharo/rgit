@@ -130,7 +130,7 @@ impl<'a> SparseWorking<'a> {
         let projection = Projection {
             enabled: true,
             cone: repo.sparse_checkout_cone()?,
-            sparse: false,
+            sparse: repo.config_bool("index.sparse")?.unwrap_or(false),
             bytes,
         };
         Ok(Some(Self {
@@ -155,6 +155,49 @@ impl<'a> SparseWorking<'a> {
             fold: self.fold,
             budget: glob::budget(),
         })
+    }
+
+    pub(super) fn stash_index(
+        &self,
+        repo: &LocalRepository,
+        current: Option<&[u8]>,
+        tree: &super::switch::Tree,
+        skipped: &BTreeSet<Vec<u8>>,
+    ) -> Result<Vec<u8>, Error> {
+        let hash = repo.hash();
+        let version = repo.index_version(current)?;
+        let mut rows = tree.iter().map(|(path, leaf)| {
+            let mut row = super::switch::entry(path, *leaf);
+            row.skip_worktree = skipped.contains(path);
+            row
+        });
+        if !self.projection.sparse {
+            return super::switch::encode_index(hash, version, &rows.collect::<Vec<_>>());
+        }
+        let Matcher::Cone(cone) = self.projection.matcher(self.fold)? else {
+            return Err(Error::UnsupportedCapability(
+                "sparse index requires cone mode",
+            ));
+        };
+        let mut trees = BTreeMap::new();
+        let rows = collapse_entries(
+            rows.by_ref().map(StoredEntry::from).collect(),
+            &cone,
+            self.fold,
+            hash,
+            &mut trees,
+        )?;
+        let rows: Vec<_> = rows.iter().map(StoredEntry::kernel_entry).collect();
+        let mut bytes = encode_native_index_with_sparse(&rows, version.max(3), hash, true)?;
+        bytes.extend_from_slice(hash_bytes(hash, &bytes)?.as_slice());
+        for (id, data) in trees {
+            let written =
+                super::object::install_object(&repo.common, hash, ObjectKind::Tree, &data)?;
+            if written != id {
+                return Err(WorkflowError::Malformed("sparse tree ID").into());
+            }
+        }
+        Ok(bytes)
     }
 }
 

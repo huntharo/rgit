@@ -13,8 +13,8 @@ use rgit_core::{
 };
 
 use crate::{
-    Command, Result, identity, integration_request, investigation, os_bytes, stripspace,
-    worktree_prefix, write_entry_path,
+    Command, Result, identity, integration_request, os_bytes, stripspace, worktree_prefix,
+    write_entry_path,
 };
 
 #[derive(Subcommand)]
@@ -113,13 +113,37 @@ pub struct Grep {
     line_number: bool,
     #[arg(short = 'i', long)]
     ignore_case: bool,
-    #[arg(short = 'l', long)]
+    #[arg(short = 'l', long, group = "grep_summary", visible_alias = "name-only")]
     files_with_matches: bool,
-    #[arg(short = 'c', long, conflicts_with = "files_with_matches")]
+    #[arg(short = 'L', long, group = "grep_summary")]
+    files_without_match: bool,
+    #[arg(short = 'c', long, group = "grep_summary")]
     count: bool,
-    #[arg(short = 'F', long)]
+    #[arg(short = 'F', long, overrides_with = "extended_regexp")]
     fixed_strings: bool,
-    #[arg(short = 'e', allow_hyphen_values = true)]
+    #[arg(short = 'E', long, overrides_with = "fixed_strings")]
+    extended_regexp: bool,
+    #[arg(short = 'v', long)]
+    invert_match: bool,
+    #[arg(short = 'w', long)]
+    word_regexp: bool,
+    #[arg(short = 'A', long)]
+    after_context: Option<usize>,
+    #[arg(short = 'B', long)]
+    before_context: Option<usize>,
+    #[arg(long)]
+    context: Option<usize>,
+    #[arg(long)]
+    heading: bool,
+    #[arg(long = "break")]
+    file_break: bool,
+    #[arg(long, group = "grep_source")]
+    cached: bool,
+    #[arg(long, group = "grep_source")]
+    untracked: bool,
+    #[arg(long, group = "grep_source")]
+    no_index: bool,
+    #[arg(short = 'e', long = "regexp", allow_hyphen_values = true)]
     patterns: Vec<OsString>,
     operands: Vec<OsString>,
     #[arg(last = true)]
@@ -444,15 +468,21 @@ fn write_batch_object(
 }
 
 fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
-    let repo = Repository::discover_scripting(directory)?;
+    use rgit_core::grep::{Matches, Query, Source};
+
+    let repo = if args.no_index {
+        None
+    } else {
+        Some(Repository::discover_scripting(directory)?)
+    };
     let mut patterns = bytes(&args.patterns)?;
-    let revs = if patterns.is_empty() {
-        let (pattern, revs) = args
+    let operands = if patterns.is_empty() {
+        let (pattern, operands) = args
             .operands
             .split_first()
             .ok_or("grep requires a pattern")?;
         patterns.push(os_bytes(pattern)?.to_vec());
-        revs
+        operands
     } else {
         &args.operands
     };
@@ -460,61 +490,131 @@ fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
         .iter()
         .flat_map(|pattern| pattern.split(|&b| b == b'\n').map(<[u8]>::to_vec))
         .collect();
-    let prefix = if repo.work_dir().is_some() {
-        worktree_prefix(&repo, directory)?
-    } else {
-        Vec::new()
+    let prefix = match &repo {
+        Some(repo) if repo.work_dir().is_some() => worktree_prefix(repo, directory)?,
+        _ => Vec::new(),
     };
-    let mut paths = investigation::paths(&repo, directory, &args.paths)?;
-    if args.paths.is_empty() && !prefix.is_empty() {
+    let mut paths = Vec::new();
+    let mut revisions = Vec::new();
+    let mut parsing_paths = args.no_index;
+    for operand in operands {
+        let raw = os_bytes(operand)?;
+        if !parsing_paths {
+            let repo = repo.as_ref().ok_or("grep revisions require a repository")?;
+            match repo.resolve(raw) {
+                Ok(_) => {
+                    revisions.push(raw.to_vec());
+                    continue;
+                }
+                Err(error) if !args.paths.is_empty() => return Err(error.into()),
+                Err(Error::Store(error))
+                    if matches!(
+                        *error,
+                        rgit_core::store::Error::MissingRef(_)
+                            | rgit_core::store::Error::InvalidRef(_)
+                    ) =>
+                {
+                    parsing_paths = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        paths.push(crate::repo_relative(&prefix, raw)?);
+    }
+    for path in &args.paths {
+        paths.push(crate::repo_relative(&prefix, os_bytes(path)?)?);
+    }
+    if paths.is_empty() && !prefix.is_empty() {
         paths.push(prefix.clone());
     }
-    let matches = repo.grep(
-        &rgit_core::grep::Query {
-            patterns: &patterns,
-            fixed: args.fixed_strings,
-            ignore_case: args.ignore_case,
-            paths: &paths,
-            revisions: &bytes(revs)?,
-        },
-        |matches| {
-            let mut name = matches.name;
-            if !prefix.is_empty() {
-                let begin = if revs.is_empty() {
-                    0
-                } else {
-                    name.iter()
-                        .position(|&byte| byte == b':')
-                        .map_or(0, |i| i + 1)
-                };
-                if name[begin..]
-                    .strip_prefix(prefix.as_slice())
-                    .is_some_and(|rest| rest.starts_with(b"/"))
-                {
-                    name.drain(begin..begin + prefix.len() + 1);
+    if !revisions.is_empty() && (args.cached || args.untracked) {
+        return Err("grep tree operands cannot be combined with --cached or --untracked".into());
+    }
+    let query = Query {
+        patterns: &patterns,
+        fixed: args.fixed_strings,
+        extended: args.extended_regexp,
+        ignore_case: args.ignore_case,
+        invert: args.invert_match,
+        word: args.word_regexp,
+        without_match: args.files_without_match,
+        summary: args.files_with_matches || args.files_without_match || args.count,
+        before: args.before_context.or(args.context).unwrap_or(0),
+        after: args.after_context.or(args.context).unwrap_or(0),
+        paths: &paths,
+        revisions: &revisions,
+    };
+    let context = query.before != 0 || query.after != 0;
+    let mut printed = false;
+    let visit = |matches: Matches| {
+        let path = matches
+            .path
+            .strip_prefix(prefix.as_slice())
+            .and_then(|relative| relative.strip_prefix(b"/"))
+            .unwrap_or(&matches.path);
+        let name = if matches.revision.is_empty() {
+            path.to_vec()
+        } else {
+            [matches.revision.as_slice(), b":", path].concat()
+        };
+        if args.files_with_matches || args.files_without_match {
+            out.write_all(&name)?;
+            writeln!(out)?;
+        } else if args.count {
+            out.write_all(&name)?;
+            writeln!(out, ":{}", matches.count)?;
+        } else if matches.binary {
+            out.write_all(b"Binary file ")?;
+            out.write_all(&name)?;
+            writeln!(out, " matches")?;
+            printed = true;
+        } else {
+            if printed {
+                if args.file_break {
+                    writeln!(out)?;
+                } else if context {
+                    writeln!(out, "--")?;
                 }
             }
-            if args.files_with_matches {
+            if args.heading {
                 out.write_all(&name)?;
                 writeln!(out)?;
-            } else if args.count {
-                out.write_all(&name)?;
-                writeln!(out, ":{}", matches.lines.len())?;
-            } else {
-                for (number, line) in matches.lines {
-                    out.write_all(&name)?;
-                    if args.line_number {
-                        write!(out, ":{number}")?;
-                    }
-                    out.write_all(b":")?;
-                    out.write_all(&line)?;
-                    out.write_all(b"\n")?;
-                }
             }
-            Ok(())
-        },
-    )?;
-    Ok(u8::from(!matches))
+            let mut last: Option<usize> = None;
+            for line in matches.lines {
+                if context && last.is_some_and(|last| last + 1 < line.number) {
+                    writeln!(out, "--")?;
+                }
+                last = Some(line.number);
+                let separator = if line.selected { b":" } else { b"-" };
+                if !args.heading {
+                    out.write_all(&name)?;
+                    out.write_all(separator)?;
+                }
+                if args.line_number {
+                    write!(out, "{}", line.number)?;
+                    out.write_all(separator)?;
+                }
+                out.write_all(&line.bytes)?;
+                writeln!(out)?;
+            }
+            printed = true;
+        }
+        Ok(())
+    };
+    let found = if let Some(repo) = &repo {
+        let source = if args.cached {
+            Source::Index
+        } else if args.untracked {
+            Source::Untracked
+        } else {
+            Source::Worktree
+        };
+        repo.grep(&query, source, visit)?
+    } else {
+        rgit_core::grep::no_index(directory, &query, visit)?
+    };
+    Ok(u8::from(!found))
 }
 
 pub(crate) fn selected_notes_ref(

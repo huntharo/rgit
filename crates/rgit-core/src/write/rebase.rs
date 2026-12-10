@@ -120,6 +120,18 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn ref_updates(&self) -> impl Iterator<Item = (&Vec<u8>, Oid, Option<Oid>)> {
+        self.updates
+            .iter()
+            .flat_map(|(&old, group)| group.names.iter().map(move |name| (name, old, group.new)))
+            .chain(self.interactive.iter().flat_map(|interactive| {
+                interactive
+                    .refs
+                    .iter()
+                    .map(|(name, update)| (name, update.old, update.new))
+            }))
+    }
+
     pub fn load(git: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
         read(git, JOURNAL, LIMIT)?
             .map(|raw| Self::decode(&raw, hash))
@@ -131,8 +143,12 @@ impl State {
             || self.keep_empty
             || !self.updates.is_empty()
             || self.rewrites.is_some();
-        let mut raw = if self.interactive.is_some() {
-            b"rgit integration 5\n".to_vec()
+        let mut raw = if let Some(interactive) = &self.interactive {
+            if interactive.refs.is_empty() {
+                b"rgit integration 5\n".to_vec()
+            } else {
+                b"rgit integration 6\n".to_vec()
+            }
         } else if self.rewrites.is_some() {
             b"rgit integration 4\n".to_vec()
         } else if advanced {
@@ -264,6 +280,7 @@ impl State {
             Some(b"rgit integration 3") => 3,
             Some(b"rgit integration 4") => 4,
             Some(b"rgit integration 5") => 5,
+            Some(b"rgit integration 6") => 6,
             _ => return Err(invalid().into()),
         };
         let kind = HistoryKind::parse(chunks.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -305,7 +322,7 @@ impl State {
             (b"applying", Some(tree), None) => Phase::Applying(tree),
             (b"stopped", Some(tree), None) => Phase::Stopped(tree),
             (b"publishing", Some(worktree), Some(result)) => Phase::Publishing { worktree, result },
-            (pause, None, None) if version == 5 => Phase::Paused(Pause::decode(pause)?),
+            (pause, None, None) if version >= 5 => Phase::Paused(Pause::decode(pause)?),
             _ => return Err(invalid().into()),
         };
         let mut todo = Vec::with_capacity(count);
@@ -415,14 +432,22 @@ impl State {
         } else {
             None
         };
-        let interactive = if version == 5 {
-            Some(Interactive::decode(
+        let interactive = if version >= 5 {
+            let interactive = Interactive::decode(
                 &mut chunks,
                 hash,
                 count,
                 position,
                 root_replay,
-            )?)
+                version == 6,
+            )?;
+            if version == 6
+                && (!updates.is_empty()
+                    || matches!(&original_head, Head::Branch(name) if interactive.refs.contains_key(name)))
+            {
+                return Err(invalid().into());
+            }
+            Some(interactive)
         } else {
             None
         };

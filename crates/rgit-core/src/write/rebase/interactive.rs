@@ -47,6 +47,7 @@ pub(in crate::write) enum Control {
     Exec(Vec<u8>),
     Label(Vec<u8>),
     Reset(Vec<u8>),
+    UpdateRef(Vec<u8>),
     Merge {
         label: Vec<u8>,
         original: Option<Oid>,
@@ -69,6 +70,10 @@ impl Control {
             Self::Reset(label) => {
                 out.extend_from_slice(b"reset ");
                 out.extend_from_slice(label);
+            }
+            Self::UpdateRef(name) => {
+                out.extend_from_slice(b"update-ref ");
+                out.extend_from_slice(name);
             }
             Self::Merge {
                 label,
@@ -139,6 +144,10 @@ fn parse_line<'a>(
         }
         b"l" | b"label" if rest.is_empty() => Control::Label(label(arg)?),
         b"t" | b"reset" if rest.is_empty() => Control::Reset(label(arg)?),
+        b"u" | b"update-ref" if rest.is_empty() && arg.starts_with(b"refs/heads/") => {
+            rgit_kernel::refname::validate_refname(arg)?;
+            Control::UpdateRef(arg.to_vec())
+        }
         b"m" | b"merge" => {
             let (label_arg, tail, original, edit) = if matches!(arg, b"-c" | b"-C") {
                 let (original, rest) = word(rest);
@@ -201,6 +210,13 @@ pub(in crate::write) fn parse<'a>(
 pub(in crate::write) struct Interactive {
     pub controls: BTreeMap<usize, Control>,
     pub labels: BTreeMap<Vec<u8>, Oid>,
+    pub refs: BTreeMap<Vec<u8>, RefUpdate>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::write) struct RefUpdate {
+    pub old: Oid,
+    pub new: Option<Oid>,
 }
 
 impl Interactive {
@@ -221,6 +237,20 @@ impl Interactive {
             out.extend_from_slice(&id.to_hex()?);
             out.push(b'\n');
         }
+        if !self.refs.is_empty() {
+            if self.refs.len() > super::MAX_REF_UPDATES {
+                return Err(invalid());
+            }
+            out.extend_from_slice(format!("{}\n", self.refs.len()).as_bytes());
+            for (name, update) in &self.refs {
+                out.extend_from_slice(name);
+                out.push(b' ');
+                out.extend_from_slice(&update.old.to_hex()?);
+                out.push(b' ');
+                out.extend_from_slice(&super::hex(update.new)?);
+                out.push(b'\n');
+            }
+        }
         Ok(())
     }
 
@@ -230,9 +260,11 @@ impl Interactive {
         count: usize,
         position: usize,
         root: bool,
+        with_refs: bool,
     ) -> Result<Self, Error> {
         let mut state = Self::default();
         let mut published = std::collections::BTreeSet::new();
+        let mut refs = BTreeMap::new();
         for index in 0..count {
             let line = rows.next().ok_or_else(invalid)?;
             if line.is_empty() {
@@ -249,6 +281,11 @@ impl Interactive {
             {
                 published.insert(label.clone());
             }
+            if let Control::UpdateRef(name) = &control
+                && (!with_refs || refs.insert(name.clone(), index < position).is_some())
+            {
+                return Err(invalid());
+            }
             state.controls.insert(index, control);
         }
         let length = super::number(rows.next().ok_or_else(invalid)?)?;
@@ -262,6 +299,22 @@ impl Interactive {
                 return Err(invalid());
             }
             state.labels.insert(name, parse_oid(hash, oid)?);
+        }
+        if with_refs {
+            let length = super::number(rows.next().ok_or_else(invalid)?)?;
+            if length == 0 || length != refs.len() || length > super::MAX_REF_UPDATES {
+                return Err(invalid());
+            }
+            for _ in 0..length {
+                let (name, rest) = word(rows.next().ok_or_else(invalid)?);
+                let (old, new) = word(rest);
+                let old = parse_oid(hash, old)?;
+                let new = super::optional_oid(hash, new)?;
+                if refs.remove(name) != Some(new.is_some()) {
+                    return Err(invalid());
+                }
+                state.refs.insert(name.to_vec(), RefUpdate { old, new });
+            }
         }
         Ok(state)
     }

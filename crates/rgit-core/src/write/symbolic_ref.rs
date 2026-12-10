@@ -50,6 +50,61 @@ impl Repository {
         Ok(self.inner.ambiguous_shorthand(revision)?)
     }
 
+    /// Resolve a revision and return its full ref name when it names a ref.
+    pub fn revision_full_ref(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        let name = if name == b"@" { HEAD } else { name };
+        self.resolve(crate::BStr::new(name))?;
+        Ok(self.inner.reference_full_name(name)?)
+    }
+
+    /// Return the administrative directory that owns a Git-relative path.
+    pub fn git_path_root(&self, path: &[u8]) -> &Path {
+        let within = |directory: &[u8]| {
+            path == directory
+                || path
+                    .strip_prefix(directory)
+                    .is_some_and(|tail| tail.starts_with(b"/"))
+        };
+        let private = [
+            b"refs/bisect".as_slice(),
+            b"refs/worktree",
+            b"refs/rewritten",
+            b"logs/refs/bisect",
+            b"logs/refs/worktree",
+            b"logs/refs/rewritten",
+            b"info/sparse-checkout",
+        ];
+        let shared = [
+            b"branches".as_slice(),
+            b"hooks",
+            b"info",
+            b"logs/refs",
+            b"objects",
+            b"refs",
+            b"remotes",
+            b"rr-cache",
+            b"worktrees",
+            b"modules",
+            b"reftable",
+        ];
+        if !private.into_iter().any(within)
+            && (shared.into_iter().any(within)
+                || matches!(
+                    path,
+                    b"config"
+                        | b"packed-refs"
+                        | b"shallow"
+                        | b"gc.pid"
+                        | b"gc.log"
+                        | b"maintenance.lock"
+                ))
+        {
+            self.common_dir()
+        } else {
+            self.git_dir()
+        }
+    }
+
     pub fn revision_short_ref(&self, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         self.revision_short_ref_with_mode(name, true)
     }

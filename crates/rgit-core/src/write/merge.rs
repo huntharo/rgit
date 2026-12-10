@@ -361,11 +361,6 @@ impl Repository {
         let mut history = History::open_projected(self, request)?;
         history.hooks = hooks;
         history.sequence = sequence;
-        if sequence.is_some() && options.update_refs {
-            return Err(Error::UnsupportedCapability(
-                "interactive rebase with --update-refs",
-            ));
-        }
         let (previous, previous_tip) = history.start()?;
         let branch = options
             .branch
@@ -458,16 +453,16 @@ impl Repository {
         state.root_replay = root_replay;
         state.keep_empty = options.keep_empty;
         state.actions = actions;
+        if options.update_refs && (!up_to_date || sequence.is_some()) {
+            history.plan_update_refs(&mut state)?;
+        }
         if let Some(sequence) = sequence {
             let mut initial =
                 history.render_todo(&state, usize::from(!state.root_replay)..state.todo.len())?;
-            initial.extend_from_slice(b"\n# Commands: pick, reword, edit, squash, fixup [-c|-C], drop, break, exec, label, reset, merge\n");
+            initial.extend_from_slice(b"\n# Commands: pick, reword, edit, squash, fixup [-c|-C], drop, break, exec, label, reset, merge, update-ref\n");
             let edited = sequence.edit_todo(&initial)?;
             history.replace_todo(&mut state, usize::from(!root_replay), &edited)?;
             up_to_date = false;
-        }
-        if options.update_refs && !up_to_date {
-            history.plan_update_refs(&mut state)?;
         }
         if state.original_head != previous
             && let Some(short) = branch
@@ -757,6 +752,7 @@ impl<'a> History<'a> {
         positions: std::ops::Range<usize>,
     ) -> Result<Vec<u8>, Error> {
         let mut output = Vec::new();
+        let mut folded_start = positions.start;
         for position in positions {
             let id = state.todo[position];
             let control = state
@@ -777,6 +773,19 @@ impl<'a> History<'a> {
                 );
             }
             output.push(b'\n');
+            if !state.action(position + 1).folds() {
+                if state.interactive.is_none() && !state.updates.is_empty() {
+                    for id in &state.todo[folded_start..=position] {
+                        if let Some(group) = state.updates.get(id) {
+                            for name in group.names.iter().rev() {
+                                Control::UpdateRef(name.clone()).write(&mut output)?;
+                                output.extend_from_slice(b"\n\n");
+                            }
+                        }
+                    }
+                }
+                folded_start = position + 1;
+            }
         }
         Ok(output)
     }
@@ -795,10 +804,25 @@ impl<'a> History<'a> {
         let mut actions: Vec<_> = (0..start).map(|position| state.action(position)).collect();
         let interactive = state.interactive.get_or_insert_with(Interactive::default);
         interactive.controls.retain(|&position, _| position < start);
+        let mut previous_refs = std::mem::take(&mut interactive.refs);
+        for (old, group) in std::mem::take(&mut state.updates) {
+            for name in group.names {
+                previous_refs.insert(name, interactive::RefUpdate { old, new: None });
+            }
+        }
         let mut labels = BTreeSet::new();
         for control in interactive.controls.values() {
-            if let Control::Label(name) = control {
-                labels.insert(name.clone());
+            match control {
+                Control::Label(name) => {
+                    labels.insert(name.clone());
+                }
+                Control::UpdateRef(name) => {
+                    let update = previous_refs
+                        .remove(name)
+                        .ok_or(WorkflowError::Malformed("rebase ref update"))?;
+                    interactive.refs.insert(name.clone(), update);
+                }
+                Control::Break | Control::Exec(_) | Control::Reset(_) | Control::Merge { .. } => {}
             }
         }
         let mut used: BTreeSet<_> = todo
@@ -850,6 +874,26 @@ impl<'a> History<'a> {
                         }
                         Control::Exec(command) => self.runner()?.validate_exec(command)?,
                         Control::Break => {}
+                        Control::UpdateRef(name) => {
+                            if state.original_head == Head::Branch(name.clone())
+                                || interactive.refs.contains_key(name)
+                            {
+                                return Err(Error::UnsupportedHistory(
+                                    "duplicate or current branch in rebase ref update",
+                                ));
+                            }
+                            let update = if let Some(update) = previous_refs.remove(name) {
+                                update
+                            } else {
+                                let old = self
+                                    .local
+                                    .direct_ref(name)?
+                                    .ok_or_else(|| WorkflowError::Conflict(name.clone()))?;
+                                interactive::RefUpdate { old, new: None }
+                            };
+                            self.preflight_update_ref(name, update.old)?;
+                            interactive.refs.insert(name.clone(), update);
+                        }
                     }
                     interactive.controls.insert(todo.len(), control);
                     todo.push(placeholder);
@@ -1202,6 +1246,15 @@ impl<'a> History<'a> {
                                     .ok_or(WorkflowError::Malformed("rebase state"))?
                                     .labels
                                     .insert(label, state.current);
+                                self.advance(state, None)?;
+                            }
+                            Control::UpdateRef(name) => {
+                                let update = state
+                                    .interactive
+                                    .as_mut()
+                                    .and_then(|interactive| interactive.refs.get_mut(&name))
+                                    .ok_or(WorkflowError::Malformed("rebase ref update"))?;
+                                update.new = Some(state.current);
                                 self.advance(state, None)?;
                             }
                             Control::Reset(_) | Control::Merge { .. } => {
@@ -2114,12 +2167,7 @@ impl<'a> History<'a> {
                 && state.original_head != Head::Branch(reference.name.clone())
                 && replayed.contains(&reference.oid)
             {
-                self.local
-                    .check_branch(&reference.name, Some(reference.oid))?;
-                if !self.local.store.format().reftable {
-                    preflight_path(&self.local.common, &reference.name)?;
-                    preflight_path(&self.local.common, &join(b"logs", &reference.name))?;
-                }
+                self.preflight_update_ref(&reference.name, reference.oid)?;
                 state
                     .updates
                     .entry(reference.oid)
@@ -2129,6 +2177,15 @@ impl<'a> History<'a> {
             }
         }
         state.encode()?;
+        Ok(())
+    }
+
+    fn preflight_update_ref(&self, name: &[u8], old: Oid) -> Result<(), Error> {
+        self.local.check_branch(name, Some(old))?;
+        if !self.local.store.format().reftable {
+            preflight_path(&self.local.common, name)?;
+            preflight_path(&self.local.common, &join(b"logs", name))?;
+        }
         Ok(())
     }
 
@@ -2142,38 +2199,28 @@ impl<'a> History<'a> {
     }
 
     fn update_rebased_refs(&self, state: &State) -> Result<(), Error> {
-        if state.updates.is_empty() {
-            return Ok(());
-        }
         let checked_out = self.checked_out_refs()?;
         let mut edits = Vec::new();
-        for (&old, group) in &state.updates {
-            let new = group
-                .new
-                .ok_or(WorkflowError::Malformed("unresolved rebase ref update"))?;
-            if new == old {
+        for (name, old, new) in state.ref_updates() {
+            let new = new.ok_or(WorkflowError::Malformed("unresolved rebase ref update"))?;
+            if new == old || checked_out.contains(name) {
                 continue;
             }
-            for name in &group.names {
-                if checked_out.contains(name) {
-                    continue;
-                }
-                let observed = self.local.direct_ref(name)?;
-                let (action, expected) = if observed == Some(new) {
-                    (RefAction::Verify, new)
-                } else {
-                    (RefAction::Set(new.into()), old)
-                };
-                edits.push(RefEdit {
-                    name: name.clone(),
-                    action,
-                    expected: RefExpectation::MustEqual(expected.into()),
-                });
-            }
+            let observed = self.local.direct_ref(name)?;
+            let (action, expected) = if observed == Some(new) {
+                (RefAction::Verify, new)
+            } else {
+                (RefAction::Set(new.into()), old)
+            };
+            edits.push(RefEdit {
+                name: name.clone(),
+                action,
+                expected: RefExpectation::MustEqual(expected.into()),
+            });
         }
         let log = RefLog {
             committer: self.request.committer.clone(),
-            message: b"rebase (update refs)".to_vec(),
+            message: b"rewritten during rebase".to_vec(),
         };
         self.repo.edit_refs(&edits, &log, || {
             failpoint("integration.rebase-before-update-refs")?;
@@ -2184,7 +2231,7 @@ impl<'a> History<'a> {
     }
 
     fn finish(&self, state: &State) -> Result<(), Error> {
-        if !state.updates.is_empty() {
+        if state.ref_updates().next().is_some() {
             let head = self.local.head()?;
             let current = self.local.head_oid(&head)?;
             if head != state.original_head || current != Some(state.current) {
@@ -2324,15 +2371,13 @@ impl<'a> History<'a> {
 
     fn abort(&self, state: &State) -> Result<(), Error> {
         if state.position == state.todo.len() {
-            for (&old, group) in &state.updates {
-                if let Some(new) = group.new.filter(|&new| new != old) {
-                    for name in &group.names {
-                        if self.local.direct_ref(name)? == Some(new) {
-                            return Err(Error::UnsupportedCapability(
-                                "rebase ref publication has started; use --continue",
-                            ));
-                        }
-                    }
+            for (name, old, new) in state.ref_updates() {
+                if let Some(new) = new.filter(|&new| new != old)
+                    && self.local.direct_ref(name)? == Some(new)
+                {
+                    return Err(Error::UnsupportedCapability(
+                        "rebase ref publication has started; use --continue",
+                    ));
                 }
             }
         }

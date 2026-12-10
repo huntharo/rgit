@@ -68,7 +68,7 @@ impl Filter {
             || matches!((self, kind), (Self::BlobLimit(_), ObjectKind::Blob))
     }
 
-    pub(super) fn omits(self, kind: ObjectKind, len: usize) -> bool {
+    pub(crate) fn omits(self, kind: ObjectKind, len: usize) -> bool {
         self.omits_without_size(kind)
             || matches!((self, kind), (Self::BlobLimit(limit), ObjectKind::Blob) if len as u64 >= limit)
     }

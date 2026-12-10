@@ -775,24 +775,27 @@ fn gc_preserves_independent_reachability_roots_at_prune_cuts() -> Result {
                 git(root, &["replace", &head, &replaced])?;
 
                 let linked = tempfile::tempdir()?;
-                if backend == "files" {
-                    let head = commit("detached worktree root")?;
-                    git(
-                        root,
-                        &[
-                            "worktree",
-                            "add",
-                            "--detach",
-                            linked.path().to_str().ok_or("linked path")?,
-                            &head,
-                        ],
-                    )?;
-                    fs::write(
-                        linked.path().join("index-only"),
-                        b"linked worktree index root\n",
-                    )?;
-                    git(linked.path(), &["add", "index-only"])?;
-                }
+                let linked_head = commit("detached worktree root")?;
+                git(
+                    root,
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        linked.path().to_str().ok_or("linked path")?,
+                        &linked_head,
+                    ],
+                )?;
+                fs::write(
+                    linked.path().join("index-only"),
+                    b"linked worktree index root\n",
+                )?;
+                git(linked.path(), &["add", "index-only"])?;
+                let local_ref = commit("worktree-private ref root")?;
+                git(
+                    linked.path(),
+                    &["update-ref", "refs/worktree/audit", &local_ref],
+                )?;
                 let fresh = loose_path(root, &orphan(root, "fresh unreachable")?);
                 let old = loose_path(root, &orphan(root, "expired unreachable")?);
                 make_writable(&old)?;
@@ -808,11 +811,7 @@ fn gc_preserves_independent_reachability_roots_at_prune_cuts() -> Result {
                 )?
                 .stdout;
                 assert!(String::from_utf8_lossy(&logs).contains(&logged));
-                let index = if backend == "files" {
-                    Some(git(linked.path(), &["ls-files", "--stage"])?.stdout)
-                } else {
-                    None
-                };
+                let index = git(linked.path(), &["ls-files", "--stage"])?.stdout;
                 let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
                 child.arg("-C").arg(root).args(["gc", prune]);
                 lifecycle_support::crash::with_failpoint(&mut child, &format!("{cut}:abort"));
@@ -841,14 +840,26 @@ fn gc_preserves_independent_reachability_roots_at_prune_cuts() -> Result {
                         .stdout,
                         logs
                     );
-                    if let Some(index) = &index {
-                        assert_eq!(&git(linked.path(), &["ls-files", "--stage"])?.stdout, index);
-                    }
+                    assert_eq!(git(linked.path(), &["ls-files", "--stage"])?.stdout, index);
+                    assert_eq!(
+                        text(git(linked.path(), &["rev-parse", "HEAD"])?)?,
+                        linked_head
+                    );
+                    assert_eq!(
+                        text(git(linked.path(), &["rev-parse", "refs/worktree/audit"])?)?,
+                        local_ref
+                    );
                     pack_oracle(root)?;
                 }
                 assert!(!old.exists());
                 assert_eq!(fresh.is_file(), prune == "--prune=2.weeks.ago");
+                assert!(!loose_path(root, &linked_head).exists());
+                if backend == "reftable" {
+                    assert!(!loose_path(root, &local_ref).exists());
+                }
                 assert!(!root.join(".git/objects/maintenance.lock").exists());
+                ok(root, &["maintenance", "run", "--task=gc"])?;
+                pack_oracle(root)?;
             }
         }
     }

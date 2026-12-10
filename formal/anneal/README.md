@@ -1,11 +1,14 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It proves these twenty-four properties for all 256 inputs to each byte function.
+It proves these twenty-seven properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
 | --- | --- |
+| `bundle::capability_delimiter` | Equals is the capability key/value separator. |
+| `bundle::capability_key_byte` | Capability keys admit lowercase ASCII letters and hyphen. |
+| `bundle::capability_value_byte` | Capability values admit visible ASCII bytes. |
 | `commit_graph::last_edge` | Bytes at or above 128 terminate a commit's extra-parent list. |
 | `dag::reached_from_both` | Exactly the bytes with residue three modulo four mark reachability from both tips. |
 | `merge::binary_byte` | NUL is the only byte that marks a blob prefix as binary. |

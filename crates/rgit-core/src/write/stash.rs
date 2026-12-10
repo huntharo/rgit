@@ -24,9 +24,12 @@ use super::{
     object::{check_object_store, hash_object, install_object},
     refs::{create_ref_dirs, format_signature},
     refs_migrate::{encode_log, parse_log},
-    restore::prepare_index,
+    restore::{prepare_index, prepare_index_bytes},
     rm_mv::prune_empty,
-    switch::{Checkout, IndexSnapshot, Leaf, Tree, check_content, indexed, validate_names},
+    sparse_checkout::{SparsePaths, SparseWorking},
+    switch::{
+        Checkout, IndexSnapshot, Leaf, Tree, check_content, indexed_projection, validate_names,
+    },
 };
 
 const REF: &[u8] = b"refs/stash";
@@ -272,8 +275,12 @@ impl LocalRepository {
             .ok_or(Error::UnsupportedCapability("stash on an unborn branch"))?;
         let stack = Stack::read(self)?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let index = indexed(&snapshot.decode(self)?.entries)?;
+        let sparse = SparseWorking::for_local(self)?;
+        let entries = snapshot.decode_for_projection(self, sparse.is_some())?;
+        let index = indexed_projection(&entries.entries, sparse.is_some())?;
         let baseline = self.tree(Some(base))?;
+        let visibility =
+            SparsePaths::classify(sparse.as_ref(), wt, index.keys().chain(baseline.keys()))?;
         let db = self.store.object_database()?;
         let trust_mode = self
             .store
@@ -281,8 +288,14 @@ impl LocalRepository {
             .boolean(b"core", b"filemode")?
             .unwrap_or(!cfg!(windows));
         let mut working = Capture::new();
-        for (path, &leaf) in &index {
-            working.add(self, wt, path, Some(leaf), trust_mode)?;
+        for entry in entries.entries {
+            let path = &entry.path;
+            let leaf = index[path];
+            if entry.skip_worktree && visibility.skipped.contains(path) {
+                working.tree.insert(entry.path, leaf);
+            } else {
+                working.add(self, wt, path, Some(leaf), trust_mode)?;
+            }
         }
         let mut extra = Capture::new();
         if include_untracked {
@@ -304,12 +317,17 @@ impl LocalRepository {
 
         let mut source = working.tree.clone();
         source.extend(extra.tree.clone());
-        let paths = changed_paths(&source, &baseline);
+        let mut paths = changed_paths(&source, &baseline);
+        paths.retain(|path| !visibility.skipped.contains(path));
         let plan = Checkout::new(self, Some(wt), &source, &baseline, &paths, false, &db)?;
         plan.refuse_untracked_overwrites(&source)?;
         // Also check attributes when the index differs but cleanup needs no
         // worktree change (e.g. an unstaged edit back to HEAD).
-        let captured = source.keys().cloned().collect();
+        let captured = source
+            .keys()
+            .filter(|path| !visibility.skipped.contains(*path))
+            .cloned()
+            .collect();
         Checkout::new(
             self,
             Some(wt),
@@ -396,7 +414,13 @@ impl LocalRepository {
         )?);
 
         let head_lock = LockFile::acquire_at(&self.git, b"HEAD")?;
-        let index_lock = prepare_index(self, &snapshot, Some(&baseline))?;
+        let index_lock = prepare_stash_index(
+            self,
+            &snapshot,
+            sparse.as_ref(),
+            Some(&baseline),
+            &visibility.skipped,
+        )?;
         let mut files_guards = None;
         if let Some(table) = self.store.transport_reftable()? {
             let stash_value = |id: Oid| RefValue::Direct(id.as_bytes().to_vec());
@@ -438,7 +462,7 @@ impl LocalRepository {
                     head_lock.confirm_ownership()?;
                     index_lock.confirm_ownership()?;
                     plan.confirm(wt)?;
-                    validate_capture(wt, &db, &index, &source, trust_mode)?;
+                    validate_capture(wt, &db, &index, &source, &visibility.skipped, trust_mode)?;
                     Ok(())
                 })
                 .map_err(boxed)?;
@@ -467,14 +491,14 @@ impl LocalRepository {
             packed.confirm_ownership()?;
             plan.confirm(wt)?;
             // Recheck same-size mmap edits under the publication locks.
-            validate_capture(wt, &db, &index, &source, trust_mode)?;
+            validate_capture(wt, &db, &index, &source, &visibility.skipped, trust_mode)?;
             log_lock.publish_synced()?;
             super::branch::publish_logged(ref_lock)?;
             files_guards = Some((branch_lock, packed));
         }
         let finish = || {
             failpoint("stash.after-save")?;
-            validate_capture(wt, &db, &index, &source, trust_mode)?;
+            validate_capture(wt, &db, &index, &source, &visibility.skipped, trust_mode)?;
             plan.apply(wt, None)?;
             prune_empty(
                 wt,
@@ -497,7 +521,9 @@ impl LocalRepository {
         let (selected, entry) = stack.at(position)?;
         let wt = self.workdir()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let current = indexed(&snapshot.decode(self)?.entries)?;
+        let sparse = SparseWorking::for_local(self)?;
+        let entries = snapshot.decode_for_projection(self, sparse.is_some())?;
+        let current = indexed_projection(&entries.entries, sparse.is_some())?;
         let db = self.store.object_database()?;
         let object = read_commit(&db, entry.id)?;
         let (base, index_parent, extra) = stash_parents(&object.data, self.hash())?;
@@ -541,21 +567,41 @@ impl LocalRepository {
             .into_iter()
             .chain(extra.keys().cloned())
             .collect::<BTreeSet<_>>();
-        let plan = Checkout::new(self, Some(wt), &current, &target, &paths, true, &db)?;
-        let lock = prepare_index(
+        let visibility =
+            SparsePaths::classify(sparse.as_ref(), wt, current.keys().chain(target.keys()))?;
+        let mut visible_source = current.clone();
+        let mut skipped = visibility.skipped;
+        for path in &paths {
+            if skipped.contains(path) {
+                visible_source.remove(path);
+                if target.contains_key(path) {
+                    skipped.remove(path);
+                }
+            }
+        }
+        // Include a new index even if only an out-of-cone skip bit changed.
+        let index_changed = next_index != current
+            || entries
+                .entries
+                .iter()
+                .any(|entry| entry.skip_worktree != skipped.contains(&entry.path));
+        let plan = Checkout::new(self, Some(wt), &visible_source, &target, &paths, true, &db)?;
+        let lock = prepare_stash_index(
             self,
             &snapshot,
-            (next_index != current).then_some(&next_index),
+            sparse.as_ref(),
+            index_changed.then_some(&next_index),
+            &skipped,
         )?;
         failpoint("stash.before-apply")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;
         stack.confirm(self)?;
         for path in &paths {
-            if !current.contains_key(path) && wt.lstat(path)?.is_some() {
+            if !visible_source.contains_key(path) && wt.lstat(path)?.is_some() {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
-            if let Some(&leaf) = current.get(path)
+            if let Some(&leaf) = visible_source.get(path)
                 && !check_content(wt, path, leaf, &db, trust_mode)?
             {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
@@ -565,7 +611,7 @@ impl LocalRepository {
         let finish = || {
             failpoint("stash.after-apply")?;
             lock.confirm_ownership()?;
-            if next_index != current {
+            if index_changed {
                 lock.publish_synced()?;
             }
             Ok(())
@@ -763,13 +809,14 @@ fn validate_capture(
     db: &crate::store::odb::ObjectDatabase,
     indexed: &Tree,
     source: &Tree,
+    skipped: &BTreeSet<Vec<u8>>,
     trust_mode: bool,
 ) -> Result<(), Error> {
     for path in source
         .keys()
         .chain(indexed.keys().filter(|path| !source.contains_key(*path)))
     {
-        let unchanged = match source.get(path) {
+        let unchanged = match source.get(path).filter(|_| !skipped.contains(path)) {
             Some(&leaf) => check_content(wt, path, leaf, db, trust_mode)?,
             None => wt.lstat(path)?.is_none(),
         };
@@ -778,4 +825,19 @@ fn validate_capture(
         }
     }
     Ok(())
+}
+
+fn prepare_stash_index<'a>(
+    repo: &'a LocalRepository,
+    snapshot: &IndexSnapshot,
+    sparse: Option<&SparseWorking<'_>>,
+    tree: Option<&Tree>,
+    skipped: &BTreeSet<Vec<u8>>,
+) -> Result<LockFile<'a>, Error> {
+    if let (Some(sparse), Some(tree)) = (sparse, tree) {
+        let bytes = sparse.stash_index(repo, snapshot.bytes(), tree, skipped)?;
+        prepare_index_bytes(repo, snapshot, Some(&bytes))
+    } else {
+        prepare_index(repo, snapshot, tree)
+    }
 }
