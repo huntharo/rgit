@@ -94,14 +94,20 @@ whole command.
 
 ## History search and patch equivalence
 
+Log's human-readable author and committer fields and identity filters use
+the mailmap by default.
+`--mailmap` and `--no-mailmap` override `log.mailmap`. Pretty tokens
+`%aN`, `%aE`, `%cN` and `%cE` request canonical identities. The
+corresponding lowercase tokens use the stored fields.
+
 `log` and `rev-list` accept `--author`, `--committer`, `--grep`,
 `-i/--regexp-ignore-case`, `-F/--fixed-strings`, `--all-match`, and
 `--invert-grep`. Repeated patterns within one field are alternatives by
 default. `--all-match` requires every message pattern to occur somewhere in
 the message. `--invert-grep` selects messages that match none of the patterns.
 Author, committer and message conditions combine together. Matching uses the basic byte expressions and
-ASCII case folding described below for `grep`. The author and committer match
-uses the stored identity through the closing email bracket. `--since/--after`
+ASCII case folding described below for `grep`. Author and committer filters
+match through the closing email bracket. `--since/--after`
 and `--until/--before` use committer time. They accept Unix seconds and ISO
 timestamps. Dates without an offset use UTC.
 
@@ -142,14 +148,16 @@ signature contract.
 | `blame [-L <first>,<last>] [--porcelain\|--line-porcelain] [-s] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
 | `bisect start [<bad> [<good>...]]`, `bisect good\|bad\|skip [<revision>]`, `bisect reset [<commit>]`, `bisect log` | Maintain an interactive session using C Git's state names on files or reftable refs. Read and write with SHA-1 or SHA-256. Refuse a dirty index or worktree, concurrent locks, custom terms, path-limited sessions and no-checkout sessions. |
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
-| `shortlog [-s] [-n] [-e] [<revision>]` | Group reachable commits by their stored author name and optionally email. Defaults to HEAD. Sort by name or by descending count, then name. |
+| `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
+| `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
 | `bundle create <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
 | `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
 merge parents. Attribution may differ in ambiguous duplicate-line alignments.
-Shortlog uses stored author identities verbatim. Archive selects attributes from the exported tree.
+Blame and shortlog apply mailmap by default and accept `--mailmap` and
+`--no-mailmap`. Archive selects attributes from the exported tree.
 ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
 Archive and bundle output is buffered and bounded. Bundle filters and
 shallow bundle creation are outside this contract.
@@ -837,6 +845,16 @@ unmerged index entries. Cache expiry uses `gc.rerereResolved` and
 
 ## Repository maintenance (experimental)
 
+Reflog expiry accepts `never`, `all`, `now`, Unix and ISO dates, and
+relative time with `ago`. `gc.reflogExpire` and `gc.reflogExpireUnreachable`
+control the 90-day and 30-day defaults and support ref-pattern subsections.
+`--rewrite` links retained entries oldest first. `--updateref` sets a
+direct ref to the newest retained entry. Expiry does not move another
+worktree's detached HEAD. Files recovery after a log rename
+can complete the ref update by repeating the request after removing the
+interrupted writer's stale locks. Linked-worktree reftable expiry is outside
+the supported repository shapes.
+
 - Native maintenance supports SHA-1 and SHA-256 with files or reftable refs.
   Repack writes pack v2, index v2 with 64-bit offsets where required, and
   optional v1 multi-pack indexes. Repack, GC, bundle and transport share a
@@ -962,7 +980,11 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 
 | Command | Supported surface |
 | --- | --- |
-| `describe [<commit-ish>]` | Reachable annotated tags, `--tags` for lightweight tags, `--match`, `--always`, `--exact-match`, `--long`, `--abbrev=<n>`, and `--dirty[=<mark>]` on the current worktree. |
+| `describe [<commit-ish>...]` | Annotated tags by default, `--tags` for lightweight tags, and `--all` for refs in other namespaces. Supports `--match`, `--exclude`, `--first-parent`, `--always`, `--exact-match`, `--long`, `--abbrev=<n>`, and `--dirty[=<mark>]` for the implicit HEAD. |
+| `name-rev [--tags] [--refs=<pattern>] [--exclude=<pattern>] [--name-only] [--always] [--all\|--stdin\|<commit-ish>...]` | Name reachable commits and named objects. Prefer tag names and then distance. Prefer first-parent expressions for a chosen ref. Equidistant refs and overlapping merge paths can yield a different valid name from C Git. `--all` lists in rgit revision-walk order. Stdin annotation recognizes full hexadecimal object IDs. Unknown names print `undefined`. |
+| `check-mailmap [--stdin] [<contact>...]` | Apply repository-root `.mailmap`, `mailmap.blob`, and `mailmap.file`, in order. Bare repositories default to `HEAD:.mailmap` for the blob. |
+| `interpret-trailers [--trailer <key>[=:]<value>] [--where <position>] [--if-exists <action>] [--if-missing <action>] [--only-trailers] [--only-input] [--unfold] [--parse] [--in-place] [<file>...]` | Read or edit the final trailer block and preserve any patch after the divider. In-place edits use a lock and atomic rename. External trailer commands are refused. |
+| `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
 | `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--count`, `--objects`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, abbreviated ref names, per-worktree and shared Git directories, worktree prefix, location predicates, and hash/ref formats. |
 | `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. |

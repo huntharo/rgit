@@ -177,7 +177,9 @@ mod inspection;
 mod query_list;
 pub use query_list::{FileListing, FileSelection, TreeListing, TreeSelection};
 pub mod log_show;
+pub mod mailmap;
 pub mod maintenance;
+pub mod name_rev;
 pub mod range_diff;
 pub mod ref_validation;
 pub mod reflog;
@@ -196,6 +198,7 @@ mod fsx;
 pub mod reftable;
 pub mod store;
 pub mod submodule;
+pub mod trailers;
 pub mod transport;
 pub mod write;
 
@@ -448,7 +451,7 @@ impl Repository {
             let entry = inspection::decode_tree(&directory.data, self.object_hash())?
                 .into_iter()
                 .find(|entry| entry.name == component)
-                .ok_or_else(|| inspection::store_corrupt("Path is absent from the tree"))?;
+                .ok_or(store::Error::Malformed("Path is absent from the tree"))?;
             oid = entry.oid;
             if parts.peek().is_none() {
                 break;

@@ -232,6 +232,15 @@ impl<'a> LockFile<'a> {
         Ok(())
     }
 
+    pub(crate) fn set_permissions(&self, permissions: std::fs::Permissions) -> Result<(), Error> {
+        Ok(self
+            .file
+            .as_ref()
+            .ok_or(Error::Injected("lock is closed"))?
+            .file()
+            .set_permissions(permissions)?)
+    }
+
     pub(crate) fn sync_content(&self) -> Result<(), Error> {
         let mut file = self
             .file

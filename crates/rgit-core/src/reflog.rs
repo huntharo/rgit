@@ -35,15 +35,7 @@ impl crate::store::Repository {
         name: &[u8],
         limit: usize,
     ) -> Result<Option<Vec<ReflogEntry>>, Error> {
-        let name = if name == b"@" { b"HEAD" } else { name };
-        let candidates = [
-            name.to_vec(),
-            [b"refs/".as_slice(), name].concat(),
-            [b"refs/tags/".as_slice(), name].concat(),
-            [b"refs/heads/".as_slice(), name].concat(),
-            [b"refs/remotes/".as_slice(), name].concat(),
-            [b"refs/remotes/".as_slice(), name, b"/HEAD"].concat(),
-        ];
+        let candidates = log_candidates(name);
         let git = self.git_anchor();
         let common = self.shared();
         let hash = self.format().hash;
@@ -52,7 +44,7 @@ impl crate::store::Repository {
                 .snapshot()
                 .map_err(|error| Error::Other(Box::new(error)))?;
             if let Some(table) = table {
-                for candidate in candidates.iter().filter(|name| valid_log_name(name)) {
+                for candidate in candidates {
                     let mut records = Vec::new();
                     let mut found = false;
                     let start = table
@@ -92,17 +84,9 @@ impl crate::store::Repository {
                 }
             }
         } else {
-            for candidate in candidates.iter().filter(|name| valid_log_name(name)) {
-                let anchor = if candidate.starts_with(b"refs/")
-                    && !candidate.starts_with(b"refs/bisect/")
-                    && !candidate.starts_with(b"refs/worktree/")
-                    && !candidate.starts_with(b"refs/rewritten/")
-                {
-                    common
-                } else {
-                    git
-                };
-                let path = [b"logs/".as_slice(), candidate].concat();
+            for candidate in candidates {
+                let anchor = if shared_log(&candidate) { common } else { git };
+                let path = [b"logs/".as_slice(), &candidate].concat();
                 if let Some(data) = crate::store::read_optional(anchor, &path, 128 * 1024 * 1024)? {
                     let mut records = Vec::new();
                     let data = data.strip_suffix(b"\n").unwrap_or(&data);
@@ -144,7 +128,28 @@ pub(crate) fn checkout_message(message: &[u8]) -> Option<(&[u8], &[u8])> {
     (end != 0).then(|| (&message[..end], &message[end + 4..]))
 }
 
-fn valid_log_name(name: &[u8]) -> bool {
+pub(crate) fn log_candidates(name: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+    let name = if name == b"@" { b"HEAD" } else { name };
+    [
+        name.to_vec(),
+        [b"refs/".as_slice(), name].concat(),
+        [b"refs/tags/".as_slice(), name].concat(),
+        [b"refs/heads/".as_slice(), name].concat(),
+        [b"refs/remotes/".as_slice(), name].concat(),
+        [b"refs/remotes/".as_slice(), name, b"/HEAD"].concat(),
+    ]
+    .into_iter()
+    .filter(|name| valid_log_name(name))
+}
+
+pub(crate) fn shared_log(name: &[u8]) -> bool {
+    name.starts_with(b"refs/")
+        && !name.starts_with(b"refs/bisect/")
+        && !name.starts_with(b"refs/worktree/")
+        && !name.starts_with(b"refs/rewritten/")
+}
+
+pub(crate) fn valid_log_name(name: &[u8]) -> bool {
     name.starts_with(b"refs/") && validate_refname(name).is_ok()
         || matches!(name, b"HEAD" | b"ORIG_HEAD" | b"FETCH_HEAD")
 }

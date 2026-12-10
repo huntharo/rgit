@@ -26,6 +26,7 @@ mod history_cli;
 mod investigation;
 mod log_graph;
 mod maintenance;
+mod metadata_cli;
 mod pack_plumbing_cli;
 mod patch_cli;
 mod plumbing_cli;
@@ -694,7 +695,7 @@ fn run_in_directory(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = query_cli::run(&cli.command, &directory, out)? {
+    if let Some(code) = query_cli::run(&cli.command, &directory, &cli.config_overrides, out, err)? {
         out.flush()?;
         return Ok(code);
     }
@@ -711,7 +712,7 @@ fn run_in_directory(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = investigation::run(&cli.command, &directory, out)? {
+    if let Some(code) = investigation::run(&cli.command, &directory, &cli.config_overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -1409,6 +1410,15 @@ fn identity_with_stack(
     };
     let name = lookup("NAME", "user.name")?;
     let email = lookup("EMAIL", "user.email")?;
+    identity_from_values(role, now, name, email)
+}
+
+fn identity_from_values(
+    role: &str,
+    now: i64,
+    name: Option<Vec<u8>>,
+    email: Option<Vec<u8>>,
+) -> Result<Signature> {
     let (Some(name), Some(email)) = (
         name.map(|v| without_crud(&v)),
         email.map(|v| without_crud(&v)),
@@ -2123,6 +2133,13 @@ mod tests {
                 &["rgit", "unpack-objects", "-nq", "--strict"],
                 &["rgit", "pack-objects", "--stdout", "--revs", "--all"],
                 &["rgit", "multi-pack-index", "verify"],
+                &["rgit", "describe", "--all", "--first-parent", "HEAD"],
+                &["rgit", "name-rev", "--tags", "--name-only", "HEAD"],
+                &["rgit", "reflog", "expire", "--dry-run", "--all"],
+                &["rgit", "interpret-trailers", "--parse"],
+                &["rgit", "shortlog", "--group=trailer:Acked-by", "HEAD"],
+                &["rgit", "check-mailmap", "--stdin"],
+                &["rgit", "var", "-l"],
                 &["rgit", "archive", "--format=zip", "--prefix=src/", "HEAD"],
                 &["rgit", "bundle", "verify", "-q", "source.bundle"],
                 &[

@@ -15,6 +15,9 @@ use rgit_core::{
     blame::{Blame, Origin},
     bundle::BundleHeader,
     log_show::{Commit, Person},
+    mailmap::Mailmap,
+    shortlog::{Group, ShortlogOptions},
+    trailers,
     write::{BisectAction, BisectMark, BisectOutcome, publish_interchange_file},
 };
 
@@ -32,6 +35,10 @@ pub struct BlameArgs {
     line_porcelain: bool,
     #[arg(short = 's')]
     suppress_author: bool,
+    #[arg(long, overrides_with = "no_mailmap")]
+    mailmap: bool,
+    #[arg(long, overrides_with = "mailmap")]
+    no_mailmap: bool,
     #[arg(num_args = 0..=2)]
     operands: Vec<OsString>,
     #[arg(last = true)]
@@ -56,20 +63,42 @@ pub struct ReflogArgs {
     count: usize,
     #[arg(long)]
     oneline: bool,
-    #[arg(num_args = 0..=2)]
+    #[arg(long)]
+    expire: Option<String>,
+    #[arg(long)]
+    expire_unreachable: Option<String>,
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    stale_fix: bool,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long)]
+    rewrite: bool,
+    #[arg(long)]
+    updateref: bool,
+    #[arg(long)]
+    verbose: bool,
     operands: Vec<OsString>,
 }
 
 #[derive(Args)]
 pub struct ShortlogArgs {
-    #[arg(short = 's')]
+    #[arg(short = 's', long)]
     summary: bool,
-    #[arg(short = 'n')]
+    #[arg(short = 'n', long)]
     numbered: bool,
-    #[arg(short = 'e')]
+    #[arg(short = 'e', long)]
     email: bool,
-    #[arg(default_value = "HEAD")]
-    revision: OsString,
+    #[arg(short = 'c', long)]
+    committer: bool,
+    #[arg(long = "group")]
+    groups: Vec<OsString>,
+    #[arg(long, overrides_with = "no_mailmap")]
+    mailmap: bool,
+    #[arg(long, overrides_with = "mailmap")]
+    no_mailmap: bool,
+    revisions: Vec<OsString>,
 }
 
 #[derive(Subcommand)]
@@ -124,11 +153,16 @@ pub enum BisectCommand {
     Log,
 }
 
-pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+pub fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let status = match command {
-        Command::Blame(args) => blame(directory, out, args)?,
-        Command::Reflog(args) => reflog(directory, out, args)?,
-        Command::Shortlog(args) => shortlog(directory, out, args)?,
+        Command::Blame(args) => blame(directory, overrides, out, args)?,
+        Command::Reflog(args) => reflog(directory, overrides, out, args)?,
+        Command::Shortlog(args) => shortlog(directory, overrides, out, args)?,
         Command::Archive(args) => archive(directory, out, args)?,
         Command::Bundle { command } => bundle(directory, out, command)?,
         Command::Bisect { command } => bisect(directory, out, command)?,
@@ -151,7 +185,12 @@ pub fn paths(repo: &Repository, directory: &Path, args: &[OsString]) -> Result<V
         .collect()
 }
 
-fn blame(directory: &Path, out: &mut impl Write, args: &BlameArgs) -> Result<u8> {
+fn blame(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &BlameArgs,
+) -> Result<u8> {
     let (revision, path) = match (&args.operands[..], &args.path) {
         ([], Some(path)) | ([path], None) => (None, path),
         ([revision], Some(path)) | ([revision, path], None) => (Some(os_bytes(revision)?), path),
@@ -160,17 +199,23 @@ fn blame(directory: &Path, out: &mut impl Write, args: &BlameArgs) -> Result<u8>
     let repo = Repository::discover_history(directory)?;
     let normalized = paths(&repo, directory, std::slice::from_ref(path))?;
     let blame = repo.blame(revision, &normalized[0], args.range.clone())?;
+    let mailmap = Mailmap::from_config(&repo, directory, overrides, Some(!args.no_mailmap), None)?;
     let mut output = Vec::new();
     if args.porcelain || args.line_porcelain {
-        blame_porcelain(&mut output, &blame, args.line_porcelain)?;
+        blame_porcelain(&mut output, &blame, &mailmap, args.line_porcelain)?;
     } else {
-        blame_human(&mut output, &repo, &blame, args.suppress_author)?;
+        blame_human(&mut output, &repo, &blame, &mailmap, args.suppress_author)?;
     }
     out.write_all(&output)?;
     Ok(0)
 }
 
-fn blame_porcelain(out: &mut impl Write, blame: &Blame, all_metadata: bool) -> Result<()> {
+fn blame_porcelain(
+    out: &mut impl Write,
+    blame: &Blame,
+    mailmap: &Mailmap,
+    all_metadata: bool,
+) -> Result<()> {
     let mut seen = HashSet::new();
     let mut group_end = 0;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -191,8 +236,8 @@ fn blame_porcelain(out: &mut impl Write, blame: &Blame, all_metadata: bool) -> R
         if all_metadata || seen.insert(origin.id) {
             if let Some(data) = &origin.commit {
                 let commit = Commit::parse(data, origin.id.kind())?;
-                blame_person(out, "author", &commit.author)?;
-                blame_person(out, "committer", &commit.committer)?;
+                blame_person(out, "author", &mailmap.map_person(&commit.author))?;
+                blame_person(out, "committer", &mailmap.map_person(&commit.committer))?;
                 out.write_all(b"summary ")?;
                 out.write_all(&subject(commit.message))?;
                 out.write_all(b"\n")?;
@@ -245,6 +290,7 @@ fn blame_human(
     out: &mut impl Write,
     repo: &Repository,
     blame: &Blame,
+    mailmap: &Mailmap,
     suppress: bool,
 ) -> Result<()> {
     let width = blame
@@ -261,7 +307,7 @@ fn blame_human(
     let identities: Vec<_> = blame
         .origins
         .iter()
-        .map(blame_identity)
+        .map(|origin| blame_identity(origin, mailmap))
         .collect::<Result<_>>()?;
     let author_width = identities
         .iter()
@@ -312,7 +358,7 @@ fn blame_human(
     Ok(())
 }
 
-fn blame_identity(origin: &Origin) -> Result<(&[u8], String)> {
+fn blame_identity<'a>(origin: &'a Origin, mailmap: &'a Mailmap) -> Result<(&'a [u8], String)> {
     let Some(data) = &origin.commit else {
         let person = Person {
             raw: b"",
@@ -328,12 +374,35 @@ fn blame_identity(origin: &Origin) -> Result<(&[u8], String)> {
     };
     let commit = Commit::parse(data, origin.id.kind())?;
     Ok((
-        commit.author.name,
+        mailmap.map_person(&commit.author).name,
         crate::pretty::date(&commit.author, true),
     ))
 }
 
-fn reflog(directory: &Path, out: &mut impl Write, args: &ReflogArgs) -> Result<u8> {
+fn reflog(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &ReflogArgs,
+) -> Result<u8> {
+    if args
+        .operands
+        .first()
+        .is_some_and(|action| action == "expire")
+    {
+        return expire_reflogs(directory, overrides, out, args);
+    }
+    if args.expire.is_some()
+        || args.expire_unreachable.is_some()
+        || args.all
+        || args.stale_fix
+        || args.dry_run
+        || args.rewrite
+        || args.updateref
+        || args.verbose
+    {
+        return Err("reflog expiry options require reflog expire".into());
+    }
     let name = match &args.operands[..] {
         [] => BStr::new(b"HEAD"),
         [show] if show == "show" => BStr::new(b"HEAD"),
@@ -355,13 +424,171 @@ fn reflog(directory: &Path, out: &mut impl Write, args: &ReflogArgs) -> Result<u
     Ok(0)
 }
 
-fn shortlog(directory: &Path, out: &mut impl Write, args: &ShortlogArgs) -> Result<u8> {
+fn expire_reflogs(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &ReflogArgs,
+) -> Result<u8> {
+    use rgit_core::write::reflog_expire::{ExpireOptions, Retention};
+
+    if args.count != usize::MAX || args.oneline {
+        return Err("reflog show options cannot be used with expire".into());
+    }
     let repo = Repository::discover_history(directory)?;
-    for summary in repo.shortlog(
-        os_bytes(&args.revision)?,
-        args.email,
-        args.numbered,
-        args.summary,
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?;
+    let parse = |value: &str| expire_time(value, now);
+    let mut options = ExpireOptions {
+        now,
+        expiry: Retention {
+            expire: args.expire.as_deref().map(parse).transpose()?,
+            unreachable: args.expire_unreachable.as_deref().map(parse).transpose()?,
+        },
+        all: args.all,
+        dry_run: args.dry_run,
+        stale_fix: args.stale_fix,
+        rewrite: args.rewrite,
+        update_ref: args.updateref,
+        verbose: args.verbose,
+        ..ExpireOptions::default()
+    };
+    for setting in repo.config_stack(directory, None, true, overrides)? {
+        let entry = setting.entry;
+        if entry.section.as_ref() != b"gc"
+            || !matches!(
+                entry.name.as_slice(),
+                b"reflogexpire" | b"reflogexpireunreachable"
+            )
+        {
+            continue;
+        }
+        let value = entry
+            .value
+            .as_deref()
+            .ok_or("reflog expiry config requires a value")?;
+        let time = parse(std::str::from_utf8(value)?)?;
+        let config = if let Some(pattern) = entry.subsection {
+            let index = options
+                .scoped
+                .iter()
+                .position(|(other, _)| other.as_slice() == pattern.as_ref())
+                .unwrap_or_else(|| {
+                    options
+                        .scoped
+                        .push((pattern.to_vec(), Retention::default()));
+                    options.scoped.len() - 1
+                });
+            &mut options.scoped[index].1
+        } else {
+            &mut options.configured
+        };
+        if entry.name == b"reflogexpire" {
+            config.expire = Some(time);
+        } else {
+            config.unreachable = Some(time);
+        }
+    }
+    let names = crate::metadata_cli::bytes(&args.operands[1..])?;
+    for row in repo.expire_reflogs(&names, &options)? {
+        let prefix: &[u8] = if row.keep {
+            b"keep "
+        } else if args.dry_run && row.all {
+            b"would prune "
+        } else {
+            b"prune "
+        };
+        out.write_all(prefix)?;
+        out.write_all(&row.message)?;
+        writeln!(out)?;
+    }
+    Ok(0)
+}
+
+fn expire_time(value: &str, now: i64) -> Result<rgit_core::write::reflog_expire::Expiry> {
+    use rgit_core::write::reflog_expire::Expiry;
+
+    let normalized = value.trim().to_ascii_lowercase();
+    let relative = match normalized.as_str() {
+        "never" | "false" => return Ok(Expiry::Never),
+        "all" => return Ok(Expiry::All),
+        "now" => return Ok(Expiry::Before(now)),
+        "yesterday" => return Ok(Expiry::Before(now.saturating_sub(86400))),
+        other => other
+            .split(|ch: char| ch == '.' || ch.is_ascii_whitespace())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>(),
+    };
+    let delta = match relative.as_slice() {
+        [count, unit, "ago"] => count
+            .parse::<i64>()
+            .ok()
+            .zip(match unit.trim_end_matches('s') {
+                "second" => Some(1),
+                "minute" => Some(60),
+                "hour" => Some(3600),
+                "day" => Some(86400),
+                "week" => Some(604800),
+                "month" => Some(2592000),
+                "year" => Some(31536000),
+                _ => None,
+            })
+            .and_then(|(count, unit)| count.checked_mul(unit)),
+        _ => None,
+    };
+    let seconds = if let Some(delta) = delta {
+        now.saturating_sub(delta)
+    } else {
+        crate::history_cli::history_date(value)?
+    };
+    Ok(Expiry::Before(seconds))
+}
+
+fn shortlog(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &ShortlogArgs,
+) -> Result<u8> {
+    let repo = Repository::discover_history(directory)?;
+    let mut groups = Vec::new();
+    if args.committer {
+        groups.push(Group::Committer);
+    }
+    let supplied = crate::metadata_cli::bytes(&args.groups)?;
+    for group in supplied {
+        let group: &[u8] = group.as_ref();
+        groups.push(match group {
+            b"author" => Group::Author,
+            b"committer" => Group::Committer,
+            other if other.starts_with(b"trailer:") && other.len() > b"trailer:".len() => {
+                Group::Trailer(&other[b"trailer:".len()..])
+            }
+            _ => return Err("shortlog --group requires author, committer or trailer:<key>".into()),
+        });
+    }
+    let options = ShortlogOptions {
+        include_email: args.email,
+        by_count: args.numbered,
+        summary_only: args.summary,
+        groups: &groups,
+    };
+    let config = if groups
+        .iter()
+        .any(|group| matches!(group, Group::Trailer(_)))
+    {
+        trailers::Config::load(Some(&repo), directory, overrides)?
+    } else {
+        trailers::Config::default()
+    };
+    let mailmap = Mailmap::from_config(&repo, directory, overrides, Some(!args.no_mailmap), None)?;
+    for summary in repo.shortlog_grouped(
+        &crate::metadata_cli::bytes(&args.revisions)?,
+        &options,
+        &mailmap,
+        &config,
     )? {
         if args.summary {
             write!(out, "{:6}\t", summary.count)?;

@@ -55,6 +55,49 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::protected_safe_directory_is_required_for_filter_execution_from_a_pointer"
     },
+    "REQ-FS-892": {
+      "statement": "Metadata porcelain agrees with C Git across both object formats and ref stores, including identity mapping, trailers and symbolic names.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/metadata_porcelain.rs::porcelain_and_metadata_match_c_git_across_repository_formats"
+    },
+    "REQ-FS-893": {
+      "statement": "Reflog expiry preserves the same retained entries and updated direct ref as C Git across both object formats and ref stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/metadata_porcelain.rs::reflog_expire_matches_c_git_across_repository_formats"
+    },
+    "REQ-WRITE-892": {
+      "statement": "Fresh readers see complete reflog images at each tested crash cut, and retry completes the requested ref update.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/metadata_porcelain.rs::reflog_expire_crash_preserves_observable_log_and_allows_retry",
+      "notes": "Requires the debug failpoints-enabled CLI built by the integration suite."
+    },
+    "REQ-APFS-892": {
+      "statement": "Native APFS expiry publishes the oracle state with a live mapping and after final unmap of the previous log storage.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/metadata_porcelain.rs::native_apfs_reflog_expire_preserves_the_mapped_preimage"
+    },
+    "REQ-WRITE-893": {
+      "statement": "When a files-backend expiry publishes a direct reference update, it has already published the retained reflog.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Investigation.expired_ref_requires_retained_log"
+    },
+    "REQ-WRITE-894": {
+      "statement": "In-place trailer edits preserve foreign locks and publish a whole old or new image at each tested crash cut.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/metadata_porcelain.rs::trailers_in_place_refuses_foreign_locks_and_recovers_after_crash"
+    },
+    "REQ-APFS-894": {
+      "statement": "On APFS in-place trailer edits read externally mapped bytes and publish a replacement with a live mapping and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/metadata_porcelain.rs::native_apfs_trailers_use_visible_bytes_and_publish_a_replacement"
+    },
     "REQ-WRITE-495": {
       "statement": "Interrupted publication of a manually resolved merge retains the post-commit notification kind.",
       "tier": "os_oracle",
