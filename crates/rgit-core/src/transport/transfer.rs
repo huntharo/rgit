@@ -43,7 +43,10 @@ pub struct FetchOptions<'a> {
     pub prune: bool,
     pub tags: bool,
     pub depth: Option<NonZeroU32>,
+    pub deepen: Option<NonZeroU32>,
+    pub cut: shallow::ShallowCut<'a>,
     pub unshallow: bool,
+    pub update_shallow: bool,
 }
 
 pub fn fetch(
@@ -175,17 +178,7 @@ fn fetch_with_heads(
         .map(|name| tracking_specs(repo, name))
         .transpose()?
         .unwrap_or_default();
-    let depth = match (fetch.depth, fetch.unshallow) {
-        (None, false) => Depth::Keep,
-        (Some(depth), false) => Depth::Limit(depth),
-        (None, true) => Depth::Complete,
-        (Some(_), true) => {
-            return Err(Error::Protocol(
-                "depth and unshallow are mutually exclusive",
-            ));
-        }
-    };
-    validate_depth(depth)?;
+    let depth = depth_request(fetch.depth, fetch.deepen, fetch.cut, fetch.unshallow)?;
     let mut peer = Peer::open(&url, options, Some(repo))?;
     let announced = peer.list_for_fetch(filter.is_some())?;
     let mut refs = Vec::new();
@@ -265,6 +258,7 @@ fn fetch_with_heads(
             optional_tags,
             updates,
             depth,
+            update_shallow: fetch.update_shallow,
             filter: filter.zip(remote_name.as_deref()),
             haves,
         },
@@ -278,11 +272,39 @@ fn fetch_with_heads(
     ))
 }
 
-fn validate_depth(depth: Depth) -> Result<(), Error> {
-    if matches!(depth, Depth::Limit(n) if n.get() >= i32::MAX as u32) {
-        return Err(Error::Protocol("depth exceeds Git's finite depth range"));
+fn depth_request<'a>(
+    depth: Option<NonZeroU32>,
+    deepen: Option<NonZeroU32>,
+    cut: shallow::ShallowCut<'a>,
+    unshallow: bool,
+) -> Result<Depth<'a>, Error> {
+    let depth = match (depth, deepen, cut.depth(), unshallow) {
+        (None, None, cut, false) => cut,
+        (Some(n), None, Depth::Keep, false) => Depth::Limit(n),
+        (None, Some(n), Depth::Keep, false) => Depth::Relative(n),
+        (None, None, Depth::Keep, true) => Depth::Complete,
+        _ => return Err(Error::Protocol("conflicting shallow-history options")),
+    };
+    match depth {
+        Depth::Limit(n) | Depth::Relative(n) if n.get() >= i32::MAX as u32 => {
+            Err(Error::Protocol("depth exceeds Git's finite depth range"))
+        }
+        Depth::Cut(cut)
+            if cut.since.is_some_and(|seconds| seconds < 0)
+                || cut.exclude.len() > 256
+                || cut.exclude.iter().any(|rev| {
+                    rev.is_empty()
+                        || rev.len() > 4096
+                        || !rev
+                            .iter()
+                            .copied()
+                            .all(rgit_kernel::transport::shallow_revision_byte)
+                }) =>
+        {
+            Err(Error::Protocol("invalid shallow revision or time limit"))
+        }
+        _ => Ok(depth),
     }
-    Ok(())
 }
 
 fn tag_edit(reference: &RemoteRef, id: ObjectId) -> RefEdit {
@@ -499,6 +521,7 @@ pub struct CloneOptions<'a> {
     pub bare: bool,
     pub checkout: bool,
     pub depth: Option<NonZeroU32>,
+    pub cut: shallow::ShallowCut<'a>,
     pub single_branch: bool,
     pub branch: Option<&'a [u8]>,
     pub filter: Option<&'a [u8]>,
@@ -520,6 +543,7 @@ pub fn clone(
             bare,
             checkout,
             depth: None,
+            cut: shallow::ShallowCut::default(),
             single_branch: false,
             branch: None,
             filter: None,
@@ -539,9 +563,8 @@ pub fn clone_with(
     let filter = clone.filter.map(Filter::parse).transpose()?;
     let explicit_bundle = clone.bundle_uri.map(bundle_uri::validate).transpose()?;
     let (url, _) = approve(None, remote, false, options)?;
-    let depth = clone.depth.map_or(Depth::Keep, Depth::Limit);
-    validate_depth(depth)?;
-    let single = clone.single_branch || clone.depth.is_some();
+    let depth = depth_request(clone.depth, None, clone.cut, false)?;
+    let single = clone.single_branch || depth != Depth::Keep;
     let destination = std::path::absolute(destination)?;
     let parent = destination
         .parent()
@@ -736,6 +759,7 @@ pub fn clone_with(
             optional_tags,
             updates,
             depth,
+            update_shallow: true,
             filter: filter.map(|filter| (filter, b"origin".as_slice())),
             haves,
         },
@@ -808,7 +832,8 @@ struct Receive<'a> {
     refs: Vec<&'a RemoteRef>,
     optional_tags: Vec<&'a RemoteRef>,
     updates: BTreeMap<Vec<u8>, RefEdit>,
-    depth: Depth,
+    depth: Depth<'a>,
+    update_shallow: bool,
     filter: Option<(Filter, &'a [u8])>,
     haves: BTreeSet<rgit_kernel::oid::Oid>,
 }
@@ -876,6 +901,14 @@ fn receive(
         &plan.optional_tags,
         &mut file,
     ))?;
+    if plan.depth == Depth::Keep
+        && !plan.update_shallow
+        && next.iter().any(|id| !previous.contains(id))
+    {
+        return Err(Error::Protocol(
+            "fetch would introduce shallow boundaries; use --update-shallow",
+        ));
+    }
     file.sync_all()?;
     drop(file);
     let (pack, followed) = cancel.finish(quarantine.validate(
@@ -1069,6 +1102,7 @@ pub(crate) fn clone_submodule(
             optional_tags: Vec::new(),
             updates,
             depth: Depth::Keep,
+            update_shallow: true,
             filter: None,
             haves: BTreeSet::new(),
         },
@@ -1148,6 +1182,7 @@ pub(crate) fn fetch_submodule(
             optional_tags: Vec::new(),
             updates,
             depth: Depth::Keep,
+            update_shallow: true,
             filter: None,
             haves: BTreeSet::new(),
         },

@@ -1792,6 +1792,7 @@ impl Repository {
         match read {
             Some((bytes, modified)) => self.decode_index(bytes, *modified),
             None => Ok(IndexState {
+                fsmonitor: None,
                 entries: Vec::new(),
                 hash: self.object_hash(),
                 version: 2,

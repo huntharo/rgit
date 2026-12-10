@@ -28,6 +28,12 @@ pub struct Object {
 
 impl Repository {
     pub fn object_database(&self) -> Result<ObjectDatabase, Error> {
+        let mut db = self.raw_object_database()?;
+        db.replacements = crate::replace::for_reads(self)?;
+        Ok(db)
+    }
+
+    pub(crate) fn raw_object_database(&self) -> Result<ObjectDatabase, Error> {
         let mut db = self.local_object_database()?;
         if crate::transport::promisor::configured(self) {
             db.promisor = Some(Box::new(self.clone()));
@@ -46,6 +52,7 @@ pub struct ObjectDatabase {
     objects: Anchor,
     kind: HashKind,
     promisor: Option<Box<Repository>>,
+    replacements: std::collections::BTreeMap<Oid, Oid>,
 }
 
 impl ObjectDatabase {
@@ -58,6 +65,7 @@ impl ObjectDatabase {
             objects,
             kind,
             promisor: None,
+            replacements: Default::default(),
         })
     }
 
@@ -104,7 +112,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Self { db, catalog: None }
     }
 
+    pub(crate) fn replacement_oid(&self, oid: Oid) -> Result<Oid, Error> {
+        crate::replace::resolve(&self.db.borrow().replacements, oid)
+    }
+
     pub(crate) fn read(&mut self, oid: Oid) -> Result<Object, Error> {
+        let oid = self.replacement_oid(oid)?;
         let db = self.db.borrow();
         if oid.kind() != db.kind {
             return Err(Error::Malformed("object ID for this repository"));

@@ -1193,6 +1193,72 @@ fn literal_command(program: &OsStr, root: &Path) -> io::Result<Command> {
     Ok(child)
 }
 
+pub(crate) struct FsmonitorHook;
+
+impl rgit_core::fsmonitor::HookRunner for FsmonitorHook {
+    fn query(
+        &self,
+        repo: &Repository,
+        path: &[u8],
+        version: u8,
+        token: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        use std::{
+            io::{Read, Seek},
+            process::Stdio,
+            time::{Duration, Instant},
+        };
+
+        let root = repo
+            .work_dir()
+            .ok_or_else(|| io::Error::other("fsmonitor requires a worktree"))?;
+        let path = native_path(path).map_err(|error| io::Error::other(error.to_string()))?;
+        let token = native_path(token).map_err(|error| io::Error::other(error.to_string()))?;
+        let mut output = tempfile::tempfile()?;
+        let mut child = literal_command(path.as_os_str(), root)?
+            .args([OsString::from(version.to_string()), token.into_os_string()])
+            .stdin(Stdio::null())
+            .stdout(output.try_clone()?)
+            .stderr(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_millis(350);
+        let limit = rgit_core::fsmonitor::MAX_RESPONSE as u64;
+        let result = (|| {
+            loop {
+                if output.metadata()?.len() > limit {
+                    return Err(io::Error::other(
+                        "fsmonitor hook response exceeds byte limit",
+                    ));
+                }
+                if let Some(status) = child.try_wait()? {
+                    if !status.success() {
+                        return Err(io::Error::other("fsmonitor hook failed"));
+                    }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            output.rewind()?;
+            let mut bytes = Vec::new();
+            output.take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > limit {
+                return Err(io::Error::other(
+                    "fsmonitor hook response exceeds byte limit",
+                ));
+            }
+            Ok(bytes)
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod filter_tests {
     use super::*;

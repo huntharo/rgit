@@ -48,9 +48,9 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files-backend stash entries. |
-| `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
-| `rgit clone [--depth <n>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
-| `rgit fetch [--prune] [--tags] [--depth <n>\|--unshallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
+| `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
+| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
+| `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
 | `rgit repack [-a] [-d] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
 | `rgit maintenance run [--auto] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
@@ -183,7 +183,8 @@ worktree or index values. C Git can resume or reset a completed transition.
 | `format-patch [-o <dir>\|--stdout] [-n <count>] [<base>..<tip>\|<revision>]` | Emit deterministic UTF-8 patch mail for linear history, with per-commit diffstats. By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [--continue\|--skip\|--abort] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages. Files refs, SHA-1 and SHA-256, and a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. |
 | `grep [-n] [-i] [-l\|-c] [-F] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked regular worktree files or committed trees. Exit 0 on matches, 1 on no match, and 128 on a search error. Skip files containing NUL. Case folding and character classes are ASCII. |
-| `notes [--ref <ref>] [list [<object>]\|show [<object>]\|add [-f] -m <message> [<object>]\|append -m <message> [<object>]\|remove [<object>]]` | Read flat or hexadecimal fanout notes trees and write standard notes commits. New notes use two-digit directory fanout. Defaults to HEAD and `refs/notes/commits`. |
+| `notes [--ref <ref>] [list\|show\|add\|append\|copy\|edit\|remove\|prune\|merge]` | Read flat and hexadecimal fanout notes trees and write standard notes commits on both ref backends. Notes accept `-m` and `-F`, default to HEAD, and select the ref from `--ref`, `GIT_NOTES_REF`, `core.notesRef`, then `refs/notes/commits`. |
+| `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
 | `hash-object [-w] [-t <type>] (--stdin\|<file>...)` | Hash raw object bytes and optionally store a loose object. Uses the repository hash, or SHA-1 outside a repository. |
 | `mktree [--missing] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
 | `update-ref [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands are `update`, `create`, `delete`, and `verify`. `start`, `prepare`, `commit`, and `abort` delimit explicit transactions. |
@@ -1413,3 +1414,37 @@ compares regular files, symlink targets and directory trees. Traversal never
 follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
 are preserved, and standalone patch IDs use SHA-1.
+
+## Protocol options, notes display, replacement reads, and fsmonitor
+
+Protocol v2 upload-pack requests use the advertised object format, opt into
+`agent` and `wait-for-done` when offered, and send ordered `-o` /
+`--server-option` arguments when supported. Push uses receive-pack's
+`push-options` capability for `-o`, `--push-option`, or `--server-option`.
+The direct file transport handles upload options as opaque no-ops and honors
+`receive.advertisePushOptions` for push. Shallow-since accepts Unix timestamps
+and ISO dates. Shallow-exclude identifies a remote ref and can be combined
+with shallow-since. Normal fetch requires `--update-shallow` to introduce a
+boundary from a shallow source. Cut changes are compared under `shallow.lock`.
+Walkers and maintenance treat registered boundaries as roots.
+
+`log` and `show` accept repeated `--notes[=<ref>]`,
+`--show-notes[=<ref>]` and `--no-notes`. Default log and show layouts can
+display the default notes ref and additional `notes.displayRef` refs.
+`%N` inserts note text in custom formats. Manual notes merges leave
+resolution files in `NOTES_MERGE_WORKTREE`; use `notes merge --commit`
+to publish or `notes merge --abort` to discard the pending merge.
+Other strategies are `ours`, `theirs`, `union`, and `cat_sort_uniq`.
+
+Use `--no-replace-objects` or `GIT_NO_REPLACE_OBJECTS` to read original
+objects. `GIT_REPLACE_REF_BASE` changes the prefix used for replacement
+names. Pack maintenance, fsck, and push transfer the original object bytes.
+
+`status` and worktree `diff` use filesystem monitor paths to validate the
+metadata of reported dirty paths during refresh. Clean and unreported
+paths are still read through the anchored worktree scan. Built-in mode
+queries an existing daemon using the local socket or Windows named pipe.
+Hook mode uses the audited CLI launcher after the repository ownership
+check. Unavailable monitors, malformed replies, and repositories outside
+the ownership boundary use the ordinary worktree scan. These commands
+leave the index and its monitor token on disk unchanged.

@@ -252,3 +252,17 @@ basenames and C Git's upload and receive services. It compares refs and
 objects across SHA-1, SHA-256, files refs, and reftable, checks the exact
 argv and environment, and checks ref visibility and connectivity after a
 fetch interruption.
+
+## Notes editor and filesystem monitor hooks
+
+[PWR-452](https://linear.app/pwrdrvr/issue/PWR-452) uses the checked editor
+for notes. The ownership gate applies even when the editor comes from the
+environment. The write compares the notes ref with the value read before
+opening the editor.
+
+For `core.fsmonitor` hook paths, core accepts a launcher supplied by the
+caller. It checks repository ownership or protected `safe.directory` before
+passing a version and token as literal arguments. The CLI bounds the
+elapsed run time and the bytes read from stdout. A failed monitor query
+lets worktree inspection proceed with the ordinary anchored scan. Built-in
+IPC mode uses the same trust gate and connects to a running local daemon.

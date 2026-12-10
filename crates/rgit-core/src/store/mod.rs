@@ -50,6 +50,7 @@ pub enum Error {
     MissingRef(Vec<u8>),
     InvalidRef(Vec<u8>),
     RefCycle,
+    ReplacementCycle,
     DeltaCycle,
     Inflate(zlib_rs::InflateError),
     UnexpectedKind {
@@ -94,6 +95,7 @@ impl fmt::Display for Error {
             ),
             Self::MissingRef(name) => write!(f, "missing reference {}", name.escape_ascii()),
             Self::InvalidRef(name) => write!(f, "invalid reference {}", name.escape_ascii()),
+            Self::ReplacementCycle => f.write_str("object replacement cycle"),
             Self::RefCycle => f.write_str("symbolic reference cycle"),
             Self::DeltaCycle => f.write_str("pack delta cycle"),
             Self::Inflate(err) => write!(f, "invalid zlib stream: {}", err.as_str()),

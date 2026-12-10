@@ -114,23 +114,26 @@ pub(crate) fn decode_index(
     if stored.as_bytes().iter().any(|&byte| byte != 0) {
         index::verify_checksum(stored, hash_bytes(hash, body)?.oid())?;
     }
-    let (entries, version) = match index::decode(data, hash) {
+    let (entries, version, extensions) = match index::decode(data, hash) {
         Ok(decoded) => (
             decoded.entries.into_iter().map(StoredEntry::from).collect(),
             match decoded.version {
                 index::Version::V2 => 2,
                 index::Version::V3 => 3,
             },
+            decoded.extensions,
         ),
         Err(KernelError::InvalidIndexHeader) if body.starts_with(b"DIRC\0\0\0\x04") => {
-            (decode_native_index(body, hash, 4)?, 4)
+            let (entries, extensions) = decode_native_index(body, hash, 4)?;
+            (entries, 4, extensions)
         }
         Err(
             KernelError::InvalidPath
             | KernelError::InvalidIndexEntry
             | KernelError::UnsupportedIndexExtension,
         ) if body.starts_with(b"DIRC\0\0\0") && matches!(body.get(7), Some(2 | 3)) => {
-            (decode_native_index(body, hash, body[7])?, body[7])
+            let (entries, extensions) = decode_native_index(body, hash, body[7])?;
+            (entries, body[7], extensions)
         }
         Err(error) => return Err(error.into()),
     };
@@ -140,15 +143,17 @@ pub(crate) fn decode_index(
         hash,
         version,
         modified,
+        fsmonitor: crate::fsmonitor::index_token(extensions),
     })
 }
 
-/// The local index snapshot carries only fields retained by the writer.
+/// The local index snapshot retains entries and the optional monitor token.
 pub(crate) struct IndexState {
     pub entries: Vec<StoredEntry>,
     pub hash: HashKind,
     pub version: u8,
     pub modified: SystemTime,
+    pub fsmonitor: Option<crate::fsmonitor::Token>,
 }
 
 pub(crate) struct StoredEntry {
@@ -262,7 +267,7 @@ fn decode_native_index(
     mut body: &[u8],
     hash: HashKind,
     version: u8,
-) -> Result<Vec<StoredEntry>, Error> {
+) -> Result<(Vec<StoredEntry>, &[u8]), Error> {
     take(&mut body, 8)?;
     let count = u32::from_be_bytes(read_array(&mut body)?) as usize;
     if count > body.len() / (40 + hash.byte_len() + 3) {
@@ -331,6 +336,7 @@ fn decode_native_index(
         entry.path = path;
         entries.push(entry);
     }
+    let extensions = body;
     let mut sparse = false;
     while !body.is_empty() {
         let signature = read_array::<4>(&mut body)?;
@@ -353,7 +359,7 @@ fn decode_native_index(
             .map(StoredEntry::kernel_entry)
             .collect::<Vec<_>>(),
     )?;
-    Ok(entries)
+    Ok((entries, extensions))
 }
 
 fn read_index_varint(input: &mut &[u8]) -> Result<usize, KernelError> {
@@ -482,11 +488,12 @@ impl InspectionObjects {
         &mut self,
         ids: impl IntoIterator<Item = ObjectId>,
     ) -> Result<(), Error> {
-        Ok(self.packed.prefetch(
-            ids.into_iter()
-                .filter(|id| !id.is_empty_tree())
-                .map(ObjectId::oid),
-        )?)
+        let ids = ids
+            .into_iter()
+            .filter(|id| !id.is_empty_tree())
+            .map(|id| self.packed.replacement_oid(id.oid()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.packed.prefetch(ids)?)
     }
 
     pub(crate) fn tree(&mut self, mut id: ObjectId, kind: HashKind) -> Result<Vec<u8>, Error> {
@@ -511,6 +518,7 @@ impl InspectionObjects {
         if id.is_empty_tree() {
             return Ok((ObjectKind::Tree, Vec::new()));
         }
+        let id = ObjectId::from(self.packed.replacement_oid(id.oid())?);
         if let Some(loose) = crate::write::read_inspection_loose(&self.objects, &id)? {
             return Ok(loose);
         }

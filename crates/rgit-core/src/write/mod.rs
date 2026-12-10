@@ -37,13 +37,16 @@ mod lock;
 mod merge;
 mod merge_tree;
 mod notes;
-pub use notes::NoteEdit;
+pub use notes::{NoteEdit, NotesMerge};
 pub(crate) mod object;
 mod plumbing_write;
 mod rebase;
 pub mod reflog_expire;
 mod refs;
 mod refs_migrate;
+mod replace;
+pub use replace::Replacement;
+
 mod remote;
 mod rerere;
 mod reset;

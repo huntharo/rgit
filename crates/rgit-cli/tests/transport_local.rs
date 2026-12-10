@@ -627,3 +627,119 @@ fn local_depth_uses_the_nearest_path_through_merge_parents() -> Result {
     }
     Ok(())
 }
+
+#[test]
+fn local_relative_date_and_excluded_shallow_requests_match_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            init(root, "source", hash, backend, false)?;
+            let source = root.join("source");
+            for (number, time) in [1_700_000_000, 1_710_000_000, 1_720_000_000, 1_730_000_000]
+                .into_iter()
+                .enumerate()
+            {
+                let date = format!("{time} +0000");
+                let output = git_command(&source)
+                    .args(["commit", "--allow-empty", "-m", &format!("commit {number}")])
+                    .env("GIT_AUTHOR_DATE", &date)
+                    .env("GIT_COMMITTER_DATE", &date)
+                    .output()?;
+                assert!(output.status.success(), "{output:?}");
+            }
+            git(&source, &["tag", "exclude", "HEAD~2"])?;
+            let url = file_url(&source)?;
+            let compare = |actual: &Path, oracle: &Path| -> Result {
+                assert_eq!(
+                    fs::read(actual.join(".git/shallow")).ok(),
+                    fs::read(oracle.join(".git/shallow")).ok(),
+                    "{hash}/{backend}"
+                );
+                assert_eq!(
+                    run(actual, &["rev-list", "HEAD"])?.stdout,
+                    git(oracle, &["rev-list", "HEAD"])?.stdout
+                );
+                git(actual, &["fsck", "--strict"])?;
+                Ok(())
+            };
+            for (depth, label) in [
+                ("--depth=1", "relative"),
+                ("--shallow-since=2024-03-15T00:00:00Z", "since"),
+                ("--shallow-exclude=exclude", "exclude"),
+            ] {
+                let oracle_name = format!("oracle-{label}");
+                let actual = root.join(label);
+                let oracle = root.join(&oracle_name);
+                run(
+                    root,
+                    &[
+                        "clone",
+                        depth,
+                        "--ref-format",
+                        backend,
+                        "-o",
+                        "example=value",
+                        &url,
+                        label,
+                    ],
+                )?;
+                git(
+                    root,
+                    &["clone", depth, "--ref-format", backend, &url, &oracle_name],
+                )?;
+                compare(&actual, &oracle)?;
+                if label == "relative" {
+                    run(&actual, &["fetch", "--deepen=2"])?;
+                    git(&oracle, &["fetch", "--deepen=2"])?;
+                    compare(&actual, &oracle)?;
+                    run(&actual, &["fetch", "--unshallow"])?;
+                    git(&oracle, &["fetch", "--unshallow"])?;
+                    compare(&actual, &oracle)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fetching_from_shallow_source_requires_update_shallow_before_publication() -> Result {
+    for (hash, backend) in [("sha1", "reftable"), ("sha256", "files")] {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        init(root, "source", hash, backend, false)?;
+        let source = root.join("source");
+        for revision in ["one", "two", "three"] {
+            commit(&source, revision)?;
+        }
+        let url = file_url(&source)?;
+        git(
+            root,
+            &[
+                "clone",
+                "--depth=1",
+                "--ref-format",
+                backend,
+                &url,
+                "shallow",
+            ],
+        )?;
+        init(root, "target", hash, backend, false)?;
+        let target = root.join("target");
+        let shallow_url = file_url(&root.join("shallow"))?;
+        git(&target, &["remote", "add", "origin", &shallow_url])?;
+        let rejected = rgit(&target, &["fetch"])?;
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(!target.join(".git/shallow").exists());
+        assert!(git(&target, &["for-each-ref"])?.stdout.is_empty());
+        assert_eq!(fs::read_dir(target.join(".git/objects/pack"))?.count(), 0);
+        run(&target, &["fetch", "--update-shallow"])?;
+        assert_eq!(
+            git(&target, &["rev-list", "--count", "origin/main"])?.stdout,
+            b"1\n"
+        );
+        git(&target, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}

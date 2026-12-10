@@ -7,6 +7,7 @@ use rgit_kernel::{
     oid::{HashKind, Oid},
     pktline::{self, Header},
     refname::validate_refname,
+    transport::capability_key_byte,
 };
 
 use super::{
@@ -17,6 +18,7 @@ use super::{
 };
 
 pub(super) const MAX_REFS: usize = 65_536;
+const AGENT: &[u8] = concat!("rgit/", env!("CARGO_PKG_VERSION")).as_bytes();
 const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PACK: usize = 512 * 1024 * 1024;
 
@@ -111,6 +113,9 @@ fn ref_name(name: &[u8]) -> Result<(), Error> {
 struct Capabilities {
     hash: HashKind,
     advertise_hash: bool,
+    agent: bool,
+    server_option: bool,
+    wait_for_done: bool,
     ls_refs: bool,
     unborn: bool,
     fetch: bool,
@@ -134,6 +139,9 @@ fn capabilities(
     let mut result = Capabilities {
         hash: HashKind::Sha1,
         advertise_hash: false,
+        agent: false,
+        server_option: false,
+        wait_for_done: false,
         ls_refs: false,
         unborn: false,
         fetch: false,
@@ -146,6 +154,9 @@ fn capabilities(
         let mut parts = line.splitn(2, |&byte| byte == b'=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next().unwrap_or_default();
+        if key.is_empty() || !key.iter().copied().all(capability_key_byte) {
+            return Err(Error::Protocol("invalid Git capability name"));
+        }
         if !keys.insert(key) {
             return Err(Error::Protocol("duplicate Git capability"));
         }
@@ -158,7 +169,12 @@ fn capabilities(
                 result.fetch = true;
                 result.shallow = value.split(|&b| b == b' ').any(|item| item == b"shallow");
                 result.filter = value.split(|&b| b == b' ').any(|item| item == b"filter");
+                result.wait_for_done = value
+                    .split(|&b| b == b' ')
+                    .any(|item| item == b"wait-for-done");
             }
+            b"agent" => result.agent = true,
+            b"server-option" => result.server_option = true,
             b"bundle-uri" => result.bundle_uri = true,
             b"object-format" => {
                 result.hash = hash_kind(value)?;
@@ -170,7 +186,10 @@ fn capabilities(
     Ok(result)
 }
 
-fn command(cap: &Capabilities, name: &[u8]) -> Result<Vec<u8>, Error> {
+fn command(cap: &Capabilities, name: &[u8], options: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+    if !options.is_empty() && !cap.server_option {
+        return Err(Error::Protocol("remote does not support server options"));
+    }
     let mut request = Vec::new();
     pktline::append(&mut request, &[b"command=", name, b"\n"].concat())?;
     if cap.advertise_hash {
@@ -179,18 +198,27 @@ fn command(cap: &Capabilities, name: &[u8]) -> Result<Vec<u8>, Error> {
             &[b"object-format=", format_name(cap.hash), b"\n"].concat(),
         )?;
     }
+    if cap.agent {
+        pktline::append(&mut request, &[b"agent=", AGENT, b"\n"].concat())?;
+    }
+    for value in options {
+        pktline::append(
+            &mut request,
+            &[b"server-option=", value.as_slice(), b"\n"].concat(),
+        )?;
+    }
     request.extend_from_slice(b"0001");
     Ok(request)
 }
 
-fn ls_request(cap: &Capabilities, filter: bool) -> Result<Vec<u8>, Error> {
+fn ls_request(cap: &Capabilities, filter: bool, options: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
     if filter && (!cap.fetch || !cap.filter) {
         return Err(Error::FilterUnsupported);
     }
     if !cap.ls_refs {
         return Err(Error::Protocol("server omitted ls-refs capability"));
     }
-    let mut request = command(cap, b"ls-refs")?;
+    let mut request = command(cap, b"ls-refs", options)?;
     pktline::append(&mut request, b"peel\n")?;
     pktline::append(&mut request, b"symrefs\n")?;
     if cap.unborn {
@@ -202,10 +230,11 @@ fn ls_request(cap: &Capabilities, filter: bool) -> Result<Vec<u8>, Error> {
 
 pub(super) fn ls_refs(conn: &mut Connection<'_>, filter: bool) -> Result<RemoteRefs, Error> {
     let mut reader = Reader::new(conn.cancel());
+    let options = conn.server_options();
     let (cap, lines) = match conn {
         Connection::Http(http) => {
             let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
-            let request = ls_request(&cap, filter)?;
+            let request = ls_request(&cap, filter, options)?;
             let mut response = http.request(Service::Upload, Some(&request))?;
             let lines = reader.lines(&mut response)?;
             http_end(&mut response)?;
@@ -213,7 +242,7 @@ pub(super) fn ls_refs(conn: &mut Connection<'_>, filter: bool) -> Result<RemoteR
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
             let cap = capabilities(&mut reader, stream, false)?;
-            stream.write_all(&ls_request(&cap, filter)?)?;
+            stream.write_all(&ls_request(&cap, filter, options)?)?;
             let lines = reader.lines(stream)?;
             stream.write_all(b"0000")?;
             Ok((cap, lines))
@@ -271,11 +300,12 @@ pub(super) fn ls_refs(conn: &mut Connection<'_>, filter: bool) -> Result<RemoteR
 
 pub(super) fn bundle_uris(conn: &mut Connection<'_>) -> Result<Vec<Vec<u8>>, Error> {
     let mut reader = Reader::new(conn.cancel());
+    let options = conn.server_options();
     let request = |cap: &Capabilities| -> Result<Option<Vec<u8>>, Error> {
         if !cap.bundle_uri {
             return Ok(None);
         }
-        let mut bytes = command(cap, b"bundle-uri")?;
+        let mut bytes = command(cap, b"bundle-uri", options)?;
         bytes.extend_from_slice(b"0000");
         Ok(Some(bytes))
     };
@@ -308,6 +338,7 @@ fn fetch_request(
     cap: &Capabilities,
     plan: &FetchRequest<'_>,
     include_tag: bool,
+    options: &[Vec<u8>],
 ) -> Result<Vec<u8>, Error> {
     let FetchRequest {
         hash,
@@ -322,7 +353,10 @@ fn fetch_request(
             "server changed fetch capability or object format",
         ));
     }
-    let mut request = command(cap, b"fetch")?;
+    let mut request = command(cap, b"fetch", options)?;
+    if cap.wait_for_done {
+        pktline::append(&mut request, b"wait-for-done\n")?;
+    }
     // Never request a thin pack. Only verified bundle tips are used as haves.
     pktline::append(&mut request, b"no-progress\n")?;
     pktline::append(&mut request, b"ofs-delta\n")?;
@@ -336,13 +370,25 @@ fn fetch_request(
         let hex = oid.to_hex().map_err(crate::Error::from)?;
         pktline::append(&mut request, &[b"shallow ", hex.as_slice(), b"\n"].concat())?;
     }
-    let limit = match depth {
-        Depth::Keep => None,
-        Depth::Limit(limit) => Some(limit.get()),
-        Depth::Complete => Some(i32::MAX as u32),
-    };
-    if let Some(limit) = limit {
-        pktline::append(&mut request, format!("deepen {limit}\n").as_bytes())?;
+    match depth {
+        Depth::Keep => {}
+        Depth::Limit(limit) | Depth::Relative(limit) => {
+            pktline::append(&mut request, format!("deepen {limit}\n").as_bytes())?;
+            if matches!(depth, Depth::Relative(_)) {
+                pktline::append(&mut request, b"deepen-relative\n")?;
+            }
+        }
+        Depth::Complete => {
+            pktline::append(&mut request, b"deepen 2147483647\n")?;
+        }
+        Depth::Cut(cut) => {
+            if let Some(since) = cut.since {
+                pktline::append(&mut request, format!("deepen-since {since}\n").as_bytes())?;
+            }
+            for &rev in cut.exclude {
+                pktline::append(&mut request, &[b"deepen-not ", rev, b"\n"].concat())?;
+            }
+        }
     }
     if let Some(filter) = filter {
         if !cap.filter {
@@ -370,10 +416,11 @@ pub(super) fn fetch(
     out: &mut impl Write,
 ) -> Result<Boundaries, Error> {
     let mut reader = Reader::new(conn.cancel());
+    let options = conn.server_options();
     match conn {
         Connection::Http(http) => {
             let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
-            let request = fetch_request(&cap, plan, include_tag)?;
+            let request = fetch_request(&cap, plan, include_tag, options)?;
             let mut response = http.request(Service::Upload, Some(&request))?;
             let next = fetch_response(&mut reader, &mut response, out, &cap, plan.previous)?;
             http_end(&mut response)?;
@@ -381,7 +428,7 @@ pub(super) fn fetch(
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
             let cap = capabilities(&mut reader, stream, false)?;
-            stream.write_all(&fetch_request(&cap, plan, include_tag)?)?;
+            stream.write_all(&fetch_request(&cap, plan, include_tag, options)?)?;
             let next = fetch_response(&mut reader, stream, out, &cap, plan.previous)?;
             stream.write_all(b"0000")?;
             Ok(next)
@@ -414,7 +461,11 @@ fn fetch_response(
                 return Err(Error::Protocol("invalid shallow-info record"));
             };
             let oid = id(cap.hash, hex)?;
-            if !seen.insert(oid) || seen.len() > MAX_REFS || (!add && !next.remove(&oid)) {
+            if oid.as_bytes().iter().all(|&byte| byte == 0)
+                || !seen.insert(oid)
+                || seen.len() > MAX_REFS
+                || (!add && !next.remove(&oid))
+            {
                 return Err(Error::Protocol("invalid or excessive shallow-info records"));
             }
             if add {
@@ -476,6 +527,8 @@ pub(super) struct ReceiveAdvertisement {
     pub(super) hash_advertised: bool,
     pub(super) delete_refs: bool,
     pub(super) ofs_delta: bool,
+    pub(super) agent: bool,
+    pub(super) push_options: bool,
 }
 
 pub(super) struct ReceiveUpdate {
@@ -510,6 +563,8 @@ fn receive_advertisement(
     let mut report = false;
     let mut delete_refs = false;
     let mut ofs_delta = false;
+    let mut agent = false;
+    let mut push_options = false;
     for cap in capabilities.split(|&byte| byte == b' ') {
         if let Some(value) = cap.strip_prefix(b"object-format=") {
             if hash_advertised {
@@ -521,6 +576,8 @@ fn receive_advertisement(
         report |= cap == b"report-status";
         delete_refs |= cap == b"delete-refs";
         ofs_delta |= cap == b"ofs-delta";
+        agent |= cap.starts_with(b"agent=");
+        push_options |= cap == b"push-options";
     }
     if !report {
         return Err(Error::Protocol("receive-pack requires report-status"));
@@ -565,6 +622,8 @@ fn receive_advertisement(
         hash_advertised,
         delete_refs,
         ofs_delta,
+        agent,
+        push_options,
     })
 }
 
@@ -574,13 +633,14 @@ pub(super) fn push<T>(
     prepare: impl FnOnce(&ReceiveAdvertisement) -> Result<(Vec<ReceiveUpdate>, Vec<u8>, T), Error>,
 ) -> Result<(Acknowledgments, T), Error> {
     let mut reader = Reader::new(connection.cancel());
+    let options = connection.server_options();
     match connection {
         Connection::Http(http) => {
             let mut discovery = http.request(Service::Receive, None)?;
             let advertisement = receive_advertisement(&mut reader, &mut discovery, true)?;
             http_end(&mut discovery)?;
             let (updates, request, report, data) =
-                prepare_push(&advertisement, boundaries, prepare)?;
+                prepare_push(&advertisement, boundaries, options, prepare)?;
             if updates.is_empty() {
                 return Ok((report, data));
             }
@@ -592,7 +652,7 @@ pub(super) fn push<T>(
         Connection::Ssh(ssh) => ssh.session(Service::Receive, |stream| {
             let advertisement = receive_advertisement(&mut reader, stream, false)?;
             let (updates, request, report, data) =
-                prepare_push(&advertisement, boundaries, prepare)?;
+                prepare_push(&advertisement, boundaries, options, prepare)?;
             stream.write_all(&request)?;
             if updates.is_empty() {
                 return Ok((report, data));
@@ -614,8 +674,12 @@ type PreparedPush<T> = (Vec<ReceiveUpdate>, Vec<u8>, Acknowledgments, T);
 fn prepare_push<T>(
     advertisement: &ReceiveAdvertisement,
     boundaries: &Boundaries,
+    options: &[Vec<u8>],
     prepare: impl FnOnce(&ReceiveAdvertisement) -> Result<(Vec<ReceiveUpdate>, Vec<u8>, T), Error>,
 ) -> Result<PreparedPush<T>, Error> {
+    if !options.is_empty() && !advertisement.push_options {
+        return Err(Error::Protocol("remote does not support push options"));
+    }
     let (updates, pack, data) = prepare(advertisement)?;
     let mut request = Vec::new();
     if !pack.is_empty() {
@@ -630,6 +694,13 @@ fn prepare_push<T>(
         let mut line = [&old[..], b" ", &new, b" ", &update.name].concat();
         if index == 0 {
             line.extend_from_slice(b"\0report-status");
+            if advertisement.agent {
+                line.extend_from_slice(b" agent=");
+                line.extend_from_slice(AGENT);
+            }
+            if !options.is_empty() {
+                line.extend_from_slice(b" push-options");
+            }
             if advertisement.ofs_delta {
                 line.extend_from_slice(b" ofs-delta");
             }
@@ -642,6 +713,12 @@ fn prepare_push<T>(
         pktline::append(&mut request, &line)?;
     }
     request.extend_from_slice(b"0000");
+    if !updates.is_empty() && !options.is_empty() {
+        for value in options {
+            pktline::append(&mut request, value)?;
+        }
+        request.extend_from_slice(b"0000");
+    }
     request.extend_from_slice(&pack);
     Ok((updates, request, Acknowledgments::default(), data))
 }
@@ -683,4 +760,94 @@ fn receive_status(
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::ShallowCut;
+
+    fn advertisement(lines: &[&[u8]]) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        pktline::append(&mut bytes, b"version 2\n")?;
+        for line in lines {
+            pktline::append(&mut bytes, line)?;
+        }
+        bytes.extend_from_slice(b"0000");
+        Ok(bytes)
+    }
+
+    #[test]
+    fn fetch_capabilities_compose_with_hash_options_filter_and_shallow_cut() -> Result<(), Error> {
+        let cancel = Cancellation::default();
+        let mut reader = Reader::new(&cancel);
+        let caps = advertisement(&[
+            b"agent=git/fixture\n",
+            b"ls-refs\n",
+            b"fetch=shallow filter wait-for-done\n",
+            b"object-format=sha256\n",
+            b"server-option\n",
+        ])?;
+        let cap = capabilities(&mut reader, &mut caps.as_slice(), false)?;
+        let empty = BTreeSet::new();
+        let plan = FetchRequest {
+            hash: HashKind::Sha256,
+            previous: &empty,
+            wants: &empty,
+            depth: Depth::Cut(ShallowCut {
+                since: Some(42),
+                exclude: &[b"refs/tags/old"],
+            }),
+            filter: Some(super::super::promisor::Filter::BlobNone),
+            haves: &empty,
+        };
+        let mut options = vec![b"mode=one".to_vec(), b"mode=two".to_vec()];
+        let request = fetch_request(&cap, &plan, false, &options)?;
+        let assert_order = |wire: &[u8], ordered: &[&[u8]]| {
+            let mut tail = wire;
+            for entry in ordered {
+                let offset = tail
+                    .windows(entry.len())
+                    .position(|window| window == *entry);
+                assert!(
+                    offset.is_some(),
+                    "missing request field {entry:?} in {:?}",
+                    tail.escape_ascii()
+                );
+                tail = &tail[offset.unwrap_or_default() + entry.len()..];
+            }
+        };
+        assert_order(
+            &request,
+            &[
+                b"object-format=sha256\n",
+                b"agent=rgit/",
+                b"server-option=mode=one\n",
+                b"server-option=mode=two\n",
+                b"0001",
+                b"wait-for-done\n",
+                b"deepen-since 42\n",
+                b"deepen-not refs/tags/old\n",
+                b"filter blob:none\n",
+                b"done\n",
+                b"0000",
+            ],
+        );
+        let wrong = FetchRequest {
+            hash: HashKind::Sha1,
+            ..plan
+        };
+        assert!(fetch_request(&cap, &wrong, false, &options).is_err());
+
+        let bare = advertisement(&[b"ls-refs\n", b"fetch\n"])?;
+        let cap = capabilities(&mut reader, &mut bare.as_slice(), false)?;
+        assert!(ls_request(&cap, false, &options).is_err());
+        options.clear();
+        let request = ls_request(&cap, false, &options)?;
+        assert!(!request.windows(6).any(|window| window == b"agent="));
+
+        let malformed = advertisement(&[b"bad key\n"])?;
+        assert!(capabilities(&mut reader, &mut malformed.as_slice(), false).is_err());
+        Ok(())
+    }
 }

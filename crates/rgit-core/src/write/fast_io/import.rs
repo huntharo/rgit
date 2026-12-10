@@ -60,7 +60,9 @@ impl Repository {
         crate::write::object::check_object_store(&common)?;
         let objects = common.sub(b"objects")?;
         objects.sub(b"pack")?;
-        if common.lstat(b"shallow")?.is_some() || self.inner.has_replacement_refs()? {
+        if common.lstat(b"shallow")?.is_some()
+            || !crate::replace::for_reads(&self.inner)?.is_empty()
+        {
             return Err(Error::UnsupportedCapability(
                 "fast-import with shallow history or replacement refs",
             ));

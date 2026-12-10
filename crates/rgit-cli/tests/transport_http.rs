@@ -1210,31 +1210,58 @@ fn pull_explicit_policies_use_quarantined_smart_http_fetch() -> Result {
 
 #[test]
 fn smart_http_shallow_fetch_interoperates_with_c_git() -> Result {
-    for hash in ["sha1", "sha256"] {
+    for (hash, refs) in [
+        ("sha1", "files"),
+        ("sha1", "reftable"),
+        ("sha256", "files"),
+        ("sha256", "reftable"),
+    ] {
         let source = fixture(hash)?;
         for revision in ["second", "third", "fourth"] {
             git(source.path(), &["commit", "--allow-empty", "-m", revision])?;
         }
-        git(source.path(), &["clone", "--bare", ".", "server.git"])?;
+        git(
+            source.path(),
+            &["clone", "--bare", "--ref-format", refs, ".", "server.git"],
+        )?;
         let receiver = source.path().join("server.git");
         git(&receiver, &["config", "http.receivepack", "true"])?;
+        git(
+            &receiver,
+            &["config", "receive.advertisePushOptions", "true"],
+        )?;
         let server = Server::new(source.path())?;
         assert_rgit(
             source.path(),
-            &["clone", "--depth=1", &server.url, "shallow"],
+            &[
+                "clone",
+                "--depth=1",
+                "--ref-format",
+                refs,
+                "-o",
+                "hello=world",
+                &server.url,
+                "shallow",
+            ],
         )?;
         let local = source.path().join("shallow");
         assert_eq!(
             git(&local, &["rev-list", "--count", "HEAD"])?.stdout,
             b"1\n"
         );
-        assert_rgit(&local, &["fetch", "--depth=2"])?;
+        assert_rgit(
+            &local,
+            &["fetch", "--deepen=1", "--server-option=hello=world"],
+        )?;
         assert_eq!(
             git(&local, &["rev-list", "--count", "HEAD"])?.stdout,
             b"2\n"
         );
         git(&local, &["fsck", "--strict"])?;
-        assert_rgit(&local, &["push", "origin", "main:temporary"])?;
+        assert_rgit(
+            &local,
+            &["push", "-o", "hello=world", "origin", "main:temporary"],
+        )?;
         assert_eq!(
             git(&receiver, &["rev-parse", "temporary"])?.stdout,
             git(&local, &["rev-parse", "HEAD"])?.stdout
@@ -1591,6 +1618,7 @@ fn bundle_uri_failpoint_child() -> Result {
             bare: false,
             checkout: false,
             depth: None,
+            cut: transport::ShallowCut::default(),
             single_branch: false,
             branch: None,
             filter: None,
@@ -1742,6 +1770,7 @@ fn filtered_bundle_seeding_keeps_omitted_objects_promised() -> Result {
         bare: false,
         checkout: false,
         depth: None,
+        cut: transport::ShallowCut::default(),
         single_branch: false,
         branch: None,
         filter: None,

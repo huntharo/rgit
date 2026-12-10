@@ -161,6 +161,7 @@ pub struct HistoryEntry {
     pub source: Vec<u8>,
     pub data: Vec<u8>,
     pub display_parents: Vec<ObjectId>,
+    pub shallow: bool,
     pub decorations: Vec<Vec<u8>>,
     pub files: Vec<FileChange>,
     pub name_status: bool,
@@ -266,14 +267,15 @@ impl Repository {
             match kind {
                 ObjectKind::Commit => {
                     let mut parents = commit_parents(&data, self.object_hash())?;
-                    if self
+                    let shallow = self
                         .history_boundaries(&common, GraphLimits::default())?
-                        .contains(&id)
-                    {
+                        .contains(&id);
+                    if shallow {
                         parents.clear();
                     }
                     let mut entry =
                         self.history_entry(id, data, parents, diff, abbreviation, similarity)?;
+                    entry.shallow = shallow;
                     entry.source = revision.to_vec();
                     entry.decorations = self
                         .log_decorations(decorate)?
@@ -365,6 +367,7 @@ impl Repository {
             source: Vec::new(),
             data,
             display_parents: parents,
+            shallow: false,
             decorations: Vec::new(),
             files,
             name_status: style == HistoryDiff::NameStatus,

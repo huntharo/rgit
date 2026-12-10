@@ -26,7 +26,7 @@ zlib-rs = "0.6.9"
 
 # Safe atomic no-replace rename and no-follow/non-blocking opens.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net"] }
 
 [target.'cfg(windows)'.dependencies]
 rgit-fs-win = { path = "../rgit-fs-win" }

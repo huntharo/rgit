@@ -49,6 +49,14 @@ def sshsigVersion (n : Nat) : Val := .bool (n == 1)
 def sshsigPadding (n : Nat) : Val := .bool (n % 4 == 0)
 
 /-- A URL byte is visible ASCII with backslash excluded. -/
+def capabilityKeyByte (n : Nat) : Val :=
+  .bool (decide ((65 ≤ n ∧ n ≤ 90) ∨ (97 ≤ n ∧ n ≤ 122) ∨
+    (48 ≤ n ∧ n ≤ 57) ∨ n = 45 ∨ n = 95))
+
+def serverOptionByte (n : Nat) : Val := .bool (decide (n ≠ 0 ∧ n ≠ 10))
+
+def shallowRevisionByte (n : Nat) : Val := .bool (decide (32 < n ∧ n ≠ 127))
+
 def urlByte (n : Nat) : Val := .bool (decide (32 < n ∧ n < 127 ∧ n ≠ 92))
 
 def sshNameByte (n : Nat) : Val :=
@@ -113,6 +121,9 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::ssh_argv::quote_byte" sshQuoteByte ∧
     returnsByteFunction p "rust-path-v1::sshsig::padding_bits" sshsigPadding ∧
     returnsByteFunction p "rust-path-v1::sshsig::version_byte" sshsigVersion ∧
+    returnsByteFunction p "rust-path-v1::transport::capability_key_byte" capabilityKeyByte ∧
+    returnsByteFunction p "rust-path-v1::transport::server_option_byte" serverOptionByte ∧
+    returnsByteFunction p "rust-path-v1::transport::shallow_revision_byte" shallowRevisionByte ∧
     returnsByteFunction p "rust-path-v1::transport::url_byte_allowed" urlByte⟩
 
 end Specs

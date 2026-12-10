@@ -576,8 +576,10 @@ fn check_namespaces(layers: &[Layer], changes: &[Change], fold: bool) -> Result<
 }
 
 fn validate_name(name: &[u8]) -> Result<(), Error> {
-    if matches!(name, b"HEAD" | b"ORIG_HEAD")
-        || rgit_kernel::refname::validate_refname(name).is_ok()
+    if matches!(
+        name,
+        b"HEAD" | b"ORIG_HEAD" | b"NOTES_MERGE_PARTIAL" | b"NOTES_MERGE_REF"
+    ) || rgit_kernel::refname::validate_refname(name).is_ok()
     {
         Ok(())
     } else {

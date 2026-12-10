@@ -315,10 +315,28 @@ private theorem sshsigVersionCorrect (q : Query) (hValid : ValidEntryArgsV2 Capt
       Specs.returns (entryProgForBody Captured.program 19) q (Specs.sshsigVersion n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
-private theorem urlByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_20 q) :
+private theorem capabilityKeyByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_20 q) :
     WellFormedV2 (entryProgForBody Captured.program 20) q ∧
     ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
-      Specs.returns (entryProgForBody Captured.program 20) q (Specs.urlByte n) :=
+      Specs.returns (entryProgForBody Captured.program 20) q (Specs.capabilityKeyByte n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem serverOptionByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_21 q) :
+    WellFormedV2 (entryProgForBody Captured.program 21) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 21) q (Specs.serverOptionByte n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem shallowRevisionByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_22 q) :
+    WellFormedV2 (entryProgForBody Captured.program 22) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 22) q (Specs.shallowRevisionByte n) :=
+  byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
+
+private theorem urlByteCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_23 q) :
+    WellFormedV2 (entryProgForBody Captured.program 23) q ∧
+    ∃ n : Nat, n < 256 ∧ q.args = [Specs.byte n] ∧
+      Specs.returns (entryProgForBody Captured.program 23) q (Specs.urlByte n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
 public theorem verify : Expected.claim := by
@@ -408,8 +426,20 @@ public theorem verify : Expected.claim := by
     | 20, hFound =>
       have hEq : Captured.body_20 = body := Option.some.inj hFound
       subst body
+      exact ⟨hFound, rfl, fun q hv _ => (capabilityKeyByteCorrect q hv).1⟩
+    | 21, hFound =>
+      have hEq : Captured.body_21 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (serverOptionByteCorrect q hv).1⟩
+    | 22, hFound =>
+      have hEq : Captured.body_22 = body := Option.some.inj hFound
+      subst body
+      exact ⟨hFound, rfl, fun q hv _ => (shallowRevisionByteCorrect q hv).1⟩
+    | 23, hFound =>
+      have hEq : Captured.body_23 = body := Option.some.inj hFound
+      subst body
       exact ⟨hFound, rfl, fun q hv _ => (urlByteCorrect q hv).1⟩
-    | _ + 21, hFound => cases hFound
+    | _ + 24, hFound => cases hFound
   · exact ⟨⟨0, Captured.body_0, rfl, rfl, fun q h => (edgeCorrect q h).2⟩,
       ⟨1, Captured.body_1, rfl, rfl, fun q h => (dagCorrect q h).2⟩,
       ⟨2, Captured.body_2, rfl, rfl, fun q h => (mergeBinaryCorrect q h).2⟩,
@@ -430,6 +460,9 @@ public theorem verify : Expected.claim := by
       ⟨17, Captured.body_17, rfl, rfl, fun q h => (sshQuoteCorrect q h).2⟩,
       ⟨18, Captured.body_18, rfl, rfl, fun q h => (sshsigPaddingCorrect q h).2⟩,
       ⟨19, Captured.body_19, rfl, rfl, fun q h => (sshsigVersionCorrect q h).2⟩,
-      ⟨20, Captured.body_20, rfl, rfl, fun q h => (urlByteCorrect q h).2⟩⟩
+      ⟨20, Captured.body_20, rfl, rfl, fun q h => (capabilityKeyByteCorrect q h).2⟩,
+      ⟨21, Captured.body_21, rfl, rfl, fun q h => (serverOptionByteCorrect q h).2⟩,
+      ⟨22, Captured.body_22, rfl, rfl, fun q h => (shallowRevisionByteCorrect q h).2⟩,
+      ⟨23, Captured.body_23, rfl, rfl, fun q h => (urlByteCorrect q h).2⟩⟩
 
 end Proof

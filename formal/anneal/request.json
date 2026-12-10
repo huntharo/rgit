@@ -48,6 +48,9 @@
       "ssh_argv::quote_byte",
       "sshsig::padding_bits",
       "sshsig::version_byte",
+      "transport::capability_key_byte",
+      "transport::server_option_byte",
+      "transport::shallow_revision_byte",
       "transport::url_byte_allowed"
     ]
   },

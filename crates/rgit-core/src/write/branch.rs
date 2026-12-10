@@ -640,13 +640,7 @@ impl LocalRepository {
                 return Err(Error::UnsupportedHistory("shallow or grafted history"));
             }
         }
-        if self.common.lstat(b"refs/replace")?.is_some()
-            || self
-                .packed()?
-                .refs
-                .keys()
-                .any(|name| name.starts_with(b"refs/replace/"))
-        {
+        if !crate::replace::for_reads(&self.store)?.is_empty() {
             return Err(Error::UnsupportedHistory("replacement refs"));
         }
         Ok(())

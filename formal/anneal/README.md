@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It proves these twenty-one properties for all 256 inputs to each byte function.
+It proves these twenty-four properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -22,6 +22,9 @@ Each call returns the specified value with caller memory unchanged.
 | `ssh_argv::first_byte_allowed` | Only hyphen is forbidden at the start. |
 | `ssh_argv::path_byte` | Repository paths exclude ASCII control bytes and DEL. |
 | `ssh_argv::quote_byte` | Only apostrophes need escaping in a single-quoted POSIX shell word. |
+| `transport::capability_key_byte` | Capability names admit ASCII letters, digits, hyphen and underscore. |
+| `transport::server_option_byte` | NUL and line feed are excluded from opaque option values. |
+| `transport::shallow_revision_byte` | ASCII space, controls and DEL are excluded from exclusion tokens. |
 | `transport::url_byte_allowed` | Visible ASCII other than backslash is allowed. |
 | `path::fold_ascii` | ASCII capitals become lowercase. All other bytes are preserved. |
 | `refname::forbidden_byte` | The result identifies exactly ASCII controls, space, and the punctuation forbidden anywhere in a Git ref. |

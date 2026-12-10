@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
     path::{Path, PathBuf},
 };
@@ -32,7 +32,7 @@ pub(super) struct FetchRequest<'a> {
     pub hash: HashKind,
     pub wants: &'a BTreeSet<Oid>,
     pub previous: &'a Boundaries,
-    pub depth: Depth,
+    pub depth: Depth<'a>,
     pub filter: Option<Filter>,
     pub haves: &'a BTreeSet<Oid>,
 }
@@ -168,7 +168,7 @@ fn select_boundaries(
     repo: &Repository,
     wants: &BTreeSet<Oid>,
     previous: &Boundaries,
-    depth: Depth,
+    depth: Depth<'_>,
     cancel: &Cancellation,
 ) -> Result<Boundaries, Error> {
     let source = shallow::read(repo, repo.inner.shared())?;
@@ -191,36 +191,175 @@ fn select_boundaries(
             pending.push_back((id, 1));
         }
     }
+    let (cut, excluded) = match depth {
+        Depth::Cut(cut) => (
+            cut,
+            excluded_commits(repo, &mut reader, cut.exclude, &source, cancel)?,
+        ),
+        _ => (shallow::ShallowCut::default(), BTreeSet::new()),
+    };
+    if matches!(depth, Depth::Cut(_)) {
+        for &(tip, _) in &pending {
+            if outside_cut(&mut reader, tip, repo.object_hash(), cut.since, &excluded)? {
+                return Err(Error::Protocol("shallow cutoff excludes a requested tip"));
+            }
+        }
+    }
+    let mut deepen = VecDeque::new();
     let mut visited = BTreeSet::new();
-    let mut edges = 0;
+    let mut budget = WalkBudget::default();
     while let Some((id, level)) = pending.pop_front() {
         cancel.check()?;
         if !visited.insert(id) {
             continue;
         }
-        if visited.len() > 262_144 {
-            return Err(Error::Protocol("shallow walk exceeds commit count limit"));
-        }
-        let commit = reader.read(id)?;
-        if commit.kind != ObjectKind::Commit {
-            return Err(Error::Protocol("shallow history parent is not a commit"));
-        }
-        let parents = crate::graph::commit_parents(&commit.data, repo.object_hash())?;
-        if source.contains(&id)
-            || (depth == Depth::Keep && previous.contains(&id))
-            || matches!(depth, Depth::Limit(limit) if level == limit.get())
-        {
-            next.insert(id);
+        if matches!(depth, Depth::Relative(_)) && previous.contains(&id) && !source.contains(&id) {
+            deepen.push_back((id, 0));
             continue;
         }
-        next.remove(&id);
-        edges += parents.len();
-        if edges > 4_000_000 {
-            return Err(Error::Protocol("shallow walk exceeds link limit"));
+        let parents = parents(&mut reader, id, repo.object_hash(), &mut budget)?;
+        let mut boundary = source.contains(&id)
+            || (depth == Depth::Keep && previous.contains(&id))
+            || matches!(depth, Depth::Limit(limit) if level == limit.get());
+        if !boundary && matches!(depth, Depth::Cut(_)) {
+            for &parent in &parents {
+                if outside_cut(
+                    &mut reader,
+                    parent,
+                    repo.object_hash(),
+                    cut.since,
+                    &excluded,
+                )? {
+                    boundary = true;
+                    break;
+                }
+            }
         }
-        pending.extend(parents.into_iter().map(|parent| (parent.oid(), level + 1)));
+        if boundary {
+            next.insert(id);
+        } else {
+            next.remove(&id);
+            pending.extend(parents.into_iter().map(|parent| (parent, level + 1)));
+        }
+    }
+    if let Depth::Relative(limit) = depth {
+        let mut extended = BTreeSet::new();
+        while let Some((id, level)) = deepen.pop_front() {
+            cancel.check()?;
+            if !extended.insert(id) {
+                continue;
+            }
+            let parents = parents(&mut reader, id, repo.object_hash(), &mut budget)?;
+            if source.contains(&id) || (level == limit.get() && !visited.contains(&id)) {
+                next.insert(id);
+            } else {
+                next.remove(&id);
+                deepen.extend(parents.into_iter().map(|parent| (parent, level + 1)));
+            }
+        }
     }
     Ok(next)
+}
+
+#[derive(Default)]
+struct WalkBudget {
+    commits: usize,
+    edges: usize,
+}
+
+fn parents(
+    reader: &mut ReadSession<impl std::borrow::Borrow<store::odb::ObjectDatabase>>,
+    id: Oid,
+    hash: HashKind,
+    budget: &mut WalkBudget,
+) -> Result<Vec<Oid>, Error> {
+    budget.commits += 1;
+    if budget.commits > 262_144 {
+        return Err(Error::Protocol("shallow walk exceeds commit count limit"));
+    }
+    let commit = reader.read(id)?;
+    if commit.kind != ObjectKind::Commit {
+        return Err(Error::Protocol("shallow history parent is not a commit"));
+    }
+    let parents = crate::graph::commit_parents(&commit.data, hash)?;
+    budget.edges += parents.len();
+    if budget.edges > 4_000_000 {
+        return Err(Error::Protocol("shallow walk exceeds link limit"));
+    }
+    Ok(parents.into_iter().map(ObjectId::oid).collect())
+}
+
+fn excluded_commits(
+    repo: &Repository,
+    reader: &mut ReadSession<impl std::borrow::Borrow<store::odb::ObjectDatabase>>,
+    revisions: &[&[u8]],
+    source: &Boundaries,
+    cancel: &Cancellation,
+) -> Result<Boundaries, Error> {
+    if revisions.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut names: BTreeMap<_, _> = repo
+        .inner
+        .reference_names_and_ids()?
+        .into_iter()
+        .map(|reference| (reference.name, reference.oid))
+        .collect();
+    if let Some(head) = repo.inner.head_id()? {
+        names.insert(b"HEAD".to_vec(), head);
+    }
+    let mut pending = Vec::new();
+    for revision in revisions {
+        let candidate = [
+            revision.to_vec(),
+            [b"refs/", *revision].concat(),
+            [b"refs/heads/", *revision].concat(),
+            [b"refs/tags/", *revision].concat(),
+            [b"refs/remotes/", *revision].concat(),
+        ];
+        let mut matched = BTreeSet::new();
+        for candidate in candidate {
+            if let Some(&oid) = names.get(&candidate) {
+                matched.insert(oid);
+            }
+        }
+        let Some(&oid) = matched.first().filter(|_| matched.len() == 1) else {
+            return Err(Error::Protocol(
+                "shallow exclusion must resolve to one remote ref",
+            ));
+        };
+        pending.push(reader.peel(oid, Some(ObjectKind::Commit))?.0);
+    }
+    let mut excluded = BTreeSet::new();
+    let mut budget = WalkBudget::default();
+    while let Some(id) = pending.pop() {
+        cancel.check()?;
+        if excluded.insert(id) && !source.contains(&id) {
+            pending.extend(parents(reader, id, repo.object_hash(), &mut budget)?);
+        }
+    }
+    Ok(excluded)
+}
+
+fn outside_cut(
+    reader: &mut ReadSession<impl std::borrow::Borrow<store::odb::ObjectDatabase>>,
+    id: Oid,
+    hash: HashKind,
+    since: Option<i64>,
+    excluded: &Boundaries,
+) -> Result<bool, Error> {
+    if excluded.contains(&id) {
+        return Ok(true);
+    }
+    let Some(since) = since else { return Ok(false) };
+    let commit = reader.read(id)?;
+    if commit.kind != ObjectKind::Commit {
+        return Err(Error::Protocol("shallow history parent is not a commit"));
+    }
+    Ok(crate::log_show::Commit::parse(&commit.data, hash)?
+        .committer
+        .seconds
+        < since)
 }
 
 pub(super) fn scoped_links(

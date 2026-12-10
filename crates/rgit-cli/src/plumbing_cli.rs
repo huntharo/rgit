@@ -5,11 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use rgit_core::{
     BStr, Error, ObjectId, ObjectKind, Repository,
     plumbing::{ObjectReader, hash_input, parse_kind},
-    write::{NoteEdit, RefAction, RefEdit, RefExpectation, RefLog},
+    write::{NoteEdit, NotesMerge, RefAction, RefEdit, RefExpectation, RefLog},
 };
 
 use crate::{
@@ -30,6 +30,7 @@ pub(crate) enum ObjectCommand {
     ForEachRef(Box<ForEachRef>),
     Grep(Box<Grep>),
     Notes(Box<Notes>),
+    Replace(Box<Replace>),
 }
 
 #[derive(Args)]
@@ -126,6 +127,28 @@ pub struct Grep {
 }
 
 #[derive(Args)]
+pub struct Replace {
+    #[arg(short = 'f', long, conflicts_with_all = ["delete", "list", "format"])]
+    force: bool,
+    #[arg(short = 'd', long, conflicts_with_all = ["list", "graft", "format"])]
+    delete: bool,
+    #[arg(short = 'l', long, conflicts_with = "graft")]
+    list: bool,
+    #[arg(long)]
+    graft: bool,
+    #[arg(long, value_enum)]
+    format: Option<ReplacementFormat>,
+    operands: Vec<OsString>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ReplacementFormat {
+    Short,
+    Medium,
+    Long,
+}
+
+#[derive(Args)]
 pub struct Notes {
     #[arg(long = "ref", global = true)]
     reference: Option<OsString>,
@@ -144,21 +167,71 @@ enum NotesCommand {
     Add {
         #[arg(short = 'f', long)]
         force: bool,
-        #[arg(short = 'm', required = true)]
-        messages: Vec<OsString>,
+        #[arg(long)]
+        allow_empty: bool,
+        #[command(flatten)]
+        input: NoteInput,
         object: Option<OsString>,
     },
     Append {
-        #[arg(short = 'm', required = true)]
-        messages: Vec<OsString>,
+        #[command(flatten)]
+        input: NoteInput,
+        object: Option<OsString>,
+    },
+    Copy {
+        #[arg(short = 'f', long)]
+        force: bool,
+        from: OsString,
+        to: OsString,
+    },
+    Edit {
         object: Option<OsString>,
     },
     Remove {
-        object: Option<OsString>,
+        objects: Vec<OsString>,
+    },
+    Prune {
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        #[arg(short = 'v', long)]
+        verbose: bool,
+    },
+    Merge {
+        #[arg(short = 's', long, value_enum, conflicts_with_all = ["commit", "abort"])]
+        strategy: Option<NoteStrategy>,
+        #[arg(long, conflicts_with = "abort")]
+        commit: bool,
+        #[arg(long)]
+        abort: bool,
+        #[arg(required_unless_present_any = ["commit", "abort"], conflicts_with_all = ["commit", "abort"])]
+        source: Option<OsString>,
     },
 }
 
-pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+#[derive(Args)]
+struct NoteInput {
+    #[arg(short = 'm', conflicts_with = "files")]
+    messages: Vec<OsString>,
+    #[arg(short = 'F')]
+    files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum NoteStrategy {
+    Manual,
+    Ours,
+    Theirs,
+    Union,
+    #[value(name = "cat_sort_uniq")]
+    CatSortUniq,
+}
+
+pub fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let Command::Object(command) = command else {
         return Ok(None);
     };
@@ -200,7 +273,11 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             update_ref(&Repository::discover_scripting(directory)?, args, out)?
         }
         ObjectCommand::Notes(args) => {
-            notes(&Repository::discover_scripting(directory)?, args, out)?
+            let repo = Repository::discover_scripting(directory)?;
+            return notes(&repo, directory, overrides, args, out).map(Some);
+        }
+        ObjectCommand::Replace(args) => {
+            replace(&Repository::discover_scripting(directory)?, args, out)?
         }
         ObjectCommand::Grep(args) => return grep(directory, args, out).map(Some),
     }
@@ -440,15 +517,36 @@ fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
     Ok(u8::from(!matches))
 }
 
-fn notes(repo: &Repository, args: &Notes, out: &mut impl Write) -> Result<()> {
+pub(crate) fn selected_notes_ref(
+    repo: &Repository,
+    explicit: Option<&OsString>,
+    settings: &[rgit_core::store::config_stack::Setting],
+) -> Result<Vec<u8>> {
     let env_ref = std::env::var_os("GIT_NOTES_REF");
-    let name = args
-        .reference
-        .as_deref()
+    let name = explicit
+        .map(OsString::as_os_str)
         .or(env_ref.as_deref())
         .map(os_bytes)
-        .transpose()?;
-    let name = repo.notes_ref(name.map(AsRef::as_ref))?;
+        .transpose()?
+        .map(AsRef::as_ref)
+        .or_else(|| {
+            crate::external_git::setting(settings, b"core", None, b"notesref")?
+                .entry
+                .value
+                .as_deref()
+        });
+    Ok(repo.notes_ref(name)?)
+}
+
+fn notes(
+    repo: &Repository,
+    directory: &Path,
+    overrides: &[OsString],
+    args: &Notes,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
+    let name = selected_notes_ref(repo, args.reference.as_ref(), &settings)?;
     let target = |object: Option<&OsString>| -> Result<ObjectId> {
         Ok(repo.resolve(
             object
@@ -457,8 +555,33 @@ fn notes(repo: &Repository, args: &Notes, out: &mut impl Write) -> Result<()> {
                 .unwrap_or(BStr::new(b"HEAD")),
         )?)
     };
-    let message = |messages: &[OsString]| -> Result<Vec<u8>> {
-        Ok(stripspace(&bytes(messages)?.join(b"\n\n".as_slice())))
+    let edit = |content: &[u8]| -> Result<Vec<u8>> {
+        crate::external_git::require_trust(repo, &settings)?;
+        Ok(crate::edited_message(&crate::external_git::edit(
+            repo, &settings, content, false,
+        )?))
+    };
+    let message = |input: &NoteInput| -> Result<Option<Vec<u8>>> {
+        if input.messages.is_empty() && input.files.is_empty() {
+            return Ok(None);
+        }
+        let mut parts = bytes(&input.messages)?;
+        let mut read_stdin = false;
+        for path in &input.files {
+            let mut content = if path == Path::new("-") {
+                if std::mem::replace(&mut read_stdin, true) {
+                    return Err("notes can read stdin only once".into());
+                }
+                stdin_bytes()?
+            } else {
+                fs::read(directory.join(path))?
+            };
+            if content.len() > 8 * 1024 * 1024 {
+                return Err("note file exceeds size limit".into());
+            }
+            parts.push(std::mem::take(&mut content));
+        }
+        Ok(Some(stripspace(&parts.join(b"\n\n".as_slice()))))
     };
     match &args.command {
         None | Some(NotesCommand::List { object: None }) => {
@@ -474,71 +597,236 @@ fn notes(repo: &Repository, args: &Notes, out: &mut impl Write) -> Result<()> {
             writeln!(out, "{}", notes.get(&id).ok_or("object has no note")?)?;
         }
         Some(NotesCommand::Show { object }) => {
-            let id = target(object.as_ref())?;
-            let notes = repo.notes_list(&name)?;
-            let note =
-                ObjectReader::new(repo)?.by_id(*notes.get(&id).ok_or("object has no note")?)?;
-            if note.kind != ObjectKind::Blob {
-                return Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Blob,
-                    actual: note.kind,
-                }
-                .into());
-            }
-            out.write_all(&note.data)?;
+            let note = repo
+                .note_content(&name, target(object.as_ref())?)?
+                .ok_or("object has no note")?;
+            out.write_all(&note)?;
         }
         Some(NotesCommand::Add {
             force,
-            messages,
+            allow_empty,
+            input,
             object,
         }) => {
-            repo.edit_note(
-                &name,
-                target(object.as_ref())?,
+            let id = target(object.as_ref())?;
+            let old = repo.notes_tip(&name)?;
+            let content = match message(input)? {
+                Some(message) => message,
+                None if *allow_empty => Vec::new(),
+                None => {
+                    let initial = repo.note_content(&name, id)?;
+                    if initial.is_some() && !force {
+                        return Err("note already exists".into());
+                    }
+                    edit(initial.as_deref().unwrap_or_default())?
+                }
+            };
+            let action = if *allow_empty && content.is_empty() {
+                NoteEdit::AddEmpty { force: *force }
+            } else {
                 NoteEdit::Add {
-                    message: &message(messages)?,
+                    message: &content,
                     force: *force,
+                }
+            };
+            repo.edit_note_at(
+                &name,
+                id,
+                action,
+                Some(old),
+                &integration_request(repo, &[])?,
+            )?;
+        }
+        Some(NotesCommand::Append { input, object }) => {
+            let id = target(object.as_ref())?;
+            let old = repo.notes_tip(&name)?;
+            let content = match message(input)? {
+                Some(content) => content,
+                None => edit(&[])?,
+            };
+            repo.edit_note_at(
+                &name,
+                id,
+                NoteEdit::Append(&content),
+                Some(old),
+                &integration_request(repo, &[])?,
+            )?;
+        }
+        Some(NotesCommand::Copy { force, from, to }) => {
+            repo.copy_note(
+                &name,
+                target(Some(from))?,
+                target(Some(to))?,
+                *force,
+                &integration_request(repo, &[])?,
+            )?;
+        }
+        Some(NotesCommand::Edit { object }) => {
+            let id = target(object.as_ref())?;
+            let old = repo.notes_tip(&name)?;
+            let content = edit(&repo.note_content(&name, id)?.unwrap_or_default())?;
+            repo.edit_note_at(
+                &name,
+                id,
+                NoteEdit::Add {
+                    message: &content,
+                    force: true,
                 },
+                Some(old),
                 &integration_request(repo, &[])?,
             )?;
         }
-        Some(NotesCommand::Append { messages, object }) => {
-            repo.edit_note(
-                &name,
-                target(object.as_ref())?,
-                NoteEdit::Append(&message(messages)?),
-                &integration_request(repo, &[])?,
+        Some(NotesCommand::Remove { objects }) => {
+            let ids = if objects.is_empty() {
+                vec![target(None)?]
+            } else {
+                objects
+                    .iter()
+                    .map(|object| Ok(repo.parse_ref_edit_oid(os_bytes(object)?)?))
+                    .collect::<Result<_>>()?
+            };
+            repo.remove_notes(&name, &ids, &integration_request(repo, &[])?)?;
+        }
+        Some(NotesCommand::Prune { dry_run, verbose }) => {
+            let request = (!*dry_run)
+                .then(|| integration_request(repo, &[]))
+                .transpose()?;
+            let pruned = repo.prune_notes(&name, request.as_ref())?;
+            if *dry_run || *verbose {
+                for id in pruned {
+                    writeln!(out, "{id}")?;
+                }
+            }
+        }
+        Some(NotesCommand::Merge {
+            strategy,
+            source,
+            commit,
+            abort,
+        }) => {
+            if *abort {
+                repo.finish_notes_merge(None)?;
+                return Ok(0);
+            }
+            let request = integration_request(repo, &[])?;
+            if *commit {
+                repo.finish_notes_merge(Some(&request))?;
+                return Ok(0);
+            }
+            let source = repo.notes_ref(Some(os_bytes(
+                source
+                    .as_deref()
+                    .ok_or("notes merge requires a source ref")?,
+            )?))?;
+            let strategy = match strategy.unwrap_or(NoteStrategy::Manual) {
+                NoteStrategy::Manual => NotesMerge::Manual,
+                NoteStrategy::Ours => NotesMerge::Ours,
+                NoteStrategy::Theirs => NotesMerge::Theirs,
+                NoteStrategy::Union => NotesMerge::Union,
+                NoteStrategy::CatSortUniq => NotesMerge::CatSortUniq,
+            };
+            if repo.merge_notes(&name, &source, strategy, &request)? {
+                writeln!(
+                    out,
+                    "Resolve notes conflicts in NOTES_MERGE_WORKTREE, then run notes merge --commit."
+                )?;
+                return Ok(1);
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn replace(repo: &Repository, args: &Replace, out: &mut impl Write) -> Result<()> {
+    let names: Vec<&[u8]> = args
+        .operands
+        .iter()
+        .map(|name| os_bytes(name).map(AsRef::as_ref))
+        .collect::<Result<_>>()?;
+    if args.list
+        || args.format.is_some()
+        || (names.len() < 2 && !args.graft && !args.delete && !args.force)
+    {
+        if names.len() > 1 {
+            return Err("replace --list accepts one pattern".into());
+        }
+        let format = args.format.unwrap_or(ReplacementFormat::Short);
+        let pattern = names.first().copied().unwrap_or(b"*");
+        for row in repo.replacements(pattern, matches!(format, ReplacementFormat::Long))? {
+            let old = row.original;
+            let new = row.replacement;
+            match format {
+                ReplacementFormat::Short => writeln!(out, "{old}")?,
+                ReplacementFormat::Medium => writeln!(out, "{old} -> {new}")?,
+                ReplacementFormat::Long => {
+                    let (original, replacement) = row.kinds.unwrap_or_default();
+                    let name =
+                        |kind: Option<ObjectKind>| kind.map_or("unknown", ObjectKind::as_str);
+                    writeln!(
+                        out,
+                        "{old} ({}) -> {new} ({})",
+                        name(original),
+                        name(replacement)
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let log = RefLog {
+        committer: ref_committer(repo)?,
+        message: b"replace".to_vec(),
+    };
+    match names.as_slice() {
+        [_, ..] if args.delete => {
+            for id in repo.delete_replacements(&names, &log)? {
+                writeln!(out, "Deleted replace ref '{id}'")?;
+            }
+        }
+        [original, parents @ ..] if args.graft => {
+            repo.graft_replacement(BStr::new(original), parents, args.force, &log)?;
+        }
+        [original, replacement] if !args.graft && !args.delete => {
+            repo.set_replacement(
+                BStr::new(original),
+                BStr::new(replacement),
+                args.force,
+                &log,
             )?;
         }
-        Some(NotesCommand::Remove { object }) => {
-            repo.edit_note(
-                &name,
-                target(object.as_ref())?,
-                NoteEdit::Remove,
-                &integration_request(repo, &[])?,
-            )?;
+        _ => {
+            return Err(
+                "replace requires an object and replacement, a graft commit, or objects to delete"
+                    .into(),
+            );
         }
     }
     Ok(())
 }
 
-fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Result<()> {
+fn ref_committer(repo: &Repository) -> Result<rgit_core::write::Signature> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         .try_into()?;
-    let committer = if repo.config_bytes("user.name").is_none()
-        && std::env::var_os("GIT_COMMITTER_NAME").is_none()
-    {
-        rgit_core::write::Signature {
-            name: b"rgit".to_vec(),
-            email: b"rgit@localhost".to_vec(),
-            seconds: now,
-            offset_minutes: 0,
-        }
-    } else {
-        identity(repo, "COMMITTER", now)?
-    };
+    Ok(
+        if repo.config_bytes("user.name").is_none()
+            && std::env::var_os("GIT_COMMITTER_NAME").is_none()
+        {
+            rgit_core::write::Signature {
+                name: b"rgit".to_vec(),
+                email: b"rgit@localhost".to_vec(),
+                seconds: now,
+                offset_minutes: 0,
+            }
+        } else {
+            identity(repo, "COMMITTER", now)?
+        },
+    )
+}
+
+fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Result<()> {
+    let committer = ref_committer(repo)?;
     let log = RefLog {
         committer,
         message: args

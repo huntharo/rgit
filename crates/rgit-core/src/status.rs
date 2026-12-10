@@ -109,7 +109,8 @@ impl Repository {
         let wt = self.worktree_anchor()?;
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
-        let entries = entries(&self.read_index_anchored(&git)?);
+        let state = self.read_index_anchored(&git)?;
+        let entries = entries(&state);
         if entries.iter().any(|entry| entry.mode == 0o160000) {
             return Err(Error::UnsupportedCapability("submodule worktree status"));
         }
@@ -139,6 +140,11 @@ impl Repository {
                 .filter(|item| item.kind == Kind::Dir && !item.nested)
                 .map(|item| item.path.as_slice()),
         )?;
+        worktree.set_monitor(crate::fsmonitor::refresh(
+            self,
+            &git,
+            state.fsmonitor.as_ref(),
+        ));
         let mut conflicts = BTreeMap::new();
         let mut working_modes = BTreeMap::new();
         let mut added_versions = BTreeMap::new();

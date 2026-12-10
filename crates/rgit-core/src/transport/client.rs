@@ -83,6 +83,13 @@ impl<'a> Connection<'a> {
         }
     }
 
+    pub(super) fn server_options(&self) -> &'a [Vec<u8>] {
+        match self {
+            Self::Http(http) => &http.options.server_options,
+            Self::Ssh(ssh) => &ssh.options.server_options,
+        }
+    }
+
     pub(super) fn cancel(&self) -> &'a Cancellation {
         match self {
             Self::Http(http) => &http.options.cancellation,

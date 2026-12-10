@@ -256,7 +256,6 @@ normal merge checkout, index and CAS ref publication. The journal retains
 the whole parent list, and advances directly to completion after the
 single resulting commit is published.
 
-
 ## Sparse indexes, repository maintenance and fast streams (PWR-451)
 
 Sparse checkout preflights the index and affected worktree leaves, then
@@ -293,3 +292,20 @@ through an anchored lock once the refs are visible.
 | `maintenance.refs-after-publish` | The packed snapshot is durable. Loose refs are still visible. |
 | `fast-import.before-publication` | The verified pack and index are private. All named refs retain their prior values. |
 | `fast-import.objects-published` | The pack is addressable and destination locks are held. No ref from this batch has advanced. |
+
+## Notes merges and replacement refs
+
+[PWR-452](https://linear.app/pwrdrvr/issue/PWR-452) uses existing files and
+reftable ref transactions for notes commits and replacements. A note edit
+publishes its blob, tree and commit before comparing the destination ref
+under its publication lock. A graft publishes the rewritten commit first
+and verifies the downstream replacement chain in the ref transaction.
+Aborting before the name is published can leave an unreferenced object.
+
+A manual notes merge publishes the conflict directory and records the
+partial two-parent commit and destination. Recovery compares the first
+parent with the destination ref. It stages a result marker before the ref
+transaction so a retry can recognize a completed publication and clean up
+the pending state. If a crash happens before the merge state is usable,
+`notes merge --abort` discards it after the previous writer's stale locks
+are removed. The conflict files use Git's notes merge worktree layout.

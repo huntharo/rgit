@@ -21,7 +21,9 @@ impl Repository {
     pub fn write_commit_graph(&self) -> Result<(), Error> {
         let storage = Storage::open(self)?;
         storage.mutation_policy()?;
-        if !storage.graph_policy()?.is_empty() {
+        if !storage.graph_policy()?.is_empty()
+            || !crate::replace::for_reads(&self.inner)?.is_empty()
+        {
             return Ok(());
         }
         check_split(&storage)?;
