@@ -306,9 +306,17 @@ fn ls_tree_accepts_only_literal_top_and_literal_magic() -> Result {
             compare(root, &args)?;
         }
         if PORTABLE {
-            compare(root, &["ls-tree", "-r", "--name-only", "HEAD", "--", "star*"])?;
+            compare(
+                root,
+                &["ls-tree", "-r", "--name-only", "HEAD", "--", "star*"],
+            )?;
         }
-        compare_in(root, "dir", &["ls-tree", "-r", "--name-only", "HEAD", "--", ":/b.c"], &[])
+        compare_in(
+            root,
+            "dir",
+            &["ls-tree", "-r", "--name-only", "HEAD", "--", ":/b.c"],
+            &[],
+        )
     })
 }
 
@@ -406,7 +414,10 @@ fn compare_write(hash: &str, backend: &str, cwd: &str, args: &[&str]) -> Result 
             "{context}: {query:?}"
         );
     }
-    let stashed = git(&expected_root, &["rev-parse", "-q", "--verify", "stash@{0}"])?;
+    let stashed = git(
+        &expected_root,
+        &["rev-parse", "-q", "--verify", "stash@{0}"],
+    )?;
     if stashed.status.success() {
         for revision in ["stash@{0}", "stash@{0}^2", "stash@{0}^3"] {
             let tree = |root: &Path| -> Result<String> {
@@ -417,7 +428,11 @@ fn compare_write(hash: &str, backend: &str, cwd: &str, args: &[&str]) -> Result 
                     String::from("<none>")
                 })
             };
-            assert_eq!(tree(&actual_root)?, tree(&expected_root)?, "{context}: {revision}");
+            assert_eq!(
+                tree(&actual_root)?,
+                tree(&expected_root)?,
+                "{context}: {revision}"
+            );
         }
     }
     for (path, _) in FILES {
@@ -541,7 +556,11 @@ fn partial_stash_failpoints_recover_with_independent_oracle() -> Result {
                 assert_eq!(saved_trees(&root)?, expected_trees, "{context}");
             }
             // The index is published last, so it never changes here.
-            assert_eq!(git_ok(&root, &["ls-files", "-s"])?, index_before, "{context}");
+            assert_eq!(
+                git_ok(&root, &["ls-files", "-s"])?,
+                index_before,
+                "{context}"
+            );
             // Non-selected paths keep their unstaged edits at every cut.
             assert_eq!(file(&root, "a.txt"), Some(b"a\nsecond\nedit\n".to_vec()));
             assert_eq!(file(&root, "dir/x.txt"), Some(b"x\nstaged\n".to_vec()));
@@ -577,7 +596,11 @@ fn partial_stash_failpoints_recover_with_independent_oracle() -> Result {
         assert!(!retry.status.success(), "a held lock must refuse the retry");
         fs::remove_file(root.join(".git/index.lock"))?;
         fs::remove_file(root.join(".git/HEAD.lock")).ok();
-        for stale in ["refs/stash.lock", "logs/refs/stash.lock", "packed-refs.lock"] {
+        for stale in [
+            "refs/stash.lock",
+            "logs/refs/stash.lock",
+            "packed-refs.lock",
+        ] {
             fs::remove_file(root.join(".git").join(stale)).ok();
         }
         for entry in fs::read_dir(root.join(".git/refs/heads"))? {
@@ -598,7 +621,11 @@ fn partial_stash_failpoints_recover_with_independent_oracle() -> Result {
         assert!(git_ok(&root, &["stash", "list"])?.is_empty());
         let retry = rgit(&root, &args)?;
         assert!(retry.status.success(), "{}", text(&retry.stderr));
-        assert_eq!(saved_trees(&root)?, expected_trees, "{hash}/{backend} retry");
+        assert_eq!(
+            saved_trees(&root)?,
+            expected_trees,
+            "{hash}/{backend} retry"
+        );
         git_ok(&root, &["fsck", "--strict"])?;
     }
     Ok(())

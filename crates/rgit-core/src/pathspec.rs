@@ -150,7 +150,9 @@ fn short_magic(byte: u8) -> Option<Option<u8>> {
 }
 
 fn has_wildcard(bytes: &[u8]) -> bool {
-    bytes.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
+    bytes
+        .iter()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'))
 }
 
 fn show(bytes: &[u8]) -> String {
@@ -210,9 +212,7 @@ impl Pathspec {
                             .filter(|text| !text.is_empty())
                             .and_then(|text| text.parse::<usize>().ok())
                             .ok_or_else(|| {
-                                PathspecError::new(
-                                    "invalid parameter for pathspec magic 'prefix'",
-                                )
+                                PathspecError::new("invalid parameter for pathspec magic 'prefix'")
                             })?;
                         explicit_prefix = Some(value);
                     }
@@ -432,8 +432,12 @@ impl Pathspec {
             if end <= self.prefix_len || end >= pattern.len() || path[..end] != pattern[..end] {
                 continue;
             }
-            if store::glob::wild(&pattern[end..], &path[end..], self.magic.icase, self.magic.glob)
-            {
+            if store::glob::wild(
+                &pattern[end..],
+                &path[end..],
+                self.magic.icase,
+                self.magic.glob,
+            ) {
                 return Some(MatchKind::Wildcard);
             }
         }
@@ -735,7 +739,10 @@ impl<'r> Pathspecs<'r> {
             .attributes
             .borrow_mut()
             .query(repo, path, false, |_| Ok(None))?;
-        Ok(item.attrs.iter().all(|requirement| requirement.holds(&values)))
+        Ok(item
+            .attrs
+            .iter()
+            .all(|requirement| requirement.holds(&values)))
     }
 
     /// Match a file path: some include item must match and no exclude item.
@@ -869,8 +876,7 @@ impl<'r> Pathspecs<'r> {
             return Ok(false);
         }
         for item in self.items.iter().filter(|item| item.magic.exclude) {
-            if item.match_directory(dir) && self.attrs_hold(item, dir)?
-            {
+            if item.match_directory(dir) && self.attrs_hold(item, dir)? {
                 return Ok(false);
             }
         }

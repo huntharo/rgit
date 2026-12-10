@@ -578,4 +578,3 @@ pub(crate) fn matches_path(spec: &[u8], path: &[u8]) -> bool {
             .strip_prefix(spec)
             .is_some_and(|tail| tail.starts_with(b"/"))
 }
-

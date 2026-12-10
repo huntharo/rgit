@@ -43,19 +43,93 @@ const TREE: &[&str] = &[
 #[test]
 fn long_magic_partitions_and_refusals_match_c_git_wording() {
     for (raw, magic) in [
-        (":(top)a", Magic { top: true, ..Magic::default() }),
-        (":(literal)a", Magic { literal: true, ..Magic::default() }),
-        (":(glob)a", Magic { glob: true, ..Magic::default() }),
-        (":(icase)a", Magic { icase: true, ..Magic::default() }),
-        (":(exclude)a", Magic { exclude: true, ..Magic::default() }),
-        (":(top,top)a", Magic { top: true, ..Magic::default() }),
-        (":(,top,)a", Magic { top: true, ..Magic::default() }),
+        (
+            ":(top)a",
+            Magic {
+                top: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":(literal)a",
+            Magic {
+                literal: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":(glob)a",
+            Magic {
+                glob: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":(icase)a",
+            Magic {
+                icase: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":(exclude)a",
+            Magic {
+                exclude: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":(top,top)a",
+            Magic {
+                top: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":(,top,)a",
+            Magic {
+                top: true,
+                ..Magic::default()
+            },
+        ),
         (":()a", Magic::default()),
-        (":/a", Magic { top: true, ..Magic::default() }),
-        (":!a", Magic { exclude: true, ..Magic::default() }),
-        (":^a", Magic { exclude: true, ..Magic::default() }),
-        (":/!a", Magic { top: true, exclude: true, ..Magic::default() }),
-        (":!/:a", Magic { top: true, exclude: true, ..Magic::default() }),
+        (
+            ":/a",
+            Magic {
+                top: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":!a",
+            Magic {
+                exclude: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":^a",
+            Magic {
+                exclude: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":/!a",
+            Magic {
+                top: true,
+                exclude: true,
+                ..Magic::default()
+            },
+        ),
+        (
+            ":!/:a",
+            Magic {
+                top: true,
+                exclude: true,
+                ..Magic::default()
+            },
+        ),
         ("::a", Magic::default()),
         (":xa", Magic::default()),
     ] {
@@ -64,11 +138,26 @@ fn long_magic_partitions_and_refusals_match_c_git_wording() {
     }
     assert_eq!(parse(":xa", "").map(|s| s.pattern), Ok(b"xa".to_vec()));
     assert_eq!(parse("::a", "").map(|s| s.pattern), Ok(b"a".to_vec()));
-    assert_eq!(error(":(foo)a"), "Invalid pathspec magic 'foo' in ':(foo)a'");
-    assert_eq!(error(":( top )a"), "Invalid pathspec magic ' top ' in ':( top )a'");
-    assert_eq!(error(":(TOP)a"), "Invalid pathspec magic 'TOP' in ':(TOP)a'");
-    assert_eq!(error(":(top"), "Missing ')' at the end of pathspec magic in ':(top'");
-    assert_eq!(error(":(glob,literal)a"), ":(glob,literal)a: 'literal' and 'glob' are incompatible");
+    assert_eq!(
+        error(":(foo)a"),
+        "Invalid pathspec magic 'foo' in ':(foo)a'"
+    );
+    assert_eq!(
+        error(":( top )a"),
+        "Invalid pathspec magic ' top ' in ':( top )a'"
+    );
+    assert_eq!(
+        error(":(TOP)a"),
+        "Invalid pathspec magic 'TOP' in ':(TOP)a'"
+    );
+    assert_eq!(
+        error(":(top"),
+        "Missing ')' at the end of pathspec magic in ':(top'"
+    );
+    assert_eq!(
+        error(":(glob,literal)a"),
+        ":(glob,literal)a: 'literal' and 'glob' are incompatible"
+    );
     assert_eq!(error(":%a"), "Unimplemented pathspec magic '%' in ':%a'");
     assert_eq!(error(":(attr:)"), "attr spec must not be empty");
     assert_eq!(
@@ -77,10 +166,19 @@ fn long_magic_partitions_and_refusals_match_c_git_wording() {
     );
     assert_eq!(error(":(attr:a=b=c)"), "cannot use '=' for value matching");
     assert_eq!(error(":(attr:!a=b)"), "invalid attribute name a=b");
-    assert_eq!(error(":(attr:a=v\\)x)"), "cannot use ')' for value matching");
+    assert_eq!(
+        error(":(attr:a=v\\)x)"),
+        "cannot use ')' for value matching"
+    );
     assert_eq!(error(":(attr:a=v\\)"), "cannot use ')' for value matching");
-    assert_eq!(error(":(prefix:x)a"), "invalid parameter for pathspec magic 'prefix'");
-    assert_eq!(error(":(prefix:99)a"), "invalid parameter for pathspec magic 'prefix'");
+    assert_eq!(
+        error(":(prefix:x)a"),
+        "invalid parameter for pathspec magic 'prefix'"
+    );
+    assert_eq!(
+        error(":(prefix:99)a"),
+        "invalid parameter for pathspec magic 'prefix'"
+    );
 }
 
 #[test]
@@ -90,8 +188,8 @@ fn every_short_magic_byte_is_partitioned() {
         let result = Pathspec::parse(&raw, b"", &Defaults::default());
         match byte {
             b'/' | b'!' | b'^' | b':' => assert!(result.is_ok(), "{byte}"),
-            b'"' | b'#' | b'%' | b'&' | b'\'' | b',' | b'-' | b';' | b'<' | b'=' | b'>'
-            | b'@' | b'_' | b'`' | b'~' => assert_eq!(
+            b'"' | b'#' | b'%' | b'&' | b'\'' | b',' | b'-' | b';' | b'<' | b'=' | b'>' | b'@'
+            | b'_' | b'`' | b'~' => assert_eq!(
                 result.map_err(|e| e.to_string()),
                 Err(format!(
                     "Unimplemented pathspec magic '{}' in ':{}z'",
@@ -111,18 +209,44 @@ fn every_short_magic_byte_is_partitioned() {
 
 #[test]
 fn global_settings_follow_c_git_precedence() {
-    let literal = Defaults { literal: true, ..Defaults::default() };
+    let literal = Defaults {
+        literal: true,
+        ..Defaults::default()
+    };
     let spec = Pathspec::parse(b":(glob)*.c", b"", &literal).ok();
     assert_eq!(spec.as_ref().map(|s| s.magic.literal), Some(true));
     assert_eq!(spec.map(|s| s.pattern), Some(b":(glob)*.c".to_vec()));
-    let noglob = Defaults { noglob: true, ..Defaults::default() };
-    assert_eq!(Pathspec::parse(b"*.c", b"", &noglob).map(|s| s.magic.literal), Ok(true));
-    assert_eq!(Pathspec::parse(b":(glob)*.c", b"", &noglob).map(|s| s.magic.literal), Ok(false));
-    let glob = Defaults { glob: true, ..Defaults::default() };
-    assert_eq!(Pathspec::parse(b"*.c", b"", &glob).map(|s| s.magic.glob), Ok(true));
+    let noglob = Defaults {
+        noglob: true,
+        ..Defaults::default()
+    };
     assert_eq!(
-        Pathspec::parse(b"a", b"", &Defaults { glob: true, noglob: true, ..Defaults::default() })
-            .map_err(|e| e.to_string()),
+        Pathspec::parse(b"*.c", b"", &noglob).map(|s| s.magic.literal),
+        Ok(true)
+    );
+    assert_eq!(
+        Pathspec::parse(b":(glob)*.c", b"", &noglob).map(|s| s.magic.literal),
+        Ok(false)
+    );
+    let glob = Defaults {
+        glob: true,
+        ..Defaults::default()
+    };
+    assert_eq!(
+        Pathspec::parse(b"*.c", b"", &glob).map(|s| s.magic.glob),
+        Ok(true)
+    );
+    assert_eq!(
+        Pathspec::parse(
+            b"a",
+            b"",
+            &Defaults {
+                glob: true,
+                noglob: true,
+                ..Defaults::default()
+            }
+        )
+        .map_err(|e| e.to_string()),
         Err("global 'glob' and 'noglob' pathspec settings are incompatible".into())
     );
     assert_eq!(
@@ -147,7 +271,10 @@ fn prefix_joining_records_literal_prefix_and_refuses_traversal() {
     assert_eq!(canonical(":!*.c", "dir"), ":(exclude,prefix:4)dir/*.c");
     assert_eq!(canonical(":(icase)X", "dir"), ":(icase,prefix:4)dir/X");
     assert_eq!(canonical(":(attr:a -b)", ""), ":(attr:a -b,prefix:0)");
-    assert_eq!(canonical(":(glob)**/*.c", "a/b"), ":(glob,prefix:4)a/b/**/*.c");
+    assert_eq!(
+        canonical(":(glob)**/*.c", "a/b"),
+        ":(glob,prefix:4)a/b/**/*.c"
+    );
     let outside = parse("../out", "");
     assert!(outside.as_ref().is_err_and(|e| e.outside), "{outside:?}");
     assert!(parse("../../out", "dir").is_err_and(|e| e.outside));
@@ -163,11 +290,24 @@ fn prefix_joining_records_literal_prefix_and_refuses_traversal() {
         let again = Pathspec::parse(&spec.canonical(), b"", &Defaults::default())
             .unwrap_or_else(|e| panic!("{raw}: {e}"));
         assert_eq!(
-            (again.magic.exclude, again.magic.icase, again.magic.glob, &again.attrs),
-            (spec.magic.exclude, spec.magic.icase, spec.magic.glob, &spec.attrs),
+            (
+                again.magic.exclude,
+                again.magic.icase,
+                again.magic.glob,
+                &again.attrs
+            ),
+            (
+                spec.magic.exclude,
+                spec.magic.icase,
+                spec.magic.glob,
+                &spec.attrs
+            ),
             "{raw}"
         );
-        assert_eq!((again.pattern, again.prefix_len), (spec.pattern, spec.prefix_len));
+        assert_eq!(
+            (again.pattern, again.prefix_len),
+            (spec.pattern, spec.prefix_len)
+        );
     }
 }
 
@@ -178,12 +318,24 @@ fn selection_matches_c_git_black_box_observations() {
     assert_eq!(select(&["d*e"], TREE), ["dir/file"]);
     assert_eq!(select(&[":(glob)d*"], TREE), Vec::<String>::new());
     assert_eq!(select(&[":(glob)dir/*"], TREE), ["dir/file", "dir/x.txt"]);
-    assert_eq!(select(&[":(glob)**/*.c"], TREE), ["a[b]/k.c", "b.c", "dir/sub/z.c"]);
+    assert_eq!(
+        select(&[":(glob)**/*.c"], TREE),
+        ["a[b]/k.c", "b.c", "dir/sub/z.c"]
+    );
     assert_eq!(select(&["*.c"], TREE), ["a[b]/k.c", "b.c", "dir/sub/z.c"]);
     assert_eq!(select(&[":(glob)*.c"], TREE), ["b.c"]);
     assert_eq!(
         select(&[":(exclude)*.c"], TREE),
-        [".gitattributes", "Dir2/Q.TXT", "[x]", "a.txt", "dir/file", "dir/sub/y.txt", "dir/x.txt", "star*"]
+        [
+            ".gitattributes",
+            "Dir2/Q.TXT",
+            "[x]",
+            "a.txt",
+            "dir/file",
+            "dir/sub/y.txt",
+            "dir/x.txt",
+            "star*"
+        ]
     );
     assert_eq!(select(&[":(icase)dir2"], TREE), ["Dir2/Q.TXT"]);
     assert_eq!(select(&[":(literal)star*"], TREE), ["star*"]);
@@ -192,7 +344,10 @@ fn selection_matches_c_git_black_box_observations() {
     assert_eq!(select(&["a[b]"], TREE), ["a[b]/k.c"]);
     assert_eq!(select(&["a[b]/*"], TREE), Vec::<String>::new());
     assert_eq!(select(&[":(glob)a[b]"], TREE), ["a[b]/k.c"]);
-    assert_eq!(select(&[":(glob)dir/**"], TREE), ["dir/file", "dir/sub/y.txt", "dir/sub/z.c", "dir/x.txt"]);
+    assert_eq!(
+        select(&[":(glob)dir/**"], TREE),
+        ["dir/file", "dir/sub/y.txt", "dir/sub/z.c", "dir/x.txt"]
+    );
     assert_eq!(select(&[":(glob)dir/**/z.c"], TREE), ["dir/sub/z.c"]);
     assert_eq!(select(&[":(glob)**/sub"], TREE), Vec::<String>::new());
     assert_eq!(select(&["d\\ir/file"], TREE), ["dir/file"]);
@@ -202,9 +357,16 @@ fn selection_matches_c_git_black_box_observations() {
     assert_eq!(select(&[":(exclude)"], TREE), Vec::<String>::new());
     assert_eq!(select(&["."], TREE).len(), TREE.len());
     // From `dir`: the prefix stays case-sensitive and literal.
-    let item = |raw: &str| String::from_utf8(canonical(raw, "dir").into_bytes()).unwrap_or_default();
-    assert_eq!(select(&[&item(":(icase)X.TXT"), &item(":(icase)SUB/Y.txt")], TREE), ["dir/sub/y.txt", "dir/x.txt"]);
-    assert_eq!(select(&[&item(":(icase)X.TXT")], &["DIR/x.txt", "dir/x.txt"]), ["dir/x.txt"]);
+    let item =
+        |raw: &str| String::from_utf8(canonical(raw, "dir").into_bytes()).unwrap_or_default();
+    assert_eq!(
+        select(&[&item(":(icase)X.TXT"), &item(":(icase)SUB/Y.txt")], TREE),
+        ["dir/sub/y.txt", "dir/x.txt"]
+    );
+    assert_eq!(
+        select(&[&item(":(icase)X.TXT")], &["DIR/x.txt", "dir/x.txt"]),
+        ["dir/x.txt"]
+    );
     assert_eq!(select(&[&canonical("*.c", "a[b]")], TREE), ["a[b]/k.c"]);
 }
 
@@ -256,19 +418,27 @@ fn wildmatch_is_bounded_on_pathological_patterns() {
 #[test]
 fn bytes_are_preserved_and_unsafe_components_refused() -> Result<(), Error> {
     let raw = b"caf\xc3\xa9/\xff\xfe*.bin".to_vec();
-    let spec = Pathspec::parse(&raw, b"d\x80", &Defaults::default())
-        .map_err(Error::from)?;
+    let spec = Pathspec::parse(&raw, b"d\x80", &Defaults::default()).map_err(Error::from)?;
     assert_eq!(spec.pattern, b"d\x80/caf\xc3\xa9/\xff\xfe*.bin");
     let set = Pathspecs::new(&[spec.canonical()])?;
     assert!(set.is_match(b"d\x80/caf\xc3\xa9/\xff\xfeX.bin")?);
     assert!(!set.is_match(b"d\x80/cafe/\xff\xfeX.bin")?);
-    for bad in [&b".git/config"[..], b".GIT/config", b":(icase).git/x", b"dir/.git/x"] {
+    for bad in [
+        &b".git/config"[..],
+        b".GIT/config",
+        b":(icase).git/x",
+        b"dir/.git/x",
+    ] {
         let bad = if bad.starts_with(b":") {
             Pathspec::parse(bad, b"", &Defaults::default())?.canonical()
         } else {
             bad.to_vec()
         };
-        assert!(Pathspecs::new(&[bad.clone()]).is_err(), "{}", String::from_utf8_lossy(&bad));
+        assert!(
+            Pathspecs::new(&[bad.clone()]).is_err(),
+            "{}",
+            String::from_utf8_lossy(&bad)
+        );
     }
     assert!(Pathspec::parse(b"a\0b", b"", &Defaults::default()).is_err());
     assert!(Pathspec::parse(&b"a".repeat(PATTERN_LIMIT + 1), b"", &Defaults::default()).is_err());
@@ -314,7 +484,10 @@ fn attr_requirements_partition_values() {
     );
     assert_eq!(
         parse(":(attr:  a  -b )", "").map(|s| s.attrs),
-        Ok(vec![AttrRequirement::Set(b"a".to_vec()), AttrRequirement::Unset(b"b".to_vec())])
+        Ok(vec![
+            AttrRequirement::Set(b"a".to_vec()),
+            AttrRequirement::Unset(b"b".to_vec())
+        ])
     );
     assert!(Pathspecs::new(&[canonical(":(attr:a)", "").into_bytes()]).is_err());
 }

@@ -200,7 +200,7 @@ enum WorkflowCommand {
     },
     /// Switch branches or restore paths.
     Checkout(Box<ergonomics_cli::CheckoutArgs>),
-    /// Stage literal paths or directories (experimental; no pathspec magic).
+    /// Stage paths selected by pathspecs, including globs and magic (experimental).
     Add(Box<ergonomics_cli::AddArgs>),
     /// Record the index as a new commit on HEAD (experimental).
     Commit(Box<CommitArgs>),
@@ -1311,10 +1311,8 @@ fn run_in_directory(
             });
             if magic {
                 let specs: Vec<&BStr> = paths.iter().map(|path| BStr::new(path)).collect();
-                let result = repo.add_with_options(
-                    &specs,
-                    rgit_core::write::AddOptions { update, all, force },
-                );
+                let result = repo
+                    .add_with_options(&specs, rgit_core::write::AddOptions { update, all, force });
                 if let Err(rgit_core::Error::Other(error)) = &result
                     && let Some(refusal) = error.downcast_ref::<rgit_core::write::AddRefusal>()
                 {
@@ -1541,16 +1539,21 @@ fn run_in_directory(
             } else {
                 repo.status_rename_threshold()?
             };
-            let report = repo.status_report_paths(rgit_core::StatusOptions {
-                untracked,
-                ignored,
-                branch,
-                rename_threshold,
-                ignore_submodules: ignore_submodules
-                    .as_deref()
-                    .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
-                    .transpose()?,
-            }, &paths)?;
+            let report = repo.status_report_paths(
+                rgit_core::StatusOptions {
+                    untracked,
+                    ignored,
+                    branch,
+                    rename_threshold,
+                    ignore_submodules: ignore_submodules
+                        .as_deref()
+                        .map(|value| {
+                            rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes())
+                        })
+                        .transpose()?,
+                },
+                &paths,
+            )?;
             let color = porcelain.is_none()
                 && !nul
                 && color
@@ -1834,10 +1837,9 @@ fn pathspec_defaults() -> Result<rgit_core::pathspec::Defaults> {
         match value.as_str() {
             "" | "0" | "false" | "no" | "off" => Ok(false),
             "1" | "true" | "yes" | "on" => Ok(true),
-            other => other
-                .parse::<i64>()
-                .map(|number| number != 0)
-                .map_err(|_| format!("bad boolean environment value '{value}' for '{name}'").into()),
+            other => other.parse::<i64>().map(|number| number != 0).map_err(|_| {
+                format!("bad boolean environment value '{value}' for '{name}'").into()
+            }),
         }
     };
     let defaults = rgit_core::pathspec::Defaults {

@@ -603,13 +603,13 @@ impl LocalRepository {
             plan.confirm(wt)?;
             // Recheck same-size mmap edits under the publication locks.
             validate_capture(
-                        wt,
-                        &db,
-                        &checked_index,
-                        &checked_source,
-                        &visibility.skipped,
-                        trust_mode,
-                    )?;
+                wt,
+                &db,
+                &checked_index,
+                &checked_source,
+                &visibility.skipped,
+                trust_mode,
+            )?;
             log_lock.publish_synced()?;
             super::branch::publish_logged(ref_lock)?;
             files_guards = Some((branch_lock, packed));
@@ -617,13 +617,13 @@ impl LocalRepository {
         let finish = || {
             failpoint("stash.after-save")?;
             validate_capture(
-                        wt,
-                        &db,
-                        &checked_index,
-                        &checked_source,
-                        &visibility.skipped,
-                        trust_mode,
-                    )?;
+                wt,
+                &db,
+                &checked_index,
+                &checked_source,
+                &visibility.skipped,
+                trust_mode,
+            )?;
             plan.apply(wt, None)?;
             prune_empty(
                 wt,

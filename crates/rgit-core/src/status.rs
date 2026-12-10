@@ -402,7 +402,9 @@ impl Repository {
             let mut kept = BTreeMap::new();
             for (path, row) in tracked {
                 let source = row.rename.as_ref().map(|rename| rename.from.as_slice());
-                if filter.is_match(&path)? || source.map_or(Ok(false), |from| filter.is_match(from))? {
+                if filter.is_match(&path)?
+                    || source.map_or(Ok(false), |from| filter.is_match(from))?
+                {
                     kept.insert(path, row);
                 }
             }
@@ -616,8 +618,9 @@ pub(crate) fn untracked_paths_filtered(
         .collect();
     let mut states = Vec::with_capacity(walk.len());
     for (index, item) in walk.iter().enumerate() {
-        let (parent_ignored, mut collapsed, mut ignored_dir, mut pruned) =
-            item.parent.map_or((false, None, None, false), |i| states[i]);
+        let (parent_ignored, mut collapsed, mut ignored_dir, mut pruned) = item
+            .parent
+            .map_or((false, None, None, false), |i| states[i]);
         let is_dir = item.kind == Kind::Dir;
         let ignored = parent_ignored || is_ignored(&item.path, is_dir)?;
         let key = untracked_key(&item.path, ignorecase);

@@ -832,66 +832,66 @@ fn stash(args: &Stash, directory: &Path, out: &mut impl Write) -> Result<()> {
                 paths: &[OsString],
                 out: &mut dyn Write|
      -> Result<()> {
-            let repo = Repository::discover_history(directory)?;
-            let prefix = worktree_prefix(&repo, directory)?;
-            let specs = if paths.is_empty() {
-                Vec::new()
-            } else {
-                crate::pathspec_arguments(&repo, &prefix, paths)?
-            };
-            let message = options
-                .message
-                .as_ref()
-                .or(description)
-                .map(bytes)
-                .transpose()?;
-            let now = current_seconds()?;
-            let result = local.push_stash_paths(
-                message,
-                options.include_untracked,
-                &identity(&repo, "AUTHOR", now)?,
-                &identity(&repo, "COMMITTER", now)?,
-                &specs,
-            );
-            if let Err(rgit_core::Error::Other(error)) = &result
-                && let Some(rgit_core::write::StashPathspecNoMatch(items)) = error.downcast_ref()
-            {
-                // C Git names each item in its internal `:(prefix:N)` form.
-                let mut message = String::new();
-                for item in items {
-                    let position = specs.iter().position(|spec| spec == item);
-                    let shown = if item.starts_with(b":") {
-                        rgit_core::BStr::new(item).to_string()
-                    } else {
-                        let prefix_len = position
-                            .and_then(|at| paths.get(at))
-                            .and_then(|raw| {
-                                rgit_core::pathspec::Pathspec::parse(
-                                    os_bytes(raw).ok()?,
-                                    &prefix,
-                                    &rgit_core::pathspec::Defaults::default(),
-                                )
-                                .ok()
-                            })
-                            .map_or(0, |spec| spec.prefix_len);
-                        format!(":(prefix:{prefix_len}){}", rgit_core::BStr::new(item))
-                    };
-                    message.push_str(&format!(
-                        "error: pathspec '{shown}' did not match any file(s) known to git\n"
-                    ));
-                }
-                message.push_str("Did you forget to 'git add'?");
-                return Err(crate::PathspecReport { message, code: 128 }.into());
-            }
-            if let Some(summary) = result? {
-                out.write_all(b"Saved working directory and index state ")?;
-                out.write_all(&summary)?;
-                out.write_all(b"\n")?;
-            } else {
-                out.write_all(b"No local changes to save\n")?;
-            }
-            Ok(())
+        let repo = Repository::discover_history(directory)?;
+        let prefix = worktree_prefix(&repo, directory)?;
+        let specs = if paths.is_empty() {
+            Vec::new()
+        } else {
+            crate::pathspec_arguments(&repo, &prefix, paths)?
         };
+        let message = options
+            .message
+            .as_ref()
+            .or(description)
+            .map(bytes)
+            .transpose()?;
+        let now = current_seconds()?;
+        let result = local.push_stash_paths(
+            message,
+            options.include_untracked,
+            &identity(&repo, "AUTHOR", now)?,
+            &identity(&repo, "COMMITTER", now)?,
+            &specs,
+        );
+        if let Err(rgit_core::Error::Other(error)) = &result
+            && let Some(rgit_core::write::StashPathspecNoMatch(items)) = error.downcast_ref()
+        {
+            // C Git names each item in its internal `:(prefix:N)` form.
+            let mut message = String::new();
+            for item in items {
+                let position = specs.iter().position(|spec| spec == item);
+                let shown = if item.starts_with(b":") {
+                    rgit_core::BStr::new(item).to_string()
+                } else {
+                    let prefix_len = position
+                        .and_then(|at| paths.get(at))
+                        .and_then(|raw| {
+                            rgit_core::pathspec::Pathspec::parse(
+                                os_bytes(raw).ok()?,
+                                &prefix,
+                                &rgit_core::pathspec::Defaults::default(),
+                            )
+                            .ok()
+                        })
+                        .map_or(0, |spec| spec.prefix_len);
+                    format!(":(prefix:{prefix_len}){}", rgit_core::BStr::new(item))
+                };
+                message.push_str(&format!(
+                    "error: pathspec '{shown}' did not match any file(s) known to git\n"
+                ));
+            }
+            message.push_str("Did you forget to 'git add'?");
+            return Err(crate::PathspecReport { message, code: 128 }.into());
+        }
+        if let Some(summary) = result? {
+            out.write_all(b"Saved working directory and index state ")?;
+            out.write_all(&summary)?;
+            out.write_all(b"\n")?;
+        } else {
+            out.write_all(b"No local changes to save\n")?;
+        }
+        Ok(())
+    };
     if args.command.is_some() && (args.options.include_untracked || args.options.message.is_some())
     {
         return Err("place stash push options after the subcommand".into());
@@ -950,4 +950,3 @@ fn stash_number(value: &str) -> Result<usize> {
         .unwrap_or(stripped);
     Ok(stripped.parse()?)
 }
-
