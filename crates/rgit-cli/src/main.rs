@@ -5,7 +5,10 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{
+    ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
+    builder::{PathBufValueParser, TypedValueParser},
+};
 use rgit_core::dates::parse_date;
 use rgit_core::transport::{
     self, CloneOptions, FetchOptions, HttpCredential, Lease, Options, PullPolicy, PushOptions,
@@ -18,6 +21,7 @@ use rgit_core::write::{
 };
 use rgit_core::{BStr, GraphLimits, Repository, UntrackedMode};
 
+mod credential_cli;
 mod daily;
 mod diff_cli;
 mod ergonomics_cli;
@@ -37,6 +41,7 @@ mod pretty;
 mod pretty_date;
 mod query_cli;
 mod ref_format;
+mod server_cli;
 mod signing_cli;
 mod sparse_cli;
 mod terminal;
@@ -53,8 +58,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 )]
 struct Cli {
     /// Run as if started in this directory (one -C is supported).
-    #[arg(short = 'C', default_value = ".", global = true)]
-    directory: PathBuf,
+    #[arg(short = 'C', default_value = ".", global = true, value_parser = PathBufValueParser::new().map(PathBuf::into_boxed_path))]
+    directory: Box<Path>,
     /// Set a protected Git configuration value (key=value).
     #[arg(short = 'c', value_name = "KEY=VALUE")]
     config_overrides: Vec<OsString>,
@@ -95,6 +100,12 @@ enum Command {
     Worktrees(worktree_cli::WorktreeRoot),
     #[command(flatten)]
     Maintenance(maintenance::MaintenanceCommand),
+    UploadArchive(Box<server_cli::ArchiveArgs>),
+    UploadPack(Box<server_cli::UploadArgs>),
+    ReceivePack(Box<server_cli::ReceiveArgs>),
+    Credential(Box<credential_cli::PlumbingArgs>),
+    CredentialStore(Box<credential_cli::StoreArgs>),
+    CredentialCache(Box<credential_cli::CacheArgs>),
     FastImport(Box<fast_io::Import>),
     FastExport(Box<fast_io::Export>),
     #[command(flatten)]
@@ -611,6 +622,12 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
 
 fn main() -> ExitCode {
     let result = dispatch();
+    if std::env::var_os("RGIT_TRANSPORT_TELEMETRY").is_some() {
+        eprintln!(
+            "rgit-transport tls_inits={}",
+            transport::tls_initializations()
+        );
+    }
     match result {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
@@ -853,6 +870,12 @@ fn run_in_directory(
         out.flush()?;
         return Ok(0);
     }
+    if let Some(code) = server_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
+        return Ok(code);
+    }
+    if let Some(code) = credential_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
+        return Ok(code);
+    }
     if let Some(code) = history_cli::run(&cli.command, &directory, out)? {
         out.flush()?;
         return Ok(code);
@@ -931,6 +954,12 @@ fn run_in_directory(
     match cli.command {
         Command::FastImport(_) | Command::FastExport(_) => {
             unreachable!("fast interchange was handled above")
+        }
+        Command::UploadArchive(_) | Command::UploadPack(_) | Command::ReceivePack(_) => {
+            unreachable!("service was handled above")
+        }
+        Command::Credential(_) | Command::CredentialStore(_) | Command::CredentialCache(_) => {
+            unreachable!("credential command was handled above")
         }
         Command::External(_) => unreachable!("external command was handled by dispatch"),
         Command::TreePlumbing(_) => unreachable!("tree plumbing command was handled above"),
@@ -2344,10 +2373,23 @@ fn transport_options(directory: &Path, overrides: Option<&[OsString]>) -> Result
     let ssh_runner = overrides
         .filter(|_| ssh_credential.is_none())
         .map(|_| Box::new(external_ssh::ExternalSsh) as Box<dyn transport::SshRunner>);
+    let mut https_roots = Vec::new();
+    if let Some(ca) = std::env::var_os("RGIT_HTTP_CA_DER") {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(directory.join(ca))?
+            .take(65537)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() > 65536 {
+            return Err("invalid HTTPS root certificate length".into());
+        }
+        https_roots.push(bytes);
+    }
     Ok(Options {
         directory: Some(directory.to_owned()),
         bundle_uri,
         http_credential,
+        https_roots,
         http_credential_origin: unicode("RGIT_HTTP_CREDENTIAL_ORIGIN")?,
         ssh_credential,
         ssh_runner,
@@ -2369,7 +2411,7 @@ mod tests {
     #[test]
     fn parsed_commands_fit_their_size_budgets() {
         for (name, bytes, limit) in [
-            ("Cli", size_of::<Cli>(), 128),
+            ("Cli", size_of::<Cli>(), 112),
             ("Command", size_of::<Command>(), 64),
             ("WorkflowCommand", size_of::<WorkflowCommand>(), 64),
             ("TransportCommand", size_of::<TransportCommand>(), 64),
@@ -2457,6 +2499,19 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &[
+                    "rgit",
+                    "upload-pack",
+                    "--timeout=1",
+                    "--advertise-refs",
+                    ".",
+                ],
+                &["rgit", "receive-pack", "--stateless-rpc", "."],
+                &["rgit", "upload-archive", "."],
+                &["rgit", "archive", "--remote=file:///tmp/repository", "HEAD"],
+                &["rgit", "credential", "fill"],
+                &["rgit", "credential-store", "--file=credentials", "get"],
+                &["rgit", "credential-cache", "--socket=cache/socket", "exit"],
                 &[
                     "rgit",
                     "diff",

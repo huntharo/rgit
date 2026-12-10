@@ -1946,6 +1946,48 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/notes_replace.rs::manual_notes_merge_recovers_before_state_and_after_ref_publication"
+    },
+    "REQ-TRANSPORT-040": {
+      "statement": "Git and rgit clients transfer through the native Git server across hash and ref formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::git_and_rgit_clients_transfer_across_versions_hashes_and_ref_backends"
+    },
+    "REQ-TRANSPORT-041": {
+      "statement": "Stateless native upload-pack and receive-pack interoperate over Smart HTTP.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::rgit_stateless_services_round_trip_with_git_and_rgit_clients"
+    },
+    "REQ-APFS-458": {
+      "statement": "Receive checkout refuses changed tracked bytes under live and final-unmapped APFS conditions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::native_apfs_receive_checkout_preserves_live_and_unmapped_changes"
+    },
+    "REQ-TRANSPORT-042": {
+      "statement": "Remote archive peers exchange framed tar archives and refuse disallowed revision and command operands.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::remote_archive_interoperates_in_both_directions"
+    },
+    "REQ-FS-459": {
+      "statement": "Credential store and cache interoperate with C Git using private files and a private Unix socket.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::credential_store_and_cache_exchange_records_with_git"
+    },
+    "REQ-WRITE-895": {
+      "statement": "Receiver hooks can reject a negotiated atomic batch before it publishes refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::receive_hooks_and_atomic_policy_preserve_refs"
+    },
+    "REQ-WRITE-896": {
+      "statement": "Handled staging and prepublication failures release held locks and permit a fresh push.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/server_services.rs::receive_failpoint_refusal_releases_locks_and_retries"
     }
   }
 }

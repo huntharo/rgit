@@ -724,6 +724,43 @@ remain at each interrupted phase under decision 0003.
 | Local paths and `file://` | Read anchored refs | Pack and validate the selected closure in process | Validate a native pack and update the target using anchored locks |
 | `git://`, remote helpers and dumb HTTP | Refused | Refused | Refused |
 
+### Serving Git streams and credentials
+
+- `upload-pack [--strict] [--timeout=<seconds>] [--stateless-rpc] [--advertise-refs] <repository>`
+  serves v2 ref discovery and fetch or legacy v0/v1 upload-pack. Clients
+  can request shallow history and supported filters. Enable filtering
+  with `uploadpack.allowFilter`. The CLI timeout bounds idle input reads.
+- `receive-pack [--stateless-rpc] [--advertise-refs] <repository>`
+  serves Git’s legacy push exchange, with per-ref status, optional
+  push options, and trusted receiver hooks. It accepts thin packs and
+  stages a validated self-contained pack before publishing names. Reftable
+  publishes atomic batches through one stack-list replacement. Files
+  copies the old logical values of loose destinations into packed-refs,
+  removes their loose copies under lock, and publishes the batch with
+  one packed-refs replacement. `receive.denyCurrentBranch=updateInstead` requires a clean
+  standalone worktree and index. A batch that also projects the
+  checked-out branch requires one ref when atomic was requested.
+- `archive --remote=<url> [--exec=<program>]` uses the local file or
+  external SSH service. The local path uses the built-in encoder.
+  SSH accepts a literal executable name or path and the explicit
+  `rgit upload-archive` service spelling. `upload-archive` accepts named refs and their subtrees by
+  default, with tar, tar.gz or ZIP output.
+- `credential fill|approve|reject` uses configured helpers and the
+  existing execution trust checks. The built-in `credential-store`
+  uses the usual home and XDG credential files or an explicit path.
+  On Unix it publishes plaintext files at mode 0600. `credential-cache`
+  uses a private Unix socket and expiring in-memory entries. Windows
+  reports that credential-cache is unsupported.
+
+Receiver hooks run in the CLI’s audited launcher and receive push metadata
+over environment and stdin. The wire servers accept byte streams after
+the caller has authenticated the peer. The stateless switches let a web
+server provide the HTTP transport. Repository namespaces, configured
+hidden refs and specialized receiver hooks are explicitly refused.
+A process killed while holding a ref lock can leave the usual stale
+lock. The operator must establish that the writer has exited before
+removing its lock. [External execution boundary](decisions/0007-hardened-external-execution.md)
+
 SHA-1 and SHA-256 require matching formats at both ends. Local paths and file
 URLs can point at a standalone files-ref or reftable repository. Clone defaults
 to files refs and accepts `--ref-format=reftable`. Fetch and push support both

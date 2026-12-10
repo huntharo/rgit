@@ -8,7 +8,7 @@ use rgit_kernel::{
 };
 
 use crate::{
-    Error,
+    Error, ObjectId, Repository,
     reftable::{Change, LogChange, RefValue, Stack},
 };
 
@@ -53,9 +53,51 @@ struct Destination {
     label: Vec<u8>,
 }
 
+struct ReceiveCheckout<'a> {
+    branch: &'a [u8],
+    expected: Option<Oid>,
+}
+
+impl Repository {
+    pub(crate) fn checkout_received_branch(
+        &self,
+        reference: &[u8],
+        old: ObjectId,
+        new: ObjectId,
+    ) -> Result<(), Error> {
+        let branch = reference
+            .strip_prefix(b"refs/heads/")
+            .ok_or(Error::UnsupportedCapability(
+                "receive checkout requires a branch",
+            ))?;
+        let local = LocalRepository::from_store(self.inner.clone())?;
+        let _guard = LockFile::acquire_at(&local.git, journal::GUARD)?;
+        if journal::recover(&local)? {
+            let head = local.head()?;
+            if head == Head::Branch(reference.to_vec()) && local.head_oid(&head)? == Some(new.oid())
+            {
+                return Ok(());
+            }
+        }
+        let target = new.to_string();
+        local.switch_checkout(
+            SwitchTarget::Reset {
+                name: branch,
+                start: target.as_bytes(),
+            },
+            false,
+            true,
+            Some(ReceiveCheckout {
+                branch: reference,
+                expected: (!old.is_null()).then(|| old.oid()),
+            }),
+        )
+    }
+}
+
 impl LocalRepository {
     pub fn switch(&self, request: SwitchTarget<'_>) -> Result<(), Error> {
-        self.switch_checkout(request, false, false)
+        self.switch_checkout(request, false, false, None)
     }
 
     pub fn checkout(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
@@ -63,7 +105,7 @@ impl LocalRepository {
         if journal::recover(self)? {
             return Ok(());
         }
-        self.switch_checkout(request, force, true)
+        self.switch_checkout(request, force, true, None)
     }
 
     fn destination(
@@ -142,6 +184,7 @@ impl LocalRepository {
         request: SwitchTarget<'_>,
         force: bool,
         allow_revision: bool,
+        receive: Option<ReceiveCheckout<'_>>,
     ) -> Result<(), Error> {
         self.preflight()?;
         let wt = self.workdir()?;
@@ -154,6 +197,15 @@ impl LocalRepository {
         }
         let old = self.head()?;
         let old_id = self.head_oid(&old)?;
+        if let Some(receive) = &receive
+            && (sparse.is_some()
+                || old != Head::Branch(receive.branch.to_vec())
+                || old_id != receive.expected)
+        {
+            return Err(Error::UnsupportedCapability(
+                "receive checkout target changed or is sparse",
+            ));
+        }
         if old_id.is_none()
             && let SwitchTarget::New { name, start } | SwitchTarget::Reset { name, start } = request
             && matches!(start, b"HEAD" | b"@")
@@ -195,6 +247,11 @@ impl LocalRepository {
                 .or_insert_with(|| index_leaf(&entry));
         }
 
+        if receive.is_some() && source != old_tree {
+            return Err(Error::UnsupportedCapability(
+                "receive checkout requires a clean index",
+            ));
+        }
         let updates = if force {
             source
                 .keys()
@@ -232,7 +289,10 @@ impl LocalRepository {
         let bytes = encode_index(self.hash(), input.version, &next)?;
         let db = self.store.object_database()?;
         let paths = updates.difference(&visibility.outside).cloned().collect();
-        let checkout = Checkout::new(self, Some(wt), &source, &target, &paths, !force, &db)?;
+        let mut checkout = Checkout::new(self, Some(wt), &source, &target, &paths, !force, &db)?;
+        if receive.is_some() {
+            checkout.require_clean_tree(self, wt, &source, &db)?;
+        }
         checkout.refuse_untracked_overwrites(&source)?;
         self.sync_object(id)?;
 
@@ -240,13 +300,17 @@ impl LocalRepository {
             Head::Branch(branch) => crate::branch_query::short_ref(branch).to_vec(),
             Head::Detached(id) => id.to_hex()?,
         };
-        let message = [
-            b"checkout: moving from ".as_slice(),
-            &old_label,
-            b" to ",
-            &destination.label,
-        ]
-        .concat();
+        let message = if receive.is_some() {
+            b"push: update checked-out branch".to_vec()
+        } else {
+            [
+                b"checkout: moving from ".as_slice(),
+                &old_label,
+                b" to ",
+                &destination.label,
+            ]
+            .concat()
+        };
         let guard = self.worktrees_lock()?;
         let mut index_lock = LockFile::acquire_at(&self.git, b"index")?;
         snapshot.confirm(&self.git)?;

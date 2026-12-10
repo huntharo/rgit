@@ -131,7 +131,7 @@ credentials stay on the origin selected by the transport. With plain HTTP
 the server receives those credentials without TLS. The explicit environment
 credential feature continues to require an exact HTTPS origin. Authenticated
 discovery can notify helpers to store credentials, and repeated 401 rejects
-them with erase. Unsupported receiver-side processes are still refused.
+them with erase.
 
 
 ## Clean and smudge filters
@@ -266,3 +266,26 @@ passing a version and token as literal arguments. The CLI bounds the
 elapsed run time and the bytes read from stdout. A failed monitor query
 lets worktree inspection proceed with the ordinary anchored scan. Built-in
 IPC mode uses the same trust gate and connects to a running local daemon.
+
+## Receive and credential services
+
+The CLI uses the same checked launcher for the pre-receive, update and
+post-receive hooks. It runs those hooks in the Git directory after
+checking repository ownership or protected safe-directory allowances.
+Their output goes to stderr so it cannot corrupt a packet exchange.
+Pre-receive and update can examine the staged object pack through the
+quarantine object directory and the repository’s existing objects through
+the alternate. Post-receive receives only published updates. The core
+service sees a typed hook interface and never invokes a process.
+
+The standalone credential command uses the same configuration scope
+and trust rules. The literal helper names `store` and `cache` select
+built-in helpers. On Unix the launcher can start the current rgit
+executable in credential-cache daemon mode. Requests, passwords and
+responses pass through pipes and the private socket. The daemon receives
+only the socket path on its command line.
+
+For controlled HTTPS fixtures an operator can set `RGIT_HTTP_CA_DER` to
+one DER trust root. It replaces the platform roots for that invocation
+and retains certificate and hostname verification. The benchmark uses
+it with the loopback fixture CA. [Benchmark harness](../benchmarks.md)

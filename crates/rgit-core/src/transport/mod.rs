@@ -2,12 +2,17 @@
 
 mod bundle_uri;
 mod client;
+pub use client::tls_initializations;
 mod credential;
+#[cfg(unix)]
+pub use credential::cache as credential_cache;
+pub use credential::plumbing::{Credential, credential, credential_store};
 pub use credential::{CREDENTIAL_LIMIT, CredentialOperation, CredentialRunner};
 mod local;
 pub(crate) mod promisor;
 mod push;
 pub(crate) mod quarantine;
+pub mod server;
 mod shallow;
 pub use push::{Lease, PushOptions, PushOutcome, PushRef, PushStatus, push, push_with};
 pub(crate) use quarantine::links as object_links;

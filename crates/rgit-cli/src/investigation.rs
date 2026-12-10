@@ -157,6 +157,10 @@ enum ArchiveOutputFormat {
 #[derive(Args)]
 pub struct ArchiveArgs {
     #[arg(long)]
+    remote: Option<OsString>,
+    #[arg(long, requires = "remote")]
+    exec: Option<OsString>,
+    #[arg(long)]
     format: Option<ArchiveOutputFormat>,
     #[arg(long)]
     prefix: Option<OsString>,
@@ -189,7 +193,7 @@ pub fn run(
         InvestigationCommand::Blame(args) => blame(directory, overrides, out, args)?,
         InvestigationCommand::Reflog(args) => reflog(directory, overrides, out, args)?,
         InvestigationCommand::Shortlog(args) => shortlog(directory, overrides, out, args)?,
-        InvestigationCommand::Archive(args) => archive(directory, out, args)?,
+        InvestigationCommand::Archive(args) => archive(directory, overrides, out, args)?,
         InvestigationCommand::Bundle { command } => bundle(directory, out, command)?,
         InvestigationCommand::Bisect { command } => bisect(directory, out, command)?,
     };
@@ -594,8 +598,12 @@ fn shortlog(
     Ok(0)
 }
 
-fn archive(directory: &Path, out: &mut impl Write, args: &ArchiveArgs) -> Result<u8> {
-    let repo = Repository::discover_history(directory)?;
+fn archive(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &ArchiveArgs,
+) -> Result<u8> {
     let format = match args.format {
         Some(ArchiveOutputFormat::Tar) => ArchiveFormat::Tar,
         Some(ArchiveOutputFormat::TarGz) => ArchiveFormat::TarGz,
@@ -623,12 +631,40 @@ fn archive(directory: &Path, out: &mut impl Write, args: &ArchiveArgs) -> Result
         .map(os_bytes)
         .transpose()?
         .unwrap_or(BStr::new(b""));
-    let bytes = repo.archive(
-        os_bytes(&args.revision)?,
-        prefix,
-        &paths(&repo, directory, &args.paths)?,
-        format,
-    )?;
+    let revision = os_bytes(&args.revision)?;
+    let bytes = if let Some(remote) = &args.remote {
+        let repo = crate::external_git::discover(directory)?;
+        let options = crate::transport_options(directory, Some(overrides))?;
+        let format = match format {
+            ArchiveFormat::Tar => b"--format=tar".as_slice(),
+            ArchiveFormat::TarGz => b"--format=tar.gz",
+            ArchiveFormat::Zip => b"--format=zip",
+        };
+        let prefix = [b"--prefix=".as_slice(), prefix.as_ref()].concat();
+        let mut request = vec![format, prefix.as_slice(), b"--", revision.as_ref()];
+        for path in &args.paths {
+            request.push(os_bytes(path)?.as_ref());
+        }
+        rgit_core::transport::server::archive_remote(
+            repo.as_ref(),
+            os_bytes(remote)?.as_ref(),
+            args.exec
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(AsRef::as_ref),
+            &request,
+            &options,
+        )?
+    } else {
+        let repo = Repository::discover_history(directory)?;
+        repo.archive(
+            revision,
+            prefix,
+            &paths(&repo, directory, &args.paths)?,
+            format,
+        )?
+    };
     if let Some(path) = &args.output {
         publish_interchange_file(&directory.join(path), &bytes)?;
     } else {

@@ -1,4 +1,8 @@
 //! Bounded Git credential helper protocol. The caller supplies process I/O.
+#[cfg(unix)]
+pub mod cache;
+pub(super) mod plumbing;
+
 use std::io;
 
 use ureq::http::Uri;
@@ -61,7 +65,17 @@ impl Exchange {
             password: None,
             quit: false,
         };
+        exchange.configure(settings)?;
+        if exchange.helpers.is_empty() {
+            return Ok(None);
+        }
+        exchange.input()?;
+        Ok(Some(exchange))
+    }
+
+    fn configure(&mut self, settings: &[Setting]) -> Result<(), Error> {
         let mut use_path = false;
+        let explicit_username = self.username.is_some();
         let mut username_rank = 0;
         let mut path_rank = 0;
         for setting in settings {
@@ -70,7 +84,7 @@ impl Exchange {
                 continue;
             }
             let rank = if let Some(url) = entry.subsection.as_deref() {
-                let Some(rank) = exchange.match_url(url)? else {
+                let Some(rank) = self.match_url(url)? else {
                     continue;
                 };
                 rank
@@ -84,17 +98,17 @@ impl Exchange {
                         .as_deref()
                         .ok_or(Error::Protocol("missing credential helper value"))?;
                     if value.is_empty() {
-                        exchange.helpers.clear();
+                        self.helpers.clear();
                     } else {
-                        exchange.helpers.push(value.to_vec());
+                        self.helpers.push(value.to_vec());
                     }
                 }
-                b"username" if rank >= username_rank => {
+                b"username" if !explicit_username && rank >= username_rank => {
                     let value = entry
                         .value
                         .as_deref()
                         .ok_or(Error::Protocol("missing credential username"))?;
-                    exchange.username = Some(field(value)?.to_owned());
+                    self.username = Some(field(value)?.to_owned());
                     username_rank = rank;
                 }
                 b"usehttppath" if rank >= path_rank => {
@@ -104,14 +118,10 @@ impl Exchange {
                 _ => {}
             }
         }
-        if !use_path {
-            exchange.path = None;
+        if !use_path && matches!(self.protocol.as_str(), "http" | "https") {
+            self.path = None;
         }
-        if exchange.helpers.is_empty() {
-            return Ok(None);
-        }
-        exchange.input()?;
-        Ok(Some(exchange))
+        Ok(())
     }
 
     fn match_url(&self, value: &[u8]) -> Result<Option<usize>, Error> {
@@ -128,7 +138,9 @@ impl Exchange {
         let (username, host) = authority
             .rsplit_once('@')
             .map_or((None, authority), |(user, host)| (Some(user), host));
-        if username.is_some() {
+        if let Some(username) = username
+            && Some(decode(username)?.as_str()) != self.username.as_deref()
+        {
             return Ok(None);
         }
         let host_match = host.eq_ignore_ascii_case(&self.host)
@@ -181,6 +193,23 @@ impl Exchange {
         &mut self,
         runner: &dyn CredentialRunner,
     ) -> Result<Option<HttpCredential>, Error> {
+        if !self.fill(runner)? {
+            return Ok(None);
+        }
+        Ok(self
+            .username
+            .as_ref()
+            .zip(self.password.as_ref())
+            .map(|(username, password)| HttpCredential::Basic {
+                username: username.clone(),
+                password: password.clone(),
+            }))
+    }
+
+    fn fill(&mut self, runner: &dyn CredentialRunner) -> Result<bool, Error> {
+        if self.username.is_some() && self.password.is_some() {
+            return Ok(true);
+        }
         for i in 0..self.helpers.len() {
             let Some(output) =
                 runner.run(&self.helpers[i], CredentialOperation::Get, &self.input()?)?
@@ -205,20 +234,14 @@ impl Exchange {
                     _ => {}
                 }
             }
-            if let (Some(username), Some(password)) = (&self.username, &self.password)
-                && !username.is_empty()
-                && !password.is_empty()
-            {
-                return Ok(Some(HttpCredential::Basic {
-                    username: username.clone(),
-                    password: password.clone(),
-                }));
+            if self.username.is_some() && self.password.is_some() {
+                return Ok(true);
             }
             if self.quit {
                 return Err(Error::Protocol("credential helper refused to continue"));
             }
         }
-        Ok(None)
+        Ok(false)
     }
 
     pub(super) fn notify(

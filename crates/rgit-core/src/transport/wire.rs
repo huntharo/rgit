@@ -18,35 +18,52 @@ use super::{
 };
 
 pub(super) const MAX_REFS: usize = 65_536;
-const AGENT: &[u8] = concat!("rgit/", env!("CARGO_PKG_VERSION")).as_bytes();
+pub(super) const AGENT: &[u8] = concat!("rgit/", env!("CARGO_PKG_VERSION")).as_bytes();
 const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_PACK: usize = 512 * 1024 * 1024;
 
-enum Packet<'a> {
+pub(super) enum Packet<'a> {
     Flush,
     Delimiter,
     End,
     Data(&'a [u8]),
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     buffer: Vec<u8>,
     cancel: &'a Cancellation,
 }
 
 impl<'a> Reader<'a> {
-    fn new(cancel: &'a Cancellation) -> Self {
+    pub(super) fn new(cancel: &'a Cancellation) -> Self {
         Self {
             buffer: vec![0; pktline::MAX_PACKET - 4],
             cancel,
         }
     }
 
-    fn packet(&mut self, input: &mut (impl Read + ?Sized)) -> Result<Packet<'_>, Error> {
+    pub(super) fn packet(&mut self, input: &mut (impl Read + ?Sized)) -> Result<Packet<'_>, Error> {
+        self.packet_or_eof(input)?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "missing Git packet").into()
+        })
+    }
+
+    pub(super) fn packet_or_eof(
+        &mut self,
+        input: &mut (impl Read + ?Sized),
+    ) -> Result<Option<Packet<'_>>, Error> {
         self.cancel.check()?;
         let mut prefix = [0; 4];
-        input.read_exact(&mut prefix)?;
-        Ok(match pktline::header(prefix)? {
+        loop {
+            match input.read(&mut prefix[..1]) {
+                Ok(0) => return Ok(None),
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        input.read_exact(&mut prefix[1..])?;
+        Ok(Some(match pktline::header(prefix)? {
             Header::Flush => Packet::Flush,
             Header::Delimiter => Packet::Delimiter,
             Header::ResponseEnd => Packet::End,
@@ -58,10 +75,28 @@ impl<'a> Reader<'a> {
                 }
                 Packet::Data(data)
             }
-        })
+        }))
     }
 
-    fn lines(&mut self, input: &mut (impl Read + ?Sized)) -> Result<Vec<Vec<u8>>, Error> {
+    pub(super) fn lines(
+        &mut self,
+        input: &mut (impl Read + ?Sized),
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        self.control_lines(input, true)
+    }
+
+    pub(super) fn raw_lines(
+        &mut self,
+        input: &mut (impl Read + ?Sized),
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        self.control_lines(input, false)
+    }
+
+    fn control_lines(
+        &mut self,
+        input: &mut (impl Read + ?Sized),
+        strip_lf: bool,
+    ) -> Result<Vec<Vec<u8>>, Error> {
         let mut lines = Vec::new();
         let mut size = 0;
         loop {
@@ -71,7 +106,12 @@ impl<'a> Reader<'a> {
                     if size > MAX_CONTROL_BYTES || lines.len() >= MAX_REFS {
                         return Err(Error::Protocol("Git control response exceeds limits"));
                     }
-                    lines.push(data.strip_suffix(b"\n").unwrap_or(data).to_vec());
+                    let data = if strip_lf {
+                        data.strip_suffix(b"\n").unwrap_or(data)
+                    } else {
+                        data
+                    };
+                    lines.push(data.to_vec());
                 }
                 Packet::Flush => return Ok(lines),
                 _ => return Err(Error::Protocol("unexpected Git control packet")),
@@ -80,7 +120,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn format_name(hash: HashKind) -> &'static [u8] {
+pub(super) fn format_name(hash: HashKind) -> &'static [u8] {
     match hash {
         HashKind::Sha1 => b"sha1",
         HashKind::Sha256 => b"sha256",
@@ -102,7 +142,7 @@ pub(super) fn id(hash: HashKind, hex: &[u8]) -> Result<Oid, Error> {
         .ok_or(Error::Protocol("invalid object ID for negotiated format"))
 }
 
-fn ref_name(name: &[u8]) -> Result<(), Error> {
+pub(super) fn ref_name(name: &[u8]) -> Result<(), Error> {
     if name == b"HEAD" || (name.starts_with(b"refs/") && validate_refname(name).is_ok()) {
         Ok(())
     } else {

@@ -18,6 +18,13 @@ pub enum Hook {
     ApplypatchMsg,
     PreApplypatch,
     PrePush,
+    PreReceive,
+    Update,
+    PostReceive,
+    ProcReceive,
+    PostUpdate,
+    PushToCheckout,
+    ReferenceTransaction,
 }
 
 impl Hook {
@@ -34,6 +41,13 @@ impl Hook {
             Self::ApplypatchMsg => "applypatch-msg",
             Self::PreApplypatch => "pre-applypatch",
             Self::PrePush => "pre-push",
+            Self::PreReceive => "pre-receive",
+            Self::Update => "update",
+            Self::PostReceive => "post-receive",
+            Self::ProcReceive => "proc-receive",
+            Self::PostUpdate => "post-update",
+            Self::PushToCheckout => "push-to-checkout",
+            Self::ReferenceTransaction => "reference-transaction",
         }
     }
 }

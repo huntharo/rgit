@@ -19,6 +19,7 @@ mod apply;
 pub use apply::ApplyTarget;
 mod bisect;
 mod branch;
+pub(crate) use branch::native_bytes;
 mod branch_tracking;
 pub use branch_tracking::BranchUpstreamOutcome;
 mod checkout;

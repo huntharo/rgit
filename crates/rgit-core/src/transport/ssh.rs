@@ -25,6 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 pub enum SshService {
     Upload,
     Receive,
+    Archive,
 }
 
 impl SshService {
@@ -32,6 +33,7 @@ impl SshService {
         match self {
             Self::Upload => "git-upload-pack",
             Self::Receive => "git-receive-pack",
+            Self::Archive => "git-upload-archive",
         }
     }
 }
@@ -55,6 +57,23 @@ pub trait SshRunner: Send + Sync {
         settings: &SshSettings,
         cancellation: &Cancellation,
     ) -> io::Result<Box<dyn SshSession>>;
+
+    /// Open an archive service with an optional operator-selected remote executable.
+    fn open_archive(
+        &self,
+        target: &SshTarget,
+        executable: Option<&[u8]>,
+        settings: &SshSettings,
+        cancellation: &Cancellation,
+    ) -> io::Result<Box<dyn SshSession>> {
+        if executable.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "remote archive executable override",
+            ));
+        }
+        self.open(target, SshService::Archive, settings, cancellation)
+    }
 }
 
 #[derive(Default)]
@@ -99,12 +118,44 @@ impl SshTarget {
     }
 
     pub fn command(&self, service: SshService) -> Result<Vec<u8>, Error> {
-        Ok([
-            service.name().as_bytes(),
-            b" ",
-            &ssh_argv::quote_path(&self.path)?,
-        ]
-        .concat())
+        self.command_with_executable(service, None)
+    }
+
+    pub fn command_with_executable(
+        &self,
+        service: SshService,
+        executable: Option<&[u8]>,
+    ) -> Result<Vec<u8>, Error> {
+        let executable = executable.unwrap_or(service.name().as_bytes());
+        let program = executable
+            .strip_suffix(b" upload-archive")
+            .filter(|name| name.rsplit(|&b| b == b'/').next() == Some(b"rgit"))
+            .unwrap_or(executable);
+        let name = program.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        if name.is_empty()
+            || program.starts_with(b"-")
+            || !program
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(b))
+            || matches!(
+                name,
+                b"." | b".."
+                    | b"eval"
+                    | b"exec"
+                    | b"env"
+                    | b"command"
+                    | b"sh"
+                    | b"bash"
+                    | b"dash"
+                    | b"ksh"
+                    | b"zsh"
+                    | b"fish"
+                    | b"busybox"
+            )
+        {
+            return Err(Error::Protocol("invalid remote Git executable"));
+        }
+        Ok([executable, b" ", &ssh_argv::quote_path(&self.path)?].concat())
     }
 
     pub(super) fn clone_stem(&self) -> Vec<u8> {
@@ -285,6 +336,26 @@ impl<'a> Ssh<'a> {
             return Ok(value);
         }
         self.in_process(service, use_stream)
+    }
+
+    pub(super) fn archive_session<T>(
+        &self,
+        executable: Option<&[u8]>,
+        use_stream: impl FnOnce(&mut dyn SshSession) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.options.cancellation.check()?;
+        let runner = self.options.ssh_runner.as_ref().ok_or(Error::Protocol(
+            "remote archive requires an external SSH runner",
+        ))?;
+        let mut stream = runner.open_archive(
+            &self.target,
+            executable,
+            &self.settings,
+            &self.options.cancellation,
+        )?;
+        let value = use_stream(stream.as_mut())?;
+        stream.finish()?;
+        Ok(value)
     }
 
     fn in_process<T>(

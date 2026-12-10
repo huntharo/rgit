@@ -21,6 +21,7 @@ pub enum RefAction {
     Verify,
 }
 
+#[derive(Clone)]
 pub struct RefEdit {
     pub name: Vec<u8>,
     pub action: RefAction,

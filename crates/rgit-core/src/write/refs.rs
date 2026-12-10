@@ -1371,6 +1371,200 @@ impl Repository {
     }
 }
 
+impl Repository {
+    /// Publish an entire batch through one reftable or packed-refs replacement.
+    /// In the files backend, first preserve the current logical values in
+    /// packed-refs before removing any loose destinations that shadow them.
+    pub(crate) fn publish_server_atomic_refs(
+        &self,
+        edits: &[super::RefEdit],
+        publish_objects: impl FnOnce() -> Result<(), crate::transport::Error>,
+    ) -> Result<(), crate::transport::Error> {
+        use super::{RefAction, branch::Packed};
+        use crate::transport::Error as TransportError;
+
+        if edits.len() <= 1 || self.inner.transport_reftable()?.is_some() {
+            return self.publish_transport_refs(edits, true, publish_objects);
+        }
+        let anchor = self.inner.shared();
+        let hash = self.object_hash();
+        let git = self.inner.git_anchor();
+        let mut names = std::collections::BTreeSet::new();
+        for edit in edits {
+            if !edit.name.starts_with(b"refs/")
+                || is_per_worktree(&edit.name)
+                || !names.insert(edit.name.as_slice())
+                || matches!(edit.expected, RefExpectation::Any)
+                || matches!(edit.action, RefAction::Verify)
+            {
+                return Err(TransportError::Protocol(
+                    "invalid atomic transport ref transaction",
+                ));
+            }
+            self.ref_location(&edit.name)?;
+        }
+        let head_lock = LockFile::acquire_at(git, b"HEAD")?;
+        if let Some(Loose::Symbolic(target)) = read_loose(git, b"HEAD", hash)?
+            && edits.iter().any(|edit| {
+                edit.name == target && (!self.is_bare() || matches!(edit.action, RefAction::Delete))
+            })
+        {
+            return Err(TransportError::Protocol(
+                "push would change the checked-out branch",
+            ));
+        }
+        let mut packed_lock = LockFile::acquire_at(anchor, b"packed-refs")?;
+        let packed_bytes = crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?
+            .unwrap_or_default();
+        let mut packed = Packed::parse(packed_bytes, hash)?.into_ids();
+        let mut final_names: std::collections::BTreeSet<_> = self
+            .inner
+            .reference_names_and_ids()?
+            .into_iter()
+            .map(|reference| reference.name)
+            .collect();
+        let mut locks = Vec::new();
+        let mut loose = Vec::new();
+        for edit in edits {
+            let name = edit.name.as_slice();
+            for (index, &byte) in name.iter().enumerate() {
+                if byte == b'/' && anchor.mkdir(&name[..index])? {
+                    sync_parent_dir(anchor, &name[..index])?;
+                }
+            }
+            let lock = LockFile::acquire_at(anchor, name)?;
+            let original = anchor.lstat(name)?;
+            let actual = match read_loose(anchor, name, hash)? {
+                Some(Loose::Direct(id)) => {
+                    let meta =
+                        original.ok_or(TransportError::Protocol("atomic loose ref changed"))?;
+                    packed.insert(name.to_vec(), id.oid());
+                    loose.push((locks.len(), name, meta));
+                    Some(id.oid())
+                }
+                Some(Loose::Symbolic(_)) => {
+                    return Err(TransportError::Protocol("symbolic transport destination"));
+                }
+                None => packed.get(name).copied(),
+            };
+            let expected = match edit.expected {
+                RefExpectation::MustEqual(id) => Some(id.oid()),
+                RefExpectation::MustNotExist | RefExpectation::Any => None,
+            };
+            if actual != expected {
+                return Err(TransportError::Protocol("atomic destination changed"));
+            }
+            match edit.action {
+                RefAction::Set(id) => {
+                    self.check_object_id(id)?;
+                    final_names.insert(name.to_vec());
+                }
+                RefAction::Delete => {
+                    final_names.remove(name);
+                }
+                RefAction::Verify => {
+                    return Err(TransportError::Protocol("invalid atomic ref action"));
+                }
+            }
+            locks.push(lock);
+        }
+        for edit in edits
+            .iter()
+            .filter(|edit| matches!(edit.action, RefAction::Set(_)))
+        {
+            let name = edit.name.as_slice();
+            let descendant = [name, b"/"].concat();
+            if name
+                .iter()
+                .enumerate()
+                .any(|(index, &byte)| byte == b'/' && final_names.contains(&name[..index]))
+                || final_names
+                    .range(descendant.clone()..)
+                    .next()
+                    .is_some_and(|next| next.starts_with(&descendant))
+            {
+                return Err(TransportError::Protocol("atomic ref namespace collision"));
+            }
+        }
+        let before = if loose.is_empty() {
+            None
+        } else {
+            Some(encode_atomic_packed(&packed)?)
+        };
+        for edit in edits {
+            match edit.action {
+                RefAction::Set(id) => {
+                    packed.insert(edit.name.clone(), id.oid());
+                }
+                RefAction::Delete => {
+                    packed.remove(&edit.name);
+                }
+                RefAction::Verify => {
+                    return Err(TransportError::Protocol("invalid atomic ref action"));
+                }
+            }
+        }
+        let after = encode_atomic_packed(&packed)?;
+        head_lock.confirm_ownership()?;
+        for lock in &locks {
+            lock.confirm_ownership()?;
+        }
+        packed_lock.confirm_ownership()?;
+        super::failpoint("transport.refs-locked")?;
+        publish_objects()?;
+        if let Some(before) = before {
+            packed_lock.write_all(&before)?;
+            packed_lock.sync_content()?;
+            packed_lock.publish_synced()?;
+            packed_lock = LockFile::acquire_at(anchor, b"packed-refs")?;
+            if crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?.as_deref()
+                != Some(&before)
+            {
+                return Err(TransportError::Protocol(
+                    "packed refs changed during atomic preparation",
+                ));
+            }
+            for (index, name, observed) in loose {
+                locks[index].confirm_ownership()?;
+                if anchor.lstat(name)? != Some(observed) {
+                    return Err(TransportError::Protocol(
+                        "loose ref changed during atomic preparation",
+                    ));
+                }
+                anchor.unlink(name)?;
+                sync_parent_dir(anchor, name)?;
+            }
+            super::failpoint("transport.atomic-packed-prepared")?;
+        }
+        packed_lock.write_all(&after)?;
+        packed_lock.sync_content()?;
+        for lock in &locks {
+            lock.confirm_ownership()?;
+        }
+        packed_lock.publish_synced()?;
+        Ok(())
+    }
+}
+
+fn encode_atomic_packed(
+    refs: &BTreeMap<Vec<u8>, rgit_kernel::oid::Oid>,
+) -> Result<Vec<u8>, crate::transport::Error> {
+    // Peels can be derived from the objects when the refs are advertised.
+    let mut bytes = b"# pack-refs with: sorted\n".to_vec();
+    for (name, id) in refs {
+        if bytes.len() + name.len() + id.as_bytes().len() * 2 + 2 > 64 * 1024 * 1024 {
+            return Err(crate::transport::Error::Protocol(
+                "atomic packed refs exceed size limit",
+            ));
+        }
+        bytes.extend_from_slice(ObjectId::from(*id).to_string().as_bytes());
+        bytes.push(b' ');
+        bytes.extend_from_slice(name);
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

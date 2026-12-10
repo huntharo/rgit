@@ -54,10 +54,14 @@ struct Server {
 
 impl Server {
     fn new(root: &Path) -> Result<Self> {
-        Self::with_tls(root, None)
+        Self::start(root, None, false)
     }
 
     fn with_tls(root: &Path, tls: Option<Arc<rustls::ServerConfig>>) -> Result<Self> {
+        Self::start(root, tls, false)
+    }
+
+    fn start(root: &Path, tls: Option<Arc<rustls::ServerConfig>>, native: bool) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let scheme = if tls.is_some() { "https" } else { "http" };
@@ -86,12 +90,12 @@ impl Server {
                                         return Ok(());
                                     }
                                     let mut tls = rustls::StreamOwned::new(connection, socket);
-                                    serve(&mut tls, &root, &fault, &bundles)?;
+                                    serve(&mut tls, &root, &fault, &bundles, native)?;
                                     tls.conn.send_close_notify();
                                     tls.flush()?;
                                     Ok(())
                                 } else {
-                                    serve(&mut socket, &root, &fault, &bundles)
+                                    serve(&mut socket, &root, &fault, &bundles, native)
                                 }
                             })();
                             result.map_err(|error| format!("CGI fixture: {error}"))?;
@@ -138,6 +142,7 @@ fn serve(
     root: &Path,
     fault: &Mutex<Fault>,
     bundles: &Mutex<Option<BundleFixture>>,
+    native: bool,
 ) -> Result {
     let mut request = BufReader::new(&mut socket);
     let mut first = String::new();
@@ -244,6 +249,9 @@ fn serve(
             socket.write_all(&bundle.contents)?;
         }
         return Ok(());
+    }
+    if native {
+        return serve_native(socket, root, method, path, query, &protocol, &data);
     }
     let mut cgi = git_command(root);
     cgi.arg("http-backend")
@@ -1861,6 +1869,141 @@ fn bundle_seeded_fetch_follows_origin_annotated_tags() -> Result {
     let expected = git(root, &args)?.stdout;
     assert_eq!(git(&root.join("plain"), &args)?.stdout, expected);
     assert_eq!(git(&root.join("seeded"), &args)?.stdout, expected);
+    server.finish();
+    Ok(())
+}
+
+fn serve_native(
+    mut socket: impl Write,
+    root: &Path,
+    method: &str,
+    path: &str,
+    query: &str,
+    protocol: &str,
+    data: &[u8],
+) -> Result {
+    let (service, response) = match (method, path, query) {
+        ("GET", "/server.git/info/refs", "service=git-upload-pack") => {
+            ("upload-pack", "advertisement")
+        }
+        ("GET", "/server.git/info/refs", "service=git-receive-pack") => {
+            ("receive-pack", "advertisement")
+        }
+        ("POST", "/server.git/git-upload-pack", "") => ("upload-pack", "result"),
+        ("POST", "/server.git/git-receive-pack", "") => ("receive-pack", "result"),
+        _ => return Err(format!("unexpected Smart HTTP request {method} {path}?{query}").into()),
+    };
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rgit"));
+    command.arg(service).arg("--stateless-rpc");
+    if response == "advertisement" {
+        command.arg("--advertise-refs");
+    }
+    let mut child = command
+        .arg(root.join("server.git"))
+        .env("GIT_PROTOCOL", protocol)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
+        .env_remove("GIT_NAMESPACE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("missing RPC stdin")?
+        .write_all(data)?;
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut body = Vec::new();
+    if response == "advertisement" && !output.stdout.starts_with(b"000eversion 2\n") {
+        let preamble = format!("# service=git-{service}\n");
+        write!(body, "{:04x}{preamble}0000", preamble.len() + 4)?;
+    }
+    body.extend_from_slice(&output.stdout);
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-{service}-{response}\r\nContent-Length: {}\r\n\r\n",
+        body.len(),
+    )?;
+    socket.write_all(&body)?;
+    Ok(())
+}
+
+#[test]
+fn rgit_stateless_services_round_trip_with_git_and_rgit_clients() -> Result {
+    let source = fixture("sha1")?;
+    let root = tempfile::tempdir()?;
+    let destination = root.path().join("server.git");
+    git(root.path(), &["init", "--bare", "-b", "main", "server.git"])?;
+    git(&destination, &["config", "uploadpack.allowFilter", "true"])?;
+    git(
+        &destination,
+        &["config", "receive.advertisePushOptions", "true"],
+    )?;
+    let server = Server::start(root.path(), None, true)?;
+    git(
+        source.path(),
+        &[
+            "push",
+            "--atomic",
+            "-o",
+            "http-probe",
+            &server.url,
+            "HEAD:main",
+            "HEAD:other",
+        ],
+    )?;
+    let expected = git(source.path(), &["rev-parse", "HEAD"])?.stdout;
+
+    for version in ["0", "1", "2"] {
+        let clone = format!("git-v{version}");
+        git(
+            root.path(),
+            &[
+                "-c",
+                &format!("protocol.version={version}"),
+                "clone",
+                &server.url,
+                &clone,
+            ],
+        )?;
+        assert_eq!(
+            git(&root.path().join(clone), &["rev-parse", "HEAD"])?.stdout,
+            expected
+        );
+    }
+    let remote = rgit(
+        root.path(),
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            &server.url,
+            "rgit-copy",
+        ],
+    )?;
+    assert!(
+        remote.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remote.stderr)
+    );
+    let clone = root.path().join("rgit-copy");
+    assert_eq!(git(&clone, &["rev-parse", "HEAD"])?.stdout, expected);
+    let remote = rgit(
+        source.path(),
+        &["push", &server.url, "HEAD:refs/heads/rgit"],
+    )?;
+    assert!(
+        remote.status.success(),
+        "{}",
+        String::from_utf8_lossy(&remote.stderr)
+    );
+    assert_eq!(git(&destination, &["rev-parse", "rgit"])?.stdout, expected);
     server.finish();
     Ok(())
 }

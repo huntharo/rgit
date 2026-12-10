@@ -1,6 +1,9 @@
 use std::{
     io::Read,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -318,20 +321,36 @@ impl HttpAgent {
                 .iter()
                 .map(|der| Certificate::from_der(der).to_owned())
                 .into();
-            HttpAgent::Specific(http_config(roots).new_agent())
+            HttpAgent::Specific(https_agent(roots))
         }
     }
 
     pub(super) fn get(&self) -> &ureq::Agent {
         match self {
-            Self::Platform => PLATFORM_AGENT.get_or_init(|| {
-                let config = http_config(RootCerts::PlatformVerifier);
-                let connector = ().chain(TcpConnector::default()).chain(PlatformTls::default());
-                ureq::Agent::with_parts(config, connector, DefaultResolver::default())
-            }),
+            Self::Platform => {
+                PLATFORM_AGENT.get_or_init(|| https_agent(RootCerts::PlatformVerifier))
+            }
             Self::Specific(agent) => agent,
         }
     }
+}
+
+fn https_agent(roots: RootCerts) -> ureq::Agent {
+    let connector = TlsInitialization {
+        #[cfg(test)]
+        platform: matches!(roots, RootCerts::PlatformVerifier),
+        inner: RustlsConnector::default(),
+        initialized: OnceLock::new(),
+    };
+    let connector = ().chain(TcpConnector::default()).chain(connector);
+    ureq::Agent::with_parts(http_config(roots), connector, DefaultResolver::default())
+}
+
+static TLS_INITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of lazy TLS connector initializations in this process.
+pub fn tls_initializations() -> usize {
+    TLS_INITS.load(Ordering::Relaxed)
 }
 
 fn http_config(roots: RootCerts) -> ureq::config::Config {
@@ -359,13 +378,15 @@ fn http_config(roots: RootCerts) -> ureq::config::Config {
         .build()
 }
 
-#[derive(Debug, Default)]
-struct PlatformTls {
+#[derive(Debug)]
+struct TlsInitialization {
+    #[cfg(test)]
+    platform: bool,
     inner: RustlsConnector,
     initialized: OnceLock<Result<(), rustls::Error>>,
 }
 
-impl<In: HttpTransport> Connector<In> for PlatformTls {
+impl<In: HttpTransport> Connector<In> for TlsInitialization {
     type Out = <RustlsConnector as Connector<In>>::Out;
 
     fn connect(
@@ -383,8 +404,11 @@ impl<In: HttpTransport> Connector<In> for PlatformTls {
         // Let the first connection complete TLS setup before allowing other handshakes.
         let mut first = None;
         let initialized = self.initialized.get_or_init(|| {
+            TLS_INITS.fetch_add(1, Ordering::Relaxed);
             #[cfg(test)]
-            PLATFORM_TLS_INITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.platform {
+                PLATFORM_TLS_INITS.fetch_add(1, Ordering::Relaxed);
+            }
             let connected = self.inner.connect(details, transport.take());
             let initialized = match &connected {
                 // ureq returns setup errors directly and handshake errors as I/O errors.
