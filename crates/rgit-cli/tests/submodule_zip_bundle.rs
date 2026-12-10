@@ -32,8 +32,13 @@ fn init(root: &Path, hash: &str, refs: &str) -> Result<bool> {
     Ok(true)
 }
 
+// Submodule transports follow Git's protocol policy: a local `file`
+// transport started by a submodule needs a protected allow rule.
+const ALLOW_FILE: [&str; 2] = ["-c", "protocol.file.allow=always"];
+
 fn run(root: &Path, args: &[&str], code: i32) -> Result<Output> {
-    let output = rgit(root, args)?;
+    let args = [&ALLOW_FILE[..], args].concat();
+    let output = rgit(root, &args)?;
     assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
     Ok(output)
 }
@@ -513,6 +518,7 @@ fn add_resume_keeps_metadata_and_gitlink_in_one_index_publication() -> Result {
         let output = Command::new(env!("CARGO_BIN_EXE_rgit"))
             .arg("-C")
             .arg(&project)
+            .args(ALLOW_FILE)
             .args(args)
             .env("RGIT_FAILPOINT", format!("{cut}:error"))
             .output()?;
@@ -615,6 +621,7 @@ fn native_apfs_live_and_final_unmap_submodule_deinit_refuses_dirty_mapping() -> 
                 .arg(env!("CARGO_BIN_EXE_rgit"))
                 .arg("-C")
                 .arg(&project)
+                .args(ALLOW_FILE)
                 .args(["submodule", "update", "--remote", "child"])
                 .output()?;
             assert!(output.status.success(), "{output:?}");

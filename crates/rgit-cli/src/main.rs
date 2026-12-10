@@ -44,6 +44,7 @@ mod ref_format;
 mod server_cli;
 mod signing_cli;
 mod sparse_cli;
+mod submodule_cli;
 mod terminal;
 mod tree_plumbing_cli;
 mod worktree_cli;
@@ -319,6 +320,8 @@ struct StatusArgs {
     no_renames: bool,
     #[arg(short = 'u', long, default_value = "normal", num_args = 0..=1, default_missing_value = "all")]
     untracked_files: String,
+    #[arg(long, num_args = 0..=1, default_missing_value = "all", require_equals = true)]
+    ignore_submodules: Option<String>,
 }
 
 #[derive(Args)]
@@ -466,6 +469,9 @@ struct CloneArgs {
     bundle_uri: Option<String>,
     #[arg(long, value_enum, default_value = "files")]
     ref_format: RefFormatArg,
+    /// Initialize and check out every submodule, recursively.
+    #[arg(long, visible_alias = "recursive")]
+    recurse_submodules: bool,
     remote: OsString,
     target: Option<PathBuf>,
 }
@@ -1422,6 +1428,7 @@ fn run_in_directory(
                 untracked_files,
                 branch,
                 ignored,
+                ignore_submodules,
             } = *args;
             let version_two = match porcelain.as_deref() {
                 Some("v2" | "2") => true,
@@ -1444,13 +1451,17 @@ fn run_in_directory(
                 ignored,
                 branch,
                 rename_threshold,
+                ignore_submodules: ignore_submodules
+                    .as_deref()
+                    .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
+                    .transpose()?,
             })?;
             let color = porcelain.is_none()
                 && !nul
                 && color
                     .mode(b"status", &directory, Some(&repo), overrides)?
                     .enabled();
-            porcelain_v2::write_status(out, report, version_two, nul, color)?;
+            porcelain_v2::write_status(out, report, version_two, nul, color, porcelain.is_none())?;
         }
         Command::Diff(_) => unreachable!("diff handles its own discovery"),
         Command::MergeBase(args) => {
@@ -2056,7 +2067,11 @@ fn run_transport(
                 filter,
                 bundle_uri,
                 ref_format,
+                recurse_submodules,
             } = args.as_ref();
+            if *recurse_submodules && (*bare || *no_checkout) {
+                return Err("--recurse-submodules requires a checked-out worktree".into());
+            }
             let exclude = cut.exclude()?;
             let raw = os_bytes(remote)?;
             let target = dir.join(match target {
@@ -2090,6 +2105,21 @@ fn run_transport(
                 },
                 &server.apply(transport_options(dir, Some(overrides))?)?,
             )?;
+            if *recurse_submodules {
+                let repo = Repository::discover_queries(&target)?;
+                let request = integration_request(&repo, &[]).ok();
+                for row in repo.submodule_clone_recursive(
+                    rgit_core::write::SubmoduleUpdate {
+                        request: request.as_ref(),
+                        ..Default::default()
+                    },
+                    &transport_options(&target, Some(overrides))?,
+                )? {
+                    out.write_all(b"Submodule path '")?;
+                    out.write_all(&row.path)?;
+                    writeln!(out, "': checked out '{}'", row.id)?;
+                }
+            }
             0
         }
         Command::Transport(TransportCommand::Fetch(args)) => {
