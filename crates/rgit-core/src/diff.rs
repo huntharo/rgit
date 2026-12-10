@@ -707,6 +707,14 @@ impl<'a> WorktreeRead<'a> {
 
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
+        if let Some(filtered) = crate::filter::clean(
+            &self.repo.inner,
+            attrs.get(b"filter".as_slice()),
+            &entry.path,
+            &data,
+        )? {
+            data = filtered;
+        }
         if attr(b"ident") == &Attribute::Set {
             data = collapse_ident(&data);
         }

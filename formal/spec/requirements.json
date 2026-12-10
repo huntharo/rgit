@@ -1,6 +1,60 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-WRITE-496": {
+      "statement": "A required filter failure prevents preparation of a publication image.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Filter.required_failure_refuses"
+    },
+    "REQ-WRITE-497": {
+      "statement": "An optional filter failure passes through the original bytes.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Filter.optional_failure_preserves_input"
+    },
+    "REQ-WRITE-498": {
+      "statement": "Checkout replay can apply only the prepared image and requires the recorded preimage.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Filter.replay_only_installs_prepared_image"
+    },
+    "REQ-WRITE-499": {
+      "statement": "Interrupted filtered checkout replays the prepared smudged bytes without relaunching the driver or creating raw worktree blob objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::filtered_checkout_recovery_publishes_the_exact_smudged_image"
+    },
+    "REQ-APFS-406": {
+      "statement": "Filtered comparisons see live and final-unmap edits before checkout and staging.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::native_apfs_live_and_final_unmap_filter_gates"
+    },
+    "REQ-WRITE-500": {
+      "statement": "Clean and smudge drivers interoperate with C Git on SHA-1 and SHA-256 repositories with files refs or reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::mock_filters_match_git_across_hashes_and_ref_backends"
+    },
+    "REQ-WRITE-501": {
+      "statement": "Git LFS stores pointer blobs and restores cached content through the process filter.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::real_git_lfs_uses_pointer_objects_and_restores_cached_content"
+    },
+    "REQ-TRANSPORT-408": {
+      "statement": "Filter process framing rejects malformed lengths, incomplete packets and invalid or duplicate status fields.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/filter/protocol.rs::filter_packet_and_header_failures_remain_distinguishable"
+    },
+    "REQ-TRANSPORT-409": {
+      "statement": "A repository with a Git directory pointer cannot grant itself permission to run local filter commands.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::protected_safe_directory_is_required_for_filter_execution_from_a_pointer"
+    },
     "REQ-WRITE-495": {
       "statement": "Interrupted publication of a manually resolved merge retains the post-commit notification kind.",
       "tier": "os_oracle",

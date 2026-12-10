@@ -67,10 +67,16 @@ fn diff_patch_and_errors_never_report_partial_success() -> Result {
     let normal = rgit(root.path(), &["diff"])?;
     assert!(normal.status.success());
     assert_eq!(normal.stdout, patch.stdout);
+    fs::write(
+        root.path().join(".gitattributes"),
+        b"file.txt filter=required
+",
+    )?;
     git(
         root.path(),
-        &["config", "filter.unsafe.clean", "never-execute"],
+        &["config", "filter.required.clean", "never-execute"],
     )?;
+    git(root.path(), &["config", "filter.required.required", "true"])?;
     for args in [
         vec!["diff"],
         vec!["diff", "--quiet"],

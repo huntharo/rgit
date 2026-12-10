@@ -107,7 +107,7 @@ fn shell(directory: &Path, script: &[u8], args: &[OsString]) -> Result<Command> 
     Ok(child)
 }
 
-fn command(program: &Path, directory: &Path) -> Result<Command> {
+fn command(program: &Path, directory: &Path) -> io::Result<Command> {
     let mut child = Command::new(checked_program(program)?);
     child.current_dir(directory);
     Ok(child)
@@ -571,6 +571,311 @@ impl rgit_core::transport::PrePush for PrePush {
             return Err(rgit_core::transport::Error::Protocol(
                 "pre-push hook declined the operation",
             ));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct FilterLauncher {
+    pub(crate) overrides: Vec<OsString>,
+}
+
+impl rgit_core::filter::Launcher for FilterLauncher {
+    fn start(
+        &self,
+        repo: &store::Repository,
+        script: &[u8],
+    ) -> io::Result<Box<dyn rgit_core::filter::Session>> {
+        let process = self.filter_command(repo, script, None)?.spawn()?;
+        Ok(Box::new(FilterProcess::new(process)?))
+    }
+
+    fn run(
+        &self,
+        repo: &store::Repository,
+        script: &[u8],
+        path: &[u8],
+        input: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Write};
+
+        let process = self.filter_command(repo, script, Some(path))?.spawn()?;
+        let mut process = FilterProcess::new(process)?;
+        let stdin = process
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("filter stdin unavailable"))?;
+        let stdout = process
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("filter stdout unavailable"))?;
+        let mut output = Vec::new();
+        let limit = rgit_core::filter::OUTPUT_LIMIT;
+        std::thread::scope(|scope| {
+            let writer = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut stdin = stdin;
+                stdin.write_all(input)
+            })?;
+            let read = stdout.take(limit as u64 + 1).read_to_end(&mut output);
+            let read = read.and_then(|_| {
+                if output.len() > limit {
+                    return Err(io::Error::other(
+                        "single-shot filter output exceeds byte limit",
+                    ));
+                }
+                Ok(())
+            });
+            if read.is_err() {
+                process.stop();
+            }
+            let wrote = writer
+                .join()
+                .map_err(|_| io::Error::other("filter input writer panicked"))?;
+            read?;
+            let status = process.child.wait()?;
+            if !status.success() {
+                return Err(io::Error::other(format!("filter exited with {status}")));
+            }
+            // A successful single-shot program can consume only a prefix.
+            if let Err(error) = wrote
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(error);
+            }
+            Ok(output)
+        })
+    }
+}
+
+impl FilterLauncher {
+    fn filter_command(
+        &self,
+        repo: &store::Repository,
+        script: &[u8],
+        path: Option<&[u8]>,
+    ) -> io::Result<Command> {
+        use std::process::Stdio;
+
+        let (program, mut args) = crate::external_ssh::words(script)?;
+        let root = repo.work_dir().unwrap_or_else(|| repo.git_dir());
+        let explicit = Path::new(&program);
+        let program = if explicit.components().count() != 1
+            || matches!(
+                explicit.components().next(),
+                Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+            ) {
+            root.join(explicit)
+        } else {
+            let absolute_path = env::var_os("PATH").unwrap_or_default();
+            env::split_paths(&absolute_path)
+                .filter(|dir| dir.is_absolute())
+                .find_map(|dir| {
+                    let mut candidate = dir.join(explicit);
+                    if cfg!(windows) && candidate.extension().is_none() {
+                        candidate.set_extension("exe");
+                    }
+                    executable(&candidate).then_some(candidate)
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "filter executable not found on PATH",
+                    )
+                })?
+        };
+        let mut child = command(&program, root)?;
+        for name in [program.as_path(), Path::new(child.get_program())] {
+            let name = name.file_name().unwrap_or_default().as_encoded_bytes();
+            let base = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
+                &name[..name.len() - 4]
+            } else {
+                name
+            };
+            if [
+                b"sh".as_slice(),
+                b"bash",
+                b"dash",
+                b"zsh",
+                b"ash",
+                b"ksh",
+                b"fish",
+                b"csh",
+                b"tcsh",
+                b"cmd",
+                b"powershell",
+                b"pwsh",
+                b"busybox",
+                b"toybox",
+            ]
+            .iter()
+            .any(|shell| base.eq_ignore_ascii_case(shell))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "shell executable is unsupported for filters",
+                ));
+            }
+        }
+        if let Some(path) = path {
+            for arg in &mut args {
+                if arg
+                    .as_encoded_bytes()
+                    .windows(2)
+                    .any(|pair| matches!(pair, b"%f" | b"%%"))
+                {
+                    *arg = filter_path_arg(arg.as_encoded_bytes(), path)?;
+                }
+            }
+        }
+        child
+            .args(args)
+            .env("GIT_DIR", repo.git_dir())
+            .env("GIT_COMMON_DIR", repo.common_dir())
+            .env("GIT_INDEX_FILE", repo.git_dir().join("index"))
+            .env("GIT_PREFIX", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if let Some(worktree) = repo.work_dir() {
+            child.env("GIT_WORK_TREE", worktree);
+        } else {
+            child.env_remove("GIT_WORK_TREE");
+        }
+        if !self.overrides.is_empty() {
+            let parameters = native_path(&export_parameters(&self.overrides))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            child.env("GIT_CONFIG_PARAMETERS", parameters);
+        }
+        Ok(child)
+    }
+}
+
+fn filter_path_arg(arg: &[u8], path: &[u8]) -> io::Result<OsString> {
+    let valid_path = !path.iter().any(u8::is_ascii_control);
+    let mut output = Vec::new();
+    let mut rest = arg;
+    while let Some(index) = rest
+        .windows(2)
+        .position(|pair| matches!(pair, b"%f" | b"%%"))
+    {
+        output.extend_from_slice(&rest[..index]);
+        if rest[index + 1] == b'f' {
+            if !valid_path {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "control byte in filter %f pathname",
+                ));
+            }
+            output.extend_from_slice(path);
+        } else {
+            output.push(b'%');
+        }
+        rest = &rest[index + 2..];
+    }
+    output.extend_from_slice(rest);
+    native_path(&output)
+        .map(PathBuf::into_os_string)
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+struct FilterProcess {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::process::ChildStdout>,
+}
+
+impl FilterProcess {
+    fn new(mut child: std::process::Child) -> io::Result<Self> {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let mut process = Self {
+            child,
+            stdin,
+            stdout,
+        };
+        if process.stdin.is_none() || process.stdout.is_none() {
+            process.stop();
+            return Err(io::Error::other("filter pipes unavailable"));
+        }
+        Ok(process)
+    }
+
+    fn stop(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl io::Write for FilterProcess {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+            .write(input)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+            .flush()
+    }
+}
+
+impl io::Read for FilterProcess {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.stdout
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?
+            .read(output)
+    }
+}
+
+impl rgit_core::filter::Session for FilterProcess {
+    fn cancel(&mut self) {
+        self.stop();
+    }
+}
+
+impl Drop for FilterProcess {
+    fn drop(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
+        // A cooperating process terminates at EOF. Bound the shutdown wait
+        // so a child ignoring EOF does not prevent the Git command exiting.
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while let Ok(None) = self.child.try_wait() {
+            if std::time::Instant::now() >= end {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn filter_path_substitution_preserves_literal_arguments() -> io::Result<()> {
+        assert_eq!(
+            filter_path_arg(b"--path=%f;also=%f", b"x y' ; $(false)")?,
+            OsStr::new("--path=x y' ; $(false);also=x y' ; $(false)")
+        );
+        assert_eq!(filter_path_arg(b"%%f:%f", b"name")?, OsStr::new("%f:name"));
+        for byte in 0..=127 {
+            let argument = filter_path_arg(b"%f", &[byte]);
+            assert_eq!(argument.is_err(), byte.is_ascii_control(), "{byte}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                filter_path_arg(b"%f", b"native-\xff")?.as_bytes(),
+                b"native-\xff"
+            );
         }
         Ok(())
     }

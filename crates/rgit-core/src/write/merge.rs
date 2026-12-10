@@ -639,7 +639,7 @@ impl<'a> History<'a> {
             false,
             &self.db,
         )?;
-        checkout.require_clean_tree(self.local.workdir()?, tree, &self.db)
+        checkout.require_clean_tree(&self.local, self.local.workdir()?, tree, &self.db)
     }
 
     fn base(&self, left: Oid, right: Oid) -> Result<Oid, Error> {
@@ -795,7 +795,7 @@ impl<'a> History<'a> {
             true,
             (&self.db, Some(&plan.blobs)),
         )?;
-        checkout.require_clean_tree(wt, &ours, &self.db)?;
+        checkout.require_clean_tree(&self.local, wt, &ours, &self.db)?;
         Ok(Prepared {
             checkout,
             snapshot,

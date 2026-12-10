@@ -681,8 +681,8 @@ fn native_shared_mmap_final_unmap_with_closed_mapper_fd() -> Result {
 }
 
 #[test]
-fn external_clean_smudge_and_process_filters_are_refused_without_execution() -> Result {
-    for kind in ["clean", "smudge", "process"] {
+fn filter_shell_syntax_is_refused_without_execution() -> Result {
+    for kind in ["clean", "process"] {
         let root = fixture("sha1")?;
         write(root.path(), ".gitattributes", b"* filter=blocked\n")?;
         write(root.path(), "file.txt", b"changed\n")?;
@@ -698,6 +698,7 @@ fn external_clean_smudge_and_process_filters_are_refused_without_execution() -> 
             root.path(),
             &["config", &format!("filter.blocked.{kind}"), &tripwire],
         )?;
+        git(root.path(), &["config", "filter.blocked.required", "true"])?;
         refused(root.path(), "filter")?;
         assert!(!marker.exists());
     }

@@ -324,6 +324,9 @@ impl Repository {
                 "custom attribute/ignore paths require a file-access policy",
             ));
         }
+        if crate::filter::enabled() {
+            return Ok(());
+        }
         for config in std::iter::once(self.inner.config()).chain(self.inner.worktree_config()) {
             if config.entries().iter().any(|entry| {
                 entry.section.as_ref() == b"filter"

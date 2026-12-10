@@ -73,8 +73,8 @@ expands from the operator's home. A trailing `/*` permits descendants and
 grant no execution authority. The launcher uses the ownership gate before running repository hooks and
 repository-controlled aliases, SSH settings, or credential helpers. A
 conditional include chosen by repository state cannot provide an ownership
-exception. External filters and fsmonitor execution remain disabled.
-Other network overrides remain subject to ADR-0006.
+exception. Fsmonitor execution remains disabled. Other network overrides
+remain subject to ADR-0006.
 
 ## Git extensions
 
@@ -127,6 +127,51 @@ credential feature continues to require an exact HTTPS origin. Authenticated
 discovery can notify helpers to store credentials, and repeated 401 rejects
 them with erase. Unsupported receiver-side processes are still refused.
 
+
+## Clean and smudge filters
+
+[PWR-406](https://linear.app/pwrdrvr/issue/PWR-406) adds filter clients to the
+same checked CLI launcher. Core resolves attributes and the driver settings
+from the config hierarchy. It uses the ownership boundary before launching a
+selected program, including when a protected setting supplies the command.
+The program runs from the repository root and can read repository settings.
+An unconfigured name is an identity conversion. Repo-local `safe.directory`
+entries grant no execution authority.
+
+Filter programs run with literal argument vectors. Bare names are resolved
+from absolute `PATH` directories. The checked launcher refuses C Git and
+direct shells. On Windows it accepts `.exe` programs. The launcher expands
+`%f` in single-shot arguments after parsing quotes and escapes, so filename
+bytes cannot add arguments or shell syntax. It refuses control bytes in the
+substituted pathname. Trusted wrappers retain the operator's privileges.
+
+Core negotiates version 2 over injected streams and bounds packet payloads,
+header lists, pathname replies and output. The client offers clean, smudge
+and delay capabilities. Clean and smudge share a session for a given
+repository and driver. Unexpected frames and I/O failures cancel and reap
+the child. A subsequent file may start a new session. An abort stops the
+child and retires that driver for the command. Commands close stdin at
+scope exit and reap the child. The CLI bounds the grace period for a child
+that ignores EOF.
+
+The clean result is staged only after successful preparation. If a canonical
+blob still needs to be installed, core reconfirms the raw worktree content
+before writing the prepared conversion bytes. Checkout validates clean
+comparisons against the indexed bytes and rechecks raw worktree digests
+during publication. It finishes delayed smudges before publishing any path.
+The checkout journal retains exact smudged images and raw preimages in its
+private file, so replay can authenticate and install the same bytes after a
+crash without re-executing the filter or storing those worktree images as
+reachable or loose Git blobs.
+
+The process protocol uses Git's public [gitattributes specification](https://git-scm.com/docs/gitattributes#_long_running_filter_process).
+Per-filter output is capped at 512 MiB and checkout and staged conversion
+outputs share command preparation budgets. The existing checkout journal
+limit also caps recovery images. Programs must exchange protocol sections
+in order. Filter configuration and network activity inside a selected
+program follow that program's policies. This decision leaves transport
+execution policy, other attribute conversions, external merge drivers and
+diff textconv outside filter support.
 
 ## Destination and wire protocol
 
