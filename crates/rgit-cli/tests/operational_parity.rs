@@ -580,6 +580,16 @@ fn native_apfs_index_v4_and_bitmap_preserve_live_and_final_unmapped_changes() ->
             git(root, &["mv", "tracked", "mapped"])?;
             git(root, &["commit", "-qm", "rename for mmap gate"])?;
             let staged = git(root, &["ls-files", "--stage", "-z"])?.stdout;
+            // Move the old index outside Git's timestamp-resolution window.
+            // A version-only rewrite must carry the racy-clean guard forward
+            // instead of relying on the replacement index landing quickly.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(".git/index"))?
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+                )?;
             let mut check = std::process::Command::new("python3");
             check.arg(&helper).arg(root).arg(phase);
             for args in [
