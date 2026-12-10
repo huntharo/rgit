@@ -61,8 +61,10 @@ held Git directory and worktree roots belong to the current effective user,
 or a protected `safe.directory` entry allows the repository. Unix compares
 the effective UID on macOS or filesystem UID on Linux with anchored directory
 metadata. An unnamed local socket supplies that UID through the kernel,
-without reading identity from the environment. Windows compares the process
-token user SID to the directory owner SID. Other platforms and repositories
+without reading identity from the environment. Windows reads the owner SID
+from the held directory handle and accepts a match with the process token's
+user SID or default owner SID. The latter can be the Administrators group
+for an elevated process. Other platforms and repositories
 using a `.git` pointer need a protected allowance to supply executable
 configuration.
 

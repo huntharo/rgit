@@ -545,10 +545,7 @@ fn trusted_repository(
     let root = inner
         .worktree_anchor()
         .unwrap_or_else(|| inner.git_anchor());
-    if safe_directories
-        .iter()
-        .any(|entry| safe_directory(entry, root.display_path()))
-    {
+    if protected_directory(root, safe_directories) {
         return Ok(true);
     }
     // The implicit ownership check covers normal and bare repositories.
@@ -565,13 +562,40 @@ fn trusted_repository(
     Ok(owned(inner.git_anchor())? && owned(inner.shared())?)
 }
 
-fn safe_directory(entry: &std::path::Path, root: &std::path::Path) -> bool {
-    if entry == std::path::Path::new("*") {
+fn protected_directory(root: &crate::fsx::Anchor, entries: &[PathBuf]) -> bool {
+    use std::path::Path;
+
+    if entries.iter().any(|entry| entry == Path::new("*")) {
         return true;
     }
-    if !entry.is_absolute() {
+    let mut entries = entries
+        .iter()
+        .filter(|entry| entry.is_absolute())
+        .peekable();
+    if entries.peek().is_none() {
         return false;
     }
+    #[cfg(windows)]
+    let Some(canonical) = canonical_windows_root(root) else {
+        return false;
+    };
+    #[cfg(windows)]
+    let path = canonical.as_path();
+    #[cfg(not(windows))]
+    let path = root.display_path();
+    entries.any(|entry| safe_directory(entry, path))
+}
+
+#[cfg(windows)]
+fn canonical_windows_root(root: &crate::fsx::Anchor) -> Option<PathBuf> {
+    // The CLI can discover a root using a DOS path. Canonicalize it like the
+    // allowance, then verify the name still identifies the held directory.
+    let path = root.display_path().canonicalize().ok()?;
+    let reopened = crate::fsx::Anchor::open(&path, crate::fsx::Root::Worktree).ok()?;
+    (reopened.id().ok()? == root.id().ok()?).then_some(path)
+}
+
+fn safe_directory(entry: &std::path::Path, root: &std::path::Path) -> bool {
     if entry.file_name().is_some_and(|name| name == "*") {
         return entry
             .parent()
@@ -662,6 +686,29 @@ mod tests {
             &config.safe_directories,
             foreign_process
         )?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_directory_matches_native_and_verbatim_paths() -> Result<(), Error> {
+        use crate::fsx::{Anchor, Root};
+
+        let temp = tempfile::tempdir()?;
+        let native = temp.path().join("repo");
+        std::fs::create_dir(&native)?;
+        let verbatim = native.canonicalize()?;
+        let db = Anchor::open(&native, Root::Worktree)?;
+        let native_entry = std::slice::from_ref(&native);
+        let verbatim_entry = std::slice::from_ref(&verbatim);
+        assert!(protected_directory(&db, verbatim_entry));
+        let db = Anchor::open(&verbatim, Root::Worktree)?;
+        assert!(protected_directory(&db, native_entry));
+        assert!(!protected_directory(&db, &[temp.path().to_owned()]));
+        let descendants = [temp.path().join("*")];
+        assert!(protected_directory(&db, &descendants));
+        let parent = Anchor::open(temp.path(), Root::Worktree)?;
+        assert!(!protected_directory(&parent, &descendants));
         Ok(())
     }
 }

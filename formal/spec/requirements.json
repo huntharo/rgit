@@ -55,6 +55,18 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::protected_safe_directory_is_required_for_filter_execution_from_a_pointer"
     },
+    "REQ-TRANSPORT-410": {
+      "statement": "Windows ownership checks accept directories created by the current process through native and relative directory opens.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-fs-win/src/tests.rs::created_directories_are_owned_by_the_current_user"
+    },
+    "REQ-TRANSPORT-411": {
+      "statement": "Protected Windows directory allowances match equivalent native and verbatim spellings and distinguish exact directories from descendants.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/ssh.rs::safe_directory_matches_native_and_verbatim_paths"
+    },
     "REQ-FS-892": {
       "statement": "Metadata porcelain agrees with C Git across both object formats and ref stores, including identity mapping, trailers and symbolic names.",
       "tier": "os_oracle",
