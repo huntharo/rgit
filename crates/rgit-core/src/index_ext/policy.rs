@@ -75,6 +75,31 @@ fn setting<'a>(
         })
 }
 
+/// The worktree's real path as Git spells it in the untracked-cache
+/// environment string and the mtime probe report. Windows' verbatim
+/// `\\?\` prefix is removed and separators become `/`, as in Git for Windows.
+pub(crate) fn git_worktree_path(path: &std::path::Path) -> Vec<u8> {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    git_path_spelling(real.into_os_string().into_encoded_bytes(), cfg!(windows))
+}
+
+fn git_path_spelling(bytes: Vec<u8>, windows: bool) -> Vec<u8> {
+    if !windows {
+        return bytes;
+    }
+    let bytes = if let Some(unc) = bytes.strip_prefix(br"\\?\UNC\") {
+        [br"\\".as_slice(), unc].concat()
+    } else if let Some(local) = bytes.strip_prefix(br"\\?\") {
+        local.to_vec()
+    } else {
+        bytes
+    };
+    bytes
+        .into_iter()
+        .map(|byte| if byte == b'\\' { b'/' } else { byte })
+        .collect()
+}
+
 impl IndexPolicy {
     pub(crate) fn read(store: &store::Repository) -> Result<Self, Error> {
         let split = match setting(store, b"core", b"splitIndex") {
@@ -94,12 +119,7 @@ impl IndexPolicy {
             },
             None => Untracked::Keep,
         };
-        let worktree = store.work_dir().map(|path| {
-            std::fs::canonicalize(path)
-                .unwrap_or_else(|_| path.to_path_buf())
-                .into_os_string()
-                .into_encoded_bytes()
-        });
+        let worktree = store.work_dir().map(git_worktree_path);
         Ok(Self {
             split,
             fresh_base: false,
@@ -444,15 +464,7 @@ pub(crate) fn probe_mtime(store: &store::Repository) -> Result<UntrackedCachePro
     let worktree = store.worktree_anchor().ok_or(Error::UnsupportedCapability(
         "untracked cache in a bare repository",
     ))?;
-    let path = store
-        .work_dir()
-        .map(|path| {
-            std::fs::canonicalize(path)
-                .unwrap_or_else(|_| path.to_path_buf())
-                .into_os_string()
-                .into_encoded_bytes()
-        })
-        .unwrap_or_default();
+    let path = store.work_dir().map(git_worktree_path).unwrap_or_default();
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
@@ -546,5 +558,26 @@ impl crate::Repository {
             Untracked::Disable => Some(false),
         };
         Ok((policy.configured_split(), untracked))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::git_path_spelling;
+
+    #[test]
+    fn worktree_paths_use_git_for_windows_spelling() {
+        let unix = br"/private/tmp/a\b".to_vec();
+        assert_eq!(git_path_spelling(unix.clone(), false), unix);
+        for (native, git) in [
+            (
+                &br"\\?\C:\Users\runner\Temp\.tmp1"[..],
+                &b"C:/Users/runner/Temp/.tmp1"[..],
+            ),
+            (br"\\?\UNC\server\share\repo", b"//server/share/repo"),
+            (br"C:\work\repo", b"C:/work/repo"),
+        ] {
+            assert_eq!(git_path_spelling(native.to_vec(), true), git);
+        }
     }
 }

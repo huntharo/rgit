@@ -207,7 +207,8 @@ fn locks(dir: &Path, found: &mut Vec<String>) -> Result {
         if entry.file_type()?.is_dir() {
             locks(&entry.path(), found)?;
         } else if entry.file_name().to_string_lossy().ends_with(".lock") {
-            found.push(entry.path().display().to_string());
+            // Compare suffixes with `/` on every platform.
+            found.push(entry.path().display().to_string().replace('\\', "/"));
         }
     }
     Ok(())
