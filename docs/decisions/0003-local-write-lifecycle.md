@@ -218,6 +218,13 @@ publication leaves the reusable pair intact. A crash after tracking
 publication can be retried from the recorded variant without guessing which
 cache entry was being forgotten.
 
+With `rerere.autoUpdate` or `--rerere-autoupdate`, staging is a separate
+index publication. It runs after the replayed worktree files, cache images
+and `MERGE_RR` are published and the rerere locks are released. It uses the
+ordinary `add` lifecycle, so a crash before staging leaves every conflict
+stage in the index and the replayed file in the worktree. Rerunning
+`rerere --rerere-autoupdate` after recreating the conflict stages it.
+
 | Failpoint | Observable boundary |
 | --- | --- |
 | `maintenance.before-loose-validation` | Loose names have been enumerated and no maintenance files have been written. The scan can refresh a replaced inventory. |
