@@ -52,6 +52,7 @@ mod remote;
 mod rerere;
 mod reset;
 mod restore;
+pub use restore::PathspecNoMatch;
 mod rm_mv;
 mod sparse_checkout;
 mod stash;
@@ -92,7 +93,7 @@ pub use refs::{
 pub use remote::RemoteUrls;
 pub use rerere::RerereAction;
 pub use reset::ResetMode;
-pub use stash::SavedStash;
+pub use stash::{SavedStash, StashPathspecNoMatch};
 pub use update_ref::{RefAction, RefEdit};
 pub use worktree::{PrunedWorktree, Worktree, WorktreeTarget};
 

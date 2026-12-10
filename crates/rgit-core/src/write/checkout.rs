@@ -611,9 +611,9 @@ impl LocalRepository {
             None => source.clone(),
         };
         let specs = if revision.is_some() {
-            select_paths(paths, &target, &target)?
+            select_paths(self, paths, &target, &target)?
         } else {
-            select_paths(paths, &source, &target)?
+            select_paths(self, paths, &source, &target)?
         };
         let visibility = SparsePaths::classify(sparse.as_ref(), wt, &specs)?;
         let mut selected: BTreeSet<_> = specs.difference(&visibility.outside).cloned().collect();

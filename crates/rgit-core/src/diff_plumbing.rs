@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diff::{DiffChange, Version, WorktreeRead, detect_renames, diff_blob, rename_stat_path};
 use crate::inspection::{InspectionObjects, decode_tree, tree_mode_bits, validate_path};
-use crate::log_show::{Commit, FileStat, file_stat, matches_path};
+use crate::log_show::{Commit, FileStat, file_stat};
+use crate::pathspec::Pathspecs;
 use crate::{BStr, Error, IndexEntry, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::TreeMode;
 
@@ -192,7 +193,7 @@ impl Repository {
         cached: bool,
         stats: bool,
     ) -> Result<Vec<RawDiff>, Error> {
-        validate_paths(paths)?;
+        let specs = validate_paths(paths)?;
         let index = self.index_entries()?;
         let common = self.common_anchor()?;
         let old = if let Some(revision) = revision {
@@ -208,7 +209,7 @@ impl Repository {
         };
         let old = old
             .into_iter()
-            .filter(|row| selected(paths, &row.path))
+            .filter(|row| specs.select(&row.path))
             .collect::<Vec<_>>();
         let before = stage_zero(&old);
         let mut target = Vec::new();
@@ -224,7 +225,7 @@ impl Repository {
             .as_ref()
             .map(|wt| WorktreeRead::new(self, wt, &common, &index, []))
             .transpose()?;
-        for row in index.iter().filter(|row| selected(paths, &row.path)) {
+        for row in index.iter().filter(|row| specs.select(&row.path)) {
             if row.stage != 0 {
                 let previous: &mut &IndexEntry =
                     conflicts.entry(row.path.as_slice()).or_insert(row);
@@ -397,6 +398,7 @@ pub(crate) fn tree_snapshot(
     recursive: bool,
     paths: &[Vec<u8>],
 ) -> Result<Vec<IndexEntry>, Error> {
+    let specs = validate_paths(paths)?;
     let mut pending = vec![(Vec::<u8>::new(), root, 0)];
     let mut rows = Vec::new();
     let mut visited = 0;
@@ -418,11 +420,11 @@ pub(crate) fn tree_snapshot(
             }
             let mut path = [directory.as_slice(), entry.name].concat();
             validate_path(&path)?;
-            let matches = selected(paths, &path);
+            let matches = specs.select(&path);
             if entry.mode == TreeMode::Tree {
                 let next = path.len();
+                let child_selected = !specs.is_empty() && specs.may_match_below(&path);
                 path.push(b'/');
-                let child_selected = paths.iter().any(|spec| spec.starts_with(&path));
                 if recursive || child_selected {
                     if matches || child_selected {
                         pending.push((path, entry.oid.into(), depth + 1));
@@ -448,12 +450,8 @@ pub(crate) fn tree_snapshot(
     Ok(rows)
 }
 
-fn validate_paths(paths: &[Vec<u8>]) -> Result<(), Error> {
-    crate::log_show::validate_pathspecs(paths)
-}
-
-fn selected(paths: &[Vec<u8>], path: &[u8]) -> bool {
-    paths.is_empty() || paths.iter().any(|spec| matches_path(spec, path))
+fn validate_paths(paths: &[Vec<u8>]) -> Result<Pathspecs<'static>, Error> {
+    Pathspecs::new(paths)
 }
 
 fn stage_zero(rows: &[IndexEntry]) -> BTreeMap<&[u8], &IndexEntry> {

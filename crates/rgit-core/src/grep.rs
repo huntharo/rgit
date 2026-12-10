@@ -6,12 +6,10 @@ use bstr::ByteSlice;
 
 use crate::{
     Error, ObjectKind, Repository,
-    diff::validate_literal_paths,
     fsx::{Anchor, Kind, Root},
-    inspection::{InspectionObjects, validate_git_path},
-    log_show::matches_path,
+    inspection::InspectionObjects,
     status::{UntrackedMode, untracked_paths, walk_worktree},
-    store::{glob, ignore::IgnoreCache},
+    store::ignore::IgnoreCache,
 };
 
 pub(crate) mod extended;
@@ -147,33 +145,18 @@ fn blob(objects: &mut InspectionObjects, id: crate::ObjectId) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-fn path_is_glob(path: &[u8]) -> bool {
-    path.iter().any(|byte| b"*?[\\".contains(byte))
-}
-
-fn validate_pathspecs(paths: &[Vec<u8>]) -> Result<(), Error> {
-    for path in paths {
-        if !path_is_glob(path) || path.starts_with(b":") {
-            validate_literal_paths(std::slice::from_ref(path))?;
-            continue;
-        }
-        // These patterns select enumerated Git paths without acting as native paths.
-        validate_git_path(path.strip_suffix(b"/").unwrap_or(path))?;
-    }
-    Ok(())
-}
-
 struct Search<'a, 'visit, F> {
     query: &'a Query<'a>,
     visit: &'visit mut F,
     patterns: Vec<Pattern>,
     found: bool,
     budget: usize,
+    specs: crate::pathspec::Pathspecs<'static>,
 }
 
 impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
     fn new(query: &'a Query<'a>, visit: &'visit mut F) -> Result<Self, Error> {
-        validate_pathspecs(query.paths)?;
+        let specs = crate::pathspec::Pathspecs::new(query.paths)?;
         let patterns = query
             .patterns
             .iter()
@@ -200,6 +183,7 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
             patterns,
             found: false,
             budget: FILE_LIMIT,
+            specs,
         })
     }
 
@@ -207,18 +191,15 @@ impl<'a, 'visit, F: FnMut(Matches) -> Result<(), Error>> Search<'a, 'visit, F> {
         if self.query.paths.is_empty() {
             return Ok(true);
         }
-        for spec in self.query.paths {
-            if matches_path(spec, path) {
-                return Ok(true);
-            }
-            if path_is_glob(spec) {
-                charge(&mut self.budget, spec.len().saturating_mul(path.len() + 1))?;
-                if glob::wild(spec, path, false, false) {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        let wildcards: usize = self
+            .specs
+            .items()
+            .iter()
+            .filter(|item| item.has_wildcards())
+            .map(|item| item.pattern.len())
+            .sum();
+        charge(&mut self.budget, wildcards.saturating_mul(path.len() + 1))?;
+        self.specs.matches(path).map(|found| found.is_some())
     }
 
     fn worktree(&mut self, root: &Anchor, paths: BTreeSet<Vec<u8>>) -> Result<(), Error> {

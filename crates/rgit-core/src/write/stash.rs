@@ -9,6 +9,7 @@ use crate::{
     Error, ObjectId, ObjectKind, Repository,
     fsx::{Anchor, Kind},
     log_show::{Commit, split_message},
+    pathspec::Pathspecs,
     reftable::{Change, Entry, LogChange, Record, RefValue, Table, split_log_key},
     status::walk_worktree,
 };
@@ -36,6 +37,29 @@ const REF: &[u8] = b"refs/stash";
 const LOG: &[u8] = b"logs/refs/stash";
 const LOG_LIMIT: usize = 32 * 1024 * 1024;
 const CONTENT_LIMIT: usize = 512 * 1024 * 1024;
+
+/// `stash push -- <pathspec>` items that selected no tracked (or, with
+/// `--include-untracked`, untracked) path; nothing was written.
+#[derive(Debug)]
+pub struct StashPathspecNoMatch(pub Vec<Vec<u8>>);
+
+impl std::fmt::Display for StashPathspecNoMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (number, item) in self.0.iter().enumerate() {
+            if number > 0 {
+                f.write_str("\n")?;
+            }
+            write!(
+                f,
+                "pathspec '{}' did not match any file(s) known to git",
+                String::from_utf8_lossy(item)
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StashPathspecNoMatch {}
 
 pub struct SavedStash {
     pub id: ObjectId,
@@ -260,7 +284,25 @@ impl LocalRepository {
         author: &Signature,
         committer: &Signature,
     ) -> Result<Option<Vec<u8>>, Error> {
+        self.push_stash_paths(message, include_untracked, author, committer, &[])
+    }
+
+    /// `stash push -- <pathspec>`: save and clean only the selected paths.
+    /// Like C Git, the index commit records the whole index and the worktree
+    /// commit records the index with selected paths' worktree content; the
+    /// selected paths then return to `HEAD` in the index and worktree while
+    /// every other path keeps its staged and unstaged state.
+    pub fn push_stash_paths(
+        &self,
+        message: Option<&[u8]>,
+        include_untracked: bool,
+        author: &Signature,
+        committer: &Signature,
+        paths: &[Vec<u8>],
+    ) -> Result<Option<Vec<u8>>, Error> {
         self.preflight()?;
+        let specs = Pathspecs::with_attributes(&self.store, paths)?;
+        let partial = !specs.is_empty();
         validate_signature(author)?;
         validate_signature(committer)?;
         let identities = (author, committer);
@@ -287,11 +329,20 @@ impl LocalRepository {
             .config()
             .boolean(b"core", b"filemode")?
             .unwrap_or(!cfg!(windows));
+        let mut hits = vec![false; paths.len()];
+        let mut selected = BTreeSet::new();
+        for path in index.keys().chain(baseline.keys()) {
+            if !partial || specs.matches_marking(path, &mut hits)?.is_some() {
+                selected.insert(path.clone());
+            }
+        }
         let mut working = Capture::new();
         for entry in entries.entries {
             let path = &entry.path;
             let leaf = index[path];
-            if entry.skip_worktree && visibility.skipped.contains(path) {
+            if (entry.skip_worktree && visibility.skipped.contains(path))
+                || !selected.contains(path)
+            {
                 working.tree.insert(entry.path, leaf);
             } else {
                 working.add(self, wt, path, Some(leaf), trust_mode)?;
@@ -300,32 +351,85 @@ impl LocalRepository {
         let mut extra = Capture::new();
         if include_untracked {
             for item in walk_worktree(wt)? {
-                if item.nested && !self.store.is_ignored(&item.path, true)? {
+                if item.nested
+                    && !self.store.is_ignored(&item.path, true)?
+                    && (!partial || specs.may_select_within(&item.path))
+                {
                     return Err(Error::UnsupportedCapability("nested repository in stash"));
                 }
                 if !matches!(item.kind, Kind::Dir)
                     && !index.contains_key(&item.path)
                     && !self.store.is_ignored(&item.path, false)?
+                    && (!partial || specs.matches_marking(&item.path, &mut hits)?.is_some())
                 {
+                    selected.insert(item.path.clone());
                     extra.add(self, wt, &item.path, None, trust_mode)?;
                 }
             }
         }
-        if index == baseline && working.tree == baseline && extra.tree.is_empty() {
+        if partial {
+            let unmatched: Vec<Vec<u8>> = specs
+                .items()
+                .iter()
+                .zip(&hits)
+                .filter(|(item, hit)| !item.magic.exclude && !**hit)
+                .map(|(item, _)| item.canonical())
+                .collect();
+            if !unmatched.is_empty() {
+                return Err(Error::Other(Box::new(StashPathspecNoMatch(unmatched))));
+            }
+        }
+        let restrict = |tree: &Tree| -> Tree {
+            tree.iter()
+                .filter(|(path, _)| selected.contains(*path))
+                .map(|(path, leaf)| (path.clone(), *leaf))
+                .collect()
+        };
+        let unchanged = if partial {
+            let base = restrict(&baseline);
+            restrict(&index) == base && restrict(&working.tree) == base
+        } else {
+            index == baseline && working.tree == baseline
+        };
+        if unchanged && extra.tree.is_empty() {
             return Ok(None);
         }
 
         let mut source = working.tree.clone();
         source.extend(extra.tree.clone());
         let mut paths = changed_paths(&source, &baseline);
-        paths.retain(|path| !visibility.skipped.contains(path));
+        paths.retain(|path| !visibility.skipped.contains(path) && selected.contains(path));
+        // The index after cleanup: selected paths return to HEAD.
+        let cleaned_index = if partial {
+            let mut next = index.clone();
+            for path in &selected {
+                match baseline.get(path) {
+                    Some(leaf) => {
+                        next.insert(path.clone(), *leaf);
+                    }
+                    None => {
+                        next.remove(path);
+                    }
+                }
+            }
+            next
+        } else {
+            baseline.clone()
+        };
+        // Only selected paths are checked against the worktree; others keep
+        // unstaged edits that are not part of this stash.
+        let (checked_index, checked_source) = if partial {
+            (restrict(&index), restrict(&source))
+        } else {
+            (index.clone(), source.clone())
+        };
         let plan = Checkout::new(self, Some(wt), &source, &baseline, &paths, false, &db)?;
         plan.refuse_untracked_overwrites(&source)?;
         // Also check attributes when the index differs but cleanup needs no
         // worktree change (e.g. an unstaged edit back to HEAD).
         let captured = source
             .keys()
-            .filter(|path| !visibility.skipped.contains(*path))
+            .filter(|path| !visibility.skipped.contains(*path) && selected.contains(*path))
             .cloned()
             .collect();
         Checkout::new(
@@ -418,7 +522,7 @@ impl LocalRepository {
             self,
             &snapshot,
             sparse.as_ref(),
-            Some(&baseline),
+            Some(&cleaned_index),
             &visibility.skipped,
         )?;
         let mut files_guards = None;
@@ -462,7 +566,14 @@ impl LocalRepository {
                     head_lock.confirm_ownership()?;
                     index_lock.confirm_ownership()?;
                     plan.confirm(wt)?;
-                    validate_capture(wt, &db, &index, &source, &visibility.skipped, trust_mode)?;
+                    validate_capture(
+                        wt,
+                        &db,
+                        &checked_index,
+                        &checked_source,
+                        &visibility.skipped,
+                        trust_mode,
+                    )?;
                     Ok(())
                 })
                 .map_err(boxed)?;
@@ -491,14 +602,28 @@ impl LocalRepository {
             packed.confirm_ownership()?;
             plan.confirm(wt)?;
             // Recheck same-size mmap edits under the publication locks.
-            validate_capture(wt, &db, &index, &source, &visibility.skipped, trust_mode)?;
+            validate_capture(
+                        wt,
+                        &db,
+                        &checked_index,
+                        &checked_source,
+                        &visibility.skipped,
+                        trust_mode,
+                    )?;
             log_lock.publish_synced()?;
             super::branch::publish_logged(ref_lock)?;
             files_guards = Some((branch_lock, packed));
         }
         let finish = || {
             failpoint("stash.after-save")?;
-            validate_capture(wt, &db, &index, &source, &visibility.skipped, trust_mode)?;
+            validate_capture(
+                        wt,
+                        &db,
+                        &checked_index,
+                        &checked_source,
+                        &visibility.skipped,
+                        trust_mode,
+                    )?;
             plan.apply(wt, None)?;
             prune_empty(
                 wt,

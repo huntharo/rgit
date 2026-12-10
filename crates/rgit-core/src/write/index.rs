@@ -27,6 +27,7 @@ use crate::inspection::{IndexState, Stat, StoredEntry, Time};
 use crate::store::attributes::Attribute;
 
 use crate::fsx::{Anchor, Kind, Meta};
+use crate::pathspec::{Pathspec, Pathspecs};
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
 /// Paths are worktree-relative native bytes, sorted in index order.
@@ -253,13 +254,36 @@ impl Repository {
             return Err(Error::UnsupportedCapability("add in a bare repository"));
         }
         let mut config = self.add_preflight_config()?;
+        let raw: Vec<Vec<u8>> = paths.iter().map(|path| path.to_vec()).collect();
+        // Literal paths keep the strict per-path expansion; glob and magic
+        // items expand from their literal directory and filter by the set.
+        let filter = if raw.iter().any(|path| needs_pathspec_engine(path)) {
+            Some(Pathspecs::with_attributes(&self.inner, &raw)?)
+        } else {
+            None
+        };
         let mut pathspecs = Vec::with_capacity(paths.len());
-        for path in paths {
-            pathspecs.push(normalize_pathspec(path)?);
+        let mut lenient = Vec::with_capacity(paths.len());
+        if let Some(filter) = &filter {
+            for item in filter.items().iter().filter(|item| !item.magic.exclude) {
+                if item.is_plain() && !item.has_wildcards() {
+                    pathspecs.push(normalize_pathspec(BStr::new(&item.canonical()))?);
+                    lenient.push(false);
+                } else {
+                    pathspecs.push(walk_base(item));
+                    lenient.push(true);
+                }
+            }
+        } else {
+            for path in paths {
+                pathspecs.push(normalize_pathspec(path)?);
+                lenient.push(false);
+            }
         }
         if pathspecs.is_empty() {
             if options.all || options.update {
                 pathspecs.push(Vec::new());
+                lenient.push(false);
             } else {
                 return Ok(AddOutcome::default());
             }
@@ -280,9 +304,14 @@ impl Repository {
         config.resolve_conflicts = super::am::resolving(self, anchors.git)?
             || super::merge::can_stage_resolution(self, anchors.git)?;
         let sparse = super::sparse_checkout::SparseWorking::open(self, &git)?;
+        let selection = AddSelection {
+            paths: &pathspecs,
+            lenient: &lenient,
+            filter: filter.as_ref(),
+        };
         for _ in 0..2 {
             if let Some(outcome) =
-                self.add_attempt(&anchors, &pathspecs, config, sparse.as_ref())?
+                self.add_attempt(&anchors, &selection, config, sparse.as_ref())?
             {
                 return Ok(outcome);
             }
@@ -304,7 +333,11 @@ impl Repository {
                 git: &anchors.git,
                 common: &anchors.common,
             },
-            &[Vec::new()],
+            &AddSelection {
+                paths: &[Vec::new()],
+                lenient: &[false],
+                filter: None,
+            },
             config,
             sparse.as_ref(),
         )?
@@ -357,13 +390,13 @@ impl Repository {
     fn add_attempt(
         &self,
         anchors: &AddAnchors,
-        pathspecs: &[Vec<u8>],
+        selection: &AddSelection<'_, '_>,
         config: AddConfig,
         sparse: Option<&super::sparse_checkout::SparseWorking<'_>>,
     ) -> Result<Option<AddOutcome>, Error> {
         use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication, Target};
 
-        let Some(prepared) = self.prepare_add(anchors, pathspecs, config, sparse)? else {
+        let Some(prepared) = self.prepare_add(anchors, selection, config, sparse)? else {
             return Ok(None);
         };
         let hash = prepared.state.hash;
@@ -456,10 +489,11 @@ impl Repository {
     fn prepare_add(
         &self,
         anchors: &AddAnchors,
-        pathspecs: &[Vec<u8>],
+        selection: &AddSelection<'_, '_>,
         config: AddConfig,
         sparse: Option<&super::sparse_checkout::SparseWorking<'_>>,
     ) -> Result<Option<Prepared>, Error> {
+        let pathspecs = selection.paths;
         let wt = anchors.worktree;
         // Decode exactly the bytes read through the Git directory anchor;
         // the index is never opened by path (a FIFO swapped in cannot block).
@@ -500,9 +534,19 @@ impl Repository {
                 .transpose()?,
             selected: &mut selected,
             fresh: &mut fresh,
+            filter: selection.filter,
         };
-        for spec in pathspecs {
-            expander.expand(spec)?;
+        for (spec, lenient) in pathspecs.iter().zip(selection.lenient) {
+            expander.expand(spec, *lenient)?;
+        }
+        if let Some(filter) = selection.filter {
+            let mut hits = vec![false; filter.items().len()];
+            for path in selected.iter().chain(fresh.iter()) {
+                filter.matches_marking(path, &mut hits)?;
+            }
+            if let Some(item) = filter.first_unmatched(&hits) {
+                return Err(refuse(AddRefusal::PathspecNoMatch(item.canonical())));
+            }
         }
 
         for entry in &state.entries {
@@ -965,10 +1009,51 @@ struct Expander<'a> {
     sparse: Option<super::sparse_checkout::SparseMatcher<'a>>,
     selected: &'a mut BTreeSet<Vec<u8>>,
     fresh: &'a mut BTreeSet<Vec<u8>>,
+    /// The whole pathspec list when it uses globs or magic.
+    filter: Option<&'a Pathspecs<'a>>,
+}
+
+/// Expansion roots for `add`: each path, whether it came from a glob or
+/// magic item (so a missing or ignored root is skipped rather than refused),
+/// and the compiled list that filters every candidate.
+struct AddSelection<'p, 'r> {
+    paths: &'p [Vec<u8>],
+    lenient: &'p [bool],
+    filter: Option<&'p Pathspecs<'r>>,
+}
+
+fn needs_pathspec_engine(path: &[u8]) -> bool {
+    path.starts_with(b":") || path.iter().any(|byte| b"*?[\\".contains(byte))
+}
+
+/// The deepest directory every path an item can select lies below, spelled
+/// exactly (literal and case-sensitive).
+fn walk_base(item: &Pathspec) -> Vec<u8> {
+    let pattern = item.pattern.strip_suffix(b"/").unwrap_or(&item.pattern);
+    let end = if item.has_wildcards() {
+        pattern
+            .iter()
+            .enumerate()
+            .skip(item.prefix_len)
+            .find(|(_, byte)| matches!(byte, b'*' | b'?' | b'[' | b'\\'))
+            .map_or(pattern.len(), |(at, _)| at)
+    } else if item.magic.icase {
+        item.prefix_len.min(pattern.len())
+    } else {
+        return pattern.to_vec();
+    };
+    pattern[..end]
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or_else(Vec::new, |slash| pattern[..slash].to_vec())
 }
 
 impl Expander<'_> {
-    fn expand(&mut self, spec: &[u8]) -> Result<(), Error> {
+    fn selects(&self, path: &[u8]) -> Result<bool, Error> {
+        self.filter.map_or(Ok(true), |filter| filter.is_match(path))
+    }
+
+    fn expand(&mut self, spec: &[u8], lenient: bool) -> Result<(), Error> {
         let mut any_tracked = false;
         let mut any_sparse = false;
         let prefix = {
@@ -985,6 +1070,9 @@ impl Expander<'_> {
             .take_while(|(path, _)| path.starts_with(&prefix))
             .map(|(path, slot)| (path.clone(), *slot));
         for (path, slot) in exact.into_iter().chain(under) {
+            if !self.selects(&path)? {
+                continue;
+            }
             if self
                 .sparse
                 .as_mut()
@@ -1005,6 +1093,15 @@ impl Expander<'_> {
         }
 
         let located = self.locate(spec)?;
+        if lenient
+            && (matches!(located, Located::Missing | Located::Special)
+                || self.below_ignored_directory(spec)?
+                || (located == Located::Entry(DiskKind::Directory)
+                    && !spec.is_empty()
+                    && self.excluded(spec, true)?))
+        {
+            return Ok(());
+        }
         if !spec.is_empty()
             && !any_tracked
             && let Some(rules) = &mut self.sparse
@@ -1019,7 +1116,7 @@ impl Expander<'_> {
             }
         }
         if self.config.tracked_only {
-            if !any_tracked && !spec.is_empty() {
+            if !any_tracked && !spec.is_empty() && !lenient {
                 return Err(refuse(AddRefusal::PathspecNoMatch(spec.to_vec())));
             }
             return Ok(());
@@ -1043,6 +1140,12 @@ impl Expander<'_> {
             Located::Entry(DiskKind::File | DiskKind::Symlink) => {
                 // A tracked file matching an ignore pattern is still staged.
                 if !self.tracked.contains_key(spec) {
+                    if lenient && (self.excluded(spec, false)? || !self.selects(spec)?) {
+                        return Ok(());
+                    }
+                    if !self.selects(spec)? {
+                        return Ok(());
+                    }
                     if self.excluded(spec, false)? {
                         return Err(refuse(AddRefusal::Ignored(spec.to_vec())));
                     }
@@ -1160,6 +1263,24 @@ impl Expander<'_> {
                         if self.excluded(&path, true)? {
                             continue;
                         }
+                        if let Some(filter) = self.filter {
+                            if !filter.may_select_within(&path) {
+                                continue;
+                            }
+                            let mut prefix = path.clone();
+                            prefix.push(b'/');
+                            let wholly_untracked = !self
+                                .tracked
+                                .range(prefix.clone()..)
+                                .next()
+                                .is_some_and(|(tracked, _)| tracked.starts_with(&prefix));
+                            if wholly_untracked
+                                && filter.has_attributes()
+                                && !filter.admits_untracked_directory(&path)?
+                            {
+                                continue;
+                            }
+                        }
                         crate::inspection::validate_path(&path)?;
                         if has_git_marker(self.wt, &path)? {
                             return Err(refuse(AddRefusal::NestedRepository(path)));
@@ -1175,6 +1296,7 @@ impl Expander<'_> {
                             == Some(false)
                             || self.tracked.contains_key(&path)
                             || self.excluded(&path, false)?
+                            || !self.selects(&path)?
                         {
                             continue;
                         }

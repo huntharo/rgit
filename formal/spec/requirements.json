@@ -1,6 +1,54 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-PATH-488": {
+      "statement": "Pathspec magic parsing partitions every long and short signature, honours global pathspec settings and refuses invalid, incompatible or unimplemented magic with C Git's wording before any read.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/pathspec/tests.rs::long_magic_partitions_and_refusals_match_c_git_wording"
+    },
+    "REQ-PATH-489": {
+      "statement": "Glob pathspec matching is bounded by pattern length times path length, so pathological a*a*...b patterns cannot cause exponential backtracking.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/pathspec/tests.rs::wildmatch_is_bounded_on_pathological_patterns"
+    },
+    "REQ-PATH-490": {
+      "statement": "Pathspecs preserve native path bytes through prefix joining and matching while refusing lexical traversal past the worktree root and unsafe .git components.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/pathspec/tests.rs::bytes_are_preserved_and_unsafe_components_refused"
+    },
+    "REQ-IDX-488": {
+      "statement": "ls-files, status, diff, log and grep select the same paths as C Git for glob, top, exclude, icase, literal and attr pathspecs across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_magic.rs::inspection_commands_match_c_git_for_glob_and_magic_pathspecs"
+    },
+    "REQ-WRITE-488": {
+      "statement": "stash push with a pathspec saves the whole index and the selected worktree paths, then returns only selected paths to HEAD, matching C Git across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_magic.rs::partial_stash_push_matches_c_git"
+    },
+    "REQ-WRITE-489": {
+      "statement": "An interrupted pathspec stash push changes nothing before the stash is saved, records C Git's stash trees after, never touches non-selected paths and leaves a crash's locks for the operator.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_magic.rs::partial_stash_failpoints_recover_with_independent_oracle"
+    },
+    "REQ-WRITE-490": {
+      "statement": "add, rm, restore and path checkout stage, remove and restore exactly the paths C Git selects for glob and magic pathspecs, with C Git's no-match refusals.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_magic.rs::staging_and_restoring_with_pathspec_magic_matches_c_git"
+    },
+    "REQ-APFS-488": {
+      "statement": "A pathspec stash push preserves concurrently changed mapped bytes under live and final-unmapped APFS conditions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/lifecycle_write_gates.rs::native_apfs_live_and_final_unmap_daily_workflows"
+    },
     "REQ-IDX-853": {
       "statement": "Interactive hunk navigation visits undecided hunks and bulk selection preserves prior decisions on canonicalized CRLF text without a final newline.",
       "tier": "os_oracle",
