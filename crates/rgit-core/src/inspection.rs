@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::time::SystemTime;
 
 use rgit_kernel::oid::{HashKind, Oid};
@@ -177,6 +177,7 @@ pub(crate) fn decode_index(
         fsmonitor: crate::fsmonitor::index_token(extensions),
         resolve_undo,
         cache_tree,
+        extensions: IndexExtensions::retain(extensions),
     })
 }
 
@@ -361,6 +362,43 @@ pub(crate) struct IndexState {
     pub resolve_undo: ResolveUndo,
     /// Valid cache-tree node IDs from the `TREE` extension.
     pub cache_tree: Vec<ObjectId>,
+    /// Optional caches that read-only inspection may consult. Writers drop them.
+    pub extensions: IndexExtensions,
+}
+
+/// Raw payloads of the optional cache-tree (`TREE`) and untracked-cache
+/// (`UNTR`) extensions. A repeated signature makes that cache unusable.
+#[derive(Default)]
+pub(crate) struct IndexExtensions {
+    pub cache_tree: Option<Vec<u8>>,
+    pub untracked: Option<Vec<u8>>,
+}
+
+impl IndexExtensions {
+    fn retain(mut extensions: &[u8]) -> Self {
+        let mut tree: Option<Option<&[u8]>> = None;
+        let mut untracked: Option<Option<&[u8]>> = None;
+        while let Some((head, rest)) = extensions.split_at_checked(8) {
+            let Ok(len) = head[4..].try_into().map(u32::from_be_bytes) else {
+                break;
+            };
+            let Some((data, rest)) = rest.split_at_checked(len as usize) else {
+                break;
+            };
+            extensions = rest;
+            let slot = match &head[..4] {
+                b"TREE" => &mut tree,
+                b"UNTR" => &mut untracked,
+                _ => continue,
+            };
+            // A second copy is ambiguous: use neither.
+            *slot = Some(if slot.is_some() { None } else { Some(data) });
+        }
+        Self {
+            cache_tree: tree.flatten().map(<[u8]>::to_vec),
+            untracked: untracked.flatten().map(<[u8]>::to_vec),
+        }
+    }
 }
 
 pub(crate) struct StoredEntry {
@@ -696,6 +734,9 @@ pub(crate) fn encode_native_index_with_sparse(
 pub(crate) struct InspectionObjects {
     objects: Anchor,
     packed: ReadSession<ObjectDatabase>,
+    /// Loose fan-out directories (by first ID byte) absent from the first
+    /// listing of `objects`, so most packed reads skip a loose lookup.
+    absent_fanouts: Option<[bool; 256]>,
 }
 
 impl InspectionObjects {
@@ -703,7 +744,33 @@ impl InspectionObjects {
         Ok(Self {
             objects: common.sub(b"objects")?,
             packed: ReadSession::new(repo.inner.object_database()?),
+            absent_fanouts: None,
         })
+    }
+
+    /// Whether `id`'s fan-out directory was absent when first listed. An
+    /// unreadable listing marks nothing absent.
+    fn fanout_absent(&mut self, id: &ObjectId) -> bool {
+        let objects = &self.objects;
+        let absent = self.absent_fanouts.get_or_insert_with(|| {
+            let mut absent = [true; 256];
+            match objects.read_dir_types(b"") {
+                Ok(listing) => {
+                    for (name, _) in listing {
+                        if let [high, low] = name[..]
+                            && let (Some(high), Some(low)) = (hex_value(high), hex_value(low))
+                        {
+                            absent[usize::from(high << 4 | low)] = false;
+                        }
+                    }
+                }
+                Err(_) => absent = [false; 256],
+            }
+            absent
+        });
+        id.as_bytes()
+            .first()
+            .is_some_and(|&byte| absent[usize::from(byte)])
     }
 
     pub(crate) fn prefetch(
@@ -749,17 +816,49 @@ impl InspectionObjects {
         Ok(self.packed.disk_size(id.oid())?)
     }
 
+    /// Peel a commit or tag to the ID of its tree without reading the tree.
+    pub(crate) fn tree_id(&mut self, mut id: ObjectId, kind: HashKind) -> Result<ObjectId, Error> {
+        for _ in 0..64 {
+            let (actual, data) = self.read(id)?;
+            match actual {
+                ObjectKind::Tree => return Ok(id),
+                ObjectKind::Commit => return object_link(&data, b"tree ", kind),
+                ObjectKind::Tag => id = object_link(&data, b"object ", kind)?,
+                actual => {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Tree,
+                        actual,
+                    });
+                }
+            }
+        }
+        Err(Error::PeelLimit)
+    }
+
+    /// Whether a replacement object stands in for `id` in this read session.
+    pub(crate) fn is_replaced(&mut self, id: ObjectId) -> Result<bool, Error> {
+        Ok(self.packed.replacement_oid(id.oid())? != id.oid())
+    }
+
     pub(crate) fn read(&mut self, id: ObjectId) -> Result<(ObjectKind, Vec<u8>), Error> {
         if id.is_empty_tree() {
             return Ok((ObjectKind::Tree, Vec::new()));
         }
         let id = ObjectId::from(self.packed.replacement_oid(id.oid())?);
-        if let Some(loose) = crate::write::read_inspection_loose(&self.objects, &id)? {
+        let skipped = self.fanout_absent(&id);
+        if !skipped && let Some(loose) = crate::write::read_inspection_loose(&self.objects, &id)? {
             return Ok(loose);
         }
         crate::write::failpoint("inspect.before-pack-read")?;
-        let object = self.packed.read_packed(id.oid())?;
-        Ok((object.kind.into(), object.data))
+        match self.packed.read_packed(id.oid()) {
+            Ok(object) => Ok((object.kind.into(), object.data)),
+            // The listing may predate a concurrent loose write: look again
+            // before reporting the packed failure.
+            Err(error) if skipped => {
+                crate::write::read_inspection_loose(&self.objects, &id)?.ok_or_else(|| error.into())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -767,12 +866,23 @@ impl InspectionObjects {
 pub(crate) fn validate_index_paths<'a>(
     entries: impl Iterator<Item = &'a StoredEntry>,
 ) -> Result<(), Error> {
-    let mut paths = BTreeMap::<&[u8], u8>::new();
+    let mut rows = Vec::with_capacity(entries.size_hint().0);
     for entry in entries {
         let kernel_entry = entry.kernel_entry();
-        let path = index_entry_path(&kernel_entry)?;
+        rows.push((index_entry_path(&kernel_entry)?, entry.stage));
+    }
+    if rows.windows(2).all(|pair| pair[0] < pair[1]) {
+        validate_sorted_index_paths(&rows)
+    } else {
+        validate_unsorted_index_paths(&rows)
+    }
+}
+
+fn validate_unsorted_index_paths(rows: &[(&[u8], u8)]) -> Result<(), Error> {
+    let mut paths = HashMap::<&[u8], u8>::with_capacity(rows.len());
+    for &(path, stage) in rows {
         let stages = paths.entry(path).or_default();
-        let stage = 1 << entry.stage;
+        let stage = 1 << stage;
         if *stages & stage != 0 || (*stages != 0 && (*stages | stage) & 1 != 0) {
             return Err(KernelError::InvalidIndexOrder.into());
         }
@@ -789,6 +899,47 @@ pub(crate) fn validate_index_paths<'a>(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// `validate_index_paths` for rows strictly ascending by (path, stage), in
+/// linear time. Rows sharing a path are adjacent, and every byte prefix of a
+/// path forms a contiguous run before it, so a stack of the prefix chain holds
+/// every parent directory present in the index.
+fn validate_sorted_index_paths(rows: &[(&[u8], u8)]) -> Result<(), Error> {
+    let mut groups: Vec<(&[u8], u8)> = Vec::with_capacity(rows.len());
+    for &(path, stage) in rows {
+        let stage = 1 << stage;
+        match groups.last_mut() {
+            Some((last, stages)) if *last == path => {
+                // Ascending stages cannot repeat; stage zero must stand alone.
+                if (*stages | stage) & 1 != 0 {
+                    return Err(KernelError::InvalidIndexOrder.into());
+                }
+                *stages |= stage;
+            }
+            _ => groups.push((path, stage)),
+        }
+    }
+    let mut chain: Vec<(&[u8], u8)> = Vec::new();
+    for &(path, stages) in &groups {
+        while chain
+            .last()
+            .is_some_and(|(prefix, _)| !path.starts_with(prefix))
+        {
+            chain.pop();
+        }
+        for &(parent, parent_stages) in &chain {
+            if path.get(parent.len()) == Some(&b'/')
+                && (stages & parent_stages != 0 || (stages | parent_stages) & 1 != 0)
+            {
+                return Err(store_corrupt(
+                    "Index contains a file/directory conflict in one stage",
+                ));
+            }
+        }
+        chain.push((path, stages));
     }
     Ok(())
 }
@@ -867,6 +1018,11 @@ pub(crate) fn expand_sparse_index(
     expanded.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
     validate_index_paths(expanded.iter())?;
     index.entries = expanded;
+    // Entry positions and directory caches describe the stored sparse rows.
+    index.extensions = IndexExtensions::default();
+    if let Some(token) = index.fsmonitor.as_mut() {
+        token.forget_entry_flags();
+    }
     Ok(index)
 }
 
@@ -1254,5 +1410,61 @@ mod native_index_tests {
             assert!(decode_index(&malformed, hash, SystemTime::UNIX_EPOCH).is_err());
         }
         Ok(())
+    }
+}
+
+fn hex_value(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod index_path_tests {
+    use super::*;
+
+    fn verdict(result: Result<(), Error>) -> String {
+        match result {
+            Ok(()) => "ok".into(),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+
+    /// The linear sorted check agrees with the general one on every
+    /// (path, stage) set drawn from a tiny alphabet that forms prefix,
+    /// sibling and file/directory overlaps.
+    #[test]
+    fn sorted_fast_path_matches_general_validation() {
+        let names: Vec<&[u8]> = vec![
+            b"a", b"a-b", b"a/b", b"a/b/c", b"a/c", b"a.d", b"ab", b"b", b"b/a",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut disagreements = Vec::new();
+        for _ in 0..20_000 {
+            let mut rows: Vec<(&[u8], u8)> = Vec::new();
+            for &name in &names {
+                let stages = next() % 16;
+                for stage in 0..4 {
+                    if stages & (1 << stage) != 0 && next() % 3 == 0 {
+                        rows.push((name, stage));
+                    }
+                }
+            }
+            rows.sort_unstable();
+            let fast = verdict(validate_sorted_index_paths(&rows));
+            let general = verdict(validate_unsorted_index_paths(&rows));
+            if fast != general {
+                disagreements.push((rows.clone(), fast, general));
+            }
+        }
+        assert!(disagreements.is_empty(), "{:?}", &disagreements[..1]);
     }
 }

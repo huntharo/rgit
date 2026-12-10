@@ -67,6 +67,23 @@ pub fn with_hook<T>(
 pub(crate) struct Token {
     version: u8,
     value: Vec<u8>,
+    /// EWAH bitmap: bit n set means index entry n is not monitor-valid.
+    dirty_entries: Option<Vec<u8>>,
+}
+
+impl Token {
+    /// Entry flags no longer correspond to the stored rows.
+    pub(crate) fn forget_entry_flags(&mut self) {
+        self.dirty_entries = None;
+    }
+
+    /// Entries the index records as not monitor-valid, or `None` when the
+    /// bitmap is absent or malformed (every entry must then be checked).
+    pub(crate) fn dirty_entries(&self, count: usize) -> Option<crate::store::bitmap::ewah::Bits> {
+        let mut bytes = self.dirty_entries.as_deref()?;
+        let bits = crate::store::bitmap::index_bits(&mut bytes, count).ok()?;
+        bytes.is_empty().then_some(bits)
+    }
 }
 
 pub(crate) fn index_token(mut extensions: &[u8]) -> Option<Token> {
@@ -110,17 +127,25 @@ pub(crate) fn index_token(mut extensions: &[u8]) -> Option<Token> {
         if u32::from_be_bytes(len.try_into().ok()?) as usize != bitmap.len() {
             return None;
         }
-        token = Some(Token { version, value });
+        token = Some(Token {
+            version,
+            value,
+            dirty_entries: Some(bitmap.to_vec()),
+        });
     }
     token
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Dirty {
     paths: BTreeSet<Vec<u8>>,
 }
 
 impl Dirty {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &[u8]> {
+        self.paths.iter().map(Vec::as_slice)
+    }
+
     pub(crate) fn contains(&self, path: &[u8]) -> bool {
         if self.paths.contains(path) {
             return true;
@@ -163,9 +188,13 @@ fn response(bytes: &[u8], version: u8) -> Option<Dirty> {
 }
 
 pub(crate) fn refresh(repo: &Repository, git: &Anchor, token: Option<&Token>) -> Dirty {
-    INVOCATION
-        .with_borrow(|invocation| query(repo, git, token, invocation.as_ref()))
-        .unwrap_or_default()
+    precise(repo, git, token).unwrap_or_default()
+}
+
+/// The monitor's changed paths since `token`, or `None` when no monitor is
+/// configured, it is unavailable or untrusted, or it requests a full scan.
+pub(crate) fn precise(repo: &Repository, git: &Anchor, token: Option<&Token>) -> Option<Dirty> {
+    INVOCATION.with_borrow(|invocation| query(repo, git, token, invocation.as_ref()))
 }
 
 fn query(
@@ -276,7 +305,16 @@ fn daemon(git_dir: &Path, git: &Anchor, token: &[u8]) -> io::Result<Vec<u8>> {
                 .checked_duration_since(Instant::now())
                 .filter(|duration| !duration.is_zero())
                 .ok_or(io::ErrorKind::TimedOut)?;
-            self.0.set_read_timeout(Some(left))?;
+            match self.0.set_read_timeout(Some(left)) {
+                Ok(()) => {}
+                // macOS rejects socket options once the peer has shut down,
+                // which the daemon does right after writing its reply. A
+                // shut-down peer cannot block a read: it returns buffered
+                // bytes or end of file, so the deadline still holds.
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) => {}
+                Err(error) => return Err(error),
+            }
             self.0.read(buf)
         }
     }

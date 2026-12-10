@@ -1,6 +1,6 @@
 //! Reachability bitmap v1 for pack indexes and standalone multi-pack indexes.
 
-mod ewah;
+pub(crate) mod ewah;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -57,6 +57,15 @@ impl Layout {
         }
         result
     }
+}
+
+/// Decode one index-extension EWAH bitmap (FSMN, UNTR) addressing at most
+/// `max` bits; malformed or oversized bitmaps fail.
+pub(crate) fn index_bits(input: &mut &[u8], max: usize) -> Result<Bits, Error> {
+    let encoded = Ewah::parse(input, max)?;
+    let mut bits = Bits::new(max);
+    encoded.xor_into(max, &mut bits)?;
+    Ok(bits)
 }
 
 fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Result<&'a [u8], Error> {

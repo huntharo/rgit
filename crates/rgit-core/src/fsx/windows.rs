@@ -201,6 +201,15 @@ impl Dir {
         Ok(target.as_encoded_bytes().to_vec())
     }
 
+    /// Directory self-metadata is used only by Unix-only callers.
+    pub(crate) fn meta(&self) -> Result<Meta, Error> {
+        Err(Error::UnsupportedCapability("held directory metadata"))
+    }
+
+    pub(crate) fn read_dir_types(&self, rel: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
+        self.read_dir(rel)
+    }
+
     pub(crate) fn read_dir(&self, rel: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
         let sub;
         let dir = if rel.is_empty() {
