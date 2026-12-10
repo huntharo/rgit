@@ -3,12 +3,11 @@
 use std::fmt::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rgit_core::log_show::Person;
+use crate::{Error, log_show::Person};
 
-use crate::Result;
-
-#[derive(Clone, Copy)]
-pub(crate) enum Date<'a> {
+/// A date presentation shared by `log --date`, pretty formats and ref formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Date<'a> {
     Default,
     Iso,
     Strict,
@@ -21,7 +20,7 @@ pub(crate) enum Date<'a> {
 }
 
 impl<'a> Date<'a> {
-    pub(crate) fn parse(value: Option<&'a str>) -> Result<Self> {
+    pub fn parse(value: Option<&'a str>) -> Result<Self, Error> {
         Ok(match value.unwrap_or("default") {
             "default" => Self::Default,
             "iso" | "iso8601" => Self::Iso,
@@ -32,11 +31,15 @@ impl<'a> Date<'a> {
             "rfc" | "rfc2822" => Self::Rfc,
             "relative" => Self::Relative,
             value if value.starts_with("format:") => Self::Custom(&value[7..]),
-            value => return Err(format!("unsupported date format '{value}'").into()),
+            value => {
+                return Err(Error::Other(
+                    format!("unsupported date format '{value}'").into(),
+                ));
+            }
         })
     }
 
-    pub(crate) fn render(self, person: &Person<'_>) -> String {
+    pub fn render(self, person: &Person<'_>) -> String {
         let zone = person.zone;
         let offset = zone[1..].parse::<i64>().unwrap_or_default();
         let offset =

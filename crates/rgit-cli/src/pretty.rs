@@ -9,6 +9,7 @@ use std::{
 use clap::Args;
 use rgit_core::{
     ObjectId, ObjectKind, Repository,
+    date_format::Date,
     log_show::{
         Abbreviations, Commit, CommitDiff, Decorate, FileStat, HistoryEntry, Person, ShowObject,
         split_message,
@@ -21,7 +22,6 @@ use rgit_core::{
 use crate::{
     Result,
     log_graph::Graph,
-    pretty_date::Date,
     signing_cli,
     terminal::{self, Color, ColorArgs},
     write_entry_path, write_quoted_path,

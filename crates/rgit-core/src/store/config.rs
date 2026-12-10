@@ -104,6 +104,17 @@ impl Config {
         })
     }
 
+    /// A read-only view over already parsed entries, such as a merged
+    /// configuration stack. It has no source bytes to edit.
+    pub(crate) fn from_entries(entries: Vec<Entry>) -> Self {
+        Self {
+            raw: Vec::new(),
+            entries,
+            variables: Vec::new(),
+            headers: Vec::new(),
+        }
+    }
+
     /// The original bytes, including comments, quoting and whitespace.
     pub fn raw(&self) -> &[u8] {
         &self.raw

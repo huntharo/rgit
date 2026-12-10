@@ -287,6 +287,40 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         })
     }
 
+    /// Bytes `oid` occupies in storage: the loose file length, or the length
+    /// of its packed record including the record header. Loose copies take
+    /// precedence, as they do for reads. Returns `None` for an absent object.
+    pub(crate) fn disk_size(&mut self, oid: Oid) -> Result<Option<u64>, Error> {
+        let db = self.db.borrow();
+        if oid.kind() != db.kind {
+            return Err(Error::Malformed("object ID for this repository"));
+        }
+        if let Some(meta) = db.objects.lstat(&loose_path(oid)?)?
+            && matches!(meta.kind, Kind::File { .. })
+        {
+            return Ok(Some(meta.len));
+        }
+        self.with_catalog(|_, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(None);
+            };
+            let Some((slot, entry)) = catalog.lookup(oid)? else {
+                return Ok(None);
+            };
+            let end = match catalog.index(slot)? {
+                Some(index) => index.at(entry.offset)?.end(),
+                None => None,
+            };
+            let end = match end {
+                Some(end) => end,
+                None => catalog.open_pack(slot)?.data_end(),
+            };
+            end.checked_sub(entry.offset)
+                .map(Some)
+                .ok_or_else(|| Error::Malformed("pack record bounds").into())
+        })
+    }
+
     fn read_packed_local(&mut self, oid: Oid) -> Result<Object, Error> {
         self.with_catalog(|db, catalog| {
             let catalog = catalog.ok_or(Error::MissingObject(oid))?;

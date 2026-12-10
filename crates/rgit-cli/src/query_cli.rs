@@ -7,7 +7,9 @@ use clap::{Args, Subcommand};
 use rgit_core::check_meta::decode_path_line;
 use rgit_core::describe::DescribeOptions;
 use rgit_core::history_filter::FilterOptions;
-use rgit_core::rev_list::{PatchEquivalence, RevListOptions, Side};
+use rgit_core::rev_list::{
+    MissingAction, ObjectFilter, Order, PatchEquivalence, RevListOptions, Side,
+};
 use rgit_core::store::attributes::Attribute;
 use rgit_core::write::RefLog;
 use rgit_core::{BStr, GraphLimits, Repository};
@@ -104,6 +106,47 @@ pub struct RevList {
     #[arg(long)]
     no_use_bitmap_index: bool,
     revisions: Vec<OsString>,
+}
+
+// Separate flattened groups keep each generated clap builder frame small;
+// the parser stack tests run on 256 KiB threads.
+#[derive(Args)]
+#[group(skip)]
+pub struct RevListOrder {
+    #[arg(long, conflicts_with = "right_only")]
+    left_only: bool,
+    #[arg(long)]
+    right_only: bool,
+    /// Same as --right-only --cherry-mark --no-merges.
+    #[arg(long, conflicts_with_all = ["cherry_pick", "left_only"])]
+    cherry: bool,
+    #[arg(long)]
+    boundary: bool,
+    #[arg(long)]
+    ancestry_path: bool,
+    #[arg(long, overrides_with_all = ["date_order", "author_date_order"])]
+    topo_order: bool,
+    #[arg(long, overrides_with_all = ["topo_order", "author_date_order"])]
+    date_order: bool,
+    #[arg(long, overrides_with_all = ["topo_order", "date_order"])]
+    author_date_order: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub struct RevListObjects {
+    /// List objects and mark excluded parents of selected commits with `-`.
+    #[arg(long)]
+    objects_edge: bool,
+    /// Omit objects: blob:none, blob:limit=<n>[kmg] or tree:<depth>.
+    #[arg(long, value_name = "SPEC")]
+    filter: Option<String>,
+    /// Print the storage size of the selected objects.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "FORMAT")]
+    disk_usage: Option<String>,
+    /// What to do with absent objects: error, allow-any or print.
+    #[arg(long, value_name = "ACTION")]
+    missing: Option<String>,
 }
 
 #[derive(Args)]
@@ -235,15 +278,43 @@ fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {
 pub(crate) fn rev_list(
     repo: &Repository,
     out: &mut impl Write,
-    args: &RevList,
+    args: &crate::history_cli::RevList,
     filters: Option<&FilterOptions>,
 ) -> Result<u8> {
     if args.revisions.is_empty() && !(args.all || args.branches || args.tags || args.remotes) {
         return Err("rev-list needs at least one revision or ref selector".into());
     }
-    if args.count && (args.left_right || args.cherry_mark) && args.objects {
+    let (order, walk) = (&args.order, &args.object_walk);
+    let objects = args.objects || walk.objects_edge;
+    let cherry_mark = args.cherry_mark || order.cherry;
+    if args.count && (args.left_right || cherry_mark) && objects {
         return Err("marked counting and --objects cannot be used together".into());
     }
+    let filter = match walk.filter.as_deref() {
+        None => None,
+        Some(spec) => {
+            if !objects {
+                return Err("object filtering requires --objects".into());
+            }
+            Some(ObjectFilter::parse(spec).ok_or_else(|| format!("invalid filter-spec '{spec}'"))?)
+        }
+    };
+    let missing = match walk.missing.as_deref() {
+        None | Some("error") => MissingAction::Error,
+        Some("allow-any") => MissingAction::AllowAny,
+        Some("print") => MissingAction::Print,
+        Some(other) => return Err(format!("invalid argument to --missing: '{other}'").into()),
+    };
+    let human = match walk.disk_usage.as_deref() {
+        None | Some("") => false,
+        Some("human") => true,
+        Some(other) => {
+            return Err(format!(
+                "invalid value for '--disk-usage=<format>': '{other}', the only allowed format is 'human'"
+            )
+            .into());
+        }
+    };
     let options = RevListOptions {
         all: args.all,
         branches: args.branches,
@@ -251,23 +322,40 @@ pub(crate) fn rev_list(
         remotes: args.remotes,
         first_parent: args.first_parent,
         merges: args.merges,
-        no_merges: args.no_merges,
+        no_merges: args.no_merges || order.cherry,
         max_count: args.max_count,
         skip: args.skip,
         reverse: args.reverse,
-        objects: args.objects,
-        cherry: if args.cherry_mark {
+        objects,
+        cherry: if cherry_mark {
             PatchEquivalence::Mark
         } else if args.cherry_pick {
             PatchEquivalence::Omit
         } else {
             PatchEquivalence::Ignore
         },
+        order: if order.topo_order {
+            Order::Topo
+        } else if order.date_order {
+            Order::Date
+        } else if order.author_date_order {
+            Order::AuthorDate
+        } else {
+            Order::Default
+        },
+        left_only: order.left_only,
+        right_only: order.right_only || order.cherry,
+        ancestry_path: order.ancestry_path,
+        boundary: order.boundary,
+        objects_edge: walk.objects_edge,
+        filter,
+        missing,
     };
     let revisions = operands(&args.revisions)?;
     let limits = GraphLimits::default();
     if args.count
-        && (args.objects || args.use_bitmap_index)
+        && walk.disk_usage.is_none()
+        && (objects || args.use_bitmap_index)
         && !args.no_use_bitmap_index
         && !args.left_right
         && filters.is_none()
@@ -281,6 +369,21 @@ pub(crate) fn rev_list(
     } else {
         repo.rev_list(&revisions, &options, limits)?
     };
+    if walk.disk_usage.is_some() {
+        let total = repo.disk_usage(
+            result
+                .commits
+                .iter()
+                .map(|entry| entry.id)
+                .chain(result.objects.iter().map(|entry| entry.id)),
+        )?;
+        if human {
+            writeln!(out, "{}", humanize_bytes(total))?;
+        } else {
+            writeln!(out, "{total}")?;
+        }
+        return Ok(0);
+    }
     if args.count {
         let equivalent = result
             .commits
@@ -298,21 +401,27 @@ pub(crate) fn rev_list(
         } else {
             write!(out, "{total}")?;
         }
-        if args.cherry_mark {
+        if cherry_mark {
             write!(out, "\t{equivalent}")?;
         }
         writeln!(out)?;
         return Ok(0);
+    }
+    for edge in &result.edges {
+        writeln!(out, "-{edge}")?;
     }
     for entry in result.commits {
         if entry.equivalent {
             out.write_all(b"=")?;
         } else if args.left_right {
             out.write_all(if entry.side == Side::Left { b"<" } else { b">" })?;
-        } else if args.cherry_mark {
+        } else if cherry_mark {
             out.write_all(b"+")?;
         }
         writeln!(out, "{}", entry.id)?;
+    }
+    for id in &result.boundary {
+        writeln!(out, "-{id}")?;
     }
     for entry in result.objects {
         write!(out, "{} ", entry.id)?;
@@ -324,7 +433,30 @@ pub(crate) fn rev_list(
         out.write_all(name)?;
         writeln!(out)?;
     }
+    for id in &result.missing {
+        writeln!(out, "?{id}")?;
+    }
     Ok(0)
+}
+
+/// Present a byte count with binary units, as `--disk-usage=human` does.
+fn humanize_bytes(bytes: u64) -> String {
+    // Each unit rounds half of its last displayed hundredth up.
+    const UNITS: [(u32, u64, &str); 3] =
+        [(30, 5_368_709, "GiB"), (20, 5_243, "MiB"), (10, 5, "KiB")];
+    for (shift, rounding, unit) in UNITS {
+        if bytes > 1 << shift {
+            let rounded = bytes + rounding;
+            let whole = rounded >> shift;
+            let fraction = ((rounded & ((1 << shift) - 1)) * 100) >> shift;
+            return format!("{whole}.{fraction:02} {unit}");
+        }
+    }
+    if bytes == 1 {
+        "1 byte".to_owned()
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 #[derive(Clone, Copy)]
