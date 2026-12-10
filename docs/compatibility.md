@@ -190,7 +190,7 @@ signature contract.
 
 | Invocation | Contract |
 | --- | --- |
-| `blame [-L <first>,<last>] [--porcelain\|--line-porcelain] [-s] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
+| `blame [-L <first>,<last>] [-p\|--porcelain\|--line-porcelain\|--incremental] [-s] [-w] [-M[<num>]] [-C[<num>]]... [--ignore-rev <rev>]... [--ignore-revs-file <file>]... [--contents <file>] [-b] [--root] [-e] [-f] [-n] [-l] [-t] [-c] [--abbrev=<n>] [--date=<format>] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. `--contents` replaces the final contents with a file or standard input. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
 | `bisect start [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Dirty worktrees and indexes, concurrent locks, path-limited sessions and no-checkout sessions are refused. |
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
 | `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
@@ -200,7 +200,30 @@ signature contract.
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
-merge parents. Attribution may differ in ambiguous duplicate-line alignments.
+merge parents. Among equal-cost alignments it keeps later parent lines and
+slides each changed group down past repeated lines, as Git's compacted diff
+does. Attribution may still differ in other ambiguous duplicate-line
+alignments.
+`-w` compares lines with all whitespace removed. `-M` moves the unexplained
+lines of a commit onto identical blocks anywhere in the parent's version
+when a block has at least the given number of alphanumeric bytes (default
+20). `-C` also searches the parent versions of files changed by the commit
+(default 40). Given twice, it searches every parent file when the commit
+creates the blamed file. Given three times, it always searches every parent
+file. Copy detection does not apply to the uncommitted revision.
+Ignored revisions come from `blame.ignoreRevsFile`, `--ignore-revs-file` and
+`--ignore-rev`. Files list full object names with `#` comments. An empty
+file name forgets the files named before it. Lines that an ignored commit
+changed move to the most similar line of the same first-parent hunk, by
+shared byte pairs, falling back to the proportional position. Inserted lines
+move to an adjacent parent line only when they share byte pairs with it, and
+otherwise stay with the ignored commit. This heuristic can choose a
+different parent line than C Git. `blame.markIgnoredLines` and
+`blame.markUnblamableLines` add `?` and `*` markers and the porcelain
+`ignored` and `unblamable` lines. `blame.blankBoundary`, `blame.showRoot`,
+`blame.showEmail` and `blame.date` set the matching defaults. Incremental
+output lists entries in final-line order. Uncommitted lines use the current
+time with a `+0000` offset.
 Blame and shortlog apply mailmap by default and accept `--mailmap` and
 `--no-mailmap`. Archive selects attributes from the exported tree.
 ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
@@ -1047,10 +1070,17 @@ default, and ordinary picks that become empty are dropped.
 uses C Git's per-worktree `MERGE_RR` and shared `rr-cache` with the
 repository's object hash. Merge, rebase, cherry-pick and revert record and
 reuse resolutions when `rerere.enabled` is true or the cache already
-exists. Reuse updates regular worktree files and leaves conflict stages for
-the user to stage. `forget` matches literal paths or directories with
+exists. Reuse updates regular worktree files and, unless auto-update is on,
+leaves conflict stages for the user to stage. `forget` matches literal paths or directories with
 unmerged index entries. Cache expiry uses `gc.rerereResolved` and
-`gc.rerereUnresolved`.
+`gc.rerereUnresolved`. `rerere.autoUpdate`, or `--rerere-autoupdate` on
+`rerere`, `merge`, `rebase`, `cherry-pick` and `revert`, stages reused
+resolutions; `--no-rerere-autoupdate` overrides the configuration.
+Staging uses `add`, so it is refused before any replay while C Git owns
+the stopped integration.
+Concluding a stopped integration with `commit` or `--continue` records the
+resolutions. Rerere reports recorded, reused, staged and forgotten paths on
+standard error with C Git's wording.
 
 ## Repository maintenance (experimental)
 

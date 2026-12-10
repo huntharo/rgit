@@ -2428,6 +2428,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::cat_file_batch_modes_match_git"
     },
+    "REQ-DAG-490": {
+      "statement": "Blame whitespace-insensitive attribution, boundary, root, email, name, number, long, raw-time, abbreviation, date, compatibility, porcelain and incremental output match C Git across both object hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::blame_formatting_and_whitespace_match_c_git"
+    },
+    "REQ-DAG-491": {
+      "statement": "Blame ignored revisions from options, files and blame.ignoreRevsFile attribute rewritten lines to parent commits, mark ignored and unblamable lines, honor empty-name resets and refuse abbreviated or non-commit names like C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::blame_ignored_revisions_match_c_git"
+    },
+    "REQ-DAG-492": {
+      "statement": "Blame move and copy detection with default and explicit scores, including copies from files changed in the same commit or present when a file is created, matches C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::blame_moves_and_copies_match_c_git"
+    },
+    "REQ-DAG-493": {
+      "statement": "Blame with replacement contents from a file or standard input, with or without a starting revision, matches C Git attribution and synthetic metadata.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::blame_contents_matches_c_git"
+    },
+    "REQ-MERGE-490": {
+      "statement": "Rerere preimage, resolution, reuse, staging and forget notices and rerere.autoUpdate with command-line overrides interoperate with C Git in both directions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::rerere_notices_and_autoupdate_match_c_git"
+    },
+    "REQ-MERGE-491": {
+      "statement": "Rerere auto-staging applies during rebase and cherry-pick, and committing a stopped merge records its resolution for C Git to reuse.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::rerere_autoupdate_stages_in_rebase_cherry_pick_and_revert"
+    },
+    "REQ-WRITE-490": {
+      "statement": "Interrupted rerere auto-staging leaves the index and tracking record unchanged and succeeds when retried.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::rerere_autoupdate_recovers_after_interruption"
+    },
+    "REQ-APFS-490": {
+      "statement": "Rerere records and auto-stages a resolution written through a live or finally unmapped APFS mapping without relying on file timestamps.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::native_apfs_rerere_autoupdate_stages_live_and_final_unmapped_resolution"
+    },
     "REQ-IDX-971": {
       "statement": "With rgit.trustStatCache, status trusts matching non-racy stat data as C Git does, honoring core.trustctime and core.checkStat; by default it reads tracked content.",
       "tier": "os_oracle",

@@ -1,0 +1,583 @@
+//! `rgit blame` arguments, configuration and the human, compatibility,
+//! porcelain and incremental presentations.
+
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    io::{Read, Write},
+    ops::RangeInclusive,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use clap::Args;
+use rgit_core::{
+    Repository,
+    blame::{Blame, BlameOptions, Contents, DEFAULT_COPY_SCORE, DEFAULT_MOVE_SCORE, Line, Origin},
+    date_format::Date,
+    log_show::{Commit, Person},
+    mailmap::Mailmap,
+    store::config_stack::{self, Setting},
+};
+
+use crate::{
+    Result, investigation::paths, native_path, os_bytes, pretty::subject, write_entry_path,
+};
+
+#[derive(Args)]
+pub struct BlameArgs {
+    #[arg(short = 'L', value_parser = line_range)]
+    range: Option<RangeInclusive<usize>>,
+    #[arg(short = 'p', long, conflicts_with_all = ["line_porcelain", "incremental"])]
+    porcelain: bool,
+    #[arg(long, conflicts_with = "incremental")]
+    line_porcelain: bool,
+    #[arg(long)]
+    incremental: bool,
+    #[arg(short = 's')]
+    suppress_author: bool,
+    #[arg(long, overrides_with = "no_mailmap")]
+    mailmap: bool,
+    #[arg(long, overrides_with = "mailmap")]
+    no_mailmap: bool,
+    #[arg(long = "ignore-rev", value_name = "REV")]
+    ignore_revs: Vec<OsString>,
+    #[arg(long = "ignore-revs-file", value_name = "FILE")]
+    ignore_revs_files: Vec<OsString>,
+    #[arg(short = 'w')]
+    ignore_whitespace: bool,
+    /// `-M[<num>]`, rewritten by argument normalization.
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    moves: Option<String>,
+    /// `-C[<num>]`, rewritten by argument normalization; may repeat.
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    copies: Vec<String>,
+    #[arg(long, value_name = "FILE")]
+    contents: Option<OsString>,
+    #[arg(short = 'b')]
+    blank_boundary: bool,
+    #[arg(long, overrides_with = "no_root")]
+    root: bool,
+    #[arg(long, overrides_with = "root")]
+    no_root: bool,
+    #[arg(short = 'e', long = "show-email", overrides_with = "no_show_email")]
+    show_email: bool,
+    #[arg(long, overrides_with = "show_email")]
+    no_show_email: bool,
+    #[arg(short = 'f', long = "show-name")]
+    show_name: bool,
+    #[arg(short = 'n', long = "show-number")]
+    show_number: bool,
+    #[arg(short = 'l')]
+    long_rev: bool,
+    #[arg(short = 't')]
+    raw_time: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    abbrev: Option<String>,
+    #[arg(long)]
+    date: Option<String>,
+    #[arg(short = 'c')]
+    compat: bool,
+    #[arg(num_args = 0..=2)]
+    operands: Vec<OsString>,
+    #[arg(last = true)]
+    path: Option<OsString>,
+}
+
+fn line_range(spec: &str) -> std::result::Result<RangeInclusive<usize>, &'static str> {
+    let (first, last) = spec
+        .split_once(',')
+        .ok_or("use a numeric start,end range")?;
+    let first = first.parse().map_err(|_| "invalid start line")?;
+    let last = last.parse().map_err(|_| "invalid end line")?;
+    if first == 0 || first > last {
+        return Err("line ranges start at 1 and end at or after the start");
+    }
+    Ok(first..=last)
+}
+
+fn score(value: &str, default: usize) -> Result<usize> {
+    if value.is_empty() {
+        Ok(default)
+    } else {
+        Ok(value.parse().map_err(|_| "invalid blame score")?)
+    }
+}
+
+/// Last value of a single-valued key in Git's configuration order.
+fn setting<'a>(settings: &'a [Setting], key: &str) -> Option<&'a Setting> {
+    settings
+        .iter()
+        .rev()
+        .find(|setting| config_stack::matches_key(&setting.entry, key.as_bytes()).unwrap_or(false))
+}
+
+fn flag(settings: &[Setting], key: &str) -> Result<bool> {
+    Ok(match setting(settings, key) {
+        Some(setting) => setting.entry.boolean()?,
+        None => false,
+    })
+}
+
+struct Display<'a> {
+    show_root: bool,
+    blank_boundary: bool,
+    show_email: bool,
+    mark_ignored: bool,
+    mark_unblamable: bool,
+    date: Date<'a>,
+    raw_time: bool,
+}
+
+pub fn blame(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    args: &BlameArgs,
+) -> Result<u8> {
+    let (revision, path) = match (&args.operands[..], &args.path) {
+        ([], Some(path)) | ([path], None) => (None, path),
+        ([revision], Some(path)) | ([revision, path], None) => (Some(os_bytes(revision)?), path),
+        _ => return Err("blame requires a path and at most one revision".into()),
+    };
+    let repo = Repository::discover_history(directory)?;
+    let normalized = paths(&repo, directory, std::slice::from_ref(path))?;
+    let settings = repo.config_stack(directory, None, true, overrides)?;
+
+    let mut options = BlameOptions {
+        range: args.range.clone(),
+        ignore_whitespace: args.ignore_whitespace,
+        ..BlameOptions::default()
+    };
+    // Configured lists come first. An empty name, from either source,
+    // forgets every file named before it.
+    let top = repo.work_dir().unwrap_or(directory).to_path_buf();
+    let mut files = Vec::new();
+    for setting in settings.iter().filter(|setting| {
+        config_stack::matches_key(&setting.entry, b"blame.ignorerevsfile").unwrap_or(false)
+    }) {
+        match setting.entry.value.as_deref() {
+            None | Some(b"") => files.clear(),
+            Some(name) => files.push(top.join(native_path(name)?)),
+        }
+    }
+    for name in &args.ignore_revs_files {
+        if name.is_empty() {
+            files.clear();
+        } else {
+            files.push(directory.join(name));
+        }
+    }
+    for file in files {
+        let data = std::fs::read(&file).map_err(|error| {
+            format!(
+                "could not open object name list: {}: {error}",
+                file.display()
+            )
+        })?;
+        options
+            .ignore_revs
+            .extend(repo.blame_ignore_revs_file(&data)?);
+    }
+    for revision in &args.ignore_revs {
+        options
+            .ignore_revs
+            .insert(repo.blame_ignore_rev(os_bytes(revision)?)?);
+    }
+    if let Some(moves) = &args.moves {
+        options.moves = Some(score(moves, DEFAULT_MOVE_SCORE)?);
+    }
+    if !args.copies.is_empty() {
+        let level = args.copies.len().min(3) as u8;
+        let value = args
+            .copies
+            .iter()
+            .rev()
+            .find(|value| !value.is_empty())
+            .map_or(Ok(DEFAULT_COPY_SCORE), |value| {
+                score(value, DEFAULT_COPY_SCORE)
+            })?;
+        options.copies = Some((level, value));
+    }
+    if let Some(source) = &args.contents {
+        let data = if source == "-" {
+            let mut data = Vec::new();
+            std::io::stdin().lock().read_to_end(&mut data)?;
+            data
+        } else {
+            std::fs::read(directory.join(source))?
+        };
+        let label = if source == "-" {
+            b"standard input".to_vec()
+        } else {
+            os_bytes(source)?.to_vec()
+        };
+        options.contents = Some(Contents { data, label });
+    }
+
+    let blame = repo.blame_with_options(revision, &normalized[0], &options)?;
+    let mailmap = Mailmap::from_config(&repo, directory, overrides, Some(!args.no_mailmap), None)?;
+    let date_name = match &args.date {
+        Some(date) => Some(date.clone()),
+        None => setting(&settings, "blame.date")
+            .and_then(|setting| setting.entry.value.as_deref())
+            .map(|value| String::from_utf8_lossy(value).into_owned()),
+    };
+    let display = Display {
+        show_root: if args.root || args.no_root {
+            args.root
+        } else {
+            flag(&settings, "blame.showroot")?
+        },
+        blank_boundary: args.blank_boundary || flag(&settings, "blame.blankboundary")?,
+        show_email: if args.show_email || args.no_show_email {
+            args.show_email
+        } else {
+            flag(&settings, "blame.showemail")?
+        },
+        mark_ignored: flag(&settings, "blame.markignoredlines")?,
+        mark_unblamable: flag(&settings, "blame.markunblamablelines")?,
+        date: Date::parse(Some(date_name.as_deref().unwrap_or("iso")))?,
+        raw_time: args.raw_time,
+    };
+    let mut output = Vec::new();
+    if args.incremental {
+        porcelain(&mut output, &blame, &mailmap, &display, Layout::Incremental)?;
+    } else if args.porcelain || args.line_porcelain {
+        let layout = if args.line_porcelain {
+            Layout::Lines
+        } else {
+            Layout::Groups
+        };
+        porcelain(&mut output, &blame, &mailmap, &display, layout)?;
+    } else {
+        let abbrev = match (&args.abbrev, args.long_rev) {
+            (_, true) => Some(Some(usize::MAX)),
+            (Some(value), false) if !value.is_empty() => Some(Some(
+                value.parse::<usize>().map_err(|_| "invalid --abbrev")?,
+            )),
+            _ => Some(None),
+        };
+        human(&mut output, &repo, &blame, &mailmap, &display, args, abbrev)?;
+    }
+    out.write_all(&output)?;
+    Ok(0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Groups,
+    Lines,
+    Incremental,
+}
+
+fn boundary(origin: &Origin, display: &Display<'_>) -> bool {
+    origin.boundary && !(display.show_root && origin.commit.is_some())
+}
+
+/// The synthetic identity of uncommitted lines.
+fn uncommitted(origin: &Origin) -> (&'static [u8], &'static [u8]) {
+    if origin.contents.is_some() {
+        (b"External file (--contents)", b"external.file")
+    } else {
+        (b"Not Committed Yet", b"not.committed.yet")
+    }
+}
+
+fn now() -> Result<i64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?)
+}
+
+fn porcelain(
+    out: &mut impl Write,
+    blame: &Blame,
+    mailmap: &Mailmap,
+    display: &Display<'_>,
+    layout: Layout,
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    // The file name last reported for each commit.
+    let mut named: std::collections::HashMap<_, &[u8]> = std::collections::HashMap::new();
+    let mut group_end = 0;
+    let now = now()?;
+    for (i, line) in blame.lines.iter().enumerate() {
+        let origin = &blame.origins[line.origin];
+        let starts = i == group_end;
+        if layout == Layout::Incremental && !starts {
+            continue;
+        }
+        write!(out, "{} {} {}", origin.id, line.original, line.final_number)?;
+        if starts {
+            group_end = i + 1;
+            while let Some(next) = blame.lines.get(group_end) {
+                if next.origin != line.origin
+                    || next.original != line.original + group_end - i
+                    || (next.ignored, next.unblamable) != (line.ignored, line.unblamable)
+                {
+                    break;
+                }
+                group_end += 1;
+            }
+            write!(out, " {}", group_end - i)?;
+        }
+        writeln!(out)?;
+        let first = seen.insert(origin.id);
+        let renamed = starts && named.insert(origin.id, &origin.path) != Some(&origin.path);
+        if layout == Layout::Lines || first {
+            if let Some(data) = &origin.commit {
+                let commit = Commit::parse(data, origin.id.kind())?;
+                person(out, "author", &mailmap.map_person(&commit.author))?;
+                person(out, "committer", &mailmap.map_person(&commit.committer))?;
+                out.write_all(b"summary ")?;
+                out.write_all(&subject(commit.message))?;
+                out.write_all(b"\n")?;
+            } else {
+                let (name, email) = uncommitted(origin);
+                for label in ["author", "committer"] {
+                    write!(out, "{label} ")?;
+                    out.write_all(name)?;
+                    write!(out, "\n{label}-mail <")?;
+                    out.write_all(email)?;
+                    write!(out, ">\n{label}-time {now}\n{label}-tz +0000\n")?;
+                }
+                out.write_all(b"summary Version of ")?;
+                out.write_all(&origin.path)?;
+                out.write_all(b" from ")?;
+                out.write_all(origin.contents.as_deref().unwrap_or(&origin.path))?;
+                out.write_all(b"\n")?;
+            }
+            if boundary(origin, display) {
+                out.write_all(b"boundary\n")?;
+            }
+        }
+        if layout == Layout::Incremental || layout == Layout::Lines || first || renamed {
+            if let Some((parent, path)) = &origin.previous {
+                write!(out, "previous {parent} ")?;
+                write_entry_path(out, path, false, false)?;
+            }
+            out.write_all(b"filename ")?;
+            write_entry_path(out, &origin.path, false, false)?;
+        }
+        if layout == Layout::Incremental {
+            continue;
+        }
+        if display.mark_ignored && line.ignored {
+            out.write_all(b"ignored\n")?;
+        }
+        if display.mark_unblamable && line.unblamable {
+            out.write_all(b"unblamable\n")?;
+        }
+        out.write_all(b"\t")?;
+        out.write_all(&line.text)?;
+        if !line.text.ends_with(b"\n") {
+            out.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn person(out: &mut impl Write, label: &str, person: &Person<'_>) -> Result<()> {
+    write!(out, "{label} ")?;
+    out.write_all(person.name)?;
+    write!(out, "\n{label}-mail <")?;
+    out.write_all(person.email)?;
+    write!(
+        out,
+        ">\n{label}-time {}\n{label}-tz {}\n",
+        person.seconds, person.zone
+    )?;
+    Ok(())
+}
+
+fn markers(origin: &Origin, line: &Line, display: &Display<'_>, compat: bool) -> String {
+    let mut prefix = String::new();
+    if !compat && boundary(origin, display) {
+        prefix.push('^');
+    }
+    if display.mark_ignored && line.ignored {
+        prefix.push('?');
+    }
+    if display.mark_unblamable && line.unblamable {
+        prefix.push('*');
+    }
+    prefix
+}
+
+/// Author column text and the formatted date of one origin.
+fn identity(origin: &Origin, mailmap: &Mailmap, display: &Display<'_>) -> Result<(String, String)> {
+    let render = |person: &Person<'_>| {
+        if display.raw_time {
+            Date::Raw.render(person)
+        } else {
+            display.date.render(person)
+        }
+    };
+    let name = |person: &Person<'_>| {
+        if display.show_email {
+            format!("<{}>", String::from_utf8_lossy(person.email))
+        } else {
+            String::from_utf8_lossy(person.name).into_owned()
+        }
+    };
+    let Some(data) = &origin.commit else {
+        let (author, email) = uncommitted(origin);
+        let person = Person {
+            raw: b"",
+            name: author,
+            email,
+            seconds: now()?,
+            zone: "+0000",
+        };
+        return Ok((name(&person), render(&person)));
+    };
+    let commit = Commit::parse(data, origin.id.kind())?;
+    let author = mailmap.map_person(&commit.author);
+    Ok((name(&author), render(&author)))
+}
+
+/// Pad a date like Git's blame columns: fixed widths per style, with custom
+/// formats right-aligned in ten columns.
+fn date_column(date: &str, display: &Display<'_>) -> String {
+    let width = if display.raw_time {
+        0
+    } else {
+        match display.date {
+            Date::Iso | Date::Strict => 25,
+            Date::Default => 30,
+            Date::Rfc => 31,
+            Date::Relative => 22,
+            Date::Short | Date::Unix => 10,
+            Date::Raw => 0,
+            Date::Custom(_) => return format!("{date:>10}"),
+        }
+    };
+    format!("{date:<width$}")
+}
+
+fn human(
+    out: &mut impl Write,
+    repo: &Repository,
+    blame: &Blame,
+    mailmap: &Mailmap,
+    display: &Display<'_>,
+    args: &BlameArgs,
+    abbrev: Option<Option<usize>>,
+) -> Result<()> {
+    let used: Vec<bool> = {
+        let mut used = vec![false; blame.origins.len()];
+        for line in &blame.lines {
+            used[line.origin] = true;
+        }
+        used
+    };
+    let hex_len = blame
+        .origins
+        .first()
+        .map_or(40, |origin| origin.id.to_string().len());
+    let compat = args.compat;
+    // Prefix markers widen the column so the hashes stay aligned.
+    let width = match abbrev {
+        None => None,
+        Some(requested) => {
+            let requested = requested.map(|n| n.clamp(4, hex_len));
+            let mut width = requested.unwrap_or(0);
+            for (origin, _) in blame.origins.iter().zip(&used).filter(|(_, used)| **used) {
+                if !origin.id.is_null() {
+                    width = width.max(repo.abbreviate_to(origin.id, requested)?.len());
+                }
+            }
+            if width == 0 {
+                width = 7;
+            }
+            let any = |test: &dyn Fn(&Line) -> bool| blame.lines.iter().any(test);
+            if !compat
+                && !display.blank_boundary
+                && any(&|line| boundary(&blame.origins[line.origin], display))
+            {
+                width += 1;
+            }
+            // One column serves both markers; a line never carries both.
+            if any(&|line| {
+                display.mark_ignored && line.ignored || display.mark_unblamable && line.unblamable
+            }) {
+                width += 1;
+            }
+            Some(width.min(hex_len))
+        }
+    };
+    let identities: Vec<_> = blame
+        .origins
+        .iter()
+        .map(|origin| identity(origin, mailmap, display))
+        .collect::<Result<_>>()?;
+    let lines = &blame.lines;
+    let author_width = lines
+        .iter()
+        .map(|line| identities[line.origin].0.chars().count())
+        .max()
+        .unwrap_or(0);
+    let final_width = lines
+        .iter()
+        .map(|line| line.final_number.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let original_width = lines
+        .iter()
+        .map(|line| line.original.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let path_width = lines
+        .iter()
+        .map(|line| blame.origins[line.origin].path.len())
+        .max()
+        .unwrap_or(0);
+    let show_path = args.show_name
+        || lines
+            .iter()
+            .map(|line| &blame.origins[line.origin].path)
+            .collect::<HashSet<_>>()
+            .len()
+            > 1;
+    for line in lines {
+        let origin = &blame.origins[line.origin];
+        let (author, date) = &identities[line.origin];
+        let hex = origin.id.to_string();
+        if (display.blank_boundary && boundary(origin, display)) && origin.commit.is_some() {
+            let blank = width.unwrap_or(hex_len);
+            write!(out, "{:blank$}", "")?;
+        } else {
+            let prefix = markers(origin, line, display, compat);
+            let digits = match width {
+                Some(width) => width.saturating_sub(prefix.len()).min(hex_len),
+                None => hex_len,
+            };
+            write!(out, "{prefix}{}", &hex[..digits])?;
+        }
+        if compat {
+            let author = format!("{author:>10}");
+            write!(out, "\t({author}\t{date}\t{})", line.final_number)?;
+        } else {
+            out.write_all(b" ")?;
+            if show_path {
+                out.write_all(&origin.path)?;
+                write!(out, "{:pad$} ", "", pad = path_width - origin.path.len())?;
+            }
+            if args.show_number {
+                write!(out, "{:>original_width$} ", line.original)?;
+            }
+            if !args.suppress_author {
+                let pad = author_width - author.chars().count();
+                write!(out, "({author}{:pad$} {} ", "", date_column(date, display))?;
+            }
+            write!(out, "{:>final_width$}) ", line.final_number)?;
+        }
+        out.write_all(&line.text)?;
+        if !line.text.ends_with(b"\n") {
+            out.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
