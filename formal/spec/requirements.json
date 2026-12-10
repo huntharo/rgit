@@ -2157,6 +2157,78 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::rev_parse_quotes_without_discovery_and_detects_the_immediate_superproject"
+    },
+    "REQ-OBJ-910": {
+      "statement": "Reference format conditionals with equals and notequals select complementary branches, and whitespace-only tests are false.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RefFormat.equals_notequals_complement"
+    },
+    "REQ-OBJ-911": {
+      "statement": "refname:lstrip and the complementary rstrip keep a partition of the name's components.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RefFormat.strip_partition"
+    },
+    "REQ-DAG-910": {
+      "statement": "--left-only and --right-only partition a symmetric range.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.RefFormat.left_right_partition_symmetric_range"
+    },
+    "REQ-OBJ-912": {
+      "statement": "Seeded nested %(if)/%(then)/%(else)/%(end) formats render as an independent evaluation model predicts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/ref_format.rs::conditional_rendering_matches_the_model"
+    },
+    "REQ-OBJ-913": {
+      "statement": "for-each-ref name, object, tracking, push, contents, trailer, person, date, conditional and alignment atoms match C Git across SHA-1/SHA-256 and files/reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::for_each_ref_atoms_match_git"
+    },
+    "REQ-OBJ-914": {
+      "statement": "for-each-ref merged, contains, points-at, ignore-case, sort and count selection matches C Git across hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::for_each_ref_filters_sorting_and_case_match_git"
+    },
+    "REQ-OBJ-915": {
+      "statement": "branch --format and tag --format listings, filters and sorts match C Git, including a detached HEAD row.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::branch_and_tag_formats_match_git"
+    },
+    "REQ-DAG-911": {
+      "statement": "rev-list topo, date and author-date orders, left/right and cherry markings, boundary and ancestry-path output match C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::rev_list_orders_and_markings_match_git"
+    },
+    "REQ-DAG-912": {
+      "statement": "Seeded symmetric ranges with content-identical replays produce the --left-right --cherry-mark marks predicted by a set model and C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::left_right_cherry_mark_matches_a_set_model"
+    },
+    "REQ-OBJ-916": {
+      "statement": "rev-list object walks, objects-edge, blob and tree filters and disk usage match C Git for loose and packed objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::rev_list_object_walks_filters_and_disk_usage_match_git"
+    },
+    "REQ-OBJ-917": {
+      "statement": "rev-list --missing reports or skips absent objects as C Git does, and fails without a policy.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::rev_list_missing_objects_match_git"
+    },
+    "REQ-OBJ-918": {
+      "statement": "cat-file --batch-command, --buffer, -Z, custom batch formats and --batch-all-objects match C Git for loose and packed objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::cat_file_batch_modes_match_git"
     }
   }
 }

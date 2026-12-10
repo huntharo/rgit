@@ -1,0 +1,2081 @@
+//! Reference listing formats shared by `for-each-ref`, `branch --format`
+//! and `tag --format`.
+//!
+//! The engine has three pure stages: [`Format::parse`] builds a tree of
+//! literals, atoms and `%(if)`/`%(align)` groups; [`Repository::ref_rows`]
+//! selects, filters and sorts references; and rendering evaluates each atom
+//! against one reference. Callers own presentation of the returned rows.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use crate::{
+    BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
+    date_format::Date,
+    inspection::{InspectionObjects, object_link},
+    log_show::{Commit, Person, commit_subject, split_message},
+    rev_list::QueryWalk,
+    store::{config::Config, glob::wild},
+    trailers,
+};
+
+fn usage(message: impl Into<String>) -> Error {
+    Error::Other(message.into().into())
+}
+
+/// How a reference-like name is presented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Name {
+    Full,
+    Short,
+    /// Remove leading components; a negative count keeps that many trailing ones.
+    Lstrip(i64),
+    /// Remove trailing components; a negative count keeps that many leading ones.
+    Rstrip(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tracking {
+    Name(Name),
+    RemoteName,
+    RemoteRef,
+    Track { brackets: bool },
+    TrackShort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Abbrev {
+    Full,
+    Short(Option<usize>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Author,
+    Committer,
+    Tagger,
+    /// The committer of a commit or the tagger of a tag.
+    Creator,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PersonPart {
+    Whole,
+    Name,
+    Email { trim: bool, local: bool },
+    Date(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contents {
+    All,
+    Subject,
+    Body,
+    Signature,
+    Size,
+    Lines(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Field {
+    RefName(Name),
+    Symref(Name),
+    Upstream(Tracking),
+    Push(Tracking),
+    Head,
+    ObjectName(Abbrev),
+    ObjectType,
+    ObjectSize {
+        disk: bool,
+    },
+    Tree(Abbrev),
+    Parent(Abbrev),
+    NumParent,
+    Object,
+    Type,
+    Tag,
+    Person(Role, PersonPart),
+    Contents(Contents),
+    Trailers(trailers::Display),
+    Raw {
+        size: bool,
+    },
+    /// Colors are emitted only for terminals; plain listings drop them.
+    Color,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Atom {
+    /// `%(*name)`: evaluate against the fully peeled object of a tag.
+    pub deref: bool,
+    pub field: Field,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Condition {
+    NonEmpty,
+    Equals(Vec<u8>),
+    NotEquals(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Position {
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node {
+    Literal(Vec<u8>),
+    Atom(Atom),
+    If {
+        condition: Condition,
+        test: Vec<Node>,
+        then: Vec<Node>,
+        otherwise: Vec<Node>,
+    },
+    Align {
+        width: usize,
+        position: Position,
+        body: Vec<Node>,
+    },
+}
+
+/// A parsed `--format` string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Format {
+    pub nodes: Vec<Node>,
+}
+
+enum Frame {
+    If {
+        condition: Condition,
+        test: Vec<Node>,
+        then: Option<Vec<Node>>,
+        otherwise: Option<Vec<Node>>,
+    },
+    Align {
+        width: usize,
+        position: Position,
+        body: Vec<Node>,
+    },
+}
+
+impl Frame {
+    fn target(&mut self) -> &mut Vec<Node> {
+        match self {
+            Self::If {
+                test,
+                then,
+                otherwise,
+                ..
+            } => match (then, otherwise) {
+                (_, Some(otherwise)) => otherwise,
+                (Some(then), None) => then,
+                (None, None) => test,
+            },
+            Self::Align { body, .. } => body,
+        }
+    }
+}
+
+/// Expand `%%`, `%n` and `%xNN` inside an atom argument.
+fn expand_argument(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if bytes.get(i + 1) == Some(&b'n') {
+                out.push(b'\n');
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'%') {
+                out.push(b'%');
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'x')
+                && let Some(hex) = value.get(i + 2..i + 4)
+                && let Ok(byte) = u8::from_str_radix(hex, 16)
+            {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn parse_count(value: &str, atom: &str) -> Result<i64, Error> {
+    value
+        .parse::<i64>()
+        .map_err(|_| usage(format!("Integer value expected refname:{atom}")))
+}
+
+fn parse_name(option: Option<&str>, atom: &str) -> Result<Name, Error> {
+    Ok(match option {
+        None => Name::Full,
+        Some("short") => Name::Short,
+        Some(value) => {
+            if let Some(count) = value
+                .strip_prefix("lstrip=")
+                .or_else(|| value.strip_prefix("strip="))
+            {
+                Name::Lstrip(parse_count(count, value)?)
+            } else if let Some(count) = value.strip_prefix("rstrip=") {
+                Name::Rstrip(parse_count(count, value)?)
+            } else {
+                return Err(usage(format!("unrecognized %({atom}) argument: {value}")));
+            }
+        }
+    })
+}
+
+fn parse_tracking(option: Option<&str>, atom: &str) -> Result<Tracking, Error> {
+    Ok(match option {
+        Some("remotename") => Tracking::RemoteName,
+        Some("remoteref") => Tracking::RemoteRef,
+        Some("trackshort") => Tracking::TrackShort,
+        Some("track") => Tracking::Track { brackets: true },
+        Some("track,nobracket" | "nobracket,track") => Tracking::Track { brackets: false },
+        other => Tracking::Name(parse_name(other, atom)?),
+    })
+}
+
+fn parse_abbrev(option: Option<&str>, atom: &str) -> Result<Abbrev, Error> {
+    Ok(match option {
+        None => Abbrev::Full,
+        Some("short") => Abbrev::Short(None),
+        Some(value) => {
+            let Some(length) = value.strip_prefix("short=") else {
+                return Err(usage(format!("unrecognized %({atom}) argument: {value}")));
+            };
+            match length.parse::<usize>() {
+                Ok(length) if length > 0 => Abbrev::Short(Some(length)),
+                _ => {
+                    return Err(usage(format!(
+                        "positive value expected '{length}' in %({atom}:{value})"
+                    )));
+                }
+            }
+        }
+    })
+}
+
+fn parse_bool(value: Option<&str>) -> Result<bool, Error> {
+    match value.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("true" | "yes" | "on" | "1") => Ok(true),
+        Some("false" | "no" | "off" | "0") => Ok(false),
+        Some(other) => Err(usage(format!("invalid boolean value '{other}'"))),
+    }
+}
+
+fn parse_trailers(option: Option<&str>) -> Result<trailers::Display, Error> {
+    let mut display = trailers::Display::default();
+    let Some(option) = option else {
+        return Ok(display);
+    };
+    for part in option.split(',') {
+        let (key, value) = match part.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (part, None),
+        };
+        match key {
+            "only" => display.only = parse_bool(value)?,
+            "unfold" => display.unfold = parse_bool(value)?,
+            "keyonly" => display.key_only = parse_bool(value)?,
+            "valueonly" => display.value_only = parse_bool(value)?,
+            "key" => {
+                let value = value.ok_or_else(|| usage("expected %(trailers:key=<value>)"))?;
+                display.keys.push(value.as_bytes().to_vec());
+            }
+            "separator" => display.separator = value.map(expand_argument),
+            "key_value_separator" => display.key_value_separator = value.map(expand_argument),
+            _ => return Err(usage(format!("unknown %(trailers) argument: {part}"))),
+        }
+    }
+    Ok(display)
+}
+
+fn parse_person(role: Role, rest: &str, option: Option<&str>) -> Result<Field, Error> {
+    let part = match rest {
+        "" => {
+            if option.is_some() {
+                return Err(usage("unrecognized person atom argument"));
+            }
+            PersonPart::Whole
+        }
+        "name" => {
+            if option.is_some() {
+                return Err(usage("unsupported person name option"));
+            }
+            PersonPart::Name
+        }
+        "email" => {
+            let (mut trim, mut local) = (false, false);
+            for value in option.into_iter().flat_map(|value| value.split(',')) {
+                match value {
+                    "trim" => trim = true,
+                    "localpart" => local = true,
+                    _ => return Err(usage(format!("unrecognized email option: {value}"))),
+                }
+            }
+            PersonPart::Email { trim, local }
+        }
+        "date" => {
+            Date::parse(option)?;
+            PersonPart::Date(option.unwrap_or("default").to_owned())
+        }
+        _ => return Err(usage("unknown person atom")),
+    };
+    Ok(Field::Person(role, part))
+}
+
+impl Atom {
+    /// Parse the text between `%(` and `)`.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let (deref, text) = match text.strip_prefix('*') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (name, option) = match text.split_once(':') {
+            Some((name, option)) => (name, Some(option)),
+            None => (text, None),
+        };
+        let no_option = |field: Field| {
+            if option.is_some() {
+                Err(usage(format!("%({name}) does not take arguments")))
+            } else {
+                Ok(field)
+            }
+        };
+        let field = match name {
+            "refname" => Field::RefName(parse_name(option, name)?),
+            "symref" => Field::Symref(parse_name(option, name)?),
+            "upstream" => Field::Upstream(parse_tracking(option, name)?),
+            "push" => Field::Push(parse_tracking(option, name)?),
+            "HEAD" => no_option(Field::Head)?,
+            "objectname" => Field::ObjectName(parse_abbrev(option, name)?),
+            "objecttype" => no_option(Field::ObjectType)?,
+            "objectsize" => match option {
+                None => Field::ObjectSize { disk: false },
+                Some("disk") => Field::ObjectSize { disk: true },
+                Some(value) => {
+                    return Err(usage(format!(
+                        "unrecognized %(objectsize) argument: {value}"
+                    )));
+                }
+            },
+            "tree" => Field::Tree(parse_abbrev(option, name)?),
+            "parent" => Field::Parent(parse_abbrev(option, name)?),
+            "numparent" => no_option(Field::NumParent)?,
+            "object" => no_option(Field::Object)?,
+            "type" => no_option(Field::Type)?,
+            "tag" => no_option(Field::Tag)?,
+            "subject" => no_option(Field::Contents(Contents::Subject))?,
+            "body" => no_option(Field::Contents(Contents::Body))?,
+            "contents" => Field::Contents(match option {
+                None => Contents::All,
+                Some("subject") => Contents::Subject,
+                Some("body") => Contents::Body,
+                Some("signature") => Contents::Signature,
+                Some("size") => Contents::Size,
+                Some(value) => {
+                    let Some(count) = value.strip_prefix("lines=") else {
+                        return Err(usage(format!("unrecognized %(contents) argument: {value}")));
+                    };
+                    Contents::Lines(count.parse::<usize>().map_err(|_| {
+                        usage(format!("positive value expected contents:lines={count}"))
+                    })?)
+                }
+            }),
+            "trailers" => Field::Trailers(parse_trailers(option)?),
+            "raw" => match option {
+                None => Field::Raw { size: false },
+                Some("size") => Field::Raw { size: true },
+                Some(value) => return Err(usage(format!("unrecognized %(raw) argument: {value}"))),
+            },
+            "color" => {
+                if option.is_none() {
+                    return Err(usage("expected format: %(color:<color>)"));
+                }
+                Field::Color
+            }
+            _ => {
+                let person = [
+                    ("author", Role::Author),
+                    ("committer", Role::Committer),
+                    ("tagger", Role::Tagger),
+                    ("creator", Role::Creator),
+                ]
+                .into_iter()
+                .find_map(|(prefix, role)| name.strip_prefix(prefix).map(|rest| (role, rest)));
+                match person {
+                    Some((role, rest)) => {
+                        if role == Role::Creator && !rest.is_empty() && rest != "date" {
+                            return Err(usage(format!("unknown field name: {name}")));
+                        }
+                        parse_person(role, rest, option)
+                            .map_err(|_| usage(format!("unknown field name: {text}")))?
+                    }
+                    None => return Err(usage(format!("unknown field name: {text}"))),
+                }
+            }
+        };
+        Ok(Self { deref, field })
+    }
+
+    fn numeric(&self) -> bool {
+        matches!(
+            self.field,
+            Field::ObjectSize { .. }
+                | Field::NumParent
+                | Field::Contents(Contents::Size)
+                | Field::Raw { size: true }
+                | Field::Person(_, PersonPart::Date(_))
+        )
+    }
+}
+
+fn parse_align(option: Option<&str>) -> Result<(usize, Position), Error> {
+    let mut width = None;
+    let mut position = Position::Left;
+    for part in option.into_iter().flat_map(|value| value.split(',')) {
+        let part = part.trim();
+        let value = part
+            .strip_prefix("width=")
+            .or_else(|| part.strip_prefix("position="))
+            .unwrap_or(part);
+        match value {
+            "left" => position = Position::Left,
+            "middle" => position = Position::Middle,
+            "right" => position = Position::Right,
+            number => {
+                width = Some(
+                    number
+                        .parse::<usize>()
+                        .map_err(|_| usage(format!("unrecognized %(align) argument: {part}")))?,
+                );
+            }
+        }
+    }
+    Ok((
+        width.ok_or_else(|| usage("positive width expected with the %(align) atom"))?,
+        position,
+    ))
+}
+
+impl Format {
+    /// Parse a format. Literal text keeps `%%` and `%xNN` escapes; atoms
+    /// are written `%(name[:options])`.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut nodes = Vec::new();
+        let mut literal = Vec::new();
+        let mut rest = text;
+        fn push(stack: &mut [Frame], nodes: &mut Vec<Node>, node: Node) {
+            match stack.last_mut() {
+                Some(frame) => frame.target().push(node),
+                None => nodes.push(node),
+            }
+        }
+        fn flush(stack: &mut [Frame], nodes: &mut Vec<Node>, literal: &mut Vec<u8>) {
+            if !literal.is_empty() {
+                push(stack, nodes, Node::Literal(std::mem::take(literal)));
+            }
+        }
+        while let Some(pos) = rest.find('%') {
+            literal.extend_from_slice(&rest.as_bytes()[..pos]);
+            rest = &rest[pos + 1..];
+            if let Some(after) = rest.strip_prefix('(') {
+                let (key, after) = after
+                    .split_once(')')
+                    .ok_or_else(|| usage(format!("malformed format string %({after}")))?;
+                rest = after;
+                flush(&mut stack, &mut nodes, &mut literal);
+                let (name, option) = match key.split_once(':') {
+                    Some((name, option)) => (name, Some(option)),
+                    None => (key, None),
+                };
+                match name {
+                    "if" => {
+                        let condition = match option {
+                            None => Condition::NonEmpty,
+                            Some(value) => {
+                                if let Some(value) = value.strip_prefix("equals=") {
+                                    Condition::Equals(value.as_bytes().to_vec())
+                                } else if let Some(value) = value.strip_prefix("notequals=") {
+                                    Condition::NotEquals(value.as_bytes().to_vec())
+                                } else {
+                                    return Err(usage(format!(
+                                        "unrecognized %(if) argument: {value}"
+                                    )));
+                                }
+                            }
+                        };
+                        stack.push(Frame::If {
+                            condition,
+                            test: Vec::new(),
+                            then: None,
+                            otherwise: None,
+                        });
+                    }
+                    "then" => match stack.last_mut() {
+                        Some(Frame::If {
+                            then, otherwise, ..
+                        }) => {
+                            if otherwise.is_some() {
+                                return Err(usage("format: %(then) atom used after %(else)"));
+                            }
+                            if then.is_some() {
+                                return Err(usage("format: %(then) atom used more than once"));
+                            }
+                            *then = Some(Vec::new());
+                        }
+                        _ => {
+                            return Err(usage("format: %(then) atom used without a %(if) atom"));
+                        }
+                    },
+                    "else" => match stack.last_mut() {
+                        Some(Frame::If {
+                            then: Some(_),
+                            otherwise,
+                            ..
+                        }) => {
+                            if otherwise.is_some() {
+                                return Err(usage("format: %(else) atom used more than once"));
+                            }
+                            *otherwise = Some(Vec::new());
+                        }
+                        Some(Frame::If { then: None, .. }) => {
+                            return Err(usage("format: %(else) atom used without a %(then) atom"));
+                        }
+                        _ => {
+                            return Err(usage("format: %(else) atom used without an %(if) atom"));
+                        }
+                    },
+                    "end" => {
+                        let node = match stack.pop() {
+                            Some(Frame::If {
+                                condition,
+                                test,
+                                then,
+                                otherwise,
+                            }) => Node::If {
+                                condition,
+                                test,
+                                then: then.ok_or_else(|| {
+                                    usage("format: %(if) atom used without a %(then) atom")
+                                })?,
+                                otherwise: otherwise.unwrap_or_default(),
+                            },
+                            Some(Frame::Align {
+                                width,
+                                position,
+                                body,
+                            }) => Node::Align {
+                                width,
+                                position,
+                                body,
+                            },
+                            None => {
+                                return Err(usage(
+                                    "format: %(end) atom used without corresponding atom",
+                                ));
+                            }
+                        };
+                        push(&mut stack, &mut nodes, node);
+                    }
+                    "align" => {
+                        let (width, position) = parse_align(option)?;
+                        stack.push(Frame::Align {
+                            width,
+                            position,
+                            body: Vec::new(),
+                        });
+                    }
+                    _ => push(&mut stack, &mut nodes, Node::Atom(Atom::parse(key)?)),
+                }
+            } else if let Some(after) = rest.strip_prefix('%') {
+                literal.push(b'%');
+                rest = after;
+            } else if let Some(hex) = rest.get(..2)
+                && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && let Ok(value) = u8::from_str_radix(hex, 16)
+            {
+                literal.push(value);
+                rest = &rest[2..];
+            } else {
+                literal.push(b'%');
+            }
+        }
+        literal.extend_from_slice(rest.as_bytes());
+        flush(&mut stack, &mut nodes, &mut literal);
+        if !stack.is_empty() {
+            return Err(usage("format: %(end) atom missing"));
+        }
+        Ok(Self { nodes })
+    }
+}
+
+/// One `--sort` key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortKey {
+    pub atom: Atom,
+    pub descending: bool,
+    pub version: bool,
+}
+
+impl SortKey {
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let (descending, text) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let (version, text) = match text
+            .strip_prefix("version:")
+            .or_else(|| text.strip_prefix("v:"))
+        {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        Ok(Self {
+            atom: Atom::parse(text)?,
+            descending,
+            version,
+        })
+    }
+}
+
+/// Which references a listing starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefSource {
+    /// All refs under `refs/`; patterns are prefixes or globs on full names.
+    All,
+    /// Branch listing; patterns are globs on the short name. The detached
+    /// HEAD appears first when local branches are selected.
+    Branches { locals: bool, remotes: bool },
+    /// Tags; patterns are globs on the name below `refs/tags/`.
+    Tags,
+}
+
+/// Selection, ordering and presentation of a reference listing.
+pub struct RefQuery<'a> {
+    pub source: RefSource,
+    pub patterns: &'a [Vec<u8>],
+    pub merged: &'a [&'a BStr],
+    pub no_merged: &'a [&'a BStr],
+    pub contains: &'a [&'a BStr],
+    pub no_contains: &'a [&'a BStr],
+    pub points_at: &'a [&'a BStr],
+    pub ignore_case: bool,
+    pub sort: &'a [SortKey],
+    pub count: Option<usize>,
+    pub format: &'a Format,
+    /// Directory and `-c` overrides used to load the configuration stack.
+    /// Without a directory only the repository configuration is read.
+    pub config_directory: Option<&'a std::path::Path>,
+    pub config_overrides: &'a [std::ffi::OsString],
+}
+
+struct Candidate {
+    name: Vec<u8>,
+    /// Text substituted for every name atom (the detached HEAD row).
+    label: Option<Vec<u8>>,
+    id: ObjectId,
+}
+
+struct Loaded {
+    kind: ObjectKind,
+    data: Vec<u8>,
+}
+
+/// Per-listing state reused across rows.
+struct Context<'r> {
+    repo: &'r Repository,
+    objects: InspectionObjects,
+    names: BTreeSet<Vec<u8>>,
+    strict: bool,
+    head: Option<Vec<u8>>,
+    symrefs: BTreeMap<Vec<u8>, Vec<u8>>,
+    abbreviations: Option<crate::log_show::Abbreviations>,
+    trailer_config: trailers::Config,
+    ahead_behind: HashMap<(ObjectId, ObjectId), (usize, usize)>,
+    /// The effective configuration, including global and override scopes.
+    config: Config,
+}
+
+const SHORTEN_RULES: [(&[u8], &[u8]); 6] = [
+    (b"", b""),
+    (b"refs/", b""),
+    (b"refs/tags/", b""),
+    (b"refs/heads/", b""),
+    (b"refs/remotes/", b""),
+    (b"refs/remotes/", b"/HEAD"),
+];
+
+/// Shorten `full` to the shortest unambiguous name among `names`, as
+/// `refname:short` presents it. In strict mode every other rule must fail.
+pub fn shorten(full: &[u8], names: &BTreeSet<Vec<u8>>, strict: bool) -> Vec<u8> {
+    let exists = |candidate: &[u8]| candidate == b"HEAD" || names.contains(candidate);
+    for i in (1..SHORTEN_RULES.len()).rev() {
+        let (prefix, suffix) = SHORTEN_RULES[i];
+        let Some(short) = full
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        if short.is_empty() {
+            continue;
+        }
+        let limit = if strict { SHORTEN_RULES.len() } else { i };
+        let ambiguous = (0..limit).filter(|&j| j != i).any(|j| {
+            let (prefix, suffix) = SHORTEN_RULES[j];
+            exists(&[prefix, short, suffix].concat())
+        });
+        if !ambiguous {
+            return short.to_vec();
+        }
+    }
+    full.to_vec()
+}
+
+fn strip_components(name: &[u8], style: Name) -> Vec<u8> {
+    let parts: Vec<&[u8]> = name.split(|&byte| byte == b'/').collect();
+    let total = parts.len() as i64;
+    let keep = |start: i64, end: i64| -> Vec<u8> {
+        let start = start.clamp(0, total) as usize;
+        let end = end.clamp(0, total) as usize;
+        if start >= end {
+            return Vec::new();
+        }
+        parts[start..end].join(&b'/')
+    };
+    match style {
+        Name::Lstrip(count) if count >= 0 => keep(count, total),
+        Name::Lstrip(count) => keep(total + count, total),
+        Name::Rstrip(count) if count >= 0 => keep(0, total - count),
+        Name::Rstrip(count) => keep(0, -count),
+        Name::Full | Name::Short => name.to_vec(),
+    }
+}
+
+/// Split a tag message into contents and an optional trailing signature.
+fn split_signature(message: &[u8]) -> (&[u8], &[u8]) {
+    const MARKERS: [&[u8]; 4] = [
+        b"-----BEGIN PGP SIGNATURE-----",
+        b"-----BEGIN PGP MESSAGE-----",
+        b"-----BEGIN SSH SIGNATURE-----",
+        b"-----BEGIN SIGNED MESSAGE-----",
+    ];
+    let mut offset = 0;
+    let mut found = None;
+    for line in message.split_inclusive(|&byte| byte == b'\n') {
+        if MARKERS.iter().any(|marker| line.starts_with(marker)) {
+            found = Some(offset);
+        }
+        offset += line.len();
+    }
+    match found {
+        Some(at) => message.split_at(at),
+        None => (message, &[]),
+    }
+}
+
+/// The body after the subject paragraph and its following blank lines.
+fn body(message: &[u8]) -> &[u8] {
+    let mut rest = message;
+    // Leading blank lines precede the subject.
+    while let Some(line_end) = rest.iter().position(|&b| b == b'\n') {
+        if rest[..line_end].trim_ascii().is_empty() {
+            rest = &rest[line_end + 1..];
+        } else {
+            break;
+        }
+    }
+    // Skip the subject paragraph.
+    loop {
+        let Some(line_end) = rest.iter().position(|&b| b == b'\n') else {
+            return &[];
+        };
+        let line = &rest[..line_end];
+        rest = &rest[line_end + 1..];
+        if line.trim_ascii().is_empty() {
+            break;
+        }
+    }
+    while let Some(line_end) = rest.iter().position(|&b| b == b'\n') {
+        if rest[..line_end].trim_ascii().is_empty() {
+            rest = &rest[line_end + 1..];
+        } else {
+            break;
+        }
+    }
+    rest
+}
+
+fn display_width(bytes: &[u8]) -> usize {
+    std::str::from_utf8(bytes).map_or(bytes.len(), |text| text.chars().count())
+}
+
+fn header<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    data.split(|&byte| byte == b'\n')
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(b" "))
+}
+
+/// Natural ordering that compares runs of ASCII digits by value.
+pub fn version_compare(left: &[u8], right: &[u8]) -> Ordering {
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() && j < right.len() {
+        if left[i].is_ascii_digit() && right[j].is_ascii_digit() {
+            let start_i = i;
+            while i < left.len() && left[i].is_ascii_digit() {
+                i += 1;
+            }
+            let start_j = j;
+            while j < right.len() && right[j].is_ascii_digit() {
+                j += 1;
+            }
+            let a = left[start_i..i].trim_ascii_start();
+            let b = right[start_j..j].trim_ascii_start();
+            let a = &a[a.iter().position(|&d| d != b'0').unwrap_or(a.len())..];
+            let b = &b[b.iter().position(|&d| d != b'0').unwrap_or(b.len())..];
+            let order = a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+            if order != Ordering::Equal {
+                return order;
+            }
+        } else {
+            let order = left[i].cmp(&right[j]);
+            if order != Ordering::Equal {
+                return order;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (left.len() - i).cmp(&(right.len() - j))
+}
+
+/// Matches a reference against a `for-each-ref` pattern: an exact name,
+/// a prefix ending at a component boundary, or a glob.
+fn matches_full(pattern: &[u8], name: &[u8], fold: bool) -> bool {
+    let (pattern, name) = if fold {
+        (pattern.to_ascii_lowercase(), name.to_ascii_lowercase())
+    } else {
+        (pattern.to_vec(), name.to_vec())
+    };
+    name == pattern
+        || name
+            .strip_prefix(pattern.as_slice())
+            .is_some_and(|suffix| suffix.starts_with(b"/") || pattern.ends_with(b"/"))
+        || wild(&pattern, &name, false, true)
+}
+
+struct Row {
+    candidate: Candidate,
+    keys: Vec<(Vec<u8>, Option<i128>)>,
+}
+
+impl Repository {
+    fn ref_candidates(&self, query: &RefQuery<'_>) -> Result<Vec<Candidate>, Error> {
+        let mut budget = crate::store::glob::budget();
+        let mut charge = |name: &[u8], pattern: &[u8]| {
+            budget = budget
+                .checked_sub((name.len() + 1).saturating_mul(pattern.len()))
+                .ok_or(Error::UnsupportedCapability("reference pattern work limit"))?;
+            Ok::<_, Error>(())
+        };
+        let mut result = Vec::new();
+        if let RefSource::Branches { locals: true, .. } = query.source
+            && let (None, Some(head)) = self.inner.head_reference()?
+        {
+            let matched = query.patterns.is_empty()
+                || query
+                    .patterns
+                    .iter()
+                    .any(|pattern| wild(pattern, b"HEAD", query.ignore_case, false));
+            if matched {
+                result.push(Candidate {
+                    name: b"HEAD".to_vec(),
+                    label: Some(self.detached_branch_label(head.into())?),
+                    id: head.into(),
+                });
+            }
+        }
+        for reference in self.references()? {
+            let name = &reference.name;
+            let matched = match query.source {
+                RefSource::All => {
+                    let mut matched = query.patterns.is_empty();
+                    for pattern in query.patterns {
+                        charge(name, pattern)?;
+                        if matches_full(pattern, name, query.ignore_case) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    matched
+                }
+                RefSource::Branches { locals, remotes } => {
+                    let short = if locals {
+                        name.strip_prefix(b"refs/heads/")
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        if remotes {
+                            name.strip_prefix(b"refs/remotes/")
+                        } else {
+                            None
+                        }
+                    });
+                    match short {
+                        None => false,
+                        Some(short) => {
+                            let mut matched = query.patterns.is_empty();
+                            for pattern in query.patterns {
+                                charge(short, pattern)?;
+                                if wild(pattern, short, query.ignore_case, false) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                            matched
+                        }
+                    }
+                }
+                RefSource::Tags => match name.strip_prefix(b"refs/tags/") {
+                    None => false,
+                    Some(short) => {
+                        let mut matched = query.patterns.is_empty();
+                        for pattern in query.patterns {
+                            charge(short, pattern)?;
+                            if wild(pattern, short, query.ignore_case, false) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        matched
+                    }
+                },
+            };
+            if matched {
+                result.push(Candidate {
+                    name: reference.name,
+                    label: None,
+                    id: reference.id,
+                });
+            }
+        }
+        Ok(result)
+    }
+
+    /// Select, filter, sort and render references. Each returned row is the
+    /// formatted text without a line terminator.
+    pub fn ref_rows(&self, query: &RefQuery<'_>) -> Result<Vec<Vec<u8>>, Error> {
+        let mut candidates = self.ref_candidates(query)?;
+        let common = self.common_anchor()?;
+        let mut objects = InspectionObjects::new(self, &common)?;
+        let hash = self.object_hash();
+
+        if !query.points_at.is_empty() {
+            let targets = query
+                .points_at
+                .iter()
+                .map(|revision| self.resolve(revision))
+                .collect::<Result<HashSet<_>, _>>()?;
+            let mut kept = Vec::new();
+            for candidate in candidates {
+                let mut id = candidate.id;
+                let mut hit = targets.contains(&id);
+                for _ in 0..64 {
+                    if hit {
+                        break;
+                    }
+                    let (kind, data) = objects.read(id)?;
+                    if kind != ObjectKind::Tag {
+                        break;
+                    }
+                    id = object_link(&data, b"object ", hash)?;
+                    hit = targets.contains(&id);
+                }
+                if hit {
+                    kept.push(candidate);
+                }
+            }
+            candidates = kept;
+        }
+
+        let filtering = !(query.merged.is_empty()
+            && query.no_merged.is_empty()
+            && query.contains.is_empty()
+            && query.no_contains.is_empty());
+        if filtering {
+            // Peel each candidate to a commit; other objects never match.
+            let mut peeled = Vec::new();
+            for candidate in candidates {
+                let mut id = candidate.id;
+                let mut commit = None;
+                for _ in 0..64 {
+                    let (kind, data) = objects.read(id)?;
+                    match kind {
+                        ObjectKind::Commit => {
+                            commit = Some(id);
+                            break;
+                        }
+                        ObjectKind::Tag => id = object_link(&data, b"object ", hash)?,
+                        _ => break,
+                    }
+                }
+                if let Some(commit) = commit {
+                    peeled.push((candidate, commit));
+                }
+            }
+            let mut graph = QueryWalk::new(self, GraphLimits::default())?;
+            let mut merged_into =
+                |revisions: &[&BStr]| -> Result<Option<HashSet<ObjectId>>, Error> {
+                    if revisions.is_empty() {
+                        return Ok(None);
+                    }
+                    let roots = revisions
+                        .iter()
+                        .map(|revision| self.commit_id(revision))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(Some(graph.reachable(roots)?))
+                };
+            let merged = merged_into(query.merged)?;
+            let no_merged = merged_into(query.no_merged)?;
+            let tips: Vec<_> = peeled.iter().map(|(_, commit)| *commit).collect();
+            let mut containing = |revisions: &[&BStr]| -> Result<Option<HashSet<ObjectId>>, Error> {
+                if revisions.is_empty() {
+                    return Ok(None);
+                }
+                let reached = graph.reachable(tips.iter().copied())?;
+                let mut all = HashSet::new();
+                for revision in revisions {
+                    let target = self.commit_id(revision)?;
+                    all.extend(crate::branch_query::containing_commits(
+                        &graph,
+                        reached.clone(),
+                        target,
+                    )?);
+                }
+                Ok(Some(all))
+            };
+            let contains = containing(query.contains)?;
+            let no_contains = containing(query.no_contains)?;
+            candidates = peeled
+                .into_iter()
+                .filter(|(_, commit)| {
+                    merged.as_ref().is_none_or(|set| set.contains(commit))
+                        && no_merged.as_ref().is_none_or(|set| !set.contains(commit))
+                        && contains.as_ref().is_none_or(|set| set.contains(commit))
+                        && no_contains.as_ref().is_none_or(|set| !set.contains(commit))
+                })
+                .map(|(candidate, _)| candidate)
+                .collect();
+        }
+
+        let names: BTreeSet<Vec<u8>> = self
+            .references()?
+            .into_iter()
+            .map(|reference| reference.name)
+            .collect();
+        let (config, trailer_config) = match query.config_directory {
+            Some(directory) => (
+                Config::from_entries(
+                    crate::store::config_stack::load(
+                        directory,
+                        Some(&self.inner),
+                        None,
+                        true,
+                        query.config_overrides,
+                    )?
+                    .into_iter()
+                    .map(|setting| setting.entry)
+                    .collect(),
+                ),
+                trailers::Config::load(Some(self), directory, query.config_overrides)?,
+            ),
+            None => (
+                Config::from_entries(self.inner.config().entries().to_vec()),
+                trailers::Config::default(),
+            ),
+        };
+        let strict = config
+            .boolean(b"core", b"warnambiguousrefs")
+            .ok()
+            .flatten()
+            .unwrap_or(true);
+        let symrefs = self
+            .inner
+            .symbolic_targets(candidates.iter().map(|c| c.name.as_slice()))?;
+        let mut context = Context {
+            repo: self,
+            objects,
+            names,
+            strict,
+            head: self.inner.head_reference()?.0,
+            symrefs,
+            abbreviations: None,
+            trailer_config,
+            ahead_behind: HashMap::new(),
+            config,
+        };
+
+        let default_sort = [SortKey {
+            atom: Atom {
+                deref: false,
+                field: Field::RefName(Name::Full),
+            },
+            descending: false,
+            version: false,
+        }];
+        let sort = if query.sort.is_empty() {
+            &default_sort[..]
+        } else {
+            query.sort
+        };
+        let mut rows = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let mut loaded = RowObjects::default();
+            let mut keys = Vec::with_capacity(sort.len());
+            for key in sort {
+                let value = context.value(&key.atom, &candidate, &mut loaded)?;
+                let number = if key.atom.numeric() {
+                    Some(context.number(&key.atom, &candidate, &mut loaded, &value)?)
+                } else {
+                    None
+                };
+                keys.push((value, number));
+            }
+            rows.push(Row { candidate, keys });
+        }
+        let fold = query.ignore_case;
+        let compare_text = |left: &[u8], right: &[u8]| {
+            if fold {
+                left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase())
+            } else {
+                left.cmp(right)
+            }
+        };
+        rows.sort_by(|left, right| {
+            // A detached HEAD row always leads a branch listing.
+            let head = right
+                .candidate
+                .label
+                .is_some()
+                .cmp(&left.candidate.label.is_some());
+            if head != Ordering::Equal {
+                return head;
+            }
+            // The last key given is the primary one.
+            for (index, key) in sort.iter().enumerate().rev() {
+                let (a, an) = &left.keys[index];
+                let (b, bn) = &right.keys[index];
+                let order = match (an, bn) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    _ if key.version => version_compare(a, b),
+                    _ => compare_text(a, b),
+                };
+                if order != Ordering::Equal {
+                    return if key.descending {
+                        order.reverse()
+                    } else {
+                        order
+                    };
+                }
+            }
+            compare_text(&left.candidate.name, &right.candidate.name)
+                .then_with(|| left.candidate.name.cmp(&right.candidate.name))
+        });
+        let limit = query.count.filter(|&n| n != 0).unwrap_or(usize::MAX);
+        let mut output = Vec::new();
+        for row in rows.into_iter().take(limit) {
+            let mut loaded = RowObjects::default();
+            let mut line = Vec::new();
+            context.render(&query.format.nodes, &row.candidate, &mut loaded, &mut line)?;
+            output.push(line);
+        }
+        Ok(output)
+    }
+}
+
+/// Where a branch fetches from or pushes to.
+struct Destination {
+    remote: Option<Vec<u8>>,
+    remote_ref: Option<Vec<u8>>,
+    /// The local remote-tracking ref for the destination, when mapped.
+    tracking: Option<Vec<u8>>,
+}
+
+/// Objects read for one row: the referenced object and its peeled target.
+#[derive(Default)]
+struct RowObjects {
+    direct: Option<Loaded>,
+    peeled: Option<Option<(ObjectId, Loaded)>>,
+}
+
+impl Context<'_> {
+    fn direct<'a>(
+        &mut self,
+        candidate: &Candidate,
+        row: &'a mut RowObjects,
+    ) -> Result<&'a Loaded, Error> {
+        if row.direct.is_none() {
+            let (kind, data) = self.objects.read(candidate.id)?;
+            row.direct = Some(Loaded { kind, data });
+        }
+        row.direct
+            .as_ref()
+            .ok_or(Error::MissingObject(candidate.id))
+    }
+
+    fn peeled<'a>(
+        &mut self,
+        candidate: &Candidate,
+        row: &'a mut RowObjects,
+    ) -> Result<Option<(&'a Loaded, ObjectId)>, Error> {
+        if row.peeled.is_none() {
+            let direct = self.direct(candidate, row)?;
+            let hash = self.repo.object_hash();
+            let value = if direct.kind == ObjectKind::Tag {
+                let mut id = object_link(&direct.data, b"object ", hash)?;
+                let mut loaded = None;
+                for _ in 0..64 {
+                    let (kind, data) = self.objects.read(id)?;
+                    if kind == ObjectKind::Tag {
+                        id = object_link(&data, b"object ", hash)?;
+                        continue;
+                    }
+                    loaded = Some((id, Loaded { kind, data }));
+                    break;
+                }
+                Some(loaded.ok_or(Error::PeelLimit)?)
+            } else {
+                None
+            };
+            row.peeled = Some(value);
+        }
+        Ok(row
+            .peeled
+            .as_ref()
+            .and_then(Option::as_ref)
+            .map(|(id, loaded)| (loaded, *id)))
+    }
+
+    fn short_name(&self, full: &[u8]) -> Vec<u8> {
+        shorten(full, &self.names, self.strict)
+    }
+
+    fn name(&self, full: &[u8], style: Name) -> Vec<u8> {
+        match style {
+            Name::Full => full.to_vec(),
+            Name::Short => self.short_name(full),
+            other => strip_components(full, other),
+        }
+    }
+
+    fn abbreviate(&mut self, id: ObjectId, length: Option<usize>) -> Result<Vec<u8>, Error> {
+        if self.abbreviations.is_none() {
+            self.abbreviations = Some(self.repo.abbreviations(None)?);
+        }
+        match length {
+            Some(length) => Ok(self
+                .repo
+                .abbreviate_to(id, Some(length.max(4)))?
+                .into_bytes()),
+            None => Ok(self
+                .abbreviations
+                .as_mut()
+                .ok_or(Error::PeelLimit)?
+                .abbreviate(id)?
+                .into_bytes()),
+        }
+    }
+
+    fn id_text(&mut self, id: ObjectId, abbrev: Abbrev) -> Result<Vec<u8>, Error> {
+        match abbrev {
+            Abbrev::Full => Ok(id.to_string().into_bytes()),
+            Abbrev::Short(length) => self.abbreviate(id, length),
+        }
+    }
+
+    fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn config_value(
+        &self,
+        section: &[u8],
+        subsection: Option<&[u8]>,
+        key: &[u8],
+    ) -> Option<Vec<u8>> {
+        self.config()
+            .get(section, subsection, key)
+            .and_then(|entry| entry.value.clone())
+    }
+
+    /// The branch's upstream: (remote, merge ref, local tracking ref).
+    fn upstream(&self, branch: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let remote = self.config_value(b"branch", Some(branch), b"remote")?;
+        let merge = self.config_value(b"branch", Some(branch), b"merge")?;
+        let tracking = if remote == b"." {
+            merge.clone()
+        } else {
+            crate::branch_query::fetch_destination(self.config(), &remote, &merge)?
+        };
+        Some((remote, merge, tracking))
+    }
+
+    /// The push destination of a branch. The remote name is reported only
+    /// when configured; the remote ref only for an explicit push mapping.
+    fn push(&self, branch: &[u8]) -> Destination {
+        let fetch_remote = self.config_value(b"branch", Some(branch), b"remote");
+        let configured = self
+            .config_value(b"branch", Some(branch), b"pushremote")
+            .or_else(|| self.config_value(b"remote", None, b"pushdefault"))
+            .or_else(|| fetch_remote.clone());
+        let remote = configured.clone().unwrap_or_else(|| b"origin".to_vec());
+        let triangular = remote.as_slice() != fetch_remote.as_deref().unwrap_or(b"origin");
+        let mode = self
+            .config_value(b"push", None, b"default")
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_else(|| b"simple".to_vec());
+        let local = [b"refs/heads/".as_slice(), branch].concat();
+        let explicit = self
+            .config()
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.section.as_ref() == b"remote"
+                    && entry.subsection.as_deref() == Some(remote.as_slice())
+                    && entry.name == b"push"
+            })
+            .filter_map(|entry| entry.value.as_deref())
+            .find_map(|spec| {
+                let spec = spec.strip_prefix(b"+").unwrap_or(spec);
+                let (source, dest) = match spec.iter().position(|&b| b == b':') {
+                    Some(colon) => (&spec[..colon], &spec[colon + 1..]),
+                    None => (spec, spec),
+                };
+                crate::branch_query::map_refspec(source, dest, &local)
+            });
+        let current = || {
+            crate::branch_query::fetch_destination(
+                self.config(),
+                &remote,
+                explicit.as_deref().unwrap_or(&local),
+            )
+        };
+        let tracking = match mode.as_slice() {
+            b"nothing" => None,
+            b"current" | b"matching" => current(),
+            b"upstream" => {
+                if triangular {
+                    None
+                } else {
+                    self.upstream(branch).map(|(_, _, tracking)| tracking)
+                }
+            }
+            _ => {
+                if triangular {
+                    current()
+                } else {
+                    self.upstream(branch)
+                        .filter(|(_, merge, _)| *merge == local)
+                        .map(|(_, _, tracking)| tracking)
+                }
+            }
+        };
+        Destination {
+            remote: configured,
+            remote_ref: explicit,
+            tracking,
+        }
+    }
+
+    fn track(
+        &mut self,
+        candidate: &Candidate,
+        tracking: &[u8],
+        style: Tracking,
+    ) -> Result<Vec<u8>, Error> {
+        let Some(other) = self.repo.inner.exact_ref_id(tracking).ok().flatten() else {
+            return Ok(match style {
+                Tracking::Track { brackets: true } => b"[gone]".to_vec(),
+                Tracking::Track { brackets: false } => b"gone".to_vec(),
+                _ => Vec::new(),
+            });
+        };
+        let key = (candidate.id, other.into());
+        let (ahead, behind) = match self.ahead_behind.get(&key) {
+            Some(value) => *value,
+            None => {
+                let value = self.repo.ahead_behind(candidate.id, other.into())?;
+                self.ahead_behind.insert(key, value);
+                value
+            }
+        };
+        Ok(match style {
+            Tracking::TrackShort => match (ahead, behind) {
+                (0, 0) => b"=".to_vec(),
+                (_, 0) => b">".to_vec(),
+                (0, _) => b"<".to_vec(),
+                _ => b"<>".to_vec(),
+            },
+            Tracking::Track { brackets } => {
+                let text = match (ahead, behind) {
+                    (0, 0) => return Ok(Vec::new()),
+                    (ahead, 0) => format!("ahead {ahead}"),
+                    (0, behind) => format!("behind {behind}"),
+                    (ahead, behind) => format!("ahead {ahead}, behind {behind}"),
+                };
+                if brackets {
+                    format!("[{text}]").into_bytes()
+                } else {
+                    text.into_bytes()
+                }
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    fn tracking_value(
+        &mut self,
+        candidate: &Candidate,
+        style: Tracking,
+        push: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let Some(branch) = candidate
+            .label
+            .is_none()
+            .then(|| candidate.name.strip_prefix(b"refs/heads/"))
+            .flatten()
+        else {
+            return Ok(Vec::new());
+        };
+        let destination = if push {
+            self.push(branch)
+        } else {
+            match self.upstream(branch) {
+                Some((remote, merge, tracking)) => Destination {
+                    remote: Some(remote),
+                    remote_ref: Some(merge),
+                    tracking: Some(tracking),
+                },
+                None => return Ok(Vec::new()),
+            }
+        };
+        let Destination {
+            remote,
+            remote_ref,
+            tracking,
+        } = destination;
+        Ok(match style {
+            Tracking::RemoteName => remote.unwrap_or_default(),
+            Tracking::RemoteRef => remote_ref.unwrap_or_default(),
+            Tracking::Name(name) => match tracking {
+                Some(tracking) => self.name(&tracking, name),
+                None => Vec::new(),
+            },
+            Tracking::Track { .. } | Tracking::TrackShort => match tracking {
+                Some(tracking) => self.track(candidate, &tracking, style)?,
+                None => Vec::new(),
+            },
+        })
+    }
+
+    fn value(
+        &mut self,
+        atom: &Atom,
+        candidate: &Candidate,
+        row: &mut RowObjects,
+    ) -> Result<Vec<u8>, Error> {
+        match &atom.field {
+            Field::RefName(style) => {
+                let mut value = match &candidate.label {
+                    Some(label) => label.clone(),
+                    None => self.name(&candidate.name, *style),
+                };
+                if atom.deref {
+                    value.extend_from_slice(b"^{}");
+                }
+                return Ok(value);
+            }
+            Field::Symref(style) => {
+                return Ok(match self.symrefs.get(&candidate.name) {
+                    Some(target) if candidate.label.is_none() => {
+                        let target = target.clone();
+                        self.name(&target, *style)
+                    }
+                    _ => Vec::new(),
+                });
+            }
+            Field::Head => {
+                let current = candidate.label.is_some()
+                    || self.head.as_deref() == Some(candidate.name.as_slice());
+                return Ok(if current { b"*" } else { b" " }.to_vec());
+            }
+            Field::Upstream(style) => return self.tracking_value(candidate, *style, false),
+            Field::Push(style) => return self.tracking_value(candidate, *style, true),
+            Field::Color => return Ok(Vec::new()),
+            _ => {}
+        }
+        let hash = self.repo.object_hash();
+        let (id, kind, data) = if atom.deref {
+            match self.peeled(candidate, row)? {
+                Some((loaded, id)) => (id, loaded.kind, loaded.data.clone()),
+                None => return Ok(Vec::new()),
+            }
+        } else {
+            let loaded = self.direct(candidate, row)?;
+            (candidate.id, loaded.kind, loaded.data.clone())
+        };
+        Ok(match &atom.field {
+            Field::ObjectName(abbrev) => self.id_text(id, *abbrev)?,
+            Field::ObjectType => kind.as_str().as_bytes().to_vec(),
+            Field::ObjectSize { disk: false } => data.len().to_string().into_bytes(),
+            Field::ObjectSize { disk: true } => self
+                .objects
+                .disk_size(id)?
+                .unwrap_or_default()
+                .to_string()
+                .into_bytes(),
+            Field::Raw { size: false } => data,
+            Field::Raw { size: true } => data.len().to_string().into_bytes(),
+            Field::Tree(abbrev) => {
+                if kind != ObjectKind::Commit {
+                    return Ok(Vec::new());
+                }
+                let tree = object_link(&data, b"tree ", hash)?;
+                self.id_text(tree, *abbrev)?
+            }
+            Field::Parent(abbrev) => {
+                if kind != ObjectKind::Commit {
+                    return Ok(Vec::new());
+                }
+                let parents = Commit::parse(&data, hash)?.parents;
+                let mut out = Vec::new();
+                for (index, parent) in parents.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(b' ');
+                    }
+                    out.extend(self.id_text(parent, *abbrev)?);
+                }
+                out
+            }
+            Field::NumParent => {
+                if kind != ObjectKind::Commit {
+                    return Ok(Vec::new());
+                }
+                Commit::parse(&data, hash)?
+                    .parents
+                    .len()
+                    .to_string()
+                    .into_bytes()
+            }
+            Field::Object | Field::Type | Field::Tag => {
+                if kind != ObjectKind::Tag {
+                    return Ok(Vec::new());
+                }
+                let key: &[u8] = match atom.field {
+                    Field::Object => b"object",
+                    Field::Type => b"type",
+                    _ => b"tag",
+                };
+                header(&data, key).unwrap_or_default().to_vec()
+            }
+            Field::Person(role, part) => {
+                let key: &[u8] = match (role, kind) {
+                    (Role::Author, ObjectKind::Commit) => b"author",
+                    (Role::Committer, ObjectKind::Commit) | (Role::Creator, ObjectKind::Commit) => {
+                        b"committer"
+                    }
+                    (Role::Tagger, ObjectKind::Tag) | (Role::Creator, ObjectKind::Tag) => b"tagger",
+                    _ => return Ok(Vec::new()),
+                };
+                let Some(raw) = header(&data, key) else {
+                    return Ok(Vec::new());
+                };
+                let Ok(person) = Person::parse(raw) else {
+                    return Ok(Vec::new());
+                };
+                match part {
+                    PersonPart::Whole => raw.to_vec(),
+                    PersonPart::Name => person.name.to_vec(),
+                    PersonPart::Email { trim, local } => {
+                        let mut email = person.email;
+                        if *local {
+                            email = email.split(|&b| b == b'@').next().unwrap_or(email);
+                        }
+                        if *trim || *local {
+                            email.to_vec()
+                        } else {
+                            [b"<", email, b">"].concat()
+                        }
+                    }
+                    PersonPart::Date(style) => {
+                        Date::parse(Some(style))?.render(&person).into_bytes()
+                    }
+                }
+            }
+            Field::Contents(part) => {
+                if !matches!(kind, ObjectKind::Commit | ObjectKind::Tag) {
+                    return Ok(Vec::new());
+                }
+                let message = split_message(&data)
+                    .map(|(_, message)| message)
+                    .unwrap_or(&[]);
+                let (contents, signature) = if kind == ObjectKind::Tag {
+                    split_signature(message)
+                } else {
+                    (message, &[][..])
+                };
+                match part {
+                    Contents::All => message.to_vec(),
+                    Contents::Subject => commit_subject(contents),
+                    Contents::Body => body(contents).to_vec(),
+                    Contents::Signature => signature.to_vec(),
+                    Contents::Size => message.len().to_string().into_bytes(),
+                    Contents::Lines(count) => {
+                        let text = contents.strip_suffix(b"\n").unwrap_or(contents);
+                        let mut out = Vec::new();
+                        if !text.is_empty() {
+                            for (index, line) in
+                                text.split(|&b| b == b'\n').take(*count).enumerate()
+                            {
+                                if index > 0 {
+                                    out.extend_from_slice(b"\n    ");
+                                }
+                                out.extend_from_slice(line);
+                            }
+                        }
+                        out
+                    }
+                }
+            }
+            Field::Trailers(display) => {
+                if !matches!(kind, ObjectKind::Commit | ObjectKind::Tag) {
+                    return Ok(Vec::new());
+                }
+                let message = split_message(&data)
+                    .map(|(_, message)| message)
+                    .unwrap_or(&[]);
+                let contents = if kind == ObjectKind::Tag {
+                    split_signature(message).0
+                } else {
+                    message
+                };
+                trailers::display(contents, &self.trailer_config, display)
+            }
+            Field::RefName(_)
+            | Field::Symref(_)
+            | Field::Head
+            | Field::Upstream(_)
+            | Field::Push(_)
+            | Field::Color => Vec::new(),
+        })
+    }
+
+    fn number(
+        &mut self,
+        atom: &Atom,
+        candidate: &Candidate,
+        row: &mut RowObjects,
+        value: &[u8],
+    ) -> Result<i128, Error> {
+        if let Field::Person(_, PersonPart::Date(_)) = &atom.field {
+            let raw = self.value(
+                &Atom {
+                    deref: atom.deref,
+                    field: Field::Person(
+                        match &atom.field {
+                            Field::Person(role, _) => *role,
+                            _ => Role::Creator,
+                        },
+                        PersonPart::Whole,
+                    ),
+                },
+                candidate,
+                row,
+            )?;
+            return Ok(Person::parse(&raw).map_or(0, |person| i128::from(person.seconds)));
+        }
+        Ok(std::str::from_utf8(value)
+            .ok()
+            .and_then(|text| text.parse::<i128>().ok())
+            .unwrap_or(0))
+    }
+
+    fn render(
+        &mut self,
+        nodes: &[Node],
+        candidate: &Candidate,
+        row: &mut RowObjects,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        for node in nodes {
+            match node {
+                Node::Literal(bytes) => out.extend_from_slice(bytes),
+                Node::Atom(atom) => {
+                    let value = self.value(atom, candidate, row)?;
+                    out.extend_from_slice(&value);
+                }
+                Node::If {
+                    condition,
+                    test,
+                    then,
+                    otherwise,
+                } => {
+                    let mut tested = Vec::new();
+                    self.render(test, candidate, row, &mut tested)?;
+                    let chosen = match condition {
+                        Condition::NonEmpty => tested.iter().any(|b| !b.is_ascii_whitespace()),
+                        Condition::Equals(value) => &tested == value,
+                        Condition::NotEquals(value) => &tested != value,
+                    };
+                    self.render(if chosen { then } else { otherwise }, candidate, row, out)?;
+                }
+                Node::Align {
+                    width,
+                    position,
+                    body,
+                } => {
+                    let mut inner = Vec::new();
+                    self.render(body, candidate, row, &mut inner)?;
+                    let pad = width.saturating_sub(display_width(&inner));
+                    let (left, right) = match position {
+                        Position::Left => (0, pad),
+                        Position::Right => (pad, 0),
+                        Position::Middle => (pad / 2, pad - pad / 2),
+                    };
+                    out.extend(std::iter::repeat_n(b' ', left));
+                    out.extend_from_slice(&inner);
+                    out.extend(std::iter::repeat_n(b' ', right));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Evaluate `%(if)` conditions alone, for model tests of the parser.
+#[cfg(test)]
+fn render_static(format: &Format, values: &dyn Fn(&Atom) -> Vec<u8>) -> Vec<u8> {
+    fn walk(nodes: &[Node], values: &dyn Fn(&Atom) -> Vec<u8>, out: &mut Vec<u8>) {
+        for node in nodes {
+            match node {
+                Node::Literal(bytes) => out.extend_from_slice(bytes),
+                Node::Atom(atom) => out.extend(values(atom)),
+                Node::If {
+                    condition,
+                    test,
+                    then,
+                    otherwise,
+                } => {
+                    let mut tested = Vec::new();
+                    walk(test, values, &mut tested);
+                    let chosen = match condition {
+                        Condition::NonEmpty => tested.iter().any(|b| !b.is_ascii_whitespace()),
+                        Condition::Equals(value) => &tested == value,
+                        Condition::NotEquals(value) => &tested != value,
+                    };
+                    walk(if chosen { then } else { otherwise }, values, out);
+                }
+                Node::Align { body, .. } => walk(body, values, out),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&format.nodes, values, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refname() -> Atom {
+        Atom {
+            deref: false,
+            field: Field::RefName(Name::Full),
+        }
+    }
+
+    #[test]
+    fn parses_nested_conditionals() -> Result<(), Error> {
+        let format = Format::parse(
+            "a%(if)%(refname)%(then)[%(if:equals=x)%(HEAD)%(then)y%(end)]%(else)n%(end)b",
+        )?;
+        assert_eq!(
+            format.nodes,
+            vec![
+                Node::Literal(b"a".to_vec()),
+                Node::If {
+                    condition: Condition::NonEmpty,
+                    test: vec![Node::Atom(refname())],
+                    then: vec![
+                        Node::Literal(b"[".to_vec()),
+                        Node::If {
+                            condition: Condition::Equals(b"x".to_vec()),
+                            test: vec![Node::Atom(Atom {
+                                deref: false,
+                                field: Field::Head
+                            })],
+                            then: vec![Node::Literal(b"y".to_vec())],
+                            otherwise: Vec::new(),
+                        },
+                        Node::Literal(b"]".to_vec()),
+                    ],
+                    otherwise: vec![Node::Literal(b"n".to_vec())],
+                },
+                Node::Literal(b"b".to_vec()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unbalanced_conditionals() {
+        for (format, message) in [
+            ("%(if)x%(then)a", "format: %(end) atom missing"),
+            ("%(then)a", "format: %(then) atom used without a %(if) atom"),
+            (
+                "%(if)x%(else)b%(end)",
+                "format: %(else) atom used without a %(then) atom",
+            ),
+            (
+                "%(end)",
+                "format: %(end) atom used without corresponding atom",
+            ),
+            (
+                "%(if)x%(then)a%(else)b%(else)c%(end)",
+                "format: %(else) atom used more than once",
+            ),
+            (
+                "%(if)x%(then)a%(then)b%(end)",
+                "format: %(then) atom used more than once",
+            ),
+            (
+                "%(if)x%(end)",
+                "format: %(if) atom used without a %(then) atom",
+            ),
+            ("%(bogus)", "unknown field name: bogus"),
+        ] {
+            match Format::parse(format) {
+                Err(error) => assert_eq!(error.to_string(), message, "{format}"),
+                Ok(_) => panic!("{format} parsed"),
+            }
+        }
+    }
+
+    /// A tiny deterministic generator so the model test needs no crates.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % bound
+        }
+    }
+
+    /// A reference model of `%(if)` evaluation: generate a random tree,
+    /// print it as a format string, and compare the parsed rendering with
+    /// direct evaluation of the generated tree.
+    #[derive(Debug)]
+    enum Model {
+        Text(&'static str),
+        Value(usize),
+        If {
+            equals: Option<&'static str>,
+            negate: bool,
+            test: Vec<Model>,
+            then: Vec<Model>,
+            otherwise: Option<Vec<Model>>,
+        },
+    }
+
+    const VALUES: [&str; 4] = ["", " ", "main", "x y"];
+    const ATOMS: [&str; 4] = ["objecttype", "refname", "symref", "HEAD"];
+    const TEXTS: [&str; 4] = ["a", "b c", "", "%%"];
+
+    fn generate(rng: &mut Lcg, depth: usize) -> Vec<Model> {
+        (0..rng.next(4))
+            .map(|_| match rng.next(if depth == 0 { 2 } else { 3 }) {
+                0 => Model::Text(TEXTS[rng.next(TEXTS.len())]),
+                1 => Model::Value(rng.next(VALUES.len())),
+                _ => Model::If {
+                    equals: [None, Some("main"), Some("")][rng.next(3)],
+                    negate: rng.next(2) == 0,
+                    test: generate(rng, depth - 1),
+                    then: generate(rng, depth - 1),
+                    otherwise: (rng.next(2) == 0).then(|| generate(rng, depth - 1)),
+                },
+            })
+            .collect()
+    }
+
+    fn print(models: &[Model], out: &mut String) {
+        for model in models {
+            match model {
+                Model::Text(text) => out.push_str(text),
+                Model::Value(index) => {
+                    out.push_str("%(");
+                    out.push_str(ATOMS[*index]);
+                    out.push(')');
+                }
+                Model::If {
+                    equals,
+                    negate,
+                    test,
+                    then,
+                    otherwise,
+                } => {
+                    match equals {
+                        None => out.push_str("%(if)"),
+                        Some(value) if *negate => {
+                            out.push_str("%(if:notequals=");
+                            out.push_str(value);
+                            out.push(')');
+                        }
+                        Some(value) => {
+                            out.push_str("%(if:equals=");
+                            out.push_str(value);
+                            out.push(')');
+                        }
+                    }
+                    print(test, out);
+                    out.push_str("%(then)");
+                    print(then, out);
+                    if let Some(otherwise) = otherwise {
+                        out.push_str("%(else)");
+                        print(otherwise, out);
+                    }
+                    out.push_str("%(end)");
+                }
+            }
+        }
+    }
+
+    fn evaluate(models: &[Model], out: &mut Vec<u8>) {
+        for model in models {
+            match model {
+                Model::Text(text) => out.extend_from_slice(text.replace("%%", "%").as_bytes()),
+                Model::Value(index) => out.extend_from_slice(VALUES[*index].as_bytes()),
+                Model::If {
+                    equals,
+                    negate,
+                    test,
+                    then,
+                    otherwise,
+                } => {
+                    let mut tested = Vec::new();
+                    evaluate(test, &mut tested);
+                    let chosen = match equals {
+                        None => !tested.trim_ascii().is_empty(),
+                        Some(value) => (tested == value.as_bytes()) != *negate,
+                    };
+                    if chosen {
+                        evaluate(then, out);
+                    } else if let Some(otherwise) = otherwise {
+                        evaluate(otherwise, out);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_rendering_matches_the_model() -> Result<(), Error> {
+        let mut rng = Lcg(0x005e_ed48);
+        for _ in 0..2000 {
+            let model = generate(&mut rng, 3);
+            let mut text = String::new();
+            print(&model, &mut text);
+            let format = Format::parse(&text)?;
+            let rendered = render_static(&format, &|atom| {
+                let index = match &atom.field {
+                    Field::ObjectType => 0,
+                    Field::RefName(_) => 1,
+                    Field::Symref(_) => 2,
+                    _ => 3,
+                };
+                VALUES[index].as_bytes().to_vec()
+            });
+            let mut expected = Vec::new();
+            evaluate(&model, &mut expected);
+            assert_eq!(rendered, expected, "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shortens_with_strict_and_lenient_ambiguity() {
+        let names: BTreeSet<Vec<u8>> = [
+            b"refs/heads/three".to_vec(),
+            b"refs/remotes/three".to_vec(),
+            b"refs/heads/main".to_vec(),
+            b"refs/remotes/origin/HEAD".to_vec(),
+            b"refs/tags/v1".to_vec(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(shorten(b"refs/heads/three", &names, true), b"heads/three");
+        assert_eq!(shorten(b"refs/heads/three", &names, false), b"three");
+        assert_eq!(
+            shorten(b"refs/remotes/three", &names, false),
+            b"remotes/three"
+        );
+        assert_eq!(
+            shorten(b"refs/remotes/origin/HEAD", &names, true),
+            b"origin"
+        );
+        assert_eq!(shorten(b"refs/heads/main", &names, true), b"main");
+        assert_eq!(shorten(b"refs/tags/v1", &names, true), b"v1");
+        assert_eq!(shorten(b"refs/heads/HEAD", &names, true), b"heads/HEAD");
+    }
+
+    #[test]
+    fn strips_components_from_either_end() {
+        let name = b"refs/heads/a/b";
+        assert_eq!(strip_components(name, Name::Lstrip(2)), b"a/b");
+        assert_eq!(strip_components(name, Name::Lstrip(-1)), b"b");
+        assert_eq!(strip_components(name, Name::Lstrip(9)), b"");
+        assert_eq!(strip_components(name, Name::Lstrip(-9)), name);
+        assert_eq!(strip_components(name, Name::Rstrip(1)), b"refs/heads/a");
+        assert_eq!(strip_components(name, Name::Rstrip(-2)), b"refs/heads");
+        assert_eq!(strip_components(name, Name::Rstrip(9)), b"");
+        assert_eq!(strip_components(name, Name::Rstrip(-9)), name);
+    }
+
+    #[test]
+    fn version_order_compares_numbers_by_value() {
+        assert_eq!(version_compare(b"v1.10", b"v1.9"), Ordering::Greater);
+        assert_eq!(version_compare(b"v1.009", b"v1.9"), Ordering::Equal);
+        assert_eq!(version_compare(b"v2", b"v10"), Ordering::Less);
+        assert_eq!(version_compare(b"a", b"ab"), Ordering::Less);
+    }
+
+    #[test]
+    fn splits_bodies_and_signatures() {
+        assert_eq!(body(b"subject\n"), b"");
+        assert_eq!(body(b"sub\nject\n\n\npara\n"), b"para\n");
+        let (contents, signature) = split_signature(
+            b"msg\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n",
+        );
+        assert_eq!(contents, b"msg\n");
+        assert!(signature.starts_with(b"-----BEGIN PGP"));
+    }
+}
