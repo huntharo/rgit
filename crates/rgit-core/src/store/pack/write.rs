@@ -33,6 +33,11 @@ pub(crate) struct PackWriter<W> {
     window: usize,
     pending: Vec<(Oid, Object)>,
     bases: [VecDeque<Base>; 4],
+    /// Use earlier records as OFS_DELTA bases.
+    offset_deltas: bool,
+    /// Objects the receiver already has, sorted by size: REF_DELTA bases
+    /// for a thin pack that are never written into it.
+    thin: [Vec<(Oid, Base)>; 4],
     #[cfg(test)]
     candidates: usize,
 }
@@ -89,6 +94,8 @@ impl<W: Write> PackWriter<W> {
             window: WINDOW,
             pending: Vec::new(),
             bases: std::array::from_fn(|_| VecDeque::new()),
+            offset_deltas: true,
+            thin: std::array::from_fn(|_| Vec::new()),
             #[cfg(test)]
             candidates: 0,
         }
@@ -103,6 +110,28 @@ impl<W: Write> PackWriter<W> {
 
     pub(crate) fn without_deltas(mut self) -> Self {
         self.delta = false;
+        self
+    }
+
+    /// Permit REF_DELTA records against `bases`, which the receiver must
+    /// already have, and OFS_DELTA records only when `offset_deltas` is set.
+    pub(crate) fn with_thin_bases(
+        mut self,
+        bases: impl IntoIterator<Item = (Oid, Object)>,
+        offset_deltas: bool,
+    ) -> Self {
+        self.delta = true;
+        self.offset_deltas = offset_deltas;
+        for (id, object) in bases {
+            if (BLOCK * 2..=MAX_DELTA_INPUT).contains(&object.data.len()) {
+                self.thin[kind_order(object.kind)].push((id, Base::new(0, 0, object.data)));
+            }
+        }
+        for list in &mut self.thin {
+            list.sort_unstable_by(|(a, left), (b, right)| {
+                (left.data.len(), a).cmp(&(right.data.len(), b))
+            });
+        }
         self
     }
 
@@ -192,7 +221,28 @@ impl<W: Write> PackWriter<W> {
         let bases = &mut self.bases[kind_order(object.kind)];
         if self.delta && (BLOCK * 2..=MAX_DELTA_INPUT).contains(&object.data.len()) {
             let mut candidate = Vec::new();
-            for base in bases.iter().rev() {
+            let thin = &self.thin[kind_order(object.kind)];
+            let near = thin.partition_point(|(_, base)| base.data.len() < object.data.len());
+            let first = near.saturating_sub(self.window / 2);
+            for (base_id, base) in &thin[first..(first + self.window).min(thin.len())] {
+                if object.data.len().abs_diff(base.data.len()) >= record.len() {
+                    continue;
+                }
+                let delta = make_delta(base, &object.data);
+                if delta.len().saturating_add(MIN_SAVING) >= object.data.len() {
+                    continue;
+                }
+                candidate.clear();
+                object_header(&mut candidate, 7, delta.len());
+                candidate.extend_from_slice(base_id.as_bytes());
+                compress_object(&mut candidate, b"", &delta)?;
+                if candidate.len() + MIN_SAVING <= record.len() {
+                    std::mem::swap(&mut record, &mut candidate);
+                    depth = 1;
+                }
+            }
+            let internal = if self.offset_deltas { bases.len() } else { 0 };
+            for base in bases.iter().rev().take(internal) {
                 if base.depth == MAX_DEPTH
                     || object.data.len().abs_diff(base.data.len()) >= record.len()
                 {
@@ -215,10 +265,12 @@ impl<W: Write> PackWriter<W> {
                     depth = base.depth + 1;
                 }
             }
-            if bases.len() == self.window {
-                bases.pop_front();
+            if self.offset_deltas {
+                if bases.len() == self.window {
+                    bases.pop_front();
+                }
+                bases.push_back(Base::new(self.offset, depth, object.data));
             }
-            bases.push_back(Base::new(self.offset, depth, object.data));
         }
         self.write_record(id, &record)
     }

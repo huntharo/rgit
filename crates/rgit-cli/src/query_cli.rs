@@ -934,9 +934,17 @@ fn symbolic_ref(repo: &Repository, out: &mut impl Write, args: &SymbolicRef) -> 
         if args.delete {
             return Err("symbolic-ref -d accepts one name".into());
         }
+        // Like Git, a HEAD switch is logged without `-m` in a worktree
+        // repository unless core.logAllRefUpdates is false.
+        let implicit = (args.reason.is_none()
+            && name == b"HEAD"
+            && repo.work_dir().is_some()
+            && repo.config_bool("core.logallrefupdates")? != Some(false))
+        .then(OsString::new);
         let log = args
             .reason
-            .as_deref()
+            .as_ref()
+            .or(implicit.as_ref())
             .map(|reason| {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
@@ -1040,6 +1048,7 @@ fn check_attr(
     let mut all = false;
     let mut nul = false;
     let mut stdin = false;
+    let mut cached = false;
     let mut separator = None;
     let mut positional = Vec::new();
     for arg in args {
@@ -1061,6 +1070,10 @@ fn check_attr(
                 }
                 b"--stdin" => {
                     stdin = true;
+                    continue;
+                }
+                b"--cached" => {
+                    cached = true;
                     continue;
                 }
                 b"--" => {
@@ -1093,6 +1106,9 @@ fn check_attr(
         Vec::new()
     };
     let mut query = repo.metadata_query(true)?;
+    if cached {
+        query = query.index_attributes_only();
+    }
     paths(path_args, stdin, nul, |arg| {
         let relative = if arg.is_empty() { b"." } else { arg };
         let mut path = normalize(repo, &prefix, relative)?;

@@ -24,3 +24,4 @@ import RgitSpec.RepositoryLifecycle
 import RgitSpec.Bundle
 import RgitSpec.RefFormat
 import RgitSpec.Submodule
+import RgitSpec.ResolveUndo

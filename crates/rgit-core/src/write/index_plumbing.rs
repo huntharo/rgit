@@ -18,7 +18,7 @@ use super::{
     failpoint,
     object::check_object_store,
     refs::RefAnchors,
-    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, validate_names},
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index_with, entry, validate_names},
 };
 
 pub enum ReadTreeMode<'a> {
@@ -51,6 +51,8 @@ pub enum IndexEdit<'a> {
         skip_worktree: Option<bool>,
         assume_unchanged: Option<bool>,
     },
+    /// Restore the conflict stages recorded when `path` was resolved.
+    Unresolve(&'a [u8]),
 }
 
 #[derive(Default)]
@@ -186,7 +188,8 @@ impl Repository {
                 local.sync_object(row.id.oid())?;
             }
         }
-        let bytes = index_bytes(self, state.version, &next)?;
+        // Like Git, rebuilding the index from trees discards resolve-undo data.
+        let bytes = index_bytes(self, state.version, &next, &[])?;
         let checkout = if update_worktree {
             self.inspection_execution_policy()?;
             let wt = local.workdir()?;
@@ -294,7 +297,8 @@ impl Repository {
                 .iter()
                 .map(StoredEntry::kernel_entry)
                 .collect::<Vec<_>>();
-            let bytes = encode_index(self.object_hash(), state.version, &entries)?;
+            let records = state.resolve_undo.after_entries(&entries);
+            let bytes = encode_index_with(self.object_hash(), state.version, &entries, &records)?;
             publish_update(&anchors.git, &snapshot, &bytes)?;
         }
         Ok(issues)
@@ -359,6 +363,7 @@ impl Repository {
                 IndexEdit::Cache { path, .. }
                 | IndexEdit::CacheStage { path, .. }
                 | IndexEdit::Flags { path, .. }
+                | IndexEdit::Unresolve(path)
                 | IndexEdit::Remove(path) => *path,
             };
             validate_path(path)?;
@@ -382,6 +387,7 @@ impl Repository {
             None
         };
         super::index::smudge_racy_entries(&mut state, snapshot.bytes().is_some());
+        let mut resolve_undo = std::mem::take(&mut state.resolve_undo);
         let mut rows: IndexRows = state
             .entries
             .into_iter()
@@ -392,6 +398,17 @@ impl Repository {
         for edit in edits {
             match *edit {
                 IndexEdit::Remove(path) => remove_path(&mut rows, path),
+                IndexEdit::Unresolve(path) => {
+                    let unmerged = (1..=3).any(|stage| rows.contains_key(&(path.to_vec(), stage)));
+                    if !unmerged && let Some(record) = resolve_undo.take(path) {
+                        remove_path(&mut rows, path);
+                        for (stage, slot) in (1..=3).zip(record.stages) {
+                            if let Some((mode, oid)) = slot {
+                                add_stage(&mut rows, path, Leaf { mode, oid }, stage);
+                            }
+                        }
+                    }
+                }
                 IndexEdit::Flags {
                     path,
                     skip_worktree,
@@ -487,7 +504,14 @@ impl Repository {
                 .filter(|row| row.stage == 0)
                 .map(|row| row.path.as_slice()),
         )?;
-        let bytes = index_bytes(self, options.version.unwrap_or(state.version), &rows)?;
+        let records =
+            resolve_undo.after(rows.keys().map(|(path, stage)| (path.as_slice(), *stage)));
+        let bytes = index_bytes(
+            self,
+            options.version.unwrap_or(state.version),
+            &rows,
+            &records,
+        )?;
         if !blobs.is_empty() {
             check_object_store(&anchors.common)?;
         }
@@ -573,6 +597,7 @@ pub(super) fn snapshot(
         Some(bytes) => repo.decode_index(bytes, snapshot.modified())?,
         None => IndexState {
             fsmonitor: None,
+            resolve_undo: Default::default(),
             entries: Vec::new(),
             hash: repo.object_hash(),
             version: 2,
@@ -734,13 +759,18 @@ fn read_rows(
     Ok(rows)
 }
 
-fn index_bytes(repo: &Repository, version: u8, rows: &IndexRows) -> Result<Vec<u8>, Error> {
+fn index_bytes(
+    repo: &Repository,
+    version: u8,
+    rows: &IndexRows,
+    records: &[rgit_kernel::resolve_undo::Record],
+) -> Result<Vec<u8>, Error> {
     validate_index_paths(rows.values())?;
     let entries = rows
         .values()
         .map(StoredEntry::kernel_entry)
         .collect::<Vec<_>>();
-    encode_index(repo.object_hash(), version, &entries)
+    encode_index_with(repo.object_hash(), version, &entries, records)
 }
 
 fn prepare<'a>(

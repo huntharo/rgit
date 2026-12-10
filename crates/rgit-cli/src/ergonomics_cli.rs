@@ -566,6 +566,9 @@ pub(crate) struct CheckoutArgs {
     ours: bool,
     #[arg(long, requires = "paths", conflicts_with = "target")]
     theirs: bool,
+    /// Re-create conflicted merges for the paths, including resolved ones.
+    #[arg(short = 'm', long, requires = "paths", conflicts_with_all = ["target", "ours", "theirs"])]
+    merge: bool,
     pub(crate) target: Option<OsString>,
     #[arg(last = true)]
     pub(crate) paths: Vec<OsString>,
@@ -593,10 +596,18 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
             CheckoutStage::Ours
         } else if args.theirs {
             CheckoutStage::Theirs
+        } else if args.merge {
+            CheckoutStage::Merge
         } else {
             CheckoutStage::Index
         };
-        local.checkout_paths(&paths, target, stage, args.force)?;
+        let recreated = local.checkout_paths_counted(&paths, target, stage, args.force)?;
+        if recreated > 0 {
+            eprintln!(
+                "Recreated {recreated} merge conflict{}",
+                if recreated == 1 { "" } else { "s" }
+            );
+        }
     } else {
         let start = target.unwrap_or(b"HEAD");
         let request = if let Some(name) = &args.create {

@@ -790,7 +790,8 @@ pub(super) fn encode_index(state: &IndexState) -> Result<Vec<u8>, Error> {
         .iter()
         .map(StoredEntry::kernel_entry)
         .collect();
-    super::switch::encode_index(state.hash, state.version, &entries)
+    let records = state.resolve_undo.after_entries(&entries);
+    super::switch::encode_index_with(state.hash, state.version, &entries, &records)
 }
 
 pub(super) fn index_write_version(
@@ -1793,6 +1794,7 @@ impl Repository {
             Some((bytes, modified)) => self.decode_index(bytes, *modified),
             None => Ok(IndexState {
                 fsmonitor: None,
+                resolve_undo: Default::default(),
                 entries: Vec::new(),
                 hash: self.object_hash(),
                 version: 2,
