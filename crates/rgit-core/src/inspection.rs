@@ -1363,7 +1363,7 @@ mod native_index_tests {
                     assert_eq!(&data[eoie + 12..], expected.as_slice());
                 }
                 data.extend_from_slice(hash_bytes(hash, &data)?.as_slice());
-                let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH)?;
+                let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH, None)?;
                 assert_eq!(decoded.resolve_undo.records, records, "v{version}");
                 // An in-place edit keeps the record; the conflict snapshot is empty.
                 let kept = decoded.resolve_undo.after_entries(&entries);
@@ -1379,7 +1379,7 @@ mod native_index_tests {
                 .collect();
             let mut data = encode_native_index(&conflict, 2, hash)?;
             data.extend_from_slice(hash_bytes(hash, &data)?.as_slice());
-            let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH)?;
+            let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH, None)?;
             let after = decoded.resolve_undo.after_entries(&entries);
             assert_eq!(
                 after,
@@ -1396,7 +1396,7 @@ mod native_index_tests {
                 b"REUC\0\0\0\x04x\x000\0",
             )?;
             malformed.extend_from_slice(hash_bytes(hash, &malformed)?.as_slice());
-            assert!(decode_index(&malformed, hash, SystemTime::UNIX_EPOCH).is_err());
+            assert!(decode_index(&malformed, hash, SystemTime::UNIX_EPOCH, None).is_err());
         }
         Ok(())
     }

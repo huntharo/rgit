@@ -468,16 +468,16 @@ pub(crate) fn probe_mtime(store: &store::Repository) -> Result<UntrackedCachePro
             passed += usize::from(moved);
             moved
         };
-        let top = mtime(&worktree, &name)?;
+        let top = mtime(worktree, &name)?;
         settle(top);
         drop(dir.create_new(b"file", 0o644)?);
-        let after_create = mtime(&worktree, &name)?;
+        let after_create = mtime(worktree, &name)?;
         if !step(top, after_create) {
             return Ok(passed);
         }
         settle(after_create);
         dir.mkdir(b"sub")?;
-        let after_mkdir = mtime(&worktree, &name)?;
+        let after_mkdir = mtime(worktree, &name)?;
         if !step(after_create, after_mkdir) {
             return Ok(passed);
         }
@@ -486,7 +486,7 @@ pub(crate) fn probe_mtime(store: &store::Repository) -> Result<UntrackedCachePro
         settle(sub_before.max(after_mkdir));
         drop(sub.create_new(b"inner", 0o644)?);
         let sub_after = mtime(&dir, b"sub")?;
-        if !step(sub_before, sub_after) || mtime(&worktree, &name)? != after_mkdir {
+        if !step(sub_before, sub_after) || mtime(worktree, &name)? != after_mkdir {
             return Ok(passed);
         }
         settle(sub_after);
@@ -497,13 +497,13 @@ pub(crate) fn probe_mtime(store: &store::Repository) -> Result<UntrackedCachePro
         }
         settle(sub_removed);
         dir.unlink(b"file")?;
-        let after_unlink = mtime(&worktree, &name)?;
+        let after_unlink = mtime(worktree, &name)?;
         if !step(after_mkdir, after_unlink) {
             return Ok(passed);
         }
         settle(after_unlink);
         dir.rmdir(b"sub")?;
-        let after_rmdir = mtime(&worktree, &name)?;
+        let after_rmdir = mtime(worktree, &name)?;
         step(after_unlink, after_rmdir);
         Ok(passed)
     })();

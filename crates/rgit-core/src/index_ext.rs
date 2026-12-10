@@ -422,8 +422,11 @@ pub(crate) fn encode_rows(
     Ok(bytes)
 }
 
+/// One framed index extension: its signature and payload.
+pub(crate) type Extension<'a> = ([u8; 4], &'a [u8]);
+
 /// Iterate `(signature, data)` over the extension area of an index body.
-pub(crate) fn extensions(mut area: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, Error> {
+pub(crate) fn extensions(mut area: &[u8]) -> Result<Vec<Extension<'_>>, Error> {
     let mut found = Vec::new();
     while !area.is_empty() {
         let signature: [u8; 4] = take(&mut area, 4)?
