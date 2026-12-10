@@ -94,7 +94,13 @@ impl Repository {
                     },
                     &guard,
                 )?,
-                Task::CommitGraph => self.write_commit_graph()?,
+                Task::CommitGraph => {
+                    // Git's maintenance task appends a split layer.
+                    self.write_commit_graph_with(&super::CommitGraphOptions {
+                        split: Some(super::SplitStrategy::Merge),
+                        ..Default::default()
+                    })?;
+                }
                 Task::PackRefs => pack_refs(&storage)?,
                 Task::Prefetch => transport::prefetch(self, transport).map_err(boxed)?,
                 Task::LooseObjects => {

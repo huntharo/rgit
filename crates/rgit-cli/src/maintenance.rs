@@ -4,8 +4,8 @@ use clap::{Args, Subcommand, ValueEnum};
 use rgit_core::{
     Repository,
     maintenance::{
-        CleanMode, CleanOptions, FsckOptions, GcOptions, MaintenanceOptions, Prune, RepackOptions,
-        Task,
+        CleanMode, CleanOptions, CommitGraphOptions, FsckOptions, GcOptions, MaintenanceOptions,
+        Prune, RepackOptions, SplitStrategy, Task,
     },
 };
 
@@ -90,21 +90,82 @@ impl From<MaintenanceTask> for Task {
 
 #[derive(Subcommand)]
 pub(crate) enum CommitGraph {
-    Write {
-        #[arg(long, required = true)]
-        reachable: bool,
+    Write(Box<CommitGraphWrite>),
+    Verify {
+        /// Verify only the tip layer of a split chain.
+        #[arg(long)]
+        shallow: bool,
+        #[arg(long = "progress", overrides_with = "_no_progress")]
+        _progress: bool,
+        #[arg(long = "no-progress")]
+        _no_progress: bool,
     },
-    Verify,
+}
+
+#[derive(Args)]
+pub(crate) struct CommitGraphWrite {
+    #[arg(long, required = true)]
+    reachable: bool,
+    /// Write a split chain: merge layers by default, or `no-merge` / `replace`.
+    #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "merge")]
+    split: Option<SplitArg>,
+    #[arg(long, value_name = "factor", requires = "split")]
+    size_multiple: Option<u32>,
+    #[arg(long, value_name = "n", requires = "split")]
+    max_commits: Option<usize>,
+    /// Accepted for compatibility; rgit reports no progress.
+    #[arg(long = "progress", overrides_with = "_no_progress")]
+    _progress: bool,
+    #[arg(long = "no-progress")]
+    _no_progress: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum SplitArg {
+    #[value(hide = true)]
+    Merge,
+    NoMerge,
+    Replace,
 }
 
 #[derive(Args)]
 pub(crate) struct Fsck {
     #[arg(long)]
     strict: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_full")]
     full: bool,
+    #[arg(long, overrides_with = "full")]
+    no_full: bool,
     #[arg(long)]
     connectivity_only: bool,
+    #[arg(long, overrides_with = "no_dangling")]
+    dangling: bool,
+    #[arg(long, overrides_with = "dangling")]
+    no_dangling: bool,
+    #[arg(long)]
+    unreachable: bool,
+    #[arg(long)]
+    no_reflogs: bool,
+    #[arg(long)]
+    lost_found: bool,
+    #[arg(long, overrides_with = "no_name_objects")]
+    name_objects: bool,
+    #[arg(long, overrides_with = "name_objects")]
+    no_name_objects: bool,
+    /// The index is always a reachability root; accepted for compatibility.
+    #[arg(long = "cache")]
+    _cache: bool,
+    #[arg(long)]
+    tags: bool,
+    #[arg(long)]
+    root: bool,
+    #[arg(short, long)]
+    verbose: bool,
+    /// Accepted for compatibility; rgit reports no progress.
+    #[arg(long = "progress", overrides_with = "_no_progress")]
+    _progress: bool,
+    #[arg(long = "no-progress")]
+    _no_progress: bool,
 }
 
 #[derive(Args)]
@@ -119,6 +180,83 @@ pub(crate) struct Clean {
     include_ignored: bool,
     #[arg(short = 'X')]
     only_ignored: bool,
+}
+
+fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
+    let report = repo.fsck(FsckOptions {
+        strict: args.strict,
+        connectivity_only: args.connectivity_only,
+        dangling: !args.no_dangling,
+        unreachable: args.unreachable,
+        reflogs: !args.no_reflogs,
+        full: !args.no_full,
+        lost_found: args.lost_found,
+        name_objects: args.name_objects && !args.no_name_objects,
+        tags: args.tags,
+        root: args.root,
+        verbose: args.verbose,
+    })?;
+    let named = |id| {
+        report
+            .name(id)
+            .map(|name| [b" (".as_slice(), name, b")"].concat())
+            .unwrap_or_default()
+    };
+    if args.verbose {
+        let mut err = std::io::stderr().lock();
+        writeln!(err, "Checking object directory")?;
+        for (kind, id) in &report.checked {
+            writeln!(err, "Checking {kind} {id}")?;
+        }
+        for file in &report.auxiliary {
+            writeln!(err, "Verifying {file}")?;
+        }
+        writeln!(
+            err,
+            "Checking connectivity ({} objects)",
+            report.checked.len()
+        )?;
+    }
+    for error in &report.errors {
+        eprintln!("error: {error}");
+    }
+    for tagged in &report.tagged {
+        write!(out, "tagged {} {} (", tagged.kind, tagged.target)?;
+        out.write_all(&tagged.name)?;
+        writeln!(out, ") in {}", tagged.tag)?;
+    }
+    for id in &report.roots {
+        writeln!(out, "root {id}")?;
+    }
+    for link in &report.broken {
+        write!(
+            out,
+            "broken link from {:>7} {}",
+            link.from.0.as_str(),
+            link.from.1
+        )?;
+        out.write_all(&named(link.from.1))?;
+        let kind = link.to.0.map_or("unknown", |kind| kind.as_str());
+        write!(out, "\n              to {kind:>7} {}", link.to.1)?;
+        out.write_all(&named(link.to.1))?;
+        writeln!(out)?;
+    }
+    for (kind, id) in &report.missing {
+        write!(
+            out,
+            "missing {} {id}",
+            kind.map_or("unknown", |kind| kind.as_str())
+        )?;
+        out.write_all(&named(*id))?;
+        writeln!(out)?;
+    }
+    for (kind, id) in &report.unreachable {
+        writeln!(out, "unreachable {kind} {id}")?;
+    }
+    for (kind, id) in &report.dangling {
+        writeln!(out, "dangling {kind} {id}")?;
+    }
+    Ok(report.status)
 }
 
 pub(crate) fn supported(command: &Command) -> bool {
@@ -176,40 +314,33 @@ pub(crate) fn run(
             0
         }
         MaintenanceCommand::CommitGraph {
-            action: CommitGraph::Write { .. },
+            action: CommitGraph::Write(args),
         } => {
-            repo.write_commit_graph()?;
+            repo.write_commit_graph_with(&CommitGraphOptions {
+                split: args.split.map(|split| match split {
+                    SplitArg::Merge => SplitStrategy::Merge,
+                    SplitArg::NoMerge => SplitStrategy::NoMerge,
+                    SplitArg::Replace => SplitStrategy::Replace,
+                }),
+                size_multiple: args.size_multiple,
+                max_commits: args.max_commits,
+            })?;
             0
         }
         MaintenanceCommand::CommitGraph {
-            action: CommitGraph::Verify,
-        } => match repo.verify_commit_graph() {
+            action: CommitGraph::Verify { shallow, .. },
+        } => match if *shallow {
+            repo.verify_commit_graph_shallow()
+        } else {
+            repo.verify_commit_graph()
+        } {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("error: {error}");
                 1
             }
         },
-        MaintenanceCommand::Fsck(args) => {
-            let report = repo.fsck(FsckOptions {
-                strict: args.strict,
-                connectivity_only: args.connectivity_only,
-            })?;
-            for error in report.errors {
-                eprintln!("error: {error}");
-            }
-            for (kind, id) in report.missing {
-                writeln!(
-                    out,
-                    "missing {} {id}",
-                    kind.map_or("unknown", |kind| kind.as_str())
-                )?;
-            }
-            for (kind, id) in report.dangling {
-                writeln!(out, "dangling {kind} {id}")?;
-            }
-            report.status
-        }
+        MaintenanceCommand::Fsck(args) => fsck(repo, args, out)?,
         MaintenanceCommand::Clean(args) => {
             let prefix = worktree_prefix(repo, directory)?;
             let mode = if args.dry_run {

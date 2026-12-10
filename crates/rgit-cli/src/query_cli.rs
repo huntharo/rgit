@@ -276,6 +276,20 @@ pub(crate) fn rev_list(
         writeln!(out, "{count}")?;
         return Ok(0);
     }
+    if !args.count
+        && args.objects
+        && args.use_bitmap_index
+        && !args.left_right
+        && !args.cherry_mark
+        && filters.is_none()
+        && let Some(objects) = repo.bitmap_objects(&revisions, &options)?
+    {
+        // A bitmap traversal prints object names without paths.
+        for (_, id) in objects {
+            writeln!(out, "{id}")?;
+        }
+        return Ok(0);
+    }
     let result = if let Some(filters) = filters {
         repo.rev_list_filtered(&revisions, &options, limits, filters)?
     } else {

@@ -35,3 +35,16 @@ format was written. Selected queries also compare CLI output/status with C Git.
 Separate tests cover a 20,001-commit chain, graph limits/cycles, shallow history,
 malformed/missing/noncommit parents, trusted runtime independence and unchanged
 index/ref state. No worktree/index/ref mutations or executable helpers are added.
+
+## Amendment: generation-pruned ancestor checks (PWR-498)
+
+`is_ancestor` may consult a valid commit-graph before building the full graph.
+It walks back from the descendant, reading parents from the commit objects,
+and skips commits whose graph generation (corrected commit date when GDA2 is
+present, else the topological level) is below the ancestor's. Generations are
+a lower bound for reachability, so pruning cannot change the answer. It falls
+back to the full walk when the graph is missing, unreadable or invalid, when
+a visited row's parents differ from the object, for shallow history and with
+replacement refs. Merge-base selection and rev-list ordering still use the
+date-free algorithm above. A constant-work test compares the pruned answer
+with the full walk on several chain lengths, single and split graphs.

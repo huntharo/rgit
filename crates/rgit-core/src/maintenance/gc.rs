@@ -95,9 +95,6 @@ pub(super) fn gc(
     };
     let graph = repo.config_bool("gc.writeCommitGraph")?.unwrap_or(true);
     let bitmap = repo.config_bool("repack.writeBitmaps")?.unwrap_or(true);
-    if graph && shallow.is_empty() {
-        super::commit_graph::check_split(storage)?;
-    }
     let input = match auto_input {
         Some(input) => input,
         None => Inputs::read_visiting(storage, &mut observe)?,
@@ -159,7 +156,7 @@ pub(super) fn gc(
         pack_refs(storage)?;
     }
     if graph {
-        super::commit_graph::write(storage, reachable.commits)?;
+        super::commit_graph::write(storage, reachable.commits, &Default::default())?;
     }
     Ok(())
 }

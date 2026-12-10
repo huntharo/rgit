@@ -9,6 +9,7 @@ mod repack;
 mod run;
 
 pub use clean::{CleanMode, CleanOptions};
+pub use commit_graph::{CommitGraphOptions, CommitGraphOutcome, SplitStrategy};
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, Prune};
 pub use repack::RepackOptions;
@@ -26,7 +27,6 @@ use crate::{
     status::join,
     store::{
         bitmap::ObjectLinks,
-        loose,
         odb::{Object, ObjectDatabase, ReadSession},
         read_optional,
     },
@@ -165,19 +165,26 @@ impl<'a> Storage<'a> {
     fn roots(&self) -> Result<Roots, Error> {
         let mut roots = self.refs()?;
         self.index_roots(&self.git, &mut roots)?;
-        self.log_and_linked_roots(&mut roots)?;
+        self.log_and_linked_roots(&mut roots, true)?;
         Ok(roots)
     }
 
-    fn log_and_linked_roots(&self, roots: &mut Roots) -> Result<(), Error> {
+    /// Roots from linked worktrees and, when `logs` is set, every reflog.
+    fn log_and_linked_roots(&self, roots: &mut Roots, logs: bool) -> Result<(), Error> {
         let stack = self.stack()?;
         let reftable = stack.is_some();
         if let Some(stack) = stack {
-            self.table_roots(&stack, roots, false)?;
+            if logs {
+                self.table_roots(&stack, roots, false, true)?;
+            }
         } else {
-            self.file_logs(&self.common, roots)?;
+            if logs {
+                self.file_logs(&self.common, roots)?;
+            }
             if self.common.id()? != self.git.id()? {
-                self.file_logs(&self.git, roots)?;
+                if logs {
+                    self.file_logs(&self.git, roots)?;
+                }
                 self.index_roots(&self.common, roots)?;
                 if let Some(head) = self
                     .repo
@@ -202,12 +209,14 @@ impl<'a> Storage<'a> {
                     // A symbolic HEAD's shared branch is already in refs().
                     // A detached HEAD or worktree-local ref lives in this stack.
                     let table = Stack::open_at(&git, hash).map_err(boxed)?;
-                    self.table_roots(&table, roots, true)?;
+                    self.table_roots(&table, roots, true, logs)?;
                 } else {
                     if let Some(head) = self.repo.inspection_ref(&git, &self.common, b"HEAD")? {
                         push_root(roots, head.oid(), Some(ObjectKind::Commit))?;
                     }
-                    self.file_logs(&git, roots)?;
+                    if logs {
+                        self.file_logs(&git, roots)?;
+                    }
                 }
                 self.index_roots(&git, roots)?;
             }
@@ -215,7 +224,13 @@ impl<'a> Storage<'a> {
         Ok(())
     }
 
-    fn table_roots(&self, stack: &Stack, roots: &mut Roots, linked: bool) -> Result<(), Error> {
+    fn table_roots(
+        &self,
+        stack: &Stack,
+        roots: &mut Roots,
+        linked: bool,
+        logs: bool,
+    ) -> Result<(), Error> {
         let table = stack.snapshot().map_err(boxed)?;
         if linked
             && !table.as_ref().is_some_and(|table| {
@@ -249,7 +264,7 @@ impl<'a> Storage<'a> {
                     push_root(roots, Oid::from_bytes(self.hash, &id)?, expected)?;
                 }
             }
-            for entry in table.logs {
+            for entry in table.logs.into_iter().filter(|_| logs) {
                 if let Record::Log(Some(log)) = entry.record {
                     push_root(roots, Oid::from_bytes(self.hash, &log.old)?, None)?;
                     push_root(roots, Oid::from_bytes(self.hash, &log.new)?, None)?;
@@ -455,12 +470,6 @@ fn publish(
     lock.sync_content()?;
     crate::write::failpoint(pause)?;
     lock.publish_synced()
-}
-
-fn checksummed(hash: HashKind, mut body: Vec<u8>) -> Result<Vec<u8>, Error> {
-    let checksum = loose::checksum(hash, body.as_slice())?;
-    body.extend_from_slice(checksum.as_bytes());
-    Ok(body)
 }
 
 #[cfg(test)]

@@ -1795,6 +1795,7 @@ impl Repository {
             None => Ok(IndexState {
                 fsmonitor: None,
                 resolve_undo: Default::default(),
+                cache_tree: Vec::new(),
                 entries: Vec::new(),
                 hash: self.object_hash(),
                 version: 2,
