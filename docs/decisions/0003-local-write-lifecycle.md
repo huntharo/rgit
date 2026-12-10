@@ -216,3 +216,21 @@ cache entry was being forgotten.
 | `rerere.before-image` | Complete image in the lockfile. The old cache contents and tracking record are visible. |
 | `rerere.before-worktree` | The cached resolution was found and the original conflict file is visible. |
 | `rerere.before-tracking` | For recording, updated cache images are durable and the old tracking record is visible. For `forget`, the reusable cache pair is intact and the old tracking record is visible. |
+
+## Reflog expiry and in-place trailer edits
+
+Reflog expiry computes the retention policy before publishing. Files refs
+are compared under the reference lock, and the byte image is compared
+under the log lock. Publish the complete log before any requested direct
+ref update. A crash before either rename leaves that file's previous image.
+If the log was published and the direct ref still has its original value,
+a retry with `--updateref` uses the newest retained entry after the
+interrupted writer's stale locks have been removed. Reftable expires and
+rewrites records under the stack and input locks and publishes the new log
+records and direct refs in one list rename. Interrupted writes can leave an
+unlisted table for later maintenance.
+
+In-place trailer editing stages the replacement in the file's anchored
+parent directory, preserves its permissions, and verifies the original
+identity and bytes under its lock before publication. Each file is
+published independently when the invocation contains multiple files.

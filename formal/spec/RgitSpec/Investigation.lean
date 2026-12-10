@@ -49,4 +49,24 @@ theorem replay_preserves_foreign_state {α : Type} [DecidableEq α]
     replayFile old next actual = none := by
   simp [replayFile, differentOld, differentNext]
 
+/-- Files expiry holds the ref lock across both renames. A fresh observer can
+see the old ref with the retained log if the process stops between renames. -/
+inductive ExpiryCut
+  | beforeLog | afterLog | afterRef
+
+def expiryObservation {α β : Type} (before after : α × β) :
+    ExpiryCut → α × β
+  | .beforeLog => before
+  | .afterLog => (before.1, after.2)
+  | .afterRef => after
+
+theorem expired_ref_requires_retained_log {α β : Type} (before after : α × β)
+    (cut : ExpiryCut) (changed : before.1 ≠ after.1)
+    (observed : (expiryObservation before after cut).1 = after.1) :
+    (expiryObservation before after cut).2 = after.2 := by
+  cases cut with
+  | beforeLog => exact False.elim (changed observed)
+  | afterLog => rfl
+  | afterRef => rfl
+
 end RgitSpec.Investigation

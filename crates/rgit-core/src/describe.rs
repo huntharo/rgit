@@ -11,17 +11,21 @@ use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
 #[derive(Default)]
 pub struct DescribeOptions<'a> {
     pub tags: bool,
+    pub all: bool,
+    pub first_parent: bool,
     pub always: bool,
     pub exact_match: bool,
     pub long: bool,
     pub abbrev: Option<usize>,
     pub dirty: Option<&'a [u8]>,
     pub patterns: &'a [&'a BStr],
+    pub exclude: &'a [&'a BStr],
 }
 
 struct Tag {
     name: Vec<u8>,
     date: Option<i64>,
+    priority: u8,
 }
 
 impl Repository {
@@ -52,43 +56,60 @@ impl Repository {
         let mut pattern_budget = glob::budget();
         for reference in self
             .inner
-            .query_refs(|name| name.starts_with(b"refs/tags/"), true)?
+            .query_refs(|name| options.all || name.starts_with(b"refs/tags/"), true)?
         {
-            let Some(name) = reference.name.strip_prefix(b"refs/tags/") else {
-                continue;
+            let tag = reference.name.strip_prefix(b"refs/tags/");
+            let name = if options.all {
+                reference
+                    .name
+                    .strip_prefix(b"refs/")
+                    .unwrap_or(&reference.name)
+            } else {
+                tag.unwrap_or(&reference.name)
             };
-            let mut matched = options.patterns.is_empty();
-            for pattern in options.patterns {
-                pattern_budget = pattern_budget
-                    .checked_sub(pattern.len().saturating_mul(name.len() + 1))
-                    .ok_or(crate::store::Error::Limit("describe tag matching"))?;
-                if glob::wild(pattern, name, false, false) {
-                    matched = true;
-                    break;
+            let pattern_name = tag
+                .or_else(|| reference.name.strip_prefix(b"refs/heads/"))
+                .or_else(|| reference.name.strip_prefix(b"refs/remotes/"));
+            let mut matches = |patterns: &[&BStr]| -> Result<bool, Error> {
+                let Some(name) = pattern_name else {
+                    return Ok(false);
+                };
+                for pattern in patterns {
+                    pattern_budget = pattern_budget
+                        .checked_sub(pattern.len().saturating_mul(name.len() + 1))
+                        .ok_or(crate::store::Error::Limit("describe tag matching"))?;
+                    if glob::wild(pattern, name, false, false) {
+                        return Ok(true);
+                    }
                 }
-            }
-            if !matched {
+                Ok(false)
+            };
+            if (!options.patterns.is_empty() && !matches(options.patterns)?)
+                || matches(options.exclude)?
+            {
                 continue;
             }
             let raw = reader.read(reference.oid)?;
-            let (name, date) = if raw.kind == ObjectKind::Tag.kernel() {
-                let mut name = name;
+            let (name, date, priority) = if tag.is_some() && raw.kind == ObjectKind::Tag.kernel() {
+                let mut embedded = tag.unwrap_or_default();
                 let mut date = i64::MIN;
                 for line in raw
                     .data
                     .split(|&byte| byte == b'\n')
                     .take_while(|line| !line.is_empty())
                 {
-                    if let Some(tag) = line.strip_prefix(b"tag ") {
-                        name = tag;
+                    if let Some(value) = line.strip_prefix(b"tag ") {
+                        embedded = value;
                     }
                     if let Some(tagger) = line.strip_prefix(b"tagger ") {
                         date = Person::parse(tagger)?.seconds;
                     }
                 }
-                (name, Some(date))
-            } else if options.tags && raw.kind == ObjectKind::Commit.kernel() {
-                (name, None)
+                (embedded, Some(date), 2)
+            } else if tag.is_some() && (options.tags || options.all) {
+                (name, None, 1)
+            } else if options.all {
+                (name, None, 0)
             } else {
                 continue;
             };
@@ -96,21 +117,48 @@ impl Repository {
             if object.kind != ObjectKind::Commit.kernel() {
                 continue;
             }
-            let entry = tags.entry(target.into()).or_insert_with(|| Tag {
-                name: name.to_vec(),
+            let name = if options.all && priority == 2 {
+                [b"tags/".as_slice(), name].concat()
+            } else {
+                name.to_vec()
+            };
+            let candidate = Tag {
+                name,
                 date,
-            });
-            if date > entry.date {
-                *entry = Tag {
-                    name: name.to_vec(),
-                    date,
-                };
+                priority,
+            };
+            let entry = tags.entry(target.into());
+            match entry {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(candidate);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry)
+                    if (priority, date) > (entry.get().priority, entry.get().date) =>
+                {
+                    entry.insert(candidate);
+                }
+                _ => {}
             }
         }
         let candidate = if let Some(tag) = tags.get(&id) {
             Some((tag, 0))
         } else if options.exact_match || tags.is_empty() {
             None
+        } else if options.first_parent {
+            let mut walk = QueryWalk::new(self, GraphLimits::default())?;
+            let mut next = Some(id);
+            let mut found = None;
+            for distance in 0..=GraphLimits::default().max_commits {
+                let Some(current) = next else {
+                    break;
+                };
+                if let Some(tag) = tags.get(&current) {
+                    found = Some((tag, distance));
+                    break;
+                }
+                next = walk.node(current)?.parents.first().copied();
+            }
+            found
         } else {
             let mut walk = QueryWalk::new(self, GraphLimits::default())?;
             nearest_tag(&mut walk, id, &tags)?
@@ -272,6 +320,7 @@ mod tests {
                 Tag {
                     name: format!("tag-{size}").into_bytes(),
                     date: None,
+                    priority: 1,
                 },
             );
         }

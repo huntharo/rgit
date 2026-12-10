@@ -21,18 +21,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: actions/cache@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        id: anneal-cache
+        with:
+          path: ~/.cargo/bin/cargo-anneal
+          key: cargo-anneal-0.2.0-alpha.16-rustc-1.100.1-${{ runner.os }}-${{ runner.arch }}
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install pinned Anneal release
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          cargo +1.100.1 install --locked --version '=0.2.0-alpha.16' cargo-anneal
-          cargo +1.100.1 anneal setup --clear-old
+        if: steps.anneal-cache.outputs.cache-hit != 'true'
+        run: cargo +1.100.1 install --locked --version '=0.2.0-alpha.16' cargo-anneal
+      - name: Set up Anneal
+        run: cargo +1.100.1 anneal setup --clear-old
       - name: Verify and inspect the selected unit
         run: |
           mkdir -p target/anneal-receipts
           cargo anneal verify --request formal/anneal/request.json --receipt-out target/anneal-receipts/kernel.json
           cargo anneal inspect target/anneal-receipts/kernel.json
       - name: Reject kernel mutations
-        run: python3 formal/anneal/check_mutations.py --receipt-out target/anneal-receipts/dag-mutant.json
+        run: python3 formal/anneal/check_mutations.py --jobs 4 --receipt-out target/anneal-receipts/dag-mutant.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

@@ -2,11 +2,13 @@
 """Require Anneal to reject changes to checked kernel predicates with clean v3 proof failures."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -14,7 +16,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt-out", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="check roots and mutation sites without running Anneal")
+    parser.add_argument("--jobs", type=int, default=1, help="maximum simultaneous mutation proofs")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if not args.dry_run and args.receipt_out is None:
         parser.error("--receipt-out is required for a verification run")
     dag_receipt = (args.receipt_out or Path("dag-mutant.json")).resolve()
@@ -22,7 +27,7 @@ def main():
     request = json.loads((here / "request.json").read_text())
     if args.dry_run:
         check_structure(here, request)
-    for source, original, replacement, receipt in [
+    mutations = [
         ("src/commit_graph.rs", "first & 128 != 0", "first & 64 != 0",
          dag_receipt.with_name("commit-graph-mutant.json")),
         ("src/pack.rs", "(byte >> 4) & 7", "(byte >> 4) & 3",
@@ -56,15 +61,29 @@ def main():
          dag_receipt.with_name("merge-choice-mutant.json")),
         ("src/merge.rs", "byte == 0", "byte == 1",
          dag_receipt.with_name("merge-binary-mutant.json")),
-    ]:
-        if args.dry_run:
+    ]
+    receipts = [receipt for _, _, _, receipt in mutations]
+    if len(set(receipts)) != len(receipts):
+        parser.error("--receipt-out collides with another mutation receipt")
+    if args.dry_run:
+        for source, original, _, _ in mutations:
             path = here / request["compilation"]["source_root"] / source
             if source not in request["compilation"]["source_files"] or path.read_text().count(original) != 1:
                 raise SystemExit(f"Expected one mutation site for {source}: {original}")
-        else:
-            check_mutation(source, original, replacement, receipt)
-    if args.dry_run:
         print("Anneal root order, proof structure and mutation sites checked.")
+        return
+
+    failed = False
+    with ThreadPoolExecutor(max_workers=min(args.jobs, len(mutations))) as pool:
+        futures = [pool.submit(check_mutation, *mutation) for mutation in mutations]
+        for (_, _, _, receipt), future in zip(mutations, futures):
+            try:
+                print(future.result())
+            except (OSError, ValueError, RuntimeError) as error:
+                failed = True
+                print(f"{receipt.name}: {error}", file=sys.stderr)
+    if failed:
+        raise SystemExit(1)
 
 
 def check_structure(here, request):
@@ -88,7 +107,7 @@ def check_mutation(filename, original, replacement, receipt_path):
     here = Path(__file__).resolve().parent
     request = json.loads((here / "request.json").read_text())
     source = (here / request["compilation"]["source_root"]).resolve()
-    request["proof"]["source_root"] = str(here)
+    proof_source = (here / request["proof"]["source_root"]).resolve()
 
     with tempfile.TemporaryDirectory(prefix="rgit-anneal-mutant-") as temporary:
         root = Path(temporary)
@@ -98,14 +117,22 @@ def check_mutation(filename, original, replacement, receipt_path):
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / name, destination)
 
+        proof = root / "proof"
+        for module in request["proof"]["sources"]:
+            relative = module["path"]
+            destination = proof / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(proof_source / relative, destination)
+
         path = mutant / filename
         rust = path.read_text()
         if rust.count(original) != 1:
-            raise SystemExit(f"Expected one mutation site for {filename}")
+            raise RuntimeError(f"Expected one mutation site for {filename}")
         path.write_text(rust.replace(original, replacement))
         receipt_path.unlink(missing_ok=True)
 
         request["compilation"]["source_root"] = str(mutant)
+        request["proof"]["source_root"] = str(proof)
         mutated_request = root / "request.json"
         mutated_request.write_text(json.dumps(request))
         result = subprocess.run(
@@ -115,16 +142,27 @@ def check_mutation(filename, original, replacement, receipt_path):
                 "--receipt-out", str(receipt_path),
             ],
             check=False,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            errors="replace",
         )
         if result.returncode != 1:
-            raise SystemExit(f"Expected verification rejection (exit 1), got {result.returncode}")
-        receipt = json.loads(receipt_path.read_text())
-        if (receipt.get("schema_version") != 3
+            raise RuntimeError(
+                f"Expected verification rejection (exit 1), got {result.returncode}\n"
+                f"{result.stdout}{result.stderr}"
+            )
+        try:
+            receipt = json.loads(receipt_path.read_text())
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"Cannot read mutation receipt: {error}\n{result.stdout}{result.stderr}") from error
+        if (not isinstance(receipt, dict)
+                or receipt.get("schema_version") != 3
                 or receipt.get("status") != "proof_failed"
                 or receipt.get("reason")
                 or receipt.get("taint_reasons")):
-            raise SystemExit(f"Mutation did not yield a clean proof rejection: {receipt}")
-    print(f"Anneal rejected the {filename} mutant with an untainted Receipt v3 proof failure.")
+            raise RuntimeError(f"Mutation did not yield a clean proof rejection: {receipt}")
+    return f"Anneal rejected {receipt_path.name} with an untainted Receipt v3 proof failure."
 
 
 if __name__ == "__main__":

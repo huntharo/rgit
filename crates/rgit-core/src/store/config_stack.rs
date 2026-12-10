@@ -439,7 +439,7 @@ fn is_remote_url(entry: &Entry) -> bool {
     entry.section.as_ref() == b"remote" && entry.subsection.is_some() && entry.name == b"url"
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Error> {
+pub(crate) fn read_file(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, Error> {
     let path = match path.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

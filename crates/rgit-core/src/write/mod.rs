@@ -40,6 +40,7 @@ pub use notes::NoteEdit;
 pub(crate) mod object;
 mod plumbing_write;
 mod rebase;
+pub mod reflog_expire;
 mod refs;
 mod refs_migrate;
 mod remote;

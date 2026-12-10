@@ -278,7 +278,12 @@ pub fn run(
     match command {
         Command::History(HistoryCommand::Log(args)) => {
             let repo = Repository::discover_history(directory)?;
-            let format = args.pretty.format(&repo)?;
+            let format = args.pretty.format(
+                &repo,
+                directory,
+                overrides,
+                args.filters.has_identity_pattern(),
+            )?;
             let paths = if args.paths.is_empty() {
                 Vec::new()
             } else {
@@ -307,7 +312,7 @@ pub fn run(
                 .iter()
                 .map(|name| os_bytes(name))
                 .collect::<Result<Vec<_>>>()?;
-            let history = repo.history_filtered(
+            let history = repo.history_filtered_with_mailmap(
                 &revisions,
                 &HistoryOptions {
                     walk: args.walk.options(),
@@ -326,6 +331,7 @@ pub fn run(
                     decorate,
                     abbreviation: args.pretty.abbrev,
                 },
+                Some(format.mailmap()),
             )?;
             let mut output = Vec::new();
             let mut verifier = args.show_signature.then(|| Verifier::new(&repo));
@@ -341,7 +347,7 @@ pub fn run(
         }
         Command::Daily(DailyCommand::Show(args)) => {
             let repo = Repository::discover_history(directory)?;
-            let format = args.pretty.format(&repo)?;
+            let format = args.pretty.format(&repo, directory, overrides, false)?;
             let diff = if args.stat || args.shortstat || args.numstat {
                 HistoryDiff::Stat
             } else if args.name_only {
