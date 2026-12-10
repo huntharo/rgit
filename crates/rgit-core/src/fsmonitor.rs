@@ -64,6 +64,7 @@ pub fn with_hook<T>(
     run()
 }
 
+#[derive(Clone)]
 pub(crate) struct Token {
     version: u8,
     value: Vec<u8>,

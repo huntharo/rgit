@@ -453,6 +453,74 @@ def existing_repo_status(args):
             "git": git([args.git, "--version"], env).decode().strip(), "rows": rows}
 
 
+SYNTHETIC_CONFIGS = {
+    "stock": {},
+    "trust": {"rgit.trustStatCache": "true", "core.untrackedCache": "true"},
+    "monitor": {"rgit.trustStatCache": "true", "core.untrackedCache": "true",
+                "core.fsmonitor": "true"},
+}
+
+
+def make_synthetic(args, root):
+    """Build a reproducible worktree with C Git: eight small files per leaf
+    directory under a three-level fanout, one packed commit, and a little
+    staged, modified and untracked state so status has something to say."""
+    repo = root / "synthetic"
+    repo.mkdir()
+    env = isolated_env(repo)
+    git([args.git, "init", "-q", repo], env)
+    for number in range(args.synthetic_files):
+        leaf = number // 8
+        directory = repo / f"p{leaf // 4096:03}" / f"q{leaf // 64 % 64:02}" / f"r{leaf % 64:02}"
+        if number % 8 == 0:
+            directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"file{number % 8}.txt").write_bytes(b"line %d\n" % number)
+    git([args.git, "-C", repo, "add", "-A"], env)
+    git([args.git, "-C", repo, "commit", "-q", "-m", "synthetic"], env)
+    git([args.git, "-C", repo, "gc", "-q"], env)
+    (repo / "p000" / "q00" / "r00" / "file0.txt").write_bytes(b"modified\n")
+    (repo / "p000" / "q00" / "r01" / "file1.txt").write_bytes(b"staged\n")
+    git([args.git, "-C", repo, "add", "p000/q00/r01/file1.txt"], env)
+    (repo / "untracked.txt").write_bytes(b"new\n")
+    (repo / "p000" / "new-directory").mkdir()
+    (repo / "p000" / "new-directory" / "file.txt").write_bytes(b"new\n")
+    return repo
+
+
+def synthetic_status(args):
+    """Measure status on a fresh synthetic worktree in each configuration."""
+    # A short root keeps `.git/fsmonitor--daemon.ipc` within the Unix socket
+    # path limit (104 bytes on macOS); rgit declines a longer monitor path.
+    root = "/tmp" if Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="rgs-", dir=root) as scratch:
+        repo = make_synthetic(args, Path(scratch))
+        args.existing_repo = repo
+        runs = []
+        for name in args.synthetic_configs:
+            env = isolated_env(repo)
+            env.pop("GIT_OPTIONAL_LOCKS")
+            keys = {key for config in SYNTHETIC_CONFIGS.values() for key in config}
+            for key in sorted(keys):
+                subprocess.run([args.git, "-C", str(repo), "config", "--local", "--unset-all", key],
+                               env=env, capture_output=True, check=False)
+            for key, value in SYNTHETIC_CONFIGS[name].items():
+                git([args.git, "-C", repo, "config", "--local", key, value], env)
+            try:
+                # C Git refreshes stat data and writes its extensions; both
+                # tools then read the same index without rewriting it.
+                for _ in range(2):
+                    git([args.git, "-C", repo, "status", "--porcelain=v1"], env)
+                print(f"-- synthetic {args.synthetic_files} files, {name}", flush=True)
+                data = existing_repo_status(args)
+            finally:
+                if name == "monitor":
+                    subprocess.run([args.git, "-C", str(repo), "fsmonitor--daemon", "stop"],
+                                   env=env, capture_output=True, check=False)
+            data["configuration"] = name
+            runs.append(data)
+    return {"synthetic_files": args.synthetic_files, "runs": runs}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
@@ -474,12 +542,24 @@ def main():
                         default=("status", "status-uno"))
     parser.add_argument("--require-same-output", action="store_true",
                         help="fail when rgit and C Git print different status bytes")
+    parser.add_argument("--synthetic-files", type=int,
+                        help="measure status on a generated worktree with this many files")
+    parser.add_argument("--synthetic-configs", nargs="+", choices=tuple(SYNTHETIC_CONFIGS),
+                        default=tuple(SYNTHETIC_CONFIGS))
     args = parser.parse_args()
     if not hasattr(os, "wait4"):
         parser.error("per-child peak RSS requires Unix wait4")
     if args.samples < 1 or not 0 <= args.min_bundle_mib <= 64 or min(args.latency_ms, args.stream_mbps) < 0:
         parser.error("invalid sample count or transport parameters")
     args.samples = 1 if args.quick else args.samples
+    if args.synthetic_files is not None:
+        if not 1000 <= args.synthetic_files <= 2_000_000:
+            parser.error("--synthetic-files must be between 1000 and 2000000")
+        data = synthetic_status(args)
+        if args.json:
+            args.json.parent.mkdir(parents=True, exist_ok=True)
+            args.json.write_text(json.dumps(data, indent=2) + "\n")
+        return
     if args.existing_repo or args.status_only:
         if not args.existing_repo:
             parser.error("--status-only requires --existing-repo")

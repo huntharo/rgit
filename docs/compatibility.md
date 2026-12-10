@@ -368,6 +368,12 @@ SKIP_WORKTREE. Full-index consumers expand those trees from the object store.
 `ls-files --sparse --stage` lists stored directory entries without opening
 their trees when no pathspec or worktree selection is given. Trees and index
 paths retain byte ordering and conflict stages. Malformed paths fail.
+Read-only commands decode the index into one contiguous byte image with
+fixed-size row offsets ([ADR-0009](decisions/0009-slab-index-reader.md)).
+That reader accepts exactly what the owned reader accepts. For indexes of
+4 MiB or more it verifies the checksum on a helper thread while status
+resolves `HEAD`. Nothing derived from the index is used unless the checksum
+matches, and a mismatch is reported before structural errors.
 Status, diff and listing never refresh or write an index, store a Git blob, or
 acquire an index lock. Tests snapshot repository and worktree bytes around inspection;
 those snapshots do not detect same-byte rewrites or metadata-only touches.
@@ -393,7 +399,12 @@ exclude sources and directory list still match. It rescans directories
 that are reported or whose stat data changed. A changed `.gitignore` falls
 back to the full walk. Under this setting, a shared-mapping write that
 preserves size, times and inode is not seen, as in C Git. Status never
-refreshes the index or its extensions; C Git keeps them current. rgit reads
+refreshes the index or its extensions; C Git keeps them current. rgit
+connects to the builtin monitor daemon by the socket's absolute path. When
+`.git/fsmonitor--daemon.ipc` is longer than the platform's Unix socket path
+limit (104 bytes on macOS), rgit cannot connect. It then declines the
+monitor and checks every row's stat data, while C Git still uses the
+daemon. rgit reads
 no global excludes file, so it does not reuse a cache that consulted one.
 Stat comparisons include nanoseconds, so rgit can read a file that a
 seconds-only C Git build trusts.
@@ -421,6 +432,13 @@ as U; requesting an unsupported patch is an error before any stdout is written.
 executed. Diff output need not choose the same hunks as C Git; patch tests apply
 the result with C Git and compare resulting tree IDs. Output and file contents
 are buffered; there is no total-memory bound for large files or patches yet.
+
+Known diff differences, recorded by `crates/rgit-cli/tests/real_world_parity.rs`:
+- `diff A..B` and `diff A...B` operands are refused as unsupported revision
+  syntax. C Git treats them as two-revision diffs. `diff A B` is supported.
+- Revision diffs detect renames only with `-M`. C Git detects them by default.
+- `--stat` neither shortens long names with `.../` to fit 80 columns nor
+  scales the graph bars as C Git does.
 
 Before reading worktree content or attribute/ignore metadata, inspection rejects
 symlinked tracked parents, special tracked leaves and symlink/special metadata
