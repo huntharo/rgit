@@ -54,10 +54,32 @@ pub(crate) struct LsFilesArgs {
     stage: bool,
     #[arg(short, long)]
     unmerged: bool,
+    #[arg(short, long)]
+    killed: bool,
+    /// Prefix each path with its status tag.
+    #[arg(short = 't')]
+    tags: bool,
+    /// Like -t, with lowercase tags for assume-unchanged entries.
+    #[arg(short = 'v')]
+    lowercase_tags: bool,
     #[arg(long)]
     sparse: bool,
     #[arg(long)]
     exclude_standard: bool,
+    #[arg(short = 'x', long = "exclude", value_name = "PATTERN")]
+    excludes: Vec<OsString>,
+    #[arg(short = 'X', long = "exclude-from", value_name = "FILE")]
+    exclude_from: Vec<OsString>,
+    #[arg(long = "directory")]
+    show_directory: bool,
+    #[arg(long)]
+    no_empty_directory: bool,
+    #[arg(long)]
+    full_name: bool,
+    #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "auto")]
+    abbrev: Option<String>,
+    #[arg(long)]
+    eol: bool,
     #[arg(short = 'z')]
     nul: bool,
     paths: Vec<OsString>,
@@ -109,34 +131,7 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
     let out = &mut std::io::BufWriter::with_capacity(64 * 1024, out);
     let code = match command {
         ListingCommand::ShowRef(args) => show_ref(&repo, args, out)?,
-        ListingCommand::LsFiles(args) => {
-            let prefix = prefix(&repo, directory)?;
-            let paths = listing_paths(&prefix, &args.paths)?;
-            let rows = repo.list_files(
-                &FileSelection {
-                    cached: args.cached,
-                    others: args.others,
-                    ignored: args.ignored,
-                    modified: args.modified,
-                    deleted: args.deleted,
-                    stage: args.stage,
-                    sparse: args.sparse && prefix.is_empty(),
-                    unmerged: args.unmerged,
-                    exclude_standard: args.exclude_standard,
-                },
-                &paths,
-            )?;
-            for path in rows.others {
-                write_entry_path(out, &relative(&prefix, &path), args.nul, false)?;
-            }
-            for row in rows.index {
-                if args.stage || args.unmerged {
-                    write!(out, "{:06o} {} {}\t", row.mode, row.id, row.stage)?;
-                }
-                write_entry_path(out, &relative(&prefix, &row.path), args.nul, false)?;
-            }
-            0
-        }
+        ListingCommand::LsFiles(args) => ls_files(&repo, directory, args, out)?,
         ListingCommand::LsTree(args) => {
             let prefix = if args.full_tree {
                 Vec::new()
@@ -176,6 +171,102 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
     };
     out.flush()?;
     Ok(Some(code))
+}
+
+fn ls_files(
+    repo: &Repository,
+    directory: &Path,
+    args: &LsFilesArgs,
+    out: &mut impl Write,
+) -> Result<u8> {
+    let prefix = prefix(repo, directory)?;
+    let paths = listing_paths(&prefix, &args.paths)?;
+    let exclude_files = args
+        .exclude_from
+        .iter()
+        .map(|file| std::fs::read(directory.join(file)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let excludes = args
+        .excludes
+        .iter()
+        .map(|pattern| os_bytes(pattern).map(|bytes| bytes.to_vec()))
+        .collect::<Result<Vec<_>>>()?;
+    let rows = repo.list_files(
+        &FileSelection {
+            cached: args.cached,
+            others: args.others,
+            ignored: args.ignored,
+            modified: args.modified,
+            deleted: args.deleted,
+            stage: args.stage,
+            sparse: args.sparse && prefix.is_empty(),
+            unmerged: args.unmerged,
+            exclude_standard: args.exclude_standard,
+            killed: args.killed,
+            directory: args.show_directory,
+            no_empty_directory: args.no_empty_directory,
+            excludes,
+            exclude_files,
+            eol: args.eol,
+        },
+        &paths,
+    )?;
+    let shown_prefix: &[u8] = if args.full_name { &[] } else { &prefix };
+    let tagged = args.tags || args.lowercase_tags;
+    let eol = |out: &mut dyn Write, info: Option<&rgit_core::LineEndings>| -> Result<()> {
+        if let Some(info) = info {
+            write!(out, "i/{:<5} w/{:<5} attr/", info.index, info.worktree)?;
+            out.write_all(&info.attributes)?;
+            let pad = 17usize.saturating_sub(info.attributes.len());
+            out.write_all(&b" ".repeat(pad))?;
+            out.write_all(b"\t")?;
+        }
+        Ok(())
+    };
+    for (index, path) in rows.others.iter().enumerate() {
+        if tagged {
+            out.write_all(b"? ")?;
+        }
+        eol(out, rows.others_eol.get(index))?;
+        write_entry_path(out, &relative(shown_prefix, path), args.nul, false)?;
+    }
+    for path in &rows.killed {
+        if tagged {
+            out.write_all(b"K ")?;
+        }
+        write_entry_path(out, &relative(shown_prefix, path), args.nul, false)?;
+    }
+    for (index, row) in rows.index.iter().enumerate() {
+        if tagged {
+            let tag = rows.tags.get(index).copied().unwrap_or(b'H');
+            let tag = if args.lowercase_tags && row.assume_unchanged {
+                tag.to_ascii_lowercase()
+            } else {
+                tag
+            };
+            out.write_all(&[tag, b' '])?;
+        }
+        if args.stage || args.unmerged {
+            let id = match args.abbrev.as_deref() {
+                None => row.id.to_string(),
+                Some("auto") => repo.abbreviate(row.id)?,
+                Some(length) => {
+                    let length = length
+                        .parse::<usize>()
+                        .map_err(|error| rgit_core::Error::Other(Box::new(error)))?;
+                    if length == 0 || length >= row.id.to_string().len() {
+                        row.id.to_string()
+                    } else {
+                        repo.abbreviate_to(row.id, Some(length.max(4)))?
+                    }
+                }
+            };
+            write!(out, "{:06o} {} {}\t", row.mode, id, row.stage)?;
+        }
+        eol(out, rows.index_eol.get(index))?;
+        write_entry_path(out, &relative(shown_prefix, &row.path), args.nul, false)?;
+    }
+    Ok(0)
 }
 
 fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Result<u8> {

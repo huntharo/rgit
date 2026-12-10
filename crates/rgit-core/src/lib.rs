@@ -179,12 +179,14 @@ pub use diff_no_index::diff_no_index;
 pub use replace::without_objects as without_replace_objects;
 
 mod graph;
-pub use graph::GraphLimits;
+pub use graph::{GraphLimits, NoSuchRef};
 mod index_ext;
 pub use index_ext::policy::{SplitRequest, UntrackedCacheProbe, UntrackedRequest};
 mod inspection;
 mod query_list;
-pub use query_list::{FileListing, FileSelection, TreeListing, TreeSelection};
+pub use query_list::{
+    FileListing, FileSelection, LineEndings, ListingError, TreeListing, TreeSelection,
+};
 pub mod log_show;
 pub mod mailmap;
 pub mod maintenance;

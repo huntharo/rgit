@@ -169,6 +169,8 @@ pub struct HistoryEntry {
     pub files: Vec<FileChange>,
     pub name_status: bool,
     pub diff: CommitDiff,
+    /// A `--boundary`, `--left-right` or `--cherry-mark` marker byte.
+    pub mark: Option<u8>,
 }
 
 pub enum ShowObject {
@@ -378,6 +380,7 @@ impl Repository {
             files,
             name_status: style == HistoryDiff::NameStatus,
             diff,
+            mark: None,
         })
     }
 

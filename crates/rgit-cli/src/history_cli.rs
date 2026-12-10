@@ -12,7 +12,7 @@ use rgit_core::{
     Error, Repository,
     history_filter::FilterOptions,
     patch_id::{self, Mode},
-    rev_list::RevListOptions,
+    rev_list::{PatchEquivalence, RevListOptions},
     store::{self, HashKind},
 };
 
@@ -90,6 +90,99 @@ pub(crate) fn history_date(value: &str) -> Result<i64> {
         .ok_or_else(|| format!("invalid history date '{value}'").into())
 }
 
+/// Graph selection options shared by `log` and `rev-list`.
+#[derive(Args)]
+pub struct GraphArgs {
+    #[command(flatten)]
+    parents: ParentArgs,
+    #[arg(
+        long,
+        value_name = "COMMIT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        action = clap::ArgAction::Append
+    )]
+    ancestry_path: Vec<OsString>,
+    /// Synonym for --right-only --cherry-mark --no-merges.
+    #[arg(long)]
+    cherry: bool,
+    #[arg(long, conflicts_with = "right_only")]
+    left_only: bool,
+    #[arg(long)]
+    right_only: bool,
+    #[arg(long)]
+    boundary: bool,
+}
+
+/// Parent-count bounds shared by `log` and `rev-list`. The last of
+/// `--merges`, `--min-parents` and `--no-min-parents` wins, and likewise
+/// for the maximum.
+#[derive(Args)]
+#[group(skip)]
+pub struct ParentArgs {
+    #[arg(long, value_name = "N", overrides_with_all = ["merges", "no_min_parents"])]
+    min_parents: Option<usize>,
+    #[arg(long, value_name = "N", overrides_with_all = ["no_merges", "no_max_parents"])]
+    max_parents: Option<usize>,
+    #[arg(long, overrides_with_all = ["merges", "min_parents"])]
+    no_min_parents: bool,
+    #[arg(long, overrides_with_all = ["no_merges", "max_parents"])]
+    no_max_parents: bool,
+}
+
+impl ParentArgs {
+    /// Apply after `merges`/`no_merges` have been copied into `options`.
+    pub fn apply(&self, options: &mut RevListOptions) {
+        if self.no_min_parents {
+            options.merges = false;
+        }
+        if self.no_max_parents {
+            options.no_merges = false;
+        }
+        if self.min_parents.is_some() {
+            options.merges = false;
+            options.min_parents = self.min_parents;
+        }
+        if self.max_parents.is_some() {
+            options.no_merges = false;
+            options.max_parents = self.max_parents;
+        }
+    }
+}
+
+impl GraphArgs {
+    /// Apply these options after the plain walk flags have been set.
+    pub fn apply(&self, options: &mut RevListOptions) -> Result<()> {
+        self.parents.apply(options);
+        if self.cherry {
+            options.right_only = true;
+            options.no_merges = true;
+            if options.cherry == PatchEquivalence::Ignore {
+                options.cherry = PatchEquivalence::Mark;
+            }
+        }
+        options.left_only |= self.left_only;
+        options.right_only |= self.right_only;
+        options.boundary = self.boundary;
+        if !self.ancestry_path.is_empty() {
+            options.ancestry_path = true;
+            for value in &self.ancestry_path {
+                if !value.is_empty() {
+                    options
+                        .ancestry_path_commits
+                        .push(os_bytes(value)?.to_vec());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cherry(&self) -> bool {
+        self.cherry
+    }
+}
+
 #[derive(Args)]
 pub struct WalkArgs {
     #[arg(long)]
@@ -102,9 +195,9 @@ pub struct WalkArgs {
     remotes: bool,
     #[arg(long)]
     first_parent: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["min_parents", "no_min_parents"])]
     merges: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["max_parents", "no_max_parents"])]
     no_merges: bool,
     #[arg(short = 'n', long)]
     max_count: Option<usize>,
@@ -112,10 +205,32 @@ pub struct WalkArgs {
     skip: usize,
     #[arg(long)]
     reverse: bool,
+    #[arg(long)]
+    left_right: bool,
+    #[arg(long, conflicts_with = "cherry_pick")]
+    cherry_mark: bool,
+    #[arg(long)]
+    cherry_pick: bool,
+    #[command(flatten)]
+    graph: GraphArgs,
 }
 
 impl WalkArgs {
-    pub fn options(&self) -> RevListOptions {
+    pub fn options(&self) -> Result<RevListOptions> {
+        let mut options = self.plain_options();
+        options.left_right = self.left_right;
+        options.cherry = if self.cherry_mark {
+            PatchEquivalence::Mark
+        } else if self.cherry_pick {
+            PatchEquivalence::Omit
+        } else {
+            PatchEquivalence::Ignore
+        };
+        self.graph.apply(&mut options)?;
+        Ok(options)
+    }
+
+    fn plain_options(&self) -> RevListOptions {
         RevListOptions {
             all: self.all,
             branches: self.branches,
@@ -141,6 +256,8 @@ pub struct RevList {
     pub(crate) order: query_cli::RevListOrder,
     #[command(flatten)]
     pub(crate) object_walk: query_cli::RevListObjects,
+    #[command(flatten)]
+    pub(crate) parents: ParentArgs,
     #[command(flatten)]
     filters: FilterArgs,
 }

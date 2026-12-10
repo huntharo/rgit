@@ -7,7 +7,7 @@ use crate::{
         InspectionObjects, decode_tree, tree_mode_bits, validate_git_path, validate_path,
     },
     log_show::matches_path,
-    status::{UntrackedMode, join, untracked_paths, walk_worktree},
+    status::{UntrackedMode, WalkEntry, join, untracked_paths, walk_worktree},
     store::{self, odb::ReadSession},
 };
 use rgit_kernel::tree::TreeMode;
@@ -23,11 +23,113 @@ pub struct FileSelection {
     pub sparse: bool,
     pub unmerged: bool,
     pub exclude_standard: bool,
+    /// List untracked paths that a checkout of the index would remove.
+    pub killed: bool,
+    /// Show a wholly untracked directory once, as `dir/`.
+    pub directory: bool,
+    /// With `directory`, omit untracked directories that contain no file.
+    pub no_empty_directory: bool,
+    /// `--exclude` patterns, highest precedence, relative to the top level.
+    pub excludes: Vec<Vec<u8>>,
+    /// Contents of `--exclude-from` files, below per-directory `.gitignore`.
+    pub exclude_files: Vec<Vec<u8>>,
+    /// Report index and worktree line endings and text attributes.
+    pub eol: bool,
 }
 
 pub struct FileListing {
     pub others: Vec<Vec<u8>>,
+    /// Untracked paths in the way of the index (`-k`), sorted.
+    pub killed: Vec<Vec<u8>>,
     pub index: Vec<IndexEntry>,
+    /// One `ls-files -t` tag per `index` row: `H` cached, `M` unmerged,
+    /// `S` skip-worktree, `R` deleted and `C` modified.
+    pub tags: Vec<u8>,
+    /// With `FileSelection::eol`, one record per `others` row.
+    pub others_eol: Vec<LineEndings>,
+    /// With `FileSelection::eol`, one record per `index` row.
+    pub index_eol: Vec<LineEndings>,
+}
+
+/// `ls-files --eol` facts: `lf`, `crlf`, `mixed`, `none`, `-text` or empty.
+pub struct LineEndings {
+    pub index: &'static str,
+    pub worktree: &'static str,
+    pub attributes: Vec<u8>,
+}
+
+/// A refused `ls-files` option combination, reported verbatim.
+#[derive(Debug)]
+pub struct ListingError(pub &'static str);
+
+impl std::fmt::Display for ListingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ListingError {}
+
+#[derive(Default)]
+struct TextStats {
+    seen: bool,
+    nul: usize,
+    lone_cr: usize,
+    lone_lf: usize,
+    crlf: usize,
+    printable: usize,
+    nonprintable: usize,
+    pending_cr: bool,
+}
+
+impl TextStats {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.seen = true;
+            if self.pending_cr {
+                self.pending_cr = false;
+                if byte == b'\n' {
+                    self.crlf += 1;
+                    continue;
+                }
+                self.lone_cr += 1;
+            }
+            match byte {
+                b'\r' => self.pending_cr = true,
+                b'\n' => self.lone_lf += 1,
+                0 => self.nul += 1,
+                127 => self.nonprintable += 1,
+                8 | 9 | 12 | 27 | 26 => self.printable += 1,
+                byte if byte < 32 => self.nonprintable += 1,
+                _ => self.printable += 1,
+            }
+        }
+    }
+
+    fn class(mut self) -> &'static str {
+        if self.pending_cr {
+            self.lone_cr += 1;
+        }
+        if !self.seen {
+            "none"
+        } else if self.nul > 0 || self.lone_cr > 0 || (self.printable >> 7) < self.nonprintable {
+            "-text"
+        } else if self.crlf > 0 && self.lone_lf > 0 {
+            "mixed"
+        } else if self.crlf > 0 {
+            "crlf"
+        } else if self.lone_lf > 0 {
+            "lf"
+        } else {
+            "none"
+        }
+    }
+}
+
+fn text_class(bytes: &[u8]) -> &'static str {
+    let mut stats = TextStats::default();
+    stats.feed(bytes);
+    stats.class()
 }
 
 #[derive(Default)]
@@ -127,24 +229,36 @@ impl Repository {
     ) -> Result<FileListing, Error> {
         validate_query_paths(paths)?;
         let opts = selection;
-        if opts.ignored && (!(opts.cached || opts.others) || !opts.exclude_standard) {
-            return Err(Error::UnsupportedCapability(
-                "ls-files --ignored requires --cached or --others and --exclude-standard",
-            ));
+        let has_excludes =
+            opts.exclude_standard || !opts.excludes.is_empty() || !opts.exclude_files.is_empty();
+        if opts.ignored && !(opts.cached || opts.others) {
+            return Err(Error::Other(Box::new(ListingError(
+                "ls-files -i must be used with either -o or -c",
+            ))));
+        }
+        if opts.ignored && !has_excludes {
+            return Err(Error::Other(Box::new(ListingError(
+                "ls-files --ignored needs some exclude pattern",
+            ))));
         }
         let cached = opts.cached
             || opts.stage
             || opts.unmerged
-            || !(opts.others || opts.modified || opts.deleted);
-        let inspect_worktree = opts.others || opts.modified || opts.deleted || opts.ignored;
-        let entries = if opts.sparse && !inspect_worktree && paths.is_empty() {
+            || !(opts.others || opts.modified || opts.deleted || opts.killed);
+        let inspect_worktree =
+            opts.others || opts.modified || opts.deleted || opts.ignored || opts.killed;
+        let entries = if opts.sparse && !inspect_worktree && paths.is_empty() && !opts.eol {
             crate::inspection::entries(&self.read_index_raw_anchored(&self.git_dir_anchor()?)?)
         } else {
             self.index_entries()?
         };
         let mut listing = FileListing {
             others: Vec::new(),
+            killed: Vec::new(),
             index: Vec::new(),
+            tags: Vec::new(),
+            others_eol: Vec::new(),
+            index_eol: Vec::new(),
         };
         let selected = |path: &[u8]| {
             paths.is_empty()
@@ -153,41 +267,81 @@ impl Repository {
                 })
         };
         if !inspect_worktree {
-            listing.index = entries
-                .into_iter()
-                .filter(|entry| selected(&entry.path) && (!opts.unmerged || entry.stage != 0))
-                .collect();
+            for entry in entries {
+                if selected(&entry.path) && (!opts.unmerged || entry.stage != 0) {
+                    listing.tags.push(cached_tag(&entry));
+                    listing.index.push(entry);
+                }
+            }
+            self.fill_line_endings(opts, &mut listing)?;
             return Ok(listing);
         }
 
         let anchor = self.worktree_anchor()?;
         let common = self.common_anchor()?;
+        let fold = self.config_bool("core.ignorecase")?.unwrap_or(false);
+        let command_line = (!opts.excludes.is_empty())
+            .then(|| store::ignore::IgnoreRules::new(&opts.excludes.join(&b'\n'), fold));
+        let exclude_files: Vec<_> = opts
+            .exclude_files
+            .iter()
+            .map(|bytes| store::ignore::IgnoreRules::new(bytes, fold))
+            .collect();
         let mut ignored = store::ignore::IgnoreCache::default();
-        let mut is_ignored = |path: &[u8], directory| {
+        let mut is_ignored = |path: &[u8], directory| -> Result<bool, Error> {
+            if !has_excludes {
+                return Ok(false);
+            }
             Ok(ignored
-                .matching(&self.inner, path, directory)?
+                .matching_with(
+                    &self.inner,
+                    path,
+                    directory,
+                    opts.exclude_standard,
+                    command_line.as_ref(),
+                    &exclude_files,
+                )?
                 .is_some_and(|entry| entry.ignored))
         };
+        let walk = if opts.others || opts.killed {
+            walk_worktree(&anchor)?
+        } else {
+            Vec::new()
+        };
         if opts.others {
-            let walk = walk_worktree(&anchor)?;
-            let (others, ignored) = untracked_paths(
-                &entries,
-                UntrackedMode::All,
-                opts.ignored,
-                &walk,
-                self.config_bool("core.ignorecase")?.unwrap_or(false),
-                |path, is_dir| {
-                    if opts.exclude_standard {
-                        is_ignored(path, is_dir)
-                    } else {
-                        Ok(false)
+            let mode = if opts.directory {
+                UntrackedMode::Normal
+            } else {
+                UntrackedMode::All
+            };
+            let (others, ignored_paths) =
+                untracked_paths(&entries, mode, opts.ignored, &walk, fold, |path, is_dir| {
+                    is_ignored(path, is_dir)
+                })?;
+            let mut files = if opts.ignored { ignored_paths } else { others };
+            if opts.directory && !opts.ignored {
+                // C Git still names a wholly untracked directory whose files
+                // are all excluded; empty ones obey --no-empty-directory.
+                for (directory, has_file) in untracked_directories(&entries, &walk) {
+                    let mut shown = directory;
+                    shown.push(b'/');
+                    if (has_file || !opts.no_empty_directory)
+                        && !files.iter().any(|path| path.starts_with(&shown))
+                        && !is_ignored(&shown[..shown.len() - 1], true)?
+                    {
+                        files.insert(shown);
                     }
-                },
-            )?;
-            let files = if opts.ignored { ignored } else { others };
+                }
+            }
             listing
                 .others
                 .extend(files.into_iter().filter(|path| selected(path)));
+        }
+        if opts.killed {
+            listing.killed = killed_paths(&entries, &walk)
+                .into_iter()
+                .filter(|path| selected(path))
+                .collect();
         }
         let mut worktree = opts
             .modified
@@ -198,6 +352,7 @@ impl Repository {
                 continue;
             }
             if cached && (!opts.unmerged || entry.stage != 0) {
+                listing.tags.push(cached_tag(&entry));
                 listing.index.push(entry.clone());
             }
             if opts.modified || opts.deleted {
@@ -215,14 +370,116 @@ impl Repository {
                     None
                 };
                 if opts.deleted && code == Some(b'D') {
+                    listing.tags.push(b'R');
                     listing.index.push(entry.clone());
                 }
                 if opts.modified && (code.is_some() || entry.stage != 0) {
+                    listing.tags.push(b'C');
                     listing.index.push(entry);
                 }
             }
         }
+        self.fill_line_endings(opts, &mut listing)?;
         Ok(listing)
+    }
+
+    fn fill_line_endings(
+        &self,
+        opts: &FileSelection,
+        listing: &mut FileListing,
+    ) -> Result<(), Error> {
+        if !opts.eol {
+            return Ok(());
+        }
+        let anchor = self.worktree_anchor().ok();
+        let common = self.common_anchor()?;
+        let mut objects = InspectionObjects::new(self, &common)?;
+        let mut query = self.metadata_query(true)?;
+        let mut attributes = |path: &[u8]| -> Result<Vec<u8>, Error> {
+            use crate::store::attributes::Attribute;
+            let values = query.check_attributes(path, &[b"text", b"eol"], false)?;
+            let mut text = None;
+            let mut eol = None;
+            for (name, value) in values {
+                if name == b"text" {
+                    text = Some(value);
+                } else {
+                    eol = Some(value);
+                }
+            }
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            let eol = match eol {
+                Some(Attribute::Value(value)) => Some(value),
+                _ => None,
+            };
+            match text {
+                Some(Attribute::Set) => parts.push(b"text".to_vec()),
+                Some(Attribute::Unset) => parts.push(b"-text".to_vec()),
+                Some(Attribute::Value(value)) => parts.push([b"text=".as_slice(), &value].concat()),
+                _ if eol.is_some() => parts.push(b"text".to_vec()),
+                _ => {}
+            }
+            if let Some(value) = eol {
+                parts.push([b"eol=".as_slice(), &value].concat());
+            }
+            Ok(parts.join(&b' '))
+        };
+        let worktree_class = |path: &[u8]| -> Result<&'static str, Error> {
+            let Some(anchor) = &anchor else {
+                return Ok("");
+            };
+            match anchor.lstat(path) {
+                Ok(Some(meta)) if matches!(meta.kind, crate::fsx::Kind::File { .. }) => {}
+                _ => return Ok(""),
+            }
+            let (mut file, _) = anchor.open_read(path)?;
+            let mut stats = TextStats::default();
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let read = std::io::Read::read(&mut file, &mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                stats.feed(&buffer[..read]);
+            }
+            Ok(stats.class())
+        };
+        for path in &listing.others {
+            let leaf = path.strip_suffix(b"/").unwrap_or(path);
+            listing.others_eol.push(LineEndings {
+                index: "",
+                worktree: if leaf.len() == path.len() {
+                    worktree_class(path)?
+                } else {
+                    ""
+                },
+                attributes: attributes(path)?,
+            });
+        }
+        for entry in &listing.index {
+            let index = if entry.stage == 0 && matches!(entry.mode, 0o100644 | 0o100755) {
+                let (kind, data) = objects.read(entry.id)?;
+                if kind != ObjectKind::Blob {
+                    return Err(Error::UnexpectedKind {
+                        expected: ObjectKind::Blob,
+                        actual: kind,
+                    });
+                }
+                text_class(&data)
+            } else {
+                ""
+            };
+            listing.index_eol.push(LineEndings {
+                index,
+                worktree: if matches!(entry.mode, 0o100644 | 0o100755) {
+                    worktree_class(&entry.path)?
+                } else {
+                    ""
+                },
+                attributes: attributes(&entry.path)?,
+            });
+        }
+        Ok(())
     }
 
     pub fn list_tree(
@@ -302,6 +559,85 @@ impl Repository {
         }
         Ok(result)
     }
+}
+
+fn cached_tag(entry: &IndexEntry) -> u8 {
+    if entry.stage != 0 {
+        b'M'
+    } else if entry.skip_worktree {
+        b'S'
+    } else {
+        b'H'
+    }
+}
+
+fn has_tracked_below(entries: &[IndexEntry], directory: &[u8]) -> bool {
+    let prefix = [directory, b"/"].concat();
+    let start = entries.partition_point(|entry| entry.path.as_slice() < prefix.as_slice());
+    entries
+        .get(start)
+        .is_some_and(|entry| entry.path.starts_with(&prefix))
+}
+
+fn parent_of(path: &[u8]) -> &[u8] {
+    path.iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(&[][..], |end| &path[..end])
+}
+
+/// Topmost wholly untracked directories, each with whether any file
+/// exists below it at any depth.
+fn untracked_directories(entries: &[IndexEntry], walk: &[WalkEntry]) -> Vec<(Vec<u8>, bool)> {
+    use std::collections::BTreeSet;
+    let mut occupied = BTreeSet::new();
+    for item in walk {
+        if item.nested || item.kind != crate::fsx::Kind::Dir {
+            let mut parent = parent_of(&item.path);
+            while !parent.is_empty() && occupied.insert(parent.to_vec()) {
+                parent = parent_of(parent);
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for item in walk {
+        if item.kind != crate::fsx::Kind::Dir
+            || item.nested
+            || has_tracked_below(entries, &item.path)
+        {
+            continue;
+        }
+        let parent = parent_of(&item.path);
+        if parent.is_empty() || has_tracked_below(entries, parent) {
+            result.push((item.path.clone(), occupied.contains(&item.path)));
+        }
+    }
+    result
+}
+
+/// Untracked files that occupy an indexed directory, or that sit inside
+/// a directory standing where the index records a file.
+fn killed_paths(entries: &[IndexEntry], walk: &[WalkEntry]) -> Vec<Vec<u8>> {
+    let tracked = |path: &[u8]| {
+        entries
+            .binary_search_by(|entry| entry.path.as_slice().cmp(path))
+            .is_ok()
+    };
+    let mut result: Vec<Vec<u8>> = walk
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.kind,
+                crate::fsx::Kind::File { .. } | crate::fsx::Kind::Symlink
+            ) && !tracked(&item.path)
+                && (has_tracked_below(entries, &item.path) || {
+                    let parent = parent_of(&item.path);
+                    !parent.is_empty() && tracked(parent)
+                })
+        })
+        .map(|item| item.path.clone())
+        .collect();
+    result.sort();
+    result
 }
 
 fn validate_query_paths(paths: &[Vec<u8>]) -> Result<(), Error> {

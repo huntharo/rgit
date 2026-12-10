@@ -385,7 +385,7 @@ pub fn run(
             let history = repo.history_filtered_with_mailmap(
                 &revisions,
                 &HistoryOptions {
-                    walk: args.walk.options(),
+                    walk: args.walk.options()?,
                     filters: args.filters.options()?,
                     paths: &paths,
                     diff,

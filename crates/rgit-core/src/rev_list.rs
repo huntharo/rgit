@@ -35,6 +35,14 @@ pub struct RevListOptions {
     pub objects_edge: bool,
     pub filter: Option<ObjectFilter>,
     pub missing: MissingAction,
+    /// Lower bound on parent count (`--min-parents`); `merges` implies 2.
+    pub min_parents: Option<usize>,
+    /// Upper bound on parent count (`--max-parents`); `no_merges` implies 1.
+    pub max_parents: Option<usize>,
+    /// Explicit `--ancestry-path=<commit>` values; empty uses the bottoms.
+    pub ancestry_path_commits: Vec<Vec<u8>>,
+    /// Mark the left or right side of a symmetric range in log output.
+    pub left_right: bool,
 }
 
 /// Commit output order.
@@ -103,7 +111,43 @@ impl RevListOptions {
     pub fn has_ref_selectors(&self) -> bool {
         self.all || self.branches || self.tags || self.remotes
     }
+
+    /// Whether a commit with `count` parents passes the parent bounds.
+    pub fn selects_parent_count(&self, count: usize) -> bool {
+        let min = self
+            .min_parents
+            .unwrap_or(0)
+            .max(if self.merges { 2 } else { 0 });
+        let max = match (self.max_parents, self.no_merges) {
+            (Some(max), true) => Some(max.min(1)),
+            (None, true) => Some(1),
+            (max, false) => max,
+        };
+        count >= min && max.is_none_or(|max| count <= max)
+    }
+
+    /// Options that change which commits are selected beyond plain
+    /// reachability, parent counts and limits.
+    pub fn uses_graph_selection(&self) -> bool {
+        self.ancestry_path
+            || self.left_only
+            || self.right_only
+            || self.boundary
+            || self.cherry != PatchEquivalence::Ignore
+    }
 }
+
+/// A revision option that names an unusable commit or range.
+#[derive(Debug)]
+pub struct RevisionError(pub String);
+
+impl std::fmt::Display for RevisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RevisionError {}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PatchEquivalence {
@@ -133,7 +177,8 @@ pub struct ListedObject {
 pub struct RevList {
     pub commits: Vec<ListedCommit>,
     pub objects: Vec<ListedObject>,
-    /// Excluded parents of listed commits (`--boundary`).
+    /// Unlisted parents of listed commits (`--boundary`), in the order C Git
+    /// prints them after a forward listing.
     pub boundary: Vec<ObjectId>,
     /// Excluded parents of selected commits (`--objects-edge`).
     pub edges: Vec<ObjectId>,
@@ -298,8 +343,7 @@ impl QueryWalk {
                 continue;
             }
             let mut parents = self.node(id)?.parents.clone();
-            let merge = parents.len() > 1;
-            let mut selected = (!options.merges || merge) && (!options.no_merges || !merge);
+            let mut selected = options.selects_parent_count(parents.len());
             if selected && let Some((f, needs_commit)) = &mut filter {
                 selected = f.within_upper_bound(time);
                 if selected && *needs_commit {
@@ -352,12 +396,11 @@ impl QueryWalk {
         }
         let mut skip = options.skip;
         for entry in list {
-            let (time, merge) = {
+            let (time, parent_count) = {
                 let node = self.node(entry.id)?;
-                (node.time, node.parents.len() > 1)
+                (node.time, node.parents.len())
             };
-            let mut selected = (!options.merges || merge)
-                && (!options.no_merges || !merge)
+            let mut selected = options.selects_parent_count(parent_count)
                 && (!options.left_only || entry.side == Side::Left)
                 && (!options.right_only || entry.side == Side::Right);
             if selected && let Some((f, needs_commit)) = &mut filter {
@@ -397,11 +440,13 @@ impl QueryWalk {
         Ok(parents)
     }
 
-    /// Keep commits with a parent chain inside `list` that reaches a bottom.
+    /// Keep commits that are a target, have a parent chain inside `list`
+    /// that reaches a target, or are in `ancestors` (of explicit targets).
     fn ancestry_path(
         &mut self,
         list: Vec<ListedCommit>,
         bottoms: &HashSet<ObjectId>,
+        ancestors: &HashSet<ObjectId>,
         first_parent: bool,
     ) -> Result<Vec<ListedCommit>, Error> {
         let members: HashSet<ObjectId> = list.iter().map(|entry| entry.id).collect();
@@ -414,9 +459,10 @@ impl QueryWalk {
                 }
                 let parents = self.parents_of(id, first_parent)?;
                 if expanded {
-                    let value = parents.iter().any(|parent| {
-                        bottoms.contains(parent) || kept.get(parent).copied().unwrap_or(false)
-                    });
+                    let value = bottoms.contains(&id)
+                        || parents.iter().any(|parent| {
+                            bottoms.contains(parent) || kept.get(parent).copied().unwrap_or(false)
+                        });
                     kept.insert(id, value);
                 } else {
                     stack.push((id, true));
@@ -431,7 +477,43 @@ impl QueryWalk {
         }
         Ok(list
             .into_iter()
-            .filter(|entry| kept.get(&entry.id).copied().unwrap_or(false))
+            .filter(|entry| {
+                ancestors.contains(&entry.id) || kept.get(&entry.id).copied().unwrap_or(false)
+            })
+            .collect())
+    }
+
+    /// Parents of `shown` (in output order) that are not shown. Excluded
+    /// parents come first, newest first; then reachable parents that were
+    /// not shown, in the reverse of the order they were found. Every parent
+    /// counts, even under `--first-parent`, as in C Git.
+    fn boundary_of(
+        &mut self,
+        shown: &[ObjectId],
+        excluded: &HashSet<ObjectId>,
+    ) -> Result<Vec<ObjectId>, Error> {
+        let listed: HashSet<_> = shown.iter().copied().collect();
+        let mut seen = HashSet::new();
+        let mut uninteresting = Vec::new();
+        let mut interesting = Vec::new();
+        for &id in shown {
+            for parent in self.node(id)?.parents.clone() {
+                if listed.contains(&parent) || !seen.insert(parent) {
+                    continue;
+                }
+                if excluded.contains(&parent) {
+                    uninteresting.push((self.node(parent)?.time, parent));
+                } else {
+                    interesting.push(parent);
+                }
+            }
+        }
+        uninteresting.sort_by_key(|&(time, _)| Reverse(time));
+        interesting.reverse();
+        Ok(uninteresting
+            .into_iter()
+            .map(|(_, id)| id)
+            .chain(interesting)
             .collect())
     }
 
@@ -694,6 +776,8 @@ impl Repository {
             || options.right_only
             || options.ancestry_path
             || options.boundary
+            || options.min_parents.is_some()
+            || options.max_parents.is_some()
             || options.objects_edge
             || options.filter.is_some()
             || options.missing != MissingAction::Error
@@ -878,7 +962,27 @@ impl Repository {
                 exclusions.extend(left.intersection(&right).copied());
             }
         }
-        let bottoms: HashSet<ObjectId> = exclusions.iter().copied().collect();
+        let mut bottoms: HashSet<ObjectId> = exclusions.iter().copied().collect();
+        let mut target_ancestors = HashSet::new();
+        if options.ancestry_path {
+            if !options.ancestry_path_commits.is_empty() {
+                bottoms.clear();
+                for name in &options.ancestry_path_commits {
+                    let id = self.commit_id(BStr::new(name)).map_err(|_| {
+                        Error::Other(Box::new(RevisionError(format!(
+                            "could not get commit for --ancestry-path argument {}",
+                            String::from_utf8_lossy(name)
+                        ))))
+                    })?;
+                    bottoms.insert(id);
+                }
+                target_ancestors = walk.reachable(bottoms.iter().copied())?;
+            } else if bottoms.is_empty() {
+                return Err(Error::Other(Box::new(RevisionError(
+                    "--ancestry-path given but there are no bottom commits".into(),
+                ))));
+            }
+        }
         let excluded = walk.reachable(exclusions)?;
         let equivalent = if options.cherry != PatchEquivalence::Ignore
             && tips.iter().any(|tip| tip.side == Side::Left)
@@ -903,7 +1007,12 @@ impl Repository {
             let mut candidates =
                 walk.select(&tips, &excluded, &walk_only, None, &HashSet::new())?;
             if options.ancestry_path {
-                candidates = walk.ancestry_path(candidates, &bottoms, options.first_parent)?;
+                candidates = walk.ancestry_path(
+                    candidates,
+                    &bottoms,
+                    &target_ancestors,
+                    options.first_parent,
+                )?;
             }
             candidates
         } else {
@@ -932,23 +1041,18 @@ impl Repository {
         } else {
             walk.select(&tips, &excluded, options, filter, &equivalent)?
         };
-        let mut boundary = Vec::new();
-        if options.boundary {
-            let mut shown = HashSet::new();
-            let forward: Box<dyn Iterator<Item = &ListedCommit>> = if options.reverse {
-                Box::new(commits.iter().rev())
+        // Boundary commits follow the listing in its forward order; a
+        // reversed listing prints them first, reversed.
+        let boundary = if options.boundary {
+            let forward: Vec<ObjectId> = if options.reverse {
+                commits.iter().rev().map(|entry| entry.id).collect()
             } else {
-                Box::new(commits.iter())
+                commits.iter().map(|entry| entry.id).collect()
             };
-            for entry in forward {
-                for parent in walk.parents_of(entry.id, options.first_parent)? {
-                    if excluded.contains(&parent) && shown.insert(parent) {
-                        boundary.push(parent);
-                    }
-                }
-            }
-            boundary.reverse();
-        }
+            walk.boundary_of(&forward, &excluded)?
+        } else {
+            Vec::new()
+        };
         let mut missing = Vec::new();
         let objects = if options.objects {
             let mut seen = excluded.clone();

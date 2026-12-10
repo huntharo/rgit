@@ -161,6 +161,35 @@ pub(crate) fn read_optional(
     Ok(Some(bytes))
 }
 
+/// Read a per-directory metadata file such as `.gitignore`. A parent that is missing, is not a
+/// directory, or is a symbolic link holds no rules, as for C Git.
+pub(crate) fn read_directory_file(
+    worktree: &Anchor,
+    name: &[u8],
+    budget: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    let parent = name
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(&[][..], |end| &name[..end]);
+    if !parent.is_empty() {
+        match worktree.lstat(parent) {
+            Ok(Some(meta)) if meta.kind == crate::fsx::Kind::Dir => {}
+            Ok(_) => return Ok(None),
+            Err(crate::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    read_optional(worktree, name, budget)
+}
+
 fn oid_from_hex(kind: HashKind, hex: &[u8]) -> Result<Oid, Error> {
     let oid = Oid::from_hex(hex)?;
     if oid.kind() != kind {

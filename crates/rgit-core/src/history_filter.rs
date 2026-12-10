@@ -17,12 +17,16 @@ use crate::{
     },
     mailmap::{Contact, Mailmap},
     rename::{self, Rename},
-    rev_list::RevListOptions,
+    rev_list::{PatchEquivalence, RevListOptions, Side},
     store::odb::ReadSession,
 };
 
 mod line_trace;
 pub use line_trace::LineTrace;
+
+/// Commits chosen by graph-only revision options, with side and patch
+/// equivalence.
+type GraphSelection = HashMap<ObjectId, (Side, bool)>;
 
 #[derive(Default)]
 pub struct FilterOptions {
@@ -586,6 +590,9 @@ impl Repository {
                 "--follow requires one file path",
             ));
         }
+        if options.graph && walk.boundary {
+            return Err(Error::UnsupportedCapability("--graph with --boundary"));
+        }
         if options.graph && walk.reverse {
             return Err(Error::UnsupportedCapability(
                 "--graph and --reverse are incompatible",
@@ -599,6 +606,7 @@ impl Repository {
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut changes = TreeChanges::new(self)?;
         let (tips, exclude) = self.log_tips(revisions, walk)?;
+        let selection = self.log_graph_selection(revisions, walk)?;
         if options.line_trace.is_some()
             && (tips.len() != 1
                 || !paths.is_empty()
@@ -807,9 +815,24 @@ impl Repository {
             let node = &nodes[&id];
             let source = sources[&id];
             let merge = node.parents.len() > 1;
+            let mark = selection.as_ref().and_then(|selected| {
+                selected.get(&id).and_then(|&(side, equivalent)| {
+                    if equivalent {
+                        Some(b'=')
+                    } else if walk.left_right {
+                        Some(if side == Side::Left { b'<' } else { b'>' })
+                    } else if walk.cherry == PatchEquivalence::Mark {
+                        Some(b'+')
+                    } else {
+                        None
+                    }
+                })
+            });
             if *show
-                && (!walk.merges || merge)
-                && (!walk.no_merges || !merge)
+                && walk.selects_parent_count(node.parents.len())
+                && selection
+                    .as_ref()
+                    .is_none_or(|selected| selected.contains_key(&id))
                 && filter.within_upper_bound(node.time)
                 && filter.matches_with_mailmap(
                     &Commit::parse(&node.data, self.object_hash())?,
@@ -904,6 +927,7 @@ impl Repository {
                             files,
                             name_status: options.diff == HistoryDiff::NameStatus,
                             diff,
+                            mark,
                         });
                         if entries.len() == limit {
                             break;
@@ -929,10 +953,87 @@ impl Repository {
         if entries.len() < limit && traversed != visible.len() {
             return Err(store_corrupt("Cyclic commit history"));
         }
+        if walk.boundary {
+            let shown: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
+            let mut seen = HashSet::new();
+            let mut uninteresting = Vec::new();
+            let mut interesting = Vec::new();
+            for entry in &entries {
+                for parent in &nodes[&entry.id].parents {
+                    if shown.contains(parent) || !seen.insert(*parent) {
+                        continue;
+                    }
+                    if excluded.contains(parent) {
+                        uninteresting.push(*parent);
+                    } else {
+                        interesting.push(*parent);
+                    }
+                }
+            }
+            uninteresting.sort_by_key(|id| Reverse(nodes[id].time));
+            interesting.reverse();
+            for id in uninteresting.into_iter().chain(interesting) {
+                let node = nodes
+                    .get(&id)
+                    .ok_or_else(|| store_corrupt("Missing boundary commit"))?;
+                entries.push(HistoryEntry {
+                    id,
+                    shallow: shallow.contains(&id),
+                    abbreviation: abbreviations.abbreviate(id)?,
+                    source: Vec::new(),
+                    data: node.data.clone(),
+                    display_parents: Vec::new(),
+                    decorations: decorations.remove(&id).unwrap_or_default(),
+                    files: Vec::new(),
+                    name_status: false,
+                    diff: CommitDiff::default(),
+                    mark: Some(b'-'),
+                });
+            }
+        }
         if walk.reverse {
             entries.reverse();
         }
         Ok(entries)
+    }
+
+    /// Commits selected by graph-only revision options, with their side
+    /// and patch equivalence. `None` when no such option is active.
+    fn log_graph_selection(
+        &self,
+        revisions: &[&BStr],
+        walk: &RevListOptions,
+    ) -> Result<Option<GraphSelection>, Error> {
+        if !walk.uses_graph_selection() && !walk.left_right {
+            return Ok(None);
+        }
+        let options = RevListOptions {
+            all: walk.all,
+            branches: walk.branches,
+            tags: walk.tags,
+            remotes: walk.remotes,
+            first_parent: walk.first_parent,
+            cherry: walk.cherry,
+            ancestry_path: walk.ancestry_path,
+            ancestry_path_commits: walk.ancestry_path_commits.clone(),
+            left_only: walk.left_only,
+            right_only: walk.right_only,
+            ..RevListOptions::default()
+        };
+        let head = [BStr::new(b"HEAD")];
+        let revisions = if revisions.is_empty() && !walk.has_ref_selectors() {
+            &head[..]
+        } else {
+            revisions
+        };
+        let listed = self.rev_list(revisions, &options, GraphLimits::default())?;
+        Ok(Some(
+            listed
+                .commits
+                .into_iter()
+                .map(|entry| (entry.id, (entry.side, entry.equivalent)))
+                .collect(),
+        ))
     }
 
     fn log_tips(
