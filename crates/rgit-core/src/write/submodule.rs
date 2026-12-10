@@ -824,7 +824,7 @@ fn resolve_url(repo: &Repository, raw: &[u8], relative_to_origin: bool) -> Resul
         };
         match base {
             Some(base) => relative_url(wt, base, &path)?,
-            None => native_bytes(lexical_absolute(&wt.join(path))?.as_os_str())?.to_vec(),
+            None => url_path(&lexical_absolute(&wt.join(path))?)?,
         }
     } else {
         raw.to_vec()
@@ -834,14 +834,26 @@ fn resolve_url(repo: &Repository, raw: &[u8], relative_to_origin: bool) -> Resul
     Ok(url)
 }
 
+/// A resolved local URL as Git records it: `/` separators on every platform,
+/// so Windows records `C:/dir/repo` rather than `C:\dir\repo`.
+fn url_path(path: &Path) -> Result<Vec<u8>, Error> {
+    let mut bytes = native_bytes(path.as_os_str())?.to_vec();
+    if cfg!(windows) {
+        for byte in &mut bytes {
+            if *byte == b'\\' {
+                *byte = b'/';
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 fn relative_url(wt: &Path, base: &[u8], path: &Path) -> Result<Vec<u8>, Error> {
     validate_url(base)?;
     if !base.starts_with(b"file://")
         && let Some(base) = transport::submodule_remote_path(base).map_err(boxed)?
     {
-        return Ok(
-            native_bytes(lexical_absolute(&wt.join(base).join(path))?.as_os_str())?.to_vec(),
-        );
+        return url_path(&lexical_absolute(&wt.join(base).join(path))?);
     }
     let separator = base
         .windows(3)
