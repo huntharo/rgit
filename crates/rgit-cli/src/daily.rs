@@ -128,7 +128,27 @@ pub struct Tag {
     message: Vec<OsString>,
     #[arg(short = 'f', long)]
     force: bool,
+    #[command(flatten)]
+    filters: crate::ref_format::RefFilterArgs,
+    /// Format each listed tag with `for-each-ref` atoms.
+    #[arg(long)]
+    format: Option<String>,
+    /// Sort and filter tags case-insensitively.
+    #[arg(short = 'i', long)]
+    ignore_case: bool,
     names: Vec<OsString>,
+}
+
+impl Tag {
+    /// Filters that imply list mode.
+    fn filters_list(&self) -> bool {
+        let filters = &self.filters;
+        !(filters.merged.is_empty()
+            && filters.no_merged.is_empty()
+            && filters.contains.is_empty()
+            && filters.no_contains.is_empty()
+            && filters.points_at.is_empty())
+    }
 }
 
 #[derive(Args)]
@@ -484,6 +504,7 @@ pub fn run(
                 .map(|name| bytes(name))
                 .collect::<Result<Vec<_>>>()?;
             if args.list
+                || args.filters_list()
                 || names.is_empty()
                     && !args.delete
                     && args.message.is_empty()
@@ -492,9 +513,30 @@ pub fn run(
                     && !args.sign
                     && args.local_user.is_none()
             {
-                for name in local.tags(&names)? {
-                    out.write_all(&name)?;
-                    out.write_all(b"\n")?;
+                if args.format.is_some()
+                    || args.ignore_case
+                    || args.filters_list()
+                    || !args.filters.sort.is_empty()
+                {
+                    crate::ref_format::run(
+                        &Repository::discover_history(directory)?,
+                        &crate::ref_format::Listing {
+                            source: rgit_core::ref_format::RefSource::Tags,
+                            format: args.format.as_deref().unwrap_or("%(refname:strip=2)"),
+                            filters: &args.filters,
+                            ignore_case: args.ignore_case,
+                            count: None,
+                            patterns: &names.iter().map(|name| name.to_vec()).collect::<Vec<_>>(),
+                            directory,
+                            overrides,
+                        },
+                        out,
+                    )?;
+                } else {
+                    for name in local.tags(&names)? {
+                        out.write_all(&name)?;
+                        out.write_all(b"\n")?;
+                    }
                 }
             } else if args.delete {
                 if names.is_empty() {

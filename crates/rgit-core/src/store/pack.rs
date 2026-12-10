@@ -156,6 +156,12 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    /// Offset of the next record in pack order, when this entry came from a
+    /// pack index rather than a bare MIDX offset.
+    pub(super) fn end(&self) -> Option<u64> {
+        self.end
+    }
+
     /// A multi-pack index provides an offset and, when directly selected by
     /// OID, the expected object ID. It has no per-entry CRC or boundary.
     pub(super) fn from_offset(offset: u64, oid: Option<Oid>) -> Self {
@@ -401,6 +407,11 @@ impl CompressedRecord {
 }
 
 impl Pack {
+    /// Offset of the pack trailer, which ends the final record.
+    pub(super) fn data_end(&self) -> u64 {
+        self.end
+    }
+
     pub(super) fn open(
         anchor: &Anchor,
         name: &[u8],

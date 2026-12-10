@@ -320,12 +320,14 @@ pub(crate) struct BranchArgs {
     show_current: bool,
     #[arg(short = 'l', long)]
     list: bool,
-    #[arg(long, num_args = 0..=1, default_missing_value = "HEAD", conflicts_with = "no_merged")]
-    merged: Option<OsString>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "HEAD")]
-    no_merged: Option<OsString>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "HEAD")]
-    contains: Option<OsString>,
+    #[command(flatten)]
+    filters: crate::ref_format::RefFilterArgs,
+    /// Format each listed branch with `for-each-ref` atoms.
+    #[arg(long)]
+    format: Option<String>,
+    /// Sort and filter branches case-insensitively.
+    #[arg(short = 'i', long)]
+    ignore_case: bool,
     #[arg(short = 'u', long)]
     set_upstream_to: Option<OsString>,
     #[arg(long)]
@@ -345,9 +347,11 @@ impl BranchArgs {
                 || self.names.is_empty()
                 || self.all
                 || self.remotes
-                || self.merged.is_some()
-                || self.no_merged.is_some()
-                || self.contains.is_some())
+                || !self.filters.merged.is_empty()
+                || !self.filters.no_merged.is_empty()
+                || !self.filters.contains.is_empty()
+                || !self.filters.no_contains.is_empty()
+                || !self.filters.points_at.is_empty())
     }
 }
 
@@ -424,6 +428,36 @@ pub(crate) fn branch(
             _ => return Err("branch rename requires a new name".into()),
         }
         0
+    } else if args.lists_branches()
+        && (args.format.is_some() || args.ignore_case || args.filters.needs_engine())
+    {
+        if args.format.is_none() && args.verbose > 0 {
+            return Err(
+                "branch -v with --sort, --points-at, --no-contains or -i is unsupported".into(),
+            );
+        }
+        let locals = args.all || !args.remotes;
+        let remotes = args.all || args.remotes;
+        let default = if args.all {
+            "%(if)%(HEAD)%(then)* %(else)  %(end)%(if:equals=refs/remotes)%(refname:rstrip=-2)%(then)%(refname:lstrip=1)%(else)%(refname:lstrip=2)%(end)%(if)%(symref)%(then) -> %(symref:short)%(end)"
+        } else {
+            "%(if)%(HEAD)%(then)* %(else)  %(end)%(refname:lstrip=2)%(if)%(symref)%(then) -> %(symref:short)%(end)"
+        };
+        crate::ref_format::run(
+            &read()?,
+            &crate::ref_format::Listing {
+                source: rgit_core::ref_format::RefSource::Branches { locals, remotes },
+                format: args.format.as_deref().unwrap_or(default),
+                filters: &args.filters,
+                ignore_case: args.ignore_case,
+                count: None,
+                patterns: &names.iter().map(|name| name.to_vec()).collect::<Vec<_>>(),
+                directory,
+                overrides,
+            },
+            out,
+        )?;
+        0
     } else if args.lists_branches() {
         let repo = read()?;
         let color = args
@@ -431,18 +465,24 @@ pub(crate) fn branch(
             .mode(b"branch", directory, Some(&repo), overrides)?
             .enabled();
         let merged = args
+            .filters
             .merged
-            .as_deref()
-            .or(args.no_merged.as_deref())
-            .map(os_bytes)
+            .first()
+            .or(args.filters.no_merged.first())
+            .map(|value| os_bytes(value))
             .transpose()?
-            .map(|revision| (revision, args.no_merged.is_none()));
+            .map(|revision| (revision, args.filters.no_merged.is_empty()));
         let options = BranchSelection {
             locals: args.all || !args.remotes,
             remotes: args.all || args.remotes,
             patterns: &names.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>(),
             merged,
-            contains: args.contains.as_deref().map(os_bytes).transpose()?,
+            contains: args
+                .filters
+                .contains
+                .first()
+                .map(|value| os_bytes(value))
+                .transpose()?,
             verbose: args.verbose > 0,
         };
         let items = repo.list_branches(&options)?;

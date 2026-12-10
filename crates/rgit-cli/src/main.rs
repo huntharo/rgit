@@ -38,7 +38,6 @@ mod patch_cli;
 mod plumbing_cli;
 mod porcelain_v2;
 mod pretty;
-mod pretty_date;
 mod query_cli;
 mod ref_format;
 mod server_cli;

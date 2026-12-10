@@ -162,6 +162,7 @@ pub mod fsmonitor;
 
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
 mod conversion;
+pub mod date_format;
 pub mod dates;
 mod diff;
 mod diff_no_index;
@@ -188,6 +189,7 @@ pub mod mailmap;
 pub mod maintenance;
 pub mod name_rev;
 pub mod range_diff;
+pub mod ref_format;
 pub mod ref_validation;
 pub mod reflog;
 pub mod rev_list;

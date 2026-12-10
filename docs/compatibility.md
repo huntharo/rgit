@@ -44,7 +44,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit rm [--cached] [-r] [-f] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
 | `rgit mv [-f] <source> <destination>` | Move one tracked file or directory and its index entries. |
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
-| `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. |
+| `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. Listing also accepts `-i`, `--format`, `--sort`, `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at`; the filters imply `-l`. See [reference formats](#reference-formats). |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. `stash push [-u] [-m <msg>] -- <pathspec>...` stashes only the selected paths (see [pathspecs](#pathspecs)). |
@@ -67,13 +67,56 @@ revision/config compatibility are outside this contract.
 Argument errors exit 2; operation errors exit 128. Diagnostic prose differs from
 C Git. A closed output pipe ends without a panic.
 
+## Reference formats
+
+`for-each-ref`, `branch --format` and `tag --format` share one engine in
+`rgit-core`. A format is literal text with `%%`, `%xNN` and `%(atom)`
+placeholders. Supported atoms:
+
+- Names: `refname`, `symref`, `upstream` and `push`, each with `:short`,
+  `:lstrip=<n>`, `:strip=<n>` or `:rstrip=<n>`. Negative counts keep that
+  many components from the other end. `:short` uses the shortest
+  unambiguous name; with `core.warnAmbiguousRefs` (the default) every other
+  expansion must be absent.
+- Tracking: `upstream:remotename`, `upstream:remoteref`, `upstream:track`,
+  `upstream:track,nobracket`, `upstream:trackshort`, and the same options for
+  `push`. Upstreams come from `branch.<name>.remote` and `.merge` through the
+  fetch refspec. Push destinations follow `branch.<name>.pushRemote`,
+  `remote.pushDefault`, the branch remote and then `origin`, with
+  `push.default` modes `nothing`, `current`, `matching`, `upstream` and
+  `simple`, and explicit `remote.<name>.push` mappings.
+- `HEAD`, `objectname[:short[=<n>]]`, `objecttype`, `objectsize[:disk]`,
+  `tree`, `parent`, `numparent`, `object`, `type`, `tag`, `raw[:size]`.
+- People: `author`, `committer`, `tagger` and `creator`, with `name`,
+  `email[:trim|localpart]` and `date[:<format>]` suffixes. Dates accept the
+  `log --date` formats.
+- Messages: `subject`, `body`, `contents[:subject|body|signature|size|lines=<n>]`
+  and `trailers[:only|unfold|key=<key>|keyonly|valueonly|separator=<s>|key_value_separator=<s>]`.
+- Structure: `%(if[:equals=<v>|notequals=<v>])...%(then)...[%(else)...]%(end)`
+  and `%(align:<width>[,left|middle|right])...%(end)`. A plain `%(if)` is true
+  when the test renders any non-whitespace byte.
+- A `*` prefix evaluates an object atom against a tag's fully peeled object.
+- `%(color:...)` renders nothing; reference listings are uncolored.
+
+`--merged` and `--contains` keep refs that are reachable from, or contain,
+at least one named commit. `--no-merged` and `--no-contains` reject refs
+matching any named commit. These filters peel tags and skip refs that do not
+resolve to commits. `--points-at` matches a ref or any tag it peels through.
+`--sort` keys are atoms, optionally `-` for descending and `version:` or `v:`
+for numeric-aware comparison; the last key is primary and refname breaks
+ties. Dates, sizes and parent counts sort numerically. `--ignore-case` (`-i`
+for `branch` and `tag`) folds ASCII case for patterns and sorting. Atoms
+outside this list, `%(describe)`, `%(worktreepath)`, `%(ahead-behind:...)`,
+mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
+`--tcl` are refused.
+
 ## Checkout, branch and revision aliases
 
 | Invocation | Contract |
 | --- | --- |
 | `checkout <branch>`, `checkout -b <name> [<start>]`, `checkout -B <name> [<start>]`, `checkout --detach [<revision>]` | Switch between branches and detached commits. A unique remote fetch mapping can create a local tracking branch. Refuse conflicting edits unless forced. Untracked obstructions are preserved even with force. |
 | `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. |
-| `branch [-a\|-r] [-v\|-vv] [--list] [--merged [<commit>]\|--no-merged [<commit>]] [--contains [<commit>]] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--show-current` prints the attached branch name. |
+| `branch [-a\|-r] [-v\|-vv] [--list] [-i] [--format=<format>] [--sort=<key>...] [--merged [<commit>]] [--no-merged [<commit>]] [--contains [<commit>]] [--no-contains [<commit>]] [--points-at <object>] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--format`, `--sort`, `--points-at`, `--no-contains`, `-i` and combined filters use the [reference format](#reference-formats) engine; a detached HEAD row always comes first. `-v` with those options is refused unless `--format` is given. `--show-current` prints the attached branch name. |
 | `branch -u <upstream> [<branch>]`, `branch --unset-upstream [<branch>]` | Replace or remove the repository-local tracking configuration through one `config.lock` publication. |
 
 `@{u}` and `@{upstream}` resolve the configured upstream of the current or
@@ -197,8 +240,8 @@ from C Git. Each marking invocation accepts one revision.
 | `hash-object [-w] [-t <type>] (--stdin\|<file>...)` | Hash raw object bytes and optionally store a loose object. Uses the repository hash, or SHA-1 outside a repository. |
 | `mktree [--missing] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
 | `update-ref [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands are `update`, `create`, `delete`, and `verify`. `start`, `prepare`, `commit`, and `abort` delimit explicit transactions. |
-| `for-each-ref [--count=<n>] [--sort=<key>] [--format=<format>] [<patterns>...]` | List refs with prefix or glob filtering and byte or numeric sorting. Formats include object ID, type, size, full or short refname, subject, author and committer names and emails, and dates. |
-| `cat-file -p <object>` and `cat-file --batch\|--batch-check` | Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited expression, including a `missing` response for an unresolved name. |
+| `for-each-ref [--count=<n>] [--sort=<key>...] [--format=<format>] [--merged[=<commit>]] [--no-merged[=<commit>]] [--contains[=<commit>]] [--no-contains[=<commit>]] [--points-at=<object>] [--ignore-case] [<patterns>...]` | List refs with prefix or glob filtering. See [reference formats](#reference-formats). |
+| `cat-file -p <object>` and `cat-file (--batch\|--batch-check\|--batch-command)[=<format>] [--buffer] [-Z]` | Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited (or, with `-Z`, NUL-delimited) request, including a `missing` response for an unresolved name. `--batch-command` reads `contents <object>`, `info <object>` and, with `--buffer`, `flush`. Formats accept `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectsize:disk)` and `%(rest)`. Without `--buffer`, each response is flushed. |
 
 Apply checks all patches before publishing the first worktree or index change.
 Read-only checks and reports leave repository files untouched. Mutating apply
@@ -974,7 +1017,7 @@ redirects, crash visibility, and pack and ref limits.
 | `unpack-objects [-n] [-q] [-r] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. `-r` writes every object that decodes, skipping damaged records and unresolvable deltas, then still exits 128 for a damaged pack. |
 | `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--thin] [--delta-base-offset] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
 | `multi-pack-index write\|verify` | Write a standalone MIDX v2 from physical pack indexes or check its mappings against the packs and indexes. Git 2.54 or later can verify the v2 result. |
-| `cat-file (--batch \| --batch-check) --batch-all-objects [--unordered]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
+| `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
 
 Pack plumbing uses the native SHA-1 and SHA-256 codecs, with bounded pack
 and decompressed payload sizes, object counts, and delta depth.
@@ -989,8 +1032,31 @@ and [decision 0003](decisions/0003-local-write-lifecycle.md).
 `rev-list --objects` lists commits and their reachable objects. `--count`
 includes those objects in the total. For symmetric ranges, `--left-right`
 marks each side, `--cherry-mark` marks or counts patches that appear on both
-sides, and `--cherry-pick` omits both copies. Patch comparison uses the
-same stable patch signatures as `cherry`.
+sides, and `--cherry-pick` omits both copies. `--left-only` and `--right-only`
+keep one side, and `--cherry` is `--right-only --cherry-mark --no-merges`.
+Patch comparison uses the same stable patch signatures as `cherry`.
+
+`--topo-order`, `--date-order` and `--author-date-order` never show a parent
+before a child among the listed commits. Topological order follows one line
+of history at a time, starting from the newest tip. The date orders pick the
+newest available commit by committer or author time. `--ancestry-path` keeps
+listed commits that descend from an excluded bottom commit. `--boundary`
+appends `-<id>` lines for excluded parents of the listed commits.
+`--objects-edge` implies `--objects` and prints `-<id>` for each excluded
+parent of a selected commit before the commits.
+
+`--filter=blob:none`, `--filter=blob:limit=<n>[kmg]` and
+`--filter=tree:<depth>` require `--objects` and omit reachable objects;
+objects named on the command line are always shown. A tree first seen at or
+beyond the depth limit is expanded again if it is later reached nearer the
+root. `--missing=allow-any` skips absent objects and `--missing=print` lists
+them after the objects as `?<id>`; both check presence without asking a
+promisor remote. Explicit `--missing=error` and the default fail the walk.
+`--disk-usage[=human]` reports the storage bytes of the selected commits and
+objects: the loose file length or the packed record length, header included.
+Other filter specifications such as `sparse:oid` and `combine:` are refused,
+as are `--filter-print-omitted`, `--filter-provided-objects` and
+`--objects-edge-aggressive`.
 
 With `rebase --update-refs` or `rebase.updateRefs=true`, eligible local branches
 follow rewritten commits. Branches checked out in another worktree are
@@ -1175,7 +1241,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `check-mailmap [--stdin] [<contact>...]` | Apply repository-root `.mailmap`, `mailmap.blob`, and `mailmap.file`, in order. Bare repositories default to `HEAD:.mailmap` for the blob. |
 | `interpret-trailers [--trailer <key>[=:]<value>] [--where <position>] [--if-exists <action>] [--if-missing <action>] [--only-trailers] [--only-input] [--unfold] [--parse] [--in-place] [<file>...]` | Read or edit the final trailer block and preserve any patch after the divider. In-place edits use a lock and atomic rename. External trailer commands are refused. |
 | `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
-| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--count`, `--objects`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
+| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--left-only`, `--right-only`, `--cherry-mark`, `--cherry-pick`, `--cherry`, `--boundary`, `--ancestry-path`, `--topo-order`, `--date-order`, `--author-date-order`, `--count`, `--objects`, `--objects-edge`, `--filter=<spec>`, `--missing=<action>`, `--disk-usage[=human]`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
 | `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` in a non-bare repository logs an entry with an empty message unless `core.logAllRefUpdates` is false. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
