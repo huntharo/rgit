@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -60,7 +60,13 @@ pub struct PackOptions {
     pub revisions: bool,
     pub all: bool,
     pub delta_base_offset: bool,
+    /// Delta against objects of excluded (`^`) revisions without sending them.
+    pub thin: bool,
 }
+
+/// Bounds the objects a thin pack may use as unsent delta bases.
+const MAX_THIN_BASES: usize = 4_096;
+const MAX_THIN_BASE_BYTES: usize = 64 * 1024 * 1024;
 
 /// A generated pack and v2 index, ready for streams or anchored publication.
 pub struct EncodedPack {
@@ -143,6 +149,20 @@ impl Repository {
         index: Option<&Path>,
         strict: bool,
     ) -> Result<ObjectId, Error> {
+        self.index_pack_stream_with(input, pack, index, strict, false)
+    }
+
+    /// Index a pack from a stream. With `fix_thin`, REF_DELTA bases missing
+    /// from the pack are read from the object database and appended as full
+    /// objects, so the published pack is self-contained.
+    pub fn index_pack_stream_with(
+        &self,
+        input: impl Read,
+        pack: Option<&Path>,
+        index: Option<&Path>,
+        strict: bool,
+        fix_thin: bool,
+    ) -> Result<ObjectId, Error> {
         let storage = Storage::open(self)?;
         preflight(&storage)?;
         if let Some(path) = pack {
@@ -151,9 +171,27 @@ impl Repository {
         if let Some(path) = index {
             explicit(path)?;
         }
-        let stage = Quarantine::new(&storage.objects).map_err(boxed)?;
-        ingest(&stage, input)?;
-        let result = decode_pack(stage.open_pack().map_err(boxed)?, Some(self), strict)?;
+        let received = Quarantine::new(&storage.objects).map_err(boxed)?;
+        ingest(&received, input)?;
+        let thickened;
+        let (stage, result) = match fix_thin
+            .then(|| self.thicken(&storage, &received))
+            .transpose()?
+            .flatten()
+        {
+            Some((bytes, result)) => {
+                thickened = Quarantine::new(&storage.objects).map_err(boxed)?;
+                let mut file = thickened.create_pack().map_err(boxed)?;
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                validate_pack(&result, Some(self), strict)?;
+                (&thickened, result)
+            }
+            None => {
+                let result = decode_pack(received.open_pack().map_err(boxed)?, Some(self), strict)?;
+                (&received, result)
+            }
+        };
         if let Some(pack) = pack {
             let default_idx = pack.with_extension("idx");
             publish_pair(
@@ -183,12 +221,80 @@ impl Repository {
         Ok(result.hash.into())
     }
 
+    /// Rewrite a thin received pack with its external bases appended, or
+    /// return `None` when it is already self-contained.
+    fn thicken(
+        &self,
+        storage: &Storage<'_>,
+        stage: &Quarantine<'_>,
+    ) -> Result<Option<(Vec<u8>, IndexedPack)>, Error> {
+        let hash = self.object_hash();
+        let mut reader = ReadSession::new(&storage.db);
+        let file = stage.open_pack().map_err(boxed)?;
+        let len = file.metadata()?.len();
+        let indexed = index_pack_from(
+            file,
+            len,
+            hash,
+            || Ok(()),
+            |id| external_base(&mut reader, id),
+        )?;
+        let missing: BTreeSet<Oid> = indexed
+            .records
+            .iter()
+            .filter_map(|record| record.delta.map(|(base, _)| base))
+            .filter(|base| !indexed.objects.contains_key(base))
+            .collect();
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        stage.open_pack().map_err(boxed)?.read_to_end(&mut bytes)?;
+        bytes.truncate(bytes.len().saturating_sub(hash.byte_len()));
+        let count = bytes
+            .get(8..12)
+            .and_then(|count| <[u8; 4]>::try_from(count).ok())
+            .map(u32::from_be_bytes)
+            .and_then(|count| u32::try_from(missing.len()).ok()?.checked_add(count))
+            .filter(|&count| count as usize <= MAX_PACK_OBJECTS)
+            .ok_or(store::Error::Limit("pack object count"))?;
+        bytes[8..12].copy_from_slice(&count.to_be_bytes());
+        for id in missing {
+            let object = reader.read(id)?;
+            store::pack::transfer::full_object_header(&mut bytes, object.kind, object.data.len());
+            crate::write::object::compress_object(&mut bytes, b"", &object.data)?;
+            if bytes.len() as u64 > MAX_PACK {
+                return Err(store::Error::Limit("pack size").into());
+            }
+        }
+        let sum = loose::checksum(hash, bytes.as_slice())?;
+        bytes.extend_from_slice(sum.as_bytes());
+        let len = bytes.len() as u64;
+        let result = index_pack_from(io::Cursor::new(&bytes), len, hash, || Ok(()), |_| Ok(None))?;
+        Ok(Some((bytes, result)))
+    }
+
     pub fn unpack_objects(
         &self,
         input: impl Read,
         dry_run: bool,
         strict: bool,
     ) -> Result<(), Error> {
+        self.unpack_objects_with(input, dry_run, strict, false)
+    }
+
+    /// Unpack loose objects. With `recover`, write every object that could be
+    /// decoded before the first unreadable record and skip unresolved deltas.
+    pub fn unpack_objects_with(
+        &self,
+        input: impl Read,
+        dry_run: bool,
+        strict: bool,
+        recover: bool,
+    ) -> Result<(), Error> {
+        if recover {
+            return self.unpack_recovered(input, dry_run, strict);
+        }
         let storage = Storage::open(self)?;
         let mut reader = ReadSession::new(&storage.db);
         if dry_run {
@@ -227,6 +333,43 @@ impl Repository {
         Ok(())
     }
 
+    fn unpack_recovered(&self, input: impl Read, dry_run: bool, strict: bool) -> Result<(), Error> {
+        let storage = Storage::open(self)?;
+        let mut reader = ReadSession::new(&storage.db);
+        let mut bytes = Vec::new();
+        if input.take(MAX_PACK + 1).read_to_end(&mut bytes)? as u64 > MAX_PACK {
+            return Err(store::Error::Limit("pack size").into());
+        }
+        let len = bytes.len() as u64;
+        let hash = self.object_hash();
+        // An intact pack takes the strict path; a damaged one still reports
+        // its decoding error after the recoverable objects are written.
+        let damage = index_pack_from(
+            io::Cursor::new(&bytes),
+            len,
+            hash,
+            || Ok(()),
+            |id| external_base(&mut reader, id),
+        )
+        .err();
+        let result = store::pack::transfer::recover_pack_objects(
+            io::Cursor::new(&bytes),
+            len,
+            hash,
+            |id| external_base(&mut reader, id),
+        )?;
+        validate_pack(&result, Some(self), strict)?;
+        if !dry_run {
+            preflight(&storage)?;
+            failpoint("pack-plumbing.before-loose")?;
+            for object in result.objects.into_values() {
+                self.write_loose_object_at(&storage.common, object.kind.into(), &object.data)?;
+                failpoint("pack-plumbing.loose-published")?;
+            }
+        }
+        damage.map_or(Ok(()), |error| Err(error.into()))
+    }
+
     pub fn pack_objects(
         &self,
         input: impl Read,
@@ -241,6 +384,15 @@ impl Repository {
             .split(|&byte| byte == b'\n')
             .map(|line| line.split(|&byte| byte == b' ').next().unwrap_or_default())
             .filter(|line| !line.is_empty());
+        if options.thin && !options.revisions {
+            return Err(Error::UnsupportedCapability(
+                "pack-objects --thin without --revs",
+            ));
+        }
+        let excluded: Vec<&[u8]> = lines
+            .clone()
+            .filter_map(|line| line.strip_prefix(b"^"))
+            .collect();
         let ids: BTreeSet<_> = if options.revisions || options.all {
             let revisions = lines.map(BStr::new).collect::<Vec<_>>();
             let result = self.rev_list(
@@ -277,7 +429,38 @@ impl Repository {
         let mut data = HEADER.to_vec();
         data.extend_from_slice(&(ids.len() as u32).to_be_bytes());
         let mut writer = PackWriter::new(data, MAX_PACK);
-        if !options.delta_base_offset {
+        if options.thin && !excluded.is_empty() {
+            let mut bases = Vec::new();
+            let mut bytes = 0usize;
+            let mut seen = BTreeSet::new();
+            'boundary: for revision in excluded {
+                let edge = self.rev_list(
+                    &[BStr::new(revision)],
+                    &RevListOptions {
+                        objects: true,
+                        max_count: Some(1),
+                        ..RevListOptions::default()
+                    },
+                    GraphLimits::default(),
+                )?;
+                for row in edge.objects {
+                    let id = row.id.oid();
+                    if ids.contains(&id) || !seen.insert(id) {
+                        continue;
+                    }
+                    let object = read.read(id)?;
+                    if !matches!(object.kind, ObjectKind::Blob | ObjectKind::Tree) {
+                        continue;
+                    }
+                    bytes = bytes.saturating_add(object.data.len());
+                    if bases.len() == MAX_THIN_BASES || bytes > MAX_THIN_BASE_BYTES {
+                        break 'boundary;
+                    }
+                    bases.push((id, object));
+                }
+            }
+            writer = writer.with_thin_bases(bases, options.delta_base_offset);
+        } else if !options.delta_base_offset {
             writer = writer.without_deltas();
         }
         for id in ids {

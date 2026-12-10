@@ -23,7 +23,9 @@ use super::{
     refs::create_ref_dirs,
     restore::select_paths,
     sparse_checkout::{SparsePaths, SparseWorking},
-    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, validate_names},
+    switch::{
+        Checkout, IndexSnapshot, Leaf, Tree, encode_index, encode_index_with, entry, validate_names,
+    },
 };
 
 #[path = "checkout_journal.rs"]
@@ -36,12 +38,14 @@ pub enum SwitchTarget<'a> {
     Detached(&'a [u8]),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub enum CheckoutStage {
     #[default]
     Index,
     Ours,
     Theirs,
+    /// Re-create the conflicted merge, restoring resolve-undo stages first.
+    Merge,
 }
 
 struct Destination {
@@ -555,14 +559,33 @@ impl LocalRepository {
         stage: CheckoutStage,
         force: bool,
     ) -> Result<(), Error> {
+        self.checkout_paths_counted(paths, revision, stage, force)
+            .map(|_| ())
+    }
+
+    /// Check out paths and return how many merge conflicts were re-created.
+    pub fn checkout_paths_counted(
+        &self,
+        paths: &[Vec<u8>],
+        revision: Option<&[u8]>,
+        stage: CheckoutStage,
+        force: bool,
+    ) -> Result<usize, Error> {
         let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
-            return Ok(());
+            return Ok(0);
+        }
+        if stage == CheckoutStage::Merge && revision.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "checkout --merge with a tree-ish",
+            ));
         }
         let wt = self.workdir()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
         let sparse = SparseWorking::for_local(self)?;
         let input = snapshot.decode_for_projection(self, sparse.is_some())?;
+        let mut resolve_undo = input.resolve_undo.clone();
+        let mut recreated = BTreeMap::<Vec<u8>, ([Option<Leaf>; 3], bool)>::new();
         let mut source = Tree::new();
         let mut stages = BTreeMap::<_, BTreeMap<_, _>>::new();
         for value in input
@@ -602,12 +625,32 @@ impl LocalRepository {
         if revision.is_none() {
             for path in selected.clone() {
                 let versions = &stages[path.as_slice()];
+                if stage == CheckoutStage::Merge {
+                    let recorded = if versions.contains_key(&0) {
+                        resolve_undo.take(&path).map(|record| {
+                            record
+                                .stages
+                                .map(|slot| slot.map(|(mode, oid)| Leaf { mode, oid }))
+                        })
+                    } else {
+                        None
+                    };
+                    let restored = recorded.is_some();
+                    let conflict = recorded.or_else(|| {
+                        (!versions.contains_key(&0))
+                            .then(|| [1, 2, 3].map(|stage| versions.get(&stage).copied()))
+                    });
+                    if let Some(conflict) = conflict {
+                        recreated.insert(path, (conflict, restored));
+                        continue;
+                    }
+                }
                 if let Some(leaf) = versions.get(&0) {
                     target.insert(path, *leaf);
                     continue;
                 }
                 let version = match stage {
-                    CheckoutStage::Index => None,
+                    CheckoutStage::Index | CheckoutStage::Merge => None,
                     CheckoutStage::Ours => versions.get(&2),
                     CheckoutStage::Theirs => versions.get(&3),
                 };
@@ -632,10 +675,115 @@ impl LocalRepository {
                 (left.path, left.stage).cmp(&(right.path, right.stage))
             });
             validate_names(self, next.iter().map(|entry| entry.path))?;
-            Some(encode_index(self.hash(), input.version, &next)?)
+            let records = input.resolve_undo.after_entries(&next);
+            Some(encode_index_with(
+                self.hash(),
+                input.version,
+                &next,
+                &records,
+            )?)
+        } else if recreated.values().any(|(_, restored)| *restored) {
+            let mut next = input
+                .entries
+                .iter()
+                .map(crate::inspection::StoredEntry::kernel_entry)
+                .filter(|entry| {
+                    !recreated
+                        .get(entry.path)
+                        .is_some_and(|(_, restored)| *restored)
+                })
+                .collect::<Vec<_>>();
+            for (path, (conflict, restored)) in &recreated {
+                if *restored {
+                    for (stage, leaf) in (1..=3).zip(conflict) {
+                        if let Some(leaf) = leaf {
+                            next.push(Entry {
+                                stage,
+                                ..entry(path, *leaf)
+                            });
+                        }
+                    }
+                }
+            }
+            next.sort_unstable_by(|left, right| {
+                (left.path, left.stage).cmp(&(right.path, right.stage))
+            });
+            let records = resolve_undo.after_entries(&next);
+            Some(encode_index_with(
+                self.hash(),
+                input.version,
+                &next,
+                &records,
+            )?)
         } else {
             None
         };
+        if !recreated.is_empty() {
+            let style = self
+                .store
+                .config()
+                .get(b"merge", None, b"conflictstyle")
+                .and_then(|entry| entry.value.clone());
+            let style = match style.as_deref() {
+                None | Some(b"merge") => rgit_kernel::merge::ConflictStyle::Merge,
+                Some(b"diff3") => rgit_kernel::merge::ConflictStyle::Diff3,
+                Some(b"zdiff3") => rgit_kernel::merge::ConflictStyle::Zdiff3,
+                Some(_) => return Err(Error::UnsupportedCapability("merge.conflictStyle value")),
+            };
+            super::object::check_object_store(&self.common)?;
+            for (path, ([base, ours, theirs], _)) in &recreated {
+                let (Some(ours), Some(theirs)) = (ours, theirs) else {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                };
+                let read = |leaf: &Leaf| -> Result<Vec<u8>, Error> {
+                    let object = db.read(leaf.oid).map_err(boxed)?;
+                    if object.kind != ObjectKind::Blob || leaf.mode == 0o160000 {
+                        return Err(Error::UnsupportedCapability(
+                            "checkout --merge of a non-file",
+                        ));
+                    }
+                    Ok(object.data)
+                };
+                let base = base.as_ref().map(read).transpose()?.unwrap_or_default();
+                let (left, right) = (read(ours)?, read(theirs)?);
+                if [&base, &left, &right]
+                    .iter()
+                    .any(|data| data.iter().take(8000).any(|&byte| byte == 0))
+                {
+                    return Err(Error::UnsupportedCapability(
+                        "checkout --merge of binary files",
+                    ));
+                }
+                let merged = rgit_kernel::merge::merge_file(
+                    &base,
+                    &left,
+                    &right,
+                    &rgit_kernel::merge::FileOptions {
+                        style,
+                        favor: rgit_kernel::merge::Favor::None,
+                        labels: [b"ours", b"base", b"theirs"],
+                        marker_width: 7,
+                    },
+                )
+                .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                let id = super::object::install_object(
+                    &self.common,
+                    self.hash(),
+                    crate::ObjectKind::Blob,
+                    &merged.output,
+                )?;
+                target.insert(
+                    path.clone(),
+                    Leaf {
+                        mode: ours.mode,
+                        oid: id.oid(),
+                    },
+                );
+            }
+        }
+        // Re-open so the projection sees blobs written for re-created conflicts.
+        let db = self.store.object_database()?;
+        let count = recreated.len();
         let checkout = Checkout::new(self, Some(wt), &source, &target, &selected, false, &db)?;
         checkout.refuse_untracked_overwrites(&source)?;
         let mut lock = LockFile::acquire_at(&self.git, b"index")?;
@@ -662,7 +810,7 @@ impl LocalRepository {
             lock.publish_synced()?;
         }
         journal::clear(self)?;
-        Ok(())
+        Ok(count)
     }
 }
 

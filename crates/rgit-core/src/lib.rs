@@ -204,6 +204,7 @@ mod fsx;
 pub mod reftable;
 pub mod store;
 pub mod submodule;
+pub mod text_plumbing;
 pub mod trailers;
 pub mod transport;
 pub mod write;
@@ -426,7 +427,7 @@ impl Repository {
         self.config_value(key).map(<[u8]>::to_vec)
     }
 
-    pub(crate) fn config_bool(&self, key: &str) -> Result<Option<bool>, Error> {
+    pub fn config_bool(&self, key: &str) -> Result<Option<bool>, Error> {
         self.config_entry(key).map_or(Ok(None), |(config, entry)| {
             Ok(config.boolean(&entry.section, &entry.name)?)
         })

@@ -23,3 +23,4 @@ import RgitSpec.Interactive
 import RgitSpec.RepositoryLifecycle
 import RgitSpec.Bundle
 import RgitSpec.Submodule
+import RgitSpec.ResolveUndo

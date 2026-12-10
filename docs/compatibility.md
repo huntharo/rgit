@@ -918,9 +918,9 @@ redirects, crash visibility, and pack and ref limits.
 | --- | --- |
 | `count-objects [-v] [-H]` | Report loose objects and disk use. Verbose output includes the number of indexed packs and packed objects, combined pack and index size, duplicate loose copies and garbage. |
 | `verify-pack [-v \| -s] <idx-or-pack>...` | Decode pack v2 and verify its trailer, object IDs and each index v2 CRC. Verbose output includes physical record sizes and delta bases. Both report modes include a chain-depth histogram and perform full verification. |
-| `index-pack [--stdin] [-o <idx>] [--strict] [<pack>]` | Validate and index a self-contained pack. Stdin is spooled to private storage. Without an explicit pack path, stdin publishes a content-addressed pack under `objects/pack`. Standalone file indexing defaults to SHA-1. An existing read-only pack index can be atomically replaced on supported Windows filesystems. |
-| `unpack-objects [-n] [-q] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. |
-| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--delta-base-offset] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. |
+| `index-pack [--stdin [--fix-thin]] [-v] [-o <idx>] [--strict] [<pack>]` | Validate and index a self-contained pack. Stdin is spooled to private storage. Without an explicit pack path, stdin publishes a content-addressed pack under `objects/pack`. `--fix-thin` reads missing REF_DELTA bases from the object database and appends them as full objects, so the published pack is self-contained. `-v` is accepted; no progress is printed. Standalone file indexing defaults to SHA-1. An existing read-only pack index can be atomically replaced on supported Windows filesystems. |
+| `unpack-objects [-n] [-q] [-r] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. `-r` writes every object that decodes, skipping damaged records and unresolvable deltas, then still exits 128 for a damaged pack. |
+| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--thin] [--delta-base-offset] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
 | `multi-pack-index write\|verify` | Write a standalone MIDX v2 from physical pack indexes or check its mappings against the packs and indexes. Git 2.54 or later can verify the v2 result. |
 | `cat-file (--batch \| --batch-check) --batch-all-objects [--unordered]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
 
@@ -1125,9 +1125,9 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
 | `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--count`, `--objects`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
-| `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. |
+| `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` in a non-bare repository logs an entry with an empty message unless `core.logAllRefUpdates` is false. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
-| `check-attr [-a] [-z] [--stdin] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. Named attributes include unspecified values. |
+| `check-attr [-a] [-z] [--stdin] [--cached] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. `--cached` reads `.gitattributes` only from the index, also in bare repositories. Named attributes include unspecified values. |
 | `submodule [status] [--cached] [--recursive] [--] [<path>...]` | Report indexed gitlinks as uninitialized, clean, different or unmerged, with paths relative to the current directory. `--cached` reports and describes the recorded commit. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
 | `submodule init [--] [<path>...]` | Register indexed modules with `active=true` (unless a `submodule.active` pattern selects them), the resolved URL and a copied `update` strategy. Preserve existing repository-local values. |
 | `submodule sync [--recursive] [--] [<path>...]` | Refresh registered URLs and the corresponding absorbed repository's origin. |
@@ -1249,6 +1249,46 @@ boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
 `checkout.after-leaf`, `sparse-checkout.worktree`,
 `sparse-checkout.patterns`, `sparse-checkout.config` and
 `sparse-checkout.index`.
+
+## Text plumbing and resolve-undo (PWR-460)
+
+| Invocation | Contract |
+| --- | --- |
+| `merge-file [-p] [-q] [-L <label>...] [--diff3\|--zdiff3] [--ours\|--theirs\|--union] [--marker-size=<n>] <current> <base> <other>` | Three-way merge of three files, inside or outside a repository. Without `-p`, replace `<current>` through `<current>.lock` and an atomic rename that keeps its permissions and refuses if the file changed after it was read. Exit with the conflict count, at most 127. A missing or binary input exits 255 and more than three labels exit 129. |
+| `stripspace [-s\|--strip-comments] [-c\|--comment-lines]` | Clean up stdin as Git's message cleanup does, or comment every line. The comment string comes from `core.commentChar` (or `core.commentString`), with `#` for `auto` or outside a repository. |
+| `update-index --unresolve <path>...` | Restore the conflict stages recorded for each resolved path and drop its record. Paths without a record are left unchanged. |
+| `checkout -m\|--merge -- <path>...` | Re-create conflicted merges from the index stages. A resolved path with a resolve-undo record is first unmerged. Conflict text uses `ours`, `base` and `theirs` labels and `merge.conflictStyle`. Other paths are checked out from the index. |
+
+Index readers parse the `REUC` extension and validate its paths, modes and
+object IDs for SHA-1 and SHA-256. Writers that edit the index in place keep
+the records and record each conflict stage that leaves the index: `add`
+during a stopped rgit merge or mailbox replay, `rm`, `mv`, `restore`,
+`checkout [<tree-ish>] -- <path>`, `commit`, and every `update-index` mode.
+Like Git, `read-tree`, `reset`, branch checkout and merges that rebuild the
+index from trees discard the records. Records are sorted by path, with an
+absent stage written as mode `0`. Version 4 indexes include the extension
+header in the end-of-index-entry hash. `rm` resolves a conflicted path
+without a content check and removes its worktree file unless `--cached`.
+`add` still resolves conflicts only while an rgit merge, replay or mailbox
+replay is stopped.
+
+`merge-file` follows Git's default zealous conflict refinement: changes
+that touch or overlap conflict, shared lines leave the markers, and
+conflicts separated by at most three lines or by lines without letters or
+digits are joined. `--diff3` shows the base without refinement, and
+`--zdiff3` also moves shared leading and trailing lines outside. Markers
+use CRLF when the first line of the current (or other) file ends in CRLF.
+Line alignment can still differ from C Git on ambiguous repeated lines.
+`checkout -m` stores the re-created conflict text as a loose blob before
+the worktree update, so the blob may later be reported as dangling.
+
+Interrupting `update-index --unresolve`, `checkout -m` or `rm` before
+publication leaves the old index. `merge-file` publishes only after its
+lock is synced, so `<current>` is wholly old or new. Named interruption
+boundaries are `update-index.before-publish`,
+`checkout.paths-before-worktree`, `rm.before-worktree` and
+`merge-file.before-publish`. See
+[decision 0003](decisions/0003-local-write-lifecycle.md).
 
 ## Fast stream interchange (PWR-451)
 

@@ -37,6 +37,12 @@ impl Repository {
 }
 
 impl MetadataQuery<'_> {
+    /// Read attributes only from the index, ignoring worktree files.
+    pub fn index_attributes_only(mut self) -> Self {
+        self.attributes.index_only = true;
+        self
+    }
+
     fn entry(&self, path: &[u8]) -> Option<&IndexEntry> {
         let pos = self
             .index

@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use rgit_kernel::index::Entry;
+
 use crate::{
     Error,
     fsx::{Anchor, Kind},
@@ -12,9 +14,10 @@ use crate::{
 use super::{
     branch::{LocalRepository, WorkflowError, is_parent, join, missing, parents, sync_parent},
     failpoint,
-    restore::{prepare_index, select_paths},
+    restore::{prepare_index_bytes, prepare_index_with, select_paths},
     switch::{
-        Checkout, IndexSnapshot, Tree, check_content, indexed, require_identity, validate_names,
+        Checkout, IndexSnapshot, Leaf, Tree, check_content, encode_index_with, entry, indexed,
+        indexed_with_conflicts, require_identity, validate_names,
     },
 };
 
@@ -29,8 +32,16 @@ impl LocalRepository {
         self.preflight()?;
         let wt = self.workdir()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let indexed = indexed(&snapshot.decode(self)?.entries)?;
-        let paths = select_paths(specs, &indexed, &Tree::new())?;
+        let state = snapshot.decode(self)?;
+        let (indexed, conflicted) = indexed_with_conflicts(&state.entries)?;
+        let mut selectable = indexed.clone();
+        for entry in state.entries.iter().filter(|entry| entry.stage != 0) {
+            selectable.entry(entry.path.clone()).or_insert(Leaf {
+                mode: entry.mode,
+                oid: entry.id.oid(),
+            });
+        }
+        let paths = select_paths(specs, &selectable, &Tree::new())?;
         if !recursive && paths.iter().any(|path| !specs.contains(path)) {
             return Err(Error::UnsupportedCapability("recursive rm requires -r"));
         }
@@ -46,9 +57,16 @@ impl LocalRepository {
             .boolean(b"core", b"filemode")?
             .unwrap_or(!cfg!(windows));
         let mut materialized = BTreeSet::new();
-        let mut next = indexed.clone();
+        let mut unmerged = BTreeSet::new();
         for path in &paths {
             let exists = wt.lstat(path)?.is_some();
+            // Like Git, removing a conflicted path resolves it without a content check.
+            if conflicted.contains(path) {
+                if exists {
+                    unmerged.insert(path.clone());
+                }
+                continue;
+            }
             if exists {
                 materialized.insert(path.clone());
             }
@@ -64,8 +82,29 @@ impl LocalRepository {
             {
                 return Err(WorkflowError::ChangedPath(path.clone()).into());
             }
-            next.remove(path);
         }
+        let next = state
+            .entries
+            .iter()
+            .filter(|row| !paths.contains(&row.path))
+            .map(|row| Entry {
+                stage: row.stage,
+                ..entry(
+                    &row.path,
+                    Leaf {
+                        mode: row.mode,
+                        oid: row.id.oid(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let records = state.resolve_undo.after_entries(&next);
+        let bytes = encode_index_with(
+            self.hash(),
+            self.index_version(snapshot.bytes())?,
+            &next,
+            &records,
+        )?;
         let plan = if cached {
             None
         } else {
@@ -79,13 +118,21 @@ impl LocalRepository {
                 &db,
             )?)
         };
-        let lock = prepare_index(self, &snapshot, Some(&next))?;
+        let lock = prepare_index_bytes(self, &snapshot, Some(&bytes))?;
         failpoint("rm.before-worktree")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;
         if let Some(plan) = plan {
             plan.apply(wt, None)?;
-            prune_empty(wt, materialized.iter())?;
+            for path in &unmerged {
+                if wt
+                    .lstat(path)?
+                    .is_some_and(|meta| matches!(meta.kind, Kind::File { .. } | Kind::Symlink))
+                {
+                    wt.unlink(path)?;
+                }
+            }
+            prune_empty(wt, materialized.iter().chain(&unmerged))?;
         }
         finish_index(lock, "rm.after-worktree", "rm publication began")?;
         Ok(paths.into_iter().collect())
@@ -100,7 +147,8 @@ impl LocalRepository {
         let to = to.strip_suffix(b"/").unwrap_or(to);
         validate_path(from)?;
         let snapshot = IndexSnapshot::read(&self.git)?;
-        let mut index = indexed(&snapshot.decode(self)?.entries)?;
+        let state = snapshot.decode(self)?;
+        let mut index = indexed(&state.entries)?;
         let source = wt
             .lstat(from)?
             .ok_or_else(|| WorkflowError::ChangedPath(from.to_vec()))?;
@@ -164,7 +212,7 @@ impl LocalRepository {
             .next_back()
             .map(|name| wt.sub(name))
             .transpose()?;
-        let lock = prepare_index(self, &snapshot, Some(&index))?;
+        let lock = prepare_index_with(self, &snapshot, Some(&index), &state.resolve_undo.records)?;
         failpoint("mv.before-worktree")?;
         snapshot.confirm(&self.git)?;
         lock.confirm_ownership()?;

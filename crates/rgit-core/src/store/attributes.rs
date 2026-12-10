@@ -78,6 +78,8 @@ impl AttributeRules {
 #[derive(Default)]
 pub(crate) struct AttributeCache {
     files: RuleCache<AttributeRules>,
+    /// Read `.gitattributes` only from the index (`check-attr --cached`).
+    pub(crate) index_only: bool,
 }
 
 impl Repository {
@@ -120,14 +122,18 @@ impl AttributeCache {
         let fold = repo.settings().ignore_case;
         let mut sources = Vec::new();
         let mut byte_budget = METADATA_LIMIT;
-        if let Some(worktree) = &repo.worktree {
+        let index_only = self.index_only;
+        if repo.worktree.is_some() || index_only {
             for (parent, start) in parents(path) {
                 let name = glob::metadata_path(&path[..parent], b".gitattributes");
                 if let Some(rules) = self.files.read(
                     &name,
                     &mut byte_budget,
-                    |budget| match read_optional(worktree, &name, budget)? {
-                        Some(bytes) => Ok(Some(bytes)),
+                    |budget| match repo.worktree.as_ref().filter(|_| !index_only) {
+                        Some(worktree) => match read_optional(worktree, &name, budget)? {
+                            Some(bytes) => Ok(Some(bytes)),
+                            None => fallback(&name),
+                        },
                         None => fallback(&name),
                     },
                     |bytes| AttributeRules::new(bytes, fold, parent == 0),

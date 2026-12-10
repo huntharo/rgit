@@ -120,6 +120,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The configured comment string (`core.commentChar`), `#` by default.
+    pub fn comment(&self) -> &[u8] {
+        &self.comment
+    }
+
     pub fn load(
         repo: Option<&Repository>,
         directory: &Path,
