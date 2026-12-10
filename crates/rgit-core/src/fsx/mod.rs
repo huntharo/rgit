@@ -143,6 +143,11 @@ impl Anchor {
     }
 
     /// `lstat` relative to the anchor; `None` when absent.
+    /// Metadata of the held directory itself.
+    pub(crate) fn meta(&self) -> Result<Meta, Error> {
+        self.inner.meta()
+    }
+
     pub(crate) fn lstat(&self, rel: &[u8]) -> Result<Option<Meta>, Error> {
         self.inner.lstat(rel)
     }
@@ -161,6 +166,13 @@ impl Anchor {
     /// Entries of a directory (excluding `.`/`..`), not following symlinks.
     pub(crate) fn read_dir(&self, rel: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
         self.inner.read_dir(rel)
+    }
+
+    /// Entry names and types, like `read_dir`, but a regular file's
+    /// `executable` flag is unspecified: backends that report entry types
+    /// avoid a per-entry stat.
+    pub(crate) fn read_dir_types(&self, rel: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
+        self.inner.read_dir_types(rel)
     }
 
     /// Create a new file exclusively (fails if anything exists, including a

@@ -921,9 +921,167 @@ pub(crate) struct WorktreeRead<'a> {
     filemode: bool,
     symlinks: bool,
     sparse: bool,
+    // Only lazy metadata reads hold ancestor handles, and only on Unix.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    dirs: crate::status::DirCache<'a>,
+    lazy: Option<LazyMetadata>,
+}
+
+/// Directories whose attribute and ignore files are read on first use.
+struct LazyMetadata {
+    ensured: std::collections::HashSet<Vec<u8>>,
+    /// Stage-zero `.gitattributes` rows, used when the worktree copy is absent.
+    indexed_attributes: BTreeMap<Vec<u8>, IndexEntry>,
+}
+
+fn indexed_attributes(entry: &IndexEntry) -> bool {
+    entry.stage == 0
+        && !entry.intent_to_add
+        && entry.mode & 0o170000 == 0o100000
+        && entry.path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
 }
 
 impl<'a> WorktreeRead<'a> {
+    /// Read only the root's and `.git/info` metadata now. Other directories
+    /// are read when a lookup first needs them, or from a walk listing.
+    pub(crate) fn new_lazy(
+        repo: &'a Repository,
+        anchor: &'a Anchor,
+        common: &'a Anchor,
+        entries: &[IndexEntry],
+    ) -> Result<Self, Error> {
+        let mut objects = InspectionObjects::new(repo, common)?;
+        crate::write::failpoint("inspect.before-info-read")?;
+        let (exclude, attributes) = read_info_metadata(common)?;
+        let ignorecase = repo.config_bool("core.ignorecase")?.unwrap_or(false);
+        let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
+        snapshot.read_directory(anchor, b"")?;
+        let indexed_attributes: BTreeMap<_, _> = entries
+            .iter()
+            .filter(|entry| indexed_attributes(entry))
+            .map(|entry| (entry.path.clone(), entry.clone()))
+            .collect();
+        if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
+            && snapshot.bytes(&entry.path).is_none()
+        {
+            let blob = diff_blob(&mut objects, entry)?;
+            snapshot.insert(entry.path.clone(), blob.data);
+        }
+        Ok(Self {
+            anchor,
+            repo,
+            objects,
+            snapshot,
+            conversion: crate::conversion::Config::read(&repo.inner)?,
+            warnings: None,
+            read_buffer: Vec::new(),
+            #[cfg(not(windows))]
+            last_directory: None,
+            monitor: crate::fsmonitor::Dirty::default(),
+            ignorecase,
+            filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
+            symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
+            sparse: repo.config_bool("core.sparseCheckout")? == Some(true),
+            dirs: crate::status::DirCache::new(anchor),
+            lazy: Some(LazyMetadata {
+                ensured: std::collections::HashSet::new(),
+                indexed_attributes,
+            }),
+        })
+    }
+
+    /// Record a walked directory's metadata from its held handle and listing.
+    pub(crate) fn read_listed(
+        &mut self,
+        handle: &Anchor,
+        directory: &[u8],
+        listing: &[(Vec<u8>, Kind)],
+    ) -> Result<(), Error> {
+        if self
+            .snapshot
+            .read_listed_directory(handle, directory, listing)?
+        {
+            self.index_attributes_fallback(directory)?;
+        }
+        Ok(())
+    }
+
+    /// Supply a missing worktree `.gitattributes` from the index, as the
+    /// eager constructor does.
+    fn index_attributes_fallback(&mut self, directory: &[u8]) -> Result<(), Error> {
+        let Some(lazy) = &self.lazy else {
+            return Ok(());
+        };
+        let path = crate::status::join(directory, b".gitattributes");
+        let Some(entry) = lazy.indexed_attributes.get(&path) else {
+            return Ok(());
+        };
+        if self.snapshot.bytes(&path).is_none()
+            && crate::status::tracked_parents(self.anchor, &path, |_| Ok(()))?
+        {
+            let blob = diff_blob(&mut self.objects, entry)?;
+            self.snapshot.insert(path, blob.data);
+        }
+        Ok(())
+    }
+
+    /// Read the metadata of every directory above `path` not yet read.
+    pub(crate) fn ensure_metadata(&mut self, path: &[u8]) -> Result<(), Error> {
+        let Some(lazy) = &self.lazy else {
+            return Ok(());
+        };
+        let Some(end) = path.iter().rposition(|&byte| byte == b'/') else {
+            return Ok(());
+        };
+        let directory = &path[..end];
+        if lazy.ensured.contains(directory) {
+            return Ok(());
+        }
+        let mut read = Vec::new();
+        // Read each ancestor's metadata through held handles. Failing to
+        // open an ancestor (missing, linked or special) falls back to the
+        // eager constructor's exact classification; metadata refusals
+        // propagate.
+        #[cfg(unix)]
+        let held = {
+            let mut held = true;
+            for (offset, &byte) in path.iter().enumerate().take(end + 1) {
+                if byte != b'/' {
+                    continue;
+                }
+                let ancestor = &path[..offset];
+                let Ok(handle) = self.dirs.get(ancestor).cloned() else {
+                    held = false;
+                    break;
+                };
+                if self.snapshot.read_directory_held(&handle, ancestor)? {
+                    read.push(ancestor.to_vec());
+                }
+            }
+            held
+        };
+        // Windows resolves from the root instead of holding ancestor handles.
+        #[cfg(not(unix))]
+        let held = false;
+        if !held {
+            let anchor = self.anchor;
+            let snapshot = &mut self.snapshot;
+            crate::status::tracked_parents(anchor, path, |ancestor| {
+                if !snapshot.is_scanned(ancestor) {
+                    read.push(ancestor.to_vec());
+                }
+                snapshot.read_directory(anchor, ancestor)
+            })?;
+        }
+        for ancestor in read {
+            self.index_attributes_fallback(&ancestor)?;
+        }
+        if let Some(lazy) = &mut self.lazy {
+            lazy.ensured.insert(directory.to_vec());
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(
         repo: &'a Repository,
         anchor: &'a Anchor,
@@ -979,6 +1137,8 @@ impl<'a> WorktreeRead<'a> {
             filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
             symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
             sparse: repo.config_bool("core.sparseCheckout")? == Some(true),
+            dirs: crate::status::DirCache::new(anchor),
+            lazy: None,
         })
     }
 
@@ -989,6 +1149,11 @@ impl<'a> WorktreeRead<'a> {
     fn enable_diff_warnings(&mut self) {
         self.conversion = self.conversion.for_diff();
         self.warnings = Some(Vec::new());
+    }
+
+    /// A pre-read `.gitignore` or `.gitattributes` file's bytes.
+    pub(crate) fn metadata_bytes(&self, path: &[u8]) -> Option<&[u8]> {
+        self.snapshot.bytes(path)
     }
 
     pub(crate) fn is_ignored(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
@@ -1062,6 +1227,7 @@ impl<'a> WorktreeRead<'a> {
         refresh: bool,
     ) -> Result<Option<(Version, Stat)>, Error> {
         let path = &entry.path;
+        self.ensure_metadata(path)?;
         #[cfg(not(windows))]
         let (directory, leaf) = {
             crate::inspection::validate_path(path)?;
