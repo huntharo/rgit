@@ -6,7 +6,10 @@ use rgit_kernel::{
     oid::Oid,
     path::{validate_component, validate_path},
     refname::validate_refname,
-    transport::{Refusal, Rewrite, Scheme, config_refusal, rewrite, scheme},
+    transport::{
+        ProtocolPolicy, Refusal, Rewrite, Scheme, config_refusal, default_protocol_policy,
+        may_push, protocol_name, protocol_permits, protocol_policy, rewrite, scheme,
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -126,7 +129,7 @@ fn url_schemes_rewrites_and_smuggled_bytes_are_exhaustive() {
         },
         UrlCase {
             raw: b"git://host/repo",
-            expected: Err(Refusal::UnsupportedScheme),
+            expected: Ok(Scheme::Git),
         },
         UrlCase {
             raw: b"file:///repo",
@@ -287,8 +290,7 @@ fn forbidden_config_policy_is_a_complete_cartesian_matrix() {
                         | b"sslcainfo" | b"sslcapath",
                         _,
                     )
-                    | (b"remote", b"proxy", _)
-                    | (b"protocol", b"allow", _) => Some(Refusal::NetworkOverride),
+                    | (b"remote", b"proxy", _) => Some(Refusal::NetworkOverride),
                     (b"http", b"sslverify", true) => Some(Refusal::NetworkOverride),
                     _ => None,
                 };
@@ -385,4 +387,60 @@ fn path_and_refname_boundary_matrix_is_fail_closed() {
     ] {
         assert_eq!(validate_refname(name), Ok(()), "ref={name:?}");
     }
+}
+
+#[test]
+fn protocol_policy_matrix_is_exhaustive_and_daemon_is_read_only() {
+    let classes = [
+        Some(Scheme::Http),
+        Some(Scheme::Https),
+        Some(Scheme::Ssh),
+        Some(Scheme::Git),
+        None,
+    ];
+    let names: [&[u8]; 5] = [b"http", b"https", b"ssh", b"git", b"file"];
+    for (class, name) in classes.into_iter().zip(names) {
+        assert_eq!(protocol_name(class), name);
+        let expected = if class.is_some() {
+            ProtocolPolicy::Always
+        } else {
+            ProtocolPolicy::User
+        };
+        assert_eq!(default_protocol_policy(class), expected);
+        if let Some(scheme) = class {
+            assert_eq!(may_push(scheme), scheme != Scheme::Git, "{scheme:?}");
+        }
+    }
+    for policy in [
+        ProtocolPolicy::Always,
+        ProtocolPolicy::Never,
+        ProtocolPolicy::User,
+    ] {
+        for from_user in [false, true] {
+            let oracle = match policy {
+                ProtocolPolicy::Always => true,
+                ProtocolPolicy::Never => false,
+                ProtocolPolicy::User => from_user,
+            };
+            assert_eq!(
+                protocol_permits(policy, from_user),
+                oracle,
+                "{policy:?} {from_user}"
+            );
+        }
+    }
+    for (value, expected) in [
+        (b"always".as_slice(), Some(ProtocolPolicy::Always)),
+        (b"never", Some(ProtocolPolicy::Never)),
+        (b"user", Some(ProtocolPolicy::User)),
+        (b"Always", None),
+        (b"", None),
+        (b"sometimes", None),
+        (b"never ", None),
+    ] {
+        assert_eq!(protocol_policy(value), expected, "{value:?}");
+    }
+    // `protocol.*.allow` is interpreted as policy, never as a blanket refusal.
+    assert_eq!(config_refusal(b"protocol", b"allow", false), None);
+    assert_eq!(config_refusal(b"protocol", b"allow", true), None);
 }

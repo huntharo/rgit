@@ -6,7 +6,7 @@ use super::{Error, finish, line, open, packet_line_limit, sideband, wire};
 use crate::{
     Repository,
     archive::ArchiveFormat,
-    transport::{Cancellation, Options, approve, local, ssh},
+    transport::{Cancellation, Options, SshService as Service, approve, daemon, local, ssh},
 };
 
 const MAX_ARGUMENTS: usize = 64;
@@ -157,39 +157,59 @@ pub fn archive_remote(
             .map_or(path.clone(), |dir| dir.join(&path));
         return archive(&open(&path)?, args);
     }
+    if rgit_kernel::transport::scheme(&url) == Ok(rgit_kernel::transport::Scheme::Git) {
+        if executable.is_some() {
+            return Err(Error::Protocol(
+                "git:// archive uses the daemon's upload-archive service",
+            ));
+        }
+        return daemon::Daemon::new(&url, options)?.session(Service::Archive, |stream| {
+            exchange(stream, args, &options.cancellation)
+        });
+    }
     if !ssh::is_ssh(&url) || options.ssh_runner.is_none() {
         return Err(Error::Protocol(
-            "remote archive requires a local path or an external SSH runner",
+            "remote archive requires a local path, a git:// URL or an external SSH runner",
         ));
     }
     ssh::Ssh::new(&url, options, source)?.archive_session(executable, |stream| {
-        for &arg in args {
-            line(stream, &[b"argument ", arg, b"\n"].concat())?;
-        }
-        finish(stream)?;
-        let mut reader = wire::Reader::new(&options.cancellation);
-        if !matches!(reader.packet(stream)?, wire::Packet::Data(b"ACK\n"))
-            || !matches!(reader.packet(stream)?, wire::Packet::Flush)
-        {
-            return Err(Error::Protocol("remote archive request rejected"));
-        }
-        let mut archive = Vec::new();
-        loop {
-            match reader.packet(stream)? {
-                wire::Packet::Flush => return Ok(archive),
-                wire::Packet::Data([1, data @ ..]) if archive.len() + data.len() <= MAX_ARCHIVE => {
-                    archive.extend_from_slice(data);
-                }
-                wire::Packet::Data([2, ..]) => {}
-                wire::Packet::Data([3, ..]) => {
-                    return Err(Error::Protocol("remote archive generation failed"));
-                }
-                _ => {
-                    return Err(Error::Protocol(
-                        "invalid or oversized remote archive response",
-                    ));
-                }
+        exchange(stream, args, &options.cancellation)
+    })
+}
+
+/// The client half of upload-archive: argument packets, then a sideband
+/// archive bounded by `MAX_ARCHIVE`.
+fn exchange(
+    stream: &mut (impl Read + Write + ?Sized),
+    args: &[&[u8]],
+    cancellation: &Cancellation,
+) -> Result<Vec<u8>, Error> {
+    for &arg in args {
+        line(stream, &[b"argument ", arg, b"\n"].concat())?;
+    }
+    finish(stream)?;
+    let mut reader = wire::Reader::new(cancellation);
+    if !matches!(reader.packet(stream)?, wire::Packet::Data(b"ACK\n"))
+        || !matches!(reader.packet(stream)?, wire::Packet::Flush)
+    {
+        return Err(Error::Protocol("remote archive request rejected"));
+    }
+    let mut archive = Vec::new();
+    loop {
+        match reader.packet(stream)? {
+            wire::Packet::Flush => return Ok(archive),
+            wire::Packet::Data([1, data @ ..]) if archive.len() + data.len() <= MAX_ARCHIVE => {
+                archive.extend_from_slice(data);
+            }
+            wire::Packet::Data([2, ..]) => {}
+            wire::Packet::Data([3, ..]) => {
+                return Err(Error::Protocol("remote archive generation failed"));
+            }
+            _ => {
+                return Err(Error::Protocol(
+                    "invalid or oversized remote archive response",
+                ));
             }
         }
-    })
+    }
 }

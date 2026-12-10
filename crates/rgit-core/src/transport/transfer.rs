@@ -35,6 +35,17 @@ pub struct TagDifference {
 pub struct FetchOutcome {
     pub updated: Vec<Vec<u8>>,
     pub tags: Vec<TagDifference>,
+    /// Records written to `FETCH_HEAD`, merge candidates first.
+    pub fetch_head: Vec<FetchHeadEntry>,
+}
+
+/// One `FETCH_HEAD` record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchHeadEntry {
+    pub id: ObjectId,
+    /// The advertised remote reference name (`HEAD` for a bare URL fetch).
+    pub name: Vec<u8>,
+    pub for_merge: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -47,6 +58,8 @@ pub struct FetchOptions<'a> {
     pub cut: shallow::ShallowCut<'a>,
     pub unshallow: bool,
     pub update_shallow: bool,
+    /// Leave `FETCH_HEAD` unchanged (`--no-write-fetch-head`).
+    pub no_write_fetch_head: bool,
 }
 
 pub fn fetch(
@@ -100,7 +113,8 @@ pub fn remote_names(repo: &super::TransportRepository) -> Vec<Vec<u8>> {
 
 enum FetchDestination<'a> {
     Tracking,
-    Integrate(&'a [u8]),
+    /// Pull: the remote branch to integrate and whether it was named explicitly.
+    Integrate(&'a [u8], bool),
     Prefetch,
 }
 
@@ -154,9 +168,9 @@ fn fetch_with_heads(
     options: &Options,
     destination: FetchDestination<'_>,
 ) -> Result<(FetchOutcome, Option<ObjectId>), Error> {
-    let branch = match destination {
-        FetchDestination::Integrate(branch) => Some(branch),
-        FetchDestination::Tracking | FetchDestination::Prefetch => None,
+    let (branch, explicit) = match destination {
+        FetchDestination::Integrate(branch, explicit) => (Some(branch), explicit),
+        FetchDestination::Tracking | FetchDestination::Prefetch => (None, false),
     };
     let prefetch = matches!(destination, FetchDestination::Prefetch);
     let (url, remote_name) = approve(Some(repo), remote, false, options)?;
@@ -190,14 +204,30 @@ fn fetch_with_heads(
         ));
     }
     let mut integration_target = None;
+    let mut listed = Vec::new();
+    let bare_url = !prefetch && branch.is_none() && remote_name.is_none();
     for reference in &announced.refs {
         let Some(new) = reference.id else { continue };
         let mut fetch_ref =
             !prefetch && specs.is_empty() && reference.name.starts_with(b"refs/heads/");
+        if bare_url && reference.name == b"HEAD" {
+            listed.push(reference);
+            refs.push(reference);
+            continue;
+        }
         if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
-            if Some(short) == branch {
+            let integrated = Some(short) == branch;
+            if integrated {
                 integration_target = Some(new);
                 fetch_ref = true;
+            }
+            let matched = specs
+                .iter()
+                .any(|spec| spec.destination(&reference.name).is_some());
+            // An explicit pull branch records only itself; otherwise every
+            // branch the refspecs fetch is recorded, plus the pulled branch.
+            if (explicit && integrated) || (!explicit && !prefetch && (matched || integrated)) {
+                listed.push(reference);
             }
             for spec in &specs {
                 if let Some(name) = spec.destination(&reference.name) {
@@ -220,6 +250,7 @@ fn fetch_with_heads(
         } else if !prefetch && reference.name.starts_with(b"refs/tags/") {
             if fetch.tags {
                 fetch_ref = true;
+                listed.push(reference);
                 if !local.contains_key(&reference.name) {
                     updates.insert(reference.name.clone(), tag_edit(reference, new));
                 }
@@ -249,6 +280,14 @@ fn fetch_with_heads(
     }
     let haves = bundle_uri::seed(repo, &root, bundles, options, remote_name.as_deref())?;
     let tags = tag_differences(&local, &announced.refs);
+    let log = (!prefetch)
+        .then(|| -> Result<_, Error> {
+            Ok(LogPlan {
+                committer: log_identity(repo)?,
+                action: options.reflog_action.as_deref().unwrap_or(b"fetch"),
+            })
+        })
+        .transpose()?;
     let updates = receive(
         repo,
         &mut peer,
@@ -262,15 +301,275 @@ fn fetch_with_heads(
             filter: filter.zip(remote_name.as_deref()),
             haves,
             copy_local_pack: None,
+            log,
         },
     )?;
+    let mut fetch_head = Vec::new();
+    if !prefetch {
+        // Tags followed with the fetched history are recorded after the
+        // refs the request named, as Git records them.
+        if !fetch.tags && !explicit {
+            for reference in &announced.refs {
+                if reference.name.starts_with(b"refs/tags/") && updates.contains(&reference.name) {
+                    listed.push(reference);
+                }
+            }
+        }
+        let merge = merge_candidates(repo, remote_name.as_deref(), branch, bare_url)?;
+        let mut later = Vec::new();
+        for reference in listed {
+            let Some(id) = reference.id else { continue };
+            let entry = FetchHeadEntry {
+                id,
+                name: reference.name.clone(),
+                for_merge: merge.contains(&reference.name),
+            };
+            if entry.for_merge {
+                fetch_head.push(entry);
+            } else {
+                later.push(entry);
+            }
+        }
+        fetch_head.extend(later);
+        if !fetch.no_write_fetch_head {
+            write_fetch_head(repo, &fetch_head, &url)?;
+        }
+    }
     Ok((
         FetchOutcome {
             updated: updates,
             tags,
+            fetch_head,
         },
         integration_target,
     ))
+}
+
+/// Advertised names that a later merge of `FETCH_HEAD` integrates.
+fn merge_candidates(
+    repo: &Repository,
+    remote: Option<&[u8]>,
+    integrate: Option<&[u8]>,
+    bare_url: bool,
+) -> Result<BTreeSet<Vec<u8>>, Error> {
+    let mut names = BTreeSet::new();
+    if bare_url {
+        names.insert(b"HEAD".to_vec());
+        return Ok(names);
+    }
+    if let Some(short) = integrate {
+        names.insert([b"refs/heads/".as_slice(), short].concat());
+        return Ok(names);
+    }
+    let (Some(remote), (Some(head), _)) = (remote, repo.inner.head_reference()?) else {
+        return Ok(names);
+    };
+    let Some(current) = head.strip_prefix(b"refs/heads/") else {
+        return Ok(names);
+    };
+    let setting = |key: &[u8]| {
+        super::configuration(repo)
+            .filter(|entry| {
+                entry.section.as_ref() == b"branch"
+                    && entry.subsection.as_deref() == Some(current)
+                    && entry.name == key
+            })
+            .filter_map(|entry| entry.value.clone())
+            .collect::<Vec<_>>()
+    };
+    if setting(b"remote").last().map(Vec::as_slice) != Some(remote) {
+        return Ok(names);
+    }
+    for merge in setting(b"merge") {
+        names.insert(if merge.starts_with(b"refs/") {
+            merge
+        } else {
+            [b"refs/heads/".as_slice(), &merge].concat()
+        });
+    }
+    Ok(names)
+}
+
+/// The `FETCH_HEAD` source spelling: trailing slashes and `.git` removed.
+pub(super) fn fetch_head_url(url: &[u8]) -> &[u8] {
+    fn trim(mut url: &[u8]) -> &[u8] {
+        while url.len() > 1 && url.ends_with(b"/") {
+            url = &url[..url.len() - 1];
+        }
+        url
+    }
+    let url = trim(url);
+    trim(
+        url.strip_suffix(b".git")
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(url),
+    )
+}
+
+/// Serialize `FETCH_HEAD` records with LF line endings on every platform.
+pub fn format_fetch_head(entries: &[FetchHeadEntry], url: &[u8]) -> Vec<u8> {
+    let url = fetch_head_url(url);
+    let mut out = Vec::new();
+    for entry in entries {
+        out.extend_from_slice(entry.id.to_string().as_bytes());
+        out.push(b'\t');
+        if !entry.for_merge {
+            out.extend_from_slice(b"not-for-merge");
+        }
+        out.push(b'\t');
+        let name = entry.name.as_slice();
+        let (kind, short): (&[u8], &[u8]) = if name == b"HEAD" {
+            (b"", b"")
+        } else if let Some(short) = name.strip_prefix(b"refs/heads/") {
+            (b"branch ", short)
+        } else if let Some(short) = name.strip_prefix(b"refs/tags/") {
+            (b"tag ", short)
+        } else if let Some(short) = name.strip_prefix(b"refs/remotes/") {
+            (b"remote-tracking branch ", short)
+        } else {
+            (b"", name)
+        };
+        if !short.is_empty() {
+            out.extend_from_slice(kind);
+            out.push(b'\'');
+            out.extend_from_slice(short);
+            out.extend_from_slice(b"' of ");
+        }
+        out.extend_from_slice(url);
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Publish `FETCH_HEAD` in this worktree's Git directory through a lock,
+/// after the fetched objects and remote-tracking refs are visible.
+fn write_fetch_head(
+    repo: &Repository,
+    entries: &[FetchHeadEntry],
+    url: &[u8],
+) -> Result<(), Error> {
+    let bytes = format_fetch_head(entries, url);
+    let mut lock = LockFile::acquire_at(repo.inner.git_anchor(), b"FETCH_HEAD")?;
+    lock.write_all(&bytes)?;
+    lock.sync_content()?;
+    write::failpoint("transport.fetch-head-before-rename")?;
+    lock.publish_synced()?;
+    Ok(())
+}
+
+struct LogPlan<'a> {
+    committer: write::Signature,
+    action: &'a [u8],
+}
+
+/// Reflog identity: committer environment, then repository configuration.
+pub(super) fn log_identity(repo: &Repository) -> Result<write::Signature, Error> {
+    let value = |env: &str, key: &str, default: &[u8]| -> Result<Vec<u8>, Error> {
+        let value = match std::env::var_os(env) {
+            Some(value) => write::native_bytes(&value)?,
+            None => repo
+                .config_value(key)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_else(|| default.to_vec()),
+        };
+        if value.is_empty() || value.iter().any(|byte| b"\0\n\r<>".contains(byte)) {
+            return Err(Error::Protocol("invalid reflog identity"));
+        }
+        Ok(value)
+    };
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| Error::Protocol("system clock precedes the Unix epoch"))?
+        .as_secs();
+    Ok(write::Signature {
+        name: value("GIT_COMMITTER_NAME", "user.name", b"rgit")?,
+        email: value("GIT_COMMITTER_EMAIL", "user.email", b"rgit@localhost")?,
+        seconds: i64::try_from(seconds).map_err(|_| Error::Protocol("reflog time overflow"))?,
+        offset_minutes: 0,
+    })
+}
+
+/// Git's fetch reflog messages: `storing head`, `fast-forward` or
+/// `forced-update` for branches, and `storing tag` for new tags.
+fn reflog_messages(
+    repo: &Repository,
+    updates: &BTreeMap<Vec<u8>, RefEdit>,
+    ancestry: &super::quarantine::Ancestry,
+    action: &[u8],
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
+    let mut messages = BTreeMap::new();
+    let mut reader = None;
+    for edit in updates.values() {
+        let RefAction::Set(new) = edit.action else {
+            continue;
+        };
+        let tag = edit.name.starts_with(b"refs/tags/");
+        let kind: &[u8] = match edit.expected {
+            RefExpectation::MustNotExist if tag => b"storing tag",
+            RefExpectation::MustNotExist => b"storing head",
+            RefExpectation::MustEqual(_) if tag => b"updating tag",
+            RefExpectation::MustEqual(old) => {
+                let db = match &mut reader {
+                    Some(db) => db,
+                    None => reader.insert(repo.inner.local_object_database()?),
+                };
+                if descends(db, ancestry, old.oid(), new.oid())? {
+                    b"fast-forward"
+                } else {
+                    b"forced-update"
+                }
+            }
+            RefExpectation::Any => continue,
+        };
+        messages.insert(edit.name.clone(), [action, b": ", kind].concat());
+    }
+    Ok(messages)
+}
+
+/// Whether `new` reaches `old` through commit parents found in the fetched
+/// pack or the local object store. Missing (shallow) parents end a path.
+pub(super) fn descends(
+    db: &crate::store::odb::ObjectDatabase,
+    ancestry: &super::quarantine::Ancestry,
+    old: rgit_kernel::oid::Oid,
+    new: rgit_kernel::oid::Oid,
+) -> Result<bool, Error> {
+    const BUDGET: usize = 1_000_000;
+    let mut reader = crate::store::odb::ReadSession::new(db);
+    let mut pending = vec![new];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if id == old {
+            return Ok(true);
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > BUDGET {
+            // Only the reflog wording depends on this walk; an unbounded
+            // history is recorded as a forced update rather than failing.
+            return Ok(false);
+        }
+        if let Some(parents) = ancestry.get(&id) {
+            pending.extend(parents.iter().copied());
+            continue;
+        }
+        let object = match reader.read(id) {
+            Ok(object) => object,
+            Err(crate::store::Error::MissingObject(_)) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if object.kind != rgit_kernel::oid::ObjectKind::Commit {
+            return Ok(false);
+        }
+        pending.extend(
+            super::quarantine::links(id.kind(), &object)?
+                .into_iter()
+                .filter(|(_, kind)| *kind == rgit_kernel::oid::ObjectKind::Commit)
+                .map(|(target, _)| target),
+        );
+    }
+    Ok(false)
 }
 
 fn depth_request<'a>(
@@ -333,7 +632,22 @@ impl TrackingSpec<'_> {
         }
     }
 
-    fn tracks(&self, target: &[u8]) -> bool {
+    /// The remote name a local tracking ref stores, for a wildcard spec.
+    pub(super) fn source_of(&self, tracking: &[u8]) -> Option<Vec<u8>> {
+        if self.wildcard {
+            tracking
+                .strip_prefix(self.target)
+                .map(|suffix| [self.source, suffix].concat())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn literal_source(&self) -> Option<&[u8]> {
+        (!self.wildcard).then_some(self.source)
+    }
+
+    pub(super) fn tracks(&self, target: &[u8]) -> bool {
         if self.wildcard {
             target.starts_with(self.target)
         } else {
@@ -471,6 +785,7 @@ pub fn pull_with_hooks(
     };
     let configured_remote = setting(b"remote");
     let remote = remote.or(configured_remote).unwrap_or(b"origin");
+    let explicit = branch.is_some();
     let branch = branch
         .or_else(|| {
             (configured_remote == Some(remote))
@@ -489,7 +804,7 @@ pub fn pull_with_hooks(
         remote,
         FetchOptions::default(),
         options,
-        FetchDestination::Integrate(short),
+        FetchDestination::Integrate(short, explicit),
     )?;
     let target = target
         .ok_or(Error::Protocol("remote branch not advertised"))?
@@ -901,6 +1216,7 @@ pub fn clone_with(
             filter: filter.map(|filter| (filter, b"origin".as_slice())),
             haves,
             copy_local_pack,
+            log: None,
         },
     )?;
     if !clone.bare
@@ -993,6 +1309,7 @@ struct Receive<'a> {
     filter: Option<(Filter, &'a [u8])>,
     haves: BTreeSet<rgit_kernel::oid::Oid>,
     copy_local_pack: Option<CopyPack>,
+    log: Option<LogPlan<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1039,8 +1356,23 @@ fn receive(
         wants.extend(available.iter().copied());
     }
     if wants.is_empty() {
+        let log = plan
+            .log
+            .as_ref()
+            .map(|log| -> Result<_, Error> {
+                Ok(write::TransportLog {
+                    committer: log.committer.clone(),
+                    messages: reflog_messages(
+                        repo,
+                        &plan.updates,
+                        &Default::default(),
+                        log.action,
+                    )?,
+                })
+            })
+            .transpose()?;
         let updates: Vec<_> = plan.updates.into_values().collect();
-        repo.publish_transport_refs(&updates, false, || {
+        repo.publish_transport_refs_logged(&updates, false, log.as_ref(), || {
             cancel.check()?;
             if let Some((filter, remote)) = plan.filter {
                 promisor::install_config(repo, remote, filter)?;
@@ -1051,6 +1383,7 @@ fn receive(
     }
     let hash = repo.object_hash();
     let complete = shallow::Boundaries::new();
+    let ancestry = std::cell::RefCell::new(super::quarantine::Ancestry::new());
     let copied = if let Some(mode) = plan.copy_local_pack
         && plan.haves.is_empty()
         && let Some(input) = peer.complete_pack()?
@@ -1068,6 +1401,7 @@ fn receive(
                 filter: None,
                 follow_seed_tags: false,
                 wants: &wants,
+                ancestry: None,
             },
             cancel,
             mode,
@@ -1112,6 +1446,7 @@ fn receive(
             filter: plan.filter.map(|(filter, _)| filter),
             follow_seed_tags: !plan.haves.is_empty(),
             wants: &wants,
+            ancestry: Some(&ancestry),
         };
         let (pack, followed) = match fetched.index {
             Some(index) => cancel
@@ -1131,8 +1466,18 @@ fn receive(
     let introduction = expanded != previous;
     let first = if introduction { &expanded } else { &next };
     let staged = shallow::Change::stage(repo, common, &previous, first)?;
+    let log = plan
+        .log
+        .as_ref()
+        .map(|log| -> Result<_, Error> {
+            Ok(write::TransportLog {
+                committer: log.committer.clone(),
+                messages: reflog_messages(repo, &plan.updates, &ancestry.borrow(), log.action)?,
+            })
+        })
+        .transpose()?;
     let updates: Vec<_> = plan.updates.into_values().collect();
-    repo.publish_transport_refs(&updates, false, || {
+    repo.publish_transport_refs_logged(&updates, false, log.as_ref(), || {
         cancel.check()?;
         if let Some((filter, remote)) = plan.filter {
             promisor::install_config(repo, remote, filter)?;
@@ -1358,6 +1703,7 @@ pub(crate) fn clone_submodule(
             filter: None,
             haves: BTreeSet::new(),
             copy_local_pack: None,
+            log: None,
         },
     )?;
     if let Some(default) = refs
@@ -1444,6 +1790,7 @@ pub(crate) fn fetch_submodule(
             filter: None,
             haves: BTreeSet::new(),
             copy_local_pack: None,
+            log: None,
         },
     )?;
     Ok(tip)
