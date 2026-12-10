@@ -15,7 +15,7 @@ fn rgit(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
-        .env("GIT_CONFIG_COUNT", "0")
+        .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env("GIT_AUTHOR_NAME", "Parity")
         .env("GIT_AUTHOR_EMAIL", "parity@example.invalid")
