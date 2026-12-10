@@ -49,9 +49,9 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
 | `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
-| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
+| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
-| `rgit repack [-a] [-d] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
+| `rgit repack [-a] [-d] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
 | `rgit maintenance run [--auto] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
 | `rgit fast-export [--all] [<revision>...]`, `rgit fast-import [--force] [--done]` | Exchange bounded native fast-import streams with C Git. |
@@ -59,7 +59,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit-graph verify` | Check the graph's checksum, layout, generation numbers and commit metadata. |
 | `rgit fsck [--strict] [--full] [--connectivity-only]` | Report corrupt, missing and dangling objects and validate repository metadata. Full scans are the default. |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
-| `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
+| `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 
 `-C` accepts one directory. A rev-parse invocation can combine queries. Other
 commands/options fail explicitly. JSON output and full Git
@@ -532,8 +532,9 @@ The guarantee is descriptor-root identity, not a sandbox:
 - Root paths are resolved by name and may follow symbolic links. Replacing a
   root before rgit opens it can change the repository selected.
 - Pack indexes and pack contents are opened relative to the object directory
-  anchor. Alternate object databases and incremental multi-pack-index chains
-  are refused.
+  anchor. Each alternate object directory is a separate read-only root,
+  resolved by name like a repository root. Incremental multi-pack-index
+  chains are refused.
 - A lock is checked and then renamed or removed by name. A replacement in the
   instant between the check and the operation is not detected, as in C Git;
   the held descriptor only rules out reuse of the lock's inode.
@@ -857,8 +858,9 @@ to files refs and accepts `--ref-format=reftable`. Fetch and push support both
 backends. Relative paths are
 resolved from the command directory, including `-C`. A file URL accepts an
 empty authority or `localhost` and percent-encoded path bytes. Local transport
-refuses repository pointer files, alternate object stores and configured
-execution capabilities. Local push also refuses receive hooks, receive or
+refuses repository pointer files and configured execution capabilities. A
+source with alternates is read through them, and its pack is never copied
+verbatim. Local push also refuses receive hooks, receive or
 transfer configuration, linked worktrees, updates to a checked-out branch,
 and deletion of the branch named by remote HEAD.
 
@@ -1122,8 +1124,10 @@ the supported repository shapes.
 - Commit-graph writes produce generation v1 and encode octopus parents.
   Verification checks the layout and commit objects, including corrected
   dates when present and Bloom filter bounds. Split commit-graph and MIDX
-  chains, alternates, and promisor packs are outside the maintenance write
-  boundary. Commit-graph operations skip shallow repositories. Writes refuse
+  chains and promisor packs are outside the maintenance write boundary.
+  Maintenance reads borrowed objects through alternates but never writes
+  into an alternate store. Reachability bitmaps are not written while a
+  pack borrows from alternates. Commit-graph operations skip shallow repositories. Writes refuse
   grafts, replacement refs and timestamps outside the format's unsigned
   34-bit range.
   `merge-base` and `rev-list` derive exact ancestry from commit parents and
@@ -1738,3 +1742,50 @@ Hook mode uses the audited CLI launcher after the repository ownership
 check. Unavailable monitors, malformed replies, and repositories outside
 the ownership boundary use the ordinary worktree scan. These commands
 leave the index and its monitor token on disk unchanged.
+
+## Object alternates, reference clones and atomic push
+
+[PWR-509](https://linear.app/pwrdrvr/issue/PWR-509) reads objects through
+`objects/info/alternates` as described in
+[gitrepository-layout](https://git-scm.com/docs/gitrepository-layout).
+Blank lines and lines starting with `#` are skipped. A line starting with `"`
+uses C-style quoting; an invalid quoted line is a literal path. A relative
+entry is resolved against the object directory that lists it. Whitespace and
+carriage returns are part of the path. Missing or non-directory entries are
+ignored, and a store listed again, directly or through a cycle, is read once.
+As in C Git, the alternates of a store nested more than five levels deep are
+not read; that store still contributes its own objects. rgit refuses a
+symlinked or special alternates file and more than 256 reachable stores
+(C Git reports an error for nesting and has no store bound). Alternate stores
+are opened as separate read-only roots. Objects are read locally first, then
+from alternates in breadth-first order, then from a promisor remote.
+Abbreviated IDs are ambiguous across stores. `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+is not read.
+
+`clone --reference <repo>` writes the absolute object directory of each
+reference repository into the private clone's alternates file and offers the
+commits named by its refs as haves. A local source then omits every object
+reachable from those haves; a network source negotiates with them. The
+reference must be an exact local repository with the remote's object format.
+`--reference` refuses an unusable repository, naming it; `--reference-if-able`
+skips it silently. `--dissociate` repacks every reachable object into the
+clone and removes the alternates file before the clone directory is renamed
+into place, so another process never observes a published clone that still
+borrows objects.
+
+`repack -a` without `-l` copies reachable objects that only an alternate holds;
+with `-l`, and in `gc`, those objects stay external. Redundant local loose
+objects are removed only when the local pack itself holds them.
+
+`push --atomic` requests receive-pack's `atomic` capability and refuses a
+receiver that does not advertise it. A ref rejected before transfer
+(non-fast-forward, stale lease or unsupported deletion) withholds every other
+command and reports it as `atomic push failed`; nothing is sent. The receiver
+applies the batch or nothing. A local path receiver publishes the batch through
+one reftable list rename, or, for files refs, through one packed-refs
+replacement after preserving the logical values of loose destinations.
+
+Shallow `--deepen`, `--shallow-since` and `--shallow-exclude` fetches and
+`--shallow-since`/`--shallow-exclude` clones use Git v2 `deepen`,
+`deepen-since` and `deepen-not` over HTTP(S) and SSH, and the same cut
+computation for local sources and `rgit upload-pack`.

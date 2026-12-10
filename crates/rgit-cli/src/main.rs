@@ -471,6 +471,15 @@ struct CloneArgs {
     /// Initialize and check out every submodule, recursively.
     #[arg(long, visible_alias = "recursive")]
     recurse_submodules: bool,
+    /// Borrow objects from a local repository through alternates.
+    #[arg(long, value_name = "repository")]
+    reference: Vec<PathBuf>,
+    /// Like --reference, but skip a repository that cannot be used.
+    #[arg(long, value_name = "repository")]
+    reference_if_able: Vec<PathBuf>,
+    /// Copy borrowed objects and stop using the reference repositories.
+    #[arg(long)]
+    dissociate: bool,
     remote: OsString,
     target: Option<PathBuf>,
 }
@@ -513,6 +522,9 @@ struct PushArgs {
     delete: bool,
     #[arg(long, conflicts_with = "delete")]
     tags: bool,
+    /// Update every pushed ref or none of them.
+    #[arg(long)]
+    atomic: bool,
     remote: Option<OsString>,
     refspecs: Vec<OsString>,
 }
@@ -2067,11 +2079,23 @@ fn run_transport(
                 bundle_uri,
                 ref_format,
                 recurse_submodules,
+                reference,
+                reference_if_able,
+                dissociate,
             } = args.as_ref();
             if *recurse_submodules && (*bare || *no_checkout) {
                 return Err("--recurse-submodules requires a checked-out worktree".into());
             }
             let exclude = cut.exclude()?;
+            let references: Vec<_> = reference
+                .iter()
+                .map(|path| (path, true))
+                .chain(reference_if_able.iter().map(|path| (path, false)))
+                .map(|(path, required)| transport::CloneReference {
+                    path: path.as_path(),
+                    required,
+                })
+                .collect();
             let raw = os_bytes(remote)?;
             let target = dir.join(match target {
                 Some(path) => path.clone(),
@@ -2096,6 +2120,8 @@ fn run_transport(
                         .map(AsRef::as_ref),
                     bundle_uri: bundle_uri.as_deref(),
                     ref_format: (*ref_format).into(),
+                    references: &references,
+                    dissociate: *dissociate,
                     branch: branch
                         .as_deref()
                         .map(os_bytes)
@@ -2260,6 +2286,7 @@ fn run_transport(
                 push_options,
                 delete,
                 tags,
+                atomic,
             } = args.as_ref();
             let repo = transport::TransportRepository::discover(dir)?;
             if *delete && (remote.is_none() || refspecs.is_empty()) {
@@ -2322,6 +2349,7 @@ fn run_transport(
                     force: *force,
                     tags: *tags,
                     leases: &leases,
+                    atomic: *atomic,
                 },
                 &options,
             )?;

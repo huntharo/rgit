@@ -528,6 +528,106 @@ pub struct CloneOptions<'a> {
     pub filter: Option<&'a [u8]>,
     pub bundle_uri: Option<&'a str>,
     pub ref_format: RefFormat,
+    /// Repositories whose object directories the clone borrows through
+    /// `objects/info/alternates` (`--reference`, `--reference-if-able`).
+    pub references: &'a [CloneReference<'a>],
+    /// Copy borrowed objects into the clone and drop its alternates before
+    /// the clone becomes visible (`--dissociate`).
+    pub dissociate: bool,
+}
+
+/// A local repository a clone may borrow objects from.
+#[derive(Clone, Copy, Debug)]
+pub struct CloneReference<'a> {
+    pub path: &'a Path,
+    /// `--reference` refuses an unusable repository; `--reference-if-able`
+    /// skips it.
+    pub required: bool,
+}
+
+/// An opened reference repository: its absolute object directory and the
+/// commits its refs name, offered to the peer as haves.
+struct Borrowed {
+    objects: Vec<u8>,
+    tips: BTreeSet<rgit_kernel::oid::Oid>,
+}
+
+/// Why a `--reference` repository could not be used, with its cause.
+#[derive(Debug)]
+struct ReferenceError {
+    path: std::path::PathBuf,
+    source: Error,
+}
+
+impl std::fmt::Display for ReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "reference repository '{}' is not usable: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for ReferenceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn open_reference(
+    reference: &CloneReference<'_>,
+    hash: HashKind,
+    options: &Options,
+) -> Result<Borrowed, Error> {
+    open_reference_inner(reference, hash, options).map_err(|source| match source {
+        Error::Cancelled => source,
+        source => Error::Io(std::io::Error::other(ReferenceError {
+            path: reference.path.to_path_buf(),
+            source,
+        })),
+    })
+}
+
+fn open_reference_inner(
+    reference: &CloneReference<'_>,
+    hash: HashKind,
+    options: &Options,
+) -> Result<Borrowed, Error> {
+    let path = options.directory.as_deref().map_or_else(
+        || reference.path.to_path_buf(),
+        |base| base.join(reference.path),
+    );
+    let repo = Repository {
+        inner: crate::store::Repository::open_transport(&path)?,
+    };
+    super::quarantine::check_store(&repo)?;
+    if repo.object_hash() != hash {
+        return Err(Error::Protocol(
+            "reference repository object format differs from remote",
+        ));
+    }
+    let objects = repo.inner.common_dir().join("objects").canonicalize()?;
+    let db = repo.inner.local_object_database()?;
+    let mut reader = crate::store::odb::ReadSession::new(&db);
+    let mut tips = BTreeSet::new();
+    let names = repo.inner.reference_names_and_ids()?;
+    if names.len() > super::wire::MAX_REFS {
+        return Err(Error::Protocol("reference repository exceeds ref limit"));
+    }
+    let head = repo.inner.head_id()?;
+    for oid in head.into_iter().chain(names.into_iter().map(|r| r.oid)) {
+        options.cancellation.check()?;
+        let (peeled, object) = reader.peel(oid, None)?;
+        if object.kind == rgit_kernel::oid::ObjectKind::Commit {
+            tips.insert(peeled);
+        }
+    }
+    Ok(Borrowed {
+        objects: objects.as_os_str().as_encoded_bytes().to_vec(),
+        tips,
+    })
 }
 
 pub fn clone(
@@ -550,6 +650,8 @@ pub fn clone(
             filter: None,
             bundle_uri: None,
             ref_format: RefFormat::Files,
+            references: &[],
+            dissociate: false,
         },
         options,
     )
@@ -589,6 +691,14 @@ pub fn clone_with(
 
     let mut peer = Peer::open(&url, options, None)?;
     let announced = peer.list_for_fetch(filter.is_some())?;
+    let mut borrowed = Vec::new();
+    for reference in clone.references {
+        match open_reference(reference, announced.object_format, options) {
+            Ok(opened) => borrowed.push(opened),
+            Err(_) if !reference.required => {}
+            Err(error) => return Err(error),
+        }
+    }
     let bundles = bundle_uri::plan(
         &mut peer,
         explicit_bundle,
@@ -718,8 +828,28 @@ pub fn clone_with(
     // Release the initialized repository's handles before reopening it.
     drop(repo);
     let repo = Repository::discover_history(&path)?;
+    let borrows = !borrowed.is_empty();
+    let mut reference_haves = BTreeSet::new();
+    if borrows {
+        // The clone is still private, so the alternates file needs no lock
+        // against other writers; it is synced before any object depends on it.
+        let mut contents = Vec::new();
+        for opened in borrowed {
+            contents.extend(crate::store::alternates::quote(&opened.objects));
+            contents.push(b'\n');
+            reference_haves.extend(opened.tips);
+        }
+        let objects = repo.inner.shared().sub(b"objects")?;
+        if objects.mkdir(b"info")? {
+            objects.sync()?;
+        }
+        let mut file = LockFile::acquire_at(&objects, b"info/alternates")?;
+        file.write_all(&contents)?;
+        file.commit()?;
+    }
     let root = preflight(&repo)?;
-    let haves = bundle_uri::seed(&repo, &root, bundles, options, Some(b"origin"))?;
+    let mut haves = bundle_uri::seed(&repo, &root, bundles, options, Some(b"origin"))?;
+    haves.extend(reference_haves);
     let mut refs = Vec::new();
     let mut optional_tags = Vec::new();
     let mut updates = BTreeMap::new();
@@ -810,6 +940,21 @@ pub fn clone_with(
             lock.write_all(format!("{head}\n").as_bytes())?;
             lock.commit()?;
         }
+    }
+    if borrows && clone.dissociate {
+        // Copy every reachable borrowed object, then drop the alternates.
+        // Both steps happen inside the private clone directory, so another
+        // process sees either no clone or a self-contained one.
+        repo.repack(crate::maintenance::RepackOptions {
+            all: true,
+            delete: true,
+            local: false,
+            ..Default::default()
+        })?;
+        write::failpoint("transport.clone-dissociate-before-unlink")?;
+        let info = repo.inner.shared().sub(b"objects/info")?;
+        info.unlink(b"alternates")?;
+        info.sync()?;
     }
     if clone.checkout
         && !clone.bare

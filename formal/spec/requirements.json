@@ -45,7 +45,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::diff_algorithms_copy_and_rewrite_outputs_match_git"
     },
     "REQ-FS-444": {
-      "statement": "Git and rgit apply each other’s forward and reverse binary patches across both hash and reference formats.",
+      "statement": "Git and rgit apply each other\u2019s forward and reverse binary patches across both hash and reference formats.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::binary_patches_apply_in_both_directions_across_formats"
@@ -57,7 +57,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::octopus_parent_order_and_conflict_refusal_match_git"
     },
     "REQ-MERGE-443": {
-      "statement": "A directory move resolves or records the adding side’s conflict stage according to merge.directoryRenames.",
+      "statement": "A directory move resolves or records the adding side\u2019s conflict stage according to merge.directoryRenames.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::directory_rename_modes_match_git_index_and_worktree"
@@ -1640,7 +1640,7 @@
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_matches_c_git_index_and_worktree_projection"
     },
     "REQ-WRITE-362": {
-      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer’s lock.",
+      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer\u2019s lock.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_recovers_each_publication_boundary_from_fresh_process"
@@ -2476,6 +2476,108 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/inspection.rs::sorted_fast_path_matches_general_validation"
+    },
+    "REQ-OBJ-919": {
+      "statement": "An alternates file is read only for stores nested at most five levels below the repository, so deeper stores contribute objects but list no further stores.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.stores_beyond_the_bound_list_nothing"
+    },
+    "REQ-OBJ-920": {
+      "statement": "Every store that contributes objects through alternates sits at most one level below the deepest alternates file that is read.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.contributing_stores_are_bounded"
+    },
+    "REQ-OBJ-921": {
+      "statement": "Object lookup through objects/info/alternates matches C Git for nested chains, cycles, comments, blank lines, missing stores, relative, C-quoted and whitespace-bearing paths, abbreviated IDs, history and fsck, for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_chain_nesting_cycles_and_syntax_match_git"
+    },
+    "REQ-OBJ-922": {
+      "statement": "The number of reachable alternate object stores is bounded; exceeding the bound is refused explicitly instead of opening every listed directory.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_fanout_is_bounded"
+    },
+    "REQ-OBJ-923": {
+      "statement": "repack -a -d -l and gc keep borrowed objects in their alternates, while repack -a -d without -l copies every reachable borrowed object so the repository no longer needs its alternates, matching C Git object counts on both ref backends and hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::repack_local_flag_and_gc_match_git_with_alternates"
+    },
+    "REQ-TRANSPORT-924": {
+      "statement": "An atomic ref batch leaves the receiver's refs either unchanged or with every update applied.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.atomic_is_all_or_nothing"
+    },
+    "REQ-TRANSPORT-925": {
+      "statement": "An atomic ref batch with any failed expectation changes no ref.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.rejected_batch_changes_nothing"
+    },
+    "REQ-TRANSPORT-926": {
+      "statement": "A client atomic push that rejects any ref locally sends no ref commands.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.atomic_local_rejection_sends_nothing"
+    },
+    "REQ-TRANSPORT-927": {
+      "statement": "push --atomic against local, C Git and rgit receivers on files and reftable updates every requested ref or none, reports withheld refs as atomic push failed, and accepts out-of-order and new names together.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::push_atomic_is_all_or_nothing_against_every_receiver"
+    },
+    "REQ-TRANSPORT-928": {
+      "statement": "push --atomic refuses a receiver that does not advertise the atomic capability before sending any command.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::push_atomic_requires_the_receiver_capability"
+    },
+    "REQ-TRANSPORT-929": {
+      "statement": "Seeded multi-ref atomic local pushes with injected handled errors and crashes across quarantine, lock and packed-refs failpoints never expose a partially applied batch.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::seeded_atomic_push_simulation_never_publishes_a_partial_batch"
+    },
+    "REQ-TRANSPORT-930": {
+      "statement": "Clone with --depth, --shallow-since and --shallow-exclude, then fetch with --deepen, --shallow-since, --shallow-exclude and --unshallow over the wire, produce the same shallow file and history as C Git against C Git and rgit upload-pack servers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::extended_shallow_fetch_matches_git_over_the_wire"
+    },
+    "REQ-TRANSPORT-931": {
+      "statement": "upload-pack and receive-pack refuse truncated, invalid and oversized framing, oversized capabilities, duplicate destinations, stale or colliding atomic batches and truncated packs without panics, ref changes, leftover locks or quarantines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::adversarial_service_input_is_refused_without_side_effects"
+    },
+    "REQ-TRANSPORT-932": {
+      "statement": "clone --reference records the reference object directory, transfers only objects the reference lacks, and refuses unusable or mismatched references; --reference-if-able skips them; --dissociate yields a self-contained clone without alternates.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::clone_reference_borrows_objects_and_dissociate_copies_them"
+    },
+    "REQ-WRITE-933": {
+      "statement": "A dissociating clone is visible only after its alternates file is gone.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.visible_dissociated_clone_has_no_alternates"
+    },
+    "REQ-WRITE-934": {
+      "statement": "Handled errors and crashes during clone --dissociate leave no destination directory, and a retry produces a self-contained clone.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::dissociate_failpoints_keep_the_destination_private"
+    },
+    "REQ-APFS-935": {
+      "statement": "On APFS, an atomic files-backend push replaces packed-refs by rename, so a live read-only mapping keeps the old bytes and a reader after unmapping sees the new refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::native_apfs_atomic_push_replaces_mapped_packed_refs"
     }
   }
 }
