@@ -49,9 +49,9 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
 | `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
-| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
+| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
-| `rgit repack [-a] [-d] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
+| `rgit repack [-a] [-d] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
 | `rgit maintenance run [--auto] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
 | `rgit fast-export [--all] [<revision>...]`, `rgit fast-import [--force] [--done]` | Exchange bounded native fast-import streams with C Git. |
@@ -59,7 +59,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
 | `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
-| `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. |
+| `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 
 `-C` accepts one directory. A rev-parse invocation can combine queries. Other
 commands/options fail explicitly. JSON output and full Git
@@ -190,7 +190,7 @@ signature contract.
 
 | Invocation | Contract |
 | --- | --- |
-| `blame [-L <first>,<last>] [--porcelain\|--line-porcelain] [-s] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
+| `blame [-L <first>,<last>] [-p\|--porcelain\|--line-porcelain\|--incremental] [-s] [-w] [-M[<num>]] [-C[<num>]]... [--ignore-rev <rev>]... [--ignore-revs-file <file>]... [--contents <file>] [-b] [--root] [-e] [-f] [-n] [-l] [-t] [-c] [--abbrev=<n>] [--date=<format>] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. `--contents` replaces the final contents with a file or standard input. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
 | `bisect start [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Dirty worktrees and indexes, concurrent locks, path-limited sessions and no-checkout sessions are refused. |
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
 | `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
@@ -200,7 +200,30 @@ signature contract.
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
-merge parents. Attribution may differ in ambiguous duplicate-line alignments.
+merge parents. Among equal-cost alignments it keeps later parent lines and
+slides each changed group down past repeated lines, as Git's compacted diff
+does. Attribution may still differ in other ambiguous duplicate-line
+alignments.
+`-w` compares lines with all whitespace removed. `-M` moves the unexplained
+lines of a commit onto identical blocks anywhere in the parent's version
+when a block has at least the given number of alphanumeric bytes (default
+20). `-C` also searches the parent versions of files changed by the commit
+(default 40). Given twice, it searches every parent file when the commit
+creates the blamed file. Given three times, it always searches every parent
+file. Copy detection does not apply to the uncommitted revision.
+Ignored revisions come from `blame.ignoreRevsFile`, `--ignore-revs-file` and
+`--ignore-rev`. Files list full object names with `#` comments. An empty
+file name forgets the files named before it. Lines that an ignored commit
+changed move to the most similar line of the same first-parent hunk, by
+shared byte pairs, falling back to the proportional position. Inserted lines
+move to an adjacent parent line only when they share byte pairs with it, and
+otherwise stay with the ignored commit. This heuristic can choose a
+different parent line than C Git. `blame.markIgnoredLines` and
+`blame.markUnblamableLines` add `?` and `*` markers and the porcelain
+`ignored` and `unblamable` lines. `blame.blankBoundary`, `blame.showRoot`,
+`blame.showEmail` and `blame.date` set the matching defaults. Incremental
+output lists entries in final-line order. Uncommitted lines use the current
+time with a `+0000` offset.
 Blame and shortlog apply mailmap by default and accept `--mailmap` and
 `--no-mailmap`. Archive selects attributes from the exported tree.
 ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
@@ -532,8 +555,9 @@ The guarantee is descriptor-root identity, not a sandbox:
 - Root paths are resolved by name and may follow symbolic links. Replacing a
   root before rgit opens it can change the repository selected.
 - Pack indexes and pack contents are opened relative to the object directory
-  anchor. Alternate object databases and incremental multi-pack-index chains
-  are refused.
+  anchor. Each alternate object directory is a separate read-only root,
+  resolved by name like a repository root. Incremental multi-pack-index
+  chains are refused.
 - A lock is checked and then renamed or removed by name. A replacement in the
   instant between the check and the operation is not detected, as in C Git;
   the held descriptor only rules out reuse of the lock's inode.
@@ -857,8 +881,9 @@ to files refs and accepts `--ref-format=reftable`. Fetch and push support both
 backends. Relative paths are
 resolved from the command directory, including `-C`. A file URL accepts an
 empty authority or `localhost` and percent-encoded path bytes. Local transport
-refuses repository pointer files, alternate object stores and configured
-execution capabilities. Local push also refuses receive hooks, receive or
+refuses repository pointer files and configured execution capabilities. A
+source with alternates is read through them, and its pack is never copied
+verbatim. Local push also refuses receive hooks, receive or
 transfer configuration, linked worktrees, updates to a checked-out branch,
 and deletion of the branch named by remote HEAD.
 
@@ -1047,10 +1072,17 @@ default, and ordinary picks that become empty are dropped.
 uses C Git's per-worktree `MERGE_RR` and shared `rr-cache` with the
 repository's object hash. Merge, rebase, cherry-pick and revert record and
 reuse resolutions when `rerere.enabled` is true or the cache already
-exists. Reuse updates regular worktree files and leaves conflict stages for
-the user to stage. `forget` matches literal paths or directories with
+exists. Reuse updates regular worktree files and, unless auto-update is on,
+leaves conflict stages for the user to stage. `forget` matches literal paths or directories with
 unmerged index entries. Cache expiry uses `gc.rerereResolved` and
-`gc.rerereUnresolved`.
+`gc.rerereUnresolved`. `rerere.autoUpdate`, or `--rerere-autoupdate` on
+`rerere`, `merge`, `rebase`, `cherry-pick` and `revert`, stages reused
+resolutions; `--no-rerere-autoupdate` overrides the configuration.
+Staging uses `add`, so it is refused before any replay while C Git owns
+the stopped integration.
+Concluding a stopped integration with `commit` or `--continue` records the
+resolutions. Rerere reports recorded, reused, staged and forgotten paths on
+standard error with C Git's wording.
 
 ## Repository maintenance (experimental)
 
@@ -1143,10 +1175,12 @@ the supported repository shapes.
   Git for the same commits and options. The maintenance commit-graph task
   writes a split chain; GC writes a single file. Verification checks every
   layer's layout, chain checksums and commit objects, including corrected
-  dates and Bloom filter bounds. MIDX chains, alternates and promisor packs
-  are outside the maintenance write boundary. Commit-graph operations skip
-  shallow repositories. Writes refuse grafts, replacement refs and timestamps
-  outside the format's unsigned 34-bit range.
+  dates and Bloom filter bounds. MIDX chains and promisor packs are outside
+  the maintenance write boundary. Maintenance reads borrowed objects through
+  alternates but never writes into an alternate store. Reachability bitmaps
+  are not written while a pack borrows from alternates. Commit-graph
+  operations skip shallow repositories. Writes refuse grafts, replacement
+  refs and timestamps outside the format's unsigned 34-bit range.
   `merge-base` and `rev-list` derive ancestry from commit parents. Ancestor
   checks (`merge-base --is-ancestor` and library callers) prune commits
   whose graph generation is below the ancestor's, preferring corrected dates
@@ -1253,7 +1287,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
 | `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--left-only`, `--right-only`, `--cherry-mark`, `--cherry-pick`, `--cherry`, `--boundary`, `--ancestry-path`, `--topo-order`, `--date-order`, `--author-date-order`, `--count`, `--objects`, `--objects-edge`, `--filter=<spec>`, `--missing=<action>`, `--disk-usage[=human]`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
-| `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` in a non-bare repository logs an entry with an empty message unless `core.logAllRefUpdates` is false. |
+| `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` logs an entry with an empty message when `core.logAllRefUpdates` is `always` or true, unset in a non-bare repository, or when HEAD already has a log. Without a configured identity that entry uses `rgit <rgit@localhost>`, as `switch` does. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
 | `check-attr [-a] [-z] [--stdin] [--cached] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. `--cached` reads `.gitattributes` only from the index, also in bare repositories. Named attributes include unspecified values. |
 | `submodule [status] [--cached] [--recursive] [--] [<path>...]` | Report indexed gitlinks as uninitialized, clean, different or unmerged, with paths relative to the current directory. `--cached` reports and describes the recorded commit. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
@@ -1291,7 +1325,12 @@ repository-local `protocol.*` setting refuses the transport, where C Git
 would honor it. Local submodule fixtures therefore need
 `-c protocol.file.allow=always` or the equivalent global setting, as with C Git. Module
 names and worktree paths are confined to anchored roots. URL resolution
-uses the superproject remote for dot-relative module URLs. New modules use
+uses the superproject remote for dot-relative module URLs, including
+scp-like `[user@]host:path` remotes and URLs without a path. A relative URL
+that climbs above the remote's root is refused, where C Git would produce a
+URL such as `ssh://sub`. Checking out modules (`add`, `update`) from a
+linked worktree is refused before any write: rgit keeps no per-worktree
+module repositories under `worktrees/<id>/modules`. New modules use
 the superproject's object and ref formats. Checkout uses the indexed Gitlink
 even when the remote's default branch has advanced. Submodule-specific
 writes require an absorbed module for an existing checkout, and refuse
@@ -1334,7 +1373,9 @@ directory is a deletion. `--ignore-submodules[=none|untracked|dirty|all]`
 overrides `submodule.<name>.ignore` from repository configuration, then
 `.gitmodules`, then `diff.ignoreSubmodules`. `all` also hides staged gitlink
 changes. As in C Git, diff ignores untracked module content unless `none` is
-selected.
+selected, `status -uno` hides untracked content inside modules, and each
+nested module keeps the `ignore` setting from its own superproject's
+configuration; the outer mode only limits how deeply a module is scanned.
 
 Patches show `Subproject commit <id>` lines, with `-dirty` for a modified
 checkout and no index line when the commit is unchanged. Statistics count
@@ -1382,7 +1423,7 @@ boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
 
 | Invocation | Contract |
 | --- | --- |
-| `merge-file [-p] [-q] [-L <label>...] [--diff3\|--zdiff3] [--ours\|--theirs\|--union] [--marker-size=<n>] <current> <base> <other>` | Three-way merge of three files, inside or outside a repository. Without `-p`, replace `<current>` through `<current>.lock` and an atomic rename that keeps its permissions and refuses if the file changed after it was read. Exit with the conflict count, at most 127. A missing or binary input exits 255 and more than three labels exit 129. |
+| `merge-file [-p] [-q] [-L <label>...] [--diff3\|--zdiff3] [--ours\|--theirs\|--union] [--marker-size=<n>] <current> <base> <other>` | Three-way merge of three files, inside or outside a repository. Inside a repository the default style is `merge.conflictStyle`; an invalid value exits 128. Without `-p`, replace `<current>` through `<current>.lock` and an atomic rename that keeps its permissions and refuses if the file changed after it was read. Exit with the conflict count, at most 127. A missing or binary input exits 255 and more than three labels exit 129. |
 | `stripspace [-s\|--strip-comments] [-c\|--comment-lines]` | Clean up stdin as Git's message cleanup does, or comment every line. The comment string comes from `core.commentChar` (or `core.commentString`), with `#` for `auto` or outside a repository. |
 | `update-index --unresolve <path>...` | Restore the conflict stages recorded for each resolved path and drop its record. Paths without a record are left unchanged. |
 | `checkout -m\|--merge -- <path>...` | Re-create conflicted merges from the index stages. A resolved path with a resolve-undo record is first unmerged. Conflict text uses `ours`, `base` and `theirs` labels and `merge.conflictStyle`. Other paths are checked out from the index. |
@@ -1392,8 +1433,9 @@ object IDs for SHA-1 and SHA-256. Writers that edit the index in place keep
 the records and record each conflict stage that leaves the index: `add`
 during a stopped rgit merge or mailbox replay, `rm`, `mv`, `restore`,
 `checkout [<tree-ish>] -- <path>`, `commit`, and every `update-index` mode.
-Like Git, `read-tree`, `reset`, branch checkout and merges that rebuild the
-index from trees discard the records. Records are sorted by path, with an
+Like Git, `read-tree`, `reset --hard`, branch checkout and merges that
+rebuild the index from trees discard the records; a mixed `reset` keeps them
+and records the conflict stages it drops. Records are sorted by path, with an
 absent stage written as mode `0`. Version 4 indexes include the extension
 header in the end-of-index-entry hash. `rm` resolves a conflicted path
 without a content check and removes its worktree file unless `--cached`.
@@ -1689,8 +1731,10 @@ ASCII POSIX character classes and bounded repetition. Backreferences and
 locale-specific collation are outside this contract.
 
 `log -L <start>,<end>:<path>` and `-L <start>,+<count>:<path>` trace a
-numeric line range backward from a single starting revision. The log shows
-the changed part of the history with range-relative patch hunks. `-s`
+numeric line range backward from a single starting revision, following
+renames, in topological order. The log shows the changed part of the history
+with range-relative patch hunks. A merge that changes the range against every
+followed parent is listed without a patch. `-s`
 suppresses the hunks. Line history accepts one range on a regular text file.
 Regex and function-name endpoints, pickaxe combinations, and diffstats
 are outside this contract. Line alignment can differ on ambiguous edits.
@@ -1776,3 +1820,50 @@ Hook mode uses the audited CLI launcher after the repository ownership
 check. Unavailable monitors, malformed replies, and repositories outside
 the ownership boundary use the ordinary worktree scan. These commands
 leave the index and its monitor token on disk unchanged.
+
+## Object alternates, reference clones and atomic push
+
+[PWR-509](https://linear.app/pwrdrvr/issue/PWR-509) reads objects through
+`objects/info/alternates` as described in
+[gitrepository-layout](https://git-scm.com/docs/gitrepository-layout).
+Blank lines and lines starting with `#` are skipped. A line starting with `"`
+uses C-style quoting; an invalid quoted line is a literal path. A relative
+entry is resolved against the object directory that lists it. Whitespace and
+carriage returns are part of the path. Missing or non-directory entries are
+ignored, and a store listed again, directly or through a cycle, is read once.
+As in C Git, the alternates of a store nested more than five levels deep are
+not read; that store still contributes its own objects. rgit refuses a
+symlinked or special alternates file and more than 256 reachable stores
+(C Git reports an error for nesting and has no store bound). Alternate stores
+are opened as separate read-only roots. Objects are read locally first, then
+from alternates in breadth-first order, then from a promisor remote.
+Abbreviated IDs are ambiguous across stores. `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+is not read.
+
+`clone --reference <repo>` writes the absolute object directory of each
+reference repository into the private clone's alternates file and offers the
+commits named by its refs as haves. A local source then omits every object
+reachable from those haves; a network source negotiates with them. The
+reference must be an exact local repository with the remote's object format.
+`--reference` refuses an unusable repository, naming it; `--reference-if-able`
+skips it silently. `--dissociate` repacks every reachable object into the
+clone and removes the alternates file before the clone directory is renamed
+into place, so another process never observes a published clone that still
+borrows objects.
+
+`repack -a` without `-l` copies reachable objects that only an alternate holds;
+with `-l`, and in `gc`, those objects stay external. Redundant local loose
+objects are removed only when the local pack itself holds them.
+
+`push --atomic` requests receive-pack's `atomic` capability and refuses a
+receiver that does not advertise it. A ref rejected before transfer
+(non-fast-forward, stale lease or unsupported deletion) withholds every other
+command and reports it as `atomic push failed`; nothing is sent. The receiver
+applies the batch or nothing. A local path receiver publishes the batch through
+one reftable list rename, or, for files refs, through one packed-refs
+replacement after preserving the logical values of loose destinations.
+
+Shallow `--deepen`, `--shallow-since` and `--shallow-exclude` fetches and
+`--shallow-since`/`--shallow-exclude` clones use Git v2 `deepen`,
+`deepen-since` and `deepen-not` over HTTP(S) and SSH, and the same cut
+computation for local sources and `rgit upload-pack`.

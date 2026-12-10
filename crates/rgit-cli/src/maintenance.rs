@@ -37,6 +37,9 @@ pub(crate) struct Repack {
     write_midx: bool,
     #[arg(short = 'b', long = "write-bitmap-index")]
     write_bitmap: bool,
+    /// Pack only objects stored in this repository, not its alternates.
+    #[arg(short = 'l', long)]
+    local: bool,
 }
 
 #[derive(Args)]
@@ -283,6 +286,7 @@ pub(crate) fn run(
                 delete: args.delete,
                 write_midx: args.write_midx,
                 write_bitmap: args.write_bitmap,
+                local: args.local,
             })?;
             0
         }

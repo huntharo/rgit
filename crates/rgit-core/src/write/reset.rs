@@ -22,7 +22,7 @@ use super::{
     failpoint,
     refs::create_ref_dirs,
     sparse_checkout::{SparsePaths, SparseWorking},
-    switch::{Checkout, IndexSnapshot, Leaf, encode_index, entry},
+    switch::{Checkout, IndexSnapshot, Leaf, encode_index_with, entry},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +81,15 @@ impl LocalRepository {
                     row
                 })
                 .collect();
-            let bytes = encode_index(self.hash(), input.version, &rows)?;
+            // Like Git, a mixed reset keeps resolve-undo records and records
+            // the conflict stages it drops; a hard reset discards them
+            // (PWR-504).
+            let records = if mode == ResetMode::Hard {
+                Vec::new()
+            } else {
+                input.resolve_undo.after_entries(&rows)
+            };
+            let bytes = encode_index_with(self.hash(), input.version, &rows, &records)?;
             let plan = if mode == ResetMode::Hard {
                 let paths = paths.difference(&visibility.outside).cloned().collect();
                 Some(Checkout::new(

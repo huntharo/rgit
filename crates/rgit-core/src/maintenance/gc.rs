@@ -117,7 +117,14 @@ pub(super) fn gc(
         .filter_map(|(&id, meta)| cutoff.filter(|&cutoff| meta.mtime < cutoff).map(|_| id))
         .collect();
     let mut selected = input.packed_ids.clone();
-    selected.extend(reachable.links.keys().copied());
+    // Like C Git's gc, keep objects that only an alternate holds external.
+    selected.extend(
+        reachable
+            .links
+            .keys()
+            .filter(|id| input.packed_ids.contains(id) || input.loose.contains_key(id))
+            .copied(),
+    );
     // Preserve reachability if a concurrent writer names an expired object
     // after the snapshot. Every removed loose name has a durable packed copy.
     selected.extend(expired.iter().copied());
@@ -138,7 +145,8 @@ pub(super) fn gc(
             all: true,
             delete: true,
             write_midx: true,
-            write_bitmap: bitmap,
+            write_bitmap: bitmap && storage.db.alternate_count() == 0,
+            local: true,
         },
         &selected,
         PackStrategy {

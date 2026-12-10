@@ -47,7 +47,14 @@ pub struct PushOptions<'a> {
     pub force: bool,
     pub tags: bool,
     pub leases: &'a [Lease<'a>],
+    /// Update every ref or none (`--atomic`). A local rejection sends no
+    /// commands, and the receiver must advertise the `atomic` capability.
+    pub atomic: bool,
 }
+
+/// The reason reported for refs withheld because another ref of an atomic
+/// push was rejected.
+pub const ATOMIC_PUSH_FAILED: &[u8] = b"atomic push failed";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PushStatus {
@@ -239,8 +246,20 @@ fn push_raw(
                     .or_insert_with(|| tracking_value(name));
             }
         }
-        let (updates, statuses) =
+        let (mut updates, mut statuses) =
             plan_updates(repo, advertisement, &specs, &leases, push.force, cancel)?;
+        if push.atomic
+            && statuses
+                .values()
+                .any(|status| matches!(status, PushStatus::Rejected(_)))
+        {
+            for update in updates.drain(..) {
+                statuses.insert(
+                    update.name,
+                    PushStatus::Rejected(ATOMIC_PUSH_FAILED.to_vec()),
+                );
+            }
+        }
         if !options.skip_pre_push
             && let Some(hook) = options.pre_push.as_deref()
         {
@@ -276,11 +295,13 @@ fn push_raw(
         ))
     };
     let transfer = match Peer::open(&url, options, Some(repo))? {
-        Peer::Network(mut connection) => wire::push(&mut connection, &boundaries, |remote| {
-            let (updates, outcomes) = prepare(remote)?;
-            let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, options)?;
-            Ok((updates, pack, outcomes))
-        }),
+        Peer::Network(mut connection) => {
+            wire::push(&mut connection, &boundaries, push.atomic, |remote| {
+                let (updates, outcomes) = prepare(remote)?;
+                let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, options)?;
+                Ok((updates, pack, outcomes))
+            })
+        }
         Peer::Local(destination, _) => {
             check_receiver(&destination)?;
             if !options.server_options.is_empty()
@@ -299,10 +320,12 @@ fn push_raw(
                 ofs_delta: true,
                 agent: false,
                 push_options: false,
+                atomic: true,
             };
             let (updates, outcomes) = prepare(&remote)?;
             let pack = push_pack(repo, &updates, &boundaries, true, options)?;
-            receive_local(&destination, &updates, &pack, cancel).map(|acks| (acks, outcomes))
+            receive_local(&destination, &updates, &pack, push.atomic, cancel)
+                .map(|acks| (acks, outcomes))
         }
     };
     let (mut acks, (specs, mut statuses, tags)) = match transfer {
@@ -493,6 +516,7 @@ fn receive_local(
     repo: &Repository,
     updates: &[ReceiveUpdate],
     pack: &[u8],
+    atomic: bool,
     cancel: &Cancellation,
 ) -> Result<Acknowledgments, Error> {
     let mut acks = Acknowledgments::default();
@@ -555,14 +579,21 @@ fn receive_local(
         Some((quarantine, pack_id))
     };
     let _shallow_lock = shallow::Change::stage(repo, common, &boundaries, &boundaries)?;
-    repo.publish_transport_refs(&edits, true, || {
+    let publish_objects = || {
         cancel.check()?;
         if let Some((quarantine, pack_id)) = stage {
             quarantine.install(pack_id)?;
         }
         failpoint("transport.push-before-refs")?;
         Ok(())
-    })?;
+    };
+    if atomic {
+        // One reftable list rename, or one packed-refs replacement after
+        // preserving shadowed loose values, publishes the whole batch.
+        repo.publish_server_atomic_refs(&edits, publish_objects)?;
+    } else {
+        repo.publish_transport_refs(&edits, true, publish_objects)?;
+    }
     acks.unpacked = true;
     acks.refs
         .extend(updates.iter().map(|update| (update.name.clone(), None)));
@@ -618,6 +649,45 @@ pub(super) fn encode_pack(
     Ok(build_pack(repo, roots, boundaries, tags, selection, cancel)?.0)
 }
 
+/// Objects the receiver already has: every object reachable from its
+/// advertised haves that this repository can name. Blobs are recorded from
+/// tree entries without reading their content. A have this repository
+/// lacks excludes only itself. Past the object bound, only the haves
+/// themselves are excluded; the transfer stays correct but larger.
+fn have_closure<D: std::borrow::Borrow<crate::store::odb::ObjectDatabase>>(
+    reader: &mut ReadSession<D>,
+    hash: rgit_kernel::oid::HashKind,
+    haves: &BTreeSet<Oid>,
+    cancel: &Cancellation,
+) -> Result<BTreeSet<Oid>, Error> {
+    const LIMIT: usize = 1 << 20;
+    let mut closure = BTreeSet::new();
+    let mut todo: Vec<_> = haves.iter().map(|&oid| (oid, None)).collect();
+    while let Some((oid, kind)) = todo.pop() {
+        cancel.check()?;
+        if !closure.insert(oid) {
+            continue;
+        }
+        if closure.len() > LIMIT {
+            return Ok(haves.clone());
+        }
+        if kind == Some(ObjectKind::Blob) {
+            continue;
+        }
+        let object = match reader.read(oid) {
+            Ok(object) => object,
+            Err(crate::store::Error::MissingObject(missing)) if missing == oid => continue,
+            Err(error) => return Err(error.into()),
+        };
+        todo.extend(
+            scoped_links(hash, oid, &object, &Boundaries::new())?
+                .into_iter()
+                .map(|(id, kind)| (id, Some(kind))),
+        );
+    }
+    Ok(closure)
+}
+
 pub(super) fn build_pack(
     repo: &Repository,
     roots: impl Iterator<Item = Oid>,
@@ -630,6 +700,7 @@ pub(super) fn build_pack(
     let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
     let mut visited = BTreeSet::new();
+    let excluded = have_closure(&mut reader, hash, selection.haves, cancel)?;
     let roots: BTreeSet<_> = roots.collect();
     let mut todo: Vec<_> = roots.iter().copied().collect();
     let mut annotated = BTreeMap::<_, Vec<_>>::new();
@@ -648,7 +719,7 @@ pub(super) fn build_pack(
     }
     while let Some(oid) = todo.pop() {
         cancel.check()?;
-        if selection.haves.contains(&oid) || !visited.insert(oid) {
+        if excluded.contains(&oid) || !visited.insert(oid) {
             continue;
         }
         if visited.len() > 262_144 {

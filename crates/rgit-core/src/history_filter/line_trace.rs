@@ -9,7 +9,7 @@ use std::{
 use rgit_kernel::tree::TreeMode;
 use similar::{DiffOp, DiffTag};
 
-use super::Node;
+use super::{Node, TreeChanges};
 use crate::{
     Error, ObjectId,
     diff::{Version, render_line_trace},
@@ -76,7 +76,7 @@ pub(super) struct TraceOptions {
 }
 
 pub(super) fn walk(
-    objects: &mut InspectionObjects,
+    changes: &mut TreeChanges,
     nodes: &HashMap<ObjectId, Node>,
     tip: ObjectId,
     excluded: &HashSet<ObjectId>,
@@ -86,11 +86,11 @@ pub(super) fn walk(
     if excluded.contains(&tip) {
         return Ok(HashMap::new());
     }
-    let root = find_tree_entry(objects, nodes[&tip].tree, &spec.path)?;
+    let root = find_tree_entry(&mut changes.objects, nodes[&tip].tree, &spec.path)?;
     let mut remaining = 512 * 1024 * 1024;
-    let root = load(objects, root, &mut remaining)?.ok_or(Error::UnsupportedCapability(
-        "-L path is missing from the starting revision",
-    ))?;
+    let root = load(&mut changes.objects, root, &mut remaining)?.ok_or(
+        Error::UnsupportedCapability("-L path is missing from the starting revision"),
+    )?;
     let count = lines(&root.data).count();
     if count > MAX_LINES || is_binary(&[], &root.data) {
         return Err(Error::UnsupportedCapability(
@@ -132,6 +132,10 @@ pub(super) fn walk(
     let mut entries = HashMap::new();
     let mut ready = vec![tip];
     let mut files = HashMap::new();
+    // The traced file's path at each claimed commit: it follows renames
+    // backward like Git's line history (PWR-504).
+    let mut paths = HashMap::new();
+    paths.insert(tip, spec.path.clone());
     let mut visited = 0;
     let mut rendered = 0usize;
     let mut claims_left = MAX_CLAIMS;
@@ -139,47 +143,74 @@ pub(super) fn walk(
         visited += 1;
         if let Some(mut selected) = claims.remove(&id) {
             normalize(&mut selected);
+            let path = paths
+                .remove(&id)
+                .ok_or_else(|| store_corrupt("Missing line history path"))?;
             let mut next = Vec::new();
             let mut output = None;
             let parent_ids = parents(id);
+            // A merge never renders a line-range patch, even with
+            // --first-parent; it is listed when it changes the range against
+            // every followed parent (PWR-504, matching Git).
+            let merge = nodes[&id].parents.len() > 1;
+            let mut every_parent_changed = true;
             let parent_choices = if parent_ids.is_empty() {
                 std::iter::once(None).collect::<Vec<_>>()
             } else {
                 parent_ids.iter().copied().map(Some).collect()
             };
             for parent in parent_choices {
-                let before = parent
-                    .map(|id| file_at(objects, &mut files, nodes[&id].tree, &spec.path))
+                let tree = nodes[&id].tree;
+                let mut from = path.clone();
+                let mut before = parent
+                    .map(|id| file_at(changes, &mut files, nodes[&id].tree, &path))
                     .transpose()?
                     .flatten();
-                let after = file_at(objects, &mut files, nodes[&id].tree, &spec.path)?;
+                let after = file_at(changes, &mut files, tree, &path)?;
+                if let Some(parent) = parent
+                    && before.is_none()
+                    && after.is_some()
+                {
+                    let old = nodes[&parent].tree;
+                    let all = changes.between(Some(old), tree, &[])?;
+                    if let Some(rename) = changes.renames(&all)?.remove(&path) {
+                        from = rename.from;
+                        before = file_at(changes, &mut files, old, &from)?;
+                    }
+                }
                 let single = parent_ids.len() <= 1;
-                let (inherited, changes) = project(
-                    objects,
+                let (inherited, projected) = project(
+                    &mut changes.objects,
                     before,
                     after,
                     &selected,
-                    spec,
+                    (from.as_slice(), path.as_slice()),
                     &options,
-                    single,
+                    single && !merge,
                     &mut remaining,
                 )?;
-                if changes.is_none() && !single {
+                if projected.is_none() {
+                    every_parent_changed = false;
+                }
+                if projected.is_none() && !single {
                     // Prefer a merge parent that already explains the entire selection.
                     next.clear();
                     if let Some(parent) = parent {
-                        next.push((parent, inherited));
+                        next.push((parent, inherited, from));
                     }
                     break;
                 }
                 if let Some(parent) = parent
                     && !inherited.is_empty()
                 {
-                    next.push((parent, inherited));
+                    next.push((parent, inherited, from));
                 }
                 if single {
-                    output = changes;
+                    output = projected;
                 }
+            }
+            if merge {
+                output = every_parent_changed.then(|| (CommitDiff::default(), Vec::new()));
             }
             if let Some((diff, _)) = &output {
                 rendered = rendered.saturating_add(diff.patch.len());
@@ -188,8 +219,11 @@ pub(super) fn walk(
                 }
             }
             let mut display = Vec::new();
-            for (parent, inherited) in next {
+            for (parent, inherited, from) in next {
                 if !excluded.contains(&parent) {
+                    // A parent reached through several children keeps the
+                    // first path, as one file name per commit is traced.
+                    paths.entry(parent).or_insert(from);
                     claims_left = claims_left
                         .checked_sub(inherited.len())
                         .ok_or_else(|| store_corrupt("Line history range limit exceeded"))?;
@@ -226,16 +260,16 @@ pub(super) fn walk(
 }
 
 fn file_at(
-    objects: &mut InspectionObjects,
-    files: &mut HashMap<ObjectId, Entry>,
+    changes: &mut TreeChanges,
+    files: &mut HashMap<(ObjectId, Vec<u8>), Entry>,
     tree: ObjectId,
     path: &[u8],
 ) -> Result<Entry, Error> {
-    if let Some(&entry) = files.get(&tree) {
+    if let Some(&entry) = files.get(&(tree, path.to_vec())) {
         return Ok(entry);
     }
-    let entry = find_tree_entry(objects, tree, path)?;
-    files.insert(tree, entry);
+    let entry = find_tree_entry(&mut changes.objects, tree, path)?;
+    files.insert((tree, path.to_vec()), entry);
     Ok(entry)
 }
 
@@ -279,7 +313,7 @@ fn project(
     before: Entry,
     after: Entry,
     selected: &[Range<usize>],
-    spec: &LineTrace,
+    (from, path): (&[u8], &[u8]),
     options: &TraceOptions,
     single: bool,
     remaining: &mut usize,
@@ -340,7 +374,8 @@ fn project(
         if !hunks.is_empty() {
             render_line_trace(
                 &mut diff.patch,
-                &spec.path,
+                from,
+                path,
                 before.as_ref(),
                 &after,
                 &hunks,
@@ -352,7 +387,7 @@ fn project(
             HistoryDiff::NameOnly | HistoryDiff::NameStatus
         ) {
             files.push(FileChange {
-                path: spec.path.clone(),
+                path: path.to_vec(),
                 before: None,
                 status: if before.is_none() { b'A' } else { b'M' },
                 score: 0,

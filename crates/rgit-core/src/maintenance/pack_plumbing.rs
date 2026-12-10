@@ -539,7 +539,10 @@ impl Repository {
             None => midx::encode_v2(storage.hash, &rows)?,
         };
         let mut bitmap = None;
-        if options.bitmap && storage.graph_policy()?.is_empty() {
+        // A bitmap needs a closed object set, which packs that borrow from
+        // alternates cannot provide.
+        if options.bitmap && storage.db.alternate_count() == 0 && storage.graph_policy()?.is_empty()
+        {
             let width = storage.hash.byte_len();
             let id = Oid::from_bytes(storage.hash, &data[data.len() - width..])?;
             let parsed = midx::Midx::parse(storage.hash, data.clone(), 96)?;

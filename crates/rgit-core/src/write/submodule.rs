@@ -111,6 +111,21 @@ impl Repository {
         })
     }
 
+    /// Roots for operations that check out a module. Git keeps a linked
+    /// worktree's module repositories below `worktrees/<id>/modules`; rgit
+    /// does not, and reusing the main worktree's `modules/<name>` would
+    /// repoint its `core.worktree` at this checkout. Refused before the first
+    /// write (PWR-504).
+    fn checkout_roots(&self) -> Result<Roots<'_>, Error> {
+        let roots = self.module_roots()?;
+        if roots.git.id()? != roots.common.id()? {
+            return Err(Error::UnsupportedCapability(
+                "submodule checkout in a linked worktree",
+            ));
+        }
+        Ok(roots)
+    }
+
     fn selected_modules(&self, roots: &Roots<'_>, paths: &[Vec<u8>]) -> Result<Vec<Module>, Error> {
         for path in paths {
             if path != b"." {
@@ -258,7 +273,7 @@ impl Repository {
         options: SubmoduleAdd<'_>,
         transport: &transport::Options,
     ) -> Result<(), Error> {
-        let roots = self.module_roots()?;
+        let roots = self.checkout_roots()?;
         let name = options.name.unwrap_or(path);
         validate_module_path(path)?;
         if path
@@ -460,7 +475,7 @@ impl Repository {
         updated: &mut Vec<SubmoduleUpdated>,
     ) -> Result<(), Error> {
         check_depth(depth)?;
-        let roots = self.module_roots()?;
+        let roots = self.checkout_roots()?;
         let mut modules = self.selected_modules(&roots, paths)?;
         if options.init {
             register(roots.common, &modules, false)?;
@@ -850,24 +865,38 @@ fn url_path(path: &Path) -> Result<Vec<u8>, Error> {
 
 fn relative_url(wt: &Path, base: &[u8], path: &Path) -> Result<Vec<u8>, Error> {
     validate_url(base)?;
-    if !base.starts_with(b"file://")
-        && let Some(base) = transport::submodule_remote_path(base).map_err(boxed)?
-    {
+    // Only a base without a scheme can name a local path; `scheme://host`
+    // without a path is resolved below rather than refused as a remote.
+    let scheme = base.windows(3).any(|bytes| bytes == b"://");
+    if !scheme && let Some(base) = transport::submodule_remote_path(base).map_err(boxed)? {
         return url_path(&lexical_absolute(&wt.join(base).join(path))?);
     }
-    let separator = base
-        .windows(3)
-        .position(|bytes| bytes == b"://")
-        .and_then(|scheme| {
-            base[scheme + 3..]
+    // `scheme://host[/path]` keeps everything before the path; an scp-like
+    // `[user@]host:path` keeps `host:` (and a leading `/` of an absolute
+    // path). A URL without a path resolves against an empty path, as in Git
+    // (PWR-504).
+    let (prefix, remote, joiner) =
+        if let Some(scheme) = base.windows(3).position(|bytes| bytes == b"://") {
+            let host = scheme + 3;
+            let slash = base[host..]
                 .iter()
                 .position(|&b| b == b'/')
-                .map(|slash| scheme + 3 + slash)
-        })
-        .ok_or(Error::UnsupportedCapability(
-            "submodule relative URL without a remote path",
-        ))?;
-    let parts = base[separator..]
+                .map_or(base.len(), |slash| host + slash);
+            (&base[..slash], &base[slash..], &b"/"[..])
+        } else if let Some(colon) = base
+            .iter()
+            .position(|&b| b == b':')
+            .filter(|&colon| colon != 0 && !base[..colon].contains(&b'/'))
+        {
+            let path = colon + 1;
+            let rooted = base.get(path) == Some(&b'/');
+            (&base[..path + usize::from(rooted)], &base[path..], &b""[..])
+        } else {
+            return Err(Error::UnsupportedCapability(
+                "submodule relative URL without a remote path",
+            ));
+        };
+    let parts = remote
         .split(|&byte| byte == b'/')
         .chain(native_bytes(path.as_os_str())?.split(|&byte| byte == b'/'));
     let mut resolved = Vec::new();
@@ -883,7 +912,7 @@ fn relative_url(wt: &Path, base: &[u8], path: &Path) -> Result<Vec<u8>, Error> {
             part => resolved.push(part),
         }
     }
-    Ok([&base[..separator], b"/", &resolved.join(&b'/')].concat())
+    Ok([prefix, joiner, &resolved.join(&b'/')].concat())
 }
 
 fn update_branch(

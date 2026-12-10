@@ -8,7 +8,7 @@ use std::{
 use crate::fsx::{Anchor, Kind};
 
 use super::{
-    Error, HashKind, ObjectKind, Oid, Repository, loose,
+    Error, HashKind, ObjectKind, Oid, Repository, alternates, loose,
     midx::{Midx, valid_idx},
     oid_from_hex,
     pack::{self, CompressedRecord, Entry, Index, Pack},
@@ -52,25 +52,40 @@ impl Repository {
 
 /// An anchored view of the local object directory. Loose objects take
 /// precedence. The pack catalog is loaded only when a packed read is needed.
+/// Objects absent from the local directory are read from the alternate
+/// object directories listed in `objects/info/alternates`, flattened in
+/// breadth-first order, before any promisor fetch.
 pub struct ObjectDatabase {
     objects: Anchor,
     kind: HashKind,
     promisor: Option<Box<Repository>>,
     replacements: std::collections::BTreeMap<Oid, Oid>,
+    alternates: Vec<Arc<ObjectDatabase>>,
 }
 
 impl ObjectDatabase {
     pub(crate) fn open(shared: &Anchor, kind: HashKind) -> Result<Self, Error> {
-        let objects = shared.sub(b"objects")?;
-        if objects.lstat(b"info/alternates")?.is_some() {
-            return Err(Error::Unsupported("object alternates"));
-        }
-        Ok(Self {
+        let mut db = Self::own(shared.sub(b"objects")?, kind);
+        db.alternates = alternates::load(&db.objects)?
+            .into_iter()
+            .map(|objects| Arc::new(Self::own(objects, kind)))
+            .collect();
+        Ok(db)
+    }
+
+    fn own(objects: Anchor, kind: HashKind) -> Self {
+        Self {
             objects,
             kind,
             promisor: None,
             replacements: Default::default(),
-        })
+            alternates: Vec::new(),
+        }
+    }
+
+    /// Number of reachable alternate object directories.
+    pub(crate) fn alternate_count(&self) -> usize {
+        self.alternates.len()
     }
 
     pub(crate) fn prefetch(&self, ids: impl IntoIterator<Item = Oid>) -> Result<(), Error> {
@@ -97,6 +112,10 @@ impl ObjectDatabase {
     /// A physical pack with no loose object overlay or MIDX-only entries.
     /// The caller must verify the copied pack against the returned index.
     pub(crate) fn single_pack(&self, max_bytes: u64) -> Result<Option<(File, Vec<u8>)>, Error> {
+        if !self.alternates.is_empty() {
+            // The local pack alone may omit objects borrowed from alternates.
+            return Ok(None);
+        }
         let Some(catalog) = Catalog::open(&self.objects, self.kind)? else {
             return Ok(None);
         };
@@ -158,6 +177,7 @@ pub(crate) struct LoosePrefixes {
 pub(crate) struct ReadSession<D> {
     db: D,
     catalog: Option<Option<Catalog>>,
+    alternates: Vec<ReadSession<Arc<ObjectDatabase>>>,
 }
 
 #[derive(Clone)]
@@ -218,7 +238,30 @@ impl ResolvedBases {
 
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn new(db: D) -> Self {
-        Self { db, catalog: None }
+        let alternates = db
+            .borrow()
+            .alternates
+            .iter()
+            .cloned()
+            .map(ReadSession::new)
+            .collect();
+        Self {
+            db,
+            catalog: None,
+            alternates,
+        }
+    }
+
+    /// Read `oid` from the first alternate object directory holding it.
+    fn read_alternate(&mut self, oid: Oid) -> Result<Option<Object>, Error> {
+        for alternate in &mut self.alternates {
+            match alternate.read(oid) {
+                Ok(object) => return Ok(Some(object)),
+                Err(Error::MissingObject(missing)) if missing == oid => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn replacement_oid(&self, oid: Oid) -> Result<Oid, Error> {
@@ -239,9 +282,13 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     pub(crate) fn read_packed(&mut self, oid: Oid) -> Result<Object, Error> {
         match self.read_packed_local(oid) {
-            Err(Error::MissingObject(missing))
-                if missing == oid && self.db.borrow().promisor.is_some() =>
-            {
+            Err(Error::MissingObject(missing)) if missing == oid => {
+                if let Some(object) = self.read_alternate(oid)? {
+                    return Ok(object);
+                }
+                if self.db.borrow().promisor.is_none() {
+                    return Err(Error::MissingObject(oid));
+                }
                 self.prefetch([oid])?;
                 if let Some(object) = loose::read(&self.db.borrow().objects, oid)? {
                     return Ok(object);
@@ -279,12 +326,20 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if db.objects.lstat(&loose_path(oid)?)?.is_some() {
             return Ok(true);
         }
-        self.with_catalog(|_, catalog| {
+        if self.with_catalog(|_, catalog| {
             Ok(match catalog {
                 Some(catalog) => catalog.lookup(oid)?.is_some(),
                 None => false,
             })
-        })
+        })? {
+            return Ok(true);
+        }
+        for alternate in &mut self.alternates {
+            if alternate.contains_local(oid)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Bytes `oid` occupies in storage: the loose file length, or the length
@@ -300,7 +355,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         {
             return Ok(Some(meta.len));
         }
-        self.with_catalog(|_, catalog| {
+        let local = self.with_catalog(|_, catalog| {
             let Some(catalog) = catalog else {
                 return Ok(None);
             };
@@ -318,10 +373,21 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             end.checked_sub(entry.offset)
                 .map(Some)
                 .ok_or_else(|| Error::Malformed("pack record bounds").into())
-        })
+        })?;
+        if local.is_some() {
+            return Ok(local);
+        }
+        for alternate in &mut self.alternates {
+            if let Some(size) = alternate.disk_size(oid)? {
+                return Ok(Some(size));
+            }
+        }
+        Ok(None)
     }
 
-    fn read_packed_local(&mut self, oid: Oid) -> Result<Object, Error> {
+    /// Read a packed object from this repository's own object directory,
+    /// without consulting alternates or promisors.
+    pub(crate) fn read_packed_local(&mut self, oid: Oid) -> Result<Object, Error> {
         self.with_catalog(|db, catalog| {
             let catalog = catalog.ok_or(Error::MissingObject(oid))?;
             let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
@@ -679,7 +745,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
-        self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex, None))
+        let local = self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex, None))?;
+        self.resolve_alternate_prefix(hex, local)
     }
 
     pub(crate) fn resolve_prefix_cached(
@@ -687,7 +754,26 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         hex: &[u8],
         loose: &mut LoosePrefixes,
     ) -> Result<Option<Oid>, Error> {
-        self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex, Some(loose)))
+        let local =
+            self.with_catalog(|db, catalog| Self::find_prefix(db, catalog, hex, Some(loose)))?;
+        self.resolve_alternate_prefix(hex, local)
+    }
+
+    /// An abbreviation is ambiguous when two stores match different objects.
+    fn resolve_alternate_prefix(
+        &mut self,
+        hex: &[u8],
+        mut found: Option<Oid>,
+    ) -> Result<Option<Oid>, Error> {
+        for alternate in &mut self.alternates {
+            if let Some(oid) = alternate.resolve_prefix(hex)? {
+                if found.is_some_and(|previous| previous != oid) {
+                    return Err(Error::Malformed("ambiguous abbreviated object ID"));
+                }
+                found = Some(oid);
+            }
+        }
+        Ok(found)
     }
 
     fn find_prefix(

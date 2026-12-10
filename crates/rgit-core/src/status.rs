@@ -272,7 +272,14 @@ impl Repository {
                     Some(probe) => probe,
                     None => probe.insert(GitlinkProbe::new(self, depth)?),
                 };
-                match probe.observe(&entry.path, ignore)? {
+                // Without untracked files (`-uno`), untracked content inside a
+                // submodule is not reported either, as in Git (PWR-504).
+                let scan = if matches!(options.untracked, UntrackedMode::None) {
+                    ignore.max(IgnoreSubmodules::Untracked)
+                } else {
+                    ignore
+                };
+                match probe.observe(&entry.path, scan)? {
                     GitlinkObservation::Missing => {
                         working_modes.insert(entry.path.as_slice(), 0);
                         unstaged.push(diff_entry((entry.path.clone(), b'D')));

@@ -218,6 +218,13 @@ publication leaves the reusable pair intact. A crash after tracking
 publication can be retried from the recorded variant without guessing which
 cache entry was being forgotten.
 
+With `rerere.autoUpdate` or `--rerere-autoupdate`, staging is a separate
+index publication. It runs after the replayed worktree files, cache images
+and `MERGE_RR` are published and the rerere locks are released. It uses the
+ordinary `add` lifecycle, so a crash before staging leaves every conflict
+stage in the index and the replayed file in the worktree. Rerunning
+`rerere --rerere-autoupdate` after recreating the conflict stages it.
+
 | Failpoint | Observable boundary |
 | --- | --- |
 | `maintenance.before-loose-validation` | Loose names have been enumerated and no maintenance files have been written. The scan can refresh a replaced inventory. |
@@ -342,3 +349,27 @@ transaction so a retry can recognize a completed publication and clean up
 the pending state. If a crash happens before the merge state is usable,
 `notes merge --abort` discards it after the previous writer's stale locks
 are removed. The conflict files use Git's notes merge worktree layout.
+
+## Reference clones, dissociation and atomic local push (PWR-509)
+
+A reference clone writes its alternates file inside the private clone
+directory before fetching. Objects in alternates count as present for
+connectivity, exactly like packed objects. `--dissociate` repacks under the
+ordinary maintenance lock, publishes the self-contained pack and index, and
+only then unlinks the alternates file. The clone directory rename remains the
+first public effect. Write workflows validate the whole alternates chain
+before their first write and never write into an alternate store.
+
+`push --atomic` to a local path validates the pack in quarantine, then
+compares every destination under its lock. Reftable publishes one list
+rename. Files refs first republish packed-refs with the logical values of any
+loose destinations, remove those loose files under their locks, and then
+publish one packed-refs replacement with the whole batch. Each intermediate
+state has the old logical values.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `transport.clone-dissociate-before-unlink` | The private clone holds a complete local pack and still lists its alternates. No destination exists. |
+| `transport.refs-locked` | All destination locks are held and expectations verified. Refs and objects are unchanged. |
+| `transport.atomic-packed-prepared` | Packed-refs holds the old logical values and shadowing loose refs are gone. Every ref still has its old value. |
+

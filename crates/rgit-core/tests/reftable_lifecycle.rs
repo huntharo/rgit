@@ -403,6 +403,93 @@ fn crash_before_and_after_list_rename_recovers_acknowledged_state() -> TestResul
     Ok(())
 }
 
+#[cfg(all(feature = "failpoints", debug_assertions, unix))]
+#[test]
+fn superseded_child() -> TestResult {
+    if let Some(root) = std::env::var_os("RGIT_REFTABLE_SUPERSEDED_DIR") {
+        let stack = Stack::open(Path::new(&root), Hash::Sha1)?;
+        let update = stack.update(&[change(SHARED, Some(direct(1)), direct(2))], &[])?;
+        println!("RESULT ok {update}");
+    }
+    Ok(())
+}
+
+/// PWR-504 DST: the exact interleaving behind the
+/// `concurrent_compaction_retains_or_supersedes_every_acknowledgment` CI
+/// flake. A writer renames `tables.list.lock` over `tables.list` (releasing
+/// the list lock) and pauses before it observes the target; a second writer
+/// takes the free lock, appends (and compacts) over it, and publishes. The
+/// first writer then must acknowledge its update rather than report
+/// `LockPublishedUnreachableError`, and both acknowledgments are retained.
+#[cfg(all(feature = "failpoints", debug_assertions, unix))]
+#[test]
+fn writer_superseded_between_list_rename_and_observation_is_acknowledged() -> TestResult {
+    use std::process::{Command, Stdio};
+
+    let root = tempfile::tempdir()?;
+    let control = tempfile::tempdir()?;
+    fixture(root.path())?;
+    let stack = Stack::open(root.path(), Hash::Sha1)?;
+    stack.update(&[change(SHARED, None, direct(1))], &[])?;
+    let ready = control.path().join("ready");
+    let release = control.path().join("release");
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "superseded_child", "--nocapture"])
+        .env("RGIT_REFTABLE_SUPERSEDED_DIR", root.path())
+        .env("RGIT_FAILPOINT", "lock.renamed-unverified:pause")
+        .env("RGIT_FAILPOINT_READY", &ready)
+        .env("RGIT_FAILPOINT_RELEASE", &release)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready.exists() {
+        if Instant::now() > deadline || child.try_wait()?.is_some() {
+            let _ = child.kill();
+            let output = child.wait_with_output()?;
+            return Err(format!(
+                "child never paused after the list rename: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The child's list is published and its lock released.
+    let dir = root.path().join("reftable");
+    assert!(!dir.join("tables.list.lock").exists());
+    assert_eq!(
+        value(stack.snapshot()?.as_ref(), SHARED),
+        Some((2, &direct(2)))
+    );
+    // The successor supersedes the child's target before it is observed.
+    let successor = stack.update(
+        &[
+            change(SHARED, Some(direct(2)), direct(3)),
+            change(b"refs/heads/successor", None, direct(4)),
+        ],
+        &[],
+    )?;
+    assert_eq!(successor, 3);
+    fs::write(&release, b"")?;
+    let output = child.wait_with_output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("RESULT ok 2"),
+        "superseded writer was not acknowledged: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stack.compact()?;
+    let table = stack.snapshot()?.ok_or("missing stack")?;
+    assert_eq!(value(Some(&table), SHARED), Some((3, &direct(3))));
+    assert_eq!(
+        value(Some(&table), b"refs/heads/successor"),
+        Some((3, &direct(4)))
+    );
+    assert_eq!(table.header.max, 3);
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn mapped_compaction_child() -> TestResult {
