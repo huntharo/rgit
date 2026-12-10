@@ -13,7 +13,7 @@ use rgit_core::{
     write::{AmAction, ApplyTarget, publish_interchange_file},
 };
 
-use crate::{Command, Result, identity, os_bytes, pretty, worktree_prefix, write_entry_path};
+use crate::{Command, Result, os_bytes, pretty, worktree_prefix, write_entry_path};
 
 const LIMIT: u64 = 128 * 1024 * 1024;
 
@@ -49,6 +49,8 @@ pub struct FormatPatch {
 
 #[derive(Args)]
 pub struct Am {
+    #[arg(short = 'n', long)]
+    no_verify: bool,
     #[arg(long = "continue", conflicts_with_all = ["skip", "abort", "files"])]
     resume: bool,
     #[arg(long, conflicts_with_all = ["abort", "files"])]
@@ -58,11 +60,16 @@ pub struct Am {
     files: Vec<PathBuf>,
 }
 
-pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+pub fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     match command {
         Command::Apply(args) => apply(directory, args, out)?,
         Command::FormatPatch(args) => format_patch(directory, args, out)?,
-        Command::Am(args) => am(directory, args)?,
+        Command::Am(args) => am(directory, args, overrides)?,
         _ => return Ok(None),
     }
     Ok(Some(0))
@@ -299,13 +306,14 @@ fn render(patch: MailPatch, number: usize, total: usize) -> Result<(String, Vec<
     Ok((name, bytes))
 }
 
-fn am(directory: &Path, args: &Am) -> Result<()> {
+fn am(directory: &Path, args: &Am, overrides: &[OsString]) -> Result<()> {
     let repo = Repository::discover_scripting(directory)?;
+    let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs()
         .try_into()?;
-    let committer = identity(&repo, "COMMITTER", now)?;
+    let committer = crate::identity_with_stack(&repo, "COMMITTER", now, &settings)?;
     let mut input = Vec::new();
     let action = if args.resume {
         AmAction::Continue
@@ -322,6 +330,21 @@ fn am(directory: &Path, args: &Am) -> Result<()> {
         }
         AmAction::Start(&input)
     };
-    repo.am(action, &committer)?;
+    use rgit_core::write::{Hook, HookRunner};
+    let hooks = if args.no_verify || args.abort {
+        None
+    } else {
+        Some(crate::external_git::Hooks::new(
+            &repo,
+            directory,
+            overrides,
+            &[Hook::ApplypatchMsg, Hook::PreApplypatch],
+        )?)
+    };
+    repo.am_with_hooks(
+        action,
+        &committer,
+        hooks.as_ref().map(|runner| runner as &dyn HookRunner),
+    )?;
     Ok(())
 }

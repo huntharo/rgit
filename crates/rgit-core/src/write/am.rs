@@ -11,6 +11,7 @@ use super::{
     ApplyTarget, CommitRequest, LockFile, RefAction, RefEdit, RefExpectation, RefLog, Signature,
     apply::{HeadUpdate, PatchPlan, field, put_field, recover},
     branch::{Head, LocalRepository, WorkflowError, read},
+    hooks::{self, Hook, HookCall, HookRunner},
     object::{install_object, unique_suffix},
     switch::{Checkout, IndexSnapshot, Tree, indexed},
 };
@@ -18,6 +19,7 @@ use super::{
 const DIR: &[u8] = b"rebase-apply";
 const MAIL: &[u8] = b"rgit-mail";
 const STATE: &[u8] = b"rgit-state";
+const MESSAGE: &[u8] = b"final-commit";
 const LIMIT: usize = 128 * 1024 * 1024;
 const GUARD: &[u8] = b"rgit-apply-operation";
 
@@ -51,10 +53,20 @@ struct Session<'a> {
     directory: Anchor,
     state: State,
     committer: &'a Signature,
+    hooks: Option<&'a dyn HookRunner>,
 }
 
 impl Repository {
     pub fn am(&self, action: AmAction<'_>, committer: &Signature) -> Result<(), Error> {
+        self.am_with_hooks(action, committer, None)
+    }
+
+    pub fn am_with_hooks(
+        &self,
+        action: AmAction<'_>,
+        committer: &Signature,
+        hooks: Option<&dyn HookRunner>,
+    ) -> Result<(), Error> {
         let local = self.patch_repository()?;
         if self.inner.transport_reftable()?.is_some() {
             return Err(Error::UnsupportedCapability("am on reftable repositories"));
@@ -112,6 +124,7 @@ impl Repository {
             directory,
             state,
             committer,
+            hooks,
         };
         session.current()?;
         guard.confirm_ownership()?;
@@ -163,25 +176,55 @@ impl Session<'_> {
 
     fn apply(&mut self, total: usize, mail: &Mail) -> Result<(), Error> {
         let tip = self.current()?;
-        let request = CommitRequest {
+        let mut request = CommitRequest {
             author: mail.author.clone(),
             committer: self.committer.clone(),
             message: mail.message.clone(),
             allow_empty: false,
         };
+        let before = self.local.tree(self.state.tip.map(ObjectId::oid))?;
+        let mut stage = clean_stage(self.local)?;
+        if let Some(runner) = self.hooks
+            && runner.enabled(Hook::ApplypatchMsg)
+            && matches!(self.state.phase, Phase::Ready | Phase::Stopped)
+        {
+            let message = MESSAGE;
+            if self.state.phase == Phase::Ready || self.directory.lstat(message)?.is_none() {
+                hooks::write_message(&self.directory, message, &request.message)?;
+                let relative = b".git/rebase-apply/final-commit";
+                let absolute = self.repo.git_dir().join("rebase-apply/final-commit");
+                let path = if self
+                    .repo
+                    .work_dir()
+                    .is_some_and(|root| self.repo.git_dir() == root.join(".git"))
+                {
+                    relative.as_slice()
+                } else {
+                    absolute.as_os_str().as_encoded_bytes()
+                };
+                hooks::gate(runner, Hook::ApplypatchMsg, HookCall::new(&[path]))?;
+            }
+        }
+        if self.state.phase == Phase::Stopped && self.directory.lstat(MESSAGE)?.is_some()
+            || self
+                .hooks
+                .is_some_and(|runner| runner.enabled(Hook::ApplypatchMsg))
+                && self.state.phase == Phase::Ready
+        {
+            request.message = hooks::read_message(&self.directory, MESSAGE)?;
+        }
         let log = self.log(
             &[
                 b"am: ".as_slice(),
-                mail.message
+                request
+                    .message
                     .split(|&b| b == b'\n')
                     .next()
                     .unwrap_or_default(),
             ]
             .concat(),
         );
-        let before = self.local.tree(self.state.tip.map(ObjectId::oid))?;
-        let stage = clean_stage(self.local)?;
-        let plan = match self.state.phase {
+        let mut plan = match self.state.phase {
             Phase::Prepared(id) if tip == Some(id) => {
                 if stage != self.local.tree(Some(id.oid()))? {
                     return Err(changed(b"index"));
@@ -216,6 +259,21 @@ impl Session<'_> {
             Phase::Stopped => None,
             Phase::Ready | Phase::Aborting | Phase::Skipping => return Err(changed(b"index")),
         };
+        if let Some(runner) = self.hooks
+            && runner.enabled(Hook::PreApplypatch)
+            && !matches!(self.state.phase, Phase::Prepared(_))
+        {
+            if let Some(patch) = plan.take() {
+                // Rejection leaves the patch staged, with the original HEAD
+                // and a resumable mailbox operation.
+                self.state.phase = Phase::Stopped;
+                self.save()?;
+                patch.publish(self.local, None)?;
+            }
+            hooks::gate(runner, Hook::PreApplypatch, HookCall::new(&[]))?;
+            self.current()?;
+            stage = clean_stage(self.local)?;
+        }
         let next = plan.as_ref().map_or(&stage, |plan| &plan.staged);
         if next == &before {
             return Err(Error::NothingToCommit);
@@ -343,7 +401,11 @@ impl Session<'_> {
         self.state.tip = tip;
         self.state.phase = Phase::Ready;
         self.state.position = self.state.position.checked_add(1).ok_or_else(invalid)?;
-        self.save()
+        self.save()?;
+        if self.directory.lstat(MESSAGE)?.is_some() {
+            self.directory.unlink(MESSAGE)?;
+        }
+        Ok(())
     }
 
     fn save(&self) -> Result<(), Error> {
@@ -359,6 +421,9 @@ impl Session<'_> {
         self.local.git.sync()?;
         self.directory.unlink(MAIL)?;
         self.directory.unlink(STATE)?;
+        if self.directory.lstat(MESSAGE)?.is_some() {
+            self.directory.unlink(MESSAGE)?;
+        }
         self.local.git.rmdir(retired.as_bytes())?;
         self.local.git.sync()
     }

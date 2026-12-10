@@ -9,6 +9,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CRATES = ("rgit-kernel", "rgit-core", "rgit-cli", "rgit-fs-win")
+GIT_EXTENSION_LAUNCHER = Path("crates/rgit-cli/src/external_git.rs")
 SSH_LAUNCHER = Path("crates/rgit-cli/src/external_ssh.rs")
 DEPENDENCIES = {"dependencies", "dev-dependencies", "build-dependencies"}
 TOKEN = re.compile(
@@ -144,11 +145,12 @@ def check_source(path, boundary, errors):
         words = [word for word, _ in tokens]
         test_spans = list(test_modules(words))
         ssh_launcher = path.relative_to(ROOT) == SSH_LAUNCHER
+        git_launcher = path.relative_to(ROOT) == GIT_EXTENSION_LAUNCHER
         for i, word in enumerate(words):
             if word == "unsafe" and not boundary:
                 message = "unsafe Rust outside the Windows boundary"
-            elif ssh_launcher and words[i:i + 2] == ["Command", "as"]:
-                message = "SSH launcher must not alias the audited process constructor"
+            elif (ssh_launcher or git_launcher) and words[i:i + 2] == ["Command", "as"]:
+                message = "launcher must not alias the audited process constructor"
             elif (
                 words[i:i + 3] == ["Command", "::", "new"]
                 or words[i:i + 3] == ["process", "::", "Command"]
@@ -161,6 +163,12 @@ def check_source(path, boundary, errors):
                     if words[i + 3:i + 11] == ["(", "ssh_program", "(", "&", "program", ")", "?", ")"]:
                         continue
                     message = "SSH launcher must use its audited executable check"
+                elif git_launcher:
+                    if words[i:i + 3] != ["Command", "::", "new"]:
+                        continue
+                    if words[i + 3:i + 10] == ["(", "checked_program", "(", "program", ")", "?", ")"]:
+                        continue
+                    message = "Git extension launcher must use its audited executable check"
                 else:
                     message = "process Command in runtime source"
             else:
@@ -201,7 +209,7 @@ def main():
     ]
     if not errors:
         lines.append("Zero gix dependencies, zero kernel dependencies, no unsafe outside the audited Windows boundary, "
-                     "and runtime process creation restricted to the SSH launcher.")
+                     "and runtime process creation restricted to the audited CLI launchers.")
     else:
         lines.extend(f"- {error}" for error in sorted(set(errors)))
     summary = "\n".join(lines) + "\n"

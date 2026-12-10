@@ -43,8 +43,22 @@ impl LocalRepository {
     }
 
     fn config_change(&self, key: &[u8], value: Option<&[u8]>, all: bool) -> Result<bool, Error> {
-        let (section, subsection, name) = split_key(key)?;
-        self.edit_config(|config| {
+        change_config_at(&self.common, CONFIG, key, value, all)
+    }
+}
+
+fn change_config_at(
+    root: &crate::fsx::Anchor,
+    file: &[u8],
+    key: &[u8],
+    value: Option<&[u8]>,
+    all: bool,
+) -> Result<bool, Error> {
+    let (section, subsection, name) = split_key(key)?;
+    edit_named(
+        root,
+        file,
+        |config| {
             let mut edits = Vec::new();
             let replacement = value
                 .map(|value| assignment(name, value))
@@ -65,10 +79,13 @@ impl LocalRepository {
                 bytes.push(b'\n');
                 edits.push(append(config, bytes));
             }
-            Ok(edits)
-        })
-    }
+            Ok((edits, ()))
+        },
+        |()| Ok(()),
+    )
+}
 
+impl LocalRepository {
     pub(super) fn edit_config(
         &self,
         plan: impl FnOnce(&Config) -> Result<Vec<Edit>, Error>,
@@ -90,7 +107,51 @@ pub(super) fn edit_at<T>(
     plan: impl FnOnce(&Config) -> Result<(Vec<Edit>, T), Error>,
     prerequisite: impl FnOnce(T) -> Result<(), Error>,
 ) -> Result<bool, Error> {
-    let snapshot = read(root, CONFIG, LIMIT)?;
+    edit_named(root, CONFIG, plan, prerequisite)
+}
+
+impl crate::Repository {
+    pub fn worktree_config_change(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        all: bool,
+    ) -> Result<bool, Error> {
+        if self.inner.format().worktree_config {
+            change_config_at(self.inner.git_anchor(), b"config.worktree", key, value, all)
+        } else if self.git_dir() == self.common_dir() {
+            change_config_at(self.inner.shared(), CONFIG, key, value, all)
+        } else {
+            Err(WorkflowError::Malformed("worktree config extension is disabled").into())
+        }
+    }
+}
+
+/// Edit the operator-selected system or global config with the same lock and
+/// compare-and-swap protocol used for repository config.
+pub fn config_file_change(
+    path: &std::path::Path,
+    key: &[u8],
+    value: Option<&[u8]>,
+    all: bool,
+) -> Result<bool, Error> {
+    let parent = path
+        .parent()
+        .ok_or(WorkflowError::Malformed("config parent"))?;
+    let name = path
+        .file_name()
+        .ok_or(WorkflowError::Malformed("config file name"))?;
+    let root = crate::fsx::Anchor::open(parent, crate::fsx::Root::ExplicitDiff)?;
+    change_config_at(&root, name.as_encoded_bytes(), key, value, all)
+}
+
+fn edit_named<T>(
+    root: &crate::fsx::Anchor,
+    file: &[u8],
+    plan: impl FnOnce(&Config) -> Result<(Vec<Edit>, T), Error>,
+    prerequisite: impl FnOnce(T) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let snapshot = read(root, file, LIMIT)?;
     let config = Config::parse(snapshot.clone().unwrap_or_default()).map_err(boxed)?;
     let (mut edits, effects) = plan(&config)?;
     if edits.is_empty() {
@@ -109,20 +170,20 @@ pub(super) fn edit_at<T>(
         return Err(WorkflowError::Limit("repository config").into());
     }
     let candidate = Config::parse(bytes).map_err(boxed)?;
-    let mut lock = LockFile::acquire_at(root, CONFIG)?;
-    if read(root, CONFIG, LIMIT)? != snapshot {
-        return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
+    let mut lock = LockFile::acquire_at(root, file)?;
+    if read(root, file, LIMIT)? != snapshot {
+        return Err(WorkflowError::Conflict(file.to_vec()).into());
     }
     lock.write_all(candidate.raw())?;
     lock.sync_content()?;
     failpoint("config.before-publish")?;
     lock.confirm_ownership()?;
-    if read(root, CONFIG, LIMIT)? != snapshot {
-        return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
+    if read(root, file, LIMIT)? != snapshot {
+        return Err(WorkflowError::Conflict(file.to_vec()).into());
     }
     prerequisite(effects)?;
-    if read(root, CONFIG, LIMIT)? != snapshot {
-        return Err(WorkflowError::Conflict(CONFIG.to_vec()).into());
+    if read(root, file, LIMIT)? != snapshot {
+        return Err(WorkflowError::Conflict(file.to_vec()).into());
     }
     lock.publish_synced()?;
     Ok(true)

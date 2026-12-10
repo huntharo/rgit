@@ -233,6 +233,20 @@ pub(crate) enum RemoteCommand {
 pub struct Config {
     #[arg(long)]
     local: bool,
+    #[arg(long, conflicts_with_all = ["local", "worktree", "system"])]
+    global: bool,
+    #[arg(long, conflicts_with_all = ["local", "worktree"])]
+    system: bool,
+    #[arg(long, conflicts_with = "local")]
+    worktree: bool,
+    #[arg(long, overrides_with = "no_includes")]
+    includes: bool,
+    #[arg(long, overrides_with = "includes")]
+    no_includes: bool,
+    #[arg(long)]
+    show_origin: bool,
+    #[arg(long)]
+    show_scope: bool,
     #[arg(long)]
     get: bool,
     #[arg(long)]
@@ -247,7 +261,12 @@ pub struct Config {
     value: Option<OsString>,
 }
 
-pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+pub fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<Option<u8>> {
     let relative = |paths: &[OsString]| -> Result<_> {
         let repo = Repository::discover_history(directory)?;
         let prefix = worktree_prefix(&repo, directory)?;
@@ -456,7 +475,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             remote(args, &LocalRepository::discover_tags(directory)?, out)?
         }
         Command::Daily(DailyCommand::Config(args)) => {
-            return config(args, &LocalRepository::discover_tags(directory)?, out).map(Some);
+            return config(args, directory, overrides, out).map(Some);
         }
         _ => return Ok(None),
     }
@@ -478,63 +497,134 @@ fn current_seconds() -> Result<i64> {
         .try_into()?)
 }
 
-fn config(args: &Config, local: &LocalRepository, out: &mut impl Write) -> Result<u8> {
-    if args.list {
-        if args.key.is_some() {
-            return Err("config --list accepts no key".into());
-        }
-        for entry in local.local_config()?.entries() {
-            out.write_all(&entry.section)?;
-            out.write_all(b".")?;
-            if let Some(subsection) = &entry.subsection {
-                out.write_all(subsection)?;
+fn config<W: Write>(
+    args: &Config,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut W,
+) -> Result<u8> {
+    use rgit_core::store::config_stack::{self, Scope, Setting};
+    let scope = if args.system {
+        Some(Scope::System)
+    } else if args.global {
+        Some(Scope::Global)
+    } else if args.local {
+        Some(Scope::Local)
+    } else if args.worktree {
+        Some(Scope::Worktree)
+    } else {
+        None
+    };
+    let repo = crate::external_git::discover(directory)?;
+    if args.list || args.get || args.get_all {
+        let includes = args.includes || (scope.is_none() && !args.no_includes);
+        let mut settings = match &repo {
+            Some(repo) => repo.config_stack(directory, scope, includes, overrides)?,
+            None => config_stack::load(directory, None, scope, includes, overrides)?,
+        };
+        let prefix = |out: &mut W, setting: &Setting| -> Result<()> {
+            if args.show_scope {
+                let reported = if scope == Some(Scope::Worktree) {
+                    Scope::Local
+                } else {
+                    setting.scope
+                };
+                write!(out, "{}\t", reported.name())?;
+            }
+            if args.show_origin {
+                if let Some(path) = &setting.origin {
+                    let root = repo
+                        .as_ref()
+                        .and_then(Repository::work_dir)
+                        .unwrap_or(directory);
+                    let path = if matches!(setting.scope, Scope::Local | Scope::Worktree) {
+                        path.strip_prefix(root).unwrap_or(path)
+                    } else {
+                        path
+                    };
+                    let mut label = b"file:".to_vec();
+                    label.extend_from_slice(os_bytes(path.as_os_str())?);
+                    crate::write_config_origin(out, &label)?;
+                } else {
+                    out.write_all(b"command line:")?;
+                }
+                out.write_all(b"\t")?;
+            }
+            Ok(())
+        };
+        if args.list {
+            if args.key.is_some() || args.value.is_some() {
+                return Err("config --list accepts no key".into());
+            }
+            for setting in &settings {
+                prefix(out, setting)?;
+                let entry = &setting.entry;
+                out.write_all(&entry.section)?;
                 out.write_all(b".")?;
+                if let Some(subsection) = &entry.subsection {
+                    out.write_all(subsection)?;
+                    out.write_all(b".")?;
+                }
+                out.write_all(&entry.name)?;
+                if let Some(value) = &entry.value {
+                    out.write_all(b"=")?;
+                    out.write_all(value)?;
+                }
+                out.write_all(b"\n")?;
             }
-            out.write_all(&entry.name)?;
-            if let Some(value) = &entry.value {
-                out.write_all(b"=")?;
-                out.write_all(value)?;
-            }
+            return Ok(0);
+        }
+        let key = bytes(args.key.as_ref().ok_or("config requires a key")?)?;
+        if args.value.is_some() {
+            return Err("config get accepts one key".into());
+        }
+        config_stack::validate_key(key)?;
+        settings.retain(|setting| config_stack::matches_key(&setting.entry, key).unwrap_or(false));
+        if settings.is_empty() {
+            return Ok(1);
+        }
+        let start = if args.get { settings.len() - 1 } else { 0 };
+        for setting in &settings[start..] {
+            prefix(out, setting)?;
+            out.write_all(setting.entry.value.as_deref().unwrap_or_default())?;
             out.write_all(b"\n")?;
         }
         return Ok(0);
     }
+
     let key = bytes(args.key.as_ref().ok_or("config requires a key")?)?;
-    if args.get || args.get_all {
-        if args.value.is_some() {
-            return Err("config get accepts one key".into());
-        }
-        let values = local.config_get(key)?;
-        if values.is_empty() {
-            return Ok(1);
-        }
-        let selected = if args.get {
-            &values[values.len() - 1..]
-        } else {
-            &values[..]
-        };
-        for value in selected {
-            out.write_all(value)?;
-            out.write_all(b"\n")?;
-        }
-    } else if args.unset || args.unset_all {
+    let value = if args.unset || args.unset_all {
         if args.value.is_some() {
             return Err("config unset accepts one key".into());
         }
-        if !local.config_unset(key, args.unset_all)? {
-            return Ok(5);
-        }
+        None
     } else {
-        local.config_set(
+        Some(bytes(
+            args.value
+                .as_ref()
+                .ok_or("setting config requires a value")?,
+        )?)
+    };
+    let changed = match scope {
+        Some(scope @ (Scope::Global | Scope::System)) => rgit_core::write::config_file_change(
+            &config_stack::write_path(directory, scope)?,
             key,
-            bytes(
-                args.value
-                    .as_ref()
-                    .ok_or("setting config requires a value")?,
-            )?,
-        )?;
-    }
-    Ok(0)
+            value,
+            args.unset_all,
+        )?,
+        Some(Scope::Worktree) => repo
+            .ok_or("worktree config requires a repository")?
+            .worktree_config_change(key, value, args.unset_all)?,
+        _ => {
+            let local = LocalRepository::discover_tags(directory)?;
+            if let Some(value) = value {
+                local.config_set(key, value)?
+            } else {
+                local.config_unset(key, args.unset_all)?
+            }
+        }
+    };
+    Ok(if !changed && value.is_none() { 5 } else { 0 })
 }
 
 fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Result<()> {

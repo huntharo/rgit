@@ -7,8 +7,8 @@ initial [local write slice](#local-writes-experimental) and
 [repository maintenance](#repository-maintenance-experimental). See
 [decision 0003](decisions/0003-local-write-lifecycle.md). The experimental
 connected commands follow
-[decision 0006](decisions/0006-transport-execution-trust.md). The CLI SSH
-launcher follows [decision 0007](decisions/0007-hardened-external-execution.md).
+[decision 0006](decisions/0006-transport-execution-trust.md). The CLI launchers
+follow [decision 0007](decisions/0007-hardened-external-execution.md).
 
 ## Supported commands
 
@@ -46,7 +46,7 @@ launcher follows [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a -m <message>] <name> [<target>]` | List, delete, and write unsigned lightweight or annotated tags on files and reftable refs. |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
-| `rgit config [--local] (--get\|--get-all\|--list\|--unset\|--unset-all\|<key> <value>)` | Read and edit repository-local settings. |
+| `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files-backend stash entries. |
 | `rgit ls-remote [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
 | `rgit clone [--depth <n>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
@@ -371,7 +371,7 @@ Differences from C Git:
   `git checkout -m` can no longer restore a resolved conflict); `index.skipHash` is ignored and a checksum is always
   written. No `safecrlf` warnings are printed.
 - `commit -m` applies C Git's default `whitespace` message cleanup and trims
-  identities like C Git (leading/trailing whitespace and `,:;<>"'\`; inner
+  identities like C Git (leading/trailing whitespace and `,:;<>"'`; inner
   `<`, `>` and newlines removed), so identical inputs produce identical commit
   IDs; tests compare them byte for byte. It never runs hooks or editors.
   During rgit history integration, regular `commit` can finalize a stopped
@@ -1070,6 +1070,39 @@ stale lock or private prune directory. Signed object publication uses the
 existing commit and tag locks and failpoints. An interrupted write may leave
 an unreachable signed object.
 
+## Configuration and client extensions
+
+`rgit config` accepts `--system`, `--global`, `--local`, and `--worktree`
+as file selectors. Reads of the hierarchy expand includes by default.
+An explicit file selector defaults to no expansion. `--includes` and
+`--no-includes` override that default, and `--show-origin` and
+`--show-scope` add provenance to reads. Relative includes start from the
+including file and `~/` expands to the operator's home. Supported include
+conditions are `gitdir:`, `gitdir/i:`, `onbranch:`, and
+`hasconfig:remote.*.url:`.
+
+Unknown commands can use ordinary and shell aliases, or external
+`rgit-*` and `git-*` programs. The CLI supports commit message hooks,
+post-commit, pre-push, post-checkout, post-merge, post-rewrite,
+applypatch-msg, and pre-applypatch. Commit, merge, and push bypass their
+verifiable hooks with `--no-verify` or `-n`. These flags also bypass mail
+hooks for `am`. An automatic merge commit runs pre-merge-commit and the
+message hooks against the staged merge. A rejected hook leaves a stopped
+merge with the original HEAD. A successful fast-forward or automatic merge
+runs post-merge. Finishing a stopped merge runs the commit hooks and
+post-commit. Rebase sends the old and new commit IDs to post-rewrite
+once it has published its branch and cleared the journal. Hooks
+that replace the temporary index during `commit -a` are refused.
+Windows native programs use executable files with the `.exe` extension.
+
+Smart HTTP/HTTPS can use the username and password returned by Git
+credential helpers after an authentication challenge. Helper operations
+include get, store, and erase. The hierarchy supports an empty helper
+reset, matching credential URLs, and useHttpPath. This transport accepts
+Basic helper credentials. Other helper authentication schemes and URL
+userinfo are outside the contract. See [ADR-0007](decisions/0007-hardened-external-execution.md)
+for the ownership and execution policy.
+
 ## Repository and platform boundaries
 
 The test matrix covers SHA-1 and SHA-256, loose and packed objects/refs, nested
@@ -1077,12 +1110,13 @@ discovery, bare repositories and linked worktrees. Standalone reftable repositor
 and connected commands that select the reftable backend. See the backend
 limits below. Unknown mandatory extensions also fail.
 
-Native discovery loads repository-local configuration and enabled worktree
-configuration. System/global config, includes and repository-selection
-environment overrides are outside discovery. The runtime dependency graph is
-free of Gitoxide. Connected commands use explicit credentials and the CLI
-has no hook, pager, editor or remote-helper entry points. CI checks the
-lockfile, manifests and runtime source policy.
+Native discovery uses anchored local metadata to decide repository format,
+worktree layout, and ref backend. Config queries, extension dispatch, and
+the CLI transport layer use the config hierarchy. Repository selection
+environment overrides are outside native discovery. The runtime dependency
+graph is free of Gitoxide. Pager, editor, and remote transport helper
+launchers are outside this contract. CI checks the lockfile, manifests and
+runtime source policy.
 
 Native revision lookup supports refs, full and unique abbreviated object IDs,
 common parent and peeling suffixes, and paths within a tree. Unix arguments

@@ -11,77 +11,13 @@ use std::{
     time::Duration,
 };
 
-use rgit_core::{
-    store::config::Config,
-    transport::{
-        Cancellation, Error, SshConfig, SshRunner, SshService, SshSession, SshSettings, SshTarget,
-        SshVariant,
-    },
+use rgit_core::transport::{
+    Cancellation, SshRunner, SshService, SshSession, SshSettings, SshTarget, SshVariant,
 };
 
-pub(super) struct ExternalSsh {
-    pub(super) overrides: Vec<OsString>,
-}
+pub(super) struct ExternalSsh;
 
 impl SshRunner for ExternalSsh {
-    fn configuration(&self) -> Result<SshConfig, Error> {
-        let mut config = SshConfig::default();
-        let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
-        let files = if let Some(path) = env::var_os("GIT_CONFIG_GLOBAL") {
-            vec![PathBuf::from(path)]
-        } else {
-            let xdg = env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .or_else(|| home.as_ref().map(|home| home.join(".config")));
-            xdg.map(|dir| dir.join("git/config"))
-                .into_iter()
-                .chain(home.as_ref().map(|home| home.join(".gitconfig")))
-                .collect()
-        };
-        for file in files {
-            read_global(&mut config, &file, home.as_deref())?;
-        }
-
-        if let Some(count) = env::var_os("GIT_CONFIG_COUNT") {
-            let count = count
-                .to_str()
-                .and_then(|value| value.parse::<usize>().ok())
-                .filter(|&count| count <= 1024)
-                .ok_or_else(|| invalid("invalid GIT_CONFIG_COUNT"))?;
-            for index in 0..count {
-                let key = env::var_os(format!("GIT_CONFIG_KEY_{index}"))
-                    .ok_or_else(|| invalid("missing GIT_CONFIG_KEY entry"))?;
-                let value = env::var_os(format!("GIT_CONFIG_VALUE_{index}"))
-                    .ok_or_else(|| invalid("missing GIT_CONFIG_VALUE entry"))?;
-                set_config(
-                    &mut config.overrides,
-                    &mut config.safe_directories,
-                    key.as_encoded_bytes(),
-                    bytes(&value)?,
-                    home.as_deref(),
-                )?;
-            }
-        }
-        for pair in &self.overrides {
-            let pair = bytes(pair)?;
-            let (key, value) = pair
-                .iter()
-                .position(|&byte| byte == b'=')
-                .map_or((pair, b"true".as_slice()), |i| (&pair[..i], &pair[i + 1..]));
-            set_config(
-                &mut config.overrides,
-                &mut config.safe_directories,
-                key,
-                value,
-                home.as_deref(),
-            )?;
-        }
-        Ok(config)
-    }
-
     fn open(
         &self,
         target: &SshTarget,
@@ -151,83 +87,6 @@ impl SshRunner for ExternalSsh {
         let session = ProcessSession::start(command, cancellation.clone())?;
         Ok(Box::new(session))
     }
-}
-
-fn read_global(config: &mut SshConfig, path: &Path, home: Option<&Path>) -> Result<(), Error> {
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    #[cfg(unix)]
-    if path == Path::new("/dev/null") {
-        return Ok(());
-    }
-    let meta = match path.metadata() {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if !meta.is_file() {
-        return Err(invalid("global Git config must be a regular file").into());
-    }
-    let file = std::fs::File::open(path)?;
-    let mut raw = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut raw)?;
-    if raw.len() as u64 > LIMIT {
-        return Err(invalid("global Git config exceeds size limit").into());
-    }
-    for entry in Config::parse(raw)?
-        .entries()
-        .iter()
-        .filter(|entry| entry.subsection.is_none())
-    {
-        match (entry.section.as_ref(), entry.name.as_slice()) {
-            (b"core", b"sshcommand") => {
-                config.global.command = Some(entry.value.clone().unwrap_or_default())
-            }
-            (b"ssh", b"variant") => {
-                config.global.variant = Some(entry.value.clone().unwrap_or_default())
-            }
-            (b"safe", b"directory") => add_safe_directory(
-                &mut config.safe_directories,
-                entry.value.as_deref().unwrap_or_default(),
-                home,
-            )?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn set_config(
-    settings: &mut SshSettings,
-    safe: &mut Vec<PathBuf>,
-    key: &[u8],
-    value: &[u8],
-    home: Option<&Path>,
-) -> io::Result<()> {
-    if key.eq_ignore_ascii_case(b"core.sshcommand") {
-        settings.command = Some(value.to_vec());
-    } else if key.eq_ignore_ascii_case(b"ssh.variant") {
-        settings.variant = Some(value.to_vec());
-    } else if key.eq_ignore_ascii_case(b"safe.directory") {
-        add_safe_directory(safe, value, home)?;
-    }
-    Ok(())
-}
-
-fn add_safe_directory(
-    safe: &mut Vec<PathBuf>,
-    value: &[u8],
-    home: Option<&Path>,
-) -> io::Result<()> {
-    if value.is_empty() {
-        safe.clear();
-    } else if let Some(tail) = value.strip_prefix(b"~/") {
-        if let Some(home) = home {
-            safe.push(home.join(native(tail.to_vec())?));
-        }
-    } else {
-        safe.push(native(value.to_vec())?.into());
-    }
-    Ok(())
 }
 
 fn executable(settings: &SshSettings) -> io::Result<(OsString, Vec<OsString>)> {
