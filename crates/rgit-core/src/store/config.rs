@@ -85,8 +85,9 @@ impl Config {
             }
             let name = line[..key_end].to_ascii_lowercase();
             let tail = trim_start(&line[key_end..]);
+            // A comment can follow a value, but not a bare key.
             let value = match tail {
-                [] | [b'#' | b';', ..] => None,
+                [] => None,
                 [b'=', value @ ..] => Some(parse_value(value).ok_or_else(syntax)?),
                 _ => return Err(syntax()),
             };
@@ -141,16 +142,28 @@ fn trailing_trivia(line: &[u8]) -> usize {
             b'\\' => escaped = true,
             b'"' => quoted = !quoted,
             b'#' | b';' if !quoted => {
-                return line.len() - line[..position].trim_ascii_end().len();
+                return line.len() - trim_end(&line[..position]).len();
             }
             _ => {}
         }
     }
-    line.len() - line.trim_ascii_end().len()
+    line.len() - trim_end(line).len()
+}
+
+/// Config syntax whitespace. Unlike Rust's ASCII whitespace, Git keeps form
+/// feed as an ordinary byte in names, values and between tokens.
+fn space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 fn trim_start(bytes: &[u8]) -> &[u8] {
-    bytes.trim_ascii_start()
+    let start = bytes.iter().position(|&byte| !space(byte));
+    &bytes[start.unwrap_or(bytes.len())..]
+}
+
+fn trim_end(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().rposition(|&byte| !space(byte));
+    &bytes[..end.map_or(0, |end| end + 1)]
 }
 
 /// A continuation is an unescaped backslash immediately before a newline,
@@ -246,7 +259,7 @@ fn parse_value(input: &[u8]) -> Option<Vec<u8>> {
                     _ => return None,
                 });
             }
-            b if b.is_ascii_whitespace() && !quoted => {
+            b if space(b) && !quoted => {
                 value.push(b);
                 continue;
             }

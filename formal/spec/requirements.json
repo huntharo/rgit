@@ -2177,13 +2177,13 @@
       "notes": "Anneal checks every byte and caller memory preservation. Mutation: Preserve tab and collapse vertical tab."
     },
     "REQ-OBJ-496": {
-      "statement": "Config parsing accepts or rejects every byte at a section-header, first-key and later-key position exactly as C Git does.",
+      "statement": "Config parsing accepts or rejects every byte at a section-header, first-key and later-key position exactly as C Git does, including form feed and comments after a bare key.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/tests/store_conformance.rs::config_name_bytes_match_c_git_for_every_byte"
     },
     "REQ-OBJ-497": {
-      "statement": "A reflog message containing every non-NUL byte beside whitespace runs is stored with the same bytes as C Git.",
+      "statement": "A reflog message containing every non-NUL byte beside whitespace runs, line feeds and carriage returns is recorded in the same one-line form as C Git in both reference backends.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/write_cli.rs::reflog_message_bytes_match_c_git_for_every_byte"

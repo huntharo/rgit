@@ -123,48 +123,70 @@ fn trailing_slash_requires_a_directory() -> Result {
 }
 
 /// Native oracle for `rgit_kernel::object::reflog_message_byte`: a reflog
-/// message containing every non-NUL byte beside whitespace runs is stored
-/// with the same bytes as C Git's normalization.
+/// message containing every non-NUL byte beside whitespace runs, including
+/// line feeds and carriage returns, is recorded in C Git's one-line form by
+/// both reference backends.
 #[cfg(unix)]
 #[test]
 fn reflog_message_bytes_match_c_git_for_every_byte() -> Result {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let root = tempdir()?;
     let mut message = b" \t\r\nlead".to_vec();
     for byte in 1..=u8::MAX {
         message.extend_from_slice(&[byte, b'.', b' ', b'\t', byte, b'\r', b'\n', b'|']);
     }
     message.extend_from_slice(b"tail \t\r\n");
-    let mut logs = Vec::new();
-    for name in ["expected", "actual"] {
-        let repo = twin(root.path(), name)?;
-        git(&repo, &["commit", "-q", "-m", "base"])?;
-        let mut command = if name == "expected" {
-            let mut command = git_command(&repo);
-            command.envs(IDENTITY);
-            command
-        } else {
-            rgit_command(&repo)
-        };
-        let status = command
-            .args(["update-ref", "-m"])
-            .arg(OsStr::from_bytes(&message))
-            .args(["refs/heads/probe", "HEAD"])
-            .status()?;
-        assert!(status.success(), "{name} update-ref failed");
-        let log = fs::read(repo.join(".git/logs/refs/heads/probe"))?;
-        let tab = log
-            .iter()
-            .position(|&byte| byte == b'\t')
-            .ok_or("reflog line without a message")?;
-        logs.push(log[tab..].to_vec());
+    for format in ["files", "reftable"] {
+        let root = tempdir()?;
+        let mut messages = Vec::new();
+        let mut files = Vec::new();
+        for name in ["expected", "actual"] {
+            git(
+                root.path(),
+                &["init", "-q", "-b", "main", "--ref-format", format, name],
+            )?;
+            let repo = root.path().join(name);
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", "base"])?;
+            let mut command = if name == "expected" {
+                let mut command = git_command(&repo);
+                command.envs(IDENTITY);
+                command
+            } else {
+                rgit_command(&repo)
+            };
+            let output = command
+                .args(["update-ref", "-m"])
+                .arg(OsStr::from_bytes(&message))
+                .args(["refs/heads/probe", "HEAD"])
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{format} {name} update-ref: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            messages.push(
+                git(
+                    &repo,
+                    &["reflog", "show", "-1", "--format=%gs", "refs/heads/probe"],
+                )?
+                .stdout,
+            );
+            if format == "files" {
+                let log = fs::read(repo.join(".git/logs/refs/heads/probe"))?;
+                let tab = log
+                    .iter()
+                    .position(|&byte| byte == b'\t')
+                    .ok_or("reflog line without a message")?;
+                files.push(log[tab..].to_vec());
+            }
+        }
+        assert_eq!(messages[1], messages[0], "{format}");
+        assert_eq!(files.first(), files.last(), "{format}");
+        git(
+            &root.path().join("actual"),
+            &["fsck", "--no-progress", "--strict"],
+        )?;
     }
-    assert_eq!(
-        String::from_utf8_lossy(&logs[1]),
-        String::from_utf8_lossy(&logs[0])
-    );
-    assert_eq!(logs[1], logs[0]);
     Ok(())
 }

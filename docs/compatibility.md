@@ -224,6 +224,11 @@ escapes) are refused with exit 128 in basic and extended patterns, including
 `--break`, C Git 2.56 can omit or reorder binary-match notices; rgit reports
 each matching binary file once in path order.
 
+`-m` reasons, including those containing line feeds or carriage returns,
+are recorded in C Git's one-line form in both reference backends. The
+message ends at NUL, and each run of space, tab, line feed or carriage
+return becomes one space, with leading and trailing runs dropped.
+
 Files-ref batches prepare all checks and acquire publication locks before
 committing. Each files-ref rename remains separately visible to readers and
 a crash between renames may expose a prefix of the batch. A reftable batch
@@ -1341,6 +1346,12 @@ An explicit file selector defaults to no expansion. `--includes` and
 including file and `~/` expands to the operator's home. Supported include
 conditions are `gitdir:`, `gitdir/i:`, `onbranch:`, and
 `hasconfig:remote.*.url:`.
+
+Config syntax treats only space, tab, carriage return and line feed as
+whitespace. Form feed is an ordinary byte, so it is kept in values and makes
+a name or header invalid. A comment may follow a value but not a bare key:
+`flag #note` and `flag;note` are syntax errors, as in C Git. Section, key and
+first-key bytes follow the Anneal-verified `rgit_kernel::config` predicates.
 
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,
