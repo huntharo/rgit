@@ -197,8 +197,8 @@ mod rename;
 pub use rename::Rename;
 mod status;
 pub use status::{
-    BranchStatus, StatusEntry, StatusOptions, StatusReport, StatusVersion, TrackedStatus,
-    UntrackedMode,
+    BranchStatus, StatusEntry, StatusOptions, StatusReport, StatusVersion, SubmoduleFlags,
+    TrackedStatus, UntrackedMode,
 };
 mod fsx;
 pub mod reftable;

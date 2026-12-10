@@ -49,6 +49,10 @@ HTTPS agent.
    `https://`, `ssh://`, a native path, or a local `file://` URL. Local
    endpoints open the exact repository and retain its anchors. Repository
    pointer files and worktrees with a separate common directory are refused.
+   A transport that a submodule operation starts is not a user request. It
+   then applies Git's `protocol.allow` and `protocol.<scheme>.allow`
+   policy from protected configuration, or `GIT_ALLOW_PROTOCOL`; `user`
+   denies, and `file` is denied unless explicitly allowed.
 3. A Smart HTTP discovery redirect can move the discovery path within the
    same scheme and authority. The client validates each Location and caps
    the chain at four. It refuses protocol-relative, cross-origin and

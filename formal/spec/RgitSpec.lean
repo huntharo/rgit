@@ -22,3 +22,4 @@ import RgitSpec.Filter
 import RgitSpec.Interactive
 import RgitSpec.RepositoryLifecycle
 import RgitSpec.Bundle
+import RgitSpec.Submodule

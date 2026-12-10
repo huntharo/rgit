@@ -52,6 +52,10 @@ pub struct DiffRequest<'a> {
     pub filter: &'a DiffFilter,
     pub raw: bool,
     pub check: bool,
+    /// Presentation of changed gitlinks in patches.
+    pub submodule: crate::submodule::SubmoduleFormat,
+    /// Override `submodule.<name>.ignore` and `diff.ignoreSubmodules`.
+    pub ignore_submodules: Option<crate::submodule::IgnoreSubmodules>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -125,6 +129,8 @@ impl Repository {
                 filter: &DiffFilter::default(),
                 raw: false,
                 check: false,
+                submodule: crate::submodule::SubmoduleFormat::Short,
+                ignore_submodules: None,
             },
         )?;
         Ok((report.entries, report.diff))
@@ -136,7 +142,18 @@ impl Repository {
         paths: &[Vec<u8>],
         request: &DiffRequest<'_>,
     ) -> Result<DiffReport, Error> {
-        self.diff_report_inner(source, paths, request, false)
+        self.diff_report_inner(source, paths, request, false, b"")
+    }
+
+    /// Diff a nested repository with every displayed path below `prefix`.
+    pub(crate) fn diff_report_prefixed(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        request: &DiffRequest<'_>,
+        prefix: &[u8],
+    ) -> Result<DiffReport, Error> {
+        self.diff_report_inner(source, paths, request, false, prefix)
     }
 
     pub(crate) fn interactive_patch_report(
@@ -155,8 +172,11 @@ impl Repository {
                 filter: &DiffFilter::default(),
                 raw: true,
                 check: false,
+                submodule: crate::submodule::SubmoduleFormat::Short,
+                ignore_submodules: None,
             },
             true,
+            b"",
         )
     }
 
@@ -166,7 +186,12 @@ impl Repository {
         paths: &[Vec<u8>],
         request: &DiffRequest<'_>,
         interactive: bool,
+        prefix: &[u8],
     ) -> Result<DiffReport, Error> {
+        use crate::submodule::{
+            GITLINK, GitlinkChange, IgnoreSubmodules, SubmoduleFormat,
+            worktree::{GitlinkObservation, gitlink_text},
+        };
         use DiffSource::{HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees};
         let mut options = *request;
         if options.content.algorithm.is_none() {
@@ -191,7 +216,11 @@ impl Repository {
         };
         let common = self.common_anchor()?;
         let git = self.git_dir_anchor()?;
-        let tree = |rev| {
+        let tree = |rev: &crate::BStr| {
+            let bytes: &[u8] = rev.as_ref();
+            if bytes == crate::submodule::empty_tree(self.object_hash()).as_bytes() {
+                return Ok(Vec::new());
+            }
             let id = self.resolve(rev)?;
             self.tree_entries_at(&common, id)
         };
@@ -201,6 +230,9 @@ impl Repository {
         let mut versions = BTreeMap::new();
         let mut legacy = None;
         let mut conversion_warnings = Vec::new();
+        // Gitlink worktree state: (modified, untracked) by path.
+        let mut dirty = BTreeMap::new();
+        let mut probe = None;
         if let Trees(left, right) = source {
             old = tree(left)?;
             new = tree(right)?;
@@ -221,12 +253,6 @@ impl Repository {
                 Trees(_, _) => unreachable!("handled before reading the index"),
             };
             if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
-                if index
-                    .iter()
-                    .any(|entry| entry.mode == 0o160000 && selected(&entry.path))
-                {
-                    return Err(Error::UnsupportedCapability("submodule worktree status"));
-                }
                 let anchor = self.worktree_anchor()?;
                 let mut worktree =
                     WorktreeRead::new(self, &anchor, &common, &index, std::iter::empty())?;
@@ -239,9 +265,49 @@ impl Repository {
                 let mut working = Vec::new();
                 let mut unstaged = Vec::new();
                 for entry in index.iter().filter(|entry| selected(&entry.path)) {
+                    let observed =
+                        if entry.stage == 0 && entry.mode == GITLINK && !entry.intent_to_add {
+                            let ignore = gitlink_ignore(
+                                self,
+                                &mut probe,
+                                &entry.path,
+                                request.ignore_submodules,
+                            )?;
+                            if ignore == IgnoreSubmodules::All {
+                                working.push(entry.clone());
+                                continue;
+                            }
+                            let probe = probe
+                                .as_mut()
+                                .ok_or(Error::UnsupportedCapability("worktree required"))?;
+                            Some(probe.observe(&entry.path, ignore)?)
+                        } else {
+                            None
+                        };
+                    let change = match observed {
+                        None | Some(GitlinkObservation::Replaced) => worktree.change(entry)?,
+                        Some(GitlinkObservation::Missing) => Some((b'D', None)),
+                        Some(GitlinkObservation::Unpopulated) => None,
+                        Some(GitlinkObservation::Populated(state)) => {
+                            let unclean = state.modified || state.untracked;
+                            if state.head == entry.id && !unclean {
+                                None
+                            } else {
+                                dirty.insert(entry.path.clone(), (state.modified, state.untracked));
+                                Some((
+                                    b'M',
+                                    Some(Version {
+                                        mode: GITLINK,
+                                        id: state.head,
+                                        data: gitlink_text(state.head, unclean),
+                                    }),
+                                ))
+                            }
+                        }
+                    };
                     if entry.stage != 0 {
                         working.push(entry.clone());
-                    } else if let Some((code, version)) = worktree.change(entry)? {
+                    } else if let Some((code, version)) = change {
                         if let Some(version) = version {
                             let mut current = entry.clone();
                             current.mode = version.mode;
@@ -281,7 +347,21 @@ impl Repository {
             return Err(Error::UnsupportedCapability("combined conflict patches"));
         }
         let mut changes: Vec<_> = legacy
-            .unwrap_or_else(|| crate::status::staged_changes(&old, &new))
+            .unwrap_or_else(|| {
+                let mut changes = crate::status::staged_changes(&old, &new);
+                // A dirty checkout keeps its commit, so tree comparison alone
+                // misses it.
+                for path in dirty.keys() {
+                    if !changes.iter().any(|(changed, _)| changed == path)
+                        && old
+                            .iter()
+                            .any(|entry| entry.path == *path && entry.mode == GITLINK)
+                    {
+                        changes.push((path.clone(), b'M'));
+                    }
+                }
+                changes
+            })
             .into_iter()
             .filter(|(path, _)| selected(path))
             .chain(conflicts.into_iter().map(|path| (path, b'U')))
@@ -293,6 +373,25 @@ impl Repository {
             })
             .collect();
         changes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        {
+            let gitlinks: BTreeSet<&[u8]> = old
+                .iter()
+                .chain(&new)
+                .filter(|entry| entry.mode == GITLINK)
+                .map(|entry| entry.path.as_slice())
+                .collect();
+            if !gitlinks.is_empty() {
+                let mut hidden = BTreeSet::new();
+                for path in gitlinks {
+                    if gitlink_ignore(self, &mut probe, path, request.ignore_submodules)?
+                        == IgnoreSubmodules::All
+                    {
+                        hidden.insert(path.to_vec());
+                    }
+                }
+                changes.retain(|change| !hidden.contains(&change.path));
+            }
+        }
         let mut report = DiffReport {
             conversion_warnings,
             ..DiffReport::default()
@@ -336,6 +435,47 @@ impl Repository {
                 .filter(|entry| !entry.intent_to_add || change.code == b'D');
             let new_entry = after.get(path);
             let mut stat = None;
+            let gitlink_only = old_entry.is_none_or(|entry| entry.mode == GITLINK)
+                && new_entry.is_none_or(|entry| entry.mode == GITLINK)
+                && (old_entry.is_some() || new_entry.is_some());
+            if change.code != b'U'
+                && style == HistoryDiff::Patch
+                && request.submodule != SubmoduleFormat::Short
+                && gitlink_only
+                && change.rename.is_none()
+            {
+                let (modified, untracked) = dirty.get(path).copied().unwrap_or_default();
+                let current = versions.remove(path);
+                self.gitlink_summary(
+                    &GitlinkChange {
+                        path,
+                        old: old_entry.map(|entry| entry.id),
+                        new: current
+                            .as_ref()
+                            .map(|version| version.id)
+                            .or_else(|| new_entry.map(|entry| entry.id)),
+                        modified,
+                        untracked,
+                        worktree,
+                    },
+                    request,
+                    prefix,
+                    &mut report.diff.patch,
+                )?;
+                report.different = true;
+                if request.raw {
+                    report.raw.push(raw_row(
+                        &change,
+                        old_entry,
+                        new_entry,
+                        worktree,
+                        interactive,
+                        None,
+                    ));
+                }
+                report.entries.push(change);
+                continue;
+            }
             if change.code != b'U' && (payload || inspect_lines) {
                 let old = old_entry
                     .map(|entry| diff_blob(&mut objects, entry))
@@ -359,9 +499,15 @@ impl Repository {
                     || change.path.clone(),
                     |rename| rename_stat_path(&rename.from, path),
                 );
+                let display = [prefix, display.as_slice()].concat();
+                let (from_shown, to_shown) = ([prefix, from].concat(), [prefix, path].concat());
+                let same_gitlink = old
+                    .as_ref()
+                    .zip(new.as_ref())
+                    .is_some_and(|(a, b)| a.mode == GITLINK && b.mode == GITLINK && a.id == b.id);
                 let pair = DiffPair {
-                    from,
-                    to: path,
+                    from: &from_shown,
+                    to: &to_shown,
                     old: old.as_ref(),
                     new: new.as_ref(),
                     rename: change.rename.as_ref(),
@@ -371,35 +517,85 @@ impl Repository {
                 // Path and raw rows describe the original pair. Content options
                 // affect patches, statistics, checks and the difference bit.
                 stat = report_pair(&mut report, &pair, display, change.code, request)?;
+                // Only the recorded commit counts towards statistics; a
+                // dirty marker alone changes no lines.
+                if same_gitlink && let Some(row) = &mut stat {
+                    row.insertions = 0;
+                    row.deletions = 0;
+                    if let Some(last) = report.diff.stats.last_mut() {
+                        last.insertions = 0;
+                        last.deletions = 0;
+                    }
+                }
             } else {
                 report.different = true;
             }
             if request.raw || style == HistoryDiff::Stat {
-                let endpoint = |entry: &&IndexEntry, unset| DiffEndpoint {
-                    mode: entry.mode,
-                    id: if unset {
-                        ObjectId::null(entry.id.kind())
-                    } else {
-                        entry.id
-                    },
-                };
-                report.raw.push(RawDiff {
-                    path: change.path.clone(),
-                    from: change.rename.as_ref().map(|rename| rename.from.clone()),
-                    old: old_entry.map(|entry| endpoint(entry, false)),
-                    new: new_entry.map(|entry| endpoint(entry, worktree && !interactive)),
-                    status: change.code,
-                    similarity: change
-                        .rename
-                        .as_ref()
-                        .map(|rename| rename.score)
-                        .or(change.dissimilarity),
+                report.raw.push(raw_row(
+                    &change,
+                    old_entry,
+                    new_entry,
+                    worktree,
+                    interactive,
                     stat,
-                });
+                ));
             }
             report.entries.push(change);
         }
         Ok(report)
+    }
+}
+
+fn gitlink_ignore<'r>(
+    repo: &'r Repository,
+    probe: &mut Option<crate::submodule::worktree::GitlinkProbe<'r>>,
+    path: &[u8],
+    explicit: Option<crate::submodule::IgnoreSubmodules>,
+) -> Result<crate::submodule::IgnoreSubmodules, Error> {
+    use crate::submodule::IgnoreSubmodules;
+    if repo.inner.worktree_anchor().is_none() {
+        return Ok(explicit.unwrap_or(IgnoreSubmodules::Untracked));
+    }
+    let probe = match probe {
+        Some(probe) => probe,
+        None => probe.insert(crate::submodule::worktree::GitlinkProbe::new(repo, 0)?),
+    };
+    probe.ignore_for(path, explicit, IgnoreSubmodules::Untracked)
+}
+
+fn raw_row(
+    change: &DiffChange,
+    old_entry: Option<&&IndexEntry>,
+    new_entry: Option<&&IndexEntry>,
+    worktree: bool,
+    interactive: bool,
+    stat: Option<crate::log_show::FileStat>,
+) -> RawDiff {
+    let endpoint = |entry: &&IndexEntry, unset| DiffEndpoint {
+        mode: entry.mode,
+        id: if unset {
+            ObjectId::null(entry.id.kind())
+        } else {
+            entry.id
+        },
+    };
+    RawDiff {
+        path: change.path.clone(),
+        from: change.rename.as_ref().map(|rename| rename.from.clone()),
+        old: old_entry.map(|entry| endpoint(entry, false)),
+        // A dirty checkout at the recorded commit keeps that commit's ID.
+        new: new_entry.map(|entry| {
+            let same_gitlink = entry.mode == crate::submodule::GITLINK
+                && old_entry.is_some_and(|old| old.mode == entry.mode && old.id == entry.id);
+            endpoint(entry, worktree && !interactive && !same_gitlink)
+        }),
+        status: change.code,
+        similarity: change
+            .rename
+            .as_ref()
+            .map(|rename| rename.score)
+            .or(change.dissimilarity),
+        stat,
     }
 }
 
@@ -614,6 +810,8 @@ pub(crate) fn detect_renames(
             .iter()
             .filter(|change| change.code == code)
             .filter_map(|change| entries.get(change.path.as_slice()).copied())
+            // Gitlinks name commits in another repository; they never pair.
+            .filter(|entry| entry.mode != crate::submodule::GITLINK)
             .collect::<Vec<_>>()
     }
     rename::detect(
@@ -682,6 +880,13 @@ pub(crate) fn diff_blob(
     objects: &mut InspectionObjects,
     entry: &IndexEntry,
 ) -> Result<Version, Error> {
+    if entry.mode == crate::submodule::GITLINK {
+        return Ok(Version {
+            mode: entry.mode,
+            id: entry.id,
+            data: crate::submodule::worktree::gitlink_text(entry.id, false),
+        });
+    }
     if !matches!(entry.mode, 0o100644 | 0o100755 | 0o120000) {
         return Err(Error::UnsupportedCapability(
             "submodule or unknown-mode patches",
@@ -1169,6 +1374,8 @@ pub(crate) fn render_classified(
             filter: &filter,
             raw: false,
             check: false,
+            submodule: crate::submodule::SubmoduleFormat::Short,
+            ignore_submodules: None,
         },
     )?;
     Ok(())
@@ -1239,15 +1446,21 @@ fn render_pair(
         .kind();
     let old_id = old.map_or(ObjectId::null(hash), |version| version.id);
     let new_id = new.map_or(ObjectId::null(hash), |version| version.id);
-    if old_id == new_id {
+    // A dirty checkout keeps its commit; Git shows the marker without an index line.
+    let dirty_gitlink = old.zip(new).is_some_and(|(a, b)| {
+        a.mode == crate::submodule::GITLINK && b.mode == a.mode && a.data != b.data
+    });
+    if old_id == new_id && !dirty_gitlink {
         return Ok(());
     }
-    let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
-    let len = options
-        .abbreviation
-        .unwrap_or(old_id.len())
-        .clamp(4, old_id.len());
-    writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
+    if old_id != new_id {
+        let (old_id, new_id) = (old_id.to_string(), new_id.to_string());
+        let len = options
+            .abbreviation
+            .unwrap_or(old_id.len())
+            .clamp(4, old_id.len());
+        writeln_index(output, &old_id[..len], &new_id[..len], old, new)?;
+    }
     let old_data = old.map_or(&[][..], |version| version.data.as_slice());
     let new_data = new.map_or(&[][..], |version| version.data.as_slice());
     if old_data == new_data || matches!(text, PatchText::Aligned(changes) if changes.is_empty()) {

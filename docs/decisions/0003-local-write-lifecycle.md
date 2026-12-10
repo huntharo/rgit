@@ -150,6 +150,14 @@ One index replacement stages both the metadata blob and gitlink. The
 worktree copy can become visible before the index. Repository configuration
 is a subsequent atomic write. Retrying the same add can finish those steps.
 
+Update fetches the recorded commit into the absorbed module before any
+module ref, index or worktree change. Checkout projects the target tree under
+the module's index lock and moves HEAD under the HEAD lock or reftable
+transaction. Merge and rebase use the module's integration engine and its
+journal, reopened from the held module roots. A recursive clone publishes the
+superproject first; each module then follows the update sequence, so an
+interruption is resumed by `submodule update --init --recursive`.
+
 Deinit checks indexed and on-disk content before removing a checkout unless
 forced. It moves the checkout aside before clearing its local configuration.
 The stored Git directory remains available across interruption. Retry after
@@ -162,6 +170,7 @@ clearing only locks owned by the interrupted process.
 | `submodule.add-before-publication` | Module checkout published, superproject index and metadata preimages visible |
 | `submodule.add-before-index` | Worktree metadata published, both staged entries still absent from the index |
 | `submodule.deinit-before-config` | Worktree cleared, local configuration still visible |
+| `submodule.update-before-integrate` | Module objects fetched; module HEAD, index and worktree unchanged |
 
 
 ## Partial packs and bundle seeds

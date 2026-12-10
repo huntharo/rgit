@@ -454,6 +454,75 @@ pub fn shell_alias(
     Ok(exit_code(child.status()?))
 }
 
+/// Repository-location variables a nested Git command must not inherit
+/// from the superproject.
+const LOCAL_REPO_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// Run an operator-supplied `submodule foreach` command inside one module.
+/// A single argument is a shell command; several arguments are a literal
+/// argument vector. The module's Git directory is exposed as `.git`.
+pub fn submodule_command(
+    worktree: &Path,
+    argv: &[OsString],
+    vars: &[(&str, OsString)],
+    overrides: &[OsString],
+) -> Result<u8> {
+    let mut child = match argv {
+        [] => return Err("submodule foreach requires a command".into()),
+        [script] => shell(worktree, script.as_encoded_bytes(), &[])?,
+        [program, args @ ..] => {
+            let path = Path::new(program);
+            let resolved = if path.components().count() > 1 {
+                worktree.join(path)
+            } else {
+                find(worktree, program)
+                    .ok_or_else(|| format!("unknown command '{}'", program.to_string_lossy()))?
+            };
+            let mut child = command(&resolved, worktree)?;
+            child.args(args);
+            child
+        }
+    };
+    for name in LOCAL_REPO_ENV {
+        child.env_remove(name);
+    }
+    child.env("GIT_DIR", ".git");
+    let search = search_path(worktree);
+    if !search.is_empty() {
+        child.env("PATH", env::join_paths(&search)?);
+    }
+    if env::var_os("GIT_EXEC_PATH").is_none()
+        && let Some(dir) = env::current_exe()?.parent()
+    {
+        child.env("GIT_EXEC_PATH", dir);
+    }
+    if !overrides.is_empty() {
+        child.env(
+            "GIT_CONFIG_PARAMETERS",
+            native_path(&export_parameters(overrides))?,
+        );
+    }
+    for (name, value) in vars {
+        child.env(name, value);
+    }
+    Ok(exit_code(child.status()?))
+}
+
 fn shell(directory: &Path, script: &[u8], args: &[OsString]) -> Result<Command> {
     let shell = if cfg!(windows) {
         find(directory, OsStr::new("sh")).ok_or("Git shell commands require sh.exe on PATH")?

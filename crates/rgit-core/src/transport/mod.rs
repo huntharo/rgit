@@ -26,7 +26,7 @@ pub use transfer::{
     CloneOptions, FetchOptions, FetchOutcome, PullPolicy, TagDifference, clone, clone_with, fetch,
     fetch_with, prune, pull, pull_with_hooks, remote_names,
 };
-pub(crate) use transfer::{clone_submodule, fetch_submodule, prefetch};
+pub(crate) use transfer::{ModuleSelection, clone_submodule, fetch_submodule, prefetch};
 mod ssh;
 mod wire;
 pub use rgit_kernel::ssh_argv::Variant as SshVariant;
@@ -417,6 +417,9 @@ pub(crate) fn approve(
                     }
                 }
                 Refusal::CredentialHelper => {}
+                // Protected protocol allow rules feed the submodule policy.
+                Refusal::NetworkOverride
+                    if entry.section.as_ref() == b"protocol" && setting.protected() => {}
                 Refusal::ExternalSsh if entry.subsection.is_none() => {}
                 _ if matches!(
                     setting.scope,
@@ -430,6 +433,72 @@ pub(crate) fn approve(
         check_configuration(repo, external_ssh)?;
     }
     Ok((endpoint.to_vec(), url.or(push_url).map(|_| remote.to_vec())))
+}
+
+/// The name Git's `protocol.<name>.allow` uses for an approved endpoint.
+fn protocol_name(endpoint: &[u8]) -> Result<&'static str, Error> {
+    if local::path(endpoint)?.is_some() {
+        return Ok("file");
+    }
+    if ssh::is_ssh(endpoint) {
+        return Ok("ssh");
+    }
+    Ok(match policy::scheme(endpoint)? {
+        policy::Scheme::Http => "http",
+        policy::Scheme::Https => "https",
+        policy::Scheme::Ssh => "ssh",
+    })
+}
+
+/// Apply Git's protocol allow policy to a transport that a submodule
+/// operation starts for a URL the user did not name directly
+/// (`GIT_PROTOCOL_FROM_USER=0`). `GIT_ALLOW_PROTOCOL` is an exact list.
+/// Otherwise the last protected `protocol.<name>.allow`, then
+/// `protocol.allow`, decides; repository-local values are refused by
+/// approval. Unset, `file` defaults to `user`, which this context denies.
+pub(crate) fn submodule_protocol(
+    repo: &Repository,
+    endpoint: &[u8],
+    options: &Options,
+) -> Result<(), Error> {
+    let name = protocol_name(endpoint)?;
+    let denied = || {
+        Error::Protocol(match name {
+            "file" => "transport 'file' not allowed for a submodule",
+            "http" => "transport 'http' not allowed for a submodule",
+            "https" => "transport 'https' not allowed for a submodule",
+            _ => "transport 'ssh' not allowed for a submodule",
+        })
+    };
+    if let Some(list) = std::env::var_os("GIT_ALLOW_PROTOCOL") {
+        let allowed = list
+            .as_encoded_bytes()
+            .split(|&byte| byte == b':')
+            .any(|entry| entry == name.as_bytes());
+        return if allowed { Ok(()) } else { Err(denied()) };
+    }
+    let mut specific = None;
+    let mut general = None;
+    if let Some(stack) = config_stack(Some(repo), options)? {
+        for setting in stack.iter().filter(|setting| setting.protected()) {
+            let entry = &setting.entry;
+            if entry.section.as_ref() != b"protocol" || entry.name != b"allow" {
+                continue;
+            }
+            match entry.subsection.as_deref() {
+                Some(scheme) if scheme == name.as_bytes() => specific = Some(entry.value.clone()),
+                None => general = Some(entry.value.clone()),
+                Some(_) => {}
+            }
+        }
+    }
+    match specific.or(general) {
+        None if name == "file" => Err(denied()),
+        None => Ok(()),
+        Some(Some(value)) if value == b"always" => Ok(()),
+        Some(Some(value)) if value == b"never" || value == b"user" => Err(denied()),
+        Some(_) => Err(Error::Protocol("unknown protocol allow policy")),
+    }
 }
 
 fn check_endpoint(url: &[u8], options: &Options) -> Result<bool, Error> {
