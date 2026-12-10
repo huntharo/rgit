@@ -123,6 +123,16 @@ impl Repository {
         paths: &[Vec<u8>],
         request: &DiffRequest<'_>,
     ) -> Result<DiffReport, Error> {
+        self.diff_report_with_worktree_ids(source, paths, request, false)
+    }
+
+    pub(crate) fn diff_report_with_worktree_ids(
+        &self,
+        source: DiffSource<'_>,
+        paths: &[Vec<u8>],
+        request: &DiffRequest<'_>,
+        worktree_ids: bool,
+    ) -> Result<DiffReport, Error> {
         use DiffSource::{HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees};
         let DiffRequest { style, renames, .. } = *request;
         let payload = style != HistoryDiff::None || request.check;
@@ -311,7 +321,7 @@ impl Repository {
                     path: change.path.clone(),
                     from: change.rename.as_ref().map(|rename| rename.from.clone()),
                     old: old_entry.map(|entry| endpoint(entry, false)),
-                    new: new_entry.map(|entry| endpoint(entry, worktree)),
+                    new: new_entry.map(|entry| endpoint(entry, worktree && !worktree_ids)),
                     status: change.code,
                     similarity: change.rename.as_ref().map(|rename| rename.score),
                     stat,
@@ -821,7 +831,7 @@ fn collapse_ident(data: &[u8]) -> Vec<u8> {
     output
 }
 
-fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+pub(crate) fn patch_path(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let bytes: Vec<_> = prefix.iter().chain(path).copied().collect();
     if bytes
         .iter()

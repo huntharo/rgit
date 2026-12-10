@@ -4,14 +4,15 @@ use clap::{ArgGroup, Args, Subcommand};
 use rgit_core::{
     Repository,
     log_show::{Decorate, HistoryDiff, HistoryOptions},
-    signing::{Signing, Verifier},
+    signing::{Signing, gpg},
     write::LocalRepository,
 };
 
 use crate::{
-    Command, Result,
+    Command, Result, edited_message, external_git,
     history_cli::{FilterArgs, HistoryCommand, WalkArgs},
-    identity, os_bytes, pretty, repo_relative, stripspace, worktree_prefix, write_entry_path,
+    identity, os_bytes, pretty, repo_relative, signing_cli, stripspace, worktree_prefix,
+    write_entry_path,
 };
 
 #[derive(Subcommand)]
@@ -93,15 +94,17 @@ pub struct Show {
 
 #[derive(Args)]
 pub struct Tag {
-    #[arg(short, long, requires = "message", overrides_with = "no_sign")]
+    #[arg(short, long, overrides_with_all = ["no_sign", "local_user"])]
     sign: bool,
-    #[arg(long, overrides_with = "sign")]
+    #[arg(short = 'u', long, overrides_with_all = ["no_sign", "sign"])]
+    local_user: Option<OsString>,
+    #[arg(long, overrides_with_all = ["sign", "local_user"])]
     no_sign: bool,
-    #[arg(short = 'l', long, conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign"])]
+    #[arg(short = 'l', long, conflicts_with_all = ["delete", "annotate", "message", "force", "sign", "no_sign", "local_user"])]
     list: bool,
-    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "force", "sign", "no_sign"])]
+    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "force", "sign", "no_sign", "local_user"])]
     delete: bool,
-    #[arg(short = 'a', long, requires = "message")]
+    #[arg(short = 'a', long)]
     annotate: bool,
     #[arg(short = 'm', long)]
     message: Vec<OsString>,
@@ -112,13 +115,15 @@ pub struct Tag {
 
 #[derive(Args)]
 pub struct Restore {
+    #[arg(short, long)]
+    patch: bool,
     #[arg(short = 'S', long)]
     staged: bool,
     #[arg(short = 'W', long)]
     worktree: bool,
     #[arg(short = 's', long)]
     source: Option<OsString>,
-    #[arg(required = true)]
+    #[arg(required_unless_present = "patch")]
     paths: Vec<OsString>,
 }
 
@@ -334,7 +339,19 @@ pub fn run(
                 Some(format.mailmap()),
             )?;
             let mut output = Vec::new();
-            let mut verifier = args.show_signature.then(|| Verifier::new(&repo));
+            let settings = if args.show_signature {
+                external_git::settings(directory, Some(&repo), overrides)?
+            } else {
+                Vec::new()
+            };
+            let launcher = external_git::GpgLauncher {
+                repo: &repo,
+                settings: &settings,
+            };
+            let mut verifier = args
+                .show_signature
+                .then(|| signing_cli::verifier(&repo, &launcher, gpg::Trust::Undefined))
+                .transpose()?;
             pretty::history(
                 &mut output,
                 &history,
@@ -360,6 +377,19 @@ pub fn run(
                 HistoryDiff::Patch
             };
             let mut output = Vec::new();
+            let settings = if args.show_signature {
+                external_git::settings(directory, Some(&repo), overrides)?
+            } else {
+                Vec::new()
+            };
+            let launcher = external_git::GpgLauncher {
+                repo: &repo,
+                settings: &settings,
+            };
+            let mut verifier = args
+                .show_signature
+                .then(|| signing_cli::verifier(&repo, &launcher, gpg::Trust::Undefined))
+                .transpose()?;
             pretty::objects(
                 &mut output,
                 &repo.show_object_formatted(
@@ -376,7 +406,7 @@ pub fn run(
                 } else {
                     pretty::StatFormat::Full
                 },
-                &mut args.show_signature.then(|| Verifier::new(&repo)),
+                &mut verifier,
             )?;
             out.write_all(&output)?;
         }
@@ -388,7 +418,13 @@ pub fn run(
                 .map(|name| bytes(name))
                 .collect::<Result<Vec<_>>>()?;
             if args.list
-                || names.is_empty() && !args.delete && args.message.is_empty() && !args.force
+                || names.is_empty()
+                    && !args.delete
+                    && args.message.is_empty()
+                    && !args.force
+                    && !args.annotate
+                    && !args.sign
+                    && args.local_user.is_none()
             {
                 for name in local.tags(&names)? {
                     out.write_all(&name)?;
@@ -410,27 +446,43 @@ pub fn run(
                     [name, target] => (*name, *target),
                     _ => return Err("tag requires a name and at most one target".into()),
                 };
-                let annotation = if !args.message.is_empty() {
-                    let repo = Repository::discover_history(directory)?;
-                    let signed = committer(&repo)?;
-                    let paragraphs = args
-                        .message
-                        .iter()
-                        .map(|message| bytes(message))
-                        .collect::<Result<Vec<_>>>()?;
-                    (
-                        Some(signed),
-                        stripspace(&paragraphs.join(b"\n\n".as_slice())),
-                    )
-                } else {
-                    (None, Vec::new())
+                let repo = Repository::discover_history(directory)?;
+                let settings = external_git::settings(directory, Some(&repo), overrides)?;
+                let launcher = external_git::GpgLauncher {
+                    repo: &repo,
+                    settings: &settings,
                 };
-                let signing = if args.sign {
+                let requested = if let Some(key) = &args.local_user {
+                    Signing::Key(bytes(key)?)
+                } else if args.sign {
                     Signing::On
                 } else if args.no_sign {
                     Signing::Off
                 } else {
                     Signing::Config
+                };
+                let annotate = args.annotate || !args.message.is_empty();
+                let signing = signing_cli::configured(requested, &launcher, b"tag", annotate)?;
+                let annotation = if annotate || !matches!(signing, Signing::Off) {
+                    let signed = committer(&repo)?;
+                    let message = if args.message.is_empty() {
+                        let message =
+                            edited_message(&external_git::edit(&repo, &settings, b"", false)?);
+                        if message.is_empty() {
+                            return Err("aborting tag due to empty tag message".into());
+                        }
+                        message
+                    } else {
+                        let paragraphs = args
+                            .message
+                            .iter()
+                            .map(|message| bytes(message))
+                            .collect::<Result<Vec<_>>>()?;
+                        stripspace(&paragraphs.join(b"\n\n".as_slice()))
+                    };
+                    (Some(signed), message)
+                } else {
+                    (None, Vec::new())
                 };
                 local.create_tag_with_signing(
                     name,
@@ -442,6 +494,37 @@ pub fn run(
             }
         }
         Command::Daily(DailyCommand::Restore(args)) => {
+            if args.patch {
+                use rgit_core::{DiffSource, write::ApplyTarget};
+                let repo = Repository::discover_history(directory)?;
+                let revision = args.source.as_deref().map(os_bytes).transpose()?;
+                let (source, target) = match (args.staged, args.worktree, revision) {
+                    (true, true, tree) => (
+                        DiffSource::TreeToWorktree(
+                            tree.unwrap_or_else(|| rgit_core::BStr::new(b"HEAD")),
+                        ),
+                        ApplyTarget::Both,
+                    ),
+                    (true, false, Some(tree)) => {
+                        (DiffSource::TreeToIndex(tree), ApplyTarget::Index)
+                    }
+                    (true, false, None) => (DiffSource::HeadToIndex, ApplyTarget::Index),
+                    (false, _, Some(tree)) => {
+                        (DiffSource::TreeToWorktree(tree), ApplyTarget::Worktree)
+                    }
+                    (false, _, None) => (DiffSource::IndexToWorktree, ApplyTarget::Worktree),
+                };
+                crate::patch_cli::interactive(
+                    &repo,
+                    directory,
+                    &args.paths,
+                    source,
+                    target,
+                    true,
+                    out,
+                )?;
+                return Ok(Some(0));
+            }
             let paths = relative(&args.paths)?;
             let revision = args
                 .source

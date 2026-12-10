@@ -1,4 +1,6 @@
-//! Git SSH signatures over the original object bytes.
+//! Git signatures over the original object bytes.
+
+pub mod gpg;
 
 use std::{
     borrow::Cow,
@@ -35,6 +37,12 @@ pub enum Signing<'a> {
     Off,
     On,
     Key(&'a [u8]),
+    Ssh(Option<&'a [u8]>),
+    External {
+        format: gpg::Format,
+        key: Option<&'a [u8]>,
+        runner: &'a dyn gpg::Runner,
+    },
 }
 
 #[derive(Debug)]
@@ -79,22 +87,42 @@ fn input(message: &'static str) -> Error {
     Failure::Input(message).into()
 }
 
-pub(crate) struct Signer(Box<dyn HostKey + Send>);
+pub(crate) enum Signer<'a> {
+    Ssh(Box<dyn HostKey + Send>),
+    External {
+        format: gpg::Format,
+        key: Option<&'a [u8]>,
+        runner: &'a dyn gpg::Runner,
+    },
+}
 
-impl Signer {
+impl<'a> Signer<'a> {
     pub(crate) fn new(
         repo: &crate::store::Repository,
-        signing: Signing<'_>,
+        signing: Signing<'a>,
         config_default: bool,
     ) -> Result<Option<Self>, Error> {
         let explicit_key = match signing {
             Signing::Off => return Ok(None),
             Signing::Config if !config_default => return Ok(None),
             Signing::Key(key) => Some(key),
+            Signing::Ssh(key) => key,
+            Signing::External {
+                format,
+                key,
+                runner,
+            } => {
+                return Ok(Some(Self::External {
+                    format,
+                    key,
+                    runner,
+                }));
+            }
             Signing::Config | Signing::On => None,
         };
-        if !value(repo, b"gpg", None, b"format")
-            .is_some_and(|format| format.eq_ignore_ascii_case(b"ssh"))
+        if !matches!(signing, Signing::Ssh(_))
+            && !value(repo, b"gpg", None, b"format")
+                .is_some_and(|format| format.eq_ignore_ascii_case(b"ssh"))
         {
             return Err(Error::UnsupportedCapability(
                 "signing requires gpg.format=ssh",
@@ -118,19 +146,31 @@ impl Signer {
         let key = PrivateKey::parse_openssh_pem(pem, None).map_err(Failure::Ssh)?;
         let key = key.into_host_key().map_err(Failure::Ssh)?;
         signature_algorithm(key.algorithm().as_bytes())?;
-        Ok(Some(Self(key)))
+        Ok(Some(Self::Ssh(key)))
     }
 
     pub(crate) fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let key = self.0.public_blob();
+        let key = match self {
+            Self::Ssh(key) => key,
+            Self::External {
+                format,
+                key,
+                runner,
+            } => {
+                return gpg::signed(
+                    runner.run(*format, gpg::Operation::Sign { key: *key }, data)?,
+                    *format,
+                );
+            }
+        };
+        let public_key = key.public_blob();
         let mut envelope = Envelope {
-            key: &key,
+            key: &public_key,
             reserved: b"",
             hash: Hash::Sha512,
             signature: b"",
         };
-        let signature = self
-            .0
+        let signature = key
             .sign(&envelope.signed_data(&Sha512::digest(data))?)
             .map_err(Failure::Ssh)?;
         envelope.signature = &signature;
@@ -215,6 +255,7 @@ fn credential(repo: &crate::store::Repository, value: &[u8], limit: u64) -> Resu
 }
 
 pub struct Verified {
+    pub format: Option<gpg::Format>,
     pub principal: String,
     pub key_type: &'static str,
     pub fingerprint: String,
@@ -230,6 +271,9 @@ pub struct SignedObject {
 pub struct Verifier<'a> {
     repo: &'a Repository,
     signers: Option<Vec<Allowed>>,
+    gpg: Option<&'a dyn gpg::Runner>,
+    minimum_trust: gpg::Trust,
+    diagnostics: Vec<u8>,
 }
 
 impl<'a> Verifier<'a> {
@@ -237,7 +281,20 @@ impl<'a> Verifier<'a> {
         Self {
             repo,
             signers: None,
+            gpg: None,
+            minimum_trust: gpg::Trust::default(),
+            diagnostics: Vec::new(),
         }
+    }
+
+    pub fn with_gpg(mut self, runner: &'a dyn gpg::Runner, minimum_trust: gpg::Trust) -> Self {
+        self.gpg = Some(runner);
+        self.minimum_trust = minimum_trust;
+        self
+    }
+
+    pub fn raw_gpg_records(&self) -> impl Iterator<Item = &[u8]> {
+        gpg::records(&self.diagnostics)
     }
 
     pub fn read(&self, name: &BStr, expected: ObjectKind) -> Result<SignedObject, Error> {
@@ -273,20 +330,48 @@ impl<'a> Verifier<'a> {
     }
 
     pub fn verify(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Option<Verified>, Error> {
-        let (payload, armor, time) = match kind {
+        self.diagnostics.clear();
+        let (payload, armor) = match kind {
             ObjectKind::Commit => {
                 let hash = self.repo.object_hash();
                 let Some((payload, armor)) = commit_signature(hash, data)? else {
                     return Ok(None);
                 };
-                let time = Commit::parse(&payload, hash)?.committer.seconds;
-                (payload, armor, time)
+                (Cow::Owned(payload), Cow::Owned(armor))
             }
             ObjectKind::Tag => {
                 let Some((payload, armor)) = tag_signature(data) else {
                     return Ok(None);
                 };
-                let (headers, _) = crate::log_show::split_message(payload)?;
+                (Cow::Borrowed(payload), Cow::Borrowed(armor))
+            }
+            ObjectKind::Blob | ObjectKind::Tree => return Ok(None),
+        };
+        if let Some(format) = gpg::kind(&armor) {
+            let runner = self
+                .gpg
+                .ok_or(Error::UnsupportedCapability("external signature verifier"))?;
+            let output = runner.run(format, gpg::Operation::Verify { armor: &armor }, &payload)?;
+            self.diagnostics = output.stderr;
+            let (fingerprint, principal) = gpg::verified(&self.diagnostics, self.minimum_trust)?;
+            if !output.success {
+                return Err(input("GnuPG verification process failed"));
+            }
+            return Ok(Some(Verified {
+                format: Some(format),
+                principal: String::from_utf8_lossy(principal).into_owned(),
+                key_type: format.name(),
+                fingerprint: String::from_utf8_lossy(fingerprint).into_owned(),
+            }));
+        }
+        let time = match kind {
+            ObjectKind::Commit => {
+                Commit::parse(&payload, self.repo.object_hash())?
+                    .committer
+                    .seconds
+            }
+            ObjectKind::Tag => {
+                let (headers, _) = crate::log_show::split_message(&payload)?;
                 let mut taggers = headers
                     .split(|&byte| byte == b'\n')
                     .filter_map(|line| line.strip_prefix(b"tagger "));
@@ -294,8 +379,7 @@ impl<'a> Verifier<'a> {
                     .next()
                     .filter(|_| taggers.next().is_none())
                     .ok_or_else(|| input("missing or duplicate signed tagger"))?;
-                let time = Person::parse(tagger)?.seconds;
-                (payload.to_vec(), armor.to_vec(), time)
+                Person::parse(tagger)?.seconds
             }
             ObjectKind::Blob | ObjectKind::Tree => return Ok(None),
         };
@@ -329,6 +413,7 @@ impl<'a> Verifier<'a> {
             .find(|entry| entry.key == envelope.key && entry.permits(time))
             .ok_or_else(|| input("SSH key is not allowed for Git at the object timestamp"))?;
         Ok(Some(Verified {
+            format: None,
             principal: signer.principal.clone(),
             key_type,
             fingerprint: STANDARD_NO_PAD.encode(Sha256::digest(envelope.key)),
@@ -342,7 +427,9 @@ pub fn tag_signature(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut offset = separator;
     let mut signature = None;
     for line in data[separator..].split_inclusive(|&byte| byte == b'\n') {
-        if line.strip_suffix(b"\n").unwrap_or(line) == sshsig::ARMOR_BEGIN {
+        if line.strip_suffix(b"\n").unwrap_or(line) == sshsig::ARMOR_BEGIN
+            || gpg::kind(line).is_some()
+        {
             signature = Some(offset);
         }
         offset += line.len();
@@ -377,8 +464,8 @@ fn commit_signature(hash: HashKind, data: &[u8]) -> Result<Option<CommitSignatur
             None
         };
         if let Some(line) = signature {
-            if armor.len().saturating_add(line.len()) >= sshsig::MAX_ARMOR {
-                return Err(input("SSH signature armor exceeds size limit"));
+            if armor.len().saturating_add(line.len()) >= gpg::OUTPUT_LIMIT {
+                return Err(input("signature armor exceeds size limit"));
             }
             armor.extend_from_slice(line);
             armor.push(b'\n');

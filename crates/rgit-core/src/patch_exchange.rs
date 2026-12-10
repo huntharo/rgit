@@ -10,7 +10,9 @@ use crate::{
 };
 
 pub(crate) mod mail;
+mod select;
 pub use mail::mail_header;
+pub(crate) use select::select;
 
 const PATCH_LIMIT: usize = 128 * 1024 * 1024;
 

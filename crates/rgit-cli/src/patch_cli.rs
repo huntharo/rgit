@@ -17,6 +17,31 @@ use crate::{Command, Result, os_bytes, pretty, worktree_prefix, write_entry_path
 
 const LIMIT: u64 = 128 * 1024 * 1024;
 
+pub(crate) fn interactive(
+    repo: &Repository,
+    directory: &Path,
+    paths: &[OsString],
+    source: rgit_core::DiffSource<'_>,
+    target: ApplyTarget,
+    reverse: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let prefix = worktree_prefix(repo, directory)?;
+    let mut paths = crate::ergonomics_cli::path_arguments(&prefix, paths)?;
+    if paths.is_empty() && !prefix.is_empty() {
+        paths.push(prefix);
+    }
+    repo.interactive_patch(
+        source,
+        &paths,
+        target,
+        reverse,
+        &mut io::stdin().lock(),
+        out,
+    )?;
+    Ok(())
+}
+
 #[derive(Args)]
 pub struct Apply {
     #[arg(long)]

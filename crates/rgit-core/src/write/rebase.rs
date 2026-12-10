@@ -11,6 +11,9 @@ use super::{
     merge::HistoryKind,
 };
 
+pub mod interactive;
+use interactive::{Interactive, Pause};
+
 pub(super) const JOURNAL: &[u8] = b"rgit-integration";
 pub(super) const LIMIT: usize = 8 * 1024 * 1024;
 const MAX_COMMITS: usize = 10_000;
@@ -22,37 +25,65 @@ pub(super) enum Phase {
     Applying(Oid),
     Stopped(Oid),
     Publishing { worktree: Oid, result: Oid },
+    Paused(Pause),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum ReplayAction {
     Pick,
+    Reword,
+    Edit,
     Fixup,
+    FixupEdit,
+    FixupReplace,
     Squash,
+    Drop,
 }
 
 impl ReplayAction {
+    pub(super) fn folds(self) -> bool {
+        matches!(
+            self,
+            Self::Fixup | Self::FixupEdit | Self::FixupReplace | Self::Squash
+        )
+    }
+
     pub fn command(self) -> &'static [u8] {
         match self {
             Self::Pick => b"pick",
+            Self::Reword => b"reword",
+            Self::Edit => b"edit",
             Self::Fixup => b"fixup",
+            Self::FixupEdit => b"fixup -c",
+            Self::FixupReplace => b"fixup -C",
             Self::Squash => b"squash",
+            Self::Drop => b"drop",
         }
     }
 
     fn encode(self) -> u8 {
         match self {
             Self::Pick => b'p',
+            Self::Reword => b'r',
+            Self::Edit => b'e',
             Self::Fixup => b'f',
+            Self::FixupEdit => b'c',
+            Self::FixupReplace => b'C',
             Self::Squash => b's',
+            Self::Drop => b'd',
         }
     }
 
     fn decode(value: u8) -> Result<Self, Error> {
         match value {
             b'p' => Ok(Self::Pick),
+            b'r' => Ok(Self::Reword),
+            b'e' => Ok(Self::Edit),
             b'f' => Ok(Self::Fixup),
+            b'c' => Ok(Self::FixupEdit),
+            b'C' => Ok(Self::FixupReplace),
             b's' => Ok(Self::Squash),
+            b'd' => Ok(Self::Drop),
             _ => Err(WorkflowError::Malformed("autosquash action").into()),
         }
     }
@@ -83,6 +114,7 @@ pub(super) struct State {
     pub fast_forward: bool,
     pub no_fast_forward: bool,
     pub manual_merge_commit: bool,
+    pub interactive: Option<Interactive>,
     pub label: Vec<u8>,
     pub message: Vec<u8>,
 }
@@ -99,7 +131,9 @@ impl State {
             || self.keep_empty
             || !self.updates.is_empty()
             || self.rewrites.is_some();
-        let mut raw = if self.rewrites.is_some() {
+        let mut raw = if self.interactive.is_some() {
+            b"rgit integration 5\n".to_vec()
+        } else if self.rewrites.is_some() {
             b"rgit integration 4\n".to_vec()
         } else if advanced {
             b"rgit integration 3\n".to_vec()
@@ -133,6 +167,7 @@ impl State {
             Phase::Publishing { worktree, result } => {
                 (b"publishing".as_slice(), Some(worktree), Some(result))
             }
+            Phase::Paused(pause) => (pause.encode(), None, None),
         };
         for field in [phase, &hex(tree)?, &hex(result)?] {
             raw.extend_from_slice(field);
@@ -179,6 +214,9 @@ impl State {
                 raw.push(b'\n');
             }
         }
+        if let Some(interactive) = &self.interactive {
+            interactive.encode(&mut raw, self.todo.len())?;
+        }
         raw.extend_from_slice(&self.label);
         raw.push(b'\n');
         raw.extend_from_slice(&self.message);
@@ -197,10 +235,7 @@ impl State {
         while first < rewrites.len() {
             let mut end = first + 1;
             while end < rewrites.len()
-                && self
-                    .actions
-                    .get(end)
-                    .is_some_and(|&action| action != ReplayAction::Pick)
+                && self.actions.get(end).is_some_and(|&action| action.folds())
             {
                 end += 1;
             }
@@ -228,6 +263,7 @@ impl State {
             Some(b"rgit integration 2") => 2,
             Some(b"rgit integration 3") => 3,
             Some(b"rgit integration 4") => 4,
+            Some(b"rgit integration 5") => 5,
             _ => return Err(invalid().into()),
         };
         let kind = HistoryKind::parse(chunks.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -269,6 +305,7 @@ impl State {
             (b"applying", Some(tree), None) => Phase::Applying(tree),
             (b"stopped", Some(tree), None) => Phase::Stopped(tree),
             (b"publishing", Some(worktree), Some(result)) => Phase::Publishing { worktree, result },
+            (pause, None, None) if version == 5 => Phase::Paused(Pause::decode(pause)?),
             _ => return Err(invalid().into()),
         };
         let mut todo = Vec::with_capacity(count);
@@ -279,7 +316,7 @@ impl State {
             let raw = chunks.next().ok_or_else(invalid)?;
             if kind != HistoryKind::Rebase
                 || (version == 2 || !raw.is_empty())
-                    && (raw.len() != count || !raw.starts_with(b"p"))
+                    && (raw.len() != count || version < 5 && !raw.starts_with(b"p"))
             {
                 return Err(invalid().into());
             }
@@ -315,11 +352,11 @@ impl State {
                 .skip(usize::from(!root))
                 .rev()
                 .map(|(index, id)| {
-                    if actions
+                    if !actions
                         .get(index + 1)
                         .copied()
                         .unwrap_or(ReplayAction::Pick)
-                        == ReplayAction::Pick
+                        .folds()
                     {
                         group_end = index;
                     }
@@ -358,7 +395,11 @@ impl State {
         } else {
             (false, false)
         };
-        if !root_replay && !actions.is_empty() && actions.get(1) != Some(&ReplayAction::Pick) {
+        if version < 5
+            && !root_replay
+            && !actions.is_empty()
+            && actions.get(1).is_none_or(|action| action.folds())
+        {
             return Err(invalid().into());
         }
         let rewrites = if version >= 4 {
@@ -374,12 +415,23 @@ impl State {
         } else {
             None
         };
+        let interactive = if version == 5 {
+            Some(Interactive::decode(
+                &mut chunks,
+                hash,
+                count,
+                position,
+                root_replay,
+            )?)
+        } else {
+            None
+        };
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
         if (kind == HistoryKind::Rebase) != onto.is_some()
             || (kind == HistoryKind::Rebase && (count == 0 || Some(todo[0]) != onto))
             || (kind == HistoryKind::Merge && count != 1)
-            || (position == count && phase != Phase::Ready)
+            || (position == count && !matches!(phase, Phase::Ready | Phase::Paused(_)))
             || (manual_merge_commit
                 && !matches!(phase, Phase::Publishing { .. })
                 && position != count)
@@ -403,6 +455,7 @@ impl State {
             fast_forward,
             no_fast_forward,
             manual_merge_commit,
+            interactive,
             label,
             message,
         })
@@ -491,6 +544,7 @@ mod tests {
                 fast_forward: false,
                 no_fast_forward: false,
                 manual_merge_commit: false,
+                interactive: None,
                 actions: Vec::new(),
                 root_replay: false,
                 keep_empty: false,

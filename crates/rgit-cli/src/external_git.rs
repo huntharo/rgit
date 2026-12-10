@@ -10,6 +10,7 @@ use std::{
 
 use rgit_core::{
     Repository,
+    signing::gpg,
     store::{
         self,
         config_stack::{self, Setting},
@@ -17,6 +18,333 @@ use rgit_core::{
 };
 
 use crate::{Result, native_path, worktree_prefix};
+
+pub(crate) fn setting<'a>(
+    settings: &'a [Setting],
+    section: &[u8],
+    subsection: Option<&[u8]>,
+    name: &[u8],
+) -> Option<&'a Setting> {
+    settings.iter().rev().find(|setting| {
+        let entry = &setting.entry;
+        entry.section.as_ref() == section
+            && entry.subsection.as_deref() == subsection
+            && entry.name.as_slice() == name
+    })
+}
+
+pub(crate) struct GpgLauncher<'a> {
+    pub(crate) repo: &'a Repository,
+    pub(crate) settings: &'a [Setting],
+}
+
+impl GpgLauncher<'_> {
+    pub(crate) fn program(&self, format: gpg::Format) -> Result<Command> {
+        let select = |subsection, name| setting(self.settings, b"gpg", subsection, name);
+        let (default, configured) = match format {
+            gpg::Format::OpenPgp => (
+                "gpg",
+                self.settings.iter().rev().find(|setting| {
+                    let entry = &setting.entry;
+                    entry.section.as_ref() == b"gpg"
+                        && matches!(entry.subsection.as_deref(), None | Some(b"openpgp"))
+                        && entry.name.as_slice() == b"program"
+                }),
+            ),
+            gpg::Format::X509 => ("gpgsm", select(Some(b"x509"), b"program")),
+        };
+        let path = if let Some(configured) = configured {
+            if !configured.protected() {
+                require_trust(self.repo, self.settings)?;
+            }
+            native_path(configured.entry.value.as_deref().unwrap_or_default())?.into_os_string()
+        } else {
+            OsString::from(default)
+        };
+        let root = self.repo.work_dir().unwrap_or_else(|| self.repo.git_dir());
+        Ok(literal_command(&path, root)?)
+    }
+}
+
+impl gpg::Runner for GpgLauncher<'_> {
+    fn run(
+        &self,
+        format: gpg::Format,
+        operation: gpg::Operation<'_>,
+        payload: &[u8],
+    ) -> io::Result<gpg::Output> {
+        use std::{
+            io::{Seek, Write},
+            process::Stdio,
+        };
+
+        let mut child = self
+            .program(format)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        child.args(["--status-fd=2", "--batch", "--no-tty"]);
+        let mut input = tempfile::tempfile()?;
+        input.write_all(payload)?;
+        input.rewind()?;
+
+        let mut signature_file = None;
+        match operation {
+            gpg::Operation::Sign { key } => {
+                if let Some(key) = key {
+                    if key.is_empty() || key.iter().any(u8::is_ascii_control) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid signing key id",
+                        ));
+                    }
+                    let mut arg = OsString::from("--local-user=");
+                    arg.push(
+                        native_path(key)
+                            .map_err(|error| io::Error::other(error.to_string()))?
+                            .as_os_str(),
+                    );
+                    child.arg(arg);
+                }
+                child.args(["--armor", "--detach-sign"]);
+            }
+            gpg::Operation::Verify { armor } => {
+                let mut file = tempfile::Builder::new()
+                    .prefix("rgit-signature-")
+                    .tempfile()?;
+                file.write_all(armor)?;
+                child.arg("--verify").arg(file.path()).arg("-");
+                signature_file = Some(file);
+            }
+        }
+        let mut child = child
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let result = std::thread::scope(|scope| {
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("GnuPG stdout unavailable"))?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| io::Error::other("GnuPG stderr unavailable"))?;
+            let stderr =
+                std::thread::Builder::new().spawn_scoped(scope, move || read_gpg_output(stderr))?;
+            let stdout = read_gpg_output(stdout);
+            if stdout.is_err() {
+                let _ = child.kill();
+            }
+            let stderr = stderr
+                .join()
+                .map_err(|_| io::Error::other("GnuPG status reader panicked"))??;
+            Ok(gpg::Output {
+                success: child.wait()?.success(),
+                stdout: stdout?,
+                stderr,
+            })
+        });
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(signature_file);
+        result
+    }
+}
+
+fn read_gpg_output(stream: impl io::Read) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut output = Vec::new();
+    stream
+        .take(gpg::OUTPUT_LIMIT as u64 + 1)
+        .read_to_end(&mut output)?;
+    if output.len() > gpg::OUTPUT_LIMIT {
+        return Err(io::Error::other("GnuPG output exceeds byte limit"));
+    }
+    Ok(output)
+}
+
+pub(crate) fn edit(
+    repo: &Repository,
+    settings: &[Setting],
+    initial: &[u8],
+    sequence: bool,
+) -> Result<Vec<u8>> {
+    use std::io::{IsTerminal, Read, Write};
+
+    let configured = |section, name| -> Result<Option<OsString>> {
+        let Some(setting) = setting(settings, section, None, name) else {
+            return Ok(None);
+        };
+        if !setting.protected() {
+            require_trust(repo, settings)?;
+        }
+        let value = native_path(setting.entry.value.as_deref().unwrap_or_default())?;
+        Ok(Some(value.into_os_string()))
+    };
+    let normal = || -> Result<OsString> {
+        if let Some(editor) = env::var_os("GIT_EDITOR") {
+            return Ok(editor);
+        }
+        if let Some(editor) = configured(b"core", b"editor")? {
+            return Ok(editor);
+        }
+        let terminal = env::var_os("TERM").is_some_and(|term| term != "dumb");
+        if terminal && let Some(editor) = env::var_os("VISUAL") {
+            return Ok(editor);
+        }
+        env::var_os("EDITOR")
+            .or_else(|| (terminal && io::stdin().is_terminal()).then(|| OsString::from("vi")))
+            .ok_or_else(|| "set GIT_EDITOR or core.editor to edit this message".into())
+    };
+    let editor = if sequence {
+        match env::var_os("GIT_SEQUENCE_EDITOR") {
+            Some(editor) => editor,
+            None => match configured(b"sequence", b"editor")? {
+                Some(editor) => editor,
+                None => normal()?,
+            },
+        }
+    } else {
+        normal()?
+    };
+    if editor == ":" {
+        return Ok(initial.to_vec());
+    }
+    let (program, args) = crate::external_ssh::words(crate::os_bytes(&editor)?.as_ref())?;
+    let root = repo.work_dir().unwrap_or_else(|| repo.git_dir());
+    let dir = tempfile::Builder::new().prefix("rgit-editor-").tempdir()?;
+    let name = if sequence {
+        "git-rebase-todo"
+    } else {
+        "message"
+    };
+    let path = dir.path().join(name);
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)?
+        .write_all(initial)?;
+    let status = literal_command(&program, root)?
+        .args(args)
+        .arg(&path)
+        .status()?;
+    if !status.success() {
+        return Err(format!("editor exited with {status}").into());
+    }
+    let limit = 8 * 1024 * 1024;
+    let mut result = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut result)?;
+    if result.len() as u64 > limit {
+        return Err("editor output exceeds size limit".into());
+    }
+    Ok(result)
+}
+
+pub(crate) fn pager(
+    directory: &Path,
+    name: &str,
+    default: bool,
+    force: bool,
+    overrides: &[OsString],
+) -> Result<Option<std::process::Child>> {
+    use std::process::Stdio;
+
+    if !crate::terminal::is_terminal() {
+        return Ok(None);
+    }
+    let repo = discover(directory)?;
+    let settings = settings(directory, repo.as_ref(), overrides)?;
+    let specific = setting(&settings, b"pager", None, name.as_bytes());
+    let (enabled, specific) = match specific {
+        Some(setting) => match setting.entry.boolean() {
+            Ok(enabled) => (enabled, None),
+            Err(_) => (true, Some(setting)),
+        },
+        None => (default, None),
+    };
+    if !enabled && !force {
+        return Ok(None);
+    }
+    let command = if let Some(command) = env::var_os("GIT_PAGER") {
+        command
+    } else if let Some(config) = specific.or_else(|| setting(&settings, b"core", None, b"pager")) {
+        if !config.protected()
+            && let Some(repo) = &repo
+        {
+            require_trust(repo, &settings)?;
+        }
+        native_path(config.entry.value.as_deref().unwrap_or_default())?.into_os_string()
+    } else {
+        env::var_os("PAGER").unwrap_or_else(|| OsString::from("less"))
+    };
+    if command.is_empty() || command == "cat" {
+        return Ok(None);
+    }
+    let (program, args) = crate::external_ssh::words(crate::os_bytes(&command)?.as_ref())?;
+    let mut pager = literal_command(&program, directory)?;
+    if env::var_os("LESS").is_none() {
+        pager.env("LESS", "FRX");
+    }
+    Ok(Some(pager.args(args).stdin(Stdio::piped()).spawn()?))
+}
+
+pub(crate) struct RebaseLauncher<'a> {
+    pub(crate) repo: &'a Repository,
+    pub(crate) settings: &'a [Setting],
+    pub(crate) overrides: &'a [OsString],
+}
+
+impl RebaseLauncher<'_> {
+    fn exec_command(&self, script: &[u8]) -> Result<Command> {
+        require_trust(self.repo, self.settings)?;
+        let root = self
+            .repo
+            .work_dir()
+            .ok_or("rebase exec requires a worktree")?;
+        let (program, args) = crate::external_ssh::words(script)?;
+        let mut child = literal_command(&program, root)?;
+        repository_env(&mut child, root, Some(self.repo), self.overrides, false)?;
+        child.args(args);
+        Ok(child)
+    }
+}
+
+impl rgit_core::write::RebaseRunner for RebaseLauncher<'_> {
+    fn edit_todo(&self, initial: &[u8]) -> io::Result<Vec<u8>> {
+        edit(self.repo, self.settings, initial, true)
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    fn edit_message(&self, initial: &[u8]) -> io::Result<Vec<u8>> {
+        edit(self.repo, self.settings, initial, false)
+            .map(|text| crate::edited_message(&text))
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    fn validate_exec(&self, script: &[u8]) -> io::Result<()> {
+        self.exec_command(script)
+            .map(drop)
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    fn exec(&self, script: &[u8]) -> io::Result<()> {
+        let status = self
+            .exec_command(script)
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "rebase exec exited with {status}"
+            )));
+        }
+        Ok(())
+    }
+}
 
 pub fn discover(directory: &Path) -> Result<Option<Repository>> {
     match Repository::discover_history(directory) {
@@ -658,64 +986,7 @@ impl FilterLauncher {
 
         let (program, mut args) = crate::external_ssh::words(script)?;
         let root = repo.work_dir().unwrap_or_else(|| repo.git_dir());
-        let explicit = Path::new(&program);
-        let program = if explicit.components().count() != 1
-            || matches!(
-                explicit.components().next(),
-                Some(std::path::Component::CurDir | std::path::Component::ParentDir)
-            ) {
-            root.join(explicit)
-        } else {
-            let absolute_path = env::var_os("PATH").unwrap_or_default();
-            env::split_paths(&absolute_path)
-                .filter(|dir| dir.is_absolute())
-                .find_map(|dir| {
-                    let mut candidate = dir.join(explicit);
-                    if cfg!(windows) && candidate.extension().is_none() {
-                        candidate.set_extension("exe");
-                    }
-                    executable(&candidate).then_some(candidate)
-                })
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "filter executable not found on PATH",
-                    )
-                })?
-        };
-        let mut child = command(&program, root)?;
-        for name in [program.as_path(), Path::new(child.get_program())] {
-            let name = name.file_name().unwrap_or_default().as_encoded_bytes();
-            let base = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
-                &name[..name.len() - 4]
-            } else {
-                name
-            };
-            if [
-                b"sh".as_slice(),
-                b"bash",
-                b"dash",
-                b"zsh",
-                b"ash",
-                b"ksh",
-                b"fish",
-                b"csh",
-                b"tcsh",
-                b"cmd",
-                b"powershell",
-                b"pwsh",
-                b"busybox",
-                b"toybox",
-            ]
-            .iter()
-            .any(|shell| base.eq_ignore_ascii_case(shell))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "shell executable is unsupported for filters",
-                ));
-            }
-        }
+        let mut child = literal_command(&program, root)?;
         if let Some(path) = path {
             for arg in &mut args {
                 if arg
@@ -852,6 +1123,74 @@ impl Drop for FilterProcess {
         }
         self.stop();
     }
+}
+
+fn literal_command(program: &OsStr, root: &Path) -> io::Result<Command> {
+    if program.is_empty()
+        || program.as_encoded_bytes().starts_with(b"-")
+        || program.as_encoded_bytes().iter().any(u8::is_ascii_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid executable path",
+        ));
+    }
+    let explicit = Path::new(program);
+    let program = if explicit.components().count() != 1
+        || matches!(
+            explicit.components().next(),
+            Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+        ) {
+        root.join(explicit)
+    } else {
+        let absolute_path = env::var_os("PATH").unwrap_or_default();
+        env::split_paths(&absolute_path)
+            .filter(|dir| dir.is_absolute())
+            .find_map(|dir| {
+                let mut candidate = dir.join(explicit);
+                if cfg!(windows) && candidate.extension().is_none() {
+                    candidate.set_extension("exe");
+                }
+                executable(&candidate).then_some(candidate)
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "executable not found on PATH")
+            })?
+    };
+    let child = command(&program, root)?;
+    for name in [program.as_path(), Path::new(child.get_program())] {
+        let name = name.file_name().unwrap_or_default().as_encoded_bytes();
+        let base = if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".exe") {
+            &name[..name.len() - 4]
+        } else {
+            name
+        };
+        if [
+            b"sh".as_slice(),
+            b"bash",
+            b"dash",
+            b"zsh",
+            b"ash",
+            b"ksh",
+            b"fish",
+            b"csh",
+            b"tcsh",
+            b"cmd",
+            b"powershell",
+            b"pwsh",
+            b"busybox",
+            b"toybox",
+        ]
+        .iter()
+        .any(|shell| base.eq_ignore_ascii_case(shell))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shell executable is unsupported for literal commands",
+            ));
+        }
+    }
+    Ok(child)
 }
 
 #[cfg(test)]

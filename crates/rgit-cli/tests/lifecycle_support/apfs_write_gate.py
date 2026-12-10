@@ -121,8 +121,12 @@ def main():
             f"ctime_ns {before.st_ctime_ns} {after.st_ctime_ns}"
         )
         for command in to_run:
+            stdin = None
+            if command[0] == "::stdin-yes::":
+                command = command[1:]
+                stdin = b"y\n"
             result = subprocess.run(
-                command, capture_output=True, timeout=30, check=False,
+                command, input=stdin, capture_output=True, timeout=30, check=False,
             )
             print(f"RESULT {result.returncode} {result.stderr.hex()}")
         sys.stdout.flush()

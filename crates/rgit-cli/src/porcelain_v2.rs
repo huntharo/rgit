@@ -9,6 +9,7 @@ pub(crate) fn write_status(
     status: StatusReport,
     version_two: bool,
     nul: bool,
+    color: bool,
 ) -> Result<()> {
     if let Some(branch) = status.branch {
         if version_two {
@@ -22,7 +23,22 @@ pub(crate) fn write_status(
             write_tracked(out, &tracked, nul)?;
         } else {
             let entry = &tracked.entry;
-            out.write_all(&[entry.index, entry.worktree, b' '])?;
+            if color {
+                use crate::terminal::paint;
+                paint(
+                    out,
+                    (entry.index != b' ').then_some(b"\x1b[32m"),
+                    &[entry.index],
+                )?;
+                paint(
+                    out,
+                    (entry.worktree != b' ').then_some(b"\x1b[31m"),
+                    &[entry.worktree],
+                )?;
+                out.write_all(b" ")?;
+            } else {
+                out.write_all(&[entry.index, entry.worktree, b' '])?;
+            }
             if let Some(rename) = &tracked.rename {
                 if nul {
                     write_entry_path(out, &entry.path, true, false)?;
@@ -40,7 +56,11 @@ pub(crate) fn write_status(
     for (marker, paths) in [(b'?', status.untracked), (b'!', status.ignored)] {
         for path in paths {
             let prefix = [marker, marker, b' '];
-            out.write_all(&prefix[usize::from(version_two)..])?;
+            crate::terminal::paint(
+                out,
+                color.then_some(b"\x1b[31m"),
+                &prefix[usize::from(version_two)..],
+            )?;
             write_entry_path(out, &path, nul, !version_two)?;
         }
     }

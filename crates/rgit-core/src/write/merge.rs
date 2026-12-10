@@ -19,6 +19,7 @@ use super::{
     commit::validate_signature,
     failpoint,
     object::{check_object_store, hash_object},
+    rebase::interactive::{self, Control, Interactive, Pause, Runner, Step},
     rebase::{JOURNAL, LIMIT, Phase, ReplayAction, State, linear_commits, single_parent},
     refs::{create_ref_dirs, format_signature},
     switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed, validate_names},
@@ -96,6 +97,7 @@ pub enum HistoryOutcome {
     UpToDate,
     Complete,
     Conflicted(Vec<Vec<u8>>),
+    Paused,
 }
 
 #[derive(Default)]
@@ -154,10 +156,40 @@ impl Repository {
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<HistoryOutcome, Error> {
+        self.merge_target(target, policy, request, hooks, None)
+    }
+
+    pub fn merge_with_verified_target(
+        &self,
+        target: &[u8],
+        policy: MergePolicy,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+        verifier: &mut crate::signing::Verifier<'_>,
+    ) -> Result<HistoryOutcome, Error> {
+        self.merge_target(target, policy, request, hooks, Some(verifier))
+    }
+
+    fn merge_target(
+        &self,
+        target: &[u8],
+        policy: MergePolicy,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+        verifier: Option<&mut crate::signing::Verifier<'_>>,
+    ) -> Result<HistoryOutcome, Error> {
         let mut history = History::open(self, request)?;
         history.hooks = hooks;
         let (head, old) = history.start()?;
         let target_oid = history.local.resolve_commit(target)?;
+        if let Some(verifier) = verifier {
+            let commit = history.local.store.object_database()?.read(target_oid)?;
+            if verifier.verify(ObjectKind::Commit, &commit.data)?.is_none() {
+                return Err(Error::UnsupportedCapability(
+                    "merge target has no signature",
+                ));
+            }
+        }
         let base = history.base(old, target_oid)?;
         if base == target_oid {
             return Ok(HistoryOutcome::UpToDate);
@@ -245,6 +277,16 @@ impl Repository {
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<HistoryOutcome, Error> {
+        self.rebase_with_runner(options, request, hooks, None)
+    }
+
+    pub fn rebase_with_runner(
+        &self,
+        options: RebaseOptions<'_>,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+        sequence: Option<&dyn Runner>,
+    ) -> Result<HistoryOutcome, Error> {
         if options.root == options.upstream.is_some() {
             return Err(Error::UnsupportedCapability(
                 "rebase requires --root or an upstream",
@@ -252,6 +294,12 @@ impl Repository {
         }
         let mut history = History::open(self, request)?;
         history.hooks = hooks;
+        history.sequence = sequence;
+        if sequence.is_some() && options.update_refs {
+            return Err(Error::UnsupportedCapability(
+                "interactive rebase with --update-refs",
+            ));
+        }
         let (previous, previous_tip) = history.start()?;
         let branch = options
             .branch
@@ -293,7 +341,8 @@ impl Repository {
         let mut actions = Vec::new();
         let mut up_to_date = base.is_some() && onto == base;
         let comparable_upstream = upstream.filter(|&id| Some(id) != base && Some(old) != base);
-        if !up_to_date || options.autosquash || comparable_upstream.is_some() {
+        if !up_to_date || options.autosquash || comparable_upstream.is_some() || sequence.is_some()
+        {
             let mut commits = linear_commits(&history.db, old, base)?;
             if let Some(upstream) = comparable_upstream
                 && !commits.is_empty()
@@ -343,6 +392,14 @@ impl Repository {
         state.root_replay = root_replay;
         state.keep_empty = options.keep_empty;
         state.actions = actions;
+        if let Some(sequence) = sequence {
+            let mut initial =
+                history.render_todo(&state, usize::from(!state.root_replay)..state.todo.len())?;
+            initial.extend_from_slice(b"\n# Commands: pick, reword, edit, squash, fixup [-c|-C], drop, break, exec, label, reset, merge\n");
+            let edited = sequence.edit_todo(&initial)?;
+            history.replace_todo(&mut state, usize::from(!root_replay), &edited)?;
+            up_to_date = false;
+        }
         if options.update_refs && !up_to_date {
             history.plan_update_refs(&mut state)?;
         }
@@ -378,8 +435,20 @@ impl Repository {
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<HistoryOutcome, Error> {
+        self.recover_history_with_runner(kind, action, request, hooks, None)
+    }
+
+    pub fn recover_history_with_runner(
+        &self,
+        kind: HistoryKind,
+        action: HistoryAction,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+        sequence: Option<&dyn Runner>,
+    ) -> Result<HistoryOutcome, Error> {
         let mut history = History::open(self, request)?;
         history.hooks = hooks;
+        history.sequence = sequence;
         let guard = history.local.worktrees_lock()?;
         let mut state = State::load(&history.local.git, history.local.hash())?
             .filter(|state| state.kind == kind)
@@ -388,22 +457,30 @@ impl Repository {
             ))?;
         let outcome = match action {
             HistoryAction::Abort => {
+                history.adopt_edit(&mut state)?;
                 history.abort(&state)?;
                 return Ok(HistoryOutcome::Complete);
             }
             HistoryAction::Skip if kind != HistoryKind::Merge => {
-                if !matches!(state.phase, Phase::Stopped(_)) {
-                    return Err(Error::UnsupportedCapability(
-                        "skip requires a stopped replay",
-                    ));
+                if matches!(state.phase, Phase::Paused(Pause::Exec)) {
+                    history.resume_pause(&mut state)?;
+                } else {
+                    if !matches!(state.phase, Phase::Stopped(_)) {
+                        return Err(Error::UnsupportedCapability(
+                            "skip requires a stopped replay",
+                        ));
+                    }
+                    history.restore(&state, state.current)?;
+                    self.rerere_clear()?;
+                    history.advance(&mut state, None)?;
                 }
-                history.restore(&state, state.current)?;
-                self.rerere_clear()?;
-                history.advance(&mut state, None)?;
                 history.run(&mut state)?
             }
             HistoryAction::Skip => return Err(Error::UnsupportedCapability("merge --skip")),
             HistoryAction::Continue => {
+                if matches!(state.phase, Phase::Paused(_)) {
+                    history.resume_pause(&mut state)?;
+                }
                 if matches!(state.phase, Phase::Stopped(_)) {
                     state.manual_merge_commit = kind == HistoryKind::Merge;
                     let message = if state.manual_merge_commit && history.hooks.is_some() {
@@ -423,6 +500,35 @@ impl Repository {
         Ok(outcome)
     }
 
+    pub fn rebase_edit_todo(
+        &self,
+        request: &CommitRequest,
+        sequence: &dyn Runner,
+    ) -> Result<(), Error> {
+        let mut history = History::open(self, request)?;
+        history.sequence = Some(sequence);
+        let _guard = history.local.worktrees_lock()?;
+        let mut state = State::load(&history.local.git, history.local.hash())?
+            .filter(|state| state.interactive.is_some())
+            .ok_or(Error::UnsupportedHistory(
+                "no interactive rebase in progress",
+            ))?;
+        let start = match state.phase {
+            Phase::Paused(_) | Phase::Ready => state.position,
+            Phase::Stopped(_) => state.position + 1,
+            Phase::Publishing { .. } | Phase::Applying(_) => {
+                return Err(Error::UnsupportedHistory("rebase step was interrupted"));
+            }
+        }
+        .max(usize::from(!state.root_replay));
+        let initial = history.render_todo(&state, start..state.todo.len())?;
+        let edited = sequence.edit_todo(&initial)?;
+        history.replace_todo(&mut state, start, &edited)?;
+        history.write_state(&state)?;
+        let dir = history.local.git.sub(REBASE)?;
+        history.rebase_todo(&state, &dir)
+    }
+
     /// The default message for committing a stopped merge without an editor.
     pub fn integration_merge_message(&self) -> Result<Option<Vec<u8>>, Error> {
         let git = self.git_dir_anchor()?;
@@ -439,7 +545,7 @@ impl Repository {
     pub(super) fn commit_integration_merge(
         &self,
         request: &CommitRequest,
-        signer: Option<&crate::signing::Signer>,
+        signer: Option<&crate::signing::Signer<'_>>,
         hooks: Option<&CommitHooks<'_>>,
     ) -> Result<Option<(CommitOutcome, Vec<u8>)>, Error> {
         let git = self.git_dir_anchor()?;
@@ -476,6 +582,13 @@ impl Repository {
     }
 }
 
+pub(super) fn rebase_edit_paused(
+    git: &Anchor,
+    hash: rgit_kernel::oid::HashKind,
+) -> Result<bool, Error> {
+    Ok(State::load(git, hash)?.is_some_and(|state| state.phase == Phase::Paused(Pause::Edit)))
+}
+
 impl State {
     fn new(kind: HistoryKind, original_head: Head, original: Oid, todo: Vec<Oid>) -> Self {
         Self {
@@ -495,6 +608,7 @@ impl State {
             fast_forward: false,
             no_fast_forward: false,
             manual_merge_commit: false,
+            interactive: None,
             label: Vec::new(),
             message: Vec::new(),
         }
@@ -509,6 +623,18 @@ impl State {
 
     fn replaying_root(&self) -> bool {
         self.root_replay && self.position == 0
+    }
+
+    fn control(&self) -> Option<&Control> {
+        self.interactive.as_ref()?.controls.get(&self.position)
+    }
+
+    fn label_id(&self, label: &[u8]) -> Result<Oid, Error> {
+        self.interactive
+            .as_ref()
+            .and_then(|state| state.labels.get(label))
+            .copied()
+            .ok_or(Error::UnsupportedHistory("unknown rebase label"))
     }
 
     fn head(&self) -> Head {
@@ -528,9 +654,173 @@ struct History<'a> {
     db: ObjectDatabase,
     request: &'a CommitRequest,
     hooks: Option<CommitHooks<'a>>,
+    sequence: Option<&'a dyn Runner>,
 }
 
 impl<'a> History<'a> {
+    fn runner(&self) -> Result<&dyn Runner, Error> {
+        self.sequence.ok_or(Error::UnsupportedCapability(
+            "interactive rebase requires a runner",
+        ))
+    }
+
+    fn render_todo(
+        &self,
+        state: &State,
+        positions: std::ops::Range<usize>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut output = Vec::new();
+        for position in positions {
+            let id = state.todo[position];
+            let control = state
+                .interactive
+                .as_ref()
+                .and_then(|s| s.controls.get(&position));
+            if let Some(control) = control {
+                control.write(&mut output)?;
+            } else {
+                output.extend_from_slice(state.action(position).command());
+                output.push(b' ');
+                output.extend_from_slice(&id.to_hex()?);
+                output.push(b' ');
+                output.extend(
+                    subject(&read_commit(&self.db, id)?.data)
+                        .into_iter()
+                        .map(|byte| if byte.is_ascii_control() { b' ' } else { byte }),
+                );
+            }
+            output.push(b'\n');
+        }
+        Ok(output)
+    }
+
+    fn replace_todo(&self, state: &mut State, start: usize, text: &[u8]) -> Result<(), Error> {
+        let resolve = |hex: &[u8]| {
+            if hex.len() < 4 || !hex.iter().all(u8::is_ascii_hexdigit) {
+                return Err(Error::UnsupportedHistory(
+                    "interactive rebase requires a commit id",
+                ));
+            }
+            self.local.resolve_commit(hex)
+        };
+        let steps = interactive::parse(text, resolve)?;
+        let mut todo = state.todo[..start].to_vec();
+        let mut actions: Vec<_> = (0..start).map(|position| state.action(position)).collect();
+        let interactive = state.interactive.get_or_insert_with(Interactive::default);
+        interactive.controls.retain(|&position, _| position < start);
+        let mut labels = BTreeSet::new();
+        for control in interactive.controls.values() {
+            if let Control::Label(name) = control {
+                labels.insert(name.clone());
+            }
+        }
+        let mut used: BTreeSet<_> = todo
+            .iter()
+            .enumerate()
+            .skip(usize::from(!state.root_replay))
+            .filter(|(index, _)| !interactive.controls.contains_key(index))
+            .map(|(_, &id)| id)
+            .collect();
+        let mut can_fold = start > usize::from(!state.root_replay)
+            && !interactive.controls.contains_key(&(start - 1))
+            && actions.last() != Some(&ReplayAction::Drop);
+        for step in steps {
+            match step {
+                Step::Commit(action, commit) => {
+                    if action.folds() && !can_fold {
+                        return Err(Error::UnsupportedHistory(
+                            "rebase fixup or squash needs a preceding commit",
+                        ));
+                    }
+                    let id = resolve(commit)?;
+                    if !used.insert(id) {
+                        return Err(Error::UnsupportedHistory(
+                            "duplicate interactive rebase commit",
+                        ));
+                    }
+                    replay_change(&self.db, HistoryKind::Rebase, id)?;
+                    if todo.is_empty() && action == ReplayAction::Drop {
+                        continue;
+                    }
+                    todo.push(id);
+                    actions.push(action);
+                    can_fold = action != ReplayAction::Drop;
+                }
+                Step::Control(control) => {
+                    let placeholder = todo.first().copied().ok_or(Error::UnsupportedHistory(
+                        "root rebase must start with a commit",
+                    ))?;
+                    match &control {
+                        Control::Label(label) => {
+                            if !labels.insert(label.clone()) {
+                                return Err(Error::UnsupportedHistory("duplicate rebase label"));
+                            }
+                        }
+                        Control::Reset(label) | Control::Merge { label, .. } => {
+                            if !labels.contains(label) {
+                                return Err(Error::UnsupportedHistory("unknown rebase label"));
+                            }
+                        }
+                        Control::Exec(command) => self.runner()?.validate_exec(command)?,
+                        Control::Break => {}
+                    }
+                    interactive.controls.insert(todo.len(), control);
+                    todo.push(placeholder);
+                    actions.push(ReplayAction::Pick);
+                    can_fold = false;
+                }
+            }
+        }
+        if state.root_replay {
+            let first = todo.first().copied().ok_or(Error::UnsupportedHistory(
+                "root rebase requires at least one commit",
+            ))?;
+            if single_parent(&self.db, first)?.is_some() {
+                return Err(Error::UnsupportedHistory(
+                    "interactive root rebase must begin with the root commit",
+                ));
+            }
+            state.onto = Some(first);
+        }
+        state.todo = todo;
+        state.actions = actions;
+        state.encode()?;
+        Ok(())
+    }
+
+    fn resume_pause(&self, state: &mut State) -> Result<(), Error> {
+        self.adopt_edit(state)?;
+        self.local.check_head(&state.head(), Some(state.current))?;
+        let index = IndexSnapshot::read(&self.local.git)?;
+        self.clean(&self.local.tree(Some(state.current))?, &index)?;
+        state.phase = Phase::Ready;
+        self.write_state(state)
+    }
+
+    fn adopt_edit(&self, state: &mut State) -> Result<(), Error> {
+        if state.phase != Phase::Paused(Pause::Edit) {
+            return Ok(());
+        }
+        let Head::Detached(id) = self.local.head()? else {
+            return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+        };
+        if id != state.current {
+            let old = read_commit(&self.db, state.current)?;
+            let amended = read_commit(&self.db, id)?;
+            if !headers(&old.data, b"parent ").eq(headers(&amended.data, b"parent ")) {
+                return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+            }
+            let slot = state
+                .rewrites
+                .as_mut()
+                .and_then(|steps| steps.last_mut())
+                .ok_or(WorkflowError::Malformed("rebase edit rewrite record"))?;
+            *slot = Some(id);
+            state.current = id;
+        }
+        Ok(())
+    }
+
     fn open(repo: &'a Repository, request: &'a CommitRequest) -> Result<Self, Error> {
         repo.refuse_unsupported_commit_config()?;
         Self::open_for_commit(repo, request)
@@ -567,6 +857,7 @@ impl<'a> History<'a> {
             db,
             request,
             hooks: None,
+            sequence: None,
         })
     }
 
@@ -698,6 +989,7 @@ impl<'a> History<'a> {
                     ));
                 }
                 Phase::Stopped(_) => return Ok(HistoryOutcome::Conflicted(self.conflicts()?)),
+                Phase::Paused(_) => return Ok(HistoryOutcome::Paused),
                 Phase::Publishing { result, .. } => {
                     let expected = state.head();
                     let next = self.result_head(state, result);
@@ -706,7 +998,7 @@ impl<'a> History<'a> {
                     if head != next || id != Some(result) {
                         self.move_head(&expected, state.current, &next, result, None)?;
                     }
-                    if state.action(state.position) != ReplayAction::Pick {
+                    if state.action(state.position).folds() {
                         failpoint("integration.autosquash-after-ref")?;
                     }
                     failpoint("integration.after-ref")?;
@@ -717,8 +1009,42 @@ impl<'a> History<'a> {
                     return Ok(HistoryOutcome::Complete);
                 }
                 Phase::Ready => {
-                    let plan = self.prepare(state)?;
-                    self.install(state, plan, false)?;
+                    if let Some(control) = state.control().cloned() {
+                        match control {
+                            Control::Break => {
+                                self.advance_paused(state, None, Some(Pause::Break))?
+                            }
+                            Control::Exec(command) => {
+                                let runner = self.runner()?;
+                                runner.validate_exec(&command)?;
+                                self.advance_paused(state, None, Some(Pause::Exec))?;
+                                failpoint("integration.interactive-before-exec")?;
+                                if let Err(error) = runner.exec(&command) {
+                                    self.sync_interactive_todo(state)?;
+                                    return Err(error.into());
+                                }
+                                self.resume_pause(state)?;
+                            }
+                            Control::Label(label) => {
+                                state
+                                    .interactive
+                                    .as_mut()
+                                    .ok_or(WorkflowError::Malformed("rebase state"))?
+                                    .labels
+                                    .insert(label, state.current);
+                                self.advance(state, None)?;
+                            }
+                            Control::Reset(_) | Control::Merge { .. } => {
+                                let plan = self.prepare(state)?;
+                                self.install(state, plan, false)?;
+                            }
+                        }
+                    } else if state.action(state.position) == ReplayAction::Drop {
+                        self.advance(state, None)?;
+                    } else {
+                        let plan = self.prepare(state)?;
+                        self.install(state, plan, false)?;
+                    }
                 }
             }
         }
@@ -738,14 +1064,19 @@ impl<'a> History<'a> {
         if indexed(&snapshot.decode(&self.local)?.entries)? != ours {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
-        let target = state.todo[state.position];
-        let moving =
-            state.fast_forward || (state.kind == HistoryKind::Rebase && state.position == 0);
+        let target = match state.control() {
+            Some(Control::Reset(label) | Control::Merge { label, .. }) => state.label_id(label)?,
+            _ => state.todo[state.position],
+        };
+        let moving = state.fast_forward
+            || (state.kind == HistoryKind::Rebase && state.position == 0)
+            || matches!(state.control(), Some(Control::Reset(_)));
         let (plan, request, second) = if moving {
             (
                 IntegrationPlan::clean(self.local.tree(Some(target))?),
                 if state.replaying_root() {
-                    Some(replay_change(&self.db, state.kind, target)?.request(self.request))
+                    let change = replay_change(&self.db, state.kind, target)?;
+                    Some(self.replay_request(state, change)?)
                 } else {
                     None
                 },
@@ -761,6 +1092,27 @@ impl<'a> History<'a> {
                     request,
                     Some(target),
                 )
+            } else if let Some(Control::Merge {
+                label,
+                original,
+                edit,
+            }) = state.control()
+            {
+                let mut request = self.request.clone();
+                request.message = if let Some(original) = original {
+                    commit_message(&read_commit(&self.db, *original)?.data).to_vec()
+                } else {
+                    [b"Merge ".as_slice(), label, b"\n"].concat()
+                };
+                if *edit {
+                    request.message = self.edited_message(&request.message)?;
+                }
+                (
+                    Some(self.base(state.current, target)?),
+                    Some(target),
+                    request,
+                    Some(target),
+                )
             } else {
                 let change = replay_change(&self.db, state.kind, target)?;
                 let (base, theirs) = (change.base, change.theirs);
@@ -770,6 +1122,8 @@ impl<'a> History<'a> {
             let theirs = self.local.tree(theirs)?;
             let theirs_label = if state.kind == HistoryKind::Merge {
                 state.label.clone()
+            } else if let Some(Control::Merge { label, .. }) = state.control() {
+                label.clone()
             } else {
                 replay_label(&self.db, state.kind, target)?
             };
@@ -810,41 +1164,78 @@ impl<'a> History<'a> {
     fn replay_request(&self, state: &State, change: ReplayChange) -> Result<CommitRequest, Error> {
         let mut request = change.request(self.request);
         let action = state.action(state.position);
-        if action != ReplayAction::Pick {
+        if action.folds() {
             let previous = read_commit(&self.db, state.current)?;
             let message = commit_message(&previous.data);
             let author = headers(&previous.data, b"author ")
                 .next()
                 .ok_or(WorkflowError::Malformed("autosquash target author"))?;
             request.author = parse_signature(author)?;
-            request.message = if action == ReplayAction::Fixup {
-                message.to_vec()
-            } else {
-                let additional = request
-                    .message
+            let body = |message: &[u8]| {
+                message
                     .split(|&byte| byte == b'\n')
                     .skip_while(|line| line.trim_ascii().is_empty())
                     .skip_while(|line| !line.trim_ascii().is_empty())
                     .skip_while(|line| line.trim_ascii().is_empty())
                     .collect::<Vec<_>>()
-                    .join(&b'\n');
-                if additional.trim_ascii().is_empty() {
-                    message.to_vec()
-                } else {
-                    [
-                        message.trim_ascii_end(),
-                        b"\n\n",
-                        additional.trim_ascii_end(),
-                        b"\n",
-                    ]
-                    .concat()
+                    .join(&b'\n')
+            };
+            request.message = match action {
+                ReplayAction::Fixup => message.to_vec(),
+                ReplayAction::FixupEdit | ReplayAction::FixupReplace => {
+                    if request.message.starts_with(b"amend! ") {
+                        body(&request.message)
+                    } else {
+                        request.message
+                    }
+                }
+                ReplayAction::Squash => {
+                    let additional = if request.message.starts_with(b"squash! ") {
+                        body(&request.message)
+                    } else {
+                        request.message
+                    };
+                    if additional.trim_ascii().is_empty() {
+                        message.to_vec()
+                    } else {
+                        [
+                            message.trim_ascii_end(),
+                            b"\n\n",
+                            additional.trim_ascii_end(),
+                            b"\n",
+                        ]
+                        .concat()
+                    }
+                }
+                ReplayAction::Pick
+                | ReplayAction::Reword
+                | ReplayAction::Edit
+                | ReplayAction::Drop => {
+                    return Err(WorkflowError::Malformed("rebase action").into());
                 }
             };
             if request.message.len() > LIMIT {
                 return Err(WorkflowError::Limit("autosquash message").into());
             }
         }
+        if !matches!(state.phase, Phase::Stopped(_))
+            && (action == ReplayAction::Reword
+                || action == ReplayAction::FixupEdit
+                || action == ReplayAction::Squash
+                    && state.interactive.is_some()
+                    && !state.action(state.position + 1).folds())
+        {
+            request.message = self.edited_message(&request.message)?;
+        }
         Ok(request)
+    }
+
+    fn edited_message(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let message = self.runner()?.edit_message(message)?;
+        if message.len() > LIMIT || message.contains(&0) || message.trim_ascii().is_empty() {
+            return Err(WorkflowError::Malformed("interactive rebase commit message").into());
+        }
+        Ok(message)
     }
 
     fn install(&self, state: &mut State, prepared: Prepared, starting: bool) -> Result<(), Error> {
@@ -913,7 +1304,14 @@ impl<'a> History<'a> {
             Some(
                 if worktree == tree_id(&self.db, state.current)?
                     && second.is_none()
-                    && state.action(state.position) != ReplayAction::Squash
+                    && !matches!(
+                        state.action(state.position),
+                        ReplayAction::Squash
+                            | ReplayAction::Reword
+                            | ReplayAction::Edit
+                            | ReplayAction::FixupEdit
+                            | ReplayAction::FixupReplace
+                    )
                     && !state.replaying_root()
                     && !self.keeps_empty(state, target)?
                 {
@@ -957,7 +1355,7 @@ impl<'a> History<'a> {
         drop(branch_lock);
         drop(packed_guard);
         drop(head_lock);
-        if !conflict && state.action(state.position) != ReplayAction::Pick {
+        if !conflict && state.action(state.position).folds() {
             failpoint("integration.autosquash-after-index")?;
         }
         failpoint(if conflict {
@@ -973,7 +1371,7 @@ impl<'a> History<'a> {
     }
 
     fn keeps_empty(&self, state: &State, target: Oid) -> Result<bool, Error> {
-        if !state.keep_empty || state.action(state.position) != ReplayAction::Pick {
+        if !state.keep_empty || state.action(state.position).folds() {
             return Ok(false);
         }
         let old_tree = match single_parent(&self.db, target)? {
@@ -1040,7 +1438,7 @@ impl<'a> History<'a> {
     fn commit_resolution(
         &self,
         state: &mut State,
-        signer: Option<&crate::signing::Signer>,
+        signer: Option<&crate::signing::Signer<'_>>,
         message: Option<&[u8]>,
     ) -> Result<CommitOutcome, Error> {
         let Phase::Stopped(worktree) = state.phase else {
@@ -1056,7 +1454,8 @@ impl<'a> History<'a> {
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         let tree = indexed(&snapshot.decode(&self.local)?.entries)?;
         self.repo.rerere_automatic()?;
-        let mut request = if state.kind == HistoryKind::Merge {
+        let merging = matches!(state.control(), Some(Control::Merge { .. }));
+        let mut request = if state.kind == HistoryKind::Merge || merging {
             self.request.clone()
         } else {
             self.replay_request(
@@ -1070,7 +1469,11 @@ impl<'a> History<'a> {
             request.message = read(&self.local.git, MESSAGE, LIMIT)?
                 .ok_or(WorkflowError::Malformed("MERGE_MSG"))?;
         }
-        let second = (state.kind == HistoryKind::Merge).then(|| state.todo[state.position]);
+        let second = if let Some(Control::Merge { label, .. }) = state.control() {
+            Some(state.label_id(label)?)
+        } else {
+            (state.kind == HistoryKind::Merge).then(|| state.todo[state.position])
+        };
         for leaf in tree.values() {
             blob(&self.db, leaf.oid)?;
             self.local.sync_object(leaf.oid)?;
@@ -1092,7 +1495,7 @@ impl<'a> History<'a> {
         if state.manual_merge_commit {
             failpoint("integration.manual-merge-before-ref")?;
         }
-        if state.action(state.position) != ReplayAction::Pick {
+        if state.action(state.position).folds() {
             failpoint("integration.autosquash-before-resolved-ref")?;
         }
         self.move_head(
@@ -1102,7 +1505,7 @@ impl<'a> History<'a> {
             result,
             None,
         )?;
-        if state.action(state.position) != ReplayAction::Pick {
+        if state.action(state.position).folds() {
             failpoint("integration.autosquash-after-ref")?;
         }
         self.advance(state, Some(result))?;
@@ -1143,7 +1546,7 @@ impl<'a> History<'a> {
     ) -> Result<(Vec<u8>, Option<Oid>), Error> {
         let parent = if state.replaying_root() {
             None
-        } else if state.action(state.position) == ReplayAction::Pick {
+        } else if !state.action(state.position).folds() {
             Some(state.current)
         } else {
             single_parent(&self.db, state.current)?
@@ -1313,6 +1716,20 @@ impl<'a> History<'a> {
     }
 
     fn rebase_todo(&self, state: &State, dir: &Anchor) -> Result<(), Error> {
+        if state.interactive.is_some() {
+            let first = usize::from(!state.root_replay);
+            let current = state.position
+                + usize::from(matches!(
+                    state.phase,
+                    Phase::Applying(_) | Phase::Stopped(_)
+                ));
+            let split = current.max(first);
+            let done = self.render_todo(state, first..split)?;
+            let todo = self.render_todo(state, split..state.todo.len())?;
+            write_file(dir, b"git-rebase-todo", &todo)?;
+            write_file(dir, b"done", &done)?;
+            return Ok(());
+        }
         let mut todo = Vec::new();
         let mut done = Vec::new();
         for (position, &commit) in state
@@ -1387,10 +1804,22 @@ impl<'a> History<'a> {
     }
 
     fn advance(&self, state: &mut State, result: Option<Oid>) -> Result<(), Error> {
+        let pause = (state.action(state.position) == ReplayAction::Edit && result.is_some())
+            .then_some(Pause::Edit);
+        self.advance_paused(state, result, pause)
+    }
+
+    fn advance_paused(
+        &self,
+        state: &mut State,
+        result: Option<Oid>,
+        pause: Option<Pause>,
+    ) -> Result<(), Error> {
         self.clear_stop(state.kind)?;
         let rewritten = result.filter(|&id| {
             (state.position != 0 || state.root_replay)
                 && (id != state.current || state.replaying_root())
+                && state.control().is_none()
         });
         if let Some(rewrites) = &mut state.rewrites {
             rewrites.push(rewritten);
@@ -1401,10 +1830,10 @@ impl<'a> History<'a> {
         let next = state.position + 1;
         if !state.updates.is_empty()
             && (state.position != 0 || state.root_replay)
-            && state.action(next) == ReplayAction::Pick
+            && !state.action(next).folds()
         {
             let mut first = state.position;
-            while first != 0 && state.action(first) != ReplayAction::Pick {
+            while first != 0 && state.action(first).folds() {
                 first -= 1;
             }
             for id in &state.todo[first..next] {
@@ -1414,12 +1843,25 @@ impl<'a> History<'a> {
             }
         }
         state.position = next;
-        state.phase = Phase::Ready;
+        state.phase = pause.map_or(Phase::Ready, Phase::Paused);
         self.write_state(state)?;
+        if state.interactive.is_some() {
+            if matches!(pause, Some(Pause::Break | Pause::Edit)) {
+                self.sync_interactive_todo(state)?;
+            }
+            failpoint("integration.interactive-advanced")?;
+        }
         if state.rewrites.is_some() && rewritten.is_some() {
             failpoint("integration.rewrite-recorded")?;
         }
         Ok(())
+    }
+
+    fn sync_interactive_todo(&self, state: &State) -> Result<(), Error> {
+        // The journal holds the authoritative cursor. Render the commit
+        // subjects only when returning control to the operator.
+        let dir = self.local.git.sub(REBASE)?;
+        self.rebase_todo(state, &dir)
     }
 
     fn clear_stop(&self, kind: HistoryKind) -> Result<(), Error> {
@@ -1590,7 +2032,7 @@ impl<'a> History<'a> {
         let target = self.local.tree(Some(destination))?;
         let mut source = self.local.tree(Some(state.current))?;
         let planned = match state.phase {
-            Phase::Ready => None,
+            Phase::Ready | Phase::Paused(_) => None,
             Phase::Applying(tree)
             | Phase::Stopped(tree)
             | Phase::Publishing { worktree: tree, .. } => Some(tree),
@@ -1863,6 +2305,10 @@ fn autosquash_plan(
             .or_else(|| {
                 dest.strip_prefix(b"squash! ")
                     .map(|name| (ReplayAction::Squash, name))
+            })
+            .or_else(|| {
+                dest.strip_prefix(b"amend! ")
+                    .map(|name| (ReplayAction::FixupReplace, name))
             })
         {
             if action == ReplayAction::Pick {

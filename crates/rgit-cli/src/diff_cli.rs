@@ -20,6 +20,8 @@ use crate::{
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct DiffArgs {
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     #[arg(long, alias = "staged", conflicts_with = "no_index")]
     cached: bool,
     #[arg(long, group = "diff_exclusive")]
@@ -73,7 +75,12 @@ pub(crate) struct DiffArgs {
 }
 
 impl DiffArgs {
-    pub(crate) fn run(&self, directory: &Path, out: &mut impl Write) -> Result<u8> {
+    pub(crate) fn run(
+        &self,
+        directory: &Path,
+        overrides: &[OsString],
+        out: &mut impl Write,
+    ) -> Result<u8> {
         let filter = DiffFilter::parse(self.diff_filter.as_deref().unwrap_or_default())?;
         let style = if self.quiet || self.check {
             HistoryDiff::None
@@ -116,6 +123,11 @@ impl DiffArgs {
             raw: self.raw || self.no_index && self.name_status,
             check: self.check && !self.quiet,
         };
+        let repo = if self.no_index {
+            crate::external_git::discover(directory)?
+        } else {
+            Some(Repository::discover_history(directory)?)
+        };
         let (report, hash) = if self.no_index {
             let inputs = self.revisions.iter().chain(&self.paths).collect::<Vec<_>>();
             let [left, right] = inputs.as_slice() else {
@@ -130,7 +142,7 @@ impl DiffArgs {
                 Err(error) => return Err(error.into()),
             }
         } else {
-            let repo = Repository::discover_history(directory)?;
+            let repo = repo.as_ref().ok_or("diff requires a repository")?;
             let source = match (self.cached, self.revisions.as_slice()) {
                 (false, []) => DiffSource::IndexToWorktree,
                 (true, []) => DiffSource::HeadToIndex,
@@ -139,14 +151,20 @@ impl DiffArgs {
                 (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
                 _ => return Err("diff --cached accepts at most one revision".into()),
             };
-            let paths = investigation::paths(&repo, directory, &self.paths)?;
+            let paths = investigation::paths(repo, directory, &self.paths)?;
             (
                 repo.diff_report(source, &paths, &request)?,
                 repo.object_hash(),
             )
         };
         if !self.quiet {
-            self.print(&report, hash, out)?;
+            let color = !report.diff.patch.is_empty()
+                && !self.nul
+                && self
+                    .color
+                    .mode(b"diff", directory, repo.as_ref(), overrides)?
+                    .enabled();
+            self.print(&report, hash, out, color)?;
         }
         out.flush()?;
         Ok(
@@ -159,7 +177,13 @@ impl DiffArgs {
         )
     }
 
-    fn print(&self, report: &DiffReport, hash: HashKind, out: &mut impl Write) -> Result<()> {
+    fn print(
+        &self,
+        report: &DiffReport,
+        hash: HashKind,
+        out: &mut impl Write,
+        color: bool,
+    ) -> Result<()> {
         if self.check {
             return print_issues(out, report);
         }
@@ -212,7 +236,7 @@ impl DiffArgs {
             }
         }
         if self.stat || (!self.shortstat && !self.numstat) {
-            pretty::diff(out, &report.diff)?;
+            pretty::diff_colored(out, &report.diff, color)?;
         }
         if self.shortstat {
             pretty::shortstat(out, &report.diff.stats)?;
