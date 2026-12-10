@@ -928,19 +928,50 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
     }
 }
 
+/// The committer of an implicit reflog entry: the configured identity, with
+/// `rgit <rgit@localhost>` for a missing name or email.
+fn implicit_identity(repo: &Repository, now: i64) -> Result<rgit_core::write::Signature> {
+    let value = |variable: &str, key: &str, default: &[u8]| -> Result<Vec<u8>> {
+        Ok(match std::env::var_os(variable) {
+            Some(value) => os_bytes(&value)?.to_vec(),
+            None => repo.config_bytes(key).unwrap_or_else(|| default.to_vec()),
+        })
+    };
+    crate::identity_from_values(
+        "COMMITTER",
+        now,
+        Some(value("GIT_COMMITTER_NAME", "user.name", b"rgit")?),
+        Some(value(
+            "GIT_COMMITTER_EMAIL",
+            "user.email",
+            b"rgit@localhost",
+        )?),
+    )
+}
+
 fn symbolic_ref(repo: &Repository, out: &mut impl Write, args: &SymbolicRef) -> Result<u8> {
     let name = os_bytes(&args.name)?;
     if let Some(target) = args.target.as_deref().map(os_bytes).transpose()? {
         if args.delete {
             return Err("symbolic-ref -d accepts one name".into());
         }
-        // Like Git, a HEAD switch is logged without `-m` in a worktree
-        // repository unless core.logAllRefUpdates is false.
-        let implicit = (args.reason.is_none()
-            && name == b"HEAD"
-            && repo.work_dir().is_some()
-            && repo.config_bool("core.logallrefupdates")? != Some(false))
-        .then(OsString::new);
+        // Like Git, a HEAD switch is logged without `-m` when
+        // core.logAllRefUpdates is `always` or true, or unset in a worktree
+        // repository, or when HEAD already has a log (PWR-504).
+        let log_all = if repo
+            .config_bytes("core.logallrefupdates")
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"always"))
+        {
+            true
+        } else {
+            repo.config_bool("core.logallrefupdates")?
+                .unwrap_or(!repo.is_bare())
+        };
+        // An existing HEAD log is always appended to, even when
+        // core.logAllRefUpdates is false, as in Git.
+        let logged =
+            name == b"HEAD" && (log_all || !repo.reflog(BStr::new(b"HEAD"), 1)?.1.is_empty());
+        let implicit = (args.reason.is_none() && logged).then(OsString::new);
         let log = args
             .reason
             .as_ref()
@@ -950,8 +981,15 @@ fn symbolic_ref(repo: &Repository, out: &mut impl Write, args: &SymbolicRef) -> 
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_secs()
                     .try_into()?;
+                // An implicit entry never requires a configured identity:
+                // like `switch`, it falls back to rgit's reflog identity.
+                let committer = if args.reason.is_none() {
+                    implicit_identity(repo, now)?
+                } else {
+                    identity(repo, "COMMITTER", now)?
+                };
                 Ok::<_, Box<dyn std::error::Error>>(RefLog {
-                    committer: identity(repo, "COMMITTER", now)?,
+                    committer,
                     message: os_bytes(reason)?.to_vec(),
                 })
             })

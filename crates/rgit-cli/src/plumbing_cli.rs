@@ -409,14 +409,32 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
     for (index, default) in defaults.iter().enumerate() {
         labels.push(os_bytes(args.labels.get(index).unwrap_or(default))?);
     }
+    // Inside a repository the default style is `merge.conflictStyle`, as in
+    // Git; outside one it is `merge` (PWR-504).
+    // An invalid value is fatal even with an explicit style option.
+    let configured = crate::metadata_cli::optional_repo(directory)?
+        .and_then(|repo| repo.config_bytes("merge.conflictstyle"));
+    let configured = match configured.as_deref() {
+        None | Some(b"merge") => ConflictStyle::Merge,
+        Some(b"diff3") => ConflictStyle::Diff3,
+        Some(b"zdiff3") => ConflictStyle::Zdiff3,
+        Some(value) => {
+            eprintln!(
+                "error: unknown style '{}' given for 'merge.conflictstyle'",
+                String::from_utf8_lossy(value)
+            );
+            return Ok(128);
+        }
+    };
+    let style = if args.diff3 {
+        ConflictStyle::Diff3
+    } else if args.zdiff3 {
+        ConflictStyle::Zdiff3
+    } else {
+        configured
+    };
     let options = FileOptions {
-        style: if args.diff3 {
-            ConflictStyle::Diff3
-        } else if args.zdiff3 {
-            ConflictStyle::Zdiff3
-        } else {
-            ConflictStyle::Merge
-        },
+        style,
         favor: if args.ours {
             Favor::Ours
         } else if args.theirs {

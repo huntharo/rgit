@@ -1215,7 +1215,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
 | `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--left-only`, `--right-only`, `--cherry-mark`, `--cherry-pick`, `--cherry`, `--boundary`, `--ancestry-path`, `--topo-order`, `--date-order`, `--author-date-order`, `--count`, `--objects`, `--objects-edge`, `--filter=<spec>`, `--missing=<action>`, `--disk-usage[=human]`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
-| `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` in a non-bare repository logs an entry with an empty message unless `core.logAllRefUpdates` is false. |
+| `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` logs an entry with an empty message when `core.logAllRefUpdates` is `always` or true, unset in a non-bare repository, or when HEAD already has a log. Without a configured identity that entry uses `rgit <rgit@localhost>`, as `switch` does. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
 | `check-attr [-a] [-z] [--stdin] [--cached] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. `--cached` reads `.gitattributes` only from the index, also in bare repositories. Named attributes include unspecified values. |
 | `submodule [status] [--cached] [--recursive] [--] [<path>...]` | Report indexed gitlinks as uninitialized, clean, different or unmerged, with paths relative to the current directory. `--cached` reports and describes the recorded commit. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
@@ -1253,7 +1253,12 @@ repository-local `protocol.*` setting refuses the transport, where C Git
 would honor it. Local submodule fixtures therefore need
 `-c protocol.file.allow=always` or the equivalent global setting, as with C Git. Module
 names and worktree paths are confined to anchored roots. URL resolution
-uses the superproject remote for dot-relative module URLs. New modules use
+uses the superproject remote for dot-relative module URLs, including
+scp-like `[user@]host:path` remotes and URLs without a path. A relative URL
+that climbs above the remote's root is refused, where C Git would produce a
+URL such as `ssh://sub`. Checking out modules (`add`, `update`) from a
+linked worktree is refused before any write: rgit keeps no per-worktree
+module repositories under `worktrees/<id>/modules`. New modules use
 the superproject's object and ref formats. Checkout uses the indexed Gitlink
 even when the remote's default branch has advanced. Submodule-specific
 writes require an absorbed module for an existing checkout, and refuse
@@ -1296,7 +1301,9 @@ directory is a deletion. `--ignore-submodules[=none|untracked|dirty|all]`
 overrides `submodule.<name>.ignore` from repository configuration, then
 `.gitmodules`, then `diff.ignoreSubmodules`. `all` also hides staged gitlink
 changes. As in C Git, diff ignores untracked module content unless `none` is
-selected.
+selected, `status -uno` hides untracked content inside modules, and each
+nested module keeps the `ignore` setting from its own superproject's
+configuration; the outer mode only limits how deeply a module is scanned.
 
 Patches show `Subproject commit <id>` lines, with `-dirty` for a modified
 checkout and no index line when the commit is unchanged. Statistics count
@@ -1344,7 +1351,7 @@ boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
 
 | Invocation | Contract |
 | --- | --- |
-| `merge-file [-p] [-q] [-L <label>...] [--diff3\|--zdiff3] [--ours\|--theirs\|--union] [--marker-size=<n>] <current> <base> <other>` | Three-way merge of three files, inside or outside a repository. Without `-p`, replace `<current>` through `<current>.lock` and an atomic rename that keeps its permissions and refuses if the file changed after it was read. Exit with the conflict count, at most 127. A missing or binary input exits 255 and more than three labels exit 129. |
+| `merge-file [-p] [-q] [-L <label>...] [--diff3\|--zdiff3] [--ours\|--theirs\|--union] [--marker-size=<n>] <current> <base> <other>` | Three-way merge of three files, inside or outside a repository. Inside a repository the default style is `merge.conflictStyle`; an invalid value exits 128. Without `-p`, replace `<current>` through `<current>.lock` and an atomic rename that keeps its permissions and refuses if the file changed after it was read. Exit with the conflict count, at most 127. A missing or binary input exits 255 and more than three labels exit 129. |
 | `stripspace [-s\|--strip-comments] [-c\|--comment-lines]` | Clean up stdin as Git's message cleanup does, or comment every line. The comment string comes from `core.commentChar` (or `core.commentString`), with `#` for `auto` or outside a repository. |
 | `update-index --unresolve <path>...` | Restore the conflict stages recorded for each resolved path and drop its record. Paths without a record are left unchanged. |
 | `checkout -m\|--merge -- <path>...` | Re-create conflicted merges from the index stages. A resolved path with a resolve-undo record is first unmerged. Conflict text uses `ours`, `base` and `theirs` labels and `merge.conflictStyle`. Other paths are checked out from the index. |
@@ -1354,8 +1361,9 @@ object IDs for SHA-1 and SHA-256. Writers that edit the index in place keep
 the records and record each conflict stage that leaves the index: `add`
 during a stopped rgit merge or mailbox replay, `rm`, `mv`, `restore`,
 `checkout [<tree-ish>] -- <path>`, `commit`, and every `update-index` mode.
-Like Git, `read-tree`, `reset`, branch checkout and merges that rebuild the
-index from trees discard the records. Records are sorted by path, with an
+Like Git, `read-tree`, `reset --hard`, branch checkout and merges that
+rebuild the index from trees discard the records; a mixed `reset` keeps them
+and records the conflict stages it drops. Records are sorted by path, with an
 absent stage written as mode `0`. Version 4 indexes include the extension
 header in the end-of-index-entry hash. `rm` resolves a conflicted path
 without a content check and removes its worktree file unless `--cached`.
@@ -1651,8 +1659,10 @@ ASCII POSIX character classes and bounded repetition. Backreferences and
 locale-specific collation are outside this contract.
 
 `log -L <start>,<end>:<path>` and `-L <start>,+<count>:<path>` trace a
-numeric line range backward from a single starting revision. The log shows
-the changed part of the history with range-relative patch hunks. `-s`
+numeric line range backward from a single starting revision, following
+renames, in topological order. The log shows the changed part of the history
+with range-relative patch hunks. A merge that changes the range against every
+followed parent is listed without a patch. `-s`
 suppresses the hunks. Line history accepts one range on a regular text file.
 Regex and function-name endpoints, pickaxe combinations, and diffstats
 are outside this contract. Line alignment can differ on ambiguous edits.

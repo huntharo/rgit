@@ -1472,6 +1472,7 @@ pub(crate) fn render_change(
 
 pub(crate) fn render_line_trace(
     output: &mut Vec<u8>,
+    from: &[u8],
     path: &[u8],
     old: Option<&Version>,
     new: &Version,
@@ -1481,7 +1482,7 @@ pub(crate) fn render_line_trace(
     render_pair(
         output,
         &DiffPair {
-            from: path,
+            from,
             to: path,
             old,
             new: Some(new),
