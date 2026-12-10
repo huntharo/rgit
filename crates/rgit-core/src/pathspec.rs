@@ -998,7 +998,15 @@ fn validate_item(item: &Pathspec) -> Result<(), Error> {
     if literal.is_empty() {
         return Ok(());
     }
-    crate::inspection::validate_path(literal)
+    if item.is_plain() {
+        // Literal paths keep the platform filename policy they always had.
+        crate::inspection::validate_path(literal)
+    } else {
+        // A magic item only has to be safe: `.git` aliases, `.`/`..` and
+        // empty components refuse, while a name this platform cannot store
+        // (`:(literal)a*` on Windows) simply matches nothing.
+        crate::inspection::validate_git_path(literal)
+    }
 }
 
 #[cfg(test)]

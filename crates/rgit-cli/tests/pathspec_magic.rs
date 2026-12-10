@@ -9,12 +9,24 @@ use std::{
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+/// An empty global configuration. rgit opens `GIT_CONFIG_GLOBAL` through
+/// its anchored file layer, which cannot open the Windows `NUL` device, so
+/// Windows uses a path that never exists instead (C Git treats a missing
+/// global file as empty).
+fn null_config() -> std::ffi::OsString {
+    if cfg!(windows) {
+        std::env::temp_dir()
+            .join("rgit-pathspec-magic-absent-global-config")
+            .into_os_string()
+    } else {
+        "/dev/null".into()
+    }
+}
 
 fn isolate(command: &mut Command) -> &mut Command {
     command
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", NULL_CONFIG)
+        .env("GIT_CONFIG_GLOBAL", null_config())
         .env("GIT_CONFIG_COUNT", "0")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_DIR")

@@ -198,6 +198,11 @@ fn every_short_magic_byte_is_partitioned() {
                 ))
             ),
             b'(' => {}
+            // Windows spells `\` as a directory separator, so `:\z` names `z`.
+            b'\\' if cfg!(windows) => assert_eq!(
+                result.map(|spec| (spec.magic, spec.pattern)),
+                Ok((Magic::default(), b"z".to_vec())),
+            ),
             _ => assert_eq!(
                 result.map(|spec| (spec.magic, spec.pattern)),
                 Ok((Magic::default(), vec![byte, b'z'])),
@@ -350,7 +355,11 @@ fn selection_matches_c_git_black_box_observations() {
     );
     assert_eq!(select(&[":(glob)dir/**/z.c"], TREE), ["dir/sub/z.c"]);
     assert_eq!(select(&[":(glob)**/sub"], TREE), Vec::<String>::new());
-    assert_eq!(select(&["d\\ir/file"], TREE), ["dir/file"]);
+    // A backslash escapes the next byte, except on Windows where it
+    // separates directories before matching.
+    if !cfg!(windows) {
+        assert_eq!(select(&["d\\ir/file"], TREE), ["dir/file"]);
+    }
     assert_eq!(select(&[":(icase,glob)*.TXT"], TREE), ["a.txt"]);
     assert_eq!(select(&[":(icase)A[.]TXT"], TREE), ["a.txt"]);
     assert_eq!(select(&["dir/x.txt/"], TREE), Vec::<String>::new());
