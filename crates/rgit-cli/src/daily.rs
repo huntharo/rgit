@@ -3,6 +3,7 @@ use std::{ffi::OsString, io::Write, path::Path};
 use clap::{ArgGroup, Args, Subcommand};
 use rgit_core::{
     Repository,
+    history_filter::LineTrace,
     log_show::{Decorate, HistoryDiff, HistoryOptions},
     signing::{Signing, gpg},
     write::LocalRepository,
@@ -52,14 +53,22 @@ pub struct Log {
     stat: bool,
     #[arg(short = 'p', long, group = "log_diff")]
     patch: bool,
+    #[arg(short = 's', long, group = "log_diff")]
+    no_patch: bool,
     #[arg(long, group = "log_diff")]
     name_only: bool,
     #[arg(long, group = "log_diff")]
     name_status: bool,
     #[command(flatten)]
     similarity: crate::diff_cli::SimilarityArgs,
-    #[arg(short = 'S')]
+    #[arg(short = 'S', conflicts_with = "pickaxe_lines")]
     pickaxe: Option<OsString>,
+    #[arg(short = 'G')]
+    pickaxe_lines: Option<OsString>,
+    #[arg(long, requires = "pickaxe")]
+    pickaxe_regex: bool,
+    #[arg(short = 'L', value_name = "START,END:FILE")]
+    line_trace: Option<OsString>,
     #[arg(long)]
     pickaxe_all: bool,
     #[arg(long)]
@@ -299,19 +308,46 @@ pub fn run(
                 args.filters.has_identity_pattern(),
             )?;
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
-            let paths = if args.paths.is_empty() {
+            let (revisions, path_args) = if args.follow && args.paths.is_empty() {
+                let (path, revisions) = args
+                    .revisions
+                    .split_last()
+                    .ok_or("--follow requires one file path")?;
+                (revisions, std::slice::from_ref(path))
+            } else {
+                (args.revisions.as_slice(), args.paths.as_slice())
+            };
+            let paths = if path_args.is_empty() {
                 Vec::new()
             } else {
-                relative(&args.paths)?
+                relative(path_args)?
             };
+            let line_trace = args
+                .line_trace
+                .as_deref()
+                .map(|input| -> Result<LineTrace> {
+                    let input: &[u8] = os_bytes(input)?;
+                    let colon = input
+                        .iter()
+                        .position(|&byte| byte == b':')
+                        .ok_or("-L requires start,end:path")?;
+                    let path = if repo.work_dir().is_some() {
+                        let prefix = worktree_prefix(&repo, directory)?;
+                        repo_relative(&prefix, rgit_core::BStr::new(&input[colon + 1..]))?
+                    } else {
+                        input[colon + 1..].to_vec()
+                    };
+                    Ok(LineTrace::new(path, &input[..colon])?)
+                })
+                .transpose()?;
             let diff = if args.stat {
                 HistoryDiff::Stat
-            } else if args.patch {
-                HistoryDiff::Patch
             } else if args.name_only {
                 HistoryDiff::NameOnly
             } else if args.name_status {
                 HistoryDiff::NameStatus
+            } else if args.patch || line_trace.is_some() && !args.no_patch {
+                HistoryDiff::Patch
             } else {
                 HistoryDiff::None
             };
@@ -322,8 +358,7 @@ pub fn run(
                     _ => Decorate::No,
                 },
             );
-            let revisions = args
-                .revisions
+            let revisions = revisions
                 .iter()
                 .map(|name| os_bytes(name))
                 .collect::<Result<Vec<_>>>()?;
@@ -342,6 +377,14 @@ pub fn run(
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
+                    pickaxe_regex: args.pickaxe_regex,
+                    pickaxe_lines: args
+                        .pickaxe_lines
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                    line_trace: line_trace.as_ref(),
                     pickaxe_all: args.pickaxe_all,
                     follow: args.follow,
                     decorate,

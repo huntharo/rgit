@@ -110,8 +110,17 @@ pub(crate) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>, Error> 
 /// Inflate one stream, leaving any later pack entries unread.
 pub(super) fn inflate_stream(input: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, Error> {
     let mut stream = Inflate::new(true, 15);
-    let mut output = Vec::new();
     let mut scratch = [0; 32 * 1024];
+    inflate_buffered(input, limit, &mut stream, &mut scratch)
+}
+
+pub(super) fn inflate_buffered(
+    input: &mut impl BufRead,
+    limit: usize,
+    stream: &mut Inflate,
+    scratch: &mut [u8],
+) -> Result<Vec<u8>, Error> {
+    let mut output = Vec::new();
     loop {
         let available = (limit - output.len() + 1).min(scratch.len());
         let before = stream.total_in();

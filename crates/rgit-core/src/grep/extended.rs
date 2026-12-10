@@ -1,6 +1,6 @@
 //! Bounded Thompson NFA for byte-oriented extended regular expressions.
 
-use std::collections::BinaryHeap;
+use std::{collections::BinaryHeap, ops::Range};
 
 use super::{Atom, Error, charge, parse_class, platform_escape, word_end, word_start};
 
@@ -75,13 +75,18 @@ impl Parser<'_> {
                 b'$' => Expr::End,
                 b'[' => {
                     let fold = self.fold;
-                    Expr::Atom(parse_class(&mut self.input, |byte| {
+                    let negated = self.input.starts_with(b"^");
+                    let mut atom = parse_class(&mut self.input, |byte| {
                         if fold {
                             byte.to_ascii_lowercase()
                         } else {
                             byte
                         }
-                    })?)
+                    })?;
+                    if negated && let Atom::Class(members) = &mut atom {
+                        members[usize::from(b'\n')] = false;
+                    }
+                    Expr::Atom(atom)
                 }
                 b'\\' => {
                     let (&escaped, rest) = self.input.split_first().ok_or_else(invalid)?;
@@ -162,7 +167,7 @@ pub(crate) struct Regex {
 }
 
 impl Regex {
-    pub(super) fn compile(raw: &[u8], fold: bool) -> Result<Self, Error> {
+    pub(crate) fn compile(raw: &[u8], fold: bool) -> Result<Self, Error> {
         if raw.len() > MAX_PATTERN {
             return Err(invalid());
         }
@@ -327,6 +332,96 @@ impl Regex {
         }
         Ok(false)
     }
+    /// Nonoverlapping matches, with line anchors in the whole blob. A
+    /// zero-width match advances one byte so it cannot match itself again.
+    pub(crate) fn count(&self, bytes: &[u8], fold: bool, work: &mut usize) -> Result<usize, Error> {
+        let mut scratch = Scratch::default();
+        let mut start = 0;
+        let mut count = 0;
+        while start < bytes.len() {
+            let Some(range) = self.find(bytes, start, fold, work, &mut scratch)? else {
+                break;
+            };
+            count += 1;
+            start = range.end.max(range.start + 1);
+        }
+        Ok(count)
+    }
+
+    fn find(
+        &self,
+        bytes: &[u8],
+        start: usize,
+        fold: bool,
+        work: &mut usize,
+        scratch: &mut Scratch,
+    ) -> Result<Option<Range<usize>>, Error> {
+        let Scratch {
+            active,
+            next,
+            seen,
+            generation,
+        } = scratch;
+        active.clear();
+        next.clear();
+        seen.resize(self.states.len(), (0, usize::MAX));
+        let mut best: Option<Range<usize>> = None;
+        for pos in start..=bytes.len() {
+            if best.is_none() {
+                active.push((self.start, pos));
+            }
+            *generation = generation.checked_add(1).ok_or_else(invalid)?;
+            let byte = bytes.get(pos).copied();
+            while let Some((state, begin)) = active.pop() {
+                *work = work
+                    .checked_sub(1)
+                    .ok_or(Error::UnsupportedCapability("pickaxe regex work limit"))?;
+                let (previous, origin) = seen[state];
+                if (previous == *generation && begin >= origin)
+                    || best.as_ref().is_some_and(|best| begin > best.start)
+                {
+                    continue;
+                }
+                seen[state] = (*generation, begin);
+                match &self.states[state] {
+                    State::Byte(atom, target) => {
+                        if byte.is_some_and(|b| {
+                            (!matches!(atom, Atom::Any) || b != b'\n')
+                                && atom.accepts(if fold { b.to_ascii_lowercase() } else { b })
+                        }) {
+                            next.push((*target, begin));
+                        }
+                    }
+                    State::Branch(a, b) => active.extend([(*a, begin), (*b, begin)]),
+                    State::Start(target) if pos == 0 || bytes.get(pos - 1) == Some(&b'\n') => {
+                        active.push((*target, begin));
+                    }
+                    State::End(target) if byte.is_none() || byte == Some(b'\n') => {
+                        active.push((*target, begin));
+                    }
+                    State::Accept => best = Some(begin..pos),
+                    State::Start(_) | State::End(_) => {}
+                }
+            }
+            if let Some(matched) = &best
+                && next.iter().all(|&(_, begin)| begin > matched.start)
+            {
+                break;
+            }
+            std::mem::swap(active, next);
+            // Process the earliest origin first to avoid revisiting equivalent states.
+            active.sort_unstable_by_key(|&(_, begin)| std::cmp::Reverse(begin));
+        }
+        Ok(best)
+    }
+}
+
+#[derive(Default)]
+struct Scratch {
+    active: Vec<(usize, usize)>,
+    next: Vec<(usize, usize)>,
+    seen: Vec<(usize, usize)>,
+    generation: usize,
 }
 
 fn push(states: &mut Vec<State>, state: State) -> Result<usize, Error> {
@@ -385,5 +480,38 @@ fn emit(
             }
             Ok(end)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_uses_leftmost_longest_nonoverlapping_matches() -> Result<(), Error> {
+        let mut work = 10_000;
+        for (pattern, input, count) in [
+            (&b"a|aa"[..], &b"aaaaa"[..], 3),
+            (b"^a{2,3}$", b"a\naa\naaa\naaaa\n", 2),
+            (b"[^a]+", b"x\nx\n", 2),
+            (b"a*", b"aab", 2),
+            (b"$", b"x\nx", 2),
+            (b"^$", b"x\n", 1),
+        ] {
+            assert_eq!(
+                Regex::compile(pattern, false)?.count(input, false, &mut work)?,
+                count
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compilation_and_matching_have_independent_work_bounds() -> Result<(), Error> {
+        assert!(Regex::compile(b"((){4096}){4096}", false).is_err());
+        let pattern = Regex::compile(b"^(a|aa)*b$", false)?;
+        assert!(pattern.count(&[b'a'; 1024], false, &mut 500).is_err());
+        assert_eq!(pattern.count(&[b'a'; 1024], false, &mut 32_000)?, 0);
+        Ok(())
     }
 }

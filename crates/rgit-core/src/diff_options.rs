@@ -7,7 +7,7 @@ use similar::{DiffOp, DiffTag, group_diff_ops};
 
 use crate::{Error, log_show::FileStat};
 
-mod alignment;
+pub(crate) mod alignment;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiffAlgorithm {
@@ -196,6 +196,15 @@ impl<'a> TextChanges<'a> {
         self.hunks.is_empty()
     }
 
+    pub(crate) fn changed_lines(&self) -> impl Iterator<Item = &[u8]> {
+        edits(self.hunks.iter().flatten()).flat_map(|op| {
+            self.old[op.old_range()]
+                .iter()
+                .chain(&self.new[op.new_range()])
+                .copied()
+        })
+    }
+
     pub(crate) fn count(&self, row: &mut FileStat) {
         for op in edits(self.hunks.iter().flatten()) {
             row.insertions += op.new_range().len();
@@ -329,7 +338,7 @@ fn hunk_range(range: Range<usize>) -> String {
     }
 }
 
-fn write_line(out: &mut Vec<u8>, prefix: u8, line: &[u8]) {
+pub(crate) fn write_line(out: &mut Vec<u8>, prefix: u8, line: &[u8]) {
     out.push(prefix);
     out.extend_from_slice(line);
     if !line.ends_with(b"\n") {

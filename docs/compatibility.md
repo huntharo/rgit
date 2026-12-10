@@ -148,7 +148,7 @@ signature contract.
 | Invocation | Contract |
 | --- | --- |
 | `blame [-L <first>,<last>] [--porcelain\|--line-porcelain] [-s] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
-| `bisect start [<bad> [<good>...]]`, `bisect good\|bad\|skip [<revision>]`, `bisect reset [<commit>]`, `bisect log` | Maintain an interactive session using C Git's state names on files or reftable refs. Read and write with SHA-1 or SHA-256. Refuse a dirty index or worktree, concurrent locks, custom terms, path-limited sessions and no-checkout sessions. |
+| `bisect start [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Dirty worktrees and indexes, concurrent locks, path-limited sessions and no-checkout sessions are refused. |
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
 | `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
@@ -177,6 +177,12 @@ replays the journal and returns without marking a new commit. After a process
 crash, confirm the previous writer is gone before removing its stale locks.
 The replay compares each state file under its lock and refuses unrelated
 worktree or index values. C Git can resume or reset a completed transition.
+`bisect run` uses the checked external execution boundary in [ADR 0007](decisions/0007-hardened-external-execution.md#bisect-test-programs).
+Status 0 marks the old state, 125 skips a candidate, and other statuses
+through 127 mark the new state. A higher status or a signal stops the run
+without marking that candidate. A retry after interrupted publication first
+replays the pending transition. Progress text and midpoint ties can differ
+from C Git. Each marking invocation accepts one revision.
 
 ## Patch exchange, search, notes and plumbing (experimental)
 
@@ -1313,7 +1319,7 @@ SSH diagnostics are the same in raw mode, with no extra message for unsigned
 objects in that mode.
 
 Worktree lock and unlock use an administrative marker. A locked worktree
-is protected from pruning and requires two `--force` flags to move.
+is protected from pruning and requires two `--force` flags to move or remove.
 Prune keeps existing worktrees and stale registrations with indexes newer
 than `--expire`. It accepts `now`, `never`, Unix seconds, ISO dates,
 and relative seconds through weeks. Dry runs leave bytes unchanged. A move
@@ -1467,6 +1473,21 @@ The source of product requirements is the
 [Rust Git engine project](https://linear.app/pwrdrvr/project/rust-git-engine-36a81e321166).
 
 ## History display and diff output
+
+`log --follow` traces one literal path across exact and similarity renames.
+`log -S <string>` selects changes in occurrence count. `--pickaxe-regex`
+counts matches of a byte-oriented extended expression. `log -G <regex>`
+matches added and removed text lines. `--pickaxe-all` retains other changes
+in a selected commit. Extended expressions support alternation, groups,
+ASCII POSIX character classes and bounded repetition. Backreferences and
+locale-specific collation are outside this contract.
+
+`log -L <start>,<end>:<path>` and `-L <start>,+<count>:<path>` trace a
+numeric line range backward from a single starting revision. The log shows
+the changed part of the history with range-relative patch hunks. `-s`
+suppresses the hunks. Line history accepts one range on a regular text file.
+Regex and function-name endpoints, pickaxe combinations, and diffstats
+are outside this contract. Line alignment can differ on ambiguous edits.
 
 `log --graph` lays out topologically ordered commits with ASCII parent lanes.
 It supports two-dot and symmetric ranges, octopus merges, decoration, custom

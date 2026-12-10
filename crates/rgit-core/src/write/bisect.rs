@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    io::Write,
+    io::{self, Write},
 };
 
 use rgit_kernel::{
@@ -11,7 +11,7 @@ use rgit_kernel::{
 };
 
 use crate::{
-    Error, ObjectId, Repository, UntrackedMode,
+    Error, GraphLimits, ObjectId, Repository, UntrackedMode,
     fsx::{Anchor, Kind},
     graph::commit_parents,
     inspection::store_corrupt,
@@ -35,6 +35,10 @@ const NAMES: &[u8] = b"BISECT_NAMES";
 const LOG: &[u8] = b"BISECT_LOG";
 const TERMS: &[u8] = b"BISECT_TERMS";
 const EXPECTED: &[u8] = b"BISECT_EXPECTED_REV";
+// A distinct journal key preserves replay of older reftable journals that
+// stored the expected revision in a regular state file.
+const TABLE_EXPECTED: &[u8] = b"@reftable:BISECT_EXPECTED_REV";
+const BISECT_HEAD: &[u8] = b"BISECT_HEAD";
 const ANCESTORS: &[u8] = b"BISECT_ANCESTORS_OK";
 const JOURNAL: &[u8] = b"rgit-bisect";
 const HEAD_LOG: &[u8] = b"logs/HEAD";
@@ -51,8 +55,127 @@ pub enum BisectMark {
 
 pub enum BisectAction<'a> {
     Start(&'a [Vec<u8>]),
+    StartWithTerms(&'a [Vec<u8>], &'a BisectTerms),
     Mark(BisectMark, Option<&'a [u8]>),
+    MarkTerm(&'a [u8], Option<&'a [u8]>),
     Reset(Option<&'a [u8]>),
+    Recover,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BisectTerms {
+    old: Vec<u8>,
+    new: Vec<u8>,
+}
+
+impl BisectTerms {
+    pub fn new(old: &[u8], new: &[u8]) -> Result<Self, Error> {
+        if old == new || matches!(old, b"bad" | b"new") || matches!(new, b"good" | b"old") {
+            return Err(Error::UnsupportedCapability("conflicting bisect terms"));
+        }
+        validate_term(old)?;
+        validate_term(new)?;
+        let terms = Self {
+            old: old.to_vec(),
+            new: new.to_vec(),
+        };
+        // A direct new ref cannot also be the parent of a generated old or skip ref.
+        let new_ref = terms.prefix(BisectMark::Bad);
+        for mark in [BisectMark::Good, BisectMark::Skip] {
+            if terms
+                .prefix(mark)
+                .strip_prefix(new_ref.as_slice())
+                .is_some_and(|rest| rest.starts_with(b"/"))
+            {
+                return Err(Error::UnsupportedCapability("conflicting bisect ref paths"));
+            }
+        }
+        Ok(terms)
+    }
+
+    pub fn old(&self) -> &[u8] {
+        &self.old
+    }
+
+    pub fn new_term(&self) -> &[u8] {
+        &self.new
+    }
+
+    fn standard() -> Self {
+        Self {
+            old: b"good".to_vec(),
+            new: b"bad".to_vec(),
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut fields = bytes.splitn(3, |&b| b == b'\n');
+        let (Some(new), Some(old), Some(b"")) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(malformed());
+        };
+        Self::new(old, new)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        [self.new.as_slice(), b"\n", &self.old, b"\n"].concat()
+    }
+
+    fn word(&self, mark: BisectMark) -> &[u8] {
+        match mark {
+            BisectMark::Good => &self.old,
+            BisectMark::Bad => &self.new,
+            BisectMark::Skip => b"skip",
+        }
+    }
+
+    fn mark(&self, word: &[u8]) -> Result<BisectMark, Error> {
+        [BisectMark::Good, BisectMark::Bad, BisectMark::Skip]
+            .into_iter()
+            .find(|&mark| self.word(mark) == word)
+            .ok_or(Error::UnsupportedCapability(
+                "unknown term for the active bisect",
+            ))
+    }
+
+    fn prefix(&self, mark: BisectMark) -> Vec<u8> {
+        let separator = if matches!(mark, BisectMark::Bad) {
+            b"".as_slice()
+        } else {
+            b"-"
+        };
+        [REFS, b"/", self.word(mark), separator].concat()
+    }
+
+    fn valid_mark(&self, hash: HashKind, name: &[u8]) -> bool {
+        name == self.prefix(BisectMark::Bad)
+            || [BisectMark::Good, BisectMark::Skip]
+                .into_iter()
+                .any(|mark| {
+                    name.strip_prefix(self.prefix(mark).as_slice())
+                        .is_some_and(|suffix| parse_oid(hash, suffix).is_ok())
+                })
+    }
+
+    fn validate_mark(&self, hash: HashKind, name: &[u8], id: Oid) -> Result<(), Error> {
+        if !self.valid_mark(hash, name)
+            || (name != self.prefix(BisectMark::Bad) && !name.ends_with(&id.to_hex()?))
+        {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+}
+
+/// An operator-selected test program, executed by the caller's adapter.
+pub trait BisectRunner {
+    fn test(&mut self, candidate: ObjectId) -> io::Result<i32>;
+}
+
+struct CandidateSnapshot<'a> {
+    id: Oid,
+    terms: &'a BisectTerms,
+    marks: &'a BTreeMap<Vec<u8>, Oid>,
 }
 
 pub enum BisectOutcome {
@@ -60,11 +183,24 @@ pub enum BisectOutcome {
     Testing { id: ObjectId, subject: Vec<u8> },
     Found { id: ObjectId, subject: Vec<u8> },
     Ambiguous(Vec<ObjectId>),
+    Stopped(i32),
     Reset,
     Recovered,
 }
 
 impl Repository {
+    pub fn bisect_terms(&self) -> Result<BisectTerms, Error> {
+        let git = self.git_dir_anchor()?;
+        if read(&git, JOURNAL, JOURNAL_LIMIT)?.is_some() {
+            return Err(Error::UnsupportedCapability(
+                "interrupted bisect; recover it before reading terms",
+            ));
+        }
+        let terms = read(&git, TERMS, LIMIT)?
+            .ok_or(Error::UnsupportedCapability("no bisect terms defined"))?;
+        BisectTerms::decode(&terms)
+    }
+
     pub fn bisect_log(&self) -> Result<Vec<u8>, Error> {
         let git = self.git_dir_anchor()?;
         if read(&git, JOURNAL, JOURNAL_LIMIT)?.is_some() {
@@ -76,6 +212,108 @@ impl Repository {
     }
 
     pub fn bisect(&self, action: BisectAction<'_>) -> Result<BisectOutcome, Error> {
+        self.bisect_checked(action, None)
+    }
+
+    pub fn bisect_run(&self, runner: &mut impl BisectRunner) -> Result<BisectOutcome, Error> {
+        let local = self.bisect_repository()?;
+        let db = local.store.object_database().map_err(boxed)?;
+        let bisect = Bisect {
+            local: &local,
+            db: &db,
+        };
+        loop {
+            let guard = local.worktrees_lock()?;
+            if read(&local.git, JOURNAL, JOURNAL_LIMIT)?.is_some() {
+                drop(guard);
+                return self.bisect(BisectAction::Recover);
+            }
+            let start = read(&local.git, START, LIMIT)?;
+            let names = read(&local.git, NAMES, LIMIT)?;
+            bisect.validate_session(start.as_deref(), names.as_deref())?;
+            let terms = self.bisect_terms()?;
+            let marks = bisect.read_marks(&terms)?;
+            let outcome = bisect.select(&marks, &terms)?;
+            let BisectOutcome::Testing { .. } = outcome else {
+                return match outcome {
+                    BisectOutcome::Waiting => Err(Error::UnsupportedCapability(
+                        "bisect run requires both an old and a new revision",
+                    )),
+                    _ => Ok(outcome),
+                };
+            };
+            let expected = read_expected(&local)?.ok_or_else(malformed)?;
+            let id = parse_oid(local.hash(), expected.trim_ascii_end())?;
+            verify_candidate(&local, id)?;
+            if !self.status(UntrackedMode::Normal)?.is_empty() {
+                return Err(Error::UnsupportedCapability(
+                    "bisect requires a clean worktree and index",
+                ));
+            }
+            drop(guard);
+            let code = runner.test(ObjectId::from(id))?;
+            let mark = match code {
+                0 => BisectMark::Good,
+                125 => BisectMark::Skip,
+                1..=127 => BisectMark::Bad,
+                _ => return Ok(BisectOutcome::Stopped(code)),
+            };
+            let outcome = self.bisect_checked(
+                BisectAction::Mark(mark, None),
+                Some(CandidateSnapshot {
+                    id,
+                    terms: &terms,
+                    marks: &marks,
+                }),
+            )?;
+            if !matches!(outcome, BisectOutcome::Testing { .. }) {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    fn bisect_checked(
+        &self,
+        action: BisectAction<'_>,
+        candidate: Option<CandidateSnapshot<'_>>,
+    ) -> Result<BisectOutcome, Error> {
+        let local = self.bisect_repository()?;
+        let db = local.store.object_database().map_err(boxed)?;
+        let bisect = Bisect {
+            local: &local,
+            db: &db,
+        };
+        let guard = local.worktrees_lock()?;
+        if let Some(journal) = read(&local.git, JOURNAL, JOURNAL_LIMIT)? {
+            if candidate.is_some() {
+                return Err(conflict(JOURNAL));
+            }
+            let plan = Plan::decode(&journal, local.hash())?;
+            bisect.apply(&plan, true, &guard)?;
+            return Ok(BisectOutcome::Recovered);
+        }
+        if let Some(CandidateSnapshot { id, terms, marks }) = candidate {
+            verify_candidate(&local, id)?;
+            if &self.bisect_terms()? != terms || &bisect.read_marks(terms)? != marks {
+                return Err(conflict(TERMS));
+            }
+        }
+
+        if !self.status(UntrackedMode::Normal)?.is_empty() {
+            return Err(Error::UnsupportedCapability(
+                "bisect requires a clean worktree and index",
+            ));
+        }
+        let old = local.head()?;
+        let old_id = local
+            .head_oid(&old)?
+            .ok_or(Error::UnsupportedHistory("bisect from unborn HEAD"))?;
+        let (plan, outcome) = bisect.plan(action, old, old_id)?;
+        bisect.apply(&plan, false, &guard)?;
+        Ok(outcome)
+    }
+
+    fn bisect_repository(&self) -> Result<LocalRepository, Error> {
         let root = self
             .work_dir()
             .ok_or(Error::UnsupportedCapability("bisect requires a worktree"))?;
@@ -105,7 +343,7 @@ impl Repository {
             b"rebase-apply",
             b"rebase-merge",
             b"sequencer",
-            b"BISECT_HEAD",
+            BISECT_HEAD,
         ] {
             if local.git.lstat(name)?.is_some() {
                 return Err(Error::UnsupportedCapability(
@@ -113,31 +351,45 @@ impl Repository {
                 ));
             }
         }
-        let db = local.store.object_database().map_err(boxed)?;
-        let bisect = Bisect {
-            local: &local,
-            db: &db,
-        };
-        let guard = local.worktrees_lock()?;
-        if let Some(journal) = read(&local.git, JOURNAL, JOURNAL_LIMIT)? {
-            let plan = Plan::decode(&journal, local.hash())?;
-            bisect.apply(&plan, true, &guard)?;
-            return Ok(BisectOutcome::Recovered);
+        if let Some(stack) = local.store.transport_reftable()?
+            && stack.reference(BISECT_HEAD).map_err(boxed)?.is_some()
+        {
+            return Err(Error::UnsupportedCapability("no-checkout bisect"));
         }
-
-        if !self.status(UntrackedMode::Normal)?.is_empty() {
-            return Err(Error::UnsupportedCapability(
-                "bisect requires a clean worktree and index",
-            ));
-        }
-        let old = local.head()?;
-        let old_id = local
-            .head_oid(&old)?
-            .ok_or(Error::UnsupportedHistory("bisect from unborn HEAD"))?;
-        let (plan, outcome) = bisect.plan(action, old, old_id)?;
-        bisect.apply(&plan, false, &guard)?;
-        Ok(outcome)
+        Ok(local)
     }
+}
+
+fn verify_candidate(local: &LocalRepository, id: Oid) -> Result<(), Error> {
+    if local.head()? != Head::Detached(id)
+        || read_expected(local)?.as_deref() != Some(direct(id)?.as_slice())
+    {
+        return Err(conflict(EXPECTED));
+    }
+    Ok(())
+}
+
+fn table_expected(stack: &reftable::Stack, hash: HashKind) -> Result<Option<Vec<u8>>, Error> {
+    match stack.reference(EXPECTED).map_err(boxed)? {
+        Some(RefValue::Direct(bytes)) => Ok(Some(direct(Oid::from_bytes(hash, &bytes)?)?)),
+        None => Ok(None),
+        _ => Err(malformed()),
+    }
+}
+
+fn read_expected(local: &LocalRepository) -> Result<Option<Vec<u8>>, Error> {
+    if let Some(stack) = local.store.transport_reftable()? {
+        if stack.reference(BISECT_HEAD).map_err(boxed)?.is_some() {
+            return Err(Error::UnsupportedCapability("no-checkout bisect"));
+        }
+        if let Some(expected) = table_expected(&stack, local.hash())? {
+            return Ok(Some(expected));
+        }
+    }
+    if local.git.lstat(BISECT_HEAD)?.is_some() {
+        return Err(Error::UnsupportedCapability("no-checkout bisect"));
+    }
+    read(&local.git, EXPECTED, LIMIT)
 }
 
 struct Bisect<'a> {
@@ -157,7 +409,21 @@ impl Bisect<'_> {
         for name in [START, NAMES, LOG, TERMS, EXPECTED, ANCESTORS] {
             observed.insert(name.to_vec(), read(git, name, LIMIT)?);
         }
-        let mut marks = self.read_marks()?;
+        let expected = if let Some(stack) = self.local.store.transport_reftable()? {
+            observed.insert(
+                TABLE_EXPECTED.to_vec(),
+                table_expected(&stack, self.local.hash())?,
+            );
+            TABLE_EXPECTED
+        } else {
+            EXPECTED
+        };
+        let configured = observed[TERMS]
+            .as_deref()
+            .map(BisectTerms::decode)
+            .transpose()?;
+        let mut terms = configured.clone().unwrap_or_else(BisectTerms::standard);
+        let mut marks = self.read_marks(&terms)?;
         let start = observed[START].as_deref();
         let mut target = old.clone();
         let mut target_id = old_id;
@@ -167,7 +433,7 @@ impl Bisect<'_> {
         let mut edits = BTreeMap::new();
         let outcome = if let BisectAction::Reset(revision) = action {
             if let Some(start) = start {
-                self.validate_session(&observed)?;
+                self.validate_session(Some(start), observed[NAMES].as_deref())?;
                 target = match revision {
                     Some(revision) => Head::Detached(self.local.resolve_commit(revision)?),
                     None => self.start_head(start)?,
@@ -186,7 +452,7 @@ impl Bisect<'_> {
             BisectOutcome::Reset
         } else {
             match action {
-                BisectAction::Start(revisions) => {
+                BisectAction::Start(revisions) | BisectAction::StartWithTerms(revisions, _) => {
                     if start.is_some() || !marks.is_empty() {
                         return Err(Error::UnsupportedCapability(
                             "bisect session already active; reset it first",
@@ -202,7 +468,12 @@ impl Bisect<'_> {
                     };
                     next.insert(START.to_vec(), Some([name.as_slice(), b"\n"].concat()));
                     next.insert(NAMES.to_vec(), Some(b"\n".to_vec()));
-                    next.insert(TERMS.to_vec(), Some(b"bad\ngood\n".to_vec()));
+                    if let BisectAction::StartWithTerms(_, custom) = action {
+                        terms = custom.clone();
+                    }
+                    if !revisions.is_empty() || matches!(action, BisectAction::StartWithTerms(..)) {
+                        next.insert(TERMS.to_vec(), Some(terms.encode()));
+                    }
                     log.clear();
                     for (i, revision) in revisions.iter().enumerate() {
                         let mark = if i == 0 {
@@ -211,23 +482,52 @@ impl Bisect<'_> {
                             BisectMark::Good
                         };
                         let id = self.local.resolve_commit(revision)?;
-                        self.record(mark, id, &mut log, &mut edits)?;
+                        self.record(&terms, mark, id, &mut log, &mut edits)?;
                     }
                     log.extend_from_slice(b"git bisect start");
+                    if matches!(action, BisectAction::StartWithTerms(..)) {
+                        for (flag, term) in [
+                            (b"--term-old=".as_slice(), terms.old()),
+                            (b"--term-new=", terms.new_term()),
+                        ] {
+                            log.push(b' ');
+                            shell_quote(&mut log, &[flag, term].concat())?;
+                        }
+                    }
                     for revision in revisions {
                         log.push(b' ');
                         shell_quote(&mut log, revision)?;
                     }
                     log.push(b'\n');
                 }
-                BisectAction::Mark(mark, revision) => {
-                    self.validate_session(&observed)?;
+                BisectAction::Mark(_, revision) | BisectAction::MarkTerm(_, revision) => {
+                    self.validate_session(start, observed[NAMES].as_deref())?;
+                    let mark = match action {
+                        BisectAction::Mark(mark, _) => mark,
+                        BisectAction::MarkTerm(word, _) => {
+                            if configured.is_none() && matches!(word, b"old" | b"new") {
+                                terms = BisectTerms::new(b"old", b"new")?;
+                            }
+                            terms.mark(word)?
+                        }
+                        _ => return Err(malformed()),
+                    };
+                    if configured.is_none() && !matches!(mark, BisectMark::Skip) {
+                        next.insert(TERMS.to_vec(), Some(terms.encode()));
+                    }
                     let id = revision
                         .map(|rev| self.local.resolve_commit(rev))
                         .transpose()?
                         .unwrap_or(old_id);
-                    self.record(mark, id, &mut log, &mut edits)?;
-                    writeln!(log, "git bisect {} {}", word(mark), ObjectId::from(id))?;
+                    self.record(&terms, mark, id, &mut log, &mut edits)?;
+                    log.extend_from_slice(b"git bisect ");
+                    log.extend_from_slice(terms.word(mark));
+                    writeln!(log, " {}", ObjectId::from(id))?;
+                }
+                BisectAction::Recover => {
+                    return Err(Error::UnsupportedCapability(
+                        "no interrupted bisect transition",
+                    ));
                 }
                 BisectAction::Reset(_) => unreachable!("reset handled separately"),
             }
@@ -237,21 +537,26 @@ impl Bisect<'_> {
                     current.insert(name.clone(), *id);
                 }
             }
-            let result = self.select(&current)?;
+            let result = self.select(&current, &terms)?;
             match &result {
                 BisectOutcome::Testing { id, .. } => {
                     target = Head::Detached(id.oid());
                     target_id = id.oid();
-                    next.insert(EXPECTED.to_vec(), Some(direct(id.oid())?));
+                    next.insert(expected.to_vec(), Some(direct(id.oid())?));
+                    if expected == TABLE_EXPECTED {
+                        next.insert(EXPECTED.to_vec(), None);
+                    }
                     next.insert(ANCESTORS.to_vec(), Some(Vec::new()));
                 }
                 BisectOutcome::Found { id, subject } => {
-                    write!(log, "# first 'bad' commit: [{id}] ")?;
+                    log.extend_from_slice(b"# first '");
+                    log.extend_from_slice(terms.new_term());
+                    write!(log, "' commit: [{id}] ")?;
                     log.extend_from_slice(subject);
                     log.push(b'\n');
                 }
                 BisectOutcome::Ambiguous(_) | BisectOutcome::Waiting => {}
-                BisectOutcome::Reset | BisectOutcome::Recovered => {
+                BisectOutcome::Reset | BisectOutcome::Recovered | BisectOutcome::Stopped(_) => {
                     unreachable!("selection returns bisect progress")
                 }
             }
@@ -333,25 +638,26 @@ impl Bisect<'_> {
 
     fn record(
         &self,
+        terms: &BisectTerms,
         mark: BisectMark,
         id: Oid,
         log: &mut Vec<u8>,
         edits: &mut BTreeMap<Vec<u8>, Option<Oid>>,
     ) -> Result<(), Error> {
-        let name = match mark {
-            BisectMark::Bad => b"refs/bisect/bad".to_vec(),
-            BisectMark::Good | BisectMark::Skip => {
-                format!("refs/bisect/{}-{}", word(mark), ObjectId::from(id)).into_bytes()
-            }
-        };
-        write!(log, "# {}: [{}] ", word(mark), ObjectId::from(id))?;
+        let mut name = terms.prefix(mark);
+        if !matches!(mark, BisectMark::Bad) {
+            name.extend(id.to_hex()?);
+        }
+        log.extend_from_slice(b"# ");
+        log.extend_from_slice(terms.word(mark));
+        write!(log, ": [{}] ", ObjectId::from(id))?;
         log.extend_from_slice(&self.subject(id)?);
         log.push(b'\n');
         edits.insert(name, Some(id));
         Ok(())
     }
 
-    fn read_marks(&self) -> Result<BTreeMap<Vec<u8>, Oid>, Error> {
+    fn read_marks(&self, terms: &BisectTerms) -> Result<BTreeMap<Vec<u8>, Oid>, Error> {
         if let Some(stack) = self.local.store.transport_reftable()? {
             let table = stack.snapshot().map_err(boxed)?.ok_or_else(malformed)?;
             let mut result = BTreeMap::new();
@@ -360,11 +666,6 @@ impl Bisect<'_> {
                 .into_iter()
                 .filter(|row| row.key.starts_with(b"refs/bisect/"))
             {
-                if !valid_mark(self.local.hash(), &entry.key) {
-                    return Err(Error::UnsupportedCapability(
-                        "unknown or custom bisect term",
-                    ));
-                }
                 match entry.record {
                     Record::Ref {
                         value: RefValue::Deletion,
@@ -375,9 +676,7 @@ impl Bisect<'_> {
                         ..
                     } => {
                         let id = Oid::from_bytes(self.local.hash(), &bytes)?;
-                        if entry.key != b"refs/bisect/bad" && !entry.key.ends_with(&id.to_hex()?) {
-                            return Err(malformed());
-                        }
+                        terms.validate_mark(self.local.hash(), &entry.key, id)?;
                         result.insert(entry.key, id);
                     }
                     _ => return Err(malformed()),
@@ -390,45 +689,38 @@ impl Bisect<'_> {
         if git.lstat(REFS)?.is_none() {
             return Ok(result);
         }
-        for (leaf, _) in git.read_dir(REFS)? {
-            let name = [REFS, b"/", &leaf].concat();
-            if leaf.ends_with(b".lock") {
-                return Err(Error::Locked(
-                    git.display_path()
-                        .join(String::from_utf8_lossy(&name).as_ref()),
-                ));
+        let mut directories = vec![REFS.to_vec()];
+        let mut visited = 0usize;
+        while let Some(parent) = directories.pop() {
+            for (leaf, kind) in git.read_dir(&parent)? {
+                visited += 1;
+                if visited > GraphLimits::default().max_commits {
+                    return Err(WorkflowError::Limit("bisect ref entries").into());
+                }
+                let name = [parent.as_slice(), b"/", &leaf].concat();
+                if leaf.ends_with(b".lock") {
+                    return Err(Error::Locked(
+                        git.display_path()
+                            .join(super::worktree::native_name(&name)?),
+                    ));
+                }
+                if kind == Kind::Dir {
+                    directories.push(name);
+                    continue;
+                }
+                let bytes = read(git, &name, 4096)?.ok_or_else(malformed)?;
+                let id = parse_oid(self.local.hash(), bytes.trim_ascii_end())?;
+                terms.validate_mark(self.local.hash(), &name, id)?;
+                result.insert(name, id);
             }
-            if !valid_mark(self.local.hash(), &name) {
-                return Err(Error::UnsupportedCapability(
-                    "unknown or custom bisect term",
-                ));
-            }
-            let bytes = read(git, &name, 4096)?.ok_or_else(malformed)?;
-            let id = parse_oid(self.local.hash(), bytes.trim_ascii_end())?;
-            if leaf != b"bad" && !leaf.ends_with(&id.to_hex()?) {
-                return Err(malformed());
-            }
-            result.insert(name, id);
         }
         Ok(result)
     }
 
-    fn validate_session(&self, values: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<(), Error> {
-        self.start_head(
-            values[START]
-                .as_deref()
-                .ok_or(Error::UnsupportedCapability("no bisect session"))?,
-        )?;
-        if values[NAMES]
-            .as_deref()
-            .is_some_and(|names| !names.trim_ascii().is_empty())
-            || values[TERMS]
-                .as_deref()
-                .is_some_and(|terms| terms != b"bad\ngood\n")
-        {
-            return Err(Error::UnsupportedCapability(
-                "bisect path limits or custom terms",
-            ));
+    fn validate_session(&self, start: Option<&[u8]>, names: Option<&[u8]>) -> Result<(), Error> {
+        self.start_head(start.ok_or(Error::UnsupportedCapability("no bisect session"))?)?;
+        if names.is_some_and(|names| !names.trim_ascii().is_empty()) {
+            return Err(Error::UnsupportedCapability("bisect path limits"));
         }
         Ok(())
     }
@@ -451,21 +743,25 @@ impl Bisect<'_> {
         Ok(subject(crate::log_show::split_message(&object.data)?.1))
     }
 
-    fn select(&self, marks: &BTreeMap<Vec<u8>, Oid>) -> Result<BisectOutcome, Error> {
+    fn select(
+        &self,
+        marks: &BTreeMap<Vec<u8>, Oid>,
+        terms: &BisectTerms,
+    ) -> Result<BisectOutcome, Error> {
+        let old = terms.prefix(BisectMark::Good);
+        let new = terms.prefix(BisectMark::Bad);
+        let skip = terms.prefix(BisectMark::Skip);
         let good = marks
             .iter()
-            .filter(|(name, _)| name.starts_with(b"refs/bisect/good-"))
+            .filter(|(name, _)| **name != new && name.starts_with(&old))
             .map(|(_, id)| ObjectId::from(*id))
             .collect::<Vec<_>>();
         let skips = marks
             .iter()
-            .filter(|(name, _)| name.starts_with(b"refs/bisect/skip-"))
+            .filter(|(name, _)| **name != new && name.starts_with(&skip))
             .map(|(_, id)| ObjectId::from(*id))
             .collect::<HashSet<_>>();
-        let Some(&bad) = marks
-            .get(b"refs/bisect/bad".as_slice())
-            .filter(|_| !good.is_empty())
-        else {
+        let Some(&bad) = marks.get(&new).filter(|_| !good.is_empty()) else {
             return Ok(BisectOutcome::Waiting);
         };
         let mut reader = ReadSession::new(self.db);
@@ -581,12 +877,16 @@ impl Bisect<'_> {
                             };
                         let before = to_value(&edit.before)?;
                         let after = to_value(&edit.after)?;
-                        let actual = find(&edit.name);
+                        let name = match edit.name.as_slice() {
+                            TABLE_EXPECTED => EXPECTED,
+                            name => name,
+                        };
+                        let actual = find(name);
                         if actual != before.as_ref() && !(recovery && actual == after.as_ref()) {
-                            return Err(reftable::Error::Conflict(edit.name.clone()));
+                            return Err(reftable::Error::Conflict(name.to_vec()));
                         }
                         if actual != after.as_ref() {
-                            changed.insert(edit.name.clone(), after);
+                            changed.insert(name.to_vec(), after);
                         }
                     }
                 }
@@ -710,6 +1010,9 @@ impl Bisect<'_> {
             return Err(conflict(JOURNAL));
         }
         let stack = local.store.transport_reftable()?;
+        if stack.is_none() && plan.changes.iter().any(|edit| edit.name == TABLE_EXPECTED) {
+            return Err(malformed());
+        }
         let mut head_lock = LockFile::acquire_at(git, HEAD)?;
         let mut index_lock = LockFile::acquire_at(git, b"index")?;
         let _packed = LockFile::acquire_at(&local.common, b"packed-refs")?;
@@ -730,14 +1033,46 @@ impl Bisect<'_> {
         for name in [START, NAMES, LOG, TERMS, EXPECTED, ANCESTORS] {
             busy.insert(name.to_vec(), LockFile::acquire_at(git, name)?);
         }
-        if stack.is_none()
-            && plan
+        let (before_terms, after_terms) =
+            if let Some(edit) = plan.changes.iter().find(|edit| edit.name == TERMS) {
+                (edit.before.clone(), edit.after.clone())
+            } else {
+                let terms = read(git, TERMS, LIMIT)?;
+                (terms.clone(), terms)
+            };
+        let decode_terms = |bytes: Option<&[u8]>| {
+            bytes
+                .map(BisectTerms::decode)
+                .transpose()
+                .map(|terms| terms.unwrap_or_else(BisectTerms::standard))
+        };
+        let before_terms = decode_terms(before_terms.as_deref())?;
+        let after_terms = decode_terms(after_terms.as_deref())?;
+        for edit in plan
+            .changes
+            .iter()
+            .filter(|edit| edit.name.starts_with(b"refs/bisect/"))
+        {
+            for (value, terms) in [(&edit.before, &before_terms), (&edit.after, &after_terms)] {
+                if let Some(value) = value {
+                    let id = parse_oid(local.hash(), value.trim_ascii_end())?;
+                    terms.validate_mark(local.hash(), &edit.name, id)?;
+                }
+            }
+            if edit.before.is_none() && edit.after.is_none() {
+                return Err(malformed());
+            }
+        }
+        if stack.is_none() {
+            for edit in plan
                 .changes
                 .iter()
-                .any(|edit| edit.name.starts_with(b"refs/bisect/"))
-            && git.lstat(REFS)?.is_none()
-        {
-            create_ref_dirs(git, b"refs/bisect/bad")?;
+                .filter(|edit| edit.name.starts_with(b"refs/bisect/") && edit.after.is_some())
+            {
+                if git.lstat(&edit.name)?.is_none() {
+                    create_ref_dirs(git, &edit.name)?;
+                }
+            }
         }
         if stack.is_none() && plan.changes.iter().any(|edit| edit.name == HEAD_LOG) {
             create_ref_dirs(git, HEAD_LOG)?;
@@ -754,12 +1089,10 @@ impl Bisect<'_> {
                 }
             }
             if let Some(after) = edit.after.as_ref().filter(|_| edit.before != edit.after) {
-                if edit.name.starts_with(b"refs/bisect/") {
+                if edit.name.starts_with(b"refs/bisect/") || edit.name == TABLE_EXPECTED {
                     let object = parse_oid(local.hash(), after.trim_ascii_end())?;
                     if object.as_bytes().iter().all(|&byte| byte == 0)
                         || self.db.read(object)?.kind != ObjectKind::Commit
-                        || (edit.name != b"refs/bisect/bad"
-                            && !edit.name.ends_with(&object.to_hex()?))
                     {
                         return Err(malformed());
                     }
@@ -851,7 +1184,7 @@ impl Bisect<'_> {
 }
 
 fn is_table_edit(name: &[u8]) -> bool {
-    name == HEAD_LOG || name.starts_with(b"refs/bisect/")
+    matches!(name, HEAD_LOG | TABLE_EXPECTED) || name.starts_with(b"refs/bisect/")
 }
 
 fn publish(
@@ -1054,8 +1387,10 @@ impl Plan {
             let name = field_read(&mut fields)?.ok_or_else(malformed)?;
             if !(matches!(
                 name,
-                START | LOG | NAMES | TERMS | EXPECTED | ANCESTORS | HEAD_LOG
-            ) || valid_mark(hash, name))
+                START | LOG | NAMES | TERMS | EXPECTED | TABLE_EXPECTED | ANCESTORS | HEAD_LOG
+            ) || (name.starts_with(b"refs/bisect/")
+                && rgit_kernel::refname::validate_refname(name).is_ok()
+                && rgit_kernel::path::validate_path(name).is_ok()))
                 || !seen.insert(name)
             {
                 return Err(malformed());
@@ -1114,20 +1449,30 @@ fn validate_branch_ref(name: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn valid_mark(hash: HashKind, name: &[u8]) -> bool {
-    matches!(name, b"refs/bisect/bad")
-        || name
-            .strip_prefix(b"refs/bisect/good-")
-            .or_else(|| name.strip_prefix(b"refs/bisect/skip-"))
-            .is_some_and(|suffix| parse_oid(hash, suffix).is_ok())
-}
-
-fn word(mark: BisectMark) -> &'static str {
-    match mark {
-        BisectMark::Good => "good",
-        BisectMark::Bad => "bad",
-        BisectMark::Skip => "skip",
+fn validate_term(term: &[u8]) -> Result<(), Error> {
+    let name = [REFS, b"/", term].concat();
+    if term.is_empty()
+        || term.starts_with(b"-")
+        || matches!(
+            term,
+            b"start"
+                | b"skip"
+                | b"reset"
+                | b"terms"
+                | b"log"
+                | b"run"
+                | b"next"
+                | b"replay"
+                | b"visualize"
+                | b"view"
+                | b"help"
+        )
+        || rgit_kernel::refname::validate_refname(&name).is_err()
+    {
+        return Err(Error::InvalidRefName(name));
     }
+    rgit_kernel::path::validate_path(&name)?;
+    Ok(())
 }
 
 fn shell_quote(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
