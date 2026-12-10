@@ -588,10 +588,13 @@ pub fn clone_with(
     let (mut config, _) = git.open_read(b"config")?;
     let mut contents = Vec::new();
     config.read_to_end(&mut contents)?;
+    drop(config);
     contents.extend_from_slice(&config_append);
     let mut config = LockFile::acquire_at(git, b"config")?;
     config.write_all(&contents)?;
     config.commit()?;
+    // Release the initialized repository's handles before reopening it.
+    drop(repo);
     let repo = Repository::discover_history(&path)?;
     let root = preflight(&repo)?;
     let haves = bundle_uri::seed(&repo, &root, bundles, options, Some(b"origin"))?;
@@ -655,7 +658,6 @@ pub fn clone_with(
         let target = [&tracking[..], short].concat();
         repo.edit_symbolic_ref(b"refs/remotes/origin/HEAD", Some(&target), None)?;
     }
-    let git = repo.inner.git_anchor();
     if branch.is_none()
         && let Some(head) = checkout_id
     {
@@ -680,7 +682,7 @@ pub fn clone_with(
                 )
                 .map_err(|error| crate::Error::Other(Box::new(error)))?;
         } else {
-            let mut lock = LockFile::acquire_at(git, b"HEAD")?;
+            let mut lock = LockFile::acquire_at(repo.inner.git_anchor(), b"HEAD")?;
             lock.write_all(format!("{head}\n").as_bytes())?;
             lock.commit()?;
         }

@@ -498,3 +498,40 @@ fn cat_file_batches_available_full_ids_and_flushes_interactive_requests() -> Res
     assert!(child.wait()?.success());
     Ok(())
 }
+
+#[test]
+fn detached_partial_clone_publishes_after_closing_staging_handles() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let origin = root.join("source");
+    source(&origin, "sha1", "files")?;
+    git(&origin, &["tag", "selected", "HEAD~"])?;
+
+    run(
+        root,
+        &[
+            "clone",
+            "--filter=blob:none",
+            "--branch=selected",
+            "./source",
+            "client",
+        ],
+    )?;
+    let client = root.join("client");
+    assert_eq!(id(&client, "HEAD")?, id(&origin, "selected")?);
+    assert!(
+        !rgit(&client, &["symbolic-ref", "-q", "HEAD"])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(client.join("mapped"))?, b"first".repeat(4096));
+    for entry in fs::read_dir(root)? {
+        assert!(
+            !entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rgit-clone-")
+        );
+    }
+    Ok(())
+}
