@@ -284,6 +284,47 @@ fn repository_settings_cannot_grant_execution_trust_to_a_git_pointer() -> Result
 }
 
 #[test]
+fn protected_aliases_and_operator_plugins_do_not_need_repository_execution_trust() -> Result {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("separate");
+    let gitdir = temp.path().join("metadata");
+    fs::create_dir(&repo)?;
+    ok(both(&repo, false).args([
+        OsStr::new("init"),
+        OsStr::new("--separate-git-dir"),
+        gitdir.as_os_str(),
+    ]))?;
+    fs::write(
+        gitdir.join("config"),
+        b"[core]\nrepositoryformatversion=0\n[alias]\nlocal=!echo local\n",
+    )?;
+
+    let global = temp.path().join("global");
+    fs::write(&global, b"[alias]\ntrusted=!echo trusted\n")?;
+    let trusted = ok(both(&repo, true)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .arg("trusted"))?;
+    assert_eq!(trusted.stdout, b"trusted\n");
+
+    let plugins = temp.path().join("plugins");
+    fs::create_dir(&plugins)?;
+    script(&plugins.join("rgit-demo"), "echo plugin")?;
+    let plugin = ok(both(&repo, true)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("GIT_EXEC_PATH", &plugins)
+        .arg("demo"))?;
+    assert_eq!(plugin.stdout, b"plugin\n");
+
+    let local = both(&repo, true)
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .arg("local")
+        .output()?;
+    assert!(!local.status.success());
+    assert!(local.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
 fn pre_push_and_post_checkout_use_native_ref_ids() -> Result {
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("repo");

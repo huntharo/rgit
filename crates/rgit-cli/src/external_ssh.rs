@@ -115,13 +115,15 @@ pub(crate) fn words(input: &[u8]) -> io::Result<(OsString, Vec<OsString>)> {
     let mut bytes = input.iter().copied();
     while let Some(byte) = bytes.next() {
         match (quote, byte) {
-            (_, 0 | b'\r' | b'\n') => return Err(invalid("invalid external command byte")),
+            (_, b) if b == 127 || b.is_ascii_control() && !(quote.is_none() && b == b'\t') => {
+                return Err(invalid("invalid external command byte"));
+            }
             (Some(q), b) if q == b => quote = None,
             (Some(b'\''), b) => word.push(b),
             (None | Some(b'"'), b'\\') => {
                 let next = bytes
                     .next()
-                    .filter(|b| !matches!(b, 0 | b'\r' | b'\n'))
+                    .filter(|b| !b.is_ascii_control() && *b != 127)
                     .ok_or_else(|| invalid("incomplete external command escape"))?;
                 if quote.is_some() && !matches!(next, b'\\' | b'"' | b'`' | b'$') {
                     word.push(b'\\');
@@ -163,7 +165,13 @@ pub(crate) fn words(input: &[u8]) -> io::Result<(OsString, Vec<OsString>)> {
 
 fn find_program(program: &OsStr) -> io::Result<PathBuf> {
     let path = Path::new(program);
-    if program.is_empty() || program.as_encoded_bytes().starts_with(b"-") {
+    if program.is_empty()
+        || program.as_encoded_bytes().starts_with(b"-")
+        || program
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| byte.is_ascii_control() || *byte == 127)
+    {
         return Err(invalid("invalid SSH executable name"));
     }
     if path.has_root() || path.components().count() != 1 {
@@ -375,5 +383,37 @@ impl Drop for ProcessSession {
             let _ = self.abort.send(());
             let _ = self.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_commands_reject_control_bytes_and_del() {
+        for byte in (0..=31).chain(std::iter::once(127)) {
+            let quoted = [b"ssh '".as_slice(), &[byte], b"'"].concat();
+            assert!(words(&quoted).is_err(), "quoted byte {byte}");
+
+            let escaped = [b"ssh \\".as_slice(), &[byte]].concat();
+            assert!(words(&escaped).is_err(), "escaped byte {byte}");
+        }
+        assert!(words(b"ssh\t-F\tconfig").is_ok());
+    }
+
+    #[test]
+    fn executable_names_reject_leading_hyphens_and_control_bytes() -> io::Result<()> {
+        assert!(find_program(OsStr::new("-ssh")).is_err());
+        let temp = tempfile::tempdir()?;
+        for byte in (0..=31).chain(std::iter::once(127)) {
+            let name = native([b"ssh".as_slice(), &[byte]].concat())?;
+            let absolute = temp.path().join(name);
+            assert!(
+                find_program(absolute.as_os_str()).is_err(),
+                "executable byte {byte}"
+            );
+        }
+        Ok(())
     }
 }
