@@ -16,6 +16,7 @@ use crate::{
 };
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum DailyCommand {
     /// Display a commit, tag, tree or blob.
     Show(Box<Show>),

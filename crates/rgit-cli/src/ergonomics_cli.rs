@@ -6,6 +6,7 @@ use rgit_core::{FileSelection, Repository, TreeSelection};
 use crate::{Command, Result, os_bytes, repo_relative, worktree_prefix, write_entry_path};
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum ListingCommand {
     /// List references and their object IDs.
     ShowRef(Box<ShowRefArgs>),

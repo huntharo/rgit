@@ -20,6 +20,7 @@ struct Fixture {
     _temp: tempfile::TempDir,
     home: PathBuf,
     root: PathBuf,
+    gpg_home: PathBuf,
 }
 
 impl Fixture {
@@ -27,11 +28,13 @@ impl Fixture {
         let temp = tempfile::tempdir()?;
         let home = dunce::canonicalize(temp.path())?;
         let root = home.join("repo");
+        let gpg_home = home.join("gnupg");
         fs::create_dir(&root)?;
         let fixture = Self {
             _temp: temp,
             home,
             root,
+            gpg_home,
         };
         fixture.git(&[
             "init",
@@ -56,7 +59,7 @@ impl Fixture {
         identity(&mut command, TIME);
         command.env("TZ", "UTC");
         command
-            .env("GNUPGHOME", self.home.join("gnupg"))
+            .env("GNUPGHOME", &self.gpg_home)
             .env_remove("GIT_CONFIG_PARAMETERS");
         command
     }
@@ -152,15 +155,18 @@ fn working_ssh_keygen() -> bool {
 
 #[test]
 fn real_openpgp_round_trips_with_git() -> Result {
-    if !Command::new("gpg")
+    let version = Command::new("gpg")
         .arg("--version")
+        .env("LC_ALL", "C")
+        .env_remove("GNUPGHOME")
         .output()
-        .is_ok_and(|o| o.status.success())
-    {
+        .ok()
+        .filter(|output| output.status.success());
+    let Some(version) = version else {
         eprintln!("SKIP real OpenPGP interoperability: gpg is unavailable");
         return Ok(());
-    }
-    let fixture = Fixture::new("sha256", "reftable")?;
+    };
+    let mut fixture = Fixture::new("sha256", "reftable")?;
     let gpg_home = fixture.home.join("gnupg");
     fs::create_dir(&gpg_home)?;
     #[cfg(unix)]
@@ -168,6 +174,14 @@ fn real_openpgp_round_trips_with_git() -> Result {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&gpg_home, fs::Permissions::from_mode(0o700))?;
     }
+    let msys = cfg!(windows)
+        && String::from_utf8_lossy(&version.stdout)
+            .lines()
+            .any(|line| {
+                line.strip_prefix("Home:")
+                    .is_some_and(|home| home.trim_start().starts_with('/'))
+            });
+    fixture.gpg_home = gnupg_home(&gpg_home, msys)?;
     let identity = "Oracle <oracle@example.invalid>";
     fixture.run(
         "gpg",
@@ -196,6 +210,38 @@ fn real_openpgp_round_trips_with_git() -> Result {
     fixture.git(&["tag", "-s", "-m", "Git signed", "git-tag"])?;
     fixture.rgit(&["verify-tag", "git-tag"], 0)?;
     fixture.git(&["fsck", "--strict"])?;
+    Ok(())
+}
+
+fn gnupg_home(path: &Path, msys: bool) -> Result<PathBuf> {
+    if !msys {
+        return Ok(path.to_owned());
+    }
+    // Git for Windows' GnuPG treats its home as a POSIX path, even when
+    // inherited from a native Windows parent.
+    let path = path.to_str().ok_or("GnuPG fixture path is not UTF-8")?;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    match path.as_bytes() {
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => {
+            Ok(PathBuf::from(format!(
+                "/{}/{}",
+                char::from(drive.to_ascii_lowercase()),
+                path[3..].replace('\\', "/")
+            )))
+        }
+        _ => Err("MSYS2 GnuPG fixture requires an absolute drive path".into()),
+    }
+}
+
+#[test]
+fn gnupg_home_matches_the_programs_path_syntax() -> Result {
+    for native in [r"C:\Users\Test User\gnupg", r"\\?\C:\Users\Test User\gnupg"] {
+        assert_eq!(
+            gnupg_home(Path::new(native), true)?.as_os_str(),
+            "/c/Users/Test User/gnupg"
+        );
+        assert_eq!(gnupg_home(Path::new(native), false)?.as_os_str(), native);
+    }
     Ok(())
 }
 

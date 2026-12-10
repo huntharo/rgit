@@ -19,6 +19,7 @@ use crate::{
 };
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum MetadataCommand {
     /// Resolve revisions and report repository paths and formats.
     RevParse(Box<OrderedArgs>),

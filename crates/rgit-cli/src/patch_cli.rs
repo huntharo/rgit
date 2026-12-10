@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::Args;
+use clap::{Args, Subcommand};
 use rgit_core::{
     Repository,
     log_show::{Commit, CommitDiff},
@@ -14,6 +14,14 @@ use rgit_core::{
 };
 
 use crate::{Command, Result, os_bytes, pretty, worktree_prefix, write_entry_path};
+
+#[derive(Subcommand)]
+#[command(defer = true)]
+pub(crate) enum PatchCommand {
+    Apply(Box<Apply>),
+    FormatPatch(Box<FormatPatch>),
+    Am(Box<Am>),
+}
 
 const LIMIT: u64 = 128 * 1024 * 1024;
 
@@ -91,11 +99,13 @@ pub fn run(
     overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
-    match command {
-        Command::Apply(args) => apply(directory, args, out)?,
-        Command::FormatPatch(args) => format_patch(directory, args, out)?,
-        Command::Am(args) => am(directory, args, overrides)?,
-        _ => return Ok(None),
+    let Command::Patch(action) = command else {
+        return Ok(None);
+    };
+    match action {
+        PatchCommand::Apply(args) => apply(directory, args, out)?,
+        PatchCommand::FormatPatch(args) => format_patch(directory, args, out)?,
+        PatchCommand::Am(args) => am(directory, args, overrides)?,
     }
     Ok(Some(0))
 }

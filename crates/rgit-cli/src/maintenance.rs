@@ -8,6 +8,20 @@ use rgit_core::{
 
 use crate::{Command, Result, worktree_prefix, write_entry_path};
 
+#[derive(Subcommand)]
+#[command(defer = true)]
+pub(crate) enum MaintenanceCommand {
+    /// Resolve one revision or inspect repository paths.
+    Repack(Box<Repack>),
+    Gc,
+    CommitGraph {
+        #[command(subcommand)]
+        action: CommitGraph,
+    },
+    Fsck(Box<Fsck>),
+    Clean(Box<Clean>),
+}
+
 #[derive(Args)]
 pub(crate) struct Repack {
     #[arg(short)]
@@ -56,13 +70,7 @@ pub(crate) struct Clean {
 pub(crate) fn supported(command: &Command) -> bool {
     matches!(
         command,
-        Command::Repack(_)
-            | Command::Gc
-            | Command::CommitGraph { .. }
-            | Command::Fsck(_)
-            | Command::Clean(_)
-            | Command::MergeBase { .. }
-            | Command::RevList { .. }
+        Command::Maintenance(_) | Command::MergeBase(_) | Command::RevList(_)
     )
 }
 
@@ -72,8 +80,11 @@ pub(crate) fn run(
     directory: &Path,
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
-    let code = match command {
-        Command::Repack(args) => {
+    let Command::Maintenance(action) = command else {
+        return Ok(None);
+    };
+    let code = match action {
+        MaintenanceCommand::Repack(args) => {
             repo.repack(RepackOptions {
                 all: args.all,
                 delete: args.delete,
@@ -82,17 +93,17 @@ pub(crate) fn run(
             })?;
             0
         }
-        Command::Gc => {
+        MaintenanceCommand::Gc => {
             repo.gc()?;
             0
         }
-        Command::CommitGraph {
+        MaintenanceCommand::CommitGraph {
             action: CommitGraph::Write { .. },
         } => {
             repo.write_commit_graph()?;
             0
         }
-        Command::CommitGraph {
+        MaintenanceCommand::CommitGraph {
             action: CommitGraph::Verify,
         } => match repo.verify_commit_graph() {
             Ok(()) => 0,
@@ -101,7 +112,7 @@ pub(crate) fn run(
                 1
             }
         },
-        Command::Fsck(args) => {
+        MaintenanceCommand::Fsck(args) => {
             let report = repo.fsck(FsckOptions {
                 strict: args.strict,
                 connectivity_only: args.connectivity_only,
@@ -121,7 +132,7 @@ pub(crate) fn run(
             }
             report.status
         }
-        Command::Clean(args) => {
+        MaintenanceCommand::Clean(args) => {
             let prefix = worktree_prefix(repo, directory)?;
             let mode = if args.dry_run {
                 CleanMode::DryRun
@@ -152,7 +163,6 @@ pub(crate) fn run(
             }
             0
         }
-        _ => return Ok(None),
     };
     out.flush()?;
     Ok(Some(code))

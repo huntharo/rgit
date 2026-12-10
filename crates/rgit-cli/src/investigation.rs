@@ -25,6 +25,29 @@ use crate::{
     Command, Result, os_bytes, pretty::subject, repo_relative, worktree_prefix, write_entry_path,
 };
 
+#[derive(Subcommand)]
+#[command(defer = true)]
+pub(crate) enum InvestigationCommand {
+    /// Trace lines to the commits that introduced them.
+    Blame(Box<BlameArgs>),
+    /// Search history for the first bad commit.
+    Bisect {
+        #[command(subcommand)]
+        command: BisectCommand,
+    },
+    /// Show a reference's updates, newest first.
+    Reflog(Box<ReflogArgs>),
+    /// Summarize commits by author.
+    Shortlog(Box<ShortlogArgs>),
+    /// Exchange native Git bundles.
+    Bundle {
+        #[command(subcommand)]
+        command: BundleCommand,
+    },
+    /// Export a committed tree as tar or gzip-compressed tar.
+    Archive(Box<ArchiveArgs>),
+}
+
 #[derive(Args)]
 pub struct BlameArgs {
     #[arg(short = 'L', value_parser = line_range)]
@@ -159,14 +182,16 @@ pub fn run(
     overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
-    let status = match command {
-        Command::Blame(args) => blame(directory, overrides, out, args)?,
-        Command::Reflog(args) => reflog(directory, overrides, out, args)?,
-        Command::Shortlog(args) => shortlog(directory, overrides, out, args)?,
-        Command::Archive(args) => archive(directory, out, args)?,
-        Command::Bundle { command } => bundle(directory, out, command)?,
-        Command::Bisect { command } => bisect(directory, out, command)?,
-        _ => return Ok(None),
+    let Command::Investigation(action) = command else {
+        return Ok(None);
+    };
+    let status = match action {
+        InvestigationCommand::Blame(args) => blame(directory, overrides, out, args)?,
+        InvestigationCommand::Reflog(args) => reflog(directory, overrides, out, args)?,
+        InvestigationCommand::Shortlog(args) => shortlog(directory, overrides, out, args)?,
+        InvestigationCommand::Archive(args) => archive(directory, out, args)?,
+        InvestigationCommand::Bundle { command } => bundle(directory, out, command)?,
+        InvestigationCommand::Bisect { command } => bisect(directory, out, command)?,
     };
     Ok(Some(status))
 }

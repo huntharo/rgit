@@ -64,13 +64,17 @@ struct Cli {
     command: Command,
 }
 
-// Keep clap's generated builder frames bounded as subcommands are added.
+// Split clap’s generated builders by command family. Defer the top-level
+// argument builders so their frames are used after command registration.
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum Command {
     #[command(flatten)]
     TreePlumbing(tree_plumbing_cli::TreePlumbingCommand),
     #[command(flatten)]
     Workflow(WorkflowCommand),
+    #[command(flatten)]
+    Transport(TransportCommand),
     #[command(flatten)]
     History(history_cli::HistoryCommand),
     #[command(flatten)]
@@ -85,15 +89,8 @@ enum Command {
     Reset(Box<ResetArgs>),
     #[command(flatten)]
     Worktrees(worktree_cli::WorktreeRoot),
-    /// Resolve one revision or inspect repository paths.
-    Repack(Box<maintenance::Repack>),
-    Gc,
-    CommitGraph {
-        #[command(subcommand)]
-        action: maintenance::CommitGraph,
-    },
-    Fsck(Box<maintenance::Fsck>),
-    Clean(Box<maintenance::Clean>),
+    #[command(flatten)]
+    Maintenance(maintenance::MaintenanceCommand),
     #[command(flatten)]
     Metadata(query_cli::MetadataCommand),
     /// Manage the sparse worktree projection.
@@ -105,48 +102,35 @@ enum Command {
     Object(plumbing_cli::ObjectCommand),
     #[command(flatten)]
     PackPlumbing(pack_plumbing_cli::PackPlumbing),
-    Apply(Box<patch_cli::Apply>),
-    FormatPatch(Box<patch_cli::FormatPatch>),
-    Am(Box<patch_cli::Am>),
+    #[command(flatten)]
+    Patch(patch_cli::PatchCommand),
     #[command(flatten)]
     Listing(ergonomics_cli::ListingCommand),
     /// Inspect staged and unstaged changes without refreshing the index.
     Status(Box<StatusArgs>),
-    /// Trace lines to the commits that introduced them.
-    Blame(Box<investigation::BlameArgs>),
-    /// Search history for the first bad commit.
-    Bisect {
-        #[command(subcommand)]
-        command: investigation::BisectCommand,
-    },
-    /// Show a reference's updates, newest first.
-    Reflog(Box<investigation::ReflogArgs>),
-    /// Summarize commits by author.
-    Shortlog(Box<investigation::ShortlogArgs>),
-    /// Exchange native Git bundles.
-    Bundle {
-        #[command(subcommand)]
-        command: investigation::BundleCommand,
-    },
-    /// Export a committed tree as tar or gzip-compressed tar.
-    Archive(Box<investigation::ArchiveArgs>),
+    #[command(flatten)]
+    Investigation(investigation::InvestigationCommand),
     /// Show staged or unstaged changes, without invoking external diff drivers.
     Diff(Box<diff_cli::DiffArgs>),
     /// Find best common ancestors, or test whether one commit is an ancestor.
-    MergeBase {
-        #[arg(short = 'a', long, conflicts_with = "is_ancestor")]
-        all: bool,
-        #[arg(long)]
-        is_ancestor: bool,
-        left: OsString,
-        right: OsString,
-    },
+    MergeBase(Box<MergeBaseArgs>),
     /// Reuse recorded conflict resolutions.
     Rerere(Box<RerereArgs>),
     /// List reachable commits and objects.
     RevList(Box<history_cli::RevList>),
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct MergeBaseArgs {
+    #[arg(short = 'a', long, conflicts_with = "is_ancestor")]
+    all: bool,
+    #[arg(long)]
+    is_ancestor: bool,
+    left: OsString,
+    right: OsString,
 }
 
 #[derive(Args)]
@@ -169,18 +153,8 @@ enum RerereCommand {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 enum WorkflowCommand {
-    /// List references advertised by a repository.
-    LsRemote {
-        #[arg(default_value = "origin")]
-        remote: OsString,
-    },
-    /// Clone into a new directory.
-    Clone(Box<CloneArgs>),
-    /// Fetch branches and tags without updating the worktree.
-    Fetch(Box<FetchArgs>),
-    /// Fetch a remote branch, then integrate it with an explicit policy.
-    Pull(Box<PullArgs>),
     /// Integrate one commit or resume a stopped merge.
     Merge(Box<MergeArgs>),
     /// Apply commits in the order given.
@@ -189,8 +163,6 @@ enum WorkflowCommand {
     Revert(Box<ReplayArgs>),
     /// Replay a linear range of commits onto another base.
     Rebase(Box<RebaseArgs>),
-    /// Push branch or tag updates.
-    Push(Box<PushArgs>),
     /// Create an empty repository (experimental; never reinitializes).
     Init(Box<InitArgs>),
     /// Manage the reference store.
@@ -204,6 +176,24 @@ enum WorkflowCommand {
     Add(Box<ergonomics_cli::AddArgs>),
     /// Record the index as a new commit on HEAD (experimental).
     Commit(Box<CommitArgs>),
+}
+
+#[derive(Subcommand)]
+#[command(defer = true)]
+enum TransportCommand {
+    /// List references advertised by a repository.
+    LsRemote {
+        #[arg(default_value = "origin")]
+        remote: OsString,
+    },
+    /// Clone into a new directory.
+    Clone(Box<CloneArgs>),
+    /// Fetch branches and tags without updating the worktree.
+    Fetch(Box<FetchArgs>),
+    /// Fetch a remote branch, then integrate it with an explicit policy.
+    Pull(Box<PullArgs>),
+    /// Push branch or tag updates.
+    Push(Box<PushArgs>),
 }
 
 // Keep argument construction out of the top-level parser frame.
@@ -712,9 +702,10 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                     | Command::Daily(daily::DailyCommand::Restore(_))
                     | Command::Status(_)
                     | Command::Diff(_)
-                    | Command::Archive(_)
-                    | Command::Apply(_)
-                    | Command::Am(_)
+                    | Command::Investigation(investigation::InvestigationCommand::Archive(_))
+                    | Command::Patch(
+                        patch_cli::PatchCommand::Apply(_) | patch_cli::PatchCommand::Am(_)
+                    )
             ) {
                 let overrides = cli.config_overrides.clone();
                 rgit_core::filter::with_launcher(
@@ -847,30 +838,15 @@ fn run_in_directory(
     match cli.command {
         Command::External(_) => unreachable!("external command was handled by dispatch"),
         Command::TreePlumbing(_) => unreachable!("tree plumbing command was handled above"),
-        Command::Apply(_) | Command::FormatPatch(_) | Command::Am(_) => {
-            unreachable!("patch command was handled above")
-        }
-        Command::Blame(_)
-        | Command::Bisect { .. }
-        | Command::Reflog(_)
-        | Command::Shortlog(_)
-        | Command::Bundle { .. }
-        | Command::Archive(_) => unreachable!("investigation command was handled above"),
+        Command::Patch(_) => unreachable!("patch command was handled above"),
+        Command::Investigation(_) => unreachable!("investigation command was handled above"),
         Command::Object(_) | Command::Listing(_) | Command::PackPlumbing(_) => {
             unreachable!("plumbing command was handled above")
         }
 
-        Command::Repack(_)
-        | Command::Gc
-        | Command::CommitGraph { .. }
-        | Command::Fsck(_)
-        | Command::Clean(_) => unreachable!("maintenance was handled above"),
+        Command::Maintenance(_) => unreachable!("maintenance was handled above"),
         Command::Workflow(WorkflowCommand::Init(_))
-        | Command::Workflow(WorkflowCommand::LsRemote { .. })
-        | Command::Workflow(WorkflowCommand::Clone(_))
-        | Command::Workflow(WorkflowCommand::Fetch(_))
-        | Command::Workflow(WorkflowCommand::Pull(_))
-        | Command::Workflow(WorkflowCommand::Push(_))
+        | Command::Transport(_)
         | Command::Branch(_)
         | Command::Workflow(WorkflowCommand::Checkout(_))
         | Command::Switch(_)
@@ -1299,14 +1275,9 @@ fn run_in_directory(
             porcelain_v2::write_status(out, report, version_two, nul, color)?;
         }
         Command::Diff(_) => unreachable!("diff handles its own discovery"),
-        Command::MergeBase {
-            all,
-            is_ancestor,
-            left,
-            right,
-        } => {
-            let (left, right) = (os_bytes(&left)?, os_bytes(&right)?);
-            if is_ancestor {
+        Command::MergeBase(args) => {
+            let (left, right) = (os_bytes(&args.left)?, os_bytes(&args.right)?);
+            if args.is_ancestor {
                 return Ok(u8::from(!repo.is_ancestor(
                     left,
                     right,
@@ -1317,7 +1288,10 @@ fn run_in_directory(
             if bases.is_empty() {
                 return Ok(1);
             }
-            for id in bases.into_iter().take(if all { usize::MAX } else { 1 }) {
+            for id in bases
+                .into_iter()
+                .take(if args.all { usize::MAX } else { 1 })
+            {
                 writeln!(out, "{id}")?;
             }
         }
@@ -1929,7 +1903,7 @@ fn run_transport(
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
     let code = match command {
-        Command::Workflow(WorkflowCommand::LsRemote { remote }) => {
+        Command::Transport(TransportCommand::LsRemote { remote }) => {
             let repo = match transport::TransportRepository::discover(dir) {
                 Ok(repo) => Some(repo),
                 Err(transport::Error::Store(error))
@@ -1958,7 +1932,7 @@ fn run_transport(
             }
             0
         }
-        Command::Workflow(WorkflowCommand::Clone(args)) => {
+        Command::Transport(TransportCommand::Clone(args)) => {
             let CloneArgs {
                 remote,
                 target,
@@ -2001,7 +1975,7 @@ fn run_transport(
             )?;
             0
         }
-        Command::Workflow(WorkflowCommand::Fetch(args)) => {
+        Command::Transport(TransportCommand::Fetch(args)) => {
             let FetchArgs {
                 remote,
                 prune,
@@ -2072,7 +2046,7 @@ fn run_transport(
             }
             _ => return Ok(None),
         },
-        Command::Workflow(WorkflowCommand::Pull(args)) => {
+        Command::Transport(TransportCommand::Pull(args)) => {
             let PullArgs {
                 ff_only,
                 rebase,
@@ -2119,7 +2093,7 @@ fn run_transport(
             )?;
             return print_history(out, result).map(Some);
         }
-        Command::Workflow(WorkflowCommand::Push(args)) => {
+        Command::Transport(TransportCommand::Push(args)) => {
             let PushArgs {
                 remote,
                 refspecs,
@@ -2340,6 +2314,63 @@ fn transport_options(directory: &Path, overrides: Option<&[OsString]>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn parsed_commands_fit_their_size_budgets() {
+        for (name, bytes, limit) in [
+            ("Cli", size_of::<Cli>(), 128),
+            ("Command", size_of::<Command>(), 64),
+            ("WorkflowCommand", size_of::<WorkflowCommand>(), 64),
+            ("TransportCommand", size_of::<TransportCommand>(), 64),
+            ("DailyCommand", size_of::<daily::DailyCommand>(), 64),
+            (
+                "HistoryCommand",
+                size_of::<history_cli::HistoryCommand>(),
+                64,
+            ),
+            (
+                "SigningCommand",
+                size_of::<signing_cli::SigningCommand>(),
+                64,
+            ),
+            (
+                "MetadataCommand",
+                size_of::<query_cli::MetadataCommand>(),
+                64,
+            ),
+            (
+                "ObjectCommand",
+                size_of::<plumbing_cli::ObjectCommand>(),
+                64,
+            ),
+            (
+                "PackPlumbing",
+                size_of::<pack_plumbing_cli::PackPlumbing>(),
+                64,
+            ),
+            (
+                "ListingCommand",
+                size_of::<ergonomics_cli::ListingCommand>(),
+                64,
+            ),
+            (
+                "TreePlumbingCommand",
+                size_of::<tree_plumbing_cli::TreePlumbingCommand>(),
+                64,
+            ),
+            ("WorktreeRoot", size_of::<worktree_cli::WorktreeRoot>(), 64),
+            (
+                "SparseCheckout",
+                size_of::<sparse_cli::SparseCheckout>(),
+                64,
+            ),
+            ("CommitGraph", size_of::<maintenance::CommitGraph>(), 64),
+        ] {
+            eprintln!("{name}: {bytes} bytes");
+            assert!(bytes <= limit, "{name} is {bytes} bytes, limit is {limit}");
+        }
+    }
 
     #[test]
     fn transport_and_plumbing_arguments_parse_on_a_one_mebibyte_stack() -> io::Result<()> {
@@ -2351,22 +2382,28 @@ mod tests {
         check_parser_stack(512 * 1024)
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn transport_and_plumbing_arguments_parse_on_a_quarter_mebibyte_stack() -> io::Result<()> {
+        check_parser_stack(256 * 1024)
+    }
+
     fn check_parser_stack(bytes: usize) -> io::Result<()> {
         let worker = std::thread::Builder::new().stack_size(bytes).spawn(|| {
             let clone = Cli::try_parse_from(["rgit", "clone", "--depth=2", "./source"]);
             assert!(matches!(
                 clone.map(|cli| cli.command),
-                Ok(Command::Workflow(WorkflowCommand::Clone(_)))
+                Ok(Command::Transport(TransportCommand::Clone(_)))
             ));
             let fetch = Cli::try_parse_from(["rgit", "fetch", "--prune"]);
             assert!(matches!(
                 fetch.map(|cli| cli.command),
-                Ok(Command::Workflow(WorkflowCommand::Fetch(_)))
+                Ok(Command::Transport(TransportCommand::Fetch(_)))
             ));
             let push = Cli::try_parse_from(["rgit", "push", "--force-with-lease", "origin"]);
             assert!(matches!(
                 push.map(|cli| cli.command),
-                Ok(Command::Workflow(WorkflowCommand::Push(_)))
+                Ok(Command::Transport(TransportCommand::Push(_)))
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
@@ -2385,6 +2422,11 @@ mod tests {
                 ],
                 &["rgit", "show", "--find-copies"],
                 &["rgit", "merge", "first", "second"],
+                &["rgit", "--no-pager", "log", "--color=always"],
+                &["rgit", "rebase", "-i", "--autosquash", "base"],
+                &["rgit", "restore", "-p", "--source=HEAD", "--", "path"],
+                &["rgit", "merge", "--verify-signatures", "first", "second"],
+                &["rgit", "commit-graph", "verify"],
                 &["rgit", "count-objects", "-vH"],
                 &["rgit", "verify-pack", "-v", "pack.idx"],
                 &["rgit", "index-pack", "--stdin", "--strict"],
