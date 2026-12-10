@@ -123,6 +123,12 @@ impl Repository {
         Self::open(git, Some(worktree), true, Entry::Submodule)
     }
 
+    /// Open an absorbed module Git directory whose checkout is absent, for
+    /// object and reference reads only.
+    pub(crate) fn open_module_gitdir(git: Anchor) -> Result<Self, Error> {
+        Self::open(git, None, true, Entry::Submodule)
+    }
+
     fn open(
         git: Anchor,
         worktree: Option<Anchor>,

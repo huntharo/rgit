@@ -819,7 +819,9 @@ pub fn clone_with(
             promisor::prepare_checkout(&Repository::discover_history(&path)?, head, options)?;
         }
         let revision = head.to_string().into_bytes();
+        let populated = write::checkout_gitlink_clone(&Repository::discover_history(&path)?, head)?;
         match clone.ref_format {
+            _ if populated => {}
             RefFormat::Files => {
                 LocalRepository::discover(&path)?.reset(ResetMode::Hard, &revision)?
             }
@@ -1099,16 +1101,29 @@ pub(super) fn tag_differences(
 }
 
 // A submodule's two destination roots are already held by its transaction.
+/// What a submodule clone or fetch selects from its remote.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ModuleSelection<'a> {
+    pub(crate) branch: Option<&'a [u8]>,
+    pub(crate) target: Option<ObjectId>,
+    pub(crate) depth: Option<NonZeroU32>,
+}
+
 pub(crate) fn clone_submodule(
     parent: &Repository,
     git: Anchor,
     worktree: Anchor,
     url: &[u8],
-    branch: Option<&[u8]>,
-    target: Option<ObjectId>,
+    selection: ModuleSelection<'_>,
     options: &Options,
 ) -> Result<(Repository, ObjectId), Error> {
+    let ModuleSelection {
+        branch,
+        target,
+        depth,
+    } = selection;
     let (approved, _) = approve(Some(parent), url, false, options)?;
+    super::submodule_protocol(parent, &approved, options)?;
     let mut peer = Peer::open(&approved, options, Some(parent))?;
     let refs = peer.list()?;
     if refs.object_format != parent.object_hash() {
@@ -1139,6 +1154,14 @@ pub(crate) fn clone_submodule(
     let mut required = Vec::new();
     for reference in &refs.refs {
         let Some(id) = reference.id else { continue };
+        // A shallow module clone follows only the selected branch, like
+        // `clone --depth`, which implies a single branch.
+        if depth.is_some()
+            && reference.name != selected.name
+            && reference.name.as_slice() != selected.symref_target.as_deref().unwrap_or_default()
+        {
+            continue;
+        }
         if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
             let name = [b"refs/remotes/origin/", short].concat();
             updates.insert(
@@ -1185,7 +1208,7 @@ pub(crate) fn clone_submodule(
             refs: required,
             optional_tags: Vec::new(),
             updates,
-            depth: Depth::Keep,
+            depth: depth.map_or(Depth::Keep, Depth::Limit),
             update_shallow: true,
             filter: None,
             haves: BTreeSet::new(),
@@ -1210,14 +1233,19 @@ pub(crate) fn clone_submodule(
 
 pub(crate) fn fetch_submodule(
     repo: &Repository,
-    branch: Option<&[u8]>,
-    target: Option<ObjectId>,
+    selection: ModuleSelection<'_>,
     options: &Options,
 ) -> Result<ObjectId, Error> {
+    let ModuleSelection {
+        branch,
+        target,
+        depth,
+    } = selection;
     let (url, named) = approve(Some(repo), b"origin", false, options)?;
     if named.is_none() {
         return Err(Error::Protocol("submodule origin is missing"));
     }
+    super::submodule_protocol(repo, &url, options)?;
     let mut peer = Peer::open(&url, options, Some(repo))?;
     let announced = peer.list()?;
     if announced.object_format != repo.object_hash() {
@@ -1266,7 +1294,7 @@ pub(crate) fn fetch_submodule(
             refs: vec![selected],
             optional_tags: Vec::new(),
             updates,
-            depth: Depth::Keep,
+            depth: depth.map_or(Depth::Keep, Depth::Limit),
             update_shallow: true,
             filter: None,
             haves: BTreeSet::new(),

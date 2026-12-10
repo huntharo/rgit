@@ -1,6 +1,6 @@
 //! Publish gitlinks and absorbed module repositories through held directory roots.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, num::NonZeroU32, path::Path};
 
 use crate::{
     Error, ObjectId, ObjectKind, Repository,
@@ -9,14 +9,14 @@ use crate::{
     reftable::{Change, RefValue},
     store::{self, config::Config},
     submodule::{
-        GITLINK, MODULE_LIMIT, active_value, bytes_path, lexical_absolute, module_paths,
-        native_bytes, open_child, validate_url,
+        GITLINK, GitModules, MODULE_LIMIT, ModuleUpdate, active_value, bytes_path,
+        lexical_absolute, module_paths, native_bytes, open_child, validate_url,
     },
     transport::{self, quarantine::PrivateDir},
 };
 
 use super::{
-    LocalRepository, LockFile, SwitchTarget,
+    CommitRequest, HistoryOutcome, LocalRepository, LockFile, MergePolicy, SwitchTarget,
     branch::{HEAD, Head, WorkflowError, boxed, is_parent, join, read},
     config::{self, Edit, append, assignment, header},
     failpoint,
@@ -32,14 +32,49 @@ pub struct SubmoduleAdd<'a> {
     pub name: Option<&'a [u8]>,
     pub branch: Option<&'a [u8]>,
     pub force: bool,
+    /// Create a shallow module history with this many commits.
+    pub depth: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct SubmoduleUpdate {
+pub struct SubmoduleUpdate<'a> {
     pub init: bool,
     pub recursive: bool,
     pub remote: bool,
     pub force: bool,
+    /// Overrides `submodule.<name>.update` for every selected module.
+    pub mode: Option<ModuleUpdate>,
+    /// Fetch or clone a shallow history with this many commits.
+    pub depth: Option<NonZeroU32>,
+    /// Author and committer for merge and rebase inside a module.
+    pub request: Option<&'a CommitRequest>,
+}
+
+/// One module that `submodule update` changed, with its superproject path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmoduleUpdated {
+    pub path: Vec<u8>,
+    pub id: ObjectId,
+    pub action: ModuleUpdate,
+}
+
+/// A module that `submodule init` registered for the first time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubmoduleRegistered {
+    pub name: Vec<u8>,
+    pub path: Vec<u8>,
+    pub url: Vec<u8>,
+}
+
+/// A checked-out module of this repository.
+pub struct PopulatedModule {
+    pub name: Vec<u8>,
+    /// Path relative to the immediate superproject.
+    pub path: Vec<u8>,
+    /// The gitlink commit recorded in the superproject index.
+    pub id: ObjectId,
+    pub worktree: std::path::PathBuf,
+    pub repo: Repository,
 }
 
 struct Module {
@@ -48,6 +83,7 @@ struct Module {
     url: Vec<u8>,
     active: Option<Vec<u8>>,
     branch: Option<Vec<u8>>,
+    update: Option<ModuleUpdate>,
     id: ObjectId,
 }
 
@@ -82,8 +118,18 @@ impl Repository {
             }
         }
         let (_, index) = snapshot(self, roots.git)?;
+        if roots
+            .wt
+            .lstat(GITMODULES)?
+            .is_some_and(|meta| !matches!(meta.kind, Kind::File { .. }))
+        {
+            return Err(Error::UnsupportedCapability(
+                "symlinked or special .gitmodules",
+            ));
+        }
         let raw = read(roots.wt, GITMODULES, MODULE_LIMIT)?.unwrap_or_default();
         let config = Config::parse(raw.clone())?;
+        let declared = GitModules::parse(&raw)?;
         let mapping = module_paths(raw)?;
         let mut matched = vec![false; paths.len()];
         let mut selected = Vec::new();
@@ -112,13 +158,14 @@ impl Repository {
             let url = get(b"url")
                 .and_then(|entry| entry.value.as_deref())
                 .ok_or_else(|| store_corrupt("Missing .gitmodules URL"))?;
-            let active = get(b"active")
-                .map(|entry| {
-                    active_value(entry.value.as_deref())?;
-                    Ok::<_, Error>(entry.value.clone().unwrap_or_else(|| b"true".to_vec()))
-                })
-                .transpose()?;
+            // Registration marks a module active unless a `submodule.active`
+            // pattern already selects it, as Git's init does.
+            let active = match self.submodule_active_pattern(&row.path)? {
+                Some(true) => None,
+                _ => Some(b"true".to_vec()),
+            };
             let branch = get(b"branch").and_then(|entry| entry.value.clone());
+            let update = declared.by_name(name).and_then(|module| module.update);
             selected.push(Module {
                 name: name.clone(),
                 path: row.path,
@@ -126,6 +173,7 @@ impl Repository {
                 url: resolve_url(self, url, true)?,
                 active,
                 branch,
+                update,
             });
         }
         if let Some((path, _)) = paths.iter().zip(matched).find(|(_, matched)| !*matched) {
@@ -134,10 +182,12 @@ impl Repository {
         Ok(selected)
     }
 
-    pub fn submodule_init(&self, paths: &[Vec<u8>]) -> Result<(), Error> {
+    pub fn submodule_init(&self, paths: &[Vec<u8>]) -> Result<Vec<SubmoduleRegistered>, Error> {
         let roots = self.module_roots()?;
         let modules = self.selected_modules(&roots, paths)?;
-        register(roots.common, &modules, false)
+        let fresh = unregistered(self, &modules);
+        register(roots.common, &modules, false)?;
+        Ok(fresh)
     }
 
     pub fn submodule_sync(&self, paths: &[Vec<u8>], recursive: bool) -> Result<(), Error> {
@@ -253,14 +303,19 @@ impl Repository {
             if !modules.is_empty() && !modules.ends_with(b"\n") {
                 modules.push(b'\n');
             }
-            modules.extend(config_section(
-                b"submodule",
-                name,
-                &[(b"path", path), (b"url", remote)],
-            )?);
-            if let Some(branch) = options.branch {
-                modules.extend([b"\t", assignment(b"branch", branch)?.as_slice(), b"\n"].concat());
-            }
+            // Git writes `.gitmodules` values unquoted unless they need it.
+            modules.extend(
+                GitModules {
+                    modules: vec![crate::submodule::ModuleEntry {
+                        name: name.to_vec(),
+                        path: Some(path.to_vec()),
+                        url: Some(remote.to_vec()),
+                        branch: options.branch.map(<[u8]>::to_vec),
+                        ..Default::default()
+                    }],
+                }
+                .serialize()?,
+            );
         }
         if modules.len() > MODULE_LIMIT {
             return Err(WorkflowError::Limit(".gitmodules").into());
@@ -301,6 +356,7 @@ impl Repository {
             url,
             active: Some(b"true".to_vec()),
             branch: options.branch.map(<[u8]>::to_vec),
+            update: None,
             id: ObjectId::null(self.object_hash()),
         };
 
@@ -340,7 +396,9 @@ impl Repository {
                         }
                         repo.inner.head_id()?.ok_or_else(|| changed(path))?.into()
                     }
-                    None => materialize(self, &roots, &module, None, false, transport)?,
+                    None => {
+                        materialize(self, &roots, &module, None, false, options.depth, transport)?
+                    }
                 };
                 state
                     .entries
@@ -384,18 +442,22 @@ impl Repository {
     pub fn submodule_update(
         &self,
         paths: &[Vec<u8>],
-        options: SubmoduleUpdate,
+        options: SubmoduleUpdate<'_>,
         transport: &transport::Options,
-    ) -> Result<(), Error> {
-        self.update_modules(paths, options, transport, 0)
+    ) -> Result<Vec<SubmoduleUpdated>, Error> {
+        let mut updated = Vec::new();
+        self.update_modules(paths, options, transport, b"", 0, &mut updated)?;
+        Ok(updated)
     }
 
     fn update_modules(
         &self,
         paths: &[Vec<u8>],
-        options: SubmoduleUpdate,
+        options: SubmoduleUpdate<'_>,
         transport: &transport::Options,
+        prefix: &[u8],
         depth: usize,
+        updated: &mut Vec<SubmoduleUpdated>,
     ) -> Result<(), Error> {
         check_depth(depth)?;
         let roots = self.module_roots()?;
@@ -417,30 +479,138 @@ impl Repository {
             {
                 continue;
             }
-            if let Some(entry) = config.get(b"submodule", Some(&module.name), b"update") {
-                match entry.value.as_deref() {
-                    Some(b"none") => continue,
-                    Some(b"checkout") => {}
-                    _ => return Err(Error::UnsupportedCapability("submodule update strategy")),
-                }
+            let configured = config
+                .get(b"submodule", Some(&module.name), b"update")
+                .map(|entry| ModuleUpdate::parse(entry.value.as_deref().unwrap_or_default()))
+                .transpose()?;
+            let strategy = options.mode.or(configured).unwrap_or_default();
+            if strategy == ModuleUpdate::None {
+                continue;
             }
             module.url = resolve_url(self, url, false)?;
             if options.remote {
                 module.branch = update_branch(self, &config, module)?;
             }
             let target = (!options.remote).then_some(module.id);
+            let display = [prefix, module.path.as_slice()].concat();
             if let Some(child) = absorbed_child(&roots, module)? {
-                let id = fetch_target(&child, module, target, transport)?;
-                project(&child, id, true, options.force, false)?;
+                let id = fetch_target(&child, module, target, options.depth, transport)?;
+                let current = child.inner.head_id()?.map(ObjectId::from);
+                if current != Some(id) || options.force {
+                    failpoint("submodule.update-before-integrate")?;
+                    match strategy {
+                        ModuleUpdate::Checkout | ModuleUpdate::None => {
+                            project(&child, id, true, options.force, false)?;
+                        }
+                        ModuleUpdate::Merge | ModuleUpdate::Rebase => {
+                            integrate(&child, id, strategy, options.request, &display)?;
+                        }
+                    }
+                    updated.push(SubmoduleUpdated {
+                        path: display.clone(),
+                        id,
+                        action: if strategy == ModuleUpdate::None {
+                            ModuleUpdate::Checkout
+                        } else {
+                            strategy
+                        },
+                    });
+                }
             } else {
-                materialize(self, &roots, module, target, true, transport)?;
+                // A fresh clone is always checked out, whatever the strategy.
+                let id = materialize(self, &roots, module, target, true, options.depth, transport)?;
+                updated.push(SubmoduleUpdated {
+                    path: display.clone(),
+                    id,
+                    action: ModuleUpdate::Checkout,
+                });
             }
             if options.recursive {
                 let child = absorbed_child(&roots, module)?.ok_or_else(|| changed(&module.path))?;
-                child.update_modules(&[], options, transport, depth + 1)?;
+                let nested = [display.as_slice(), b"/"].concat();
+                child.update_modules(&[], options, transport, &nested, depth + 1, updated)?;
             }
         }
         Ok(())
+    }
+
+    /// Finish `clone --recurse-submodules`: select every module with
+    /// `submodule.active = .`, then initialize and update them recursively.
+    pub fn submodule_clone_recursive(
+        &self,
+        options: SubmoduleUpdate<'_>,
+        transport: &transport::Options,
+    ) -> Result<Vec<SubmoduleUpdated>, Error> {
+        let roots = self.module_roots()?;
+        config::edit_at(
+            roots.common,
+            |config| {
+                let present = config.entries().iter().any(|entry| {
+                    entry.section.as_ref() == b"submodule"
+                        && entry.subsection.is_none()
+                        && entry.name == b"active"
+                });
+                let edits = if present {
+                    Vec::new()
+                } else {
+                    vec![append(config, b"[submodule]\n\tactive = .\n".to_vec())]
+                };
+                Ok((edits, ()))
+            },
+            |()| Ok(()),
+        )?;
+        // Reload so the new pattern is visible to registration.
+        let repo = Repository {
+            inner: store::Repository::open_submodule(roots.git.clone(), roots.wt.clone())?,
+        };
+        repo.submodule_update(
+            &[],
+            SubmoduleUpdate {
+                init: true,
+                recursive: true,
+                ..options
+            },
+            transport,
+        )
+    }
+
+    /// Populated, active modules for `submodule foreach`, in index order.
+    /// Each entry holds the opened module so a caller can recurse into it
+    /// after running its command there.
+    pub fn submodule_populated(&self) -> Result<Vec<PopulatedModule>, Error> {
+        let roots = self.module_roots()?;
+        let (_, index) = snapshot(self, roots.git)?;
+        if !index.entries.iter().any(|row| row.mode == GITLINK) {
+            return Ok(Vec::new());
+        }
+        let modules = self.gitmodules(crate::submodule::GitModulesSource::Worktree)?;
+        let mut result = Vec::new();
+        for row in index
+            .entries
+            .into_iter()
+            .filter(|row| row.mode == GITLINK && row.stage == 0)
+        {
+            let Some(module) = modules.by_path(&row.path) else {
+                continue;
+            };
+            if !self.submodule_active(&module.name, &row.path)? {
+                continue;
+            }
+            let Some(repo) = open_child(roots.wt, roots.common, &row.path)? else {
+                continue;
+            };
+            let Some(worktree) = repo.work_dir().map(Path::to_path_buf) else {
+                continue;
+            };
+            result.push(PopulatedModule {
+                name: module.name.clone(),
+                path: row.path,
+                id: row.id,
+                worktree,
+                repo,
+            });
+        }
+        Ok(result)
     }
 
     pub fn submodule_deinit(&self, paths: &[Vec<u8>], all: bool, force: bool) -> Result<(), Error> {
@@ -497,6 +667,72 @@ impl Repository {
         )?;
         Ok(())
     }
+}
+
+fn unregistered(repo: &Repository, modules: &[Module]) -> Vec<SubmoduleRegistered> {
+    modules
+        .iter()
+        .filter(|module| {
+            repo.inner
+                .config()
+                .get(b"submodule", Some(&module.name), b"url")
+                .is_none()
+        })
+        .map(|module| SubmoduleRegistered {
+            name: module.name.clone(),
+            path: module.path.clone(),
+            url: module.url.clone(),
+        })
+        .collect()
+}
+
+/// Merge or rebase the module's current HEAD with the recorded commit.
+fn integrate(
+    child: &Repository,
+    id: ObjectId,
+    strategy: ModuleUpdate,
+    request: Option<&CommitRequest>,
+    path: &[u8],
+) -> Result<(), Error> {
+    let request = request.ok_or(Error::UnsupportedCapability(
+        "submodule merge or rebase requires an identity",
+    ))?;
+    let hex = id.to_string();
+    let outcome = if strategy == ModuleUpdate::Merge {
+        let mut request = request.clone();
+        let mut message = format!("Merge commit '{hex}'").into_bytes();
+        // Like Git's default, name the destination unless it is main or master.
+        if let Some(branch) = child
+            .symbolic_reference(HEAD, false)?
+            .and_then(|name| name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec))
+            .filter(|branch| !matches!(branch.as_slice(), b"main" | b"master"))
+        {
+            message.extend_from_slice(b" into ");
+            message.extend_from_slice(&branch);
+        }
+        message.push(b'\n');
+        request.message = message;
+        child.merge(hex.as_bytes(), MergePolicy::FastForward, &request)?
+    } else {
+        child.rebase(hex.as_bytes(), None, request)?
+    };
+    match outcome {
+        HistoryOutcome::Complete | HistoryOutcome::UpToDate => Ok(()),
+        HistoryOutcome::Conflicted(_) | HistoryOutcome::Paused => {
+            Err(WorkflowError::Conflict(path.to_vec()).into())
+        }
+    }
+}
+
+/// Populate a freshly cloned worktree whose tree records gitlinks. The
+/// general checkout refuses gitlinks; this projection creates their empty
+/// directories and stages them. Returns false when the tree has none.
+pub(crate) fn checkout_clone(repo: &Repository, id: ObjectId) -> Result<bool, Error> {
+    if !tree(repo, id)?.values().any(|leaf| leaf.mode == GITLINK) {
+        return Ok(false);
+    }
+    project(repo, id, false, true, true)?;
+    Ok(true)
 }
 
 fn check_depth(depth: usize) -> Result<(), Error> {
@@ -588,7 +824,7 @@ fn resolve_url(repo: &Repository, raw: &[u8], relative_to_origin: bool) -> Resul
         };
         match base {
             Some(base) => relative_url(wt, base, &path)?,
-            None => native_bytes(lexical_absolute(&wt.join(path))?.as_os_str())?.to_vec(),
+            None => url_path(&lexical_absolute(&wt.join(path))?)?,
         }
     } else {
         raw.to_vec()
@@ -598,14 +834,26 @@ fn resolve_url(repo: &Repository, raw: &[u8], relative_to_origin: bool) -> Resul
     Ok(url)
 }
 
+/// A resolved local URL as Git records it: `/` separators on every platform,
+/// so Windows records `C:/dir/repo` rather than `C:\dir\repo`.
+fn url_path(path: &Path) -> Result<Vec<u8>, Error> {
+    let mut bytes = native_bytes(path.as_os_str())?.to_vec();
+    if cfg!(windows) {
+        for byte in &mut bytes {
+            if *byte == b'\\' {
+                *byte = b'/';
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 fn relative_url(wt: &Path, base: &[u8], path: &Path) -> Result<Vec<u8>, Error> {
     validate_url(base)?;
     if !base.starts_with(b"file://")
         && let Some(base) = transport::submodule_remote_path(base).map_err(boxed)?
     {
-        return Ok(
-            native_bytes(lexical_absolute(&wt.join(base).join(path))?.as_os_str())?.to_vec(),
-        );
+        return url_path(&lexical_absolute(&wt.join(base).join(path))?);
     }
     let separator = base
         .windows(3)
@@ -744,10 +992,18 @@ fn register_edits(
 ) -> Result<Vec<Edit>, Error> {
     let mut edits = Vec::new();
     for module in modules {
-        for (key, value) in [
-            (b"url".as_slice(), Some(module.url.as_slice())),
-            (b"active", module.active.as_deref()),
-        ] {
+        // `add` (overwrite) records the URL first; `init` records activity first.
+        let active = (b"active".as_slice(), module.active.as_deref());
+        let url = (b"url".as_slice(), Some(module.url.as_slice()));
+        let fields = if overwrite {
+            [url, active]
+        } else {
+            [active, url]
+        };
+        for (key, value) in fields.into_iter().chain([(
+            b"update".as_slice(),
+            module.update.map(ModuleUpdate::as_bytes),
+        )]) {
             if let Some(value) = value
                 && (overwrite || config.get(b"submodule", Some(&module.name), key).is_none())
             {
@@ -796,6 +1052,7 @@ fn materialize(
     module: &Module,
     target: Option<ObjectId>,
     detach: bool,
+    depth: Option<NonZeroU32>,
     options: &transport::Options,
 ) -> Result<ObjectId, Error> {
     let (wt_parent, wt_name) = ensure_parent(roots.wt, &module.path)?;
@@ -825,7 +1082,7 @@ fn materialize(
                 .ok_or_else(|| changed(&module.name))?
                 .into()
         } else {
-            fetch_target(&repo, module, target, options)?
+            fetch_target(&repo, module, target, depth, options)?
         };
         (repo, id)
     } else {
@@ -840,12 +1097,15 @@ fn materialize(
             git,
             wt.clone(),
             &module.url,
-            if !detach || target.is_none() {
-                module.branch.as_deref()
-            } else {
-                None
+            transport::ModuleSelection {
+                branch: if !detach || target.is_none() {
+                    module.branch.as_deref()
+                } else {
+                    None
+                },
+                target,
+                depth,
             },
-            target,
             options,
         )
         .map_err(boxed)?
@@ -948,6 +1208,7 @@ fn fetch_target(
     repo: &Repository,
     module: &Module,
     target: Option<ObjectId>,
+    depth: Option<NonZeroU32>,
     options: &transport::Options,
 ) -> Result<ObjectId, Error> {
     if let Some(id) = target {
@@ -958,7 +1219,16 @@ fn fetch_target(
             Err(error) => return Err(error.into()),
         }
     }
-    transport::fetch_submodule(repo, module.branch.as_deref(), target, options).map_err(boxed)
+    transport::fetch_submodule(
+        repo,
+        transport::ModuleSelection {
+            branch: module.branch.as_deref(),
+            target,
+            depth,
+        },
+        options,
+    )
+    .map_err(boxed)
 }
 
 fn tree(repo: &Repository, id: ObjectId) -> Result<Tree, Error> {

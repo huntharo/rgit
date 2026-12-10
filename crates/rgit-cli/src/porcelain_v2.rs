@@ -10,6 +10,7 @@ pub(crate) fn write_status(
     version_two: bool,
     nul: bool,
     color: bool,
+    short: bool,
 ) -> Result<()> {
     if let Some(branch) = status.branch {
         if version_two {
@@ -22,7 +23,20 @@ pub(crate) fn write_status(
         if version_two {
             write_tracked(out, &tracked, nul)?;
         } else {
-            let entry = &tracked.entry;
+            let mut entry = tracked.entry.clone();
+            // Short format distinguishes dirty-only submodules; porcelain does not.
+            if let Some(flags) = tracked
+                .submodule
+                .filter(|_| short && entry.worktree == b'M')
+                && !flags.commit_changed
+            {
+                if flags.modified {
+                    entry.worktree = b'm';
+                } else if flags.untracked {
+                    entry.worktree = b'?';
+                }
+            }
+            let entry = &entry;
             if color {
                 use crate::terminal::paint;
                 paint(
@@ -119,17 +133,29 @@ fn write_short_branch(out: &mut impl Write, branch: BranchStatus, nul: bool) -> 
 fn write_tracked(out: &mut impl Write, tracked: &TrackedStatus, nul: bool) -> Result<()> {
     let code = |byte| char::from(if byte == b' ' { b'.' } else { byte });
     let (x, y) = (code(tracked.entry.index), code(tracked.entry.worktree));
+    let sub = tracked.submodule.map_or_else(
+        || "N...".to_string(),
+        |flags| {
+            let mark = |set: bool, c: char| if set { c } else { '.' };
+            format!(
+                "S{}{}{}",
+                mark(flags.commit_changed, 'C'),
+                mark(flags.modified, 'M'),
+                mark(flags.untracked, 'U')
+            )
+        },
+    );
     if let Some([base, ours, theirs]) = tracked.stages {
         write!(
             out,
-            "u {x}{y} N... {:06o} {:06o} {:06o} {:06o} {} {} {} ",
+            "u {x}{y} {sub} {:06o} {:06o} {:06o} {:06o} {} {} {} ",
             base.mode, ours.mode, theirs.mode, tracked.worktree_mode, base.id, ours.id, theirs.id
         )?;
     } else {
         let kind = if tracked.rename.is_some() { '2' } else { '1' };
         write!(
             out,
-            "{kind} {x}{y} N... {:06o} {:06o} {:06o} {} {} ",
+            "{kind} {x}{y} {sub} {:06o} {:06o} {:06o} {} {} ",
             tracked.head.mode,
             tracked.index.mode,
             tracked.worktree_mode,

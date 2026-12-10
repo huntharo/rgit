@@ -2158,6 +2158,96 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::rev_parse_quotes_without_discovery_and_detects_the_immediate_superproject"
     },
+    "REQ-TRANSPORT-580": {
+      "statement": "A transport started by a submodule operation follows Git's protocol allow policy: GIT_ALLOW_PROTOCOL is exact, a protected scheme rule overrides protocol.allow, user denies, and file needs an explicit allow.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Submodule.file_needs_an_explicit_allow"
+    },
+    "REQ-TRANSPORT-581": {
+      "statement": "A user protocol policy never admits a submodule-initiated transport.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Submodule.user_policy_never_admits_a_submodule_transport"
+    },
+    "REQ-TRANSPORT-582": {
+      "statement": "Submodule add refuses or admits local file transports exactly as C Git does for default, always, never, user, protocol.allow and GIT_ALLOW_PROTOCOL settings, leaving no module state when refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::submodule_transports_follow_git_protocol_policy"
+    },
+    "REQ-PATH-580": {
+      "statement": ".gitmodules names, paths and URLs with traversal, option spellings, metadata aliases, helper syntax, control bytes, duplicate paths, update commands or a symlinked file are refused before any configuration, module or hook write.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::hostile_gitmodules_are_refused_before_any_write"
+    },
+    "REQ-PATH-581": {
+      "statement": "Every .gitmodules name or path the validator accepts stays confined to normal, non-option, non-metadata components, and accepted records round-trip through the serializer.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/submodule/gitmodules.rs::accepted_values_are_confined_and_round_trip"
+    },
+    "REQ-WRITE-580": {
+      "statement": "A configured submodule update command is refused; accepted strategies never name a program.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Submodule.accepted_strategies_run_no_program"
+    },
+    "REQ-IDX-580": {
+      "statement": "Status reports no gitlink change under ignore=all, only moved commits under ignore=dirty, and never untracked content under ignore=untracked.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Submodule.ignore_untracked_never_reports_untracked"
+    },
+    "REQ-IDX-581": {
+      "statement": "Gitlink status (short, porcelain v1 and v2), ignore modes, configured ignore settings and diff short, log and diff presentations, raw rows and statistics match C Git across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::gitlink_status_and_diff_states_match_git"
+    },
+    "REQ-IDX-582": {
+      "statement": "Tree-to-tree diffs render added, removed and moved gitlinks like C Git in short, log and diff presentations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::history_patches_render_gitlinks_like_git"
+    },
+    "REQ-WRITE-581": {
+      "statement": "clone --recurse-submodules produces C Git's nested module layout, relative gitfiles, core.worktree values, activation and formats across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::nested_modules_clone_recursively_with_git_layout"
+    },
+    "REQ-WRITE-582": {
+      "statement": "submodule init, update with checkout, merge and rebase strategies, update=none, deinit and re-initialization reach the same repository state as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::init_update_strategies_and_deinit_match_git"
+    },
+    "REQ-WRITE-583": {
+      "statement": "submodule add with --depth, --name and -b writes the same .gitmodules, configuration, gitfile, core.worktree and shallow history as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::add_with_depth_name_and_branch_matches_git"
+    },
+    "REQ-WRITE-584": {
+      "statement": "An interrupted recursive clone or module update leaves readable repositories with the previous module HEAD and resumes with submodule update --init --recursive.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::interrupted_recursive_clone_and_update_resume_cleanly"
+    },
+    "REQ-FS-580": {
+      "statement": "submodule foreach runs the operator command in each populated module, depth first, with Git's name, sm_path, displaypath, sha1, toplevel and GIT_DIR values, ordering, quiet mode and failure status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::foreach_matches_git_environment_order_and_failures"
+    },
+    "REQ-APFS-580": {
+      "statement": "Submodule update with checkout or rebase observes same-size writable mmap edits with a closed mapper FD, both live and after final unmap, and changes no HEAD, index or file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::native_apfs_live_and_final_unmap_update_refuses_dirty_mapping"
+    },
     "REQ-OBJ-910": {
       "statement": "Reference format conditionals with equals and notequals select complementary branches, and whitespace-only tests are false.",
       "tier": "lean_spec",

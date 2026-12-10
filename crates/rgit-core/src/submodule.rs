@@ -4,9 +4,21 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::describe::DescribeOptions;
 use crate::fsx::{Anchor, Kind};
-use crate::inspection::{InspectionObjects, store_corrupt};
+use crate::inspection::store_corrupt;
 use crate::store::config::Config;
 use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
+
+mod gitmodules;
+mod summary;
+pub(crate) mod worktree;
+
+pub use summary::SubmoduleFormat;
+pub(crate) use summary::{GitlinkChange, empty_tree};
+
+pub use gitmodules::{
+    GitModules, GitModulesSource, IgnoreSubmodules, ModuleEntry, ModuleUpdate, validate_branch,
+    validate_name, validate_path, validate_url,
+};
 
 pub(crate) const GITLINK: u32 = 0o160000;
 pub(crate) const MODULE_LIMIT: usize = 8 * 1024 * 1024;
@@ -60,14 +72,25 @@ impl Repository {
     }
 
     pub fn submodule_status(&self, recursive: bool) -> Result<Vec<SubmoduleStatus>, Error> {
+        self.submodule_status_with(recursive, false)
+    }
+
+    /// With `cached`, report and describe the commit recorded in the index
+    /// rather than the checked-out commit.
+    pub fn submodule_status_with(
+        &self,
+        recursive: bool,
+        cached: bool,
+    ) -> Result<Vec<SubmoduleStatus>, Error> {
         let mut result = Vec::new();
-        self.inspect_submodules(recursive, &[], 0, &mut result)?;
+        self.inspect_submodules(recursive, cached, &[], 0, &mut result)?;
         Ok(result)
     }
 
     fn inspect_submodules(
         &self,
         recursive: bool,
+        cached: bool,
         prefix: &[u8],
         depth: usize,
         result: &mut Vec<SubmoduleStatus>,
@@ -78,26 +101,9 @@ impl Repository {
         let wt = self.worktree_anchor()?;
         let common = self.common_anchor()?;
         let index = self.index_entries()?;
-        let data = match crate::store::read_optional(&wt, b".gitmodules", MODULE_LIMIT)? {
-            Some(bytes) => bytes,
-            None => {
-                if let Some(entry) = index
-                    .iter()
-                    .find(|entry| entry.path == b".gitmodules" && entry.stage == 0)
-                {
-                    if !matches!(entry.mode, 0o100644 | 0o100755) {
-                        return Err(store_corrupt("Invalid .gitmodules index mode"));
-                    }
-                    let (kind, data) = InspectionObjects::new(self, &common)?.read(entry.id)?;
-                    if kind != ObjectKind::Blob || data.len() > MODULE_LIMIT {
-                        return Err(store_corrupt("Invalid .gitmodules blob"));
-                    }
-                    data
-                } else {
-                    Vec::new()
-                }
-            }
-        };
+        let data = self
+            .gitmodules_bytes(GitModulesSource::Worktree)?
+            .unwrap_or_default();
         let modules = module_paths(data)?;
         if !index.iter().any(|entry| entry.mode == GITLINK) {
             return Ok(());
@@ -147,9 +153,21 @@ impl Repository {
                 Some(id) if id == entry.id => (SubmoduleState::Clean, id),
                 Some(id) => (SubmoduleState::Different, id),
             };
-            let description = match (&child, head) {
-                (Some(repo), Some(id)) => Some(repo.submodule_description(id)?),
-                _ => None,
+            let (id, description) = match (&child, head) {
+                (Some(repo), Some(_)) if cached => {
+                    let present = matches!(
+                        repo.inner.object_database()?.read(entry.id.oid()),
+                        Ok(object) if ObjectKind::from(object.kind) == ObjectKind::Commit
+                    );
+                    let description = if present {
+                        Some(repo.submodule_description(entry.id)?)
+                    } else {
+                        None
+                    };
+                    (entry.id, description)
+                }
+                (Some(repo), Some(head)) => (id, Some(repo.submodule_description(head)?)),
+                _ => (id, None),
             };
             if recursive
                 && head.is_some()
@@ -164,7 +182,7 @@ impl Repository {
                     path,
                     description,
                 });
-                repo.inspect_submodules(true, &prefix, depth + 1, result)?;
+                repo.inspect_submodules(true, cached, &prefix, depth + 1, result)?;
             } else {
                 result.push(SubmoduleStatus {
                     state,
@@ -179,7 +197,7 @@ impl Repository {
         Ok(())
     }
 
-    fn submodule_active(&self, name: &[u8], path: &[u8]) -> Result<bool, Error> {
+    pub(crate) fn submodule_active(&self, name: &[u8], path: &[u8]) -> Result<bool, Error> {
         let configs = self
             .inner
             .worktree_config()
@@ -191,8 +209,23 @@ impl Repository {
         {
             return active_value(entry.value.as_deref());
         }
+        if let Some(selected) = self.submodule_active_pattern(path)? {
+            return Ok(selected);
+        }
+        Ok(configs
+            .clone()
+            .any(|config| config.get(b"submodule", Some(name), b"url").is_some()))
+    }
+
+    /// Evaluate `submodule.active` literal path patterns, if any are set.
+    pub(crate) fn submodule_active_pattern(&self, path: &[u8]) -> Result<Option<bool>, Error> {
+        let configs = self
+            .inner
+            .worktree_config()
+            .into_iter()
+            .chain(std::iter::once(self.inner.config()));
         let mut selected = None;
-        for entry in configs.clone().flat_map(Config::entries).filter(|entry| {
+        for entry in configs.flat_map(Config::entries).filter(|entry| {
             entry.section.as_ref() == b"submodule"
                 && entry.subsection.is_none()
                 && entry.name == b"active"
@@ -213,11 +246,7 @@ impl Repository {
                     .is_some_and(|rest| rest.starts_with(b"/"));
             selected = Some(selected.unwrap_or(false) || matches);
         }
-        Ok(selected.unwrap_or_else(|| {
-            configs
-                .clone()
-                .any(|config| config.get(b"submodule", Some(name), b"url").is_some())
-        }))
+        Ok(selected)
     }
 
     fn submodule_description(&self, id: ObjectId) -> Result<Vec<u8>, Error> {
@@ -229,7 +258,9 @@ impl Repository {
         if let Some(description) = self.try_describe(Some(BStr::new(hex.as_bytes())), &opts)? {
             return Ok(description);
         }
-        if let Some(name) = self.symbolic_reference(b"HEAD", false)? {
+        if self.inner.head_id()? == Some(id.oid())
+            && let Some(name) = self.symbolic_reference(b"HEAD", false)?
+        {
             return Ok(name.strip_prefix(b"refs/").unwrap_or(&name).to_vec());
         }
         if let Some(reference) = self
@@ -267,62 +298,11 @@ pub(crate) fn active_value(value: Option<&[u8]>) -> Result<bool, Error> {
 }
 
 pub(crate) fn module_paths(bytes: Vec<u8>) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
-    let config = Config::parse(bytes)?;
-    let mut paths = BTreeMap::new();
-    for entry in config.entries() {
-        if entry.section.as_ref() != b"submodule" {
-            continue;
-        }
-        let name = entry
-            .subsection
-            .as_deref()
-            .ok_or_else(|| store_corrupt("Missing submodule name"))?;
-        if rgit_kernel::path::validate_path(name).is_err() || name.starts_with(b"-") {
-            return Err(Error::InvalidPath(name.to_vec()));
-        }
-        let value = entry.value.as_deref().unwrap_or_default();
-        match entry.name.as_slice() {
-            b"path" => {
-                if rgit_kernel::path::validate_path(value).is_err() || value.starts_with(b"-") {
-                    return Err(Error::InvalidPath(value.to_vec()));
-                }
-                if paths.insert(name, value).is_some() {
-                    return Err(store_corrupt("Duplicate submodule path setting"));
-                }
-            }
-            b"url" => validate_url(value)?,
-            _ => {}
-        }
-    }
-    let mut unique = BTreeMap::new();
-    for (name, path) in paths {
-        if unique.insert(path.to_vec(), name.to_vec()).is_some() {
-            return Err(store_corrupt("Duplicate submodule path"));
-        }
-    }
-    Ok(unique)
-}
-
-pub(crate) fn validate_url(value: &[u8]) -> Result<(), Error> {
-    let refused = || Error::UnsupportedCapability("unsafe .gitmodules URL");
-    if value.is_empty()
-        || value.starts_with(b"-")
-        || value.iter().any(|byte| byte.is_ascii_control())
-    {
-        return Err(refused());
-    }
-    let colon = value.iter().position(|&byte| byte == b':');
-    if let Some(colon) = colon {
-        let (left, right) = value.split_at(colon);
-        if right.starts_with(b"://") {
-            if !matches!(left, b"https" | b"http" | b"ssh" | b"file") || right.len() == 3 {
-                return Err(refused());
-            }
-        } else if right.starts_with(b"::") || left.is_empty() || right.len() == 1 {
-            return Err(refused());
-        }
-    }
-    Ok(())
+    Ok(GitModules::parse(&bytes)?
+        .modules
+        .into_iter()
+        .filter_map(|module| module.path.map(|path| (path, module.name)))
+        .collect())
 }
 
 pub(crate) fn open_child(

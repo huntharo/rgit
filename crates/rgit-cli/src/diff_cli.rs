@@ -11,6 +11,7 @@ use rgit_core::{
     diff_plumbing::RawDiff,
     log_show::HistoryDiff,
     store::HashKind,
+    submodule::{IgnoreSubmodules, SubmoduleFormat},
 };
 
 use crate::{
@@ -80,6 +81,10 @@ pub(crate) struct DiffArgs {
     no_ext_diff: bool,
     #[arg(long)]
     no_textconv: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "log", require_equals = true)]
+    submodule: Option<String>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "all", require_equals = true)]
+    ignore_submodules: Option<String>,
     #[arg(num_args = 0..=2)]
     revisions: Vec<OsString>,
     #[arg(last = true)]
@@ -210,11 +215,23 @@ impl DiffArgs {
             filter: &filter,
             raw: self.output.raw || self.no_index && self.output.name_status,
             check: self.output.check && !self.output.quiet,
+            submodule: SubmoduleFormat::Short,
+            ignore_submodules: self
+                .ignore_submodules
+                .as_deref()
+                .map(|value| IgnoreSubmodules::parse(value.as_bytes()))
+                .transpose()?,
         };
         let repo = if self.no_index {
             crate::external_git::discover(directory)?
         } else {
             Some(Repository::discover_history(directory)?)
+        };
+        let mut request = request;
+        request.submodule = match (&self.submodule, &repo) {
+            (Some(format), _) => SubmoduleFormat::parse(format.as_bytes())?,
+            (None, Some(repo)) => repo.diff_submodule_format()?,
+            (None, None) => SubmoduleFormat::Short,
         };
         let (report, hash) = if self.no_index {
             let inputs = self.revisions.iter().chain(&self.paths).collect::<Vec<_>>();

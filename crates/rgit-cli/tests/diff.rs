@@ -475,7 +475,7 @@ fn index_only_non_utf8_paths_and_symlink_targets_apply_on_every_filesystem() -> 
 }
 
 #[test]
-fn cached_submodule_metadata_is_available_but_patches_are_refused() -> Result {
+fn cached_and_unpopulated_gitlink_diffs_match_git() -> Result {
     let root = init("sha1")?;
     let root = root.path();
     baseline(root)?;
@@ -494,8 +494,12 @@ fn cached_submodule_metadata_is_available_but_patches_are_refused() -> Result {
     )?;
     let repo = Repository::discover(root)?;
     assert_eq!(repo.diff_entries(true)?, names(root, true)?);
-    assert!(repo.diff_patch(true).is_err());
-    assert!(repo.diff_entries(false).is_err());
+    assert_eq!(
+        repo.diff_patch(true)?,
+        git(root, &["diff", "--cached", "--no-color", "--full-index"])?.stdout
+    );
+    // An unpopulated gitlink directory is not a worktree change.
+    assert_eq!(repo.diff_entries(false)?, names(root, false)?);
     Ok(())
 }
 

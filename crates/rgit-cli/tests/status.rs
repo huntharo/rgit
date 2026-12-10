@@ -706,7 +706,7 @@ fn filter_shell_syntax_is_refused_without_execution() -> Result {
 }
 
 #[test]
-fn submodule_worktree_status_is_explicitly_refused() -> Result {
+fn unpopulated_gitlink_status_matches_git() -> Result {
     let root = fixture("sha1")?;
     let id = String::from_utf8(git(root.path(), &["rev-parse", "HEAD"])?.stdout)?;
     git(
@@ -718,7 +718,9 @@ fn submodule_worktree_status_is_explicitly_refused() -> Result {
             &format!("160000,{},submodule", id.trim()),
         ],
     )?;
-    refused(root.path(), "submodule")?;
+    // Without a checkout the gitlink is staged but unchanged in the worktree.
+    compare(root.path(), &[])?;
+    compare(root.path(), &["--ignore-submodules=all"])?;
     Ok(())
 }
 
