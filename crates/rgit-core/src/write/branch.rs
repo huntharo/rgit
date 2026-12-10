@@ -249,7 +249,7 @@ impl LocalRepository {
     }
 
     pub(super) fn worktrees_lock(&self) -> Result<LockFile<'_>, Error> {
-        LockFile::acquire_at(&self.common, b"worktrees.rgit")
+        lock_worktrees(&self.common)
     }
 
     pub(super) fn resolve_commit(&self, revision: &[u8]) -> Result<Oid, Error> {
@@ -651,6 +651,10 @@ impl LocalRepository {
         }
         Ok(())
     }
+}
+
+pub(super) fn lock_worktrees(common: &Anchor) -> Result<LockFile<'_>, Error> {
+    LockFile::acquire_at(common, b"worktrees.rgit")
 }
 
 pub(super) fn native_bytes(value: &std::ffi::OsStr) -> Result<Vec<u8>, Error> {

@@ -11,6 +11,22 @@ use rgit_core::{
 
 use crate::{Command, Result, os_bytes, worktree_prefix, write_entry_path};
 
+#[derive(Subcommand)]
+#[command(defer = true)]
+pub(crate) enum MaintenanceCommand {
+    /// Resolve one revision or inspect repository paths.
+    Repack(Box<Repack>),
+    Gc(Box<Gc>),
+    #[command(subcommand)]
+    Maintenance(Maintenance),
+    CommitGraph {
+        #[command(subcommand)]
+        action: CommitGraph,
+    },
+    Fsck(Box<Fsck>),
+    Clean(Box<Clean>),
+}
+
 #[derive(Args)]
 pub(crate) struct Repack {
     #[arg(short)]
@@ -108,14 +124,7 @@ pub(crate) struct Clean {
 pub(crate) fn supported(command: &Command) -> bool {
     matches!(
         command,
-        Command::Repack(_)
-            | Command::Gc(_)
-            | Command::Maintenance { .. }
-            | Command::CommitGraph { .. }
-            | Command::Fsck(_)
-            | Command::Clean(_)
-            | Command::MergeBase { .. }
-            | Command::RevList { .. }
+        Command::Maintenance(_) | Command::MergeBase(_) | Command::RevList(_)
     )
 }
 
@@ -126,8 +135,11 @@ pub(crate) fn run(
     overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
-    let code = match command {
-        Command::Repack(args) => {
+    let Command::Maintenance(action) = command else {
+        return Ok(None);
+    };
+    let code = match action {
+        MaintenanceCommand::Repack(args) => {
             repo.repack(RepackOptions {
                 all: args.all,
                 delete: args.delete,
@@ -136,7 +148,7 @@ pub(crate) fn run(
             })?;
             0
         }
-        Command::Gc(args) => {
+        MaintenanceCommand::Gc(args) => {
             let prune = match (&args.prune, args.no_prune) {
                 (_, true) => Prune::No,
                 (Some(date), false) => Prune::Date(os_bytes(date)?.as_ref()),
@@ -150,9 +162,7 @@ pub(crate) fn run(
             })?;
             0
         }
-        Command::Maintenance {
-            action: Maintenance::Run { auto, tasks },
-        } => {
+        MaintenanceCommand::Maintenance(Maintenance::Run { auto, tasks }) => {
             let tasks = tasks.iter().copied().map(Task::from).collect::<Vec<_>>();
             let mut transport = crate::transport_options(directory, None)?;
             transport.config_overrides = Some(overrides.to_vec());
@@ -165,13 +175,13 @@ pub(crate) fn run(
             )?;
             0
         }
-        Command::CommitGraph {
+        MaintenanceCommand::CommitGraph {
             action: CommitGraph::Write { .. },
         } => {
             repo.write_commit_graph()?;
             0
         }
-        Command::CommitGraph {
+        MaintenanceCommand::CommitGraph {
             action: CommitGraph::Verify,
         } => match repo.verify_commit_graph() {
             Ok(()) => 0,
@@ -180,7 +190,7 @@ pub(crate) fn run(
                 1
             }
         },
-        Command::Fsck(args) => {
+        MaintenanceCommand::Fsck(args) => {
             let report = repo.fsck(FsckOptions {
                 strict: args.strict,
                 connectivity_only: args.connectivity_only,
@@ -200,7 +210,7 @@ pub(crate) fn run(
             }
             report.status
         }
-        Command::Clean(args) => {
+        MaintenanceCommand::Clean(args) => {
             let prefix = worktree_prefix(repo, directory)?;
             let mode = if args.dry_run {
                 CleanMode::DryRun
@@ -231,7 +241,6 @@ pub(crate) fn run(
             }
             0
         }
-        _ => return Ok(None),
     };
     out.flush()?;
     Ok(Some(code))

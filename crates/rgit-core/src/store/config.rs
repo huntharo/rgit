@@ -13,6 +13,12 @@ pub struct Entry {
     pub value: Option<Vec<u8>>,
 }
 
+impl Entry {
+    pub fn boolean(&self) -> Result<bool, Error> {
+        boolean(self)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Config {
     raw: Vec<u8>,

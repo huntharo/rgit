@@ -19,6 +19,7 @@ use rgit_core::{
 use crate::{Command, Result, os_bytes, query_cli};
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub enum HistoryCommand {
     /// Walk commit history.
     Log(Box<crate::daily::Log>),

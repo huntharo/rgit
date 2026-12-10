@@ -32,7 +32,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit add [-u\|-A] [-f] [--] [<path>...]` | Stage literal files or directories relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. |
-| `rgit commit [-q] [-a/--all] -m <message>... [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
+| `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--no-ff\|--ff-only] [-m <message>] <revision>` | Integrate one commit. The default fast-forwards when possible and otherwise creates a two-parent merge. |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
@@ -44,7 +44,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit rm [--cached] [-r] [-f] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
 | `rgit mv [-f] <source> <destination>` | Move one tracked file or directory and its index entries. |
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
-| `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a -m <message>] <name> [<target>]` | List, delete, and write unsigned lightweight or annotated tags on files and reftable refs. |
+| `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files-backend stash entries. |
@@ -611,8 +611,9 @@ subject prefix. The private journal retains the reordered plan and fold
 actions across restarts. Fixup preserves the target message. Squash appends
 the additional message paragraphs and retains the target author. This is
 a non-editor workflow. Skipping a stopped target leaves its following fold
-actions in the replay plan, as in C Git. Interactive editing and the `amend:` and `reword:`
-fixup modes are outside this slice.
+actions in the replay plan, as in C Git. An `amend!` title uses the marked
+commit's replacement message. Creating `amend:` and `reword:` fixup commits
+through the commit flag is outside this slice.
 
 Merge accepts up to 32 heads. It plans an octopus in memory, refuses
 conflicted steps before publishing state, and writes one commit with the
@@ -629,10 +630,10 @@ Ambiguous mappings and occupied destinations are left at their original
 paths.
 
 Other history limits include linear replay of at most 10,000 commits and a
-text edit matrix of at most 16 million cells. Interactive rebase, replay of
-merge commits, revision ranges for pick/revert, autostash, custom merge
-drivers and custom conflict styles remain outside this slice. Clean and smudge
-filters and built-in conversions apply during integration. Clone,
+text edit matrix of at most 16 million cells. Automatic replay of merge
+commits, revision ranges for pick/revert, autostash, custom merge drivers and
+custom conflict styles remain outside this slice. Clean and smudge filters
+and built-in conversions apply during integration. Clone,
 fetch and pull retain the transport capability exclusions. Replayed
 commits whose trees equal the current tree are dropped. Status and diff
 retain their command-specific contracts above, including the combined
@@ -1142,19 +1143,68 @@ before publishing the pack. An interruption during the final files-ref
 renames can leave a subset of refs advanced, each connected to durable
 objects. Reftable publishes the ref batch in one manifest replacement.
 
-## SSH signatures and linked worktree lifecycle (PWR-375)
+## Interactive rebase and patch selection (PWR-447)
+
+`rebase -i [<upstream>]` opens a todo for the selected linear commits.
+An omitted upstream uses the current branch's tracking configuration.
+Commands are `pick`, `reword`, `edit`, `squash`, `fixup` (including `-c`
+and `-C`), `drop`, `break`, `exec`, `label`, `reset`, and `merge`, with
+their Git single-letter aliases. `merge` accepts one earlier label and
+optional `-c` or `-C` to take a commit message. `--edit-todo` edits remaining
+steps. At an `edit` stop, stage the desired changes and use `commit --amend`
+before `--continue`. The private journal records step progress, labels,
+and rewrites. `--abort` restores the original checkout, and `--skip` skips
+stopped conflict steps. A failed or interrupted `exec` can be continued or
+skipped. See [ADR-0007](decisions/0007-hardened-external-execution.md).
+
+Interactive mode accepts explicit commit IDs in the todo. A root rebase
+without `--onto` must start with the original root commit. Interactive
+`--update-refs`, automatic reconstruction of merge topology, splitting a
+commit into multiple commits at an `edit` stop, and shell grammar in
+`exec` are outside this slice.
+
+`add -p`, `reset -p`, `checkout -p`, and `restore -p` select text hunks
+from regular tracked files with `y`, `n`, `q`, `a`, `d`, `s`, `j`,
+`k`, and `?`. Selections verify the captured destination bytes before
+publication. Recovery uses the existing apply journal and its prepared
+images. A two-destination patch requires corresponding index and
+worktree preimages to agree. Interactive selection skips binary paths.
+Combined and type-changing patches are refused. Entering end-of-file keeps
+previously accepted selections. Text hunks operate on canonical content and
+write back through the regular attribute conversion pipeline.
+
+The pre-command `-p`/`--paginate` and `-P`/`--no-pager` flags control
+terminal paging. `log`, `show`, `diff`, and branch listings page by default.
+`GIT_PAGER`, `pager.<command>`, `core.pager`, and `PAGER` can select
+a literal command. Color accepts `--color[=auto|always|never]`,
+`--no-color`, `color.ui`, and the `color.diff`, `color.status`, and
+`color.branch` settings. Status porcelain and NUL-delimited output stay
+plain. `commit` and `tag -a` use the configured editor when a message is
+needed. A stopped merge retains its prepared message.
+
+## Object signatures and linked worktree lifecycle (PWR-375, PWR-447)
 
 `commit -S[<key>]` and `--gpg-sign[=<key>]` sign the commit or amended
 commit when `gpg.format=ssh`. `commit.gpgSign` enables the same behavior
 without a flag. `--no-gpg-sign` overrides the setting. Pass `-a` with
 the signing flag to stage tracked changes and sign the resulting commit.
-`tag -s` and `--sign` sign an annotation supplied with `-m`. `tag.gpgSign` and
+`tag -s`, `--sign` and `-u <keyid>` sign an annotation. `tag.gpgSign` and
 `tag.forceSignAnnotated` apply to configured tag creation. `--no-sign`
 disables signing. A requested signature needs an unencrypted OpenSSH private
 key. Relative key and trust-file paths start at the worktree root or the bare
 Git directory. Literal public keys, agents, encrypted keys, certificate
-authorities, a configured revocation file, and non-SSH formats are refused
-at the applicable signing or verification boundary.
+authorities and a configured SSH revocation file are refused at the
+applicable SSH signing or verification boundary.
+
+`gpg.format=openpgp` uses `gpg` by default, with `gpg.program` and
+`gpg.openpgp.program` as aliases. `gpg.format=x509` uses `gpgsm` or
+`gpg.x509.program`. `user.signingKey` or a flag can select the external
+key, otherwise GnuPG selects its default. Verification dispatches by the
+signature armor and requires a successful process and matching signature
+and key records. `verify-commit --raw` and `verify-tag --raw` print status
+records. `merge --verify-signatures` verifies each distinct requested
+commit before writing, and uses marginal trust by default. `gpg.minTrustLevel`
+overrides the configured threshold.
 
 Commit signatures use the native hash's `gpgsig` or `gpgsig-sha256`
 header. Annotated tag signatures follow the tag message. SSH signatures use

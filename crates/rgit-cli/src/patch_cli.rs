@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use clap::Args;
+use clap::{Args, Subcommand};
 use rgit_core::{
     Repository,
     log_show::{Commit, CommitDiff},
@@ -15,7 +15,40 @@ use rgit_core::{
 
 use crate::{Command, Result, os_bytes, pretty, worktree_prefix, write_entry_path};
 
+#[derive(Subcommand)]
+#[command(defer = true)]
+pub(crate) enum PatchCommand {
+    Apply(Box<Apply>),
+    FormatPatch(Box<FormatPatch>),
+    Am(Box<Am>),
+}
+
 const LIMIT: u64 = 128 * 1024 * 1024;
+
+pub(crate) fn interactive(
+    repo: &Repository,
+    directory: &Path,
+    paths: &[OsString],
+    source: rgit_core::DiffSource<'_>,
+    target: ApplyTarget,
+    reverse: bool,
+    out: &mut impl Write,
+) -> Result<()> {
+    let prefix = worktree_prefix(repo, directory)?;
+    let mut paths = crate::ergonomics_cli::path_arguments(&prefix, paths)?;
+    if paths.is_empty() && !prefix.is_empty() {
+        paths.push(prefix);
+    }
+    repo.interactive_patch(
+        source,
+        &paths,
+        target,
+        reverse,
+        &mut io::stdin().lock(),
+        out,
+    )?;
+    Ok(())
+}
 
 #[derive(Args)]
 pub struct Apply {
@@ -66,11 +99,13 @@ pub fn run(
     overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
-    match command {
-        Command::Apply(args) => apply(directory, args, out)?,
-        Command::FormatPatch(args) => format_patch(directory, args, out)?,
-        Command::Am(args) => am(directory, args, overrides)?,
-        _ => return Ok(None),
+    let Command::Patch(action) = command else {
+        return Ok(None);
+    };
+    match action {
+        PatchCommand::Apply(args) => apply(directory, args, out)?,
+        PatchCommand::FormatPatch(args) => format_patch(directory, args, out)?,
+        PatchCommand::Am(args) => am(directory, args, overrides)?,
     }
     Ok(Some(0))
 }

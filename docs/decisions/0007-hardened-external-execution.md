@@ -179,6 +179,42 @@ program follow that program's policies. This decision leaves transport
 execution policy, other attribute conversions, external merge drivers and
 diff textconv outside filter support.
 
+## Interactive editors, rebase commands, pager and signatures
+
+[PWR-447](https://linear.app/pwrdrvr/issue/PWR-447) uses the same checked CLI
+launcher. The sequence editor uses `GIT_SEQUENCE_EDITOR` then
+`sequence.editor`, with the normal editor as fallback. The normal editor
+selects `GIT_EDITOR`, `core.editor`, terminal `VISUAL`, then `EDITOR`.
+The launcher gives the editor a private scratch file. Core checks the
+returned todo against the selected history and publishes the active
+journal through the anchored Git directory.
+
+Editor, pager and `exec` commands use literal argument vectors. The GnuPG
+settings name one executable. The literal launcher resolves bare names from
+absolute `PATH` directories and refuses direct shells, C Git and control
+bytes in executable names. Repository settings that choose an executable
+pass the ownership or protected `safe.directory` gate. An `exec` needs
+repository trust even when the sequence editor came from a protected
+setting. Core validates the command before recording the edited todo and
+rechecks the runner before dispatch.
+
+Core records the next cursor before an `exec` hands control to the child.
+`integration.interactive-before-exec` exercises this boundary. If the
+process dies there or the command fails, recovery continues from the
+successor, since replaying an external effect would risk duplication. This
+means an interrupted command can run zero or one time. A `break` or `edit`
+persists its pause in the same journal as the completed cursor. Interactive
+patch staging uses the existing apply publication and recovery boundaries.
+
+The signing adapter takes an exact detached payload and returns bounded
+stdout and stderr. Core requires `SIG_CREATED` and the matching armor
+for signing. Verification requires concordant `GOODSIG` and `VALIDSIG`
+records, a sufficient trust level, and successful process exit. Revoked,
+expired, malformed and conflicting results fail verification. Verification
+passes the signature in a private temporary file and the payload on stdin.
+Supported protocol shapes follow [GnuPG's status protocol](https://github.com/gpg/gnupg/blob/master/doc/DETAILS)
+and [Git's object signature format](https://git-scm.com/docs/gitformat-signature).
+
 ## Destination and wire protocol
 
 SSH URLs and SCP-style `[user@]host:path` use the same validator after URL

@@ -55,6 +55,59 @@ pub(super) struct HeadUpdate<'a> {
 }
 
 impl Repository {
+    pub fn interactive_patch(
+        &self,
+        source: crate::DiffSource<'_>,
+        paths: &[Vec<u8>],
+        target: ApplyTarget,
+        reverse: bool,
+        input: &mut impl std::io::BufRead,
+        output: &mut impl std::io::Write,
+    ) -> Result<(), Error> {
+        if self.recover_apply()? {
+            return Ok(());
+        }
+        let report = self.interactive_patch_report(source, paths)?;
+        if report.raw.iter().any(|row| {
+            row.old
+                .iter()
+                .chain(&row.new)
+                .any(|entry| !matches!(entry.mode, 0o100644 | 0o100755))
+        }) {
+            return Err(Error::UnsupportedCapability(
+                "interactive patches require regular files",
+            ));
+        }
+        let patches = crate::patch_exchange::parse(&report.diff.patch, 1, reverse)?;
+        let patches = crate::patch_exchange::select(patches, input, output)?;
+        if patches.is_empty() {
+            return Ok(());
+        }
+        let expected = report
+            .raw
+            .into_iter()
+            .map(|row| {
+                let endpoint = if reverse { row.new } else { row.old };
+                (
+                    row.path,
+                    endpoint.map(|entry| Leaf {
+                        oid: entry.id.oid(),
+                        mode: entry.mode,
+                    }),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let local = self.patch_repository()?;
+        local.preflight()?;
+        let guard = LockFile::acquire_at(&local.git, GUARD)?;
+        if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
+            return Err(changed(STATE));
+        }
+        let plan = PatchPlan::prepare_expected(&local, &patches, target, Some(&expected))?;
+        guard.confirm_ownership()?;
+        plan.publish(&local, None)
+    }
+
     pub fn apply_patches(
         &self,
         patches: &[FilePatch],
@@ -119,6 +172,15 @@ impl PatchPlan {
         local: &LocalRepository,
         patches: &[FilePatch],
         target: ApplyTarget,
+    ) -> Result<Self, Error> {
+        Self::prepare_expected(local, patches, target, None)
+    }
+
+    fn prepare_expected(
+        local: &LocalRepository,
+        patches: &[FilePatch],
+        target: ApplyTarget,
+        expected: Option<&BTreeMap<Vec<u8>, Option<Leaf>>>,
     ) -> Result<Self, Error> {
         let hash = local.hash();
         let worktree = if matches!(target, ApplyTarget::Index) {
@@ -188,6 +250,9 @@ impl PatchPlan {
                 _ => staged.get(path).copied(),
             };
             if matches!(target, ApplyTarget::Both) && leaf.as_ref() != staged.get(path) {
+                return Err(changed(path));
+            }
+            if expected.is_some_and(|expected| expected.get(path) != Some(&leaf)) {
                 return Err(changed(path));
             }
             if let Some(leaf) = leaf {

@@ -6,6 +6,7 @@ use rgit_core::{FileSelection, Repository, TreeSelection};
 use crate::{Command, Result, os_bytes, repo_relative, worktree_prefix, write_entry_path};
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub(crate) enum ListingCommand {
     /// List references and their object IDs.
     ShowRef(Box<ShowRefArgs>),
@@ -86,13 +87,15 @@ pub(crate) struct LsTreeArgs {
 
 #[derive(Args)]
 pub(crate) struct AddArgs {
+    #[arg(short, long, conflicts_with_all = ["update", "all", "force"])]
+    pub patch: bool,
     #[arg(short = 'u', long, overrides_with = "all")]
     pub update: bool,
     #[arg(short = 'A', long, overrides_with = "update")]
     pub all: bool,
     #[arg(short, long)]
     pub force: bool,
-    #[arg(required_unless_present_any = ["update", "all"])]
+    #[arg(required_unless_present_any = ["update", "all", "patch"])]
     pub paths: Vec<OsString>,
 }
 
@@ -291,6 +294,8 @@ fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
 ])))]
 pub(crate) struct BranchArgs {
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     #[arg(short = 'd', long)]
     delete: bool,
     #[arg(short = 'D')]
@@ -320,9 +325,28 @@ pub(crate) struct BranchArgs {
     names: Vec<OsString>,
 }
 
+impl BranchArgs {
+    pub(crate) fn lists_branches(&self) -> bool {
+        !self.show_current
+            && !self.delete
+            && !self.force_delete
+            && !self.move_branch
+            && self.set_upstream_to.is_none()
+            && !self.unset_upstream
+            && (self.list
+                || self.names.is_empty()
+                || self.all
+                || self.remotes
+                || self.merged.is_some()
+                || self.no_merged.is_some()
+                || self.contains.is_some())
+    }
+}
+
 pub(crate) fn branch(
     args: &BranchArgs,
     directory: &Path,
+    overrides: &[OsString],
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8> {
@@ -392,15 +416,12 @@ pub(crate) fn branch(
             _ => return Err("branch rename requires a new name".into()),
         }
         0
-    } else if args.list
-        || names.is_empty()
-        || args.all
-        || args.remotes
-        || args.merged.is_some()
-        || args.no_merged.is_some()
-        || args.contains.is_some()
-    {
+    } else if args.lists_branches() {
         let repo = read()?;
+        let color = args
+            .color
+            .mode(b"branch", directory, Some(&repo), overrides)?
+            .enabled();
         let merged = args
             .merged
             .as_deref()
@@ -424,7 +445,16 @@ pub(crate) fn branch(
             .unwrap_or(0);
         for row in items {
             out.write_all(if row.current { b"* " } else { b"  " })?;
-            out.write_all(&row.name)?;
+            let style: Option<&[u8]> = if !color {
+                None
+            } else if row.current {
+                Some(b"\x1b[32m")
+            } else if args.remotes || row.name.starts_with(b"remotes/") {
+                Some(b"\x1b[31m")
+            } else {
+                None
+            };
+            crate::terminal::paint(out, style, &row.name)?;
             if args.verbose > 0 {
                 for _ in display_width(&row.name)..width {
                     out.write_all(b" ")?;
@@ -482,6 +512,8 @@ fn display_width(bytes: &[u8]) -> usize {
     "create", "reset_branch", "detach", "ours", "theirs",
 ])))]
 pub(crate) struct CheckoutArgs {
+    #[arg(short, long, conflicts_with_all = ["checkout_mode", "force"])]
+    pub(crate) patch: bool,
     #[arg(short = 'b', conflicts_with = "paths")]
     create: Option<OsString>,
     #[arg(short = 'B', conflicts_with = "paths")]
@@ -494,9 +526,9 @@ pub(crate) struct CheckoutArgs {
     ours: bool,
     #[arg(long, requires = "paths", conflicts_with = "target")]
     theirs: bool,
-    target: Option<OsString>,
+    pub(crate) target: Option<OsString>,
     #[arg(last = true)]
-    paths: Vec<OsString>,
+    pub(crate) paths: Vec<OsString>,
 }
 
 impl CheckoutArgs {

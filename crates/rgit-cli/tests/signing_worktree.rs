@@ -20,6 +20,7 @@ struct Fixture {
     _temp: tempfile::TempDir,
     home: PathBuf,
     root: PathBuf,
+    gpg_home: PathBuf,
 }
 
 impl Fixture {
@@ -27,11 +28,13 @@ impl Fixture {
         let temp = tempfile::tempdir()?;
         let home = dunce::canonicalize(temp.path())?;
         let root = home.join("repo");
+        let gpg_home = home.join("gnupg");
         fs::create_dir(&root)?;
         let fixture = Self {
             _temp: temp,
             home,
             root,
+            gpg_home,
         };
         fixture.git(&[
             "init",
@@ -55,6 +58,9 @@ impl Fixture {
         isolate(&mut command, &self.home);
         identity(&mut command, TIME);
         command.env("TZ", "UTC");
+        command
+            .env("GNUPGHOME", &self.gpg_home)
+            .env_remove("GIT_CONFIG_PARAMETERS");
         command
     }
 
@@ -145,6 +151,205 @@ impl Fixture {
 
 fn working_ssh_keygen() -> bool {
     Command::new("ssh-keygen").arg("-?").output().is_ok()
+}
+
+#[test]
+fn real_openpgp_round_trips_with_git() -> Result {
+    let version = Command::new("gpg")
+        .arg("--version")
+        .env("LC_ALL", "C")
+        .env_remove("GNUPGHOME")
+        .output()
+        .ok()
+        .filter(|output| output.status.success());
+    let Some(version) = version else {
+        eprintln!("SKIP real OpenPGP interoperability: gpg is unavailable");
+        return Ok(());
+    };
+    let mut fixture = Fixture::new("sha256", "reftable")?;
+    let gpg_home = fixture.home.join("gnupg");
+    fs::create_dir(&gpg_home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gpg_home, fs::Permissions::from_mode(0o700))?;
+    }
+    let msys = cfg!(windows)
+        && String::from_utf8_lossy(&version.stdout)
+            .lines()
+            .any(|line| {
+                line.strip_prefix("Home:")
+                    .is_some_and(|home| home.trim_start().starts_with('/'))
+            });
+    fixture.gpg_home = gnupg_home(&gpg_home, msys)?;
+    let identity = "Oracle <oracle@example.invalid>";
+    fixture.run(
+        "gpg",
+        &fixture.root,
+        &[
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+            identity,
+            "ed25519",
+            "sign",
+            "0",
+        ],
+        Some(0),
+    )?;
+    fixture.git(&["config", "user.signingKey", identity])?;
+    fixture.rgit(&["commit", "-S", "--allow-empty", "-m", "rgit signed"], 0)?;
+    fixture.git(&["verify-commit", "HEAD"])?;
+    fixture.rgit(&["tag", "-s", "-m", "rgit signed", "rgit-tag"], 0)?;
+    fixture.git(&["verify-tag", "rgit-tag"])?;
+    fixture.git(&["commit", "-S", "--allow-empty", "-m", "Git signed"])?;
+    fixture.rgit(&["verify-commit", "--raw", "HEAD"], 0)?;
+    fixture.git(&["tag", "-s", "-m", "Git signed", "git-tag"])?;
+    fixture.rgit(&["verify-tag", "git-tag"], 0)?;
+    fixture.git(&["fsck", "--strict"])?;
+    Ok(())
+}
+
+fn gnupg_home(path: &Path, msys: bool) -> Result<PathBuf> {
+    if !msys {
+        return Ok(path.to_owned());
+    }
+    // Git for Windows' GnuPG treats its home as a POSIX path, even when
+    // inherited from a native Windows parent.
+    let path = path.to_str().ok_or("GnuPG fixture path is not UTF-8")?;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    match path.as_bytes() {
+        [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic() => {
+            Ok(PathBuf::from(format!(
+                "/{}/{}",
+                char::from(drive.to_ascii_lowercase()),
+                path[3..].replace('\\', "/")
+            )))
+        }
+        _ => Err("MSYS2 GnuPG fixture requires an absolute drive path".into()),
+    }
+}
+
+#[test]
+fn gnupg_home_matches_the_programs_path_syntax() -> Result {
+    for native in [r"C:\Users\Test User\gnupg", r"\\?\C:\Users\Test User\gnupg"] {
+        assert_eq!(
+            gnupg_home(Path::new(native), true)?.as_os_str(),
+            "/c/Users/Test User/gnupg"
+        );
+        assert_eq!(gnupg_home(Path::new(native), false)?.as_os_str(), native);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn mock_gpg_and_gpgsm_across_object_and_reference_formats() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+
+    for hash in HASHES {
+        for backend in BACKENDS {
+            for (format, armor, program) in [
+                ("openpgp", "PGP SIGNATURE", "gpg.openpgp.program"),
+                ("x509", "SIGNED MESSAGE", "gpg.x509.program"),
+            ] {
+                let fixture = Fixture::new(hash, backend)?;
+                let tool = fixture.home.join("gpg-fixture");
+                fs::write(
+                    &tool,
+                    format!(
+                        r#"#!/bin/sh
+set -eu
+test "$1" = --status-fd=2
+key=0123456789ABCDEF
+fingerprint=0123456789ABCDEF012345670123456789ABCDEF
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --detach-sign)
+      printf '%s\n' '-----BEGIN {armor}-----'
+      cksum
+      printf '%s\n' '-----END {armor}-----'
+      printf '[GNUPG:] SIG_CREATED D 22 8 00 1700000000 %s\n' "$fingerprint" >&2
+      exit 0 ;;
+    --verify)
+      test "$3" = -
+      actual=$(cksum)
+      expected=$(sed -n '2p' "$2")
+      if [ "$actual" != "$expected" ]; then
+        printf '[GNUPG:] BADSIG %s oracle\n' "$key" >&2
+        exit 1
+      fi
+      printf '[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG %s Oracle\n' "$key" >&2
+      printf '[GNUPG:] VALIDSIG %s 2023-11-14 1700000000 0 4 0 22 8 00\n' "$fingerprint" >&2
+      printf '[GNUPG:] TRUST_FULLY 0 fixture\n' >&2
+      exit 0 ;;
+  esac
+  shift
+done
+exit 2
+"#
+                    ),
+                )?;
+                fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+                fixture.git(&["config", "gpg.format", format])?;
+                fixture.git(&[
+                    "config",
+                    program,
+                    tool.to_str().ok_or("mock path encoding")?,
+                ])?;
+                fixture.git(&["config", "commit.gpgSign", "true"])?;
+                fixture.git(&["config", "tag.gpgSign", "true"])?;
+                fixture.git(&["branch", "unsigned"])?;
+                fixture.rgit(&["commit", "--allow-empty", "-m", "signed"], 0)?;
+                let diagnostics = fixture.rgit(&["verify-commit", "--raw", "HEAD"], 0)?.stderr;
+                assert!(diagnostics.windows(7).any(|bytes| bytes == b"GOODSIG"));
+                fixture.rgit(&["tag", "-u", "test-id", "-m", "signed", "signed-tag"], 0)?;
+                fixture.rgit(&["verify-tag", "signed-tag"], 0)?;
+                let log = fixture.rgit(&["log", "-n", "1", "--show-signature"], 0)?;
+                assert!(String::from_utf8_lossy(&log.stdout).contains("signature for Oracle"));
+                fixture.rgit(&["switch", "unsigned"], 0)?;
+                fixture.git(&["config", "commit.gpgSign", "false"])?;
+                fixture.rgit(&["merge", "--verify-signatures", "main"], 0)?;
+                fixture.rgit(&["commit", "--allow-empty", "-m", "unsigned"], 0)?;
+                fixture.rgit(&["verify-commit", "HEAD"], 1)?;
+                if hash == "sha256" && backend == "reftable" {
+                    fixture.git(&["branch", "base", "main^"])?;
+                    for branch in ["left", "right", "unsigned-side"] {
+                        fixture.rgit(&["switch", "-c", branch, "base"], 0)?;
+                        fs::write(fixture.root.join(branch), branch)?;
+                        fixture.rgit(&["add", branch], 0)?;
+                        if branch == "unsigned-side" {
+                            fixture.rgit(&["commit", "-m", branch], 0)?;
+                        } else {
+                            fixture.rgit(&["commit", "-S", "-m", branch], 0)?;
+                        }
+                    }
+                    fixture.rgit(&["switch", "-c", "octopus", "base"], 0)?;
+                    let before = fixture.git(&["rev-parse", "HEAD"])?.stdout;
+                    fixture.rgit(
+                        &["merge", "--verify-signatures", "left", "unsigned-side"],
+                        128,
+                    )?;
+                    assert_eq!(fixture.git(&["rev-parse", "HEAD"])?.stdout, before);
+                    assert!(!fixture.root.join("left").exists());
+                    fixture.rgit(&["merge", "--verify-signatures", "left", "right"], 0)?;
+                    assert_eq!(
+                        fixture.git(&["rev-parse", "HEAD^1"])?.stdout,
+                        fixture.git(&["rev-parse", "left"])?.stdout
+                    );
+                    assert_eq!(
+                        fixture.git(&["rev-parse", "HEAD^2"])?.stdout,
+                        fixture.git(&["rev-parse", "right"])?.stdout
+                    );
+                }
+                fixture.git(&["fsck", "--strict"])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verified(output: &Output) -> Result {

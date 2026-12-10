@@ -14,11 +14,11 @@ path = "src/main.rs"
 rgit-core = { path = "../rgit-core" }
 clap.workspace = true
 dunce.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 # Integration tests drive the binary with test-only failpoints enabled.
 rgit-core = { path = "../rgit-core", features = ["failpoints"] }
-tempfile.workspace = true
 puressh = { workspace = true, features = ["server"] }
 base64.workspace = true
 rustls.workspace = true

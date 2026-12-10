@@ -60,8 +60,37 @@ impl SimilarityArgs {
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct DiffArgs {
+    #[command(flatten)]
+    output: DiffOutput,
+    #[command(flatten)]
+    content: DiffContent,
     #[arg(long, alias = "staged", conflicts_with = "no_index")]
     cached: bool,
+    #[arg(long, overrides_with = "find_renames")]
+    no_renames: bool,
+    #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
+    find_renames: Option<String>,
+    #[command(flatten)]
+    similarity: SimilarityArgs,
+    #[arg(long)]
+    diff_filter: Option<String>,
+    #[arg(long)]
+    no_index: bool,
+    #[arg(long)]
+    no_ext_diff: bool,
+    #[arg(long)]
+    no_textconv: bool,
+    #[arg(num_args = 0..=2)]
+    revisions: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct DiffOutput {
+    #[command(flatten)]
+    color: crate::terminal::ColorArgs,
     #[arg(long, group = "diff_exclusive")]
     name_only: bool,
     #[arg(long, group = "diff_exclusive")]
@@ -72,12 +101,6 @@ pub(crate) struct DiffArgs {
     exit_code: bool,
     #[arg(short = 'z')]
     nul: bool,
-    #[arg(long, overrides_with = "find_renames")]
-    no_renames: bool,
-    #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
-    find_renames: Option<String>,
-    #[command(flatten)]
-    similarity: SimilarityArgs,
     #[arg(long, conflicts_with = "diff_exclusive")]
     stat: bool,
     #[arg(long, conflicts_with = "diff_exclusive")]
@@ -90,6 +113,13 @@ pub(crate) struct DiffArgs {
     abbrev: Option<usize>,
     #[arg(long)]
     full_index: bool,
+    #[arg(long, group = "diff_exclusive")]
+    check: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct DiffContent {
     #[arg(long)]
     binary: bool,
     #[arg(long, overrides_with_all = ["patience", "histogram", "minimal"])]
@@ -108,37 +138,28 @@ pub(crate) struct DiffArgs {
     ignore_space_change: bool,
     #[arg(long)]
     ignore_blank_lines: bool,
-    #[arg(long)]
-    diff_filter: Option<String>,
-    #[arg(long, group = "diff_exclusive")]
-    check: bool,
-    #[arg(long)]
-    no_index: bool,
-    #[arg(long)]
-    no_ext_diff: bool,
-    #[arg(long)]
-    no_textconv: bool,
-    #[arg(num_args = 0..=2)]
-    revisions: Vec<OsString>,
-    #[arg(last = true)]
-    paths: Vec<OsString>,
 }
 
 impl DiffArgs {
-    pub(crate) fn run(&self, directory: &Path, out: &mut impl Write) -> Result<u8> {
+    pub(crate) fn run(
+        &self,
+        directory: &Path,
+        overrides: &[OsString],
+        out: &mut impl Write,
+    ) -> Result<u8> {
         let filter = DiffFilter::parse(self.diff_filter.as_deref().unwrap_or_default())?;
-        let style = if self.quiet || self.check {
+        let style = if self.output.quiet || self.output.check {
             HistoryDiff::None
-        } else if self.stat || self.numstat || self.shortstat {
+        } else if self.output.stat || self.output.numstat || self.output.shortstat {
             HistoryDiff::Stat
-        } else if self.name_only || self.name_status || self.raw {
+        } else if self.output.name_only || self.output.name_status || self.output.raw {
             HistoryDiff::None
         } else {
             HistoryDiff::Patch
         };
-        let whitespace = if self.ignore_all_space {
+        let whitespace = if self.content.ignore_all_space {
             Whitespace::All
-        } else if self.ignore_space_change {
+        } else if self.content.ignore_space_change {
             Whitespace::Change
         } else {
             Whitespace::Exact
@@ -163,31 +184,37 @@ impl DiffArgs {
                 self.similarity.options()?
             },
             content: ContentDiff {
-                context: self.unified.unwrap_or(3),
+                context: self.content.unified.unwrap_or(3),
                 whitespace,
-                ignore_blank_lines: self.ignore_blank_lines,
-                binary: self.binary,
-                algorithm: if self.patience {
+                ignore_blank_lines: self.content.ignore_blank_lines,
+                binary: self.content.binary,
+                algorithm: if self.content.patience {
                     Some(DiffAlgorithm::Patience)
-                } else if self.histogram {
+                } else if self.content.histogram {
                     Some(DiffAlgorithm::Histogram)
-                } else if self.minimal {
+                } else if self.content.minimal {
                     Some(DiffAlgorithm::Minimal)
                 } else {
-                    self.diff_algorithm
+                    self.content
+                        .diff_algorithm
                         .as_ref()
                         .map(|name| DiffAlgorithm::parse(name.as_bytes()))
                         .transpose()?
                 },
-                abbreviation: if self.full_index || self.binary {
+                abbreviation: if self.output.full_index || self.content.binary {
                     None
                 } else {
-                    Some(self.abbrev.unwrap_or(7))
+                    Some(self.output.abbrev.unwrap_or(7))
                 },
             },
             filter: &filter,
-            raw: self.raw || self.no_index && self.name_status,
-            check: self.check && !self.quiet,
+            raw: self.output.raw || self.no_index && self.output.name_status,
+            check: self.output.check && !self.output.quiet,
+        };
+        let repo = if self.no_index {
+            crate::external_git::discover(directory)?
+        } else {
+            Some(Repository::discover_history(directory)?)
         };
         let (report, hash) = if self.no_index {
             let inputs = self.revisions.iter().chain(&self.paths).collect::<Vec<_>>();
@@ -203,7 +230,7 @@ impl DiffArgs {
                 Err(error) => return Err(error.into()),
             }
         } else {
-            let repo = Repository::discover_history(directory)?;
+            let repo = repo.as_ref().ok_or("diff requires a repository")?;
             let source = match (self.cached, self.revisions.as_slice()) {
                 (false, []) => DiffSource::IndexToWorktree,
                 (true, []) => DiffSource::HeadToIndex,
@@ -212,7 +239,7 @@ impl DiffArgs {
                 (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
                 _ => return Err("diff --cached accepts at most one revision".into()),
             };
-            let paths = investigation::paths(&repo, directory, &self.paths)?;
+            let paths = investigation::paths(repo, directory, &self.paths)?;
             (
                 repo.diff_report(source, &paths, &request)?,
                 repo.object_hash(),
@@ -221,27 +248,39 @@ impl DiffArgs {
         for (path, reason) in &report.conversion_warnings {
             crate::line_ending_warning(path, reason);
         }
-        if !self.quiet {
-            self.print(&report, hash, out)?;
+        if !self.output.quiet {
+            let color = !report.diff.patch.is_empty()
+                && !self.output.nul
+                && self
+                    .output
+                    .color
+                    .mode(b"diff", directory, repo.as_ref(), overrides)?
+                    .enabled();
+            self.print(&report, hash, out, color)?;
         }
         out.flush()?;
-        Ok(
-            u8::from((self.quiet || self.exit_code || self.no_index) && report.different)
-                | if self.check && !report.issues.is_empty() {
-                    2
-                } else {
-                    0
-                },
-        )
+        Ok(u8::from(
+            (self.output.quiet || self.output.exit_code || self.no_index) && report.different,
+        ) | if self.output.check && !report.issues.is_empty() {
+            2
+        } else {
+            0
+        })
     }
 
-    fn print(&self, report: &DiffReport, hash: HashKind, out: &mut impl Write) -> Result<()> {
-        if self.check {
+    fn print(
+        &self,
+        report: &DiffReport,
+        hash: HashKind,
+        out: &mut impl Write,
+        color: bool,
+    ) -> Result<()> {
+        if self.output.check {
             return print_issues(out, report);
         }
-        if self.name_only || self.name_status && !self.no_index {
+        if self.output.name_only || self.output.name_status && !self.no_index {
             for entry in &report.entries {
-                if self.name_status {
+                if self.output.name_status {
                     status(
                         out,
                         entry.code,
@@ -250,17 +289,17 @@ impl DiffArgs {
                             .as_ref()
                             .map(|rename| rename.score)
                             .or(entry.dissimilarity),
-                        self.nul,
+                        self.output.nul,
                     )?;
                     if let Some(rename) = &entry.rename {
-                        path_field(out, &rename.from, self.nul)?;
+                        path_field(out, &rename.from, self.output.nul)?;
                     }
                 }
-                write_entry_path(out, &entry.path, self.nul, false)?;
+                write_entry_path(out, &entry.path, self.output.nul, false)?;
             }
         }
         for row in &report.raw {
-            if self.raw {
+            if self.output.raw {
                 let endpoint = |pair: Option<rgit_core::diff_plumbing::DiffEndpoint>| {
                     pair.map_or((0, ObjectId::null(hash)), |version| {
                         (version.mode, version.id)
@@ -268,7 +307,7 @@ impl DiffArgs {
                 };
                 let ((old_mode, old), (new_mode, new)) = (endpoint(row.old), endpoint(row.new));
                 let (old, new) = (old.to_string(), new.to_string());
-                let width = self.abbrev.unwrap_or(7).clamp(4, old.len());
+                let width = self.output.abbrev.unwrap_or(7).clamp(4, old.len());
                 write!(
                     out,
                     ":{old_mode:06o} {new_mode:06o} {} {} ",
@@ -276,25 +315,25 @@ impl DiffArgs {
                     &new[..width]
                 )?;
             }
-            if self.raw || self.name_status && self.no_index {
-                status(out, row.status, row.similarity, self.nul)?;
+            if self.output.raw || self.output.name_status && self.no_index {
+                status(out, row.status, row.similarity, self.output.nul)?;
                 if (!self.no_index || matches!(row.status, b'R' | b'C'))
                     && let Some(from) = &row.from
                 {
-                    path_field(out, from, self.nul)?;
+                    path_field(out, from, self.output.nul)?;
                 }
-                write_entry_path(out, &row.path, self.nul, false)?;
+                write_entry_path(out, &row.path, self.output.nul, false)?;
             }
         }
-        if self.numstat {
+        if self.output.numstat {
             for row in &report.raw {
                 self.print_numstat(row, out)?;
             }
         }
-        if self.stat || (!self.shortstat && !self.numstat) {
-            pretty::diff(out, &report.diff)?;
+        if self.output.stat || (!self.output.shortstat && !self.output.numstat) {
+            pretty::diff_colored(out, &report.diff, color)?;
         }
-        if self.shortstat {
+        if self.output.shortstat {
             pretty::shortstat(out, &report.diff.stats)?;
         }
         Ok(())
@@ -303,7 +342,7 @@ impl DiffArgs {
     fn print_numstat(&self, row: &RawDiff, out: &mut impl Write) -> Result<()> {
         let Some(stat) = &row.stat else { return Ok(()) };
         pretty::numstat_counts(out, stat)?;
-        if self.nul
+        if self.output.nul
             && let Some(other) = &row.from
         {
             out.write_all(b"\0")?;
@@ -315,7 +354,7 @@ impl DiffArgs {
             write_entry_path(out, old, true, false)?;
             write_entry_path(out, new, true, false)?;
         } else {
-            write_entry_path(out, &stat.path, self.nul, false)?;
+            write_entry_path(out, &stat.path, self.output.nul, false)?;
         }
         Ok(())
     }
