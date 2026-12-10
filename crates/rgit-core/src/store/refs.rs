@@ -694,6 +694,11 @@ impl<'a> RefView<'a> {
     }
 
     fn resolve_name(&self, name: &[u8]) -> Result<Oid, Error> {
+        if name == b"ORIG_HEAD"
+            && let Some(reference) = self.follow(name)?
+        {
+            return Ok(reference.oid);
+        }
         if name == b"HEAD" || name.starts_with(b"refs/") {
             validate_name(name)?;
             return self
