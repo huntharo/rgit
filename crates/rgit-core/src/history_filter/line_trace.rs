@@ -1,0 +1,439 @@
+//! Backward projection of selected postimage line ranges through blob diffs.
+
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    ops::Range,
+};
+
+use rgit_kernel::tree::TreeMode;
+use similar::{DiffOp, DiffTag};
+
+use super::Node;
+use crate::{
+    Error, ObjectId,
+    diff::{Version, render_line_trace},
+    diff_options::{DiffAlgorithm, alignment::align, is_binary, write_line},
+    inspection::{InspectionObjects, find_tree_entry, store_corrupt, validate_path},
+    log_show::{CommitDiff, FileChange, HistoryDiff},
+};
+
+/// A one-based numeric line selection in the starting revision.
+pub struct LineTrace {
+    path: Vec<u8>,
+    lines: Range<usize>,
+}
+
+impl LineTrace {
+    pub fn new(path: Vec<u8>, specification: &[u8]) -> Result<Self, Error> {
+        validate_path(&path)?;
+        let number = |text: &[u8]| {
+            std::str::from_utf8(text)
+                .ok()?
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n != 0)
+        };
+        let comma = specification
+            .iter()
+            .position(|&b| b == b',')
+            .ok_or_else(invalid)?;
+        let (start, end) = (&specification[..comma], &specification[comma + 1..]);
+        let start = number(start).ok_or_else(invalid)?;
+        let end = if let Some(count) = end.strip_prefix(b"+") {
+            start
+                .checked_add(number(count).ok_or_else(invalid)? - 1)
+                .ok_or_else(invalid)?
+        } else {
+            number(end).ok_or_else(invalid)?
+        };
+        Ok(Self {
+            path,
+            lines: start.min(end) - 1..start.max(end),
+        })
+    }
+}
+
+fn invalid() -> Error {
+    Error::UnsupportedCapability("-L requires start,end:path or start,+count:path")
+}
+
+type Lines = Vec<Range<usize>>;
+type Entry = Option<(TreeMode, ObjectId)>;
+const MAX_LINES: usize = 1_000_000;
+const MAX_CLAIMS: usize = 4_000_000;
+
+pub(super) struct Trace {
+    pub(super) parents: Vec<ObjectId>,
+    pub(super) output: Option<(CommitDiff, Vec<FileChange>)>,
+}
+
+pub(super) struct TraceOptions {
+    pub(super) first_parent: bool,
+    pub(super) style: HistoryDiff,
+    pub(super) algorithm: DiffAlgorithm,
+    pub(super) abbreviation: usize,
+}
+
+pub(super) fn walk(
+    objects: &mut InspectionObjects,
+    nodes: &HashMap<ObjectId, Node>,
+    tip: ObjectId,
+    excluded: &HashSet<ObjectId>,
+    spec: &LineTrace,
+    options: TraceOptions,
+) -> Result<HashMap<ObjectId, Trace>, Error> {
+    if excluded.contains(&tip) {
+        return Ok(HashMap::new());
+    }
+    let root = find_tree_entry(objects, nodes[&tip].tree, &spec.path)?;
+    let mut remaining = 512 * 1024 * 1024;
+    let root = load(objects, root, &mut remaining)?.ok_or(Error::UnsupportedCapability(
+        "-L path is missing from the starting revision",
+    ))?;
+    let count = lines(&root.data).count();
+    if count > MAX_LINES || is_binary(&[], &root.data) {
+        return Err(Error::UnsupportedCapability(
+            "-L requires bounded text input",
+        ));
+    }
+    if count <= spec.lines.start {
+        return Err(Error::UnsupportedCapability(
+            "-L start is past the end of the file",
+        ));
+    }
+    let initial = spec.lines.start..spec.lines.end.min(count);
+
+    let parents = |id: ObjectId| {
+        let parents = &nodes[&id].parents;
+        &parents[..if options.first_parent {
+            parents.len().min(1)
+        } else {
+            parents.len()
+        }]
+    };
+    let mut children = HashMap::<_, usize>::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![tip];
+    while let Some(id) = pending.pop() {
+        if excluded.contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        for &parent in parents(id)
+            .iter()
+            .filter(|parent| !excluded.contains(*parent))
+        {
+            *children.entry(parent).or_default() += 1;
+            pending.push(parent);
+        }
+    }
+    let mut claims = HashMap::new();
+    claims.insert(tip, std::iter::once(initial).collect::<Lines>());
+    let mut entries = HashMap::new();
+    let mut ready = vec![tip];
+    let mut files = HashMap::new();
+    let mut visited = 0;
+    let mut rendered = 0usize;
+    let mut claims_left = MAX_CLAIMS;
+    while let Some(id) = ready.pop() {
+        visited += 1;
+        if let Some(mut selected) = claims.remove(&id) {
+            normalize(&mut selected);
+            let mut next = Vec::new();
+            let mut output = None;
+            let parent_ids = parents(id);
+            let parent_choices = if parent_ids.is_empty() {
+                std::iter::once(None).collect::<Vec<_>>()
+            } else {
+                parent_ids.iter().copied().map(Some).collect()
+            };
+            for parent in parent_choices {
+                let before = parent
+                    .map(|id| file_at(objects, &mut files, nodes[&id].tree, &spec.path))
+                    .transpose()?
+                    .flatten();
+                let after = file_at(objects, &mut files, nodes[&id].tree, &spec.path)?;
+                let single = parent_ids.len() <= 1;
+                let (inherited, changes) = project(
+                    objects,
+                    before,
+                    after,
+                    &selected,
+                    spec,
+                    &options,
+                    single,
+                    &mut remaining,
+                )?;
+                if changes.is_none() && !single {
+                    // Prefer a merge parent that already explains the entire selection.
+                    next.clear();
+                    if let Some(parent) = parent {
+                        next.push((parent, inherited));
+                    }
+                    break;
+                }
+                if let Some(parent) = parent
+                    && !inherited.is_empty()
+                {
+                    next.push((parent, inherited));
+                }
+                if single {
+                    output = changes;
+                }
+            }
+            if let Some((diff, _)) = &output {
+                rendered = rendered.saturating_add(diff.patch.len());
+                if rendered > 512 * 1024 * 1024 {
+                    return Err(store_corrupt("Line history patch limit exceeded"));
+                }
+            }
+            let mut display = Vec::new();
+            for (parent, inherited) in next {
+                if !excluded.contains(&parent) {
+                    claims_left = claims_left
+                        .checked_sub(inherited.len())
+                        .ok_or_else(|| store_corrupt("Line history range limit exceeded"))?;
+                    claims.entry(parent).or_default().extend(inherited);
+                    display.push(parent);
+                }
+            }
+            entries.insert(
+                id,
+                Trace {
+                    parents: display,
+                    output,
+                },
+            );
+        }
+
+        for &parent in parents(id)
+            .iter()
+            .filter(|parent| !excluded.contains(*parent))
+        {
+            let count = children
+                .get_mut(&parent)
+                .ok_or_else(|| store_corrupt("Missing line history edge"))?;
+            *count -= 1;
+            if *count == 0 {
+                ready.push(parent);
+            }
+        }
+    }
+    if visited != seen.len() {
+        return Err(store_corrupt("Cyclic line history"));
+    }
+    Ok(entries)
+}
+
+fn file_at(
+    objects: &mut InspectionObjects,
+    files: &mut HashMap<ObjectId, Entry>,
+    tree: ObjectId,
+    path: &[u8],
+) -> Result<Entry, Error> {
+    if let Some(&entry) = files.get(&tree) {
+        return Ok(entry);
+    }
+    let entry = find_tree_entry(objects, tree, path)?;
+    files.insert(tree, entry);
+    Ok(entry)
+}
+
+fn load(
+    objects: &mut InspectionObjects,
+    entry: Entry,
+    remaining: &mut usize,
+) -> Result<Option<Version>, Error> {
+    let Some((mode, id)) = entry else {
+        return Ok(None);
+    };
+    if !matches!(mode, TreeMode::File | TreeMode::Executable) {
+        return Err(Error::UnsupportedCapability("-L requires a regular file"));
+    }
+    let (kind, data) = objects.read(id)?;
+    if kind != crate::ObjectKind::Blob {
+        return Err(Error::UnexpectedKind {
+            expected: crate::ObjectKind::Blob,
+            actual: kind,
+        });
+    }
+    *remaining = remaining
+        .checked_sub(data.len())
+        .ok_or_else(|| store_corrupt("Line history blob limit exceeded"))?;
+    Ok(Some(Version {
+        id,
+        mode: crate::inspection::tree_mode_bits(mode),
+        data,
+    }))
+}
+
+fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    data.split_inclusive(|&b| b == b'\n')
+}
+
+type Projection = (Lines, Option<(CommitDiff, Vec<FileChange>)>);
+
+#[allow(clippy::too_many_arguments)]
+fn project(
+    objects: &mut InspectionObjects,
+    before: Entry,
+    after: Entry,
+    selected: &[Range<usize>],
+    spec: &LineTrace,
+    options: &TraceOptions,
+    single: bool,
+    remaining: &mut usize,
+) -> Result<Projection, Error> {
+    if before.map(|(_, id)| id) == after.map(|(_, id)| id) {
+        return Ok((selected.to_vec(), None));
+    }
+    let before = load(objects, before, remaining)?;
+    let after = load(objects, after, remaining)?
+        .ok_or_else(|| store_corrupt("Missing file in line history"))?;
+    let old_data = before.as_ref().map_or(&[][..], |v| v.data.as_slice());
+    if is_binary(old_data, &after.data) {
+        return Err(Error::UnsupportedCapability("-L on binary files"));
+    }
+    let old = lines(old_data).take(MAX_LINES + 1).collect::<Vec<_>>();
+    let new = lines(&after.data).take(MAX_LINES + 1).collect::<Vec<_>>();
+    if old.len() > MAX_LINES || new.len() > MAX_LINES {
+        return Err(store_corrupt("Line history file line limit exceeded"));
+    }
+    let ops = align(&old, &new, options.algorithm);
+    let mut inherited = Vec::new();
+    let mut hunks = Vec::new();
+    let mut changed = false;
+    let mut first_op = 0;
+    for selection in selected {
+        first_op += ops[first_op..].partition_point(|op| op.new_range().end < selection.start);
+        let relevant = &ops[first_op..];
+        let end = relevant.partition_point(|op| op.new_range().start <= selection.end);
+        let relevant = &relevant[..end];
+        let mut touched = false;
+        for op in relevant {
+            let (old, new) = (op.old_range(), op.new_range());
+            let clip = intersection(selection, &new);
+            if op.tag() == DiffTag::Equal {
+                if !clip.is_empty() {
+                    inherited
+                        .push(old.start + clip.start - new.start..old.start + clip.end - new.start);
+                }
+            } else if !clip.is_empty()
+                || new.is_empty() && selection.start < new.start && new.start < selection.end
+            {
+                touched = true;
+                if !old.is_empty() {
+                    inherited.push(old);
+                }
+            }
+        }
+        if touched {
+            changed = true;
+            if single && options.style == HistoryDiff::Patch {
+                render_hunk(&mut hunks, &old, &new, relevant, selection)?;
+            }
+        }
+    }
+    let output = if changed {
+        let mut diff = CommitDiff::default();
+        let mut files = Vec::new();
+        if !hunks.is_empty() {
+            render_line_trace(
+                &mut diff.patch,
+                &spec.path,
+                before.as_ref(),
+                &after,
+                &hunks,
+                options.abbreviation,
+            )?;
+        }
+        if matches!(
+            options.style,
+            HistoryDiff::NameOnly | HistoryDiff::NameStatus
+        ) {
+            files.push(FileChange {
+                path: spec.path.clone(),
+                before: None,
+                status: if before.is_none() { b'A' } else { b'M' },
+                score: 0,
+            });
+        }
+        Some((diff, files))
+    } else {
+        None
+    };
+    Ok((inherited, output))
+}
+
+fn intersection(range: &Range<usize>, other: &Range<usize>) -> Range<usize> {
+    range.start.max(other.start)..range.end.min(other.end)
+}
+
+fn normalize(ranges: &mut Lines) {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        if kept != 0 && ranges[i].start <= ranges[kept - 1].end {
+            ranges[kept - 1].end = ranges[kept - 1].end.max(ranges[i].end);
+        } else {
+            ranges[kept] = ranges[i].clone();
+            kept += 1;
+        }
+    }
+    ranges.truncate(kept);
+}
+
+fn render_hunk(
+    out: &mut Vec<u8>,
+    old: &[&[u8]],
+    new: &[&[u8]],
+    ops: &[DiffOp],
+    selection: &Range<usize>,
+) -> Result<(), Error> {
+    let mut first = None;
+    let mut deleted = 0;
+    let mut body = Vec::new();
+    for op in ops {
+        let (old_range, new_range) = (op.old_range(), op.new_range());
+        let clip = intersection(selection, &new_range);
+        if clip.is_empty() && !new_range.is_empty() {
+            continue;
+        }
+        if op.tag() == DiffTag::Equal {
+            first.get_or_insert(old_range.start + clip.start - new_range.start + 1);
+            deleted += clip.len();
+            for line in &new[clip] {
+                write_line(&mut body, b' ', line);
+            }
+        } else {
+            let leading = selection.start <= new_range.start;
+            let index = if leading {
+                old_range.start
+            } else {
+                old_range.end
+            };
+            first.get_or_insert(if old.is_empty() { 0 } else { index + 1 });
+            if leading {
+                deleted += old_range.len();
+                for line in &old[old_range] {
+                    write_line(&mut body, b'-', line);
+                }
+            }
+            if !clip.is_empty() {
+                for line in &new[clip] {
+                    write_line(&mut body, b'+', line);
+                }
+            }
+        }
+    }
+    if let Some(first) = first {
+        writeln!(
+            out,
+            "@@ -{first},{deleted} +{},{} @@",
+            selection.start + 1,
+            selection.len()
+        )?;
+        out.extend_from_slice(&body);
+    }
+    Ok(())
+}

@@ -18,11 +18,12 @@ use rgit_core::{
     mailmap::Mailmap,
     shortlog::{Group, ShortlogOptions},
     trailers,
-    write::{BisectAction, BisectMark, BisectOutcome, publish_interchange_file},
+    write::{BisectAction, BisectOutcome, BisectTerms, publish_interchange_file},
 };
 
 use crate::{
-    Command, Result, os_bytes, pretty::subject, repo_relative, worktree_prefix, write_entry_path,
+    Command, Result, external_git, os_bytes, pretty::subject, repo_relative, worktree_prefix,
+    write_entry_path,
 };
 
 #[derive(Subcommand)]
@@ -174,12 +175,47 @@ pub struct ArchiveArgs {
 
 #[derive(Subcommand)]
 pub enum BisectCommand {
-    Start { revisions: Vec<OsString> },
-    Good { revision: Option<OsString> },
-    Bad { revision: Option<OsString> },
-    Skip { revision: Option<OsString> },
-    Reset { revision: Option<OsString> },
+    Start(Box<BisectStart>),
+    Good {
+        revision: Option<OsString>,
+    },
+    Bad {
+        revision: Option<OsString>,
+    },
+    Skip {
+        revision: Option<OsString>,
+    },
+    Reset {
+        revision: Option<OsString>,
+    },
     Log,
+    Terms(Box<BisectTermsArgs>),
+    Run(Box<BisectRun>),
+    #[command(external_subcommand)]
+    Mark(Vec<OsString>),
+}
+
+#[derive(Args)]
+pub struct BisectStart {
+    #[arg(long, alias = "term-good")]
+    term_old: Option<OsString>,
+    #[arg(long, alias = "term-bad")]
+    term_new: Option<OsString>,
+    revisions: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub struct BisectTermsArgs {
+    #[arg(long, alias = "term-old", conflicts_with = "term_bad")]
+    term_good: bool,
+    #[arg(long, alias = "term-new")]
+    term_bad: bool,
+}
+
+#[derive(Args)]
+pub struct BisectRun {
+    #[arg(required = true, trailing_var_arg = true, num_args = 1..)]
+    command: Vec<OsString>,
 }
 
 pub fn run(
@@ -197,7 +233,7 @@ pub fn run(
         InvestigationCommand::Shortlog(args) => shortlog(directory, overrides, out, args)?,
         InvestigationCommand::Archive(args) => archive(directory, overrides, out, args)?,
         InvestigationCommand::Bundle { command } => bundle(directory, out, command)?,
-        InvestigationCommand::Bisect { command } => bisect(directory, out, command)?,
+        InvestigationCommand::Bisect { command } => bisect(directory, overrides, out, command)?,
     };
     Ok(Some(status))
 }
@@ -761,30 +797,84 @@ fn bundle(directory: &Path, out: &mut impl Write, command: &BundleCommand) -> Re
     Ok(0)
 }
 
-fn bisect(directory: &Path, out: &mut impl Write, command: &BisectCommand) -> Result<u8> {
+fn bisect(
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    command: &BisectCommand,
+) -> Result<u8> {
     let repo = Repository::discover_history(directory)?;
     let revisions;
+    let terms;
     let action = match command {
-        BisectCommand::Start { revisions: args } => {
-            revisions = bytes(args)?;
-            BisectAction::Start(&revisions)
+        BisectCommand::Start(args) => {
+            revisions = bytes(&args.revisions)?;
+            if args.term_old.is_some() || args.term_new.is_some() {
+                terms = BisectTerms::new(
+                    optional_bytes(&args.term_old)?.unwrap_or(b"good"),
+                    optional_bytes(&args.term_new)?.unwrap_or(b"bad"),
+                )?;
+                BisectAction::StartWithTerms(&revisions, &terms)
+            } else {
+                BisectAction::Start(&revisions)
+            }
         }
         BisectCommand::Good { revision } => {
-            BisectAction::Mark(BisectMark::Good, optional_bytes(revision)?)
+            BisectAction::MarkTerm(b"good", optional_bytes(revision)?)
         }
         BisectCommand::Bad { revision } => {
-            BisectAction::Mark(BisectMark::Bad, optional_bytes(revision)?)
+            BisectAction::MarkTerm(b"bad", optional_bytes(revision)?)
         }
         BisectCommand::Skip { revision } => {
-            BisectAction::Mark(BisectMark::Skip, optional_bytes(revision)?)
+            BisectAction::MarkTerm(b"skip", optional_bytes(revision)?)
         }
+        BisectCommand::Mark(args) => match args.as_slice() {
+            [term] => BisectAction::MarkTerm(os_bytes(term)?, None),
+            [term, revision] => BisectAction::MarkTerm(os_bytes(term)?, Some(os_bytes(revision)?)),
+            _ => return Err("bisect marking takes one term and up to one revision".into()),
+        },
         BisectCommand::Reset { revision } => BisectAction::Reset(optional_bytes(revision)?),
         BisectCommand::Log => {
             out.write_all(&repo.bisect_log()?)?;
             return Ok(0);
         }
+        BisectCommand::Terms(args) => {
+            let terms = match repo.bisect_terms() {
+                Err(rgit_core::Error::UnsupportedCapability("no bisect terms defined")) => {
+                    eprintln!("error: no terms defined");
+                    return Ok(1);
+                }
+                other => other?,
+            };
+            if args.term_good || args.term_bad {
+                out.write_all(if args.term_good {
+                    terms.old()
+                } else {
+                    terms.new_term()
+                })?;
+                writeln!(out)?;
+            } else {
+                out.write_all(b"Your current terms are '")?;
+                out.write_all(terms.old())?;
+                out.write_all(b"' for the old state\nand '")?;
+                out.write_all(terms.new_term())?;
+                out.write_all(b"' for the new state.\n")?;
+            }
+            return Ok(0);
+        }
+        BisectCommand::Run(args) => {
+            let settings = external_git::settings(directory, Some(&repo), overrides)?;
+            let mut runner =
+                external_git::BisectLauncher::new(&repo, &settings, overrides, &args.command, out)?;
+            let outcome = repo.bisect_run(&mut runner)?;
+            return print_bisect(&repo, out, outcome);
+        }
     };
-    match repo.bisect(action)? {
+    print_bisect(&repo, out, repo.bisect(action)?)
+}
+
+fn print_bisect(repo: &Repository, out: &mut impl Write, outcome: BisectOutcome) -> Result<u8> {
+    match outcome {
         BisectOutcome::Waiting => {
             writeln!(out, "Bisecting: waiting for both good and bad commits")?
         }
@@ -794,16 +884,28 @@ fn bisect(directory: &Path, out: &mut impl Write, command: &BisectCommand) -> Re
             writeln!(out)?;
         }
         BisectOutcome::Found { id, subject } => {
-            writeln!(out, "{id} is the first 'bad' commit")?;
+            write!(out, "{id} is the first '")?;
+            out.write_all(repo.bisect_terms()?.new_term())?;
+            writeln!(out, "' commit")?;
             out.write_all(&subject)?;
             writeln!(out)?;
         }
         BisectOutcome::Ambiguous(ids) => {
-            writeln!(out, "The first bad commit could be any of:")?;
+            out.write_all(b"The first '")?;
+            out.write_all(repo.bisect_terms()?.new_term())?;
+            out.write_all(b"' commit could be any of:\n")?;
             for id in ids {
                 writeln!(out, "{id}")?;
             }
             return Ok(2);
+        }
+        BisectOutcome::Stopped(code) => {
+            eprintln!("error: bisect run stopped with exit code {code}");
+            return Ok(if code >= 128 {
+                (code as u8).wrapping_neg()
+            } else {
+                128
+            });
         }
         BisectOutcome::Reset => {}
         BisectOutcome::Recovered => writeln!(out, "Recovered the interrupted bisect transition.")?,

@@ -14,7 +14,7 @@ use crate::{
     store::{glob, ignore::IgnoreCache},
 };
 
-mod extended;
+pub(crate) mod extended;
 
 const FILE_LIMIT: usize = 512 * 1024 * 1024;
 

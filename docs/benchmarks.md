@@ -113,3 +113,42 @@ python3 scripts/bench_rgit_vs_git.py --repo . --rgit /path/to/before-release \
 python3 scripts/bench_rgit_vs_git.py --repo . --rgit /path/to/after-release \
   --operations repack gc clone status diff --samples 3 --json .local/benchmarks/after.json
 ```
+
+## PWR-457 maintenance and inspection comparison
+
+Apple M5 Max, arm64 macOS 27.2.1, APFS, C Git `2.56.1-dev-pwrgit.2`.
+The baseline binary is `27f0bc1`. The changed binary is from `4fa4411`,
+before rebasing PWR-457 onto PR #60. Both ran against the same `4dbb678`
+fixture under a 4-slot reservation on the shared 18-slot host.
+The comparison uses the same three-sample harness commands as above, with
+`--repo` pointing to the pinned fixture. Values are the median of three warm
+samples in seconds and MiB of peak RSS. The C Git column uses the same run as
+the changed binary.
+
+| Operation | rgit baseline | rgit after | C Git | rgit wall time change |
+| --- | ---: | ---: | ---: | ---: |
+| Repack | 0.1416 / 18.6 | 0.1374 / 18.9 | 0.0236 / 11.2 | -2.9% |
+| GC | 0.1936 / 20.8 | 0.1927 / 21.3 | 0.0732 / 11.2 | -0.5% |
+| Local clone | 0.1909 / 20.0 | 0.1961 / 22.0 | 0.0298 / 8.2 | +2.7% |
+| Status | 0.0477 / 12.0 | 0.3802 / 11.7 | 0.0321 / 8.7 | +696.7% |
+| Diff | 0.0394 / 10.9 | 0.0533 / 10.6 | 0.0346 / 8.2 | +35.4% |
+
+Sampled repack, GC and local-clone stacks showed SHA-1 collision detection,
+zlib inflation, delta reconstruction and filesystem syncs. The fixture has
+one 1.8 MiB pack with 2,116 objects. Whole-pack and index checksums establish
+the encoded bytes and index structure. Repack and clone still verify record
+CRCs, zlib boundaries, delta chains and reconstructed object IDs. Clone
+also checks connectivity in quarantine before publishing refs.
+
+Indexed reads reuse inflater state and bounded compressed and decode buffers.
+Small records inflate directly into an exactly bounded output buffer.
+Maintenance skips syncing the pack directory's parent on a verified no-op and
+skips reopening the pack inventory when there are no loose files to prune.
+Worktree inspection still reads every selected tracked file, including live
+APFS shared-map edits that stat metadata can miss. It reuses the clean-file
+buffer and checks the identity of the cached parent directory before reusing
+its handle. The five operations still take longer than C Git. In the shared
+run, the changed `status` samples were 0.4598, 0.3802, and 0.0524 seconds. Its
+baseline samples were 0.0458, 0.0486, and 0.0477 seconds. The run shows high
+variance for `status` and leaves the cause of its slowdown unresolved. C Git's
+warm `diff` median also rose from 0.0224 to 0.0346 seconds between runs.

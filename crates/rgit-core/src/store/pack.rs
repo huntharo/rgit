@@ -9,11 +9,12 @@ use std::{
 
 use super::{
     Error, HashKind, ObjectKind, Oid,
-    loose::{checksum, inflate, inflate_stream},
+    loose::{checksum, inflate, inflate_buffered, inflate_stream},
     odb::OBJECT_LIMIT,
 };
 use crate::fsx::Anchor;
 use rgit_kernel::pack as codec;
+use zlib_rs::{Inflate, InflateFlush, Status};
 
 pub(super) const PACK_HEADER: u64 = codec::HEADER_LEN;
 pub(super) const LARGE: u32 = 1 << 31;
@@ -322,6 +323,58 @@ pub(super) struct Pack {
     hash: HashKind,
 }
 
+pub(super) struct DecodeBuffers {
+    stream: Inflate,
+    compressed: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl Default for DecodeBuffers {
+    fn default() -> Self {
+        Self {
+            stream: Inflate::new(true, 15),
+            compressed: Vec::new(),
+            scratch: vec![0; 32 * 1024],
+        }
+    }
+}
+
+impl DecodeBuffers {
+    fn inflate(&mut self, start: usize, size: usize) -> Result<Vec<u8>, Error> {
+        self.stream.reset(true);
+        let mut input = &self.compressed[start..];
+        let data = if size <= 128 * 1024 {
+            // Small indexed records have a bounded declared size. Give zlib
+            // the final buffer plus one byte to detect excess output.
+            let mut data = vec![0; size + 1];
+            let status = self
+                .stream
+                .decompress(input, &mut data, InflateFlush::Finish)
+                .map_err(Error::Inflate)?;
+            let written = self.stream.total_out() as usize;
+            if written > size {
+                return Err(Error::Limit("inflated object size"));
+            }
+            if status != Status::StreamEnd {
+                return Err(Error::Malformed("truncated zlib stream"));
+            }
+            input = &input[self.stream.total_in() as usize..];
+            data.truncate(written);
+            data
+        } else {
+            // Large claimed sizes still grow only as bytes are produced.
+            inflate_buffered(&mut input, size, &mut self.stream, &mut self.scratch)?
+        };
+        if !input.is_empty() {
+            return Err(Error::Malformed("trailing zlib data"));
+        }
+        if data.len() != size {
+            return Err(Error::Malformed("pack entry size"));
+        }
+        Ok(data)
+    }
+}
+
 pub(crate) struct CompressedRecord {
     pub(super) kind: Kind,
     pub(super) size: usize,
@@ -403,9 +456,18 @@ impl Pack {
         })
     }
 
-    pub(super) fn read(&mut self, entry: Entry) -> Result<(Kind, Vec<u8>), Error> {
+    pub(super) fn read(
+        &mut self,
+        entry: Entry,
+        decode: &mut DecodeBuffers,
+    ) -> Result<(Kind, Vec<u8>), Error> {
         if entry.crc.is_some() {
-            return self.read_compressed(entry)?.inflate();
+            let (kind, size, start) = self.read_record(entry, &mut decode.compressed)?;
+            let data = decode.inflate(start, size)?;
+            if decode.compressed.capacity() > 1024 * 1024 {
+                decode.compressed = Vec::new();
+            }
+            return Ok((kind, data));
         }
         let len = self.record_len(entry)?;
         self.seek_record(entry.offset)?;
@@ -421,6 +483,21 @@ impl Pack {
     }
 
     pub(super) fn read_compressed(&mut self, entry: Entry) -> Result<CompressedRecord, Error> {
+        let mut bytes = Vec::new();
+        let (kind, size, data_offset) = self.read_record(entry, &mut bytes)?;
+        Ok(CompressedRecord {
+            kind,
+            size,
+            bytes,
+            data_offset,
+        })
+    }
+
+    fn read_record(
+        &mut self,
+        entry: Entry,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(Kind, usize, usize), Error> {
         let crc = entry
             .crc
             .ok_or(Error::Malformed("missing pack entry CRC"))?;
@@ -429,8 +506,8 @@ impl Pack {
             return Err(Error::Limit("compressed pack entry size"));
         }
         self.seek_record(entry.offset)?;
-        let mut bytes = vec![0; len as usize];
-        if let Err(error) = self.file.read_exact(&mut bytes) {
+        bytes.resize(len as usize, 0);
+        if let Err(error) = self.file.read_exact(bytes) {
             return if error.kind() == std::io::ErrorKind::UnexpectedEof {
                 Err(Error::Checksum("pack entry"))
             } else {
@@ -438,18 +515,13 @@ impl Pack {
             };
         }
         self.position = Some(entry.offset + len);
-        if crc32fast::hash(&bytes) != crc {
+        if crc32fast::hash(bytes) != crc {
             return Err(Error::Checksum("pack entry"));
         }
         let mut rest = bytes.as_slice();
         let (kind, size) = read_header(&mut rest, entry.offset, self.hash)?;
         let data_offset = bytes.len() - rest.len();
-        Ok(CompressedRecord {
-            kind,
-            size,
-            bytes,
-            data_offset,
-        })
+        Ok((kind, size, data_offset))
     }
 
     /// Read only enough of a record to identify its dependency. Full record
@@ -629,4 +701,45 @@ fn copy_operand(bytes: &mut &[u8], flags: u8, count: u32) -> Result<usize, Error
         }
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_indexed_decoder_checks_size_and_stream_end() -> Result<(), Error> {
+        // zlib-compressed independently of the pack encoder.
+        let compressed = [
+            120, 156, 43, 206, 77, 204, 201, 81, 40, 72, 76, 206, 78, 77, 81, 72, 202, 201, 79, 2,
+            0, 58, 75, 6, 97,
+        ];
+        let content = b"small packed blob";
+        let mut decode = DecodeBuffers {
+            compressed: compressed.to_vec(),
+            ..DecodeBuffers::default()
+        };
+        assert_eq!(decode.inflate(0, content.len())?, content);
+        assert!(matches!(
+            decode.inflate(0, content.len() - 1),
+            Err(Error::Limit(_))
+        ));
+        assert!(matches!(
+            decode.inflate(0, content.len() + 1),
+            Err(Error::Malformed("pack entry size"))
+        ));
+        decode.compressed.push(0);
+        assert!(matches!(
+            decode.inflate(0, content.len()),
+            Err(Error::Malformed("trailing zlib data"))
+        ));
+        decode.compressed.truncate(compressed.len() - 1);
+        assert!(matches!(
+            decode.inflate(0, content.len()),
+            Err(Error::Malformed("truncated zlib stream"))
+        ));
+        decode.compressed = compressed.to_vec();
+        assert_eq!(decode.inflate(0, content.len())?, content);
+        Ok(())
+    }
 }

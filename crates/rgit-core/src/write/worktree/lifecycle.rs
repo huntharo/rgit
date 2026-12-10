@@ -189,7 +189,9 @@ impl LocalRepository {
         let mut lock = LockFile::acquire_at(&entry.admin, LOCKED)?;
         if !reason.is_empty() {
             lock.write_all(reason)?;
-            lock.write_all(b"\n")?;
+            if !reason.ends_with(b"\n") {
+                lock.write_all(b"\n")?;
+            }
         }
         failpoint("worktree.before-lock")?;
         guard.confirm_ownership()?;

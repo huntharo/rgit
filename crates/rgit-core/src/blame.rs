@@ -12,7 +12,7 @@ use similar::{Algorithm, DiffOp, capture_diff_slices};
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
     diff::WorktreeRead,
-    inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
+    inspection::{InspectionObjects, find_tree_entry, store_corrupt, validate_path},
     log_show::Commit,
 };
 
@@ -113,7 +113,7 @@ impl Repository {
         let mut objects = InspectionObjects::new(self, &common)?;
         let tip = self.commit_id(revision.unwrap_or(BStr::new(b"HEAD")))?;
         let root = read_commit(&mut objects, tip, &shallow)?;
-        let committed = find_file(&mut objects, root.tree, path)?
+        let committed = find_tree_entry(&mut objects, root.tree, path)?
             .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
         let committed_id = regular_file(committed)?;
         let mut blame = Blame {
@@ -223,7 +223,7 @@ impl Repository {
                 let parent_file = if let Some(&entry) = paths.get(&source.path) {
                     entry
                 } else {
-                    let entry = find_file(&mut objects, previous.tree, &source.path)?;
+                    let entry = find_tree_entry(&mut objects, previous.tree, &source.path)?;
                     paths.insert(source.path.clone(), entry);
                     entry
                 };
@@ -320,37 +320,6 @@ fn read_commit(
         parents,
         data,
     })
-}
-
-fn find_file(
-    objects: &mut InspectionObjects,
-    mut tree: ObjectId,
-    path: &[u8],
-) -> Result<Option<(TreeMode, ObjectId)>, Error> {
-    let mut components = path.split(|&b| b == b'/').peekable();
-    while let Some(name) = components.next() {
-        let (actual, data) = objects.read(tree)?;
-        if actual != ObjectKind::Tree {
-            return Err(Error::UnexpectedKind {
-                expected: ObjectKind::Tree,
-                actual,
-            });
-        }
-        let Some(entry) = decode_tree(&data, tree.kind())?
-            .into_iter()
-            .find(|entry| entry.name == name)
-        else {
-            return Ok(None);
-        };
-        if components.peek().is_none() {
-            return Ok(Some((entry.mode, entry.oid.into())));
-        }
-        if entry.mode != TreeMode::Tree {
-            return Ok(None);
-        }
-        tree = entry.oid.into();
-    }
-    Ok(None)
 }
 
 fn regular_file((mode, id): (TreeMode, ObjectId)) -> Result<ObjectId, Error> {

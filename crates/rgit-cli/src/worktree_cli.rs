@@ -70,8 +70,8 @@ struct WorktreeListArgs {
 
 #[derive(Args)]
 struct WorktreeRemoveArgs {
-    #[arg(short = 'f', long)]
-    force: bool,
+    #[arg(short = 'f', long, action = clap::ArgAction::Count)]
+    force: u8,
     path: PathBuf,
 }
 
@@ -130,12 +130,19 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
             repo.add_worktree(&directory.join(&args.path), request)?;
         }
         WorktreeCommand::List(args) => {
+            let null_head = rgit_core::ObjectId::null(repo.hash()).to_string();
             for worktree in repo.worktrees()? {
-                print_worktree(out, &worktree, args.porcelain, args.nul)?;
+                print_worktree(
+                    out,
+                    &worktree,
+                    args.porcelain,
+                    args.nul,
+                    null_head.as_bytes(),
+                )?;
             }
         }
         WorktreeCommand::Remove(args) => {
-            repo.remove_worktree(&directory.join(&args.path), args.force)?;
+            repo.remove_worktree_with_force(&directory.join(&args.path), args.force)?;
         }
         WorktreeCommand::Lock(args) => {
             repo.lock_worktree(
@@ -228,6 +235,7 @@ fn print_worktree(
     entry: &Worktree,
     porcelain: bool,
     nul: bool,
+    null_head: &[u8],
 ) -> Result<()> {
     let path: &[u8] = os_bytes(entry.path.as_os_str())?;
     #[cfg(windows)]
@@ -257,10 +265,7 @@ fn print_worktree(
             out.write_all(b"bare")?;
         } else {
             out.write_all(b"HEAD ")?;
-            out.write_all(
-                id.as_deref()
-                    .unwrap_or(b"0000000000000000000000000000000000000000"),
-            )?;
+            out.write_all(id.as_deref().unwrap_or(null_head))?;
             out.write_all(&[sep])?;
             if let Some(branch) = &entry.branch {
                 out.write_all(b"branch ")?;

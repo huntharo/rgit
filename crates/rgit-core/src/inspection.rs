@@ -105,6 +105,37 @@ impl Repository {
     }
 }
 
+pub(crate) fn find_tree_entry(
+    objects: &mut InspectionObjects,
+    mut tree: ObjectId,
+    path: &[u8],
+) -> Result<Option<(tree::TreeMode, ObjectId)>, Error> {
+    let mut components = path.split(|&b| b == b'/').peekable();
+    while let Some(name) = components.next() {
+        let (actual, data) = objects.read(tree)?;
+        if actual != ObjectKind::Tree {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Tree,
+                actual,
+            });
+        }
+        let Some(entry) = decode_tree(&data, tree.kind())?
+            .into_iter()
+            .find(|entry| entry.name == name)
+        else {
+            return Ok(None);
+        };
+        if components.peek().is_none() {
+            return Ok(Some((entry.mode, entry.oid.into())));
+        }
+        if entry.mode != tree::TreeMode::Tree {
+            return Ok(None);
+        }
+        tree = entry.oid.into();
+    }
+    Ok(None)
+}
+
 pub(crate) fn decode_index(
     data: &[u8],
     hash: HashKind,

@@ -290,3 +290,20 @@ For controlled HTTPS fixtures an operator can set `RGIT_HTTP_CA_DER` to
 one DER trust root. It replaces the platform roots for that invocation
 and retains certificate and hostname verification. The benchmark uses
 it with the loopback fixture CA. [Benchmark harness](../benchmarks.md)
+
+## Bisect test programs
+
+`bisect run` uses the checked literal launcher in `external_git.rs` and
+requires repository ownership or a protected `safe.directory` allowance
+before constructing the command. The program runs from the worktree root
+with literal arguments. It inherits the operator's privileges and streams.
+The existing launcher restrictions on Git, shells and Windows executable
+formats apply.
+
+Core passes the candidate to the runner through a trait and interprets its
+exit status. The runner holds no repository mutation locks during the test.
+Before marking, core rechecks the detached HEAD, expected revision, terms
+and bisect refs. Each accepted result uses the existing checkout journal.
+Reftable publishes the expected-revision ref in the same batch as HEAD and
+the bisect refs. Files refs and state files retain their journaled publication
+order. Interrupted transitions replay without rerunning the test.

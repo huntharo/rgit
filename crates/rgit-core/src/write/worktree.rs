@@ -168,7 +168,7 @@ impl LocalRepository {
                 .to_path_buf();
             let head = self.worktree_head(&admin)?;
             let locked =
-                read(&admin, b"locked", PATH_LIMIT)?.map(|bytes| bytes.trim_ascii_end().to_vec());
+                read(&admin, b"locked", PATH_LIMIT)?.map(|bytes| bytes.trim_ascii().to_vec());
             let prunable = if locked.is_some() {
                 false
             } else {
@@ -445,6 +445,10 @@ impl LocalRepository {
     }
 
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<(), Error> {
+        self.remove_worktree_with_force(path, u8::from(force))
+    }
+
+    pub fn remove_worktree_with_force(&self, path: &Path, force: u8) -> Result<(), Error> {
         self.preflight()?;
         let (parent, leaf, path) = destination(path)?;
         let guard = self.worktrees_lock()?;
@@ -456,15 +460,19 @@ impl LocalRepository {
             .into_iter()
             .find(|linked| same_path(&linked.info.path, &path))
             .ok_or_else(|| WorkflowError::ChangedWorktree(path.clone()))?;
-        if linked.info.locked.is_some() {
+        if linked.info.locked.is_some() && force < 2 {
             return Err(WorkflowError::ChangedWorktree(path).into());
         }
         let wt = match parent.lstat(&leaf)? {
             Some(meta) if meta.kind == Kind::Dir => Some(parent.sub(&leaf)?),
-            None if force => None,
+            None if force > 0 => None,
             _ => return Err(WorkflowError::ChangedWorktree(path).into()),
         };
         let admin = &linked.admin;
+        let locked = admin.lstat(LOCKED)?;
+        if locked.is_some() != linked.info.locked.is_some() {
+            return Err(WorkflowError::ChangedWorktree(path).into());
+        }
         let index = IndexSnapshot::read(admin)?;
         let head = self.worktree_head(admin)?;
         let root = self.common.sub(WORKTREES)?;
@@ -478,25 +486,29 @@ impl LocalRepository {
             .as_ref()
             .map(|wt| list_for_removal(wt, false))
             .transpose()?;
-        if !force && let (Some(wt), Some(data)) = (&wt, &data_entries) {
+        if force == 0
+            && let (Some(wt), Some(data)) = (&wt, &data_entries)
+        {
             self.require_clean_worktree(wt, &index, &head, data)?;
         }
         let head_lock = LockFile::acquire_at(admin, HEAD)?;
         let index_lock = LockFile::acquire_at(admin, b"index")?;
+        let locked_lock = LockFile::acquire_at(admin, LOCKED)?;
         let table_lock = self
             .store
             .format()
             .reftable
             .then(|| LockFile::acquire_at(admin, b"reftable/tables.list"))
             .transpose()?;
-        let mut held = vec![b"HEAD.lock".as_slice(), b"index.lock"];
+        let mut held = vec![b"HEAD.lock".as_slice(), b"index.lock", b"locked.lock"];
         if table_lock.is_some() {
             held.push(b"reftable/tables.list.lock");
         }
-        for (&name, lock) in held
-            .iter()
-            .zip([&head_lock, &index_lock].into_iter().chain(&table_lock))
-        {
+        for (&name, lock) in held.iter().zip(
+            [&head_lock, &index_lock, &locked_lock]
+                .into_iter()
+                .chain(&table_lock),
+        ) {
             admin_entries.push(Removal {
                 path: name.to_vec(),
                 id: lock.held_id()?,
@@ -508,12 +520,13 @@ impl LocalRepository {
         guard.confirm_ownership()?;
         head_lock.confirm_ownership()?;
         index_lock.confirm_ownership()?;
+        locked_lock.confirm_ownership()?;
         super::branch::confirm(&table_lock)?;
         confirm_root(&parent)?;
         confirm_registry(&self.common, &root)?;
         index.confirm(admin)?;
         if self.worktree_head(admin)? != head
-            || admin.lstat(b"locked")?.is_some()
+            || admin.lstat(LOCKED)? != locked
             || root
                 .lstat(&linked.name)?
                 .is_none_or(|meta| meta.id != admin_id)
@@ -528,7 +541,7 @@ impl LocalRepository {
             {
                 return Err(WorkflowError::ChangedWorktree(path).into());
             }
-            if !force {
+            if force == 0 {
                 self.require_clean_worktree(wt, &index, &head, data)?;
             }
         }
@@ -553,6 +566,7 @@ impl LocalRepository {
             #[cfg(windows)]
             {
                 drop(head_lock);
+                drop(locked_lock);
                 drop(index_lock);
                 drop(table_lock);
                 if list_for_removal(admin, true)? != admin_entries {
@@ -568,6 +582,7 @@ impl LocalRepository {
             #[cfg(not(windows))]
             {
                 drop(head_lock);
+                drop(locked_lock);
                 drop(index_lock);
                 drop(table_lock);
             }
@@ -668,7 +683,7 @@ fn pointer_bytes(path: &Path) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn native_name(bytes: &[u8]) -> Result<&Path, Error> {
+pub(super) fn native_name(bytes: &[u8]) -> Result<&Path, Error> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

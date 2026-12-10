@@ -25,6 +25,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(hash: &str, backend: &str) -> Result<Self> {
+        let fixture = Self::unborn(hash, backend)?;
+        fs::write(fixture.root.join("tracked"), b"tracked bytes\n")?;
+        fixture.git(&["add", "tracked"])?;
+        fixture.git(&["commit", "-qm", "baseline"])?;
+        Ok(fixture)
+    }
+
+    fn unborn(hash: &str, backend: &str) -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let home = dunce::canonicalize(temp.path())?;
         let root = home.join("repo");
@@ -46,9 +54,6 @@ impl Fixture {
             "--ref-format",
             backend,
         ])?;
-        fs::write(fixture.root.join("tracked"), b"tracked bytes\n")?;
-        fixture.git(&["add", "tracked"])?;
-        fixture.git(&["commit", "-qm", "baseline"])?;
         Ok(fixture)
     }
 
@@ -668,6 +673,7 @@ fn text(path: &Path) -> Result<&str> {
 fn worktree_lifecycle_matches_independent_git() -> Result {
     for hash in HASHES {
         for backend in BACKENDS {
+            shown(&Fixture::unborn(hash, backend)?)?;
             let mut f = Fixture::new(hash, backend)?;
             let linked = f.home.join("linked");
             let stale = f.home.join("stale");
@@ -681,17 +687,19 @@ fn worktree_lifecycle_matches_independent_git() -> Result {
                     "worktree",
                     "lock",
                     "--reason",
-                    "offline backup",
+                    "\t offline backup\nparking for repairs\n",
                     text(&linked)?,
                 ],
                 0,
             )?;
             assert_eq!(
                 fs::read(f.root.join(".git/worktrees/linked/locked"))?,
-                b"offline backup\n"
+                b"\t offline backup\nparking for repairs\n"
             );
             f.rgit(&["worktree", "lock", text(&linked)?], 128)?;
             shown(&f)?;
+            let porcelain = ["worktree", "list", "--porcelain"];
+            assert_eq!(f.rgit(&porcelain, 0)?.stdout, f.git(&porcelain)?.stdout);
             let parent = f.home.join("parent");
             fs::create_dir(&parent)?;
             let renamed = parent.join("linked");
@@ -717,6 +725,20 @@ fn worktree_lifecycle_matches_independent_git() -> Result {
             f.rgit(&["worktree", "unlock", "linked"], 0)?;
             f.rgit(&["worktree", "unlock", text(&renamed)?], 128)?;
             f.rgit(&["worktree", "lock", text(&f.root)?], 128)?;
+            let removable = f.home.join("removable");
+            f.git(&["worktree", "add", "-q", "--detach", text(&removable)?])?;
+            f.git(&[
+                "worktree",
+                "lock",
+                "--reason",
+                "remove explicitly",
+                text(&removable)?,
+            ])?;
+            f.rgit(&["worktree", "remove", "-f", text(&removable)?], 128)?;
+            assert!(removable.join(".git").is_file());
+            f.rgit(&["worktree", "remove", "-f", "-f", text(&removable)?], 0)?;
+            assert!(!removable.exists());
+            shown(&f)?;
 
             let manual = f.home.join("manual");
             fs::rename(&renamed, &manual)?;
@@ -909,6 +931,27 @@ fn signed_objects_and_worktrees_recover_at_publication_cuts() -> Result {
             assert_eq!(fs::read(moved.join(".git"))?, repaired_gitfile);
             f.rgit(&["worktree", "repair", text(&moved)?], 0)?;
             shown(&f)?;
+            let removable = f.home.join("removable");
+            f.git(&["worktree", "add", "-q", "--detach", text(&removable)?])?;
+            f.rgit(
+                &[
+                    "worktree",
+                    "lock",
+                    "--reason",
+                    "retain on error",
+                    text(&removable)?,
+                ],
+                0,
+            )?;
+            let remove = ["worktree", "remove", "-f", "-f", text(&removable)?];
+            run("worktree.before-remove", &remove)?;
+            assert_eq!(
+                fs::read(f.root.join(".git/worktrees/removable/locked"))?,
+                b"retain on error\n"
+            );
+            assert_eq!(fs::read(removable.join("tracked"))?, b"tracked bytes\n");
+            f.rgit(&remove, 0)?;
+            assert!(!removable.exists());
             fs::remove_dir_all(&moved)?;
             run("worktree.before-prune", &["worktree", "prune"])?;
             assert!(admin.is_dir());
