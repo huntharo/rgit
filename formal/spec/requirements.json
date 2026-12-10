@@ -37,6 +37,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/transport/client.rs::platform_verification_is_lazy_and_has_a_process_wide_budget"
     },
+    "REQ-TRANSPORT-486": {
+      "statement": "Repeated exact-object requests leave the existing pack catalog readable past the pack-count limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/partial_clone_bundle_uri.rs::lazy_reads_keep_the_pack_catalog_readable_past_96_requests"
+    },
+    "REQ-TRANSPORT-487": {
+      "statement": "A batch can resolve missing objects from multiple promisors, including a remote configured in the worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/partial_clone_bundle_uri.rs::one_batch_can_fetch_from_two_promisors_in_effective_config"
+    },
+    "REQ-TRANSPORT-488": {
+      "statement": "Bundle verification refuses conflicting object types for omitted links before installation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/bundle.rs::incompatible_omitted_links_are_rejected_before_bundle_installation"
+    },
     "REQ-WRITE-480": {
       "statement": "A partial fetch interruption leaves every published pack marked and preserves the old tracking tip until the pack is indexed.",
       "tier": "os_oracle",

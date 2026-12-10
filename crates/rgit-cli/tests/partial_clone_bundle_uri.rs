@@ -176,7 +176,7 @@ fn partial_clones_interoperate_with_git_across_hashes_and_ref_backends() -> Resu
                 assert_eq!(git(&actual, &["cat-file", "-p", &mapped])?.stdout, expected);
                 let zero = "1".repeat(mapped.len());
                 assert!(!rgit(&actual, &["cat-file", "-p", &zero])?.status.success());
-                assert_eq!(pack_counts(&actual)?, (2, 2, 2));
+                assert_eq!(pack_counts(&actual)?, (1, 1, 1));
             }
             let foreign = root.join("git-clone");
             git(
@@ -215,7 +215,7 @@ fn partial_clones_interoperate_with_git_across_hashes_and_ref_backends() -> Resu
                 fs::read(root.join("checked/mapped"))?,
                 b"second".repeat(4096)
             );
-            assert_eq!(pack_counts(&root.join("checked"))?, (2, 2, 2));
+            assert_eq!(pack_counts(&root.join("checked"))?, (1, 1, 1));
         }
     }
     Ok(())
@@ -250,7 +250,7 @@ fn filtered_fetch_updates_tracking_and_checkout_batches_blobs() -> Result {
                 .extension()
                 .is_some_and(|extension| extension == "promisor"))
             .count(),
-        2
+        1
     );
     commit(&origin, "fourth")?;
     run(&client, &["fetch"])?;
@@ -489,7 +489,7 @@ fn cat_file_batches_available_full_ids_and_flushes_interactive_requests() -> Res
     line.clear();
     stdout.read_line(&mut line)?;
     assert_eq!(line, format!("{second} blob 6\n"));
-    assert_eq!(pack_counts(&client)?, (2, 2, 2));
+    assert_eq!(pack_counts(&client)?, (1, 1, 1));
     writeln!(stdin, "{older}")?;
     line.clear();
     stdout.read_line(&mut line)?;
@@ -533,5 +533,155 @@ fn detached_partial_clone_publishes_after_closing_staging_handles() -> Result {
                 .starts_with(".rgit-clone-")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn lazy_reads_keep_the_pack_catalog_readable_past_96_requests() -> Result {
+    let temp = tempfile::tempdir()?;
+    let origin = temp.path().join("source");
+    source(&origin, "sha1", "files")?;
+    for i in 0..100 {
+        fs::write(origin.join(format!("blob-{i}")), i.to_string())?;
+    }
+    git(&origin, &["add", "."])?;
+    git(&origin, &["commit", "-m", "many distinct blobs"])?;
+    run(
+        temp.path(),
+        &["clone", "-n", "--filter=blob:none", "./source", "client"],
+    )?;
+    let client = temp.path().join("client");
+    for i in 0..100 {
+        let revision = format!("HEAD:blob-{i}");
+        assert_eq!(
+            run(&client, &["cat-file", "-p", &revision])?.stdout,
+            i.to_string().as_bytes()
+        );
+    }
+    assert_eq!(pack_counts(&client)?, (1, 1, 1));
+    assert!(
+        offline(&client, &["cat-file", "-p", "HEAD"])?
+            .status
+            .success()
+    );
+    git(&client, &["fsck", "--strict"])?;
+    Ok(())
+}
+
+#[test]
+fn filtered_checkout_retrieves_subtrees_below_an_already_present_root() -> Result {
+    let temp = tempfile::tempdir()?;
+    let origin = temp.path().join("source");
+    source(&origin, "sha1", "files")?;
+    fs::create_dir(origin.join("nested"))?;
+    fs::write(origin.join("nested/file"), b"subtree contents")?;
+    git(&origin, &["add", "."])?;
+    git(&origin, &["commit", "-m", "add subtree"])?;
+    git(&origin, &["tag", "root-tree", "HEAD^{tree}"])?;
+    run(
+        temp.path(),
+        &["clone", "--filter=tree:0", "./source", "client"],
+    )?;
+    assert_eq!(
+        fs::read(temp.path().join("client/nested/file"))?,
+        b"subtree contents"
+    );
+    Ok(())
+}
+
+#[test]
+fn partial_clone_can_push_a_fast_forward_with_promised_old_blobs() -> Result {
+    let temp = tempfile::tempdir()?;
+    let origin = temp.path().join("source");
+    source(&origin, "sha1", "files")?;
+    git(&origin, &["clone", "--bare", ".", "../receiver.git"])?;
+    let receiver = temp.path().join("receiver.git");
+    run(
+        temp.path(),
+        &["clone", "--filter=blob:none", "./receiver.git", "client"],
+    )?;
+    let client = temp.path().join("client");
+    assert!(
+        !offline(&client, &["cat-file", "-p", "HEAD~:mapped"])?
+            .status
+            .success()
+    );
+    commit(&client, "third")?;
+    run(&client, &["push", "origin", "main"])?;
+    assert_eq!(id(&receiver, "main")?, id(&client, "main")?);
+    git(&receiver, &["fsck", "--strict"])?;
+    Ok(())
+}
+
+#[test]
+fn one_batch_can_fetch_from_two_promisors_in_effective_config() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let a = root.join("a");
+    let b = root.join("b");
+    source(&a, "sha1", "files")?;
+    source(&b, "sha1", "files")?;
+    commit(&a, "only in a")?;
+    commit(&b, "only in b")?;
+    run(root, &["init", "client"])?;
+    let client = root.join("client");
+    git(&client, &["config", "extensions.worktreeConfig", "true"])?;
+    for (remote, scope) in [("a", "--local"), ("b", "--worktree")] {
+        git(
+            &client,
+            &[
+                "config",
+                scope,
+                &format!("remote.{remote}.url"),
+                &format!("../{remote}"),
+            ],
+        )?;
+        run(&client, &["fetch", "--filter=blob:none", remote])?;
+    }
+    let old = id(&a, "HEAD")?;
+    let new = id(&b, "HEAD")?;
+    let args = ["diff-tree", "-r", "--numstat", &old, &new];
+    for (remote, commit) in [("a", &old), ("b", &new)] {
+        let blob = id(&root.join(remote), "HEAD:small")?;
+        assert!(
+            !offline(&client, &["cat-file", "-p", &blob])?
+                .status
+                .success()
+        );
+        assert!(
+            offline(&client, &["cat-file", "-t", commit])?
+                .status
+                .success()
+        );
+    }
+    assert!(run(&client, &args)?.stdout.ends_with(b"1\t1\tsmall\n"));
+    Ok(())
+}
+
+#[test]
+fn unsupported_checkout_leaves_promised_blobs_unmaterialized() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let origin = root.join("source");
+    source(&origin, "sha1", "files")?;
+    run(
+        root,
+        &["clone", "-n", "--filter=blob:none", "./source", "client"],
+    )?;
+    let client = root.join("client");
+    fs::create_dir_all(client.join(".git/info"))?;
+    fs::write(
+        client.join(".git/info/attributes"),
+        b"mapped filter=external\n",
+    )?;
+    let output = rgit(&client, &["checkout", "--force", "--detach", "HEAD"])?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("conversion"));
+    assert!(
+        !offline(&client, &["cat-file", "-p", "HEAD:mapped"])?
+            .status
+            .success()
+    );
+    assert_eq!(pack_counts(&client)?, (1, 1, 1));
     Ok(())
 }

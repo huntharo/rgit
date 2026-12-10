@@ -122,24 +122,32 @@ impl<'a> Quarantine<'a> {
         validation: Validation<'_, 'r>,
         cancel: &Cancellation,
     ) -> Result<(Oid, Vec<&'r RemoteRef>), Error> {
+        let (pack, followed) = self.verify(hash, validation, cancel)?;
+        self.stage_index(&pack.index)?;
+        failpoint("transport.pack-validated")?;
+        Ok((pack.hash, followed))
+    }
+
+    pub(super) fn verify<'r>(
+        &self,
+        hash: HashKind,
+        validation: Validation<'_, 'r>,
+        cancel: &Cancellation,
+    ) -> Result<(IndexedPack, Vec<&'r RemoteRef>), Error> {
         self.directory.confirm()?;
         let (file, _) = self
             .directory
             .parent
             .open_read(&self.directory.entry(b"pack"))?;
-        let IndexedPack {
-            hash: pack_hash,
-            index,
-            objects,
-            ..
-        } = index_pack(file, hash, || {
+        let pack = index_pack(file, hash, || {
             if cancel.is_cancelled() {
                 Err(io::Error::other("Git transport cancelled"))
             } else {
                 Ok(())
             }
         })?;
-        let followed: Vec<_> = validation
+        let objects = &pack.objects;
+        let mut followed: Vec<_> = validation
             .optional
             .iter()
             .copied()
@@ -149,10 +157,8 @@ impl<'a> Quarantine<'a> {
                     .is_some_and(|id| objects.contains_key(&id.oid()))
             })
             .collect();
-        validate_objects(hash, &validation, &objects, &followed, cancel)?;
-        self.stage_index(&index)?;
-        failpoint("transport.pack-validated")?;
-        Ok((pack_hash, followed))
+        validate_objects(hash, &validation, objects, &mut followed, cancel)?;
+        Ok((pack, followed))
     }
 
     pub(crate) fn stage_index(&self, index: &[u8]) -> Result<(), Error> {
@@ -319,14 +325,15 @@ pub(super) struct Validation<'a, 'r> {
     pub previous: &'a Boundaries,
     pub destination: Option<&'a ObjectDatabase>,
     pub filter: Option<Filter>,
+    pub follow_seed_tags: bool,
     pub wants: &'a BTreeSet<Oid>,
 }
 
-fn validate_objects(
+fn validate_objects<'r>(
     hash: HashKind,
-    validation: &Validation<'_, '_>,
+    validation: &Validation<'_, 'r>,
     objects: &BTreeMap<Oid, Object>,
-    followed: &[&RemoteRef],
+    followed: &mut Vec<&'r RemoteRef>,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
     type Edges = Vec<(Oid, ObjectKind)>;
@@ -417,7 +424,7 @@ fn validate_objects(
             ));
         }
     }
-    for reference in validation.required.iter().chain(followed).copied() {
+    for reference in validation.required.iter().chain(followed.iter()).copied() {
         let Some(id) = reference.id else {
             continue;
         };
@@ -448,6 +455,28 @@ fn validate_objects(
                 }
                 break;
             }
+        }
+    }
+    if validation.follow_seed_tags
+        && let Some(reader) = &mut existing
+    {
+        for reference in validation.optional {
+            cancel.check()?;
+            let (Some(id), Some(peeled)) = (reference.id, reference.peeled) else {
+                continue;
+            };
+            if objects.contains_key(&id.oid())
+                || !graph.contains_key(&peeled.oid())
+                || !reader.contains_local(id.oid())?
+            {
+                continue;
+            }
+            if reader.read(id.oid())?.kind != ObjectKind::Tag
+                || reader.peel(id.oid(), None)?.0 != peeled.oid()
+            {
+                return Err(Error::Protocol("advertised tag peel does not match seed"));
+            }
+            followed.push(reference);
         }
     }
     let mut done = BTreeSet::new();

@@ -796,6 +796,7 @@ fn receive(
             previous: &available,
             destination: destination.as_ref(),
             filter: plan.filter.map(|(filter, _)| filter),
+            follow_seed_tags: !plan.haves.is_empty(),
             wants: &wants,
         },
         cancel,
