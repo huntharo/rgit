@@ -90,11 +90,12 @@ pub(crate) fn history_date(value: &str) -> Result<i64> {
         .ok_or_else(|| format!("invalid history date '{value}'").into())
 }
 
-/// Graph selection options shared by `log` and `rev-list`.
+/// Graph selection options for `log`. Flattened beside `WalkArgs` and
+/// `ParentArgs`, not inside them, so clap's builder frames stay shallow on
+/// the 256 KiB parser stack.
 #[derive(Args)]
+#[group(skip)]
 pub struct GraphArgs {
-    #[command(flatten)]
-    parents: ParentArgs,
     #[arg(
         long,
         value_name = "COMMIT",
@@ -154,7 +155,6 @@ impl ParentArgs {
 impl GraphArgs {
     /// Apply these options after the plain walk flags have been set.
     pub fn apply(&self, options: &mut RevListOptions) -> Result<()> {
-        self.parents.apply(options);
         if self.cherry {
             options.right_only = true;
             options.no_merges = true;
@@ -207,12 +207,11 @@ pub struct WalkArgs {
     cherry_mark: bool,
     #[arg(long)]
     cherry_pick: bool,
-    #[command(flatten)]
-    graph: GraphArgs,
 }
 
 impl WalkArgs {
-    pub fn options(&self) -> Result<RevListOptions> {
+    /// Combine the plain walk flags with the sibling graph and parent groups.
+    pub fn options(&self, graph: &GraphArgs, parents: &ParentArgs) -> Result<RevListOptions> {
         let mut options = self.plain_options();
         options.left_right = self.left_right;
         options.cherry = if self.cherry_mark {
@@ -222,7 +221,8 @@ impl WalkArgs {
         } else {
             PatchEquivalence::Ignore
         };
-        self.graph.apply(&mut options)?;
+        parents.apply(&mut options);
+        graph.apply(&mut options)?;
         Ok(options)
     }
 

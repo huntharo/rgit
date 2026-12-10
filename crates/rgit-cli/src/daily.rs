@@ -11,7 +11,7 @@ use rgit_core::{
 
 use crate::{
     Command, Result, edited_message, external_git,
-    history_cli::{FilterArgs, HistoryCommand, WalkArgs},
+    history_cli::{FilterArgs, GraphArgs, HistoryCommand, ParentArgs, WalkArgs},
     identity, os_bytes, pretty, repo_relative, signing_cli, stripspace, worktree_prefix,
     write_entry_path,
 };
@@ -43,6 +43,10 @@ pub struct Log {
     show_signature: bool,
     #[command(flatten)]
     walk: WalkArgs,
+    #[command(flatten)]
+    selection: GraphArgs,
+    #[command(flatten)]
+    parents: ParentArgs,
     #[command(flatten)]
     filters: FilterArgs,
     #[command(flatten)]
@@ -385,7 +389,7 @@ pub fn run(
             let history = repo.history_filtered_with_mailmap(
                 &revisions,
                 &HistoryOptions {
-                    walk: args.walk.options()?,
+                    walk: args.walk.options(&args.selection, &args.parents)?,
                     filters: args.filters.options()?,
                     paths: &paths,
                     diff,

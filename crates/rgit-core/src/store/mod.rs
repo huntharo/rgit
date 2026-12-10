@@ -161,8 +161,9 @@ pub(crate) fn read_optional(
     Ok(Some(bytes))
 }
 
-/// Read a per-directory metadata file such as `.gitignore`. A parent that is missing, is not a
-/// directory, or is a symbolic link holds no rules, as for C Git.
+/// Read a per-directory metadata file such as `.gitignore`. A missing parent,
+/// or one replaced by a file, holds no rules, as for C Git. A symbolic-link
+/// parent is still refused.
 pub(crate) fn read_directory_file(
     worktree: &Anchor,
     name: &[u8],
@@ -174,7 +175,10 @@ pub(crate) fn read_directory_file(
         .map_or(&[][..], |end| &name[..end]);
     if !parent.is_empty() {
         match worktree.lstat(parent) {
-            Ok(Some(meta)) if meta.kind == crate::fsx::Kind::Dir => {}
+            // Directories are read; a linked parent stays refused by the
+            // anchored open below.
+            Ok(Some(meta))
+                if matches!(meta.kind, crate::fsx::Kind::Dir | crate::fsx::Kind::Symlink) => {}
             Ok(_) => return Ok(None),
             Err(crate::Error::Io(error))
                 if matches!(

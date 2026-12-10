@@ -1633,7 +1633,8 @@ boundaries are `update-index.before-publish`,
 Exclusion precedence follows gitignore(5): `--exclude` patterns, then
 per-directory `.gitignore` files, then `--exclude-from` files and
 `info/exclude`. A per-directory `.gitignore` or `.gitattributes` behind a
-missing, non-directory or symbolic-link parent holds no rules. `--eol`
+missing parent, or a parent replaced by a file, holds no rules; a linked
+parent is still refused. `--eol`
 classifies index blobs and worktree files as `lf`, `crlf`, `mixed`, `none`
 or `-text` and reports the `text` and `eol` attributes.
 
