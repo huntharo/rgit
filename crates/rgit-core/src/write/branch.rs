@@ -651,7 +651,7 @@ pub(super) fn lock_worktrees(common: &Anchor) -> Result<LockFile<'_>, Error> {
     LockFile::acquire_at(common, b"worktrees.rgit")
 }
 
-pub(super) fn native_bytes(value: &std::ffi::OsStr) -> Result<Vec<u8>, Error> {
+pub(crate) fn native_bytes(value: &std::ffi::OsStr) -> Result<Vec<u8>, Error> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -845,6 +845,10 @@ impl Packed {
 
     pub(super) fn value(&self, name: &[u8]) -> Option<Oid> {
         self.refs.get(name).copied()
+    }
+
+    pub(super) fn into_ids(self) -> BTreeMap<Vec<u8>, Oid> {
+        self.refs
     }
 
     fn without(&self, name: &[u8]) -> Option<Vec<u8>> {

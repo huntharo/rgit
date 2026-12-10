@@ -663,6 +663,11 @@ fn credential_command(
         let words = alias_words(helper)?;
         let mut args = words.iter();
         let first = args.next().ok_or("missing credential helper")?;
+        if let Some(response) =
+            crate::credential_cli::built_in(directory, first, args.as_slice(), operation, input)?
+        {
+            return Ok(Some(response));
+        }
         let program = if Path::new(first).is_absolute() {
             PathBuf::from(first)
         } else {
@@ -1257,6 +1262,146 @@ impl rgit_core::fsmonitor::HookRunner for FsmonitorHook {
         }
         result
     }
+}
+
+pub struct ReceiveLauncher(Hooks);
+
+impl ReceiveLauncher {
+    pub fn new(repo: &Repository, overrides: &[OsString]) -> Result<Self> {
+        use rgit_core::write::Hook;
+        let directory = repo.work_dir().unwrap_or_else(|| repo.git_dir());
+        let launcher = Hooks::new(
+            repo,
+            directory,
+            overrides,
+            &[
+                Hook::PreReceive,
+                Hook::Update,
+                Hook::PostReceive,
+                Hook::ProcReceive,
+                Hook::PostUpdate,
+                Hook::PushToCheckout,
+                Hook::ReferenceTransaction,
+            ],
+        )?;
+        for hook in [
+            Hook::ProcReceive,
+            Hook::PostUpdate,
+            Hook::PushToCheckout,
+            Hook::ReferenceTransaction,
+        ] {
+            if launcher.paths.contains_key(hook.name()) {
+                return Err("unsupported receive-side hook".into());
+            }
+        }
+        Ok(Self(launcher))
+    }
+}
+
+fn receive_hook(hook: rgit_core::transport::server::ReceiveHook) -> rgit_core::write::Hook {
+    use rgit_core::{transport::server::ReceiveHook, write::Hook};
+    match hook {
+        ReceiveHook::PreReceive => Hook::PreReceive,
+        ReceiveHook::Update => Hook::Update,
+        ReceiveHook::PostReceive => Hook::PostReceive,
+    }
+}
+
+impl rgit_core::transport::server::ReceiveHooks for ReceiveLauncher {
+    fn enabled(&self, hook: rgit_core::transport::server::ReceiveHook) -> bool {
+        self.0.paths.contains_key(receive_hook(hook).name())
+    }
+
+    fn run(
+        &self,
+        hook: rgit_core::transport::server::ReceiveHook,
+        call: rgit_core::transport::server::ReceiveHookCall<'_>,
+    ) -> io::Result<bool> {
+        let run = || -> Result<bool> {
+            use std::{io::Write, process::Stdio};
+            let hooks = &self.0;
+            let Some(path) = hooks.paths.get(receive_hook(hook).name()) else {
+                return Ok(true);
+            };
+            let mut child = command(path, &hooks.gitdir)?;
+            child
+                .env("GIT_DIR", &hooks.gitdir)
+                .stdout(Stdio::inherit())
+                .stdin(Stdio::piped());
+            // Hook stdout and stderr belong on the diagnostic stream, never
+            // on the packet stream.
+            child.stdout(std::io::stderr());
+            for (name, _) in env::vars_os() {
+                if name.as_encoded_bytes().starts_with(b"GIT_PUSH_OPTION_") {
+                    child.env_remove(name);
+                }
+            }
+            if let Some(options) = call.push_options {
+                child.env("GIT_PUSH_OPTION_COUNT", options.len().to_string());
+                for (index, option) in options.iter().enumerate() {
+                    child.env(format!("GIT_PUSH_OPTION_{index}"), native_path(option)?);
+                }
+            }
+            if let Some(quarantine) = call.quarantine {
+                child
+                    .env("GIT_QUARANTINE_PATH", quarantine)
+                    .env("GIT_OBJECT_DIRECTORY", quarantine)
+                    .env(
+                        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                        hooks.gitdir.join("objects"),
+                    );
+            }
+            for arg in call.args {
+                child.arg(native_path(arg)?);
+            }
+            let mut process = child.spawn()?;
+            let wrote = process
+                .stdin
+                .take()
+                .map(|mut pipe| pipe.write_all(call.input));
+            let status = process.wait()?;
+            if let Some(Err(error)) = wrote
+                && error.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Err(error.into());
+            }
+            Ok(status.success())
+        };
+        run().map_err(|error| io::Error::other(error.to_string()))
+    }
+}
+
+#[cfg(unix)]
+pub fn start_credential_cache(directory: &Path, socket: &Path) -> io::Result<()> {
+    use std::{io::Read, os::unix::process::CommandExt, process::Stdio};
+
+    let mut daemon = command(&env::current_exe()?, directory)?;
+    daemon
+        .args(["credential-cache", "--socket"])
+        .arg(socket)
+        .arg("daemon")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut daemon = daemon.spawn()?;
+    let mut ready = [0; 3];
+    let result = daemon
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("credential-cache readiness pipe unavailable"))
+        .and_then(|mut pipe| pipe.read_exact(&mut ready));
+    if result.is_err() || ready != *b"ok\n" {
+        let _ = daemon.kill();
+        daemon.wait()?;
+        return Err(io::Error::other("credential-cache daemon failed to start"));
+    }
+    let _ = std::thread::Builder::new()
+        .name("rgit-credential-cache".into())
+        .spawn(move || {
+            let _ = daemon.wait();
+        });
+    Ok(())
 }
 
 #[cfg(test)]

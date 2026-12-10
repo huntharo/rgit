@@ -164,7 +164,7 @@ pub(super) fn list(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRef
     })
 }
 
-fn select_boundaries(
+pub(super) fn select_boundaries(
     repo: &Repository,
     wants: &BTreeSet<Oid>,
     previous: &Boundaries,

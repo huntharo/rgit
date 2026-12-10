@@ -92,16 +92,41 @@ pub(crate) fn index_pack_from(
     input: impl Read,
     len: u64,
     hash: HashKind,
-    mut check: impl FnMut() -> std::io::Result<()>,
+    check: impl FnMut() -> io::Result<()>,
+    external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
+) -> Result<IndexedPack, Error> {
+    index_transfer(input, Some(len), len, true, hash, check, external)
+}
+
+/// Decode exactly one self-delimiting pack from a live session. A stateful
+/// sender can wait for the status report without closing its input pipe.
+pub(crate) fn index_live_pack(
+    input: impl Read,
+    limit: u64,
+    require_eof: bool,
+    hash: HashKind,
+    check: impl FnMut() -> io::Result<()>,
+    external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
+) -> Result<IndexedPack, Error> {
+    index_transfer(input, None, limit, require_eof, hash, check, external)
+}
+
+fn index_transfer(
+    input: impl Read,
+    expected: Option<u64>,
+    limit: u64,
+    require_eof: bool,
+    hash: HashKind,
+    mut check: impl FnMut() -> io::Result<()>,
     mut external: impl FnMut(Oid) -> Result<Option<Object>, Error>,
 ) -> Result<IndexedPack, Error> {
     let width = hash.byte_len();
-    let end = len
+    let end = limit
         .checked_sub(width as u64)
         .filter(|&len| len >= PACK_HEADER)
         .ok_or(Error::Malformed("pack trailer"))?;
     let mut file = PackInput {
-        reader: BufReader::new(input.take(end)),
+        reader: BufReader::new(input),
         hash: Checksum::new(hash),
         crc: crc32fast::Hasher::new(),
         position: 0,
@@ -140,17 +165,16 @@ pub(crate) fn index_pack_from(
         });
         offsets.insert(offset, row);
     }
-    if file.position != end {
+    if expected.is_some() && file.position != end {
         return Err(Error::Malformed("unconsumed pack bytes"));
     }
     let pack_hash = file.hash.finish()?;
-    let mut input = file.reader.into_inner().into_inner();
     let mut trailer = [0; 32];
-    input.read_exact(&mut trailer[..width])?;
+    file.reader.read_exact(&mut trailer[..width])?;
     if pack_hash.as_bytes() != &trailer[..width] {
         return Err(Error::Checksum("received pack"));
     }
-    if input.read(&mut [0])? != 0 {
+    if require_eof && file.reader.read(&mut [0])? != 0 {
         return Err(Error::Malformed("pack grew during read"));
     }
     let mut rows = vec![None; count];

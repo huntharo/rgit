@@ -176,6 +176,17 @@ impl<'a> Quarantine<'a> {
         Ok(())
     }
 
+    pub(super) fn prepare_hook_objects(&self, hash: Oid) -> Result<std::path::PathBuf, Error> {
+        let anchor = self.directory.anchor()?;
+        anchor.mkdir(b"objects")?;
+        anchor.sub(b"objects")?.mkdir(b"pack")?;
+        for (source, extension) in [(b"pack".as_slice(), "pack"), (b"index", "idx")] {
+            let target = format!("objects/pack/pack-{}.{extension}", ObjectId::from(hash));
+            anchor.hard_link(source, target.as_bytes())?;
+        }
+        Ok(self.directory.path()?.join("objects"))
+    }
+
     pub(crate) fn install(&self, hash: Oid) -> Result<(), Error> {
         self.install_with(hash, false, || Ok(()))
     }
@@ -333,7 +344,7 @@ pub(super) struct Validation<'a, 'r> {
     pub wants: &'a BTreeSet<Oid>,
 }
 
-fn validate_objects<'r>(
+pub(super) fn validate_objects<'r>(
     hash: HashKind,
     validation: &Validation<'_, 'r>,
     objects: &BTreeMap<Oid, Object>,

@@ -25,68 +25,97 @@ impl SshRunner for ExternalSsh {
         settings: &SshSettings,
         cancellation: &Cancellation,
     ) -> io::Result<Box<dyn SshSession>> {
-        let (program, options) = executable(settings)?;
-        let program = find_program(&program)?;
-        let variant = match env::var_os("GIT_SSH_VARIANT") {
-            Some(value) => SshVariant::parse(bytes(&value)?),
-            None => settings.variant(),
-        }
-        .ok_or_else(|| invalid("unknown SSH variant"))?;
-        let variant = if variant == SshVariant::Auto {
-            let mut name = program.file_name().unwrap_or_default().as_encoded_bytes();
-            if name
-                .last_chunk::<4>()
-                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
-            {
-                name = &name[..name.len() - 4];
-            }
-            SshVariant::detect(name)
-        } else {
-            variant
-        };
-        let upload = service == SshService::Upload;
-        let mut command = Command::new(ssh_program(&program)?);
-        command
-            .args(options)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .env_remove("GIT_PROTOCOL");
-        if upload {
-            command.env("GIT_PROTOCOL", "version=2");
-        }
-        match variant {
-            SshVariant::Ssh | SshVariant::Riser => {
-                if upload {
-                    command.args(["-o", "SendEnv=GIT_PROTOCOL"]);
-                }
-                if let Some(port) = target.port() {
-                    command.args(["-p", &port.to_string()]);
-                }
-                command.args(["-T", "--"]);
-            }
-            SshVariant::Plink | SshVariant::Putty | SshVariant::TortoisePlink => {
-                if variant == SshVariant::TortoisePlink {
-                    command.arg("-batch");
-                }
-                if let Some(port) = target.port() {
-                    command.args(["-P", &port.to_string()]);
-                }
-            }
-            SshVariant::Simple | SshVariant::Auto => {
-                if target.port().is_some() {
-                    return Err(invalid(
-                        "simple SSH variant does not support specifying a port",
-                    ));
-                }
-            }
-        }
-        command
-            .arg(target.destination())
-            .arg(native(target.command(service).map_err(io::Error::other)?)?);
-        let session = ProcessSession::start(command, cancellation.clone())?;
-        Ok(Box::new(session))
+        open_session(target, service, None, settings, cancellation)
     }
+
+    fn open_archive(
+        &self,
+        target: &SshTarget,
+        executable: Option<&[u8]>,
+        settings: &SshSettings,
+        cancellation: &Cancellation,
+    ) -> io::Result<Box<dyn SshSession>> {
+        open_session(
+            target,
+            SshService::Archive,
+            executable,
+            settings,
+            cancellation,
+        )
+    }
+}
+
+fn open_session(
+    target: &SshTarget,
+    service: SshService,
+    remote_executable: Option<&[u8]>,
+    settings: &SshSettings,
+    cancellation: &Cancellation,
+) -> io::Result<Box<dyn SshSession>> {
+    let remote_command = target
+        .command_with_executable(service, remote_executable)
+        .map_err(io::Error::other)?;
+    let (program, options) = executable(settings)?;
+    let program = find_program(&program)?;
+    let variant = match env::var_os("GIT_SSH_VARIANT") {
+        Some(value) => SshVariant::parse(bytes(&value)?),
+        None => settings.variant(),
+    }
+    .ok_or_else(|| invalid("unknown SSH variant"))?;
+    let variant = if variant == SshVariant::Auto {
+        let mut name = program.file_name().unwrap_or_default().as_encoded_bytes();
+        if name
+            .last_chunk::<4>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".exe"))
+        {
+            name = &name[..name.len() - 4];
+        }
+        SshVariant::detect(name)
+    } else {
+        variant
+    };
+    let upload = service == SshService::Upload;
+    let mut command = Command::new(ssh_program(&program)?);
+    command
+        .args(options)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .env_remove("GIT_PROTOCOL");
+    if upload {
+        command.env("GIT_PROTOCOL", "version=2");
+    }
+    match variant {
+        SshVariant::Ssh | SshVariant::Riser => {
+            if upload {
+                command.args(["-o", "SendEnv=GIT_PROTOCOL"]);
+            }
+            if let Some(port) = target.port() {
+                command.args(["-p", &port.to_string()]);
+            }
+            command.args(["-T", "--"]);
+        }
+        SshVariant::Plink | SshVariant::Putty | SshVariant::TortoisePlink => {
+            if variant == SshVariant::TortoisePlink {
+                command.arg("-batch");
+            }
+            if let Some(port) = target.port() {
+                command.args(["-P", &port.to_string()]);
+            }
+        }
+        SshVariant::Simple | SshVariant::Auto => {
+            if target.port().is_some() {
+                return Err(invalid(
+                    "simple SSH variant does not support specifying a port",
+                ));
+            }
+        }
+    }
+    command
+        .arg(target.destination())
+        .arg(native(remote_command)?);
+    let session = ProcessSession::start(command, cancellation.clone())?;
+    Ok(Box::new(session))
 }
 
 fn executable(settings: &SshSettings) -> io::Result<(OsString, Vec<OsString>)> {

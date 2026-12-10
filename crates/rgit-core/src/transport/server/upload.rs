@@ -1,0 +1,683 @@
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+    num::NonZeroU32,
+};
+
+use rgit_kernel::{
+    oid::{HashKind, ObjectKind, Oid},
+    transport::server_option_byte,
+};
+
+use super::{Error, finish, line, packet_line_limit, sideband, wire};
+use crate::{
+    ObjectId, Repository,
+    store::{self, odb::ReadSession},
+    transport::{
+        Cancellation, RemoteRefs, local,
+        promisor::Filter,
+        push,
+        shallow::{Boundaries, Depth, ShallowCut},
+    },
+};
+
+/// Versions of the fetch protocol negotiated through the transport.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub enum Protocol {
+    #[default]
+    V0,
+    V1,
+    V2,
+}
+
+impl Protocol {
+    pub fn negotiate(extra: &[u8]) -> Self {
+        let mut version = Self::V0;
+        for parameter in extra.split(|&byte| byte == b':') {
+            match parameter {
+                b"version=2" => return Self::V2,
+                b"version=1" => version = Self::V1,
+                _ => {}
+            }
+        }
+        version
+    }
+}
+
+/// Whether the caller already performed service discovery on a separate request.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub enum ServiceMode {
+    #[default]
+    Stateful,
+    Stateless,
+    Advertise,
+}
+
+/// Serve an upload-pack exchange. The caller owns authentication and the stream.
+pub fn upload_pack(
+    repo: &Repository,
+    version: Protocol,
+    mode: ServiceMode,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<(), Error> {
+    let cancel = Cancellation::default();
+    // Hidden refs and namespaces affect both visibility and object authorization.
+    if super::super::configuration(repo).any(|entry| {
+        matches!(entry.section.as_ref(), b"uploadpack" | b"transfer")
+            && matches!(entry.name.as_slice(), b"hiderefs" | b"packobjectshook")
+    }) {
+        return Err(Error::Protocol(
+            "unsupported upload-pack ref visibility or pack hook",
+        ));
+    }
+    let filter = repo.config_bool("uploadpack.allowfilter")?.unwrap_or(false);
+    if version == Protocol::V2 {
+        if mode != ServiceMode::Stateless {
+            line(output, b"version 2\n")?;
+            line(output, &[b"agent=", wire::AGENT, b"\n"].concat())?;
+            line(output, b"ls-refs=unborn\n")?;
+            line(
+                output,
+                if filter {
+                    b"fetch=shallow wait-for-done filter\n"
+                } else {
+                    b"fetch=shallow wait-for-done\n"
+                },
+            )?;
+            line(output, b"server-option\n")?;
+            line(
+                output,
+                &[
+                    b"object-format=",
+                    wire::format_name(repo.object_hash()),
+                    b"\n",
+                ]
+                .concat(),
+            )?;
+            finish(output)?;
+        }
+        if mode != ServiceMode::Advertise {
+            serve_v2(repo, mode, filter, input, output, &cancel)?;
+        }
+    } else {
+        let refs = local::list(repo, &cancel)?;
+        if mode != ServiceMode::Stateless {
+            if version == Protocol::V1 {
+                line(output, b"version 1\n")?;
+            }
+            advertise_legacy(&refs, filter, output)?;
+        }
+        if mode != ServiceMode::Advertise {
+            serve_legacy(repo, mode, filter, &refs, input, output, &cancel)?;
+        }
+    }
+    Ok(())
+}
+
+fn advertise_legacy(refs: &RemoteRefs, filter: bool, output: &mut impl Write) -> Result<(), Error> {
+    let hash = refs.object_format;
+    let mut capabilities = b"multi_ack_detailed side-band side-band-64k thin-pack ofs-delta shallow deepen-since deepen-not deepen-relative include-tag no-progress".to_vec();
+    if filter {
+        capabilities.extend_from_slice(b" filter");
+    }
+    if let Some(target) = refs.refs.first().and_then(|r| r.symref_target.as_deref()) {
+        capabilities.extend_from_slice(b" symref=HEAD:");
+        capabilities.extend_from_slice(target);
+    }
+    capabilities.extend_from_slice(
+        &[
+            b" object-format=",
+            wire::format_name(hash),
+            b" agent=",
+            wire::AGENT,
+        ]
+        .concat(),
+    );
+    let mut first = true;
+    for reference in &refs.refs {
+        if let Some(id) = reference.id {
+            let mut record = [id.to_string().as_bytes(), b" ", &reference.name].concat();
+            if first {
+                record.push(0);
+                record.extend_from_slice(&capabilities);
+                first = false;
+            }
+            record.push(b'\n');
+            line(output, &record)?;
+            if let Some(peeled) = reference.peeled {
+                line(
+                    output,
+                    &[
+                        peeled.to_string().as_bytes(),
+                        b" ",
+                        &reference.name,
+                        b"^{}\n",
+                    ]
+                    .concat(),
+                )?;
+            }
+        }
+    }
+    if first && hash != HashKind::Sha1 {
+        line(
+            output,
+            &[
+                ObjectId::null(hash).to_string().as_bytes(),
+                b" capabilities^{}\0",
+                &capabilities,
+                b"\n",
+            ]
+            .concat(),
+        )?;
+    }
+    finish(output)
+}
+
+fn serve_v2(
+    repo: &Repository,
+    mode: ServiceMode,
+    filter: bool,
+    input: &mut impl Read,
+    output: &mut impl Write,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    let mut reader = wire::Reader::new(cancel);
+    let hash = repo.object_hash();
+    let mut cached_refs = None;
+    loop {
+        let command = match reader.packet_or_eof(input)? {
+            None | Some(wire::Packet::Flush) => return Ok(()),
+            Some(wire::Packet::Data(b"command=fetch\n" | b"command=fetch")) => b"fetch".as_slice(),
+            Some(wire::Packet::Data(b"command=ls-refs\n" | b"command=ls-refs")) => b"ls-refs",
+            _ => return Err(Error::Protocol("invalid or unsupported Git v2 command")),
+        };
+        let mut count = 0;
+        let args = loop {
+            match reader.packet(input)? {
+                wire::Packet::Delimiter => break reader.lines(input)?,
+                wire::Packet::Flush => break Vec::new(),
+                wire::Packet::Data(data) if count < 258 => {
+                    validate_capability(data.strip_suffix(b"\n").unwrap_or(data), hash, true)?;
+                    count += 1;
+                }
+                _ => return Err(Error::Protocol("invalid Git v2 capability packet")),
+            }
+        };
+        let refs = match &cached_refs {
+            Some(refs) => refs,
+            None => cached_refs.insert(list_refs(repo, cancel)?),
+        };
+        if command == b"ls-refs" {
+            ls_refs(refs, &args, output)?;
+        } else {
+            let mut request = Request::default();
+            for arg in &args {
+                request.argument(arg, hash, filter)?;
+            }
+            authorize(repo, refs, &request, true, cancel)?;
+            if request.done {
+                let pack = prepare(repo, refs, &request, cancel)?;
+                if pack.boundaries != request.shallow {
+                    line(output, b"shallow-info\n")?;
+                    write_shallows(output, &request.shallow, &pack.boundaries)?;
+                    output.write_all(b"0001")?;
+                }
+                line(output, b"packfile\n")?;
+                sideband(output, 1, &pack.bytes, packet_line_limit())?;
+            } else {
+                line(output, b"acknowledgments\n")?;
+                let known = common(repo, &request.haves, cancel)?;
+                if known.is_empty() {
+                    line(output, b"NAK\n")?;
+                } else {
+                    for id in known {
+                        line(output, format!("ACK {}\n", ObjectId::from(id)).as_bytes())?;
+                    }
+                }
+            }
+            finish(output)?;
+        }
+        if mode == ServiceMode::Stateless {
+            return Ok(());
+        }
+    }
+}
+
+fn list_refs(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRefs, Error> {
+    let mut refs = local::list(repo, cancel)?;
+    let symbolic = repo.inner.query_branch_refs(|_| true)?;
+    for (reference, target) in symbolic {
+        if let Some(target) = target
+            && let Ok(index) =
+                refs.refs[1..].binary_search_by(|entry| entry.name.cmp(&reference.name))
+        {
+            refs.refs[index + 1].symref_target = Some(target);
+        }
+    }
+    Ok(refs)
+}
+
+fn ls_refs(refs: &RemoteRefs, args: &[Vec<u8>], output: &mut impl Write) -> Result<(), Error> {
+    let mut symrefs = false;
+    let mut peel = false;
+    let mut unborn = false;
+    let mut prefixes = Vec::new();
+    for arg in args {
+        match arg.as_slice() {
+            b"symrefs" => symrefs = true,
+            b"peel" => peel = true,
+            b"unborn" => unborn = true,
+            arg => {
+                let prefix = arg
+                    .strip_prefix(b"ref-prefix ")
+                    .ok_or(Error::Protocol("unknown ls-refs argument"))?;
+                if prefixes.len() >= 1024 || prefix.iter().any(u8::is_ascii_control) {
+                    return Err(Error::Protocol("invalid ls-refs prefixes"));
+                }
+                prefixes.push(prefix);
+            }
+        }
+    }
+    for r in &refs.refs {
+        if !prefixes.is_empty() && !prefixes.iter().any(|prefix| r.name.starts_with(prefix)) {
+            continue;
+        }
+        let mut data = if let Some(id) = r.id {
+            [id.to_string().as_bytes(), b" ", &r.name].concat()
+        } else if unborn && r.symref_target.is_some() {
+            [b"unborn ", &r.name[..]].concat()
+        } else {
+            continue;
+        };
+        if (symrefs || r.id.is_none())
+            && let Some(target) = &r.symref_target
+        {
+            data.extend_from_slice(b" symref-target:");
+            data.extend_from_slice(target);
+        }
+        if peel && let Some(peeled) = r.peeled {
+            data.extend_from_slice(b" peeled:");
+            data.extend_from_slice(peeled.to_string().as_bytes());
+        }
+        data.push(b'\n');
+        line(output, &data)?;
+    }
+    finish(output)
+}
+
+fn validate_capability(cap: &[u8], hash: HashKind, v2: bool) -> Result<(), Error> {
+    if cap.strip_prefix(b"object-format=") == Some(wire::format_name(hash))
+        || cap.strip_prefix(b"agent=").is_some_and(|v| {
+            !v.is_empty() && v.len() <= 4096 && v.iter().all(|b| b.is_ascii_graphic())
+        })
+        || (v2
+            && cap
+                .strip_prefix(b"server-option=")
+                .is_some_and(|v| v.len() <= 4096 && v.iter().copied().all(server_option_byte)))
+    {
+        return Ok(());
+    }
+    Err(Error::Protocol("unsupported or malformed Git capability"))
+}
+
+#[derive(Default)]
+struct Request {
+    wants: BTreeSet<Oid>,
+    haves: BTreeSet<Oid>,
+    shallow: Boundaries,
+    limit: Option<NonZeroU32>,
+    relative: bool,
+    since: Option<i64>,
+    exclude: Vec<Vec<u8>>,
+    filter: Option<Filter>,
+    done: bool,
+    include_tags: bool,
+    ofs_delta: bool,
+}
+
+impl Request {
+    fn argument(&mut self, data: &[u8], hash: HashKind, filter: bool) -> Result<(), Error> {
+        let (key, value) = data
+            .iter()
+            .position(|&b| b == b' ')
+            .map_or((data, None), |i| (&data[..i], Some(&data[i + 1..])));
+        match (key, value) {
+            (b"want", Some(id)) => insert(&mut self.wants, hash, id)?,
+            (b"have", Some(id)) => insert(&mut self.haves, hash, id)?,
+            (b"shallow", Some(id)) => insert(&mut self.shallow, hash, id)?,
+            (b"deepen", Some(value)) if self.limit.is_none() => self.limit = Some(number(value)?),
+            (b"deepen-relative", None) => self.relative = true,
+            (b"deepen-since", Some(value)) if self.since.is_none() => {
+                self.since = Some(number(value)?)
+            }
+            (b"deepen-not", Some(value)) if self.exclude.len() < 256 => {
+                self.exclude.push(value.to_vec());
+            }
+            (b"filter", Some(value)) if filter && self.filter.is_none() => {
+                self.filter = Some(Filter::parse(value)?);
+            }
+            (b"done", None) => self.done = true,
+            (b"include-tag", None) => self.include_tags = true,
+            (b"ofs-delta", None) => self.ofs_delta = true,
+            (b"thin-pack" | b"wait-for-done" | b"no-progress", None) => {}
+            _ => return Err(Error::Protocol("unsupported or malformed fetch argument")),
+        }
+        Ok(())
+    }
+
+    fn depth<'a>(&self, exclude: &'a [&'a [u8]]) -> Result<Depth<'a>, Error> {
+        if let Some(limit) = self.limit {
+            if self.since.is_some() || !exclude.is_empty() {
+                return Err(Error::Protocol("incompatible deepen requests"));
+            }
+            Ok(match (self.relative, limit.get()) {
+                (_, 2_147_483_647) => Depth::Complete,
+                (true, _) => Depth::Relative(limit),
+                (false, _) => Depth::Limit(limit),
+            })
+        } else if self.relative {
+            Err(Error::Protocol("deepen-relative requires a depth"))
+        } else {
+            Ok(ShallowCut {
+                since: self.since,
+                exclude,
+            }
+            .depth())
+        }
+    }
+}
+
+fn number<T: std::str::FromStr>(bytes: &[u8]) -> Result<T, Error> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::Protocol("invalid shallow depth or timestamp"))
+}
+
+fn insert(ids: &mut BTreeSet<Oid>, hash: HashKind, hex: &[u8]) -> Result<(), Error> {
+    if ids.len() >= wire::MAX_REFS {
+        return Err(Error::Protocol("fetch negotiation exceeds object limit"));
+    }
+    ids.insert(wire::id(hash, hex)?);
+    Ok(())
+}
+
+fn authorize(
+    repo: &Repository,
+    refs: &RemoteRefs,
+    request: &Request,
+    v2: bool,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    if request.wants.is_empty() {
+        return Err(Error::Protocol("fetch requires at least one want"));
+    }
+    let advertised: BTreeSet<_> = refs
+        .refs
+        .iter()
+        .flat_map(|reference| [reference.id, reference.peeled])
+        .flatten()
+        .map(ObjectId::oid)
+        .collect();
+    let allow_any = repo
+        .config_bool("uploadpack.allowanysha1inwant")?
+        .unwrap_or(false);
+    let mut unadvertised: BTreeSet<_> = request.wants.difference(&advertised).copied().collect();
+    if !allow_any && !unadvertised.is_empty() {
+        if !v2
+            && !repo
+                .config_bool("uploadpack.allowreachablesha1inwant")?
+                .unwrap_or(false)
+        {
+            return Err(Error::Protocol("fetch wanted an unadvertised object"));
+        }
+        let db = repo.inner.local_object_database()?;
+        let mut reader = ReadSession::new(&db);
+        let shallow = crate::transport::shallow::read(repo, repo.inner.shared())?;
+        let mut pending: Vec<_> = advertised.into_iter().collect();
+        let mut seen = BTreeSet::new();
+        let mut budget = 4_000_000usize;
+        while let Some(id) = pending.pop() {
+            cancel.check()?;
+            if !seen.insert(id) {
+                continue;
+            }
+            if unadvertised.remove(&id) && unadvertised.is_empty() {
+                break;
+            }
+            let object = reader.read(id)?;
+            let links = local::scoped_links(repo.object_hash(), id, &object, &shallow)?;
+            budget = budget
+                .checked_sub(links.len() + 1)
+                .ok_or(Error::Protocol("fetch want reachability exceeds limit"))?;
+            pending.extend(links.into_iter().map(|(target, _)| target));
+        }
+        if !unadvertised.is_empty() {
+            return Err(Error::Protocol("fetch wanted an unreachable object"));
+        }
+    }
+    // Resolve cut points as named refs before passing them to the history walker.
+    for exclude in &request.exclude {
+        if ![
+            exclude.clone(),
+            [b"refs/heads/".as_slice(), exclude].concat(),
+            [b"refs/tags/".as_slice(), exclude].concat(),
+        ]
+        .iter()
+        .any(|candidate| {
+            refs.refs
+                .iter()
+                .any(|r| r.name == *candidate && r.id.is_some())
+        }) {
+            return Err(Error::Protocol("deepen-not must name an advertised ref"));
+        }
+    }
+    Ok(())
+}
+
+fn common(
+    repo: &Repository,
+    haves: &BTreeSet<Oid>,
+    cancel: &Cancellation,
+) -> Result<BTreeSet<Oid>, Error> {
+    let db = repo.inner.local_object_database()?;
+    let mut reader = ReadSession::new(&db);
+    let mut common = BTreeSet::new();
+    for &id in haves {
+        cancel.check()?;
+        match reader.read(id) {
+            Ok(object) if object.kind == ObjectKind::Commit => {
+                common.insert(id);
+            }
+            Ok(_) | Err(store::Error::MissingObject(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(common)
+}
+
+struct Pack {
+    bytes: Vec<u8>,
+    boundaries: Boundaries,
+}
+
+fn boundaries(
+    repo: &Repository,
+    request: &Request,
+    cancel: &Cancellation,
+) -> Result<Boundaries, Error> {
+    let exclude: Vec<_> = request.exclude.iter().map(Vec::as_slice).collect();
+    local::select_boundaries(
+        repo,
+        &request.wants,
+        &request.shallow,
+        request.depth(&exclude)?,
+        cancel,
+    )
+}
+
+fn prepare(
+    repo: &Repository,
+    refs: &RemoteRefs,
+    request: &Request,
+    cancel: &Cancellation,
+) -> Result<Pack, Error> {
+    let boundaries = boundaries(repo, request, cancel)?;
+    let tags = if request.include_tags {
+        refs.refs.iter().filter(|r| r.peeled.is_some()).collect()
+    } else {
+        Vec::new()
+    };
+    // A shallow have does not imply the client already holds its parents.
+    let mut known = common(repo, &request.haves, cancel)?;
+    if request.shallow != boundaries {
+        known.clear();
+    }
+    let bytes = push::encode_pack(
+        repo,
+        request.wants.iter().copied(),
+        &boundaries,
+        &tags,
+        push::PackSelection {
+            ofs_delta: request.ofs_delta,
+            filter: request.filter,
+            haves: &known,
+            promisor_options: None,
+        },
+        cancel,
+    )?;
+    Ok(Pack { bytes, boundaries })
+}
+
+fn write_shallows(out: &mut impl Write, old: &Boundaries, new: &Boundaries) -> Result<(), Error> {
+    for id in new.difference(old) {
+        line(out, format!("shallow {}\n", ObjectId::from(*id)).as_bytes())?;
+    }
+    for id in old.difference(new) {
+        line(
+            out,
+            format!("unshallow {}\n", ObjectId::from(*id)).as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+fn serve_legacy(
+    repo: &Repository,
+    mode: ServiceMode,
+    filter: bool,
+    refs: &RemoteRefs,
+    input: &mut impl Read,
+    output: &mut impl Write,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    let mut reader = wire::Reader::new(cancel);
+    let hash = refs.object_format;
+    let mut request = Request::default();
+    let mut band = None;
+    let mut multi = false;
+    let mut budget = 16 * 1024 * 1024usize;
+    let mut initial = true;
+    loop {
+        let data = match reader.packet_or_eof(input)? {
+            None if initial => return Ok(()),
+            Some(wire::Packet::Flush) => break,
+            Some(wire::Packet::Data(data)) => data.strip_suffix(b"\n").unwrap_or(data),
+            _ => return Err(Error::Protocol("incomplete legacy want list")),
+        };
+        budget = budget
+            .checked_sub(data.len() + 4)
+            .ok_or(Error::Protocol("legacy wants exceed limit"))?;
+        if initial {
+            let Some(want) = data.strip_prefix(b"want ") else {
+                return Err(Error::Protocol("legacy fetch must start with want"));
+            };
+            let cut = want.iter().position(|&b| b == b' ').unwrap_or(want.len());
+            insert(&mut request.wants, hash, &want[..cut])?;
+            for cap in want[cut..]
+                .split(|&b| b == b' ')
+                .filter(|cap| !cap.is_empty())
+            {
+                match cap {
+                    b"side-band-64k" => band = Some(packet_line_limit()),
+                    b"side-band" => band = Some(1000),
+                    b"multi_ack_detailed" => multi = true,
+                    b"deepen-since" | b"deepen-not" | b"shallow" => {}
+                    b"filter" if filter => {}
+                    b"deepen-relative" | b"no-progress" | b"include-tag" | b"ofs-delta"
+                    | b"thin-pack" => {
+                        request.argument(cap, hash, filter)?;
+                    }
+                    cap => validate_capability(cap, hash, false)?,
+                }
+            }
+            initial = false;
+        } else {
+            request.argument(data, hash, filter)?;
+        }
+    }
+    if initial {
+        return Ok(());
+    }
+    authorize(repo, refs, &request, false, cancel)?;
+    if request.limit.is_some() || request.since.is_some() || !request.exclude.is_empty() {
+        let next = boundaries(repo, &request, cancel)?;
+        write_shallows(output, &request.shallow, &next)?;
+        finish(output)?;
+    }
+    let mut round = BTreeSet::new();
+    let mut last = None;
+    loop {
+        match reader.packet_or_eof(input)? {
+            None if mode == ServiceMode::Stateless => return Ok(()),
+            Some(wire::Packet::Data(b"done" | b"done\n")) => break,
+            Some(wire::Packet::Data(data)) => {
+                let have = data
+                    .strip_suffix(b"\n")
+                    .unwrap_or(data)
+                    .strip_prefix(b"have ")
+                    .ok_or(Error::Protocol("expected legacy have or done"))?;
+                insert(&mut round, hash, have)?;
+                insert(&mut request.haves, hash, have)?;
+            }
+            Some(wire::Packet::Flush) => {
+                for id in common(repo, &round, cancel)? {
+                    last = Some(id);
+                    if multi {
+                        line(
+                            output,
+                            format!("ACK {} common\n", ObjectId::from(id)).as_bytes(),
+                        )?;
+                    }
+                }
+                round.clear();
+                if last.is_none() || multi {
+                    line(output, b"NAK\n")?;
+                } else if let Some(id) = last {
+                    line(output, format!("ACK {}\n", ObjectId::from(id)).as_bytes())?;
+                }
+                output.flush()?;
+                if mode == ServiceMode::Stateless {
+                    return Ok(());
+                }
+            }
+            _ => return Err(Error::Protocol("incomplete legacy fetch negotiation")),
+        }
+    }
+    let pack = prepare(repo, refs, &request, cancel)?;
+    last = common(repo, &round, cancel)?.last().copied().or(last);
+    if let Some(id) = last {
+        line(output, format!("ACK {}\n", ObjectId::from(id)).as_bytes())?;
+    } else {
+        line(output, b"NAK\n")?;
+    }
+    if let Some(limit) = band {
+        sideband(output, 1, &pack.bytes, limit)?;
+        finish(output)?;
+    } else {
+        output.write_all(&pack.bytes)?;
+        output.flush()?;
+    }
+    Ok(())
+}
