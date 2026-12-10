@@ -24,6 +24,7 @@ pub struct DiffChange {
     pub path: Vec<u8>,
     pub code: u8,
     pub rename: Option<Rename>,
+    pub dissimilarity: Option<u8>,
 }
 
 pub(crate) struct Version {
@@ -42,13 +43,23 @@ pub enum DiffSource<'a> {
     Trees(&'a crate::BStr, &'a crate::BStr),
 }
 
+#[derive(Clone, Copy)]
 pub struct DiffRequest<'a> {
     pub style: HistoryDiff,
     pub renames: Option<u8>,
+    pub similarity: SimilarityOptions,
     pub content: ContentDiff,
     pub filter: &'a DiffFilter,
     pub raw: bool,
     pub check: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SimilarityOptions {
+    pub copies: Option<u8>,
+    pub copies_harder: bool,
+    /// The thresholds for supplying a rename source and displaying a rewrite.
+    pub rewrites: Option<(u8, u8)>,
 }
 
 #[derive(Default)]
@@ -56,6 +67,7 @@ pub struct DiffReport {
     pub entries: Vec<DiffChange>,
     pub raw: Vec<RawDiff>,
     pub issues: Vec<CheckPath>,
+    pub conversion_warnings: Vec<(Vec<u8>, &'static str)>,
     pub diff: CommitDiff,
     pub different: bool,
 }
@@ -108,6 +120,7 @@ impl Repository {
             &DiffRequest {
                 style,
                 renames,
+                similarity: SimilarityOptions::default(),
                 content: ContentDiff::default(),
                 filter: &DiffFilter::default(),
                 raw: false,
@@ -124,6 +137,14 @@ impl Repository {
         request: &DiffRequest<'_>,
     ) -> Result<DiffReport, Error> {
         use DiffSource::{HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees};
+        let mut options = *request;
+        if options.content.algorithm.is_none() {
+            options.content.algorithm = self
+                .config_value("diff.algorithm")
+                .map(crate::diff_options::DiffAlgorithm::parse)
+                .transpose()?;
+        }
+        let request = &options;
         let DiffRequest { style, renames, .. } = *request;
         let payload = style != HistoryDiff::None || request.check;
         let inspect_lines = request.check
@@ -148,6 +169,7 @@ impl Repository {
         let new;
         let mut versions = BTreeMap::new();
         let mut legacy = None;
+        let mut conversion_warnings = Vec::new();
         if let Trees(left, right) = source {
             old = tree(left)?;
             new = tree(right)?;
@@ -176,6 +198,7 @@ impl Repository {
                 let anchor = self.worktree_anchor()?;
                 let mut worktree =
                     WorktreeRead::new(self, &anchor, &common, &index, std::iter::empty())?;
+                worktree.enable_diff_warnings();
                 let mut working = Vec::new();
                 let mut unstaged = Vec::new();
                 for entry in index.iter().filter(|entry| selected(&entry.path)) {
@@ -188,7 +211,13 @@ impl Repository {
                             current.id = version.id;
                             current.intent_to_add = false;
                             working.push(current);
-                            if payload || inspect_lines || renames.is_some() {
+                            if payload
+                                || inspect_lines
+                                || renames.is_some()
+                                || request.similarity.rewrites.is_some()
+                                || request.similarity.copies.is_some()
+                                || request.similarity.copies_harder
+                            {
                                 versions.insert(entry.path.clone(), version);
                             }
                         }
@@ -200,6 +229,7 @@ impl Repository {
                 if matches!(source, IndexToWorktree) {
                     legacy = Some(unstaged);
                 }
+                conversion_warnings = worktree.warnings.unwrap_or_default();
                 new = working;
             } else {
                 new = index;
@@ -222,10 +252,14 @@ impl Repository {
                 path,
                 code,
                 rename: None,
+                dissimilarity: None,
             })
             .collect();
         changes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let mut report = DiffReport::default();
+        let mut report = DiffReport {
+            conversion_warnings,
+            ..DiffReport::default()
+        };
         if changes.is_empty() {
             return Ok(report);
         }
@@ -240,23 +274,17 @@ impl Repository {
             .filter(|entry| entry.stage == 0 && !entry.intent_to_add)
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
-        if let Some(threshold) = renames {
-            let mut pairs =
-                detect_renames(&changes, &before, &after, threshold, |entry| match versions
-                    .get(&entry.path)
-                {
-                    Some(version) => Ok(version.data.clone()),
-                    None => Ok(diff_blob(&mut objects, entry)?.data),
-                })?;
-            let used: BTreeSet<_> = pairs.values().map(|pair| pair.from.clone()).collect();
-            changes.retain(|change| change.code != b'D' || !used.contains(&change.path));
-            for change in &mut changes {
-                if let Some(rename) = pairs.remove(&change.path) {
-                    change.code = b'R';
-                    change.rename = Some(rename);
-                }
-            }
-        }
+        classify_similarity(
+            &mut changes,
+            &before,
+            &after,
+            renames,
+            request.similarity,
+            |entry, old| match (!old).then(|| versions.get(&entry.path)).flatten() {
+                Some(version) => Ok(version.data.clone()),
+                None => Ok(diff_blob(&mut objects, entry)?.data),
+            },
+        )?;
         let all = request
             .filter
             .selects_all(changes.iter().map(|change| change.code));
@@ -267,6 +295,7 @@ impl Repository {
             let from = change.rename.as_ref().map_or(path, |rename| &rename.from);
             let old_entry = before
                 .get(from)
+                .filter(|_| change.code != b'A')
                 .filter(|entry| !entry.intent_to_add || change.code == b'D');
             let new_entry = after.get(path);
             let mut stat = None;
@@ -291,6 +320,8 @@ impl Repository {
                     old: old.as_ref(),
                     new: new.as_ref(),
                     rename: change.rename.as_ref(),
+                    copy: change.code == b'C',
+                    dissimilarity: change.dissimilarity,
                 };
                 // Path and raw rows describe the original pair. Content options
                 // affect patches, statistics, checks and the difference bit.
@@ -313,7 +344,11 @@ impl Repository {
                     old: old_entry.map(|entry| endpoint(entry, false)),
                     new: new_entry.map(|entry| endpoint(entry, worktree)),
                     status: change.code,
-                    similarity: change.rename.as_ref().map(|rename| rename.score),
+                    similarity: change
+                        .rename
+                        .as_ref()
+                        .map(|rename| rename.score)
+                        .or(change.dissimilarity),
                     stat,
                 });
             }
@@ -329,6 +364,8 @@ pub(crate) struct DiffPair<'a> {
     pub(crate) old: Option<&'a Version>,
     pub(crate) new: Option<&'a Version>,
     pub(crate) rename: Option<&'a Rename>,
+    pub(crate) copy: bool,
+    pub(crate) dissimilarity: Option<u8>,
 }
 
 pub(crate) fn report_pair(
@@ -341,7 +378,10 @@ pub(crate) fn report_pair(
     let old = pair.old.map_or(&[][..], |version| version.data.as_slice());
     let new = pair.new.map_or(&[][..], |version| version.data.as_slice());
     let binary = is_binary(old, new);
-    let text = (old != new && !binary).then(|| TextChanges::new(old, new, &request.content));
+    let text = (old != new && !binary).then(|| match pair.dissimilarity {
+        Some(_) => TextChanges::rewrite(old, new),
+        None => TextChanges::new(old, new, &request.content),
+    });
     let visible = status != b'M'
         || pair
             .old
@@ -409,6 +449,108 @@ pub(crate) fn report_pair(
         }
     }
     Ok(stat)
+}
+
+pub(crate) fn classify_similarity(
+    changes: &mut Vec<DiffChange>,
+    before: &BTreeMap<&[u8], &IndexEntry>,
+    after: &BTreeMap<&[u8], &IndexEntry>,
+    renames: Option<u8>,
+    options: SimilarityOptions,
+    mut read: impl FnMut(&IndexEntry, bool) -> Result<Vec<u8>, Error>,
+) -> Result<(), Error> {
+    let copies = options.copies.or(options.copies_harder.then_some(50));
+    let mut broken = BTreeSet::new();
+    if let Some((rename_threshold, rewrite_threshold)) = options.rewrites {
+        for change in changes.iter_mut().filter(|row| row.code == b'M') {
+            let Some((old, new)) = before
+                .get(change.path.as_slice())
+                .zip(after.get(change.path.as_slice()))
+            else {
+                continue;
+            };
+            if old.mode & 0o170000 != 0o100000
+                || new.mode & 0o170000 != 0o100000
+                || old.id == new.id
+            {
+                continue;
+            }
+            if let Some((change_score, deletion_score)) =
+                rename::rewrite_scores(&read(old, true)?, &read(new, false)?)
+            {
+                if deletion_score >= rewrite_threshold && deletion_score > 0 {
+                    change.dissimilarity = Some(deletion_score);
+                }
+                if change_score >= rename_threshold {
+                    broken.insert(change.path.clone());
+                }
+            }
+        }
+    }
+    let Some(threshold) = renames.or(copies) else {
+        return Ok(());
+    };
+    let sources: Vec<_> = changes
+        .iter()
+        .filter(|row| row.code == b'D' || broken.contains(&row.path))
+        .filter_map(|row| before.get(row.path.as_slice()).copied())
+        .collect();
+    let additions: Vec<_> = changes
+        .iter()
+        .filter(|row| row.code == b'A')
+        .filter_map(|row| after.get(row.path.as_slice()).copied())
+        .collect();
+    if additions.is_empty() {
+        return Ok(());
+    }
+    let pairs = rename::detect(&sources, &additions, threshold, |entry| {
+        read(
+            entry,
+            before
+                .get(entry.path.as_slice())
+                .is_some_and(|prior| prior.id == entry.id),
+        )
+    })?;
+    let used: BTreeSet<_> = pairs.values().map(|pair| pair.from.as_slice()).collect();
+    let copied = if let Some(threshold) = copies {
+        let eligible: Vec<_> = if options.copies_harder {
+            before.values().copied().collect()
+        } else {
+            changes
+                .iter()
+                .filter_map(|row| before.get(row.path.as_slice()).copied())
+                .collect()
+        };
+        let unpaired: Vec<_> = additions
+            .into_iter()
+            .filter(|entry| !pairs.contains_key(&entry.path))
+            .collect();
+        rename::copies(&eligible, &unpaired, threshold, |entry| {
+            read(
+                entry,
+                before
+                    .get(entry.path.as_slice())
+                    .is_some_and(|prior| prior.id == entry.id),
+            )
+        })?
+    } else {
+        BTreeMap::new()
+    };
+    changes.retain(|change| change.code != b'D' || !used.contains(change.path.as_slice()));
+    for change in changes {
+        if let Some(pair) = pairs.get(&change.path).or_else(|| copied.get(&change.path)) {
+            change.code = if pairs.contains_key(&change.path) {
+                b'R'
+            } else {
+                b'C'
+            };
+            change.rename = Some(pair.clone());
+        } else if change.code == b'M' && used.contains(change.path.as_slice()) {
+            change.code = b'A';
+            change.dissimilarity = None;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn detect_renames(
@@ -519,7 +661,8 @@ pub(crate) struct WorktreeRead<'a> {
     repo: &'a Repository,
     objects: InspectionObjects,
     snapshot: MetadataSnapshot,
-    autocrlf: bool,
+    conversion: crate::conversion::Config,
+    warnings: Option<Vec<(Vec<u8>, &'static str)>>,
     pub(crate) ignorecase: bool,
     filemode: bool,
     symlinks: bool,
@@ -561,20 +704,22 @@ impl<'a> WorktreeRead<'a> {
                 snapshot.insert(entry.path.clone(), blob.data);
             }
         }
-        let autocrlf = repo
-            .config_value("core.autocrlf")
-            .is_some_and(|value| value.eq_ignore_ascii_case(b"input"))
-            || repo.config_bool("core.autocrlf")?.unwrap_or(false);
         Ok(Self {
             anchor,
             repo,
             objects,
             snapshot,
-            autocrlf,
+            conversion: crate::conversion::Config::read(&repo.inner)?,
+            warnings: None,
             ignorecase,
             filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
             symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
         })
+    }
+
+    fn enable_diff_warnings(&mut self) {
+        self.conversion = self.conversion.for_diff();
+        self.warnings = Some(Vec::new());
     }
 
     pub(crate) fn is_ignored(&self, path: &[u8], is_dir: bool) -> Result<bool, Error> {
@@ -640,6 +785,7 @@ impl<'a> WorktreeRead<'a> {
         crate::write::failpoint("inspect.before-leaf-open")?;
         let changed = || Error::UnsupportedCapability("tracked path changed while opening");
         let mut stat = Stat::default();
+        let mut warning = None;
         let (mode, data) = match meta.kind {
             Kind::Dir => return Ok(None),
             Kind::Symlink => {
@@ -668,7 +814,9 @@ impl<'a> WorktreeRead<'a> {
                         entry.mode == 0o100755
                     };
                     let mode = if executable { 0o100755 } else { 0o100644 };
-                    (mode, self.convert(&mut file, entry)?)
+                    let (data, issue) = self.convert(&mut file, entry)?;
+                    warning = issue;
+                    (mode, data)
                 };
                 if refresh {
                     if self.anchor.lstat(path)? != Some(meta) {
@@ -692,64 +840,39 @@ impl<'a> WorktreeRead<'a> {
             }
         };
         let id = hash_object(self.repo.object_hash(), ObjectKind::Blob, &data)?;
+        if id != entry.id
+            && let (Some(reason), Some(warnings)) = (warning, &mut self.warnings)
+        {
+            warnings.push((path.clone(), reason));
+        }
         Ok(Some((Version { mode, data, id }, stat)))
     }
 
-    fn convert(&mut self, mut file: impl Read, entry: &IndexEntry) -> Result<Vec<u8>, Error> {
+    fn convert(
+        &mut self,
+        mut file: impl Read,
+        entry: &IndexEntry,
+    ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
         let attrs = self.snapshot.attributes(&entry.path)?;
         let attr = |name: &[u8]| attrs.get(name).unwrap_or(&Attribute::Unspecified);
-        if matches!(attr(b"working-tree-encoding"), Attribute::Value(encoding) if !encoding.eq_ignore_ascii_case(b"utf-8") && !encoding.eq_ignore_ascii_case(b"utf8"))
-        {
-            return Err(Error::UnsupportedCapability(
-                "working-tree-encoding conversion",
-            ));
-        }
-
+        let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
-        if let Some(filtered) = crate::filter::clean(
+        let filtered = crate::filter::clean(
             &self.repo.inner,
             attrs.get(b"filter".as_slice()),
             &entry.path,
             &data,
-        )? {
-            data = filtered;
-        }
+        )?;
+        let mut data = conversion.encoding.decode(filtered.unwrap_or(data))?;
         if attr(b"ident") == &Attribute::Set {
             data = collapse_ident(&data);
         }
-        let text = match attr(b"text") {
-            Attribute::Unspecified => attr(b"crlf"),
-            text => text,
-        };
-        let explicit_eol = matches!(attr(b"eol"), Attribute::Value(eol) if matches!(eol.as_slice(), b"lf" | b"crlf"));
-        let auto = match text {
-            Attribute::Value(mode) => mode == b"auto",
-            Attribute::Unspecified => self.autocrlf && !explicit_eol,
-            _ => false,
-        };
-        if matches!(text, Attribute::Unset)
-            || !(auto || explicit_eol || matches!(text, Attribute::Set))
-            || !has_crlf(&data)
-        {
-            return Ok(data);
-        }
-        if auto
-            && (!looks_like_text(&data)
-                || (!entry.intent_to_add && has_index_crlf(&mut self.objects, entry)?))
-        {
-            return Ok(data);
-        }
-
-        let mut normalized = Vec::with_capacity(data.len());
-        let mut input = data.as_slice();
-        while let Some(offset) = input.iter().position(|&byte| byte == b'\r') {
-            let length = offset + usize::from(input.get(offset + 1) != Some(&b'\n'));
-            normalized.extend_from_slice(&input[..length]);
-            input = &input[offset + 1..];
-        }
-        normalized.extend_from_slice(input);
-        Ok(normalized)
+        let keep = conversion.automatic_crlf(&data)
+            && !entry.intent_to_add
+            && entry.mode != 0o120000
+            && crate::conversion::has_crlf(&diff_blob(&mut self.objects, entry)?.data);
+        conversion.clean(data, keep, self.warnings.is_some())
     }
 }
 
@@ -769,30 +892,6 @@ fn refresh_stat(meta: Meta) -> Stat {
         stat.ino = meta.id.index as u32;
     }
     stat
-}
-
-fn has_crlf(data: &[u8]) -> bool {
-    data.windows(2).any(|pair| pair == b"\r\n")
-}
-
-fn has_index_crlf(objects: &mut InspectionObjects, entry: &IndexEntry) -> Result<bool, Error> {
-    Ok(entry.mode != 0o120000 && has_crlf(&diff_blob(objects, entry)?.data))
-}
-
-fn looks_like_text(data: &[u8]) -> bool {
-    let mut printable = 0usize;
-    let mut nonprintable = 0usize;
-    for (index, &byte) in data.iter().enumerate() {
-        match byte {
-            0 => return false,
-            b'\r' if data.get(index + 1) != Some(&b'\n') => return false,
-            b'\r' | b'\n' => {}
-            8 | 9 | 12 | 27 | 32..=126 | 128..=255 => printable += 1,
-            26 if index + 1 == data.len() => {}
-            _ => nonprintable += 1,
-        }
-    }
-    (printable >> 7) >= nonprintable
 }
 
 fn collapse_ident(data: &[u8]) -> Vec<u8> {
@@ -869,8 +968,52 @@ pub(crate) fn render_change(
         old,
         new,
         rename,
+        copy: false,
+        dissimilarity: None,
     };
     render_pair(output, &pair, &ContentDiff::default(), None)
+}
+
+pub(crate) fn render_classified(
+    report: &mut DiffReport,
+    change: &DiffChange,
+    old: Option<&Version>,
+    new: Option<&Version>,
+    style: HistoryDiff,
+    content: ContentDiff,
+) -> Result<(), Error> {
+    let path = change.path.as_slice();
+    let from = change.rename.as_ref().map_or(path, |pair| &pair.from);
+    let pair = DiffPair {
+        from,
+        to: path,
+        old,
+        new,
+        rename: change.rename.as_ref(),
+        copy: change.code == b'C',
+        dissimilarity: change.dissimilarity,
+    };
+    let display = change.rename.as_ref().map_or_else(
+        || change.path.clone(),
+        |pair| rename_stat_path(&pair.from, path),
+    );
+    let filter = DiffFilter::default();
+    report_pair(
+        report,
+        &pair,
+        display,
+        change.code,
+        &DiffRequest {
+            style,
+            renames: None,
+            similarity: SimilarityOptions::default(),
+            content,
+            filter: &filter,
+            raw: false,
+            check: false,
+        },
+    )?;
+    Ok(())
 }
 
 fn render_pair(
@@ -885,6 +1028,8 @@ fn render_pair(
         old,
         new,
         rename,
+        copy,
+        dissimilarity,
     } = *pair;
     if old.is_none() && new.is_none() {
         return Ok(());
@@ -917,14 +1062,17 @@ fn render_pair(
     }
     if let Some(rename) = rename {
         writeln!(output, "similarity index {}%", rename.score)?;
-        output.extend_from_slice(b"rename from ");
+        output.extend_from_slice(if copy { b"copy from " } else { b"rename from " });
         output.extend_from_slice(&patch_path(b"", from));
-        output.extend_from_slice(b"\nrename to ");
+        output.extend_from_slice(if copy { b"\ncopy to " } else { b"\nrename to " });
         output.extend_from_slice(&patch_path(b"", path));
         output.push(b'\n');
         if old.zip(new).is_some_and(|(a, b)| a.data == b.data) {
             return Ok(());
         }
+    }
+    if let Some(score) = dissimilarity {
+        writeln!(output, "dissimilarity index {score}%")?;
     }
     let hash = old
         .or(new)
@@ -958,6 +1106,9 @@ fn render_pair(
         b"/dev/null"
     };
     if is_binary(old_data, new_data) {
+        if options.binary {
+            return crate::patch_exchange::binary::write_patch(output, old_data, new_data);
+        }
         output.extend_from_slice(b"Binary files ");
         output.extend_from_slice(old_label);
         output.extend_from_slice(b" and ");
@@ -976,6 +1127,7 @@ fn render_pair(
         && options.context == 3
         && options.whitespace == crate::diff_options::Whitespace::Exact
         && !options.ignore_blank_lines
+        && options.algorithm.is_none()
     {
         let diff = similar::TextDiff::from_lines(old_data, new_data);
         for hunk in diff.unified_diff().context_radius(3).iter_hunks() {

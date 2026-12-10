@@ -232,7 +232,7 @@ struct MergeArgs {
     resume: bool,
     #[arg(long)]
     abort: bool,
-    target: Option<OsString>,
+    target: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -473,11 +473,27 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         }
         if global_value {
             global_value = false;
-        } else if arg == "-C" || (command.is_none() && arg == "-c") {
+        } else if arg == "-C" && !matches!(command.as_deref(), Some("diff" | "show" | "log"))
+            || command.is_none() && arg == "-c"
+        {
             global_value = true;
         } else if arg == "--" {
             flags = false;
         } else if let Some(text) = arg.to_str() {
+            if matches!(command.as_deref(), Some("diff" | "show" | "log"))
+                && let Some((long, suffix)) = [("-B", "--break-rewrites"), ("-C", "--find-copies")]
+                    .into_iter()
+                    .find_map(|(short, long)| text.strip_prefix(short).map(|suffix| (long, suffix)))
+            {
+                args.push(if suffix.is_empty() {
+                    long.into()
+                } else if text == "-CC" {
+                    "--find-copies-harder".into()
+                } else {
+                    format!("{long}={}", suffix.strip_prefix('=').unwrap_or(suffix)).into()
+                });
+                continue;
+            }
             match command {
                 None if !text.starts_with('-') => command = Some(text.to_owned()),
                 Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree") => {
@@ -634,6 +650,8 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                     | Command::Status(_)
                     | Command::Diff(_)
                     | Command::Archive(_)
+                    | Command::Apply(_)
+                    | Command::Am(_)
             ) {
                 let overrides = cli.config_overrides.clone();
                 rgit_core::filter::with_launcher(
@@ -840,7 +858,7 @@ fn run_in_directory(
                 .as_ref()
                 .filter(|runner| runner.any())
                 .map(|runner| rgit_core::write::CommitHooks { runner, no_verify });
-            let result = if let Some(target) = target {
+            let result = if !target.is_empty() {
                 let policy = if ff_only {
                     MergePolicy::FastForwardOnly
                 } else if no_ff {
@@ -848,7 +866,17 @@ fn run_in_directory(
                 } else {
                     MergePolicy::FastForward
                 };
-                repo.merge_with_hooks(os_bytes(&target)?, policy, &request, hooks)?
+                let targets = target
+                    .iter()
+                    .map(|target| os_bytes(target).map(AsRef::<[u8]>::as_ref))
+                    .collect::<Result<Vec<_>>>()?;
+                match repo.merge_heads_with_hooks(&targets, policy, &request, hooks) {
+                    Err(rgit_core::Error::OctopusConflict) => {
+                        eprintln!("{}", rgit_core::Error::OctopusConflict);
+                        return Ok(1);
+                    }
+                    result => result?,
+                }
             } else {
                 let recovery = RecoveryArgs {
                     resume,
@@ -966,7 +994,9 @@ fn run_in_directory(
                 eprintln!("{}", BStr::new(path));
                 return Ok(1);
             }
-            result?;
+            for (path, reason) in result?.warnings {
+                line_ending_warning(&path, reason);
+            }
         }
         Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {
@@ -1582,6 +1612,13 @@ fn git_path_bytes(path: &Path) -> Result<Cow<'_, [u8]>> {
     Ok(Cow::Borrowed(bytes))
 }
 
+fn line_ending_warning(path: &[u8], reason: &str) {
+    eprintln!(
+        "warning: in the working copy of '{}', {reason} the next time Git touches it",
+        BStr::new(path)
+    );
+}
+
 fn rename_threshold(spec: &str) -> Result<u8> {
     let invalid = || format!("invalid rename threshold '{spec}'");
     if let Some(percent) = spec.strip_suffix('%') {
@@ -2129,6 +2166,21 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &[
+                    "rgit",
+                    "diff",
+                    "--binary",
+                    "--histogram",
+                    "--find-copies=60%",
+                ],
+                &[
+                    "rgit",
+                    "log",
+                    "--find-copies-harder",
+                    "--break-rewrites=30%/65%",
+                ],
+                &["rgit", "show", "--find-copies"],
+                &["rgit", "merge", "first", "second"],
                 &["rgit", "count-objects", "-vH"],
                 &["rgit", "verify-pack", "-v", "pack.idx"],
                 &["rgit", "index-pack", "--stdin", "--strict"],

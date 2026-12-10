@@ -97,6 +97,8 @@ pub fn diff_no_index(
             old: before.as_ref(),
             new: after.as_ref(),
             rename: display_rename.as_ref(),
+            copy: false,
+            dissimilarity: None,
         };
         let display = rename_stat_path(&from, &to);
         let stat = report_pair(&mut report, &pair, display, status, request)?;
@@ -109,6 +111,7 @@ pub fn diff_no_index(
             path: to.clone(),
             code: status,
             rename: display_rename.clone(),
+            dissimilarity: None,
         });
         if request.raw || request.style == HistoryDiff::Stat {
             let endpoint = |version: &Version| DiffEndpoint {

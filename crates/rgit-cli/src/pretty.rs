@@ -682,6 +682,8 @@ fn append_diff(
             if let Some(before) = &change.before {
                 write!(out, "{:03}\t", change.score)?;
                 write_quoted_path(out, before, false, false)?;
+            } else if change.score != 0 {
+                write!(out, "{:03}", change.score)?;
             }
             out.write_all(b"\t")?;
         }

@@ -670,18 +670,25 @@ fn unsupported_checkout_leaves_promised_blobs_unmaterialized() -> Result {
     )?;
     let client = root.join("client");
     fs::create_dir_all(client.join(".git/info"))?;
-    fs::write(
-        client.join(".git/info/attributes"),
-        b"mapped working-tree-encoding=UTF-16\n",
-    )?;
-    let output = rgit(&client, &["checkout", "--force", "--detach", "HEAD"])?;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("conversion"));
-    assert!(
-        !offline(&client, &["cat-file", "-p", "HEAD:mapped"])?
-            .status
-            .success()
-    );
-    assert_eq!(pack_counts(&client)?, (1, 1, 1));
+    for rules in [
+        b"mapped working-tree-encoding=UTF-16-UNKNOWN\n".as_slice(),
+        b"mapped working-tree-encoding=SHIFT-JIS\n",
+        b"mapped working-tree-encoding=ISO-8859-1\n",
+    ] {
+        fs::write(client.join(".git/info/attributes"), rules)?;
+        let output = rgit(&client, &["checkout", "--force", "--detach", "HEAD"])?;
+        assert!(!output.status.success());
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("conversion") || diagnostic.contains("working-tree-encoding"),
+            "{diagnostic}"
+        );
+        assert!(
+            !offline(&client, &["cat-file", "-p", "HEAD:mapped"])?
+                .status
+                .success()
+        );
+        assert_eq!(pack_counts(&client)?, (1, 1, 1));
+    }
     Ok(())
 }

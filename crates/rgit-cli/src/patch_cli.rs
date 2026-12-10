@@ -152,7 +152,11 @@ fn apply(directory: &Path, args: &Apply, out: &mut impl Write) -> Result<()> {
         for patch in &patches {
             let stat = patch.stat();
             let display = stat.new.or(stat.old).unwrap_or_default();
-            write!(out, "{}\t{}\t", stat.added, stat.removed)?;
+            if stat.binary {
+                out.write_all(b"-\t-\t")?;
+            } else {
+                write!(out, "{}\t{}\t", stat.added, stat.removed)?;
+            }
             write_entry_path(out, display, false, false)?;
         }
     }

@@ -16,6 +16,7 @@ use rgit_kernel::{
 
 use crate::{
     Error,
+    conversion::{Config as ConversionConfig, Conversion},
     filter::{self, Smudge},
     fsx::{Anchor, Kind, Meta},
     store::{
@@ -375,15 +376,16 @@ impl Checkout {
             require_clean,
             objects,
             None,
+            true,
         )
     }
 
-    pub(super) fn recover(
+    pub(super) fn raw(
         repo: &LocalRepository,
         wt: &Anchor,
         source: &Tree,
         target: &Tree,
-        before: &Tree,
+        before: Option<&Tree>,
         paths: &BTreeSet<Vec<u8>>,
         objects: CheckoutObjects<'_>,
     ) -> Result<Self, Error> {
@@ -395,7 +397,8 @@ impl Checkout {
             paths,
             true,
             objects,
-            Some(before),
+            before,
+            false,
         )
     }
 
@@ -409,26 +412,12 @@ impl Checkout {
         require_clean: bool,
         objects: CheckoutObjects<'_>,
         before_recovery: Option<&Tree>,
+        convert: bool,
     ) -> Result<Self, Error> {
         let (db, blobs) = objects;
         let config = repo.store.config();
-        let config_value = |key| {
-            repo.store
-                .worktree_config()
-                .and_then(|config| config.get(b"core", None, key))
-                .or_else(|| config.get(b"core", None, key))
-        };
-        if !paths.is_empty()
-            && (config_value(b"attributesfile").is_some()
-                || config_value(b"autocrlf").is_some_and(|entry| {
-                    !entry.value.as_deref().is_some_and(|value| {
-                        [b"false".as_slice(), b"no", b"off", b"0"]
-                            .iter()
-                            .any(|off| off.eq_ignore_ascii_case(value))
-                    })
-                }))
-        {
-            return Err(Error::UnsupportedCapability("checkout content conversion"));
+        if convert && !paths.is_empty() {
+            check_attribute_config(repo)?;
         }
         let mut plan = Self {
             write: BTreeMap::new(),
@@ -449,9 +438,9 @@ impl Checkout {
         {
             return Err(Error::UnsupportedCapability("checkout symbolic links"));
         }
-        let merging = blobs.is_some() && before_recovery.is_none();
-        let allow_filter = before_recovery.is_none() && filter::enabled();
-        let (input_attrs, output_attrs) = if before_recovery.is_none() {
+        let merging = blobs.is_some() && convert;
+        let allow_filter = convert && filter::enabled();
+        let (input_attrs, output_attrs) = if convert {
             checkout_attributes(
                 repo,
                 wt,
@@ -466,6 +455,23 @@ impl Checkout {
             Default::default()
         };
         plan.filter_attributes = input_attrs.has_filters() || output_attrs.has_filters();
+        let conversion = convert
+            .then(|| ConversionConfig::read(&repo.store))
+            .transpose()?;
+        let mut input_rules = BTreeMap::new();
+        let mut output_rules = BTreeMap::new();
+        // Refuse unsupported configured conversions before any promised
+        // payload object is materialized. Attribute objects were read above.
+        if let Some(config) = conversion {
+            for path in paths {
+                if require_clean && source.get(path).is_some_and(|leaf| leaf.mode != 0o120000) {
+                    input_rules.insert(path.as_slice(), input_attrs.rule(config, path)?);
+                }
+                if target.get(path).is_some_and(|leaf| leaf.mode != 0o120000) {
+                    output_rules.insert(path.as_slice(), output_attrs.rule(config, path)?);
+                }
+            }
+        }
         db.prefetch(paths.iter().flat_map(|path| {
             [
                 target.get(path),
@@ -517,40 +523,51 @@ impl Checkout {
             );
         }
         if let Some(wt) = wt {
-            if input_attrs.has_filters() {
-                for (path, expected) in &mut plan.clean {
-                    prepare_clean(repo, wt, &input_attrs, path, expected)?;
+            for (path, expected) in &mut plan.clean {
+                if let Some(rule) = input_rules.get(path.as_slice()) {
+                    prepare_clean(repo, wt, rule, path, expected)?;
                 }
             }
-            if output_attrs.has_filters() {
-                let mut requests = Vec::new();
-                for (path, change) in &plan.write {
-                    if change.leaf.mode != 0o120000
-                        && let Some(Attribute::Value(driver)) = output_attrs.filter(path)?
-                    {
-                        requests.push(Smudge {
-                            path,
-                            driver,
-                            input: &change.data,
-                        });
+            // Project encoding and newlines before handing any bytes to a
+            // smudge driver, including the delayed process-filter path.
+            let mut requests = Vec::new();
+            for (path, change) in &mut plan.write {
+                let Some(rule) = output_rules.get(path.as_slice()) else {
+                    continue;
+                };
+                if rule.builtin.active() {
+                    let original = std::mem::take(&mut change.data);
+                    let input_len = original.len();
+                    change.data = rule.builtin.checkout(original)?;
+                    loaded = loaded.saturating_add(change.data.len().saturating_sub(input_len));
+                    if loaded > DATA_LIMIT {
+                        return Err(WorkflowError::Limit("checkout bytes").into());
                     }
+                    // Same-length projections can still change bytes.
+                    change.smudged = true;
                 }
-                let output = filter::smudge_batch(&repo.store, requests, DATA_LIMIT - loaded)?
-                    .into_iter()
-                    .map(|(path, data)| (path.to_vec(), data))
-                    .collect::<Vec<_>>();
-                for (path, data) in output {
-                    let change = plan
-                        .write
-                        .get_mut(&path)
-                        .ok_or(Error::UnsupportedCapability(
-                            "filter returned an unplanned checkout path",
-                        ))?;
-                    if data != change.data {
-                        change.data = data;
-                        change.smudged = true;
-                    }
+                if let Some(Attribute::Value(driver)) = &rule.filter {
+                    requests.push(Smudge {
+                        path,
+                        driver: driver.clone(),
+                        input: &change.data,
+                        retry_input: rule.builtin.checkout_bom(),
+                    });
                 }
+            }
+            let output = filter::smudge_batch(&repo.store, requests, DATA_LIMIT - loaded)?
+                .into_iter()
+                .map(|(path, data)| (path.to_vec(), data))
+                .collect::<Vec<_>>();
+            for (path, data) in output {
+                let change = plan
+                    .write
+                    .get_mut(&path)
+                    .ok_or(Error::UnsupportedCapability(
+                        "filter returned an unplanned checkout path",
+                    ))?;
+                change.smudged |= change.data != data;
+                change.data = data;
             }
             plan.observe(wt, source, require_clean)?;
             plan.confirm(wt)?;
@@ -565,30 +582,33 @@ impl Checkout {
         source: &Tree,
         db: &ObjectDatabase,
     ) -> Result<(), Error> {
-        let attributes = if filter::enabled() {
-            let paths = source.keys().cloned().collect();
-            checkout_attributes(
-                repo,
-                Some(wt),
-                source,
-                source,
-                &paths,
-                (db, None),
-                false,
-                true,
-            )?
-            .0
-        } else {
-            CheckoutAttributes::default()
-        };
-        let mut loaded = 0usize;
-        for (path, &leaf) in source {
-            if self.clean.contains_key(path) {
-                continue;
+        let paths = source
+            .keys()
+            .filter(|path| !self.clean.contains_key(*path))
+            .cloned()
+            .collect();
+        let (attributes, _) = checkout_attributes(
+            repo,
+            Some(wt),
+            source,
+            source,
+            &paths,
+            (db, None),
+            false,
+            filter::enabled(),
+        )?;
+        let config = ConversionConfig::read(&repo.store)?;
+        let mut rules = BTreeMap::new();
+        for path in &paths {
+            if source[path].mode != 0o120000 {
+                rules.insert(path, attributes.rule(config, path)?);
             }
-            let mut expected = content(db, leaf, &mut loaded)?;
-            if attributes.has_filters() {
-                prepare_clean(repo, wt, &attributes, path, &mut expected)?;
+        }
+        let mut loaded = 0usize;
+        for path in &paths {
+            let mut expected = content(db, source[path], &mut loaded)?;
+            if let Some(rule) = rules.get(path) {
+                prepare_clean(repo, wt, rule, path, &mut expected)?;
             }
             self.clean.insert(path.clone(), expected);
         }
@@ -602,6 +622,12 @@ impl Checkout {
     pub(super) fn smudged(&self, path: &[u8]) -> Option<&[u8]> {
         let change = self.write.get(path)?;
         change.smudged.then_some(&change.data)
+    }
+
+    pub(super) fn projected_files(&self) -> impl Iterator<Item = (&[u8], Leaf, &[u8])> {
+        self.write
+            .iter()
+            .map(|(path, change)| (path.as_slice(), change.leaf, change.data.as_slice()))
     }
 
     fn observe(&mut self, wt: &Anchor, source: &Tree, require_clean: bool) -> Result<(), Error> {
@@ -865,16 +891,14 @@ impl CheckoutAttributes {
         self.has_filters
     }
 
-    fn filter(&self, path: &[u8]) -> Result<Option<Attribute>, Error> {
-        if !self.has_filters() {
-            return Ok(None);
-        }
-        Ok(
-            from_compiled_snapshot(path, self.fold, self.info.as_ref(), |name, _| {
-                self.files.get(name)
-            })?
-            .remove(b"filter".as_slice()),
-        )
+    fn rule(&self, config: ConversionConfig, path: &[u8]) -> Result<ConversionRule, Error> {
+        let mut attrs = from_compiled_snapshot(path, self.fold, self.info.as_ref(), |name, _| {
+            self.files.get(name)
+        })?;
+        Ok(ConversionRule {
+            builtin: Conversion::new(config, &attrs)?,
+            filter: attrs.remove(b"filter".as_slice()),
+        })
     }
 
     fn insert(&mut self, name: Vec<u8>, bytes: &[u8]) {
@@ -884,6 +908,63 @@ impl CheckoutAttributes {
     }
 }
 
+pub(super) struct ConversionRule {
+    pub(super) builtin: Conversion,
+    pub(super) filter: Option<Attribute>,
+}
+
+pub(super) struct Projection {
+    config: ConversionConfig,
+    attrs: CheckoutAttributes,
+}
+
+impl Projection {
+    pub(super) fn read(
+        repo: &LocalRepository,
+        wt: &Anchor,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        objects: CheckoutObjects<'_>,
+        target_first: bool,
+    ) -> Result<Self, Error> {
+        check_attribute_config(repo)?;
+        let (input, output) = checkout_attributes(
+            repo,
+            Some(wt),
+            source,
+            target,
+            paths,
+            objects,
+            false,
+            filter::enabled(),
+        )?;
+        Ok(Self {
+            config: ConversionConfig::read(&repo.store)?,
+            attrs: if target_first { output } else { input },
+        })
+    }
+
+    pub(super) fn for_path(&self, path: &[u8]) -> Result<ConversionRule, Error> {
+        self.attrs.rule(self.config, path)
+    }
+
+    pub(super) fn has_filters(&self) -> bool {
+        self.attrs.has_filters()
+    }
+}
+
+fn check_attribute_config(repo: &LocalRepository) -> Result<(), Error> {
+    if [Some(repo.store.config()), repo.store.worktree_config()]
+        .into_iter()
+        .flatten()
+        .any(|config| config.get(b"core", None, b"attributesfile").is_some())
+    {
+        return Err(Error::UnsupportedCapability("checkout content conversion"));
+    }
+    Ok(())
+}
+
 pub(super) fn check_attributes(
     repo: &LocalRepository,
     wt: Option<&Anchor>,
@@ -891,7 +972,7 @@ pub(super) fn check_attributes(
     paths: &BTreeSet<Vec<u8>>,
     objects: CheckoutObjects<'_>,
 ) -> Result<(), Error> {
-    checkout_attributes(
+    let (_, output) = checkout_attributes(
         repo,
         wt,
         target,
@@ -901,6 +982,14 @@ pub(super) fn check_attributes(
         objects.1.is_some(),
         false,
     )?;
+    let config = ConversionConfig::read(&repo.store)?;
+    for path in paths {
+        if output.rule(config, path)?.builtin.active() {
+            return Err(Error::UnsupportedCapability(
+                "sparse checkout content conversion",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -931,13 +1020,11 @@ fn checkout_attributes(
     let check = |bytes: &[u8]| check_attribute_bytes(repo, bytes, merging, allow_filter);
     if let Some(bytes) = read(&repo.common, b"info/attributes", limit)? {
         check(&bytes)?;
-        if allow_filter {
-            let rules = AttributeRules::new(&bytes, fold, true);
-            input.has_filters = rules.mentions(b"filter");
-            output.has_filters = input.has_filters;
-            input.info = Some(rules);
-            output.info = Some(AttributeRules::new(&bytes, fold, true));
-        }
+        let rules = AttributeRules::new(&bytes, fold, true);
+        input.has_filters = rules.mentions(b"filter");
+        output.has_filters = input.has_filters;
+        input.info = Some(rules);
+        output.info = Some(AttributeRules::new(&bytes, fold, true));
     }
     let tree_attrs = |tree: &Tree, name: &[u8]| -> Result<Option<Vec<u8>>, Error> {
         let Some(leaf) = tree.get(name) else {
@@ -973,7 +1060,7 @@ fn checkout_attributes(
                 before = read(wt, &name, limit)?;
             }
         }
-        let before = if before.is_none() && allow_filter {
+        let before = if before.is_none() {
             if source.get(&name) == target.get(&name) {
                 after.clone()
             } else {
@@ -984,9 +1071,7 @@ fn checkout_attributes(
         };
         if let Some(bytes) = &before {
             check(bytes)?;
-            if allow_filter {
-                input.insert(name.clone(), bytes);
-            }
+            input.insert(name.clone(), bytes);
         }
         let after = after.as_ref().or_else(|| {
             (!source.contains_key(&name))
@@ -995,9 +1080,7 @@ fn checkout_attributes(
         });
         if let Some(bytes) = after {
             check(bytes)?;
-            if allow_filter {
-                output.insert(name, bytes);
-            }
+            output.insert(name, bytes);
         }
     }
     Ok((input, output))
@@ -1025,10 +1108,7 @@ fn check_attribute_bytes(
                 || (merging
                     && matches!(name, b"merge" | b"conflict-marker-size")
                     && !default_lfs_merge)
-                || matches!(
-                    name,
-                    b"working-tree-encoding" | b"text" | b"eol" | b"crlf" | b"ident"
-                )
+                || name == b"ident"
             {
                 return Err(Error::UnsupportedCapability("checkout content conversion"));
             }
@@ -1040,15 +1120,14 @@ fn check_attribute_bytes(
 fn prepare_clean(
     repo: &LocalRepository,
     wt: &Anchor,
-    attributes: &CheckoutAttributes,
+    rule: &ConversionRule,
     path: &[u8],
     expected: &mut Change,
 ) -> Result<(), Error> {
     if expected.leaf.mode == 0o120000 {
         return Ok(());
     }
-    let attr = attributes.filter(path)?;
-    if !matches!(attr, Some(Attribute::Value(_)))
+    if (!rule.builtin.active() && !matches!(rule.filter, Some(Attribute::Value(_))))
         || !crate::status::tracked_parents(wt, path, |_| Ok(()))?
     {
         return Ok(());
@@ -1073,13 +1152,16 @@ fn prepare_clean(
     if wt.lstat(path)? != Some(opened) {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }
-    if let Some(data) = filter::clean(&repo.store, attr.as_ref(), path, &input)? {
-        if data != expected.data {
-            return Err(WorkflowError::ChangedPath(path.to_vec()).into());
-        }
-        let raw = super::hash_object(repo.hash(), crate::ObjectKind::Blob, &input)?.oid();
-        expected.clean_worktree = Some((raw, input.len() as u64));
+    let raw = super::hash_object(repo.hash(), crate::ObjectKind::Blob, &input)?.oid();
+    let len = input.len() as u64;
+    let filtered = filter::clean(&repo.store, rule.filter.as_ref(), path, &input)?;
+    let decoded = rule.builtin.encoding.decode(filtered.unwrap_or(input))?;
+    let keep = rule.builtin.automatic_crlf(&decoded) && crate::conversion::has_crlf(&expected.data);
+    let canonical = rule.builtin.clean(decoded, keep, false)?.0;
+    if canonical != expected.data {
+        return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }
+    expected.clean_worktree = Some((raw, len));
     Ok(())
 }
 
