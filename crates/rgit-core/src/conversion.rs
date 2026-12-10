@@ -281,6 +281,10 @@ impl Conversion {
         })
     }
 
+    pub(crate) fn active(self) -> bool {
+        self.text != Text::Binary || !matches!(self.encoding, Encoding::Bytes)
+    }
+
     pub(crate) fn automatic_crlf(self, data: &[u8]) -> bool {
         self.text == Text::Auto && has_crlf(data) && looks_like_text(data)
     }

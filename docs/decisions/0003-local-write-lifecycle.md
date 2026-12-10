@@ -244,7 +244,10 @@ images separately from the canonical blobs in the prepared index. Checkout
 uses the same physical-image rule when working-tree encodings or line
 endings differ from the blob. A recovery process compares anchored file
 bytes against the captured previous and next images, and can finish a
-worktree transition even if attribute files have already changed.
+worktree transition even if attribute files have already changed. For filter-governed
+paths the physical images stay inside the private journal, where replay
+checks their hashes before publication. Only canonical staged blobs are
+written to the object store.
 
 Octopus merge plans every step against its in-memory result before creating
 the integration journal or writing merge objects. Conflict refusal leaves

@@ -65,6 +65,10 @@ impl AttributeRules {
         source
     }
 
+    pub(crate) fn mentions(&self, name: &[u8]) -> bool {
+        self.name_order.contains_key(name)
+    }
+
     fn record_name(&mut self, name: &[u8]) {
         let next = self.name_order.len();
         self.name_order.entry(name.to_vec()).or_insert(next);

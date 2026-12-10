@@ -17,8 +17,12 @@ use rgit_kernel::{
 use crate::{
     Error,
     conversion::{Config as ConversionConfig, Conversion},
+    filter::{self, Smudge},
     fsx::{Anchor, Kind, Meta},
-    store::odb::ObjectDatabase,
+    store::{
+        attributes::{Attribute, AttributeRules, from_compiled_snapshot},
+        odb::ObjectDatabase,
+    },
 };
 
 use super::{
@@ -314,7 +318,19 @@ pub(super) fn validate_names<'a>(
 struct Change {
     data: Vec<u8>,
     leaf: Leaf,
-    clean: Option<Conversion>,
+    clean_worktree: Option<(Oid, u64)>,
+    smudged: bool,
+}
+
+impl Change {
+    fn new(leaf: Leaf, data: Vec<u8>) -> Self {
+        Self {
+            data,
+            leaf,
+            clean_worktree: None,
+            smudged: false,
+        }
+    }
 }
 
 pub(super) struct Checkout {
@@ -324,6 +340,7 @@ pub(super) struct Checkout {
     observed: BTreeMap<Vec<u8>, Option<Meta>>,
     clean: BTreeMap<Vec<u8>, Change>,
     trust_mode: bool,
+    filter_attributes: bool,
 }
 
 type CheckoutObjects<'a> = (&'a ObjectDatabase, Option<&'a BTreeMap<Oid, Vec<u8>>>);
@@ -399,12 +416,16 @@ impl Checkout {
     ) -> Result<Self, Error> {
         let (db, blobs) = objects;
         let config = repo.store.config();
+        if convert && !paths.is_empty() {
+            check_attribute_config(repo)?;
+        }
         let mut plan = Self {
             write: BTreeMap::new(),
             remove: BTreeSet::new(),
             directories: BTreeSet::new(),
             observed: BTreeMap::new(),
             clean: BTreeMap::new(),
+            filter_attributes: false,
             trust_mode: config
                 .boolean(b"core", b"filemode")
                 .map_err(boxed)?
@@ -417,28 +438,39 @@ impl Checkout {
         {
             return Err(Error::UnsupportedCapability("checkout symbolic links"));
         }
-        let target_attrs = convert
-            .then(|| Projection::read(repo, wt, source, target, paths.iter(), objects, true))
+        let merging = blobs.is_some() && convert;
+        let allow_filter = convert && filter::enabled();
+        let (input_attrs, output_attrs) = if convert {
+            checkout_attributes(
+                repo,
+                wt,
+                source,
+                target,
+                paths,
+                objects,
+                merging,
+                allow_filter,
+            )?
+        } else {
+            Default::default()
+        };
+        plan.filter_attributes = input_attrs.has_filters() || output_attrs.has_filters();
+        let conversion = convert
+            .then(|| ConversionConfig::read(&repo.store))
             .transpose()?;
-        let source_attrs = (convert && require_clean)
-            .then(|| Projection::read(repo, wt, source, source, paths.iter(), objects, false))
-            .transpose()?;
-        // Resolve every effective conversion policy before prefetching any
-        // payload. A refused filter or encoding must not materialize a
-        // promised blob even when the worktree itself would stay unchanged.
-        let mut conversions = Vec::with_capacity(paths.len());
-        for path in paths {
-            let rule = |projection: Option<&Projection>, leaf: Option<&Leaf>| {
-                projection
-                    .filter(|_| leaf.is_some_and(|leaf| leaf.mode != 0o120000))
-                    .map(|projection| projection.for_path(path))
-                    .transpose()
-            };
-            conversions.push((
-                path,
-                rule(target_attrs.as_ref(), target.get(path))?,
-                rule(source_attrs.as_ref(), source.get(path))?,
-            ));
+        let mut input_rules = BTreeMap::new();
+        let mut output_rules = BTreeMap::new();
+        // Refuse unsupported configured conversions before any promised
+        // payload object is materialized. Attribute objects were read above.
+        if let Some(config) = conversion {
+            for path in paths {
+                if require_clean && source.get(path).is_some_and(|leaf| leaf.mode != 0o120000) {
+                    input_rules.insert(path.as_slice(), input_attrs.rule(config, path)?);
+                }
+                if target.get(path).is_some_and(|leaf| leaf.mode != 0o120000) {
+                    output_rules.insert(path.as_slice(), output_attrs.rule(config, path)?);
+                }
+            }
         }
         db.prefetch(paths.iter().flat_map(|path| {
             [
@@ -452,31 +484,19 @@ impl Checkout {
         }))
         .map_err(super::branch::boxed)?;
         let mut loaded = 0usize;
-        for (path, write_conversion, clean_conversion) in conversions {
+        for path in paths {
             if let Some(&leaf) = target.get(path) {
-                let mut change = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
+                let change = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
                     loaded = loaded.saturating_add(data.len());
                     if loaded > DATA_LIMIT {
                         return Err(WorkflowError::Limit("checkout bytes").into());
                     }
-                    Change {
-                        data: data.clone(),
-                        leaf,
-                        clean: None,
-                    }
+                    Change::new(leaf, data.clone())
                 } else {
                     let change = content(db, leaf, &mut loaded)?;
                     repo.sync_object(leaf.oid)?;
                     change
                 };
-                if let Some(conversion) = write_conversion {
-                    let size = change.data.len();
-                    change.data = conversion.checkout(change.data)?;
-                    loaded = loaded.saturating_add(change.data.len().saturating_sub(size));
-                    if loaded > DATA_LIMIT {
-                        return Err(WorkflowError::Limit("checkout bytes").into());
-                    }
-                }
                 plan.write.insert(path.clone(), change);
             }
             if let Some(&leaf) = source.get(path) {
@@ -484,17 +504,12 @@ impl Checkout {
                     plan.remove.insert(path.clone());
                 }
                 if require_clean {
-                    let mut expected =
-                        if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
-                            Change {
-                                data: data.clone(),
-                                leaf,
-                                clean: None,
-                            }
-                        } else {
-                            content(db, leaf, &mut loaded)?
-                        };
-                    expected.clean = clean_conversion;
+                    let expected = if let Some(data) = blobs.and_then(|blobs| blobs.get(&leaf.oid))
+                    {
+                        Change::new(leaf, data.clone())
+                    } else {
+                        content(db, leaf, &mut loaded)?
+                    };
                     plan.clean.insert(path.clone(), expected);
                 }
             }
@@ -508,6 +523,54 @@ impl Checkout {
             );
         }
         if let Some(wt) = wt {
+            for (path, expected) in &mut plan.clean {
+                if let Some(rule) = input_rules.get(path.as_slice()) {
+                    prepare_clean(repo, wt, rule, path, expected)?;
+                }
+            }
+            let mut requests = Vec::new();
+            for (path, change) in &plan.write {
+                if let Some(Attribute::Value(driver)) = output_rules
+                    .get(path.as_slice())
+                    .and_then(|rule| rule.filter.as_ref())
+                {
+                    requests.push(Smudge {
+                        path,
+                        driver: driver.clone(),
+                        input: &change.data,
+                    });
+                }
+            }
+            let mut output = filter::smudge_batch(&repo.store, requests, DATA_LIMIT - loaded)?
+                .into_iter()
+                .map(|(path, data)| (path.to_vec(), data))
+                .collect::<BTreeMap<_, _>>();
+            for (path, change) in &mut plan.write {
+                if let Some(rule) = output_rules.get(path.as_slice()) {
+                    let original = std::mem::take(&mut change.data);
+                    let input_len = original.len();
+                    let physical = match output.remove(path) {
+                        Some(filtered) => {
+                            let data = rule.builtin.checkout(filtered)?;
+                            change.smudged = data != original;
+                            data
+                        }
+                        None if rule.builtin.active() => {
+                            let data = rule.builtin.checkout(original)?;
+                            // Built-in output is journaled whenever the rule
+                            // may change bytes, including same-length encodings.
+                            change.smudged = true;
+                            data
+                        }
+                        None => original,
+                    };
+                    loaded = loaded.saturating_add(physical.len().saturating_sub(input_len));
+                    if loaded > DATA_LIMIT {
+                        return Err(WorkflowError::Limit("checkout bytes").into());
+                    }
+                    change.data = physical;
+                }
+            }
             plan.observe(wt, source, require_clean)?;
             plan.confirm(wt)?;
         }
@@ -521,24 +584,46 @@ impl Checkout {
         source: &Tree,
         db: &ObjectDatabase,
     ) -> Result<(), Error> {
-        let projection = Projection::read(
+        let paths = source
+            .keys()
+            .filter(|path| !self.clean.contains_key(*path))
+            .cloned()
+            .collect();
+        let (attributes, _) = checkout_attributes(
             repo,
             Some(wt),
             source,
             source,
-            source.keys(),
+            &paths,
             (db, None),
             false,
+            filter::enabled(),
         )?;
+        let config = ConversionConfig::read(&repo.store)?;
+        let mut rules = BTreeMap::new();
+        for path in &paths {
+            if source[path].mode != 0o120000 {
+                rules.insert(path, attributes.rule(config, path)?);
+            }
+        }
         let mut loaded = 0usize;
-        for (path, &leaf) in source {
-            let mut expected = content(db, leaf, &mut loaded)?;
-            if leaf.mode != 0o120000 {
-                expected.clean = Some(projection.for_path(path)?);
+        for path in &paths {
+            let mut expected = content(db, source[path], &mut loaded)?;
+            if let Some(rule) = rules.get(path) {
+                prepare_clean(repo, wt, rule, path, &mut expected)?;
             }
             self.clean.insert(path.clone(), expected);
         }
         self.confirm(wt)
+    }
+
+    pub(super) fn filter_attributes(&self) -> bool {
+        self.filter_attributes
+    }
+
+    pub(super) fn smudged(&self, path: &[u8]) -> Option<&[u8]> {
+        let change = self.write.get(path)?;
+        change.smudged.then_some(&change.data)
     }
 
     pub(super) fn projected_files(&self) -> impl Iterator<Item = (&[u8], Leaf, &[u8])> {
@@ -795,96 +880,91 @@ impl Checkout {
     }
 }
 
-/// Snapshot the applicable attribute files once per directory before any writes.
-pub(super) struct Projection {
-    config: ConversionConfig,
-    attributes: super::MetadataSnapshot,
-    merging: bool,
+#[derive(Default)]
+struct CheckoutAttributes {
+    fold: bool,
+    info: Option<AttributeRules>,
+    files: BTreeMap<Vec<u8>, AttributeRules>,
+    has_filters: bool,
 }
 
-impl Projection {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn read<'a>(
-        repo: &LocalRepository,
-        wt: Option<&Anchor>,
-        source: &Tree,
-        target: &Tree,
-        paths: impl Iterator<Item = &'a Vec<u8>>,
-        (db, blobs): CheckoutObjects<'_>,
-        target_first: bool,
-    ) -> Result<Self, Error> {
-        let info = read(&repo.common, b"info/attributes", 8 * 1024 * 1024)?;
-        let fold = repo
-            .store
-            .config()
-            .boolean(b"core", b"ignorecase")?
-            .unwrap_or(false);
-        let mut attributes = super::MetadataSnapshot::new(fold, None, info);
-        let config = ConversionConfig::read(&repo.store)?;
-        let mut dirs = BTreeSet::new();
-        let mut any = false;
-        for path in paths {
-            any = true;
-            dirs.extend(parents(path));
-        }
-        if any {
-            dirs.insert(b"".as_slice());
-        }
-        if any
-            && [Some(repo.store.config()), repo.store.worktree_config()]
-                .into_iter()
-                .flatten()
-                .any(|config| config.get(b"core", None, b"attributesfile").is_some())
-        {
-            return Err(Error::UnsupportedCapability("checkout content conversion"));
-        }
-        for dir in dirs {
-            attributes.mark_directory(dir);
-            let name = join(dir, b".gitattributes");
-            let leaf = target.get(&name);
-            let use_worktree = !target_first || leaf.is_none() && !source.contains_key(&name);
-            if use_worktree
-                && let Some(wt) = wt
-                && crate::status::tracked_parents(wt, &name, |_| Ok(()))?
-                && let Some(bytes) = read(wt, &name, 8 * 1024 * 1024)?
-            {
-                attributes.insert(name, bytes);
-                continue;
-            }
-            if let Some(&leaf) = leaf {
-                if leaf.mode == 0o120000 {
-                    return Err(Error::UnsupportedCapability("symbolic link attributes"));
-                }
-                let data = match blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
-                    Some(bytes) => bytes.clone(),
-                    None => content(db, leaf, &mut 0)?.data,
-                };
-                if data.len() > 8 * 1024 * 1024 {
-                    return Err(WorkflowError::Limit("attributes").into());
-                }
-                attributes.insert(name, data);
-            }
-        }
-        Ok(Self {
-            config,
-            attributes,
-            merging: target_first && blobs.is_some(),
+impl CheckoutAttributes {
+    fn has_filters(&self) -> bool {
+        self.has_filters
+    }
+
+    fn rule(&self, config: ConversionConfig, path: &[u8]) -> Result<ConversionRule, Error> {
+        let mut attrs = from_compiled_snapshot(path, self.fold, self.info.as_ref(), |name, _| {
+            self.files.get(name)
+        })?;
+        Ok(ConversionRule {
+            builtin: Conversion::new(config, &attrs)?,
+            filter: attrs.remove(b"filter".as_slice()),
         })
     }
 
-    pub(super) fn for_path(&self, path: &[u8]) -> Result<Conversion, Error> {
-        use crate::store::attributes::Attribute;
-        let attrs = self.attributes.attributes(path)?;
-        if [b"filter".as_slice(), b"ident"]
-            .into_iter()
-            .chain(self.merging.then_some(b"merge".as_slice()))
-            .chain(self.merging.then_some(b"conflict-marker-size".as_slice()))
-            .any(|key| matches!(attrs.get(key), Some(Attribute::Set | Attribute::Value(_))))
-        {
-            return Err(Error::UnsupportedCapability("checkout content conversion"));
-        }
-        Conversion::new(self.config, &attrs)
+    fn insert(&mut self, name: Vec<u8>, bytes: &[u8]) {
+        let rules = AttributeRules::new(bytes, self.fold, name == b".gitattributes");
+        self.has_filters |= rules.mentions(b"filter");
+        self.files.insert(name, rules);
     }
+}
+
+pub(super) struct ConversionRule {
+    pub(super) builtin: Conversion,
+    pub(super) filter: Option<Attribute>,
+}
+
+pub(super) struct Projection {
+    config: ConversionConfig,
+    attrs: CheckoutAttributes,
+}
+
+impl Projection {
+    pub(super) fn read(
+        repo: &LocalRepository,
+        wt: &Anchor,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        objects: CheckoutObjects<'_>,
+        target_first: bool,
+    ) -> Result<Self, Error> {
+        check_attribute_config(repo)?;
+        let (input, output) = checkout_attributes(
+            repo,
+            Some(wt),
+            source,
+            target,
+            paths,
+            objects,
+            false,
+            filter::enabled(),
+        )?;
+        Ok(Self {
+            config: ConversionConfig::read(&repo.store)?,
+            attrs: if target_first { output } else { input },
+        })
+    }
+
+    pub(super) fn for_path(&self, path: &[u8]) -> Result<ConversionRule, Error> {
+        self.attrs.rule(self.config, path)
+    }
+
+    pub(super) fn has_filters(&self) -> bool {
+        self.attrs.has_filters()
+    }
+}
+
+fn check_attribute_config(repo: &LocalRepository) -> Result<(), Error> {
+    if [Some(repo.store.config()), repo.store.worktree_config()]
+        .into_iter()
+        .flatten()
+        .any(|config| config.get(b"core", None, b"attributesfile").is_some())
+    {
+        return Err(Error::UnsupportedCapability("checkout content conversion"));
+    }
+    Ok(())
 }
 
 pub(super) fn check_attributes(
@@ -892,32 +972,84 @@ pub(super) fn check_attributes(
     wt: Option<&Anchor>,
     target: &Tree,
     paths: &BTreeSet<Vec<u8>>,
-    (db, blobs): CheckoutObjects<'_>,
+    objects: CheckoutObjects<'_>,
 ) -> Result<(), Error> {
+    let (_, output) = checkout_attributes(
+        repo,
+        wt,
+        target,
+        target,
+        paths,
+        objects,
+        objects.1.is_some(),
+        false,
+    )?;
+    let config = ConversionConfig::read(&repo.store)?;
+    for path in paths {
+        if output.rule(config, path)?.builtin.active() {
+            return Err(Error::UnsupportedCapability(
+                "sparse checkout content conversion",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn checkout_attributes(
+    repo: &LocalRepository,
+    wt: Option<&Anchor>,
+    source: &Tree,
+    target: &Tree,
+    paths: &BTreeSet<Vec<u8>>,
+    (db, blobs): CheckoutObjects<'_>,
+    merging: bool,
+    allow_filter: bool,
+) -> Result<(CheckoutAttributes, CheckoutAttributes), Error> {
+    let fold = repo.store.settings().ignore_case;
+    let mut input = CheckoutAttributes {
+        fold,
+        ..Default::default()
+    };
+    let mut output = CheckoutAttributes {
+        fold,
+        ..Default::default()
+    };
     if paths.is_empty() {
-        return Ok(());
+        return Ok((input, output));
     }
     let limit = 8 * 1024 * 1024;
+    let check = |bytes: &[u8]| check_attribute_bytes(repo, bytes, merging, allow_filter);
     if let Some(bytes) = read(&repo.common, b"info/attributes", limit)? {
-        check_attribute_bytes(&bytes, blobs.is_some())?;
+        check(&bytes)?;
+        let rules = AttributeRules::new(&bytes, fold, true);
+        input.has_filters = rules.mentions(b"filter");
+        output.has_filters = input.has_filters;
+        input.info = Some(rules);
+        output.info = Some(AttributeRules::new(&bytes, fold, true));
     }
+    let tree_attrs = |tree: &Tree, name: &[u8]| -> Result<Option<Vec<u8>>, Error> {
+        let Some(leaf) = tree.get(name) else {
+            return Ok(None);
+        };
+        if leaf.mode == 0o120000 {
+            return Err(Error::UnsupportedCapability("symbolic link attributes"));
+        }
+        let data = match blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
+            Some(data) => data.clone(),
+            None => content(db, *leaf, &mut 0)?.data,
+        };
+        if data.len() > limit {
+            return Err(WorkflowError::Limit("attributes").into());
+        }
+        Ok(Some(data))
+    };
     let mut dirs = BTreeSet::from([b"".as_slice()]);
     dirs.extend(paths.iter().flat_map(|path| parents(path)));
     for dir in dirs {
         let name = join(dir, b".gitattributes");
-        if let Some(leaf) = target.get(&name) {
-            if leaf.mode == 0o120000 {
-                return Err(Error::UnsupportedCapability("symbolic link attributes"));
-            }
-            let data = match blobs.and_then(|blobs| blobs.get(&leaf.oid)) {
-                Some(data) => data.clone(),
-                None => content(db, *leaf, &mut 0)?.data,
-            };
-            if data.len() > limit {
-                return Err(WorkflowError::Limit("attributes").into());
-            }
-            check_attribute_bytes(&data, blobs.is_some())?;
-        }
+        let after = tree_attrs(target, &name)?;
+        let mut before = None;
         if let Some(wt) = wt {
             let mut complete = true;
             for part in parents(&name) {
@@ -926,38 +1058,112 @@ pub(super) fn check_attributes(
                     break;
                 }
             }
-            if complete && let Some(bytes) = read(wt, &name, limit)? {
-                check_attribute_bytes(&bytes, blobs.is_some())?;
+            if complete {
+                before = read(wt, &name, limit)?;
+            }
+        }
+        let before = if before.is_none() {
+            if source.get(&name) == target.get(&name) {
+                after.clone()
+            } else {
+                tree_attrs(source, &name)?
+            }
+        } else {
+            before
+        };
+        if let Some(bytes) = &before {
+            check(bytes)?;
+            input.insert(name.clone(), bytes);
+        }
+        let after = after.as_ref().or_else(|| {
+            (!source.contains_key(&name))
+                .then_some(before.as_ref())
+                .flatten()
+        });
+        if let Some(bytes) = after {
+            check(bytes)?;
+            output.insert(name, bytes);
+        }
+    }
+    Ok((input, output))
+}
+
+fn check_attribute_bytes(
+    repo: &LocalRepository,
+    bytes: &[u8],
+    merging: bool,
+    allow_filter: bool,
+) -> Result<(), Error> {
+    for line in bytes.split(|&byte| byte == b'\n') {
+        if line.trim_ascii_start().starts_with(b"#") {
+            continue;
+        }
+        for part in line.split(|byte: &u8| byte.is_ascii_whitespace() || *byte == b'"') {
+            let name = part.split(|&b| b == b'=').next().unwrap_or_default();
+            let default_lfs_merge = allow_filter
+                && part == b"merge=lfs"
+                && [Some(repo.store.config()), repo.store.worktree_config()]
+                    .into_iter()
+                    .flatten()
+                    .all(|config| config.get(b"merge", Some(b"lfs"), b"driver").is_none());
+            if (name == b"filter" && !allow_filter)
+                || (merging
+                    && matches!(name, b"merge" | b"conflict-marker-size")
+                    && !default_lfs_merge)
+                || name == b"ident"
+            {
+                return Err(Error::UnsupportedCapability("checkout content conversion"));
             }
         }
     }
     Ok(())
 }
 
-fn check_attribute_bytes(bytes: &[u8], merging: bool) -> Result<(), Error> {
-    for line in bytes.split(|&byte| byte == b'\n') {
-        if line.trim_ascii_start().starts_with(b"#") {
-            continue;
-        }
-        if line
-            .split(|byte: &u8| byte.is_ascii_whitespace() || *byte == b'"')
-            .any(|part| {
-                let name = part.split(|&b| b == b'=').next().unwrap_or_default();
-                (merging && matches!(name, b"merge" | b"conflict-marker-size"))
-                    || matches!(
-                        name,
-                        b"filter"
-                            | b"working-tree-encoding"
-                            | b"text"
-                            | b"eol"
-                            | b"crlf"
-                            | b"ident"
-                    )
-            })
-        {
-            return Err(Error::UnsupportedCapability("checkout content conversion"));
-        }
+fn prepare_clean(
+    repo: &LocalRepository,
+    wt: &Anchor,
+    rule: &ConversionRule,
+    path: &[u8],
+    expected: &mut Change,
+) -> Result<(), Error> {
+    if expected.leaf.mode == 0o120000 {
+        return Ok(());
     }
+    if (!rule.builtin.active() && !matches!(rule.filter, Some(Attribute::Value(_))))
+        || !crate::status::tracked_parents(wt, path, |_| Ok(()))?
+    {
+        return Ok(());
+    }
+    let Some(meta) = wt.lstat(path)? else {
+        return Ok(());
+    };
+    if !matches!(meta.kind, Kind::File { .. }) {
+        return Ok(());
+    }
+    let (mut file, opened) = wt.open_read(path)?;
+    if opened != meta {
+        return Err(WorkflowError::ChangedPath(path.to_vec()).into());
+    }
+    let mut input = Vec::new();
+    Read::by_ref(&mut file)
+        .take(DATA_LIMIT as u64 + 1)
+        .read_to_end(&mut input)?;
+    if input.len() > DATA_LIMIT {
+        return Err(WorkflowError::Limit("clean comparison bytes").into());
+    }
+    if wt.lstat(path)? != Some(opened) {
+        return Err(WorkflowError::ChangedPath(path.to_vec()).into());
+    }
+    let raw = super::hash_object(repo.hash(), crate::ObjectKind::Blob, &input)?.oid();
+    let len = input.len() as u64;
+    let decoded = rule.builtin.encoding.decode(input)?;
+    let keep = rule.builtin.automatic_crlf(&decoded) && crate::conversion::has_crlf(&expected.data);
+    let canonical = rule.builtin.clean(decoded, keep, false)?.0;
+    let output = filter::clean(&repo.store, rule.filter.as_ref(), path, &canonical)?;
+    if output.as_deref().unwrap_or(&canonical) != expected.data {
+        return Err(WorkflowError::ChangedPath(path.to_vec()).into());
+    }
+    expected.clean_worktree = Some((raw, len));
     Ok(())
 }
 
@@ -975,11 +1181,7 @@ fn content(db: &ObjectDatabase, leaf: Leaf, loaded: &mut usize) -> Result<Change
     if *loaded > DATA_LIMIT {
         return Err(WorkflowError::Limit("checkout payloads").into());
     }
-    Ok(Change {
-        data: object.data,
-        leaf,
-        clean: None,
-    })
+    Ok(Change::new(leaf, object.data))
 }
 
 fn observe(wt: &Anchor, path: &[u8]) -> Result<Option<Meta>, Error> {
@@ -1025,24 +1227,22 @@ fn matches_content(
         Kind::File { executable }
             if expected.leaf.mode != 0o120000
                 && (!trust_mode || executable == (expected.leaf.mode == 0o100755))
-                && (expected.clean.is_some() || meta.len == expected.data.len() as u64) =>
+                && meta.len
+                    == expected
+                        .clean_worktree
+                        .map_or(expected.data.len() as u64, |(_, len)| len) =>
         {
             let (file, opened) = wt.open_read(path)?;
             if opened.id != meta.id {
                 return Ok(false);
             }
-            if let Some(conversion) = expected.clean {
+            if let Some((id, len)) = expected.clean_worktree {
                 let mut bytes = Vec::new();
-                file.take(DATA_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-                if bytes.len() > DATA_LIMIT {
-                    return Err(WorkflowError::Limit("checkout bytes").into());
-                }
-                let data = conversion.encoding.decode(bytes)?;
-                let keep =
-                    conversion.automatic_crlf(&data) && crate::conversion::has_crlf(&expected.data);
-                return Ok(conversion.clean(data, keep, false)?.0 == expected.data);
+                file.take(len + 1).read_to_end(&mut bytes)?;
+                Ok(super::hash_object(id.kind(), crate::ObjectKind::Blob, &bytes)?.oid() == id)
+            } else {
+                file_matches(file, &expected.data)
             }
-            file_matches(file, &expected.data)
         }
         _ => Ok(false),
     }
@@ -1091,11 +1291,7 @@ pub(super) fn replace_regular(
     publish_file(
         &parent,
         leaf,
-        &Change {
-            data,
-            leaf: Leaf { mode, oid },
-            clean: None,
-        },
+        &Change::new(Leaf { mode, oid }, data),
         Some(observed),
         None,
         Some(previous),

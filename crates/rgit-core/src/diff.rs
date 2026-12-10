@@ -866,7 +866,14 @@ impl<'a> WorktreeRead<'a> {
             && !entry.intent_to_add
             && entry.mode != 0o120000
             && crate::conversion::has_crlf(&diff_blob(&mut self.objects, entry)?.data);
-        conversion.clean(data, keep, self.warnings.is_some())
+        let (canonical, warning) = conversion.clean(data, keep, self.warnings.is_some())?;
+        let output = crate::filter::clean(
+            &self.repo.inner,
+            attrs.get(b"filter".as_slice()),
+            &entry.path,
+            &canonical,
+        )?;
+        Ok((output.unwrap_or(canonical), warning))
     }
 }
 

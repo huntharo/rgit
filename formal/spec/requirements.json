@@ -49,6 +49,78 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::native_apfs_binary_and_transformed_index_publication"
     },
+    "REQ-WRITE-502": {
+      "statement": "Built-in encoding and EOL processing compose with one-shot and process filters, and apply replay preserves prepared images without relaunching the driver.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::filters_compose_with_crlf_and_utf16_and_replay_private_images"
+    },
+    "REQ-WRITE-496": {
+      "statement": "A required filter failure prevents preparation of a publication image.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Filter.required_failure_refuses"
+    },
+    "REQ-WRITE-497": {
+      "statement": "An optional filter failure passes through the original bytes.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Filter.optional_failure_preserves_input"
+    },
+    "REQ-WRITE-498": {
+      "statement": "Checkout replay can apply only the prepared image and requires the recorded preimage.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Filter.replay_only_installs_prepared_image"
+    },
+    "REQ-WRITE-499": {
+      "statement": "Interrupted filtered checkout replays the prepared smudged bytes without relaunching the driver or creating raw worktree blob objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::filtered_checkout_recovery_publishes_the_exact_smudged_image"
+    },
+    "REQ-APFS-406": {
+      "statement": "Filtered comparisons see live and final-unmap edits before checkout and staging.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::native_apfs_live_and_final_unmap_filter_gates"
+    },
+    "REQ-WRITE-500": {
+      "statement": "Clean and smudge drivers interoperate with C Git on SHA-1 and SHA-256 repositories with files refs or reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::mock_filters_match_git_across_hashes_and_ref_backends"
+    },
+    "REQ-WRITE-501": {
+      "statement": "Git LFS stores pointer blobs and restores cached content through the process filter.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::real_git_lfs_uses_pointer_objects_and_restores_cached_content"
+    },
+    "REQ-TRANSPORT-408": {
+      "statement": "Filter process framing rejects malformed lengths, incomplete packets and invalid or duplicate status fields.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/filter/protocol.rs::filter_packet_and_header_failures_remain_distinguishable"
+    },
+    "REQ-TRANSPORT-409": {
+      "statement": "A repository with a Git directory pointer cannot grant itself permission to run local filter commands.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::protected_safe_directory_is_required_for_filter_execution_from_a_pointer"
+    },
+    "REQ-TRANSPORT-410": {
+      "statement": "Windows ownership checks accept directories created by the current process through native and relative directory opens.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-fs-win/src/tests.rs::created_directories_are_owned_by_the_current_user"
+    },
+    "REQ-TRANSPORT-411": {
+      "statement": "Protected Windows directory allowances match equivalent native and verbatim spellings and distinguish exact directories from descendants.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/ssh.rs::safe_directory_matches_native_and_verbatim_paths"
+    },
     "REQ-FS-892": {
       "statement": "Metadata porcelain agrees with C Git across both object formats and ref stores, including identity mapping, trailers and symbolic names.",
       "tier": "os_oracle",

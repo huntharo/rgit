@@ -121,7 +121,7 @@ fn unsupported_commands_options_and_missing_objects_fail() -> Result {
         vec!["fetch", "ext::anything"],
         vec!["checkout", "--orphan", "new-branch"],
         vec!["add", "*.txt"],
-        vec!["commit", "--amend", "--fixup=HEAD", "-m", "x"],
+        vec!["commit", "--interactive", "-m", "x"],
         vec!["show-ref", "--unknown"],
         vec!["rev-parse", "--verify", "does-not-exist"],
         vec!["cat-file", "-p", "does-not-exist"],

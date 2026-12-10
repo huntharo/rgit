@@ -10,8 +10,10 @@ mod zip;
 use crate::{
     BStr, Error, ObjectId, ObjectKind, Repository,
     diff::validate_literal_paths,
+    filter::{self, Direction},
     inspection::{InspectionObjects, decode_tree, store_corrupt, validate_path},
     log_show::Commit,
+    store::attributes::{AttributeRules, from_compiled_snapshot},
 };
 
 #[cfg(test)]
@@ -91,13 +93,13 @@ impl Repository {
             archive.entry(prefix, b'5', 0o755, b"", b"")?;
         }
         let mut objects = InspectionObjects::new(self, &common)?;
+        let mut attributes = BTreeMap::new();
         let conversion = crate::conversion::Config::read(&self.inner)?;
-        let (_, info) = crate::write::read_info_metadata(&common)?;
-        let mut attributes = crate::write::MetadataSnapshot::new(
-            self.config_bool("core.ignorecase")?.unwrap_or(false),
-            None,
-            info,
-        );
+        let fold = self.inner.settings().ignore_case;
+        let info =
+            crate::store::read_optional(&common, b"info/attributes", crate::store::METADATA_LIMIT)?
+                .map(|bytes| AttributeRules::new(&bytes, fold, true));
+        let mut attribute_roots: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut selection = PathSelection::new(paths);
         let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all)];
         let mut zip_directories: Vec<(usize, Vec<u8>)> = Vec::new();
@@ -115,6 +117,14 @@ impl Repository {
                 .is_some_and(|(level, _)| *level >= depth)
             {
                 zip_directories.pop();
+            }
+            while attribute_roots
+                .last()
+                .is_some_and(|(level, _)| *level >= depth)
+            {
+                if let Some((_, name)) = attribute_roots.pop() {
+                    attributes.remove(&name);
+                }
             }
             let (selected, subtree) = selection.visit(&path, mode == TreeMode::Tree, subtree);
             if !selected {
@@ -138,41 +148,40 @@ impl Repository {
                         }
                     }
                     let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
-                    let entries = decode_tree(&data, self.object_hash())?;
-                    attributes.mark_directory(&path);
-                    if let Some(entry) = entries.iter().find(|entry| {
-                        entry.name == b".gitattributes"
-                            && matches!(entry.mode, TreeMode::File | TreeMode::Executable)
-                    }) {
-                        let rules = read_kind(&mut objects, entry.oid.into(), ObjectKind::Blob)?;
-                        if rules.len() > 8 * 1024 * 1024 {
-                            return Err(Error::UnsupportedCapability(
-                                "oversized archive attributes",
-                            ));
-                        }
-                        let name = if path.is_empty() {
-                            b".gitattributes".to_vec()
-                        } else {
-                            [path.as_slice(), b"/.gitattributes"].concat()
-                        };
-                        attributes.insert(name, rules);
-                    }
-                    for entry in entries.into_iter().rev() {
+                    for entry in decode_tree(&data, self.object_hash())?.into_iter().rev() {
                         let child = if path.is_empty() {
                             entry.name.to_vec()
                         } else {
                             [path.as_slice(), b"/", entry.name].concat()
                         };
+                        if entry.name == b".gitattributes"
+                            && matches!(entry.mode, TreeMode::File | TreeMode::Executable)
+                        {
+                            let data = read_kind(&mut objects, entry.oid.into(), ObjectKind::Blob)?;
+                            if data.len() > crate::store::METADATA_LIMIT {
+                                return Err(store_corrupt("Archive attributes exceed byte limit"));
+                            }
+                            let rules = AttributeRules::new(&data, fold, path.is_empty());
+                            attributes.insert(child.clone(), rules);
+                            attribute_roots.push((depth, child.clone()));
+                        }
                         pending.push((child, entry.mode, entry.oid.into(), depth + 1, subtree));
                     }
                 }
                 TreeMode::File | TreeMode::Executable => {
+                    let attrs = from_compiled_snapshot(&path, fold, info.as_ref(), |name, _| {
+                        attributes.get(name)
+                    })?;
+                    let rule = crate::conversion::Conversion::new(conversion, &attrs)?;
                     let data = read_kind(&mut objects, id, ObjectKind::Blob)?;
-                    let data = crate::conversion::Conversion::new(
-                        conversion,
-                        &attributes.attributes(&path)?,
-                    )?
-                    .checkout(data)?;
+                    let filtered = filter::convert(
+                        &self.inner,
+                        attrs.get(b"filter".as_slice()),
+                        Direction::Smudge,
+                        &path,
+                        &data,
+                    )?;
+                    let data = rule.checkout(filtered.unwrap_or(data))?;
                     let permissions = if mode == TreeMode::Executable {
                         0o755
                     } else {

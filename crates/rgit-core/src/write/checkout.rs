@@ -259,7 +259,7 @@ impl LocalRepository {
                     self,
                     (!detached_same).then_some((&old, old_id, &destination, message.as_slice())),
                     &updates,
-                    &checkout,
+                    (&target, &checkout),
                     &snapshot,
                     Some(&bytes),
                 )?;
@@ -577,7 +577,7 @@ impl LocalRepository {
             self,
             None,
             &selected,
-            &checkout,
+            (&target, &checkout),
             &snapshot,
             bytes.as_deref(),
         )?;

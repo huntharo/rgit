@@ -671,8 +671,8 @@ fn unsupported_checkout_leaves_promised_blobs_unmaterialized() -> Result {
     let client = root.join("client");
     fs::create_dir_all(client.join(".git/info"))?;
     for rules in [
-        b"mapped filter=external\n".as_slice(),
-        b"mapped working-tree-encoding=UTF-16-UNKNOWN\n",
+        b"mapped working-tree-encoding=UTF-16-UNKNOWN\n".as_slice(),
+        b"mapped working-tree-encoding=SHIFT-JIS\n",
         b"mapped working-tree-encoding=ISO-8859-1\n",
     ] {
         fs::write(client.join(".git/info/attributes"), rules)?;

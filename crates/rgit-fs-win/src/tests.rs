@@ -2,6 +2,17 @@ use super::*;
 use std::io::{Read, Write};
 
 #[test]
+fn created_directories_are_owned_by_the_current_user() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = Directory::open_root(temp.path())?;
+    assert!(root.owned_by_current_user()?);
+    let child = OsStr::new("child");
+    root.create_dir(child)?;
+    assert!(root.open_dir(child)?.owned_by_current_user()?);
+    Ok(())
+}
+
+#[test]
 fn validates_one_native_leaf() {
     for bad in ["", ".", "..", "a/b", "a\\b", "a:stream", "a\0b", "C:foo"] {
         assert!(leaf(OsStr::new(bad)).is_err(), "{bad:?}");

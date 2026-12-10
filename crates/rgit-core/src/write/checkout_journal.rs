@@ -13,6 +13,7 @@ use crate::{
 pub(super) const GUARD: &[u8] = b"checkout-operation.rgit";
 const STATE: &[u8] = b"checkout-projection.rgit";
 const HEADER: &[u8] = b"rgit checkout v1\n";
+const FILTER_HEADER: &[u8] = b"rgit checkout v2\n";
 const DATA_LIMIT: usize = 512 * 1024 * 1024;
 
 type BranchChange<'a> = (&'a Head, Option<Oid>, &'a Destination, &'a [u8]);
@@ -21,7 +22,7 @@ pub(super) fn save(
     repo: &LocalRepository,
     branch: Option<BranchChange<'_>>,
     paths: &BTreeSet<Vec<u8>>,
-    checkout: &Checkout,
+    (target, checkout): (&Tree, &Checkout),
     snapshot: &IndexSnapshot,
     next_index: Option<&[u8]>,
 ) -> Result<(), Error> {
@@ -30,17 +31,25 @@ pub(super) fn save(
     let mut after = Tree::new();
     let mut blobs = BTreeMap::new();
     let mut bytes = 0usize;
+    let private_images = checkout.filter_attributes();
     for path in paths {
-        if let Some((leaf, data)) = image_at(wt, path, repo.hash(), true)? {
+        let prior = image_at(wt, path, repo.hash(), true)?;
+        if let Some((leaf, data)) = prior {
             before.insert(path.clone(), leaf);
-            remember(&mut blobs, &mut bytes, leaf.oid, data)?;
+            if target.get(path) != Some(&leaf) {
+                insert_image(&mut blobs, &mut bytes, leaf.oid, data)?;
+            }
         }
-    }
-    for (path, leaf, data) in checkout.projected_files() {
-        let id = super::super::hash_object(repo.hash(), crate::ObjectKind::Blob, data)?.oid();
-        after.insert(path.to_vec(), Leaf { oid: id, ..leaf });
-        if id != leaf.oid {
-            remember(&mut blobs, &mut bytes, id, data.to_vec())?;
+        if let Some(&leaf) = target.get(path) {
+            let leaf = if let Some(data) = checkout.smudged(path) {
+                let oid =
+                    crate::write::hash_object(repo.hash(), crate::ObjectKind::Blob, data)?.oid();
+                insert_image(&mut blobs, &mut bytes, oid, data.to_vec())?;
+                Leaf { oid, ..leaf }
+            } else {
+                leaf
+            };
+            after.insert(path.clone(), leaf);
         }
     }
     let original = snapshot.bytes();
@@ -53,8 +62,14 @@ pub(super) fn save(
         index,
         staged: Tree::new(),
         blobs,
+        private_images,
     };
-    let mut data = HEADER.to_vec();
+    let mut data = if private_images {
+        FILTER_HEADER
+    } else {
+        HEADER
+    }
+    .to_vec();
     if let Some((old, old_id, new, message)) = branch {
         data.push(1);
         put_field(&mut data, &old.encode()?)?;
@@ -81,11 +96,15 @@ pub(super) fn save(
     } else {
         data.push(0);
     }
-    data.extend_from_slice(&plan.encode()?);
+    if private_images {
+        plan.encode_images(&mut data)?;
+    } else {
+        data.extend_from_slice(&plan.encode()?);
+    }
     if data.len() > JOURNAL_LIMIT {
         return Err(WorkflowError::Limit("checkout recovery journal").into());
     }
-    for (id, bytes) in plan.blobs {
+    for (id, bytes) in plan.blobs.into_iter().filter(|_| !private_images) {
         if super::super::object::install_object(
             &repo.common,
             repo.hash(),
@@ -107,22 +126,6 @@ pub(super) fn save(
     failpoint("checkout.journal-published")
 }
 
-fn remember(
-    blobs: &mut BTreeMap<Oid, Vec<u8>>,
-    size: &mut usize,
-    id: Oid,
-    data: Vec<u8>,
-) -> Result<(), Error> {
-    if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(id) {
-        *size = size.saturating_add(data.len());
-        if *size > DATA_LIMIT {
-            return Err(WorkflowError::Limit("checkout recovery bytes").into());
-        }
-        slot.insert(data);
-    }
-    Ok(())
-}
-
 pub(super) fn clear(repo: &LocalRepository) -> Result<(), Error> {
     repo.git.unlink(STATE)?;
     repo.git.sync()
@@ -132,9 +135,12 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
     let Some(data) = read(&repo.git, STATE, JOURNAL_LIMIT)? else {
         return Ok(false);
     };
-    let mut data = data.strip_prefix(HEADER).ok_or_else(malformed)?;
+    let (mut data, private_images) = match data.strip_prefix(FILTER_HEADER) {
+        Some(data) => (data, true),
+        None => (data.strip_prefix(HEADER).ok_or_else(malformed)?, false),
+    };
     if !flag(&mut data)? {
-        PatchPlan::decode(data, repo.hash())?.replay_checkout(repo)?;
+        decode(data, repo, private_images)?.replay_checkout(repo)?;
         clear(repo)?;
         return Ok(true);
     }
@@ -155,7 +161,7 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
             })
         })
         .transpose()?;
-    let plan = PatchPlan::decode(data, repo.hash())?;
+    let plan = decode(data, repo, private_images)?;
     let _guard = repo.worktrees_lock()?;
     let actual = repo.head()?;
     let actual_id = repo.head_oid(&actual)?;
@@ -199,6 +205,30 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
     })?;
     clear(repo)?;
     Ok(true)
+}
+
+fn insert_image(
+    blobs: &mut BTreeMap<Oid, Vec<u8>>,
+    total: &mut usize,
+    oid: Oid,
+    data: Vec<u8>,
+) -> Result<(), Error> {
+    if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(oid) {
+        *total = total.saturating_add(data.len());
+        if *total > DATA_LIMIT {
+            return Err(WorkflowError::Limit("checkout recovery bytes").into());
+        }
+        slot.insert(data);
+    }
+    Ok(())
+}
+
+fn decode(data: &[u8], repo: &LocalRepository, private_images: bool) -> Result<PatchPlan, Error> {
+    if private_images {
+        PatchPlan::decode_images(data, repo.hash())
+    } else {
+        PatchPlan::decode(data, repo.hash())
+    }
 }
 
 fn put_id(data: &mut Vec<u8>, id: Option<Oid>) -> Result<(), Error> {

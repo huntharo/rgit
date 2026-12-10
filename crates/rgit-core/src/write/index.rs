@@ -174,6 +174,7 @@ enum Change {
         symlink: bool,
         conversion: Conversion,
         keep_crlf: bool,
+        filtered: Option<FilteredBlob>,
     },
     Remove,
 }
@@ -194,13 +195,31 @@ pub(super) struct StagedBlob {
     symlink: bool,
     conversion: Conversion,
     keep_crlf: bool,
+    filtered: Option<FilteredBlob>,
+}
+
+struct FilteredBlob {
+    input: ObjectId,
+    output: Vec<u8>,
 }
 
 impl StagedBlob {
-    fn read(&self, worktree: &Anchor) -> Result<Vec<u8>, Error> {
+    fn read(
+        &self,
+        worktree: &Anchor,
+        hash: crate::store::HashKind,
+    ) -> Result<std::borrow::Cow<'_, [u8]>, Error> {
         let (data, _, _) = read_worktree(worktree, &self.path, self.symlink)?;
+        if let Some(filtered) = &self.filtered {
+            if super::hash_object(hash, ObjectKind::Blob, &data)? != filtered.input {
+                return Err(refuse(AddRefusal::ChangedWhileReading(self.path.clone())));
+            }
+            return Ok(std::borrow::Cow::Borrowed(&filtered.output));
+        }
         let decoded = self.conversion.encoding.decode(data)?;
-        Ok(self.conversion.clean(decoded, self.keep_crlf, false)?.0)
+        Ok(std::borrow::Cow::Owned(
+            self.conversion.clean(decoded, self.keep_crlf, false)?.0,
+        ))
     }
 }
 
@@ -297,7 +316,7 @@ impl Repository {
         for blob in &prepared.blobs {
             let StagedBlob { path, id, .. } = blob;
             if seen.insert(*id) && !self.object_is_durable(&anchors.common, id)? {
-                let data = blob.read(worktree)?;
+                let data = blob.read(worktree, prepared.state.hash)?;
                 if super::hash_object(prepared.state.hash, ObjectKind::Blob, &data)? != *id {
                     return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
                 }
@@ -375,7 +394,7 @@ impl Repository {
                         continue;
                     }
                     let blob = paths.get(&oid).ok_or_else(invalid_plan)?;
-                    let data = blob.read(anchors.worktree)?;
+                    let data = blob.read(anchors.worktree, hash)?;
                     if super::hash_object(hash, ObjectKind::Blob, &data)? != id {
                         return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
                     }
@@ -503,6 +522,7 @@ impl Repository {
         // Read, check and hash everything that will be staged.
         let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
+        let mut filter_bytes = 0usize;
         for path in selected.iter().chain(fresh.iter()) {
             let is_tracked = selected.contains(path);
             let probe = probe_path(wt, path, is_tracked)?;
@@ -528,15 +548,23 @@ impl Repository {
             } else {
                 file_mode(config, existing, executable)
             };
+            let mut attributes = BTreeMap::new();
+            let mut filter_input = None;
             let conversion = if symlink {
                 Conversion::IDENTITY
             } else {
-                let attributes = metadata.attributes(path)?;
-                if let Some(reason) = conversion_refusal(&attributes, &data) {
+                attributes = metadata.attributes(path)?;
+                let attr = attributes.get(b"filter".as_slice());
+                if !crate::filter::enabled()
+                    && matches!(attr, Some(Attribute::Set | Attribute::Value(_)))
+                {
                     return Err(refuse(AddRefusal::Conversion {
                         path: path.clone(),
-                        reason,
+                        reason: "a filter driver",
                     }));
+                }
+                if matches!(attr, Some(Attribute::Value(_))) {
+                    filter_input = Some(super::hash_object(state.hash, ObjectKind::Blob, &data)?);
                 }
                 Conversion::new(config.conversion, &attributes)?
             };
@@ -562,7 +590,34 @@ impl Repository {
             if let Some(warning) = warning {
                 outcome.warnings.push((path.clone(), warning));
             }
-            let id = super::hash_object(state.hash, ObjectKind::Blob, &data)?;
+            let mut filtered = None;
+            if let Some(input) = filter_input
+                && let Some(output) = crate::filter::clean(
+                    &self.inner,
+                    attributes.get(b"filter".as_slice()),
+                    path,
+                    &data,
+                )?
+                && output != data
+            {
+                filter_bytes = filter_bytes.saturating_add(output.len());
+                if filter_bytes > crate::filter::OUTPUT_LIMIT {
+                    return Err(Error::UnsupportedCapability(
+                        "staged filter output exceeds byte limit",
+                    ));
+                }
+                filtered = Some(FilteredBlob { input, output });
+            }
+            let canonical = filtered
+                .as_ref()
+                .map_or(data.as_slice(), |filtered| &filtered.output);
+            if let Some(reason) = conversion_refusal(&attributes, canonical) {
+                return Err(refuse(AddRefusal::Conversion {
+                    path: path.clone(),
+                    reason,
+                }));
+            }
+            let id = super::hash_object(state.hash, ObjectKind::Blob, canonical)?;
             changes.insert(
                 path.clone(),
                 Change::Stage {
@@ -572,6 +627,7 @@ impl Repository {
                     symlink,
                     conversion,
                     keep_crlf,
+                    filtered,
                 },
             );
         }
@@ -641,25 +697,6 @@ impl Repository {
             check_spelling(&state, &tracked, &changes, config)?;
         }
 
-        let blobs = changes
-            .iter()
-            .filter_map(|(path, change)| match change {
-                Change::Stage {
-                    id,
-                    symlink,
-                    conversion,
-                    keep_crlf,
-                    ..
-                } => Some(StagedBlob {
-                    path: path.clone(),
-                    id: *id,
-                    symlink: *symlink,
-                    conversion: *conversion,
-                    keep_crlf: *keep_crlf,
-                }),
-                Change::Remove => None,
-            })
-            .collect();
         let changed = !changes.is_empty()
             || snapshot.as_deref().is_some_and(|bytes| {
                 let version = bytes.get(7).copied();
@@ -668,6 +705,27 @@ impl Repository {
         if changed {
             apply_changes(&mut state, &changes, snapshot.is_some());
         }
+        let blobs = changes
+            .into_iter()
+            .filter_map(|(path, change)| match change {
+                Change::Stage {
+                    id,
+                    symlink,
+                    conversion,
+                    keep_crlf,
+                    filtered,
+                    ..
+                } => Some(StagedBlob {
+                    path,
+                    id,
+                    symlink,
+                    conversion,
+                    keep_crlf,
+                    filtered,
+                }),
+                Change::Remove => None,
+            })
+            .collect();
         Ok(Some(Prepared {
             snapshot,
             state,
@@ -878,9 +936,6 @@ fn conversion_refusal(
 ) -> Option<&'static str> {
     let attr = |key: &[u8]| attributes.get(key).unwrap_or(&Attribute::Unspecified);
     let enabled = |attr: &Attribute| matches!(attr, Attribute::Set | Attribute::Value(_));
-    if enabled(attr(b"filter")) {
-        return Some("a filter driver");
-    }
     if enabled(attr(b"ident")) && contains(data, b"$Id") {
         return Some("ident keyword collapsing");
     }
@@ -1532,10 +1587,6 @@ impl MetadataSnapshot {
             _ => {}
         }
         self.files.insert(relative, bytes);
-    }
-
-    pub(crate) fn mark_directory(&mut self, directory: &[u8]) {
-        self.scanned.insert(directory.to_vec());
     }
 
     pub(crate) fn bytes(&self, path: &[u8]) -> Option<&[u8]> {
