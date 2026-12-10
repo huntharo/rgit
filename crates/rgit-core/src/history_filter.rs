@@ -648,7 +648,11 @@ impl Repository {
                 } else {
                     Changes::new()
                 };
-                let mut detected = if paths.is_empty()
+                let classified = options.similarity.rewrites.is_some()
+                    || options.similarity.copies.is_some()
+                    || options.similarity.copies_harder;
+                let mut detected = if (!classified || pickaxe.is_some() || options.follow)
+                    && paths.is_empty()
                     && (pickaxe.is_some()
                         || matches!(
                             options.diff,
@@ -682,12 +686,27 @@ impl Repository {
                     if skip > 0 {
                         skip -= 1;
                     } else {
-                        let (diff, files) = render_history_diff(
-                            &mut changes.objects,
-                            pair,
-                            &detected,
-                            options.diff,
-                        )?;
+                        let (diff, files) = if classified
+                            && options.diff != HistoryDiff::None
+                            && !options.follow
+                            && pickaxe.is_none()
+                        {
+                            render_classified_history(
+                                self,
+                                &mut changes.objects,
+                                pair,
+                                node.parents.first().map(|id| nodes[id].tree),
+                                options.diff,
+                                options.similarity,
+                            )?
+                        } else {
+                            render_history_diff(
+                                &mut changes.objects,
+                                pair,
+                                &detected,
+                                options.diff,
+                            )?
+                        };
                         entries.push(HistoryEntry {
                             id,
                             abbreviation: abbreviations.abbreviate(id)?,
@@ -851,6 +870,114 @@ impl Repository {
         }
         Ok(result)
     }
+}
+
+pub(crate) fn render_classified_history(
+    repo: &Repository,
+    objects: &mut InspectionObjects,
+    changes: Changes,
+    old_tree: Option<ObjectId>,
+    style: HistoryDiff,
+    options: crate::SimilarityOptions,
+) -> Result<(CommitDiff, Vec<FileChange>), Error> {
+    use crate::{
+        DiffChange, DiffReport,
+        diff::{classify_similarity, render_classified},
+        diff_options::{ContentDiff, DiffAlgorithm},
+    };
+
+    let additional = if options.copies_harder && changes.values().any(|row| row.before.is_none()) {
+        old_tree
+            .map(|id| repo.tree_entries_at(&repo.common_anchor()?, id))
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut old: BTreeMap<_, _> = additional
+        .iter()
+        .map(|entry| (entry.path.as_slice(), entry))
+        .collect();
+    let mut new = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (path, row) in &changes {
+        let (before, after) = (row.before.as_ref(), row.after.as_ref());
+        old.extend(before.map(|entry| (path.as_slice(), entry)));
+        new.extend(after.map(|entry| (path.as_slice(), entry)));
+        let code = match (before, after) {
+            (None, Some(_)) => b'A',
+            (Some(_), None) => b'D',
+            (Some(a), Some(b)) if a.mode & 0o170000 != b.mode & 0o170000 => b'T',
+            _ => b'M',
+        };
+        rows.push(DiffChange {
+            path: path.clone(),
+            code,
+            rename: None,
+            dissimilarity: None,
+        });
+    }
+    classify_similarity(
+        &mut rows,
+        &old,
+        &new,
+        Some(options.copies.unwrap_or(50)),
+        options,
+        |entry, _| Ok(diff_blob(objects, entry)?.data),
+    )?;
+    let mut result = DiffReport::default();
+    let mut files = Vec::new();
+    let content = ContentDiff {
+        algorithm: repo
+            .config_value("diff.algorithm")
+            .map(DiffAlgorithm::parse)
+            .transpose()?,
+        abbreviation: Some(7),
+        ..ContentDiff::default()
+    };
+    for change in rows {
+        let from = change
+            .rename
+            .as_ref()
+            .map_or(change.path.as_slice(), |pair| &pair.from);
+        match style {
+            HistoryDiff::None => break,
+            HistoryDiff::NameOnly | HistoryDiff::NameStatus => {
+                files.push(FileChange {
+                    path: change.path,
+                    before: change.rename.as_ref().map(|pair| pair.from.clone()),
+                    status: change.code,
+                    score: change
+                        .rename
+                        .as_ref()
+                        .map(|pair| pair.score)
+                        .or(change.dissimilarity)
+                        .unwrap_or_default(),
+                });
+            }
+            HistoryDiff::Patch | HistoryDiff::Stat => {
+                let mut version = |entry: &&IndexEntry| diff_blob(objects, entry);
+                let before = old
+                    .get(from)
+                    .filter(|_| change.code != b'A')
+                    .map(&mut version)
+                    .transpose()?;
+                let after = new
+                    .get(change.path.as_slice())
+                    .map(&mut version)
+                    .transpose()?;
+                render_classified(
+                    &mut result,
+                    &change,
+                    before.as_ref(),
+                    after.as_ref(),
+                    style,
+                    content,
+                )?;
+            }
+        }
+    }
+    Ok((result.diff, files))
 }
 
 pub(crate) fn render_history_diff(

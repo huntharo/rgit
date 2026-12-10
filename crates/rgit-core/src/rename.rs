@@ -43,21 +43,21 @@ impl Signature {
         self.chunks.keys().take(SEEDS)
     }
 
-    fn similarity(&self, other: &Self) -> u8 {
-        let size = self.size.max(other.size);
-        if size == 0 {
-            return 0;
-        }
+    fn common_bytes(&self, other: &Self) -> usize {
         let (smaller, larger) = if self.chunks.len() <= other.chunks.len() {
             (&self.chunks, &other.chunks)
         } else {
             (&other.chunks, &self.chunks)
         };
-        let common: usize = smaller
+        smaller
             .iter()
             .map(|(key, bytes)| (*bytes).min(larger.get(key).copied().unwrap_or_default()))
-            .sum();
-        (100 * common as u128 / size as u128) as u8
+            .sum()
+    }
+
+    fn similarity(&self, other: &Self) -> u8 {
+        let size = self.size.max(other.size);
+        (100 * self.common_bytes(other) as u128 / size.max(1) as u128) as u8
     }
 }
 
@@ -75,13 +75,39 @@ pub(crate) fn detect(
     threshold: u8,
     read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
-    Ok(detect_with_work(removed, added, threshold, read_blob)?.0)
+    Ok(detect_with_work(removed, added, threshold, false, read_blob)?.0)
+}
+
+pub(crate) fn copies(
+    sources: &[&IndexEntry],
+    added: &[&IndexEntry],
+    threshold: u8,
+    read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
+) -> Result<BTreeMap<Vec<u8>, Rename>, Error> {
+    Ok(detect_with_work(sources, added, threshold, true, read_blob)?.0)
+}
+
+pub(crate) fn rewrite_scores(old: &[u8], new: &[u8]) -> Option<(u8, u8)> {
+    if old.is_empty() || new.len() < 400 {
+        return None;
+    }
+    let old = Signature::new(old);
+    let new = Signature::new(new);
+    let common = old.common_bytes(&new);
+    let deleted = old.size - common;
+    let changed = deleted.saturating_add(new.size - common);
+    let score = |value, total| (100 * value as u128 / total as u128).min(100) as u8;
+    Some((
+        score(changed, old.size.max(new.size)),
+        score(deleted, old.size),
+    ))
 }
 
 fn detect_with_work(
     removed: &[&IndexEntry],
     added: &[&IndexEntry],
     threshold: u8,
+    reusable: bool,
     mut read_blob: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<(BTreeMap<Vec<u8>, Rename>, usize), Error> {
     let mut exact: BTreeMap<(ObjectId, u32), VecDeque<usize>> = BTreeMap::new();
@@ -110,6 +136,9 @@ fn detect_with_work(
                 exact.get_mut(&key)
             };
             if let Some(source) = sources.and_then(|queue| {
+                if reusable {
+                    return queue.front().copied();
+                }
                 while let Some(source) = queue.pop_front() {
                     if used.insert(source) {
                         return Some(source);
@@ -188,7 +217,7 @@ fn detect_with_work(
     matches.sort_unstable();
     for (std::cmp::Reverse(score), _, source, destination) in matches {
         let entry = added[destination];
-        if !paired.contains_key(&entry.path) && used.insert(source) {
+        if !paired.contains_key(&entry.path) && (reusable || used.insert(source)) {
             paired.insert(
                 entry.path.clone(),
                 Rename {
@@ -227,6 +256,7 @@ mod tests {
                 &removed.iter().collect::<Vec<_>>(),
                 &added.iter().collect::<Vec<_>>(),
                 50,
+                false,
                 |entry| {
                     Ok([
                         b"content shared by every candidate\n".as_slice(),

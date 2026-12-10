@@ -88,7 +88,7 @@ pub(super) fn verify(oid: Oid, object: &Object) -> Result<(), Error> {
 
 /// Inflate exactly one complete zlib stream. The bounded scratch buffer also
 /// gives zlib space to finish its trailer when output lands on the limit.
-pub(super) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn inflate(mut input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let output = inflate_stream(&mut input, limit)?;
     if !input.is_empty() {
         return Err(Error::Malformed("trailing zlib data"));

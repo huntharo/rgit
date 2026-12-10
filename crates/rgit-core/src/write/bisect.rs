@@ -698,7 +698,7 @@ impl Bisect<'_> {
         } else {
             let mut checkout =
                 Checkout::new(local, Some(wt), &old, &target, &changed, true, self.db)?;
-            checkout.require_clean_tree(wt, &old, self.db)?;
+            checkout.require_clean_tree(local, wt, &old, self.db)?;
             checkout.refuse_untracked_overwrites(&old)?;
             checkout
         };

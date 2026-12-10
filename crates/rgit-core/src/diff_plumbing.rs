@@ -141,6 +141,7 @@ impl Repository {
                     path: row.path.clone(),
                     code: row.status,
                     rename: None,
+                    dissimilarity: None,
                 })
                 .collect::<Vec<_>>();
             let mut pairs = detect_renames(&changes, &before, &after, threshold, |entry| {

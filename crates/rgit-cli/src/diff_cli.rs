@@ -6,8 +6,8 @@ use std::{
 
 use clap::Args;
 use rgit_core::{
-    DiffReport, DiffRequest, DiffSource, ObjectId, Repository, diff_no_index,
-    diff_options::{ContentDiff, DiffFilter, Whitespace, WhitespaceError},
+    DiffReport, DiffRequest, DiffSource, ObjectId, Repository, SimilarityOptions, diff_no_index,
+    diff_options::{ContentDiff, DiffAlgorithm, DiffFilter, Whitespace, WhitespaceError},
     diff_plumbing::RawDiff,
     log_show::HistoryDiff,
     store::HashKind,
@@ -16,6 +16,46 @@ use rgit_core::{
 use crate::{
     Result, investigation, os_bytes, pretty, rename_threshold, write_entry_path, write_quoted_path,
 };
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct SimilarityArgs {
+    #[arg(long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "find_copies")]
+    find_copies: Option<String>,
+    #[arg(long)]
+    find_copies_harder: bool,
+    #[arg(long, num_args = 0..=1, default_missing_value = "/", require_equals = true, overrides_with = "break_rewrites")]
+    break_rewrites: Option<String>,
+}
+
+impl SimilarityArgs {
+    pub(crate) fn options(&self) -> Result<SimilarityOptions> {
+        let rewrites = self
+            .break_rewrites
+            .as_deref()
+            .map(|spec| -> Result<_> {
+                let (source, patch) = spec.split_once('/').unwrap_or((spec, ""));
+                let threshold = |value: &str, default| {
+                    if value.is_empty() {
+                        Ok(default)
+                    } else {
+                        rename_threshold(value)
+                    }
+                };
+                Ok((threshold(source, 50)?, threshold(patch, 60)?))
+            })
+            .transpose()?;
+        Ok(SimilarityOptions {
+            copies: self
+                .find_copies
+                .as_deref()
+                .map(rename_threshold)
+                .transpose()?,
+            copies_harder: self.find_copies_harder,
+            rewrites,
+        })
+    }
+}
 
 #[derive(Args)]
 #[group(skip)]
@@ -36,6 +76,8 @@ pub(crate) struct DiffArgs {
     no_renames: bool,
     #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
     find_renames: Option<String>,
+    #[command(flatten)]
+    similarity: SimilarityArgs,
     #[arg(long, conflicts_with = "diff_exclusive")]
     stat: bool,
     #[arg(long, conflicts_with = "diff_exclusive")]
@@ -48,6 +90,16 @@ pub(crate) struct DiffArgs {
     abbrev: Option<usize>,
     #[arg(long)]
     full_index: bool,
+    #[arg(long)]
+    binary: bool,
+    #[arg(long, overrides_with_all = ["patience", "histogram", "minimal"])]
+    diff_algorithm: Option<String>,
+    #[arg(long, overrides_with_all = ["diff_algorithm", "histogram", "minimal"])]
+    patience: bool,
+    #[arg(long, overrides_with_all = ["diff_algorithm", "patience", "minimal"])]
+    histogram: bool,
+    #[arg(long, overrides_with_all = ["diff_algorithm", "patience", "histogram"])]
+    minimal: bool,
     #[arg(short = 'U', long, num_args = 0..=1, default_missing_value = "3", require_equals = true)]
     unified: Option<usize>,
     #[arg(short = 'w', long)]
@@ -102,11 +154,32 @@ impl DiffArgs {
                     .transpose()?
                     .or(self.no_index.then_some(50))
             },
+            similarity: if self.no_renames {
+                SimilarityOptions {
+                    rewrites: self.similarity.options()?.rewrites,
+                    ..SimilarityOptions::default()
+                }
+            } else {
+                self.similarity.options()?
+            },
             content: ContentDiff {
                 context: self.unified.unwrap_or(3),
                 whitespace,
                 ignore_blank_lines: self.ignore_blank_lines,
-                abbreviation: if self.full_index {
+                binary: self.binary,
+                algorithm: if self.patience {
+                    Some(DiffAlgorithm::Patience)
+                } else if self.histogram {
+                    Some(DiffAlgorithm::Histogram)
+                } else if self.minimal {
+                    Some(DiffAlgorithm::Minimal)
+                } else {
+                    self.diff_algorithm
+                        .as_ref()
+                        .map(|name| DiffAlgorithm::parse(name.as_bytes()))
+                        .transpose()?
+                },
+                abbreviation: if self.full_index || self.binary {
                     None
                 } else {
                     Some(self.abbrev.unwrap_or(7))
@@ -145,6 +218,9 @@ impl DiffArgs {
                 repo.object_hash(),
             )
         };
+        for (path, reason) in &report.conversion_warnings {
+            crate::line_ending_warning(path, reason);
+        }
         if !self.quiet {
             self.print(&report, hash, out)?;
         }
@@ -169,7 +245,11 @@ impl DiffArgs {
                     status(
                         out,
                         entry.code,
-                        entry.rename.as_ref().map(|rename| rename.score),
+                        entry
+                            .rename
+                            .as_ref()
+                            .map(|rename| rename.score)
+                            .or(entry.dissimilarity),
                         self.nul,
                     )?;
                     if let Some(rename) = &entry.rename {
@@ -198,7 +278,7 @@ impl DiffArgs {
             }
             if self.raw || self.name_status && self.no_index {
                 status(out, row.status, row.similarity, self.nul)?;
-                if (!self.no_index || row.status == b'R')
+                if (!self.no_index || matches!(row.status, b'R' | b'C'))
                     && let Some(from) = &row.from
                 {
                     path_field(out, from, self.nul)?;

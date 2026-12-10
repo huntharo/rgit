@@ -21,7 +21,7 @@ pub(super) fn save(
     repo: &LocalRepository,
     branch: Option<BranchChange<'_>>,
     paths: &BTreeSet<Vec<u8>>,
-    target: &Tree,
+    checkout: &Checkout,
     snapshot: &IndexSnapshot,
     next_index: Option<&[u8]>,
 ) -> Result<(), Error> {
@@ -31,21 +31,16 @@ pub(super) fn save(
     let mut blobs = BTreeMap::new();
     let mut bytes = 0usize;
     for path in paths {
-        let prior = image_at(wt, path, repo.hash(), true)?;
-        if let Some((leaf, data)) = prior {
+        if let Some((leaf, data)) = image_at(wt, path, repo.hash(), true)? {
             before.insert(path.clone(), leaf);
-            if target.get(path) != Some(&leaf)
-                && let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(leaf.oid)
-            {
-                bytes = bytes.saturating_add(data.len());
-                if bytes > DATA_LIMIT {
-                    return Err(WorkflowError::Limit("checkout recovery bytes").into());
-                }
-                slot.insert(data);
-            }
+            remember(&mut blobs, &mut bytes, leaf.oid, data)?;
         }
-        if let Some(&leaf) = target.get(path) {
-            after.insert(path.clone(), leaf);
+    }
+    for (path, leaf, data) in checkout.projected_files() {
+        let id = super::super::hash_object(repo.hash(), crate::ObjectKind::Blob, data)?.oid();
+        after.insert(path.to_vec(), Leaf { oid: id, ..leaf });
+        if id != leaf.oid {
+            remember(&mut blobs, &mut bytes, id, data.to_vec())?;
         }
     }
     let original = snapshot.bytes();
@@ -110,6 +105,22 @@ pub(super) fn save(
     lock.write_all(&data)?;
     lock.commit()?;
     failpoint("checkout.journal-published")
+}
+
+fn remember(
+    blobs: &mut BTreeMap<Oid, Vec<u8>>,
+    size: &mut usize,
+    id: Oid,
+    data: Vec<u8>,
+) -> Result<(), Error> {
+    if let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(id) {
+        *size = size.saturating_add(data.len());
+        if *size > DATA_LIMIT {
+            return Err(WorkflowError::Limit("checkout recovery bytes").into());
+        }
+        slot.insert(data);
+    }
+    Ok(())
 }
 
 pub(super) fn clear(repo: &LocalRepository) -> Result<(), Error> {

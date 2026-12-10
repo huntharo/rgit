@@ -158,6 +158,7 @@ pub mod check_meta;
 pub mod cherry;
 pub mod describe;
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
+mod conversion;
 mod diff;
 mod diff_no_index;
 pub mod diff_options;
@@ -167,7 +168,7 @@ pub mod history_filter;
 pub mod patch_exchange;
 pub mod patch_id;
 pub mod plumbing;
-pub use diff::{DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource};
+pub use diff::{DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource, SimilarityOptions};
 pub use diff_no_index::diff_no_index;
 
 mod graph;
@@ -223,6 +224,7 @@ pub enum Error {
     },
     GraphCycle,
     UnsupportedHistory(&'static str),
+    OctopusConflict,
     UnsupportedCapability(&'static str),
     InvalidPath(Vec<u8>),
     /// Another writer holds this lock file; nothing was changed.
@@ -274,6 +276,7 @@ impl std::fmt::Display for Error {
             Self::UnsupportedHistory(feature) => {
                 write!(f, "unsupported history feature: {feature}")
             }
+            Self::OctopusConflict => f.write_str("Simple merge did not work"),
             Self::Locked(path) => write!(
                 f,
                 "unable to create '{}': lock file exists; another rgit or git process may be running",

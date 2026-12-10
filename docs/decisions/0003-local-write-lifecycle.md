@@ -234,3 +234,21 @@ In-place trailer editing stages the replacement in the file's anchored
 parent directory, preserves its permissions, and verifies the original
 identity and bytes under its lock before publication. Each file is
 published independently when the invocation contains multiple files.
+
+
+## Binary apply, checkout projection, and octopus merge (PWR-443)
+
+Binary apply validates full blob names and bounds decoded literals and
+deltas before publication. The apply journal names physical working-tree
+images separately from the canonical blobs in the prepared index. Checkout
+uses the same physical-image rule when working-tree encodings or line
+endings differ from the blob. A recovery process compares anchored file
+bytes against the captured previous and next images, and can finish a
+worktree transition even if attribute files have already changed.
+
+Octopus merge plans every step against its in-memory result before creating
+the integration journal or writing merge objects. Conflict refusal leaves
+the original checkout, index and refs in place. A clean sequence uses the
+normal merge checkout, index and CAS ref publication. The journal retains
+the whole parent list, and advances directly to completion after the
+single resulting commit is published.

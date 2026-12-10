@@ -468,13 +468,21 @@ fn integer(
     Ok(value)
 }
 
-pub(super) fn apply_delta(base: &[u8], mut delta: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
+    apply_delta_bounded(base, delta, OBJECT_LIMIT)
+}
+
+pub(crate) fn apply_delta_bounded(
+    base: &[u8],
+    mut delta: &[u8],
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
     let source = integer(&mut delta, true, 0, 0)?;
     let target = integer(&mut delta, true, 0, 0)?;
     if source != base.len() as u64 {
         return Err(Error::Malformed("delta base size"));
     }
-    if target > OBJECT_LIMIT as u64 {
+    if target > limit as u64 {
         return Err(Error::Limit("delta result size"));
     }
     let mut result = Vec::new();

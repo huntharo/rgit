@@ -125,6 +125,7 @@ pub struct HistoryOptions<'a> {
     pub filters: FilterOptions,
     pub paths: &'a [Vec<u8>],
     pub diff: HistoryDiff,
+    pub similarity: crate::SimilarityOptions,
     pub graph: bool,
     pub pickaxe: Option<&'a [u8]>,
     pub pickaxe_all: bool,
@@ -212,6 +213,7 @@ impl Repository {
                 filters: FilterOptions::default(),
                 paths,
                 diff,
+                similarity: crate::SimilarityOptions::default(),
                 graph: topo,
                 pickaxe: None,
                 pickaxe_all: false,
@@ -237,6 +239,23 @@ impl Repository {
         decorate: Decorate,
         abbreviation: Option<usize>,
     ) -> Result<Vec<ShowObject>, Error> {
+        self.show_object_with_similarity(
+            revision,
+            diff,
+            decorate,
+            abbreviation,
+            crate::SimilarityOptions::default(),
+        )
+    }
+
+    pub fn show_object_with_similarity(
+        &self,
+        revision: &BStr,
+        diff: HistoryDiff,
+        decorate: Decorate,
+        abbreviation: Option<usize>,
+        similarity: crate::SimilarityOptions,
+    ) -> Result<Vec<ShowObject>, Error> {
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut shown = Vec::new();
@@ -253,7 +272,8 @@ impl Repository {
                     {
                         parents.clear();
                     }
-                    let mut entry = self.history_entry(id, data, parents, diff, abbreviation)?;
+                    let mut entry =
+                        self.history_entry(id, data, parents, diff, abbreviation, similarity)?;
                     entry.source = revision.to_vec();
                     entry.decorations = self
                         .log_decorations(decorate)?
@@ -296,6 +316,7 @@ impl Repository {
         parents: Vec<ObjectId>,
         style: HistoryDiff,
         abbreviation: Option<usize>,
+        similarity: crate::SimilarityOptions,
     ) -> Result<HistoryEntry, Error> {
         let (diff, files) = if style != HistoryDiff::None && parents.len() <= 1 {
             let mut changes = crate::history_filter::TreeChanges::new(self)?;
@@ -308,14 +329,33 @@ impl Repository {
                 })
                 .transpose()?;
             let mut rows = changes.between(old, tree, &[])?;
-            let renames = changes.renames(&rows)?;
-            for (path, rename) in &renames {
-                let before = rows.remove(&rename.from).and_then(|row| row.before);
-                if let Some(row) = rows.get_mut(path) {
-                    row.before = before;
+            if similarity.rewrites.is_some()
+                || similarity.copies.is_some()
+                || similarity.copies_harder
+            {
+                crate::history_filter::render_classified_history(
+                    self,
+                    &mut changes.objects,
+                    rows,
+                    old,
+                    style,
+                    similarity,
+                )?
+            } else {
+                let renames = changes.renames(&rows)?;
+                for (path, rename) in &renames {
+                    let before = rows.remove(&rename.from).and_then(|row| row.before);
+                    if let Some(row) = rows.get_mut(path) {
+                        row.before = before;
+                    }
                 }
+                crate::history_filter::render_history_diff(
+                    &mut changes.objects,
+                    rows,
+                    &renames,
+                    style,
+                )?
             }
-            crate::history_filter::render_history_diff(&mut changes.objects, rows, &renames, style)?
         } else {
             (CommitDiff::default(), Vec::new())
         };

@@ -91,6 +91,13 @@ impl Repository {
             archive.entry(prefix, b'5', 0o755, b"", b"")?;
         }
         let mut objects = InspectionObjects::new(self, &common)?;
+        let conversion = crate::conversion::Config::read(&self.inner)?;
+        let (_, info) = crate::write::read_info_metadata(&common)?;
+        let mut attributes = crate::write::MetadataSnapshot::new(
+            self.config_bool("core.ignorecase")?.unwrap_or(false),
+            None,
+            info,
+        );
         let mut selection = PathSelection::new(paths);
         let mut pending = vec![(Vec::new(), TreeMode::Tree, tree, 0, selection.all)];
         let mut zip_directories: Vec<(usize, Vec<u8>)> = Vec::new();
@@ -131,7 +138,26 @@ impl Repository {
                         }
                     }
                     let data = read_kind(&mut objects, id, ObjectKind::Tree)?;
-                    for entry in decode_tree(&data, self.object_hash())?.into_iter().rev() {
+                    let entries = decode_tree(&data, self.object_hash())?;
+                    attributes.mark_directory(&path);
+                    if let Some(entry) = entries.iter().find(|entry| {
+                        entry.name == b".gitattributes"
+                            && matches!(entry.mode, TreeMode::File | TreeMode::Executable)
+                    }) {
+                        let rules = read_kind(&mut objects, entry.oid.into(), ObjectKind::Blob)?;
+                        if rules.len() > 8 * 1024 * 1024 {
+                            return Err(Error::UnsupportedCapability(
+                                "oversized archive attributes",
+                            ));
+                        }
+                        let name = if path.is_empty() {
+                            b".gitattributes".to_vec()
+                        } else {
+                            [path.as_slice(), b"/.gitattributes"].concat()
+                        };
+                        attributes.insert(name, rules);
+                    }
+                    for entry in entries.into_iter().rev() {
                         let child = if path.is_empty() {
                             entry.name.to_vec()
                         } else {
@@ -142,6 +168,11 @@ impl Repository {
                 }
                 TreeMode::File | TreeMode::Executable => {
                     let data = read_kind(&mut objects, id, ObjectKind::Blob)?;
+                    let data = crate::conversion::Conversion::new(
+                        conversion,
+                        &attributes.attributes(&path)?,
+                    )?
+                    .checkout(data)?;
                     let permissions = if mode == TreeMode::Executable {
                         0o755
                     } else {

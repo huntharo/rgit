@@ -1,6 +1,54 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-FS-443": {
+      "statement": "Diff algorithms produce applicable patches, and copy and rewrite classification agree with C Git across both hash and reference formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::diff_algorithms_copy_and_rewrite_outputs_match_git"
+    },
+    "REQ-FS-444": {
+      "statement": "Git and rgit apply each other’s forward and reverse binary patches across both hash and reference formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::binary_patches_apply_in_both_directions_across_formats"
+    },
+    "REQ-WRITE-443": {
+      "statement": "A clean octopus publishes one commit with ordered parents. A conflicted octopus preserves the index, worktree and refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::octopus_parent_order_and_conflict_refusal_match_git"
+    },
+    "REQ-MERGE-443": {
+      "statement": "A directory move resolves or records the adding side’s conflict stage according to merge.directoryRenames.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::directory_rename_modes_match_git_index_and_worktree"
+    },
+    "REQ-FS-445": {
+      "statement": "Checkout and archive project canonical UTF-8 and LF blobs into the requested worktree bytes. Unsupported encodings fail before staging.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::attributes_round_trip_through_index_checkout_and_archive"
+    },
+    "REQ-FS-446": {
+      "statement": "Safe CRLF checks reject irreversible staging, warn when configured and report a warning-only worktree diff.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::safecrlf_warns_or_refuses_the_same_mixed_endings_as_git"
+    },
+    "REQ-WRITE-444": {
+      "statement": "Binary apply and octopus merge recover from interruption after publishing worktree or index effects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::binary_apply_and_octopus_resume_from_publication_cuts"
+    },
+    "REQ-APFS-443": {
+      "statement": "Binary apply and transformed add publish correct bytes, and octopus refuses dirty tracked bytes, with a live shared mapping and after the mapping is closed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::native_apfs_binary_and_transformed_index_publication"
+    },
     "REQ-FS-892": {
       "statement": "Metadata porcelain agrees with C Git across both object formats and ref stores, including identity mapping, trailers and symbolic names.",
       "tier": "os_oracle",

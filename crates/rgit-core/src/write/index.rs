@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 
+use crate::conversion::{Config as ConversionConfig, Conversion, has_crlf};
 use crate::inspection::{IndexState, Stat, StoredEntry, Time};
 use crate::store::attributes::Attribute;
 
@@ -37,6 +38,7 @@ use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 pub struct AddOutcome {
     pub staged: Vec<Vec<u8>>,
     pub removed: Vec<Vec<u8>>,
+    pub warnings: Vec<(Vec<u8>, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -152,8 +154,7 @@ struct AddConfig {
     filemode: bool,
     ignorecase: bool,
     precompose: bool,
-    autocrlf: bool,
-    safecrlf_die: bool,
+    conversion: ConversionConfig,
     resolve_conflicts: bool,
     tracked_only: bool,
     force: bool,
@@ -171,6 +172,8 @@ enum Change {
         id: ObjectId,
         stat: Stat,
         symlink: bool,
+        conversion: Conversion,
+        keep_crlf: bool,
     },
     Remove,
 }
@@ -180,9 +183,25 @@ pub(super) struct Prepared {
     pub(super) snapshot: Option<Vec<u8>>,
     pub(super) state: IndexState,
     /// Blobs to make durable before the index names them.
-    pub(super) blobs: Vec<(Vec<u8>, ObjectId, bool)>,
+    pub(super) blobs: Vec<StagedBlob>,
     outcome: AddOutcome,
     pub(super) changed: bool,
+}
+
+pub(super) struct StagedBlob {
+    path: Vec<u8>,
+    pub(super) id: ObjectId,
+    symlink: bool,
+    conversion: Conversion,
+    keep_crlf: bool,
+}
+
+impl StagedBlob {
+    fn read(&self, worktree: &Anchor) -> Result<Vec<u8>, Error> {
+        let (data, _, _) = read_worktree(worktree, &self.path, self.symlink)?;
+        let decoded = self.conversion.encoding.decode(data)?;
+        Ok(self.conversion.clean(decoded, self.keep_crlf, false)?.0)
+    }
 }
 
 impl Repository {
@@ -275,9 +294,10 @@ impl Repository {
         prepared: &Prepared,
     ) -> Result<(), Error> {
         let mut seen = HashSet::new();
-        for (path, id, symlink) in &prepared.blobs {
+        for blob in &prepared.blobs {
+            let StagedBlob { path, id, .. } = blob;
             if seen.insert(*id) && !self.object_is_durable(&anchors.common, id)? {
-                let (data, _, _) = read_worktree(worktree, path, *symlink)?;
+                let data = blob.read(worktree)?;
                 if super::hash_object(prepared.state.hash, ObjectKind::Blob, &data)? != *id {
                     return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
                 }
@@ -299,23 +319,12 @@ impl Repository {
         if flag("core.sparseCheckout", false)? || flag("index.sparse", false)? {
             return Err(Error::UnsupportedCapability("sparse checkout"));
         }
-        let is_input = |key: &str| {
-            self.config_value(key)
-                .is_some_and(|value| value.eq_ignore_ascii_case(b"input"))
-        };
-        let is_warn = |key: &str| {
-            self.config_value(key)
-                .is_some_and(|value| value.eq_ignore_ascii_case(b"warn"))
-        };
-        let autocrlf = is_input("core.autocrlf") || flag("core.autocrlf", false)?;
-        let safecrlf_die = !is_warn("core.safecrlf") && flag("core.safecrlf", false)?;
         Ok(AddConfig {
             symlinks: flag("core.symlinks", true)?,
             filemode: flag("core.fileMode", true)?,
             ignorecase: flag("core.ignoreCase", false)?,
             precompose: flag("core.precomposeUnicode", false)?,
-            autocrlf,
-            safecrlf_die,
+            conversion: ConversionConfig::read(&self.inner)?,
             resolve_conflicts: false,
             tracked_only: false,
             force: false,
@@ -343,9 +352,9 @@ impl Repository {
             .transpose()?;
         let mut actions = Vec::new();
         let mut paths = BTreeMap::new();
-        for (path, id, symlink) in &prepared.blobs {
-            let oid = id.oid();
-            if paths.insert(oid, (path, *symlink)).is_none() {
+        for blob in &prepared.blobs {
+            let oid = blob.id.oid();
+            if paths.insert(oid, blob).is_none() {
                 actions.push(ObjectAction::Install(oid));
             }
         }
@@ -365,13 +374,12 @@ impl Repository {
                     if self.object_is_durable(anchors.common, &id)? {
                         continue;
                     }
-                    let &(path, symlink) = paths.get(&oid).ok_or_else(invalid_plan)?;
-                    let (data, _, _) = read_worktree(anchors.worktree, path, symlink)?;
-                    let written =
-                        self.write_loose_object_at(anchors.common, ObjectKind::Blob, &data)?;
-                    if written != id {
-                        return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
+                    let blob = paths.get(&oid).ok_or_else(invalid_plan)?;
+                    let data = blob.read(anchors.worktree)?;
+                    if super::hash_object(hash, ObjectKind::Blob, &data)? != id {
+                        return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
                     }
+                    self.write_loose_object_at(anchors.common, ObjectKind::Blob, &data)?;
                 }
                 Effect::RequireDurableObject(_) => {
                     // Installation or the already-present check above
@@ -471,7 +479,29 @@ impl Repository {
             expander.expand(spec)?;
         }
 
+        for entry in &state.entries {
+            if entry.stage == 0
+                && !entry.intent_to_add
+                && entry.mode & 0o170000 == 0o100000
+                && entry.path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
+                && metadata.bytes(&entry.path).is_none()
+                && crate::status::tracked_parents(wt, &entry.path, |_| Ok(()))?
+            {
+                let object = self.read_object_at(anchors.common, entry.id)?;
+                if object.kind != rgit_kernel::oid::ObjectKind::Blob {
+                    return Err(crate::inspection::store_corrupt(
+                        "index attribute object is not a blob",
+                    ));
+                }
+                if object.data.len() as u64 > METADATA_LIMIT {
+                    return Err(Error::UnsupportedCapability("oversized indexed attributes"));
+                }
+                metadata.insert(entry.path.clone(), object.data);
+            }
+        }
+
         // Read, check and hash everything that will be staged.
+        let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
         for path in selected.iter().chain(fresh.iter()) {
             let is_tracked = selected.contains(path);
@@ -498,14 +528,39 @@ impl Repository {
             } else {
                 file_mode(config, existing, executable)
             };
-            if !symlink {
+            let conversion = if symlink {
+                Conversion::IDENTITY
+            } else {
                 let attributes = metadata.attributes(path)?;
-                if let Some(reason) = conversion_refusal(&attributes, &data, config) {
+                if let Some(reason) = conversion_refusal(&attributes, &data) {
                     return Err(refuse(AddRefusal::Conversion {
                         path: path.clone(),
                         reason,
                     }));
                 }
+                Conversion::new(config.conversion, &attributes)?
+            };
+            let decoded = conversion.encoding.decode(data)?;
+            let mut keep_crlf = false;
+            if conversion.automatic_crlf(&decoded)
+                && let Some(entry) = tracked
+                    .get(path)
+                    .and_then(|slot| slot.stage0)
+                    .map(|index| &state.entries[index])
+                && !entry.intent_to_add
+                && entry.mode & 0o170000 == 0o100000
+            {
+                let object = self.read_object_at(anchors.common, entry.id)?;
+                if object.kind != rgit_kernel::oid::ObjectKind::Blob {
+                    return Err(crate::inspection::store_corrupt(
+                        "index conversion object is not a blob",
+                    ));
+                }
+                keep_crlf = has_crlf(&object.data);
+            }
+            let (data, warning) = conversion.clean(decoded, keep_crlf, true)?;
+            if let Some(warning) = warning {
+                outcome.warnings.push((path.clone(), warning));
             }
             let id = super::hash_object(state.hash, ObjectKind::Blob, &data)?;
             changes.insert(
@@ -515,6 +570,8 @@ impl Repository {
                     id,
                     stat,
                     symlink,
+                    conversion,
+                    keep_crlf,
                 },
             );
         }
@@ -550,7 +607,6 @@ impl Repository {
         }
 
         // Classify and drop no-op restages.
-        let mut outcome = AddOutcome::default();
         changes.retain(|path, change| {
             let existing = tracked
                 .get(path)
@@ -588,7 +644,19 @@ impl Repository {
         let blobs = changes
             .iter()
             .filter_map(|(path, change)| match change {
-                Change::Stage { id, symlink, .. } => Some((path.clone(), *id, *symlink)),
+                Change::Stage {
+                    id,
+                    symlink,
+                    conversion,
+                    keep_crlf,
+                    ..
+                } => Some(StagedBlob {
+                    path: path.clone(),
+                    id: *id,
+                    symlink: *symlink,
+                    conversion: *conversion,
+                    keep_crlf: *keep_crlf,
+                }),
                 Change::Remove => None,
             })
             .collect();
@@ -803,40 +871,18 @@ fn check_spelling(
     Ok(())
 }
 
-/// Builtin conversions that `git add` would apply. Content for which the
-/// conversion is the identity is staged verbatim; anything else is refused.
+/// Refuse external filters and keyword expansion before staging.
 fn conversion_refusal(
     attributes: &BTreeMap<Vec<u8>, Attribute>,
     data: &[u8],
-    config: AddConfig,
 ) -> Option<&'static str> {
     let attr = |key: &[u8]| attributes.get(key).unwrap_or(&Attribute::Unspecified);
     let enabled = |attr: &Attribute| matches!(attr, Attribute::Set | Attribute::Value(_));
     if enabled(attr(b"filter")) {
         return Some("a filter driver");
     }
-    if enabled(attr(b"working-tree-encoding")) {
-        return Some("working-tree-encoding conversion");
-    }
     if enabled(attr(b"ident")) && contains(data, b"$Id") {
         return Some("ident keyword collapsing");
-    }
-    let text_like = match attr(b"text") {
-        Attribute::Unspecified => attr(b"crlf"),
-        text => text,
-    };
-    let converts = match text_like {
-        Attribute::Unset => false,
-        Attribute::Set | Attribute::Value(_) => true,
-        Attribute::Unspecified => enabled(attr(b"eol")) || config.autocrlf,
-    };
-    if converts {
-        if contains(data, b"\r\n") {
-            return Some("end-of-line conversion");
-        }
-        if config.safecrlf_die && data.contains(&b'\n') {
-            return Some("a core.safecrlf round-trip check");
-        }
     }
     None
 }
@@ -1486,6 +1532,10 @@ impl MetadataSnapshot {
             _ => {}
         }
         self.files.insert(relative, bytes);
+    }
+
+    pub(crate) fn mark_directory(&mut self, directory: &[u8]) {
+        self.scanned.insert(directory.to_vec());
     }
 
     pub(crate) fn bytes(&self, path: &[u8]) -> Option<&[u8]> {

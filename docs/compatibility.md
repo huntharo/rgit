@@ -177,7 +177,7 @@ worktree or index values. C Git can resume or reset a completed transition.
 
 | Invocation | Contract |
 | --- | --- |
-| `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path and content bytes. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. |
+| `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path bytes and apply the working-tree conversion rules. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. |
 | `format-patch [-o <dir>\|--stdout] [-n <count>] [<base>..<tip>\|<revision>]` | Emit deterministic UTF-8 patch mail for linear history, with per-commit diffstats. By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [--continue\|--skip\|--abort] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages. Files refs, SHA-1 and SHA-256, and a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. |
 | `grep [-n] [-i] [-l\|-c] [-F] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked regular worktree files or committed trees. Exit 0 on matches, 1 on no match, and 128 on a search error. Skip files containing NUL. Case folding and character classes are ASCII. |
@@ -199,10 +199,9 @@ clearing its stale locks. See [ADR 0003](decisions/0003-local-write-lifecycle.md
 Mailbox replay records the expected commit before applying its checkout and
 updating the ref. Replay recognizes an already-published commit and advances
 past it. Its state is private to rgit under `rebase-apply`. Patch mail exchange
-covers C Git's Git-style mbox output. Multipart messages, binary and copy
-patches, merge commits, empty commits, and nonidentity checkout conversions
-are outside this slice. Reports and patch rendering can differ in whitespace
-and hunk selection.
+covers C Git's Git-style mbox output. Multipart messages, copy patches, merge
+commits and empty commits are outside this slice. Reports and patch rendering
+can differ in whitespace and hunk selection.
 
 Basic grep expressions support literals, dot, brackets and ASCII classes,
 anchors, and repetition with `*`. Grouping, backreferences, and regex
@@ -304,7 +303,10 @@ intent-to-add, mode/type changes and all seven conflict stage combinations.
 Status detects renames by default and accepts `--no-renames`. Status pathspecs and long human output are outside this slice.
 
 Diffs support text patches, binary change notices, modes and symlink targets.
-Patches preserve raw content bytes. Binary patches, copy detection, combined conflict patches and submodule content diffs are outside this slice. See
+`diff --binary` emits reversible Git binary patches with literal hunks and full
+object IDs. Apply accepts Git literal and pack-delta hunks and verifies the
+full preimage and postimage IDs before worktree or index publication.
+Combined conflict patches and submodule content diffs remain unsupported. See
 [revision diff and literal path filtering](#investigation-and-interchange-experimental). Name output can report conflicts
 as U; requesting an unsupported patch is an error before any stdout is written.
 `--no-ext-diff` and `--no-textconv` are accepted; drivers and textconv are never
@@ -356,11 +358,9 @@ unchanged). This follows the objects-before-names rule.
   repositories and gitlinks, skip-worktree and assume-unchanged entries,
   conflicted entries, and case-fold or Unicode-normalization spelling
   collisions when `core.ignorecase`/`core.precomposeunicode` is set.
-- Content: any `filter` or `working-tree-encoding` attribute; `ident` when the
-  content contains `$Id`; text/EOL/`core.autocrlf` settings that would convert
-  the content, and `core.safecrlf=true` content it would reject. Content whose
-  conversion is the identity (for example `text=auto` with LF only) is staged
-  verbatim.
+- Content: any `filter` attribute, `ident` when the content contains `$Id`,
+  unknown encodings, malformed encoded input, and irreversible line-ending
+  conversion with `core.safecrlf=true`.
 - Commit: unmerged or intent-to-add entries, gitlinks, a HEAD outside
   `refs/heads/`, symbolic or symlinked branch refs, identities containing `<`,
   `>`, newline or NUL, a NUL in the message, and an unchanged tree without
@@ -515,6 +515,31 @@ with mtime and ctime preserved, are staged and committed by a fresh `rgit add`
 and `rgit commit`. Same-second edits after `add` remain visible to `status` and
 the next `add`. Crash durability on power loss is not tested.
 
+## Working-tree conversion (experimental)
+
+For regular files, `add`, `status`, `diff`, checkout, switch, merge, apply and
+archive share built-in line-ending and encoding conversion. Git blobs store
+the canonical input after decoding and line-ending normalization. Checkout
+and archive apply line-ending expansion before encoding output. Symlink
+targets stay byte-preserving.
+
+Supported attributes are `text`, `-text`, `text=auto`, `eol=lf`,
+`eol=crlf` and `working-tree-encoding`. Repository-local `core.autocrlf`,
+`core.eol` and `core.safecrlf` are supported. Automatic classification
+preserves binary content and respects pre-existing CRLF blobs in the index.
+`core.safecrlf=true` rejects an irreversible line-ending conversion during
+staging, and `warn` reports the change while staging it. Worktree diff uses the
+same warning for a changed file when `core.safecrlf` is unset, true or warn.
+
+Encoding names are matched case-insensitively. The supported names are
+`UTF-8`, `UTF-8-BOM`, `UTF-16`, `UTF-16LE`, `UTF-16BE`,
+`UTF-16LE-BOM` and `UTF-16BE-BOM`. UTF-16 requires a BOM for the
+generic or BOM-marked variants and checks byte order on explicit-endian
+variants. The generic UTF-16 output BOM follows the platform convention.
+Some C Git builds lack names for the explicit BOM aliases. Malformed UTF,
+incorrect BOMs, and other encodings are refused. No external codec or
+filter is run.
+
 ## History integration (experimental)
 
 Integration supports SHA-1 and SHA-256 worktrees using files refs or a
@@ -574,11 +599,24 @@ a non-editor workflow. Skipping a stopped target leaves its following fold
 actions in the replay plan, as in C Git. Interactive editing and the `amend:` and `reword:`
 fixup modes are outside this slice.
 
-The supported history is bounded to one best merge base, linear replay
-of at most 10,000 commits, and a text edit matrix of at most 16 million cells.
-Octopus merges, rename detection, interactive rebase, replay of merge
-commits, revision ranges for pick/revert, autostash, custom merge drivers
-and conflict styles, hooks, and checkout conversions are excluded. Clone,
+Merge accepts up to 32 heads. It plans an octopus in memory, refuses
+conflicted steps before publishing state, and writes one commit with the
+remaining parent IDs in argument order. Each step requires a single best
+base. The existing integration journal records and recovers the final
+publication.
+
+`merge.directoryRenames` accepts `false`, `true` and `conflict` (default).
+When file rename pairs establish a directory move, additions from the other
+side can follow that move. In conflict mode the proposed destination holds
+the file and the index records the adding side's unmerged stage. Detection
+uses bounded file similarity and unambiguous directory destinations.
+Ambiguous mappings and occupied destinations are left at their original
+paths.
+
+Other history limits include linear replay of at most 10,000 commits and a
+text edit matrix of at most 16 million cells. Interactive rebase, replay of
+merge commits, revision ranges for pick/revert, autostash, custom merge
+drivers and custom conflict styles remain outside this slice. Clone,
 fetch and pull retain the transport capability exclusions. Replayed
 commits whose trees equal the current tree are dropped. Status and diff
 retain their command-specific contracts above, including the combined
@@ -1208,7 +1246,17 @@ or `--name-status`. Combined merge diffs remain outside this surface.
 `diff` supports those statistics and name outputs plus `--raw`, `-U<n>`
 (`--unified=<n>`), `-w`, `-b`, `--ignore-blank-lines` and `--diff-filter`.
 Rename detection uses the existing explicit `-M` or `--find-renames`
-options. `--check` reports added conflict markers and whitespace errors.
+options. `diff`, `log`, and `show` also accept `-C`,
+`--find-copies[=<n>]`, `--find-copies-harder` and
+`--break-rewrites[=<n>[/<m>]]` (`-B`). Similarity candidate work is bounded,
+so ambiguous or low-overlap pairs can differ from C Git.
+
+`diff` selects line alignment with `--diff-algorithm` (`myers`,
+`minimal`, `patience`, or `histogram`), the aliases `--minimal`,
+`--patience` and `--histogram`, or the repository's `diff.algorithm` setting.
+Explicit options override configuration. Large adversarial inputs may use
+a coarse replacement hunk after the alignment work budget. `--check` reports
+added conflict markers and whitespace errors.
 It sets exit-status bit 2. `--exit-code` and `--no-index` set bit 1 when
 differences are found.
 
