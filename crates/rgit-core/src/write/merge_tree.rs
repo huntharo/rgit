@@ -61,6 +61,8 @@ impl Repository {
         let [base, left, right] =
             [base_id, ours_id, theirs_id].map(|id| tree_root(self, &mut objects, id));
         let (base, left, right) = (base?, left?, right?);
+        let style = self.conflict_style()?;
+        let base_label = base_id.to_string().as_bytes()[..7].to_vec();
         if left == right || base == left || base == right {
             return Ok(MergeTree {
                 id: if base == left { right } else { left },
@@ -166,10 +168,7 @@ impl Repository {
                     if matches!(
                         attrs.get(b"conflict-marker-size".as_slice()),
                         Some(Attribute::Value(_))
-                    ) || self
-                        .config_value("merge.conflictstyle")
-                        .is_some_and(|style| !style.eq_ignore_ascii_case(b"merge"))
-                    {
+                    ) {
                         return Err(Error::UnsupportedCapability(
                             "custom merge conflict markers",
                         ));
@@ -190,8 +189,19 @@ impl Repository {
                                 "custom default merge driver",
                             ));
                         }
-                        _ => merge::merge_blob(&old, &left, &right, ours.as_ref(), theirs.as_ref())
-                            .map_err(|_| WorkflowError::Limit("three-way line matrix"))?,
+                        _ => merge::merge_blob_styled(
+                            &old,
+                            &left,
+                            &right,
+                            merge::MergeLabels {
+                                ours: ours.as_ref(),
+                                base: &base_label,
+                                theirs: theirs.as_ref(),
+                            },
+                            style,
+                            7,
+                        )
+                        .map_err(|_| WorkflowError::Limit("three-way line matrix"))?,
                     };
                     if outcome == BlobPlan::BinaryConflict {
                         plan.messages.push(message(

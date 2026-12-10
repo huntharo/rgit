@@ -12,7 +12,7 @@ use crate::{
 pub(crate) mod binary;
 pub(crate) mod mail;
 mod select;
-pub use mail::mail_header;
+pub use mail::{HeaderKind, encode_header, mail_header};
 pub(crate) use select::select;
 
 const PATCH_LIMIT: usize = 128 * 1024 * 1024;
@@ -23,6 +23,9 @@ pub struct FilePatch {
     pub new: Option<Vec<u8>>,
     pub old_mode: Option<u32>,
     pub new_mode: Option<u32>,
+    /// Abbreviated preimage and postimage blob IDs from the `index` line,
+    /// used to reconstruct a base tree for a three-way fallback.
+    pub(crate) ids: Option<(Vec<u8>, Vec<u8>)>,
     hunks: Vec<Hunk>,
     binary: Option<binary::BinaryPatch>,
 }
@@ -123,6 +126,9 @@ impl FilePatch {
 
     fn reverse(&mut self) {
         std::mem::swap(&mut self.old, &mut self.new);
+        if let Some((old, new)) = &mut self.ids {
+            std::mem::swap(old, new);
+        }
         std::mem::swap(&mut self.old_mode, &mut self.new_mode);
         if let Some(binary) = &mut self.binary {
             std::mem::swap(&mut binary.old, &mut binary.new);
@@ -403,11 +409,20 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
         if binary.is_none() && hunks.is_empty() && old == new && old_mode == new_mode {
             return Err(invalid());
         }
+        let index_ids = ids
+            .and_then(|ids| split_once(ids, b'.'))
+            .and_then(|(left, right)| Some((left.to_vec(), right.strip_prefix(b".")?.to_vec())))
+            .filter(|(left, right)| {
+                [left, right]
+                    .iter()
+                    .all(|id| !id.is_empty() && id.iter().all(u8::is_ascii_hexdigit))
+            });
         let mut patch = FilePatch {
             old,
             new,
             old_mode,
             new_mode,
+            ids: index_ids,
             hunks,
             binary,
         };
@@ -649,6 +664,81 @@ impl Repository {
         }
         patches.reverse();
         Ok(patches)
+    }
+}
+
+impl Repository {
+    /// The combined diffstat and patch from `base` to `tip`, for a cover letter.
+    pub fn series_diff(
+        &self,
+        base: Option<ObjectId>,
+        tip: ObjectId,
+    ) -> Result<(Vec<FileStat>, Vec<u8>), Error> {
+        let common = self.common_anchor()?;
+        let stats = self
+            .compare_trees(&common, base, tip, &[], HistoryDiff::Stat)?
+            .stats;
+        let patch = self
+            .compare_trees(&common, base, tip, &[], HistoryDiff::Patch)?
+            .patch;
+        Ok((stats, patch))
+    }
+
+    /// Resolve `--base` for a series whose first patch has parent `parent`.
+    /// Returns the base and the stable patch IDs of the commits between the
+    /// base and that parent, newest first.
+    pub fn series_base(
+        &self,
+        base: &BStr,
+        parent: Option<ObjectId>,
+    ) -> Result<(ObjectId, Vec<ObjectId>), Error> {
+        let base = self.resolve(base)?;
+        let base: ObjectId = self
+            .inner
+            .object_database()?
+            .peel(base.oid(), crate::store::ObjectKind::Commit)?
+            .0
+            .into();
+        let common = self.common_anchor()?;
+        let mut reader = ObjectReader::new(self)?;
+        let mut ids = Vec::new();
+        let mut current = parent;
+        while current != Some(base) {
+            let Some(id) = current else {
+                return Err(Error::UnsupportedCapability(
+                    "base commit should be the ancestor of revision list",
+                ));
+            };
+            if ids.len() >= 10_000 {
+                return Err(Error::UnsupportedCapability("format-patch base distance"));
+            }
+            let object = reader.by_id(id)?;
+            let commit = Commit::parse(&object.data, self.object_hash())?;
+            if commit.parents.len() > 1 {
+                return Err(Error::UnsupportedCapability(
+                    "format-patch base requires linear history",
+                ));
+            }
+            let next = commit.parents.first().copied();
+            let patch = self
+                .compare_trees(&common, next, id, &[], HistoryDiff::Patch)?
+                .patch;
+            let mut found = None;
+            crate::patch_id::read(
+                patch.as_slice(),
+                self.object_hash(),
+                crate::patch_id::Mode::Stable,
+                |patch_id| {
+                    found = Some(patch_id.patch);
+                    Ok(())
+                },
+            )?;
+            if let Some(found) = found {
+                ids.push(found);
+            }
+            current = next;
+        }
+        Ok((base, ids))
     }
 }
 

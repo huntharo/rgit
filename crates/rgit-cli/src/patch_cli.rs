@@ -7,7 +7,7 @@ use std::{
 
 use clap::{Args, Subcommand};
 use rgit_core::{
-    Repository,
+    BStr, Repository,
     log_show::{Commit, CommitDiff},
     patch_exchange::{self, FilePatch, MailPatch},
     write::{AmAction, ApplyTarget, publish_interchange_file},
@@ -69,14 +69,52 @@ pub struct Apply {
     files: Vec<PathBuf>,
 }
 
+/// `-<n>` and the legacy `-n <n>` reach clap as `--max-count=<n>`; see
+/// `normalize_format_patch` in `main.rs`.
 #[derive(Args)]
 pub struct FormatPatch {
     #[arg(short = 'o', long = "output-directory", conflicts_with = "stdout")]
     output: Option<PathBuf>,
     #[arg(long)]
     stdout: bool,
-    #[arg(short = 'n')]
+    #[arg(long = "max-count", value_name = "count")]
     count: Option<usize>,
+    #[arg(short = 'n', long, overrides_with = "no_numbered")]
+    numbered: bool,
+    #[arg(short = 'N', long, overrides_with = "numbered")]
+    no_numbered: bool,
+    #[arg(long, overrides_with = "no_cover_letter")]
+    cover_letter: bool,
+    #[arg(long, overrides_with = "cover_letter")]
+    no_cover_letter: bool,
+    #[arg(short = 'v', long = "reroll-count", value_name = "n")]
+    reroll_count: Option<String>,
+    #[arg(long, value_name = "prefix")]
+    subject_prefix: Option<String>,
+    #[arg(long)]
+    rfc: bool,
+    #[arg(long, value_name = "message-id")]
+    in_reply_to: Option<String>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "shallow", require_equals = true, overrides_with = "no_thread")]
+    thread: Option<String>,
+    #[arg(long, overrides_with = "thread")]
+    no_thread: bool,
+    #[arg(short = 's', long, overrides_with = "no_signoff")]
+    signoff: bool,
+    #[arg(long, overrides_with = "signoff")]
+    no_signoff: bool,
+    #[arg(long, value_name = "commit", overrides_with = "no_base")]
+    base: Option<OsString>,
+    #[arg(long, overrides_with = "base")]
+    no_base: bool,
+    #[arg(long)]
+    zero_commit: bool,
+    #[arg(long)]
+    no_stat: bool,
+    #[arg(long, value_name = "signature", overrides_with = "no_signature")]
+    signature: Option<String>,
+    #[arg(long, overrides_with = "signature")]
+    no_signature: bool,
     revision: Option<OsString>,
 }
 
@@ -90,6 +128,29 @@ pub struct Am {
     skip: bool,
     #[arg(long, conflicts_with = "files")]
     abort: bool,
+    /// Record a stopped empty patch as an empty commit.
+    #[arg(long, conflicts_with_all = ["skip", "abort", "files"])]
+    allow_empty: bool,
+    #[arg(short = '3', long = "3way", overrides_with = "no_three_way")]
+    three_way: bool,
+    #[arg(long = "no-3way", overrides_with = "three_way")]
+    no_three_way: bool,
+    #[arg(long, overrides_with = "no_keep_cr")]
+    keep_cr: bool,
+    #[arg(long, overrides_with = "keep_cr")]
+    no_keep_cr: bool,
+    #[arg(short = 'c', long, overrides_with = "no_scissors")]
+    scissors: bool,
+    #[arg(long, overrides_with = "scissors")]
+    no_scissors: bool,
+    #[arg(short = 's', long)]
+    signoff: bool,
+    #[arg(short = 'm', long, overrides_with = "no_message_id")]
+    message_id: bool,
+    #[arg(long, overrides_with = "message_id")]
+    no_message_id: bool,
+    #[arg(long, value_name = "drop|keep|stop")]
+    empty: Option<String>,
     files: Vec<PathBuf>,
 }
 
@@ -104,7 +165,7 @@ pub fn run(
     };
     match action {
         PatchCommand::Apply(args) => apply(directory, args, out)?,
-        PatchCommand::FormatPatch(args) => format_patch(directory, args, out)?,
+        PatchCommand::FormatPatch(args) => format_patch(directory, args, overrides, out)?,
         PatchCommand::Am(args) => am(directory, args, overrides)?,
     }
     Ok(Some(0))
@@ -221,20 +282,226 @@ fn display_path(patch: &FilePatch) -> Vec<u8> {
     stat.new.or(stat.old).unwrap_or_default().to_vec()
 }
 
-fn format_patch(directory: &Path, args: &FormatPatch, out: &mut impl Write) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Thread {
+    None,
+    Shallow,
+    Deep,
+}
+
+/// Everything a series needs beyond each commit: numbering, threading and
+/// the extra lines `--signoff` and `--base` add.
+struct Series {
+    prefix: String,
+    numbered: bool,
+    thread: Thread,
+    in_reply_to: Option<String>,
+    stamp: u64,
+    email: Vec<u8>,
+    signoff: Option<Vec<u8>>,
+    base: Option<Vec<u8>>,
+    zero_commit: bool,
+    stat: bool,
+    version: Option<String>,
+    signature: Option<Vec<u8>>,
+    cover: bool,
+}
+
+fn message_id(value: &str) -> String {
+    let value = value.trim();
+    if value.starts_with('<') {
+        value.to_owned()
+    } else {
+        format!("<{value}>")
+    }
+}
+
+fn format_patch(
+    directory: &Path,
+    args: &FormatPatch,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<()> {
     let repo = Repository::discover_scripting(directory)?;
+    let settings = crate::external_git::settings(directory, Some(&repo), overrides)?;
+    let config = |name: &[u8]| -> Option<Vec<u8>> {
+        crate::external_git::setting(&settings, b"format", None, name).map(|setting| {
+            setting
+                .entry
+                .value
+                .clone()
+                .unwrap_or_else(|| b"true".to_vec())
+        })
+    };
+    let truthy = |value: &[u8]| {
+        !matches!(
+            value.to_ascii_lowercase().as_slice(),
+            b"false" | b"no" | b"off" | b"0" | b""
+        )
+    };
     let revision = args.revision.as_deref().map(os_bytes).transpose()?;
-    let patches = repo.format_patches(revision, args.count)?;
+    let patches = repo.format_patches(revision.map(BStr::new), args.count)?;
     if patches.is_empty() {
         return Ok(());
     }
-    let len = patches.len();
-    let mut series = Vec::new();
-    for (i, patch) in patches.into_iter().enumerate() {
-        series.push(render(patch, i + 1, len)?);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let committer =
+        crate::identity_with_stack(&repo, "COMMITTER", now.as_secs().try_into()?, &settings)?;
+    let thread = if args.no_thread {
+        Thread::None
+    } else {
+        match args
+            .thread
+            .as_deref()
+            .map(str::as_bytes)
+            .map(<[u8]>::to_vec)
+            .or_else(|| config(b"thread"))
+        {
+            None => Thread::None,
+            Some(value) => match value.to_ascii_lowercase().as_slice() {
+                b"deep" => Thread::Deep,
+                b"shallow" | b"" => Thread::Shallow,
+                other if truthy(other) => Thread::Shallow,
+                _ => Thread::None,
+            },
+        }
+    };
+    let cover = args.cover_letter
+        || !args.no_cover_letter && config(b"coverletter").is_some_and(|value| truthy(&value));
+    let total = patches.len();
+    let numbered = if args.no_numbered {
+        false
+    } else if args.numbered {
+        true
+    } else {
+        match config(b"numbered").map(|value| value.to_ascii_lowercase()) {
+            Some(value) if value == b"auto" => total > 1 || cover,
+            Some(value) => truthy(&value),
+            None => total > 1 || cover,
+        }
+    };
+    let mut prefix = match &args.subject_prefix {
+        Some(prefix) => prefix.clone(),
+        None => match config(b"subjectprefix") {
+            Some(prefix) => String::from_utf8(prefix)?,
+            None => "PATCH".to_owned(),
+        },
+    };
+    if args.rfc {
+        prefix = format!("RFC {prefix}");
+    }
+    let version = args.reroll_count.clone();
+    if let Some(version) = &version {
+        prefix = if prefix.is_empty() {
+            format!("v{version}")
+        } else {
+            format!("{prefix} v{version}")
+        };
+    }
+    let signoff = (args.signoff
+        || !args.no_signoff && config(b"signoff").is_some_and(|value| truthy(&value)))
+    .then(|| {
+        let mut line = b"Signed-off-by: ".to_vec();
+        line.extend_from_slice(&committer.name);
+        line.extend_from_slice(b" <");
+        line.extend_from_slice(&committer.email);
+        line.push(b'>');
+        line
+    });
+    let first = Commit::parse(&patches[0].commit, patches[0].id.kind())?;
+    let first_parent = first.parents.first().copied();
+    let base = match (&args.base, args.no_base) {
+        (Some(base), false) => {
+            let base = os_bytes(base)?;
+            if base == b"auto" {
+                return Err("--base=auto is not supported; name the base commit".into());
+            }
+            let (base, prerequisites) = repo.series_base(BStr::new(base), first_parent)?;
+            let mut text = format!("base-commit: {base}\n").into_bytes();
+            for id in prerequisites {
+                text.extend_from_slice(format!("prerequisite-patch-id: {id}\n").as_bytes());
+            }
+            Some(text)
+        }
+        _ => None,
+    };
+    let series = Series {
+        prefix,
+        numbered,
+        thread,
+        in_reply_to: args.in_reply_to.as_deref().map(message_id),
+        stamp: now.as_secs(),
+        email: committer.email.clone(),
+        signoff,
+        base,
+        zero_commit: args.zero_commit,
+        stat: !args.no_stat,
+        version,
+        cover,
+        signature: if args.no_signature {
+            None
+        } else {
+            match &args.signature {
+                Some(text) => Some(text.clone().into_bytes()),
+                None => match config(b"signature") {
+                    Some(text) => Some(text),
+                    None => Some(format!("rgit {}", env!("CARGO_PKG_VERSION")).into_bytes()),
+                },
+            }
+            .filter(|text| !text.is_empty())
+        },
+    };
+    let mut abbreviations = repo.abbreviations(None)?;
+    let mut ids = Vec::new();
+    let mut messages = Vec::new();
+    if cover {
+        let tip = patches[total - 1].id;
+        let id = format!(
+            "<cover.{}.git.{}>",
+            series.stamp,
+            String::from_utf8_lossy(&series.email)
+        );
+        let headers = series.thread_headers(&ids, &id);
+        let body = cover_letter(
+            &repo,
+            &series,
+            &patches,
+            first_parent,
+            tip,
+            &committer,
+            headers,
+        )?;
+        ids.push(id);
+        messages.push((series.file_name(0, "cover-letter"), body));
+    }
+    for (index, patch) in patches.into_iter().enumerate() {
+        let id = format!(
+            "<{}.{}.git.{}>",
+            patch.id,
+            series.stamp,
+            String::from_utf8_lossy(&series.email)
+        );
+        let headers = series.thread_headers(&ids, &id);
+        let attach_base = index == 0 && !cover;
+        let (name, bytes) = render(
+            patch,
+            index + 1,
+            total,
+            &series,
+            headers,
+            attach_base,
+            &mut abbreviations,
+        )?;
+        ids.push(id);
+        messages.push((name, bytes));
     }
     if args.stdout {
-        for (_, message) in series {
+        // Git separates consecutive patch mails, but not the cover letter
+        // from the first patch, with an empty line.
+        for (index, (_, message)) in messages.into_iter().enumerate() {
+            if index > usize::from(cover) {
+                out.write_all(b"\n")?;
+            }
             out.write_all(&message)?;
         }
     } else {
@@ -243,7 +510,7 @@ fn format_patch(directory: &Path, args: &FormatPatch, out: &mut impl Write) -> R
             .as_ref()
             .map_or_else(|| directory.to_path_buf(), |path| directory.join(path));
         fs::create_dir_all(&target)?;
-        for (name, bytes) in series {
+        for (name, bytes) in messages {
             publish_interchange_file(&target.join(&name), &bytes)?;
             if let Some(dir) = args.output.as_ref() {
                 out.write_all(os_bytes(dir.as_os_str())?)?;
@@ -255,62 +522,435 @@ fn format_patch(directory: &Path, args: &FormatPatch, out: &mut impl Write) -> R
     Ok(())
 }
 
-fn render(patch: MailPatch, number: usize, total: usize) -> Result<(String, Vec<u8>)> {
-    let commit = Commit::parse(&patch.commit, patch.id.kind())?;
-    let subject = pretty::subject(commit.message);
-    let mut slug = subject
-        .iter()
-        .map(|&b| {
-            if b.is_ascii_alphanumeric() || b == b'.' {
-                char::from(b)
-            } else {
-                '-'
+/// A file-name slug: ASCII letters, digits and `_` stay; runs of `.`
+/// become one `.`; any other run becomes one `-`. Leading and trailing `-`
+/// and `.` are dropped.
+fn sanitized_subject(subject: &[u8]) -> String {
+    let mut slug = String::new();
+    for &byte in subject {
+        if byte.is_ascii_alphanumeric() || byte == b'_' {
+            slug.push(char::from(byte));
+        } else if byte == b'.' {
+            if !slug.ends_with('.') {
+                slug.push('.');
             }
-        })
-        .take(72)
-        .collect::<String>();
-    while slug.contains("--") {
-        slug = slug.replace("--", "-");
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
     }
-    let slug = slug.trim_matches('-');
-    let name = format!(
-        "{number:04}-{}.patch",
-        if slug.is_empty() { "patch" } else { slug }
-    );
-    let mut bytes = Vec::new();
-    writeln!(bytes, "From {} Mon Sep 17 00:00:00 2001", patch.id)?;
-    bytes.write_all(b"From: ")?;
-    bytes.write_all(&patch_exchange::mail_header(commit.author.name)?)?;
-    bytes.write_all(b" <")?;
-    if commit
-        .author
-        .email
+    slug.trim_matches(|c| c == '-' || c == '.').to_owned()
+}
+
+/// Git's default patch `index` lines use unique abbreviations.
+fn abbreviate_index(
+    patch: &[u8],
+    abbreviations: &mut rgit_core::log_show::Abbreviations,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(patch.len());
+    for line in patch.split_inclusive(|&byte| byte == b'\n') {
+        let Some(rest) = line.strip_prefix(b"index ") else {
+            out.extend_from_slice(line);
+            continue;
+        };
+        let end = rest
+            .iter()
+            .position(|&byte| byte == b' ' || byte == b'\n')
+            .unwrap_or(rest.len());
+        let Some((old, new)) = std::str::from_utf8(&rest[..end])
+            .ok()
+            .and_then(|pair| pair.split_once(".."))
+        else {
+            out.extend_from_slice(line);
+            continue;
+        };
+        let mut short = |hex: &str| -> Result<String> {
+            let id = rgit_core::ObjectId::from_hex(hex.as_bytes())?;
+            Ok(if id.is_null() {
+                "0".repeat(7)
+            } else {
+                abbreviations.abbreviate(id)?
+            })
+        };
+        out.extend_from_slice(b"index ");
+        out.extend_from_slice(short(old)?.as_bytes());
+        out.extend_from_slice(b"..");
+        out.extend_from_slice(short(new)?.as_bytes());
+        out.extend_from_slice(&rest[end..]);
+    }
+    Ok(out)
+}
+
+impl Series {
+    fn sign(&self, bytes: &mut Vec<u8>) {
+        if let Some(signature) = &self.signature {
+            bytes.extend_from_slice(b"-- \n");
+            bytes.extend_from_slice(signature);
+            bytes.extend_from_slice(b"\n\n");
+        }
+    }
+
+    fn subject_prefix(&self, number: usize, total: usize) -> String {
+        let mut inner = self.prefix.clone();
+        if self.numbered {
+            if !inner.is_empty() {
+                inner.push(' ');
+            }
+            inner.push_str(&format!("{number}/{total}"));
+        }
+        if inner.is_empty() {
+            String::new()
+        } else {
+            format!("[{inner}] ")
+        }
+    }
+
+    /// Git keeps whole file names under 64 bytes.
+    fn file_name(&self, number: usize, slug: &str) -> String {
+        let mut name = match &self.version {
+            Some(version) => format!("v{version}-{number:04}-{slug}"),
+            None => format!("{number:04}-{slug}"),
+        };
+        if name.len() + ".patch".len() >= 64 {
+            name.truncate(64 - ".patch".len() - 1);
+        }
+        name.push_str(".patch");
+        name
+    }
+
+    /// `Message-ID`, `In-Reply-To` and `References` for the next message,
+    /// given the IDs already emitted.
+    fn thread_headers(&self, previous: &[String], id: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut references: Vec<&str> = self.in_reply_to.iter().map(String::as_str).collect();
+        let reply = match self.thread {
+            Thread::None => self.in_reply_to.as_deref(),
+            Thread::Shallow => {
+                // The thread root is the cover letter, else the message being
+                // replied to, else the first patch.
+                let root = if self.cover {
+                    previous.first().map(String::as_str)
+                } else {
+                    None
+                };
+                match root {
+                    Some(root) => {
+                        references.push(root);
+                        Some(root)
+                    }
+                    None if self.in_reply_to.is_some() => self.in_reply_to.as_deref(),
+                    None => {
+                        references.extend(previous.first().map(String::as_str));
+                        previous.first().map(String::as_str)
+                    }
+                }
+            }
+            Thread::Deep => {
+                references.extend(previous.iter().map(String::as_str));
+                previous
+                    .last()
+                    .map(String::as_str)
+                    .or(self.in_reply_to.as_deref())
+            }
+        };
+        if self.thread != Thread::None {
+            out.extend_from_slice(format!("Message-ID: {id}\n").as_bytes());
+        }
+        if let Some(reply) = reply {
+            out.extend_from_slice(format!("In-Reply-To: {reply}\nReferences: ").as_bytes());
+            out.extend_from_slice(references.join("\n\t").as_bytes());
+            out.push(b'\n');
+        }
+        out
+    }
+}
+
+fn person_date(name: &[u8], email: &[u8], seconds: i64, offset_minutes: i32) -> Result<String> {
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let minutes = offset_minutes.unsigned_abs();
+    let zone = format!("{sign}{:02}{:02}", minutes / 60, minutes % 60);
+    let person = rgit_core::log_show::Person {
+        raw: b"",
+        name,
+        email,
+        seconds,
+        zone: &zone,
+    };
+    mail_date(&pretty::date(&person, false))
+}
+
+fn mail_date(date: &str) -> Result<String> {
+    let parts = date.split_ascii_whitespace().collect::<Vec<_>>();
+    let [weekday, month, day, clock, year, zone] = parts.as_slice() else {
+        return Err("invalid patch author date".into());
+    };
+    Ok(format!("{weekday}, {day} {month} {year} {clock} {zone}"))
+}
+
+fn sender(name: &[u8], email: &[u8]) -> Result<Vec<u8>> {
+    if email
         .iter()
         .any(|&b| matches!(b, 0 | b'\r' | b'\n' | b'<' | b'>'))
     {
         return Err("invalid patch author email".into());
     }
-    bytes.write_all(commit.author.email)?;
-    bytes.write_all(b">\n")?;
-    let date = pretty::date(&commit.author, false);
-    let parts = date.split_ascii_whitespace().collect::<Vec<_>>();
-    let [weekday, month, day, clock, year, zone] = parts.as_slice() else {
-        return Err("invalid patch author date".into());
+    let mut bytes = b"From: ".to_vec();
+    bytes.extend_from_slice(&patch_exchange::encode_header(
+        name,
+        patch_exchange::HeaderKind::Address,
+        b"From: ".len(),
+    )?);
+    bytes.extend_from_slice(b" <");
+    bytes.extend_from_slice(email);
+    bytes.extend_from_slice(b">\n");
+    Ok(bytes)
+}
+
+/// A `Subject:` header for `[prefix] subject`. The prefix stays plain.
+/// Plain ASCII folds at spaces to keep lines within 78 columns, as Git
+/// does; other text uses folded RFC 2047 encoded words.
+fn subject_header(prefix: &[u8], subject: &[u8]) -> Result<Vec<u8>> {
+    let mut out = b"Subject: ".to_vec();
+    out.extend_from_slice(prefix);
+    let encoded =
+        patch_exchange::encode_header(subject, patch_exchange::HeaderKind::Subject, out.len())?;
+    if encoded != subject {
+        out.extend_from_slice(&encoded);
+        return Ok(out);
+    }
+    let text = [prefix, subject].concat();
+    let mut out = b"Subject:".to_vec();
+    let mut column = out.len();
+    for (index, word) in text.split(|&byte| byte == b' ').enumerate() {
+        if index > 0 && column + 1 + word.len() > 78 {
+            out.extend_from_slice(b"\n");
+            column = 0;
+        }
+        out.push(b' ');
+        out.extend_from_slice(word);
+        column += 1 + word.len();
+    }
+    Ok(out)
+}
+
+/// One file header of a patch, collected for Git's `--summary` lines.
+#[derive(Default)]
+struct FileHeader {
+    old_path: Option<Vec<u8>>,
+    new_path: Option<Vec<u8>>,
+    old_mode: Option<Vec<u8>>,
+    rename_from: Option<Vec<u8>>,
+    rename_to: Option<Vec<u8>>,
+    similarity: Option<Vec<u8>>,
+}
+
+impl FileHeader {
+    fn finish(self, out: &mut Vec<u8>) {
+        if let (Some(from), Some(to)) = (&self.rename_from, &self.rename_to) {
+            out.extend_from_slice(b" rename ");
+            out.extend_from_slice(&rgit_core::rename_stat_path(from, to));
+            out.extend_from_slice(b" (");
+            out.extend_from_slice(self.similarity.as_deref().unwrap_or(b"100%"));
+            out.extend_from_slice(b")\n");
+        }
+    }
+}
+
+/// Git's `--summary` lines for creations, deletions, mode changes and renames.
+fn summary(patch: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut header = FileHeader::default();
+    let line_with = |out: &mut Vec<u8>, parts: &[&[u8]]| {
+        out.push(b' ');
+        for part in parts {
+            out.extend_from_slice(part);
+        }
+        out.push(b'\n');
     };
+    for line in patch.split(|&byte| byte == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"diff --git ") {
+            std::mem::take(&mut header).finish(&mut out);
+            // Unquoted `a/<path> b/<path>` with equal halves for non-renames.
+            let half = rest.len().saturating_sub(1) / 2;
+            if rest.len() % 2 == 1 && rest.get(half) == Some(&b' ') {
+                header.old_path = rest[..half].strip_prefix(b"a/").map(<[u8]>::to_vec);
+                header.new_path = rest[half + 1..].strip_prefix(b"b/").map(<[u8]>::to_vec);
+            }
+        } else if let Some(mode) = line.strip_prefix(b"new file mode ") {
+            let path = header.new_path.clone().unwrap_or_default();
+            line_with(&mut out, &[b"create mode ", mode, b" ", &path]);
+        } else if let Some(mode) = line.strip_prefix(b"deleted file mode ") {
+            let path = header.old_path.clone().unwrap_or_default();
+            line_with(&mut out, &[b"delete mode ", mode, b" ", &path]);
+        } else if let Some(mode) = line.strip_prefix(b"old mode ") {
+            header.old_mode = Some(mode.to_vec());
+        } else if let Some(mode) = line.strip_prefix(b"new mode ") {
+            let old = header.old_mode.clone().unwrap_or_default();
+            let path = header.new_path.clone().unwrap_or_default();
+            line_with(
+                &mut out,
+                &[b"mode change ", &old, b" => ", mode, b" ", &path],
+            );
+        } else if let Some(path) = line.strip_prefix(b"rename from ") {
+            header.rename_from = Some(path.to_vec());
+        } else if let Some(path) = line.strip_prefix(b"rename to ") {
+            header.rename_to = Some(path.to_vec());
+        } else if let Some(score) = line.strip_prefix(b"similarity index ") {
+            header.similarity = Some(score.to_vec());
+        }
+    }
+    header.finish(&mut out);
+    out
+}
+
+fn diffstat(stats: Vec<rgit_core::log_show::FileStat>, patch: &[u8]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pretty::diff(
+        &mut bytes,
+        &CommitDiff {
+            patch: Vec::new(),
+            stats,
+        },
+    )?;
+    bytes.extend_from_slice(&summary(patch));
+    Ok(bytes)
+}
+
+fn cover_letter(
+    repo: &Repository,
+    series: &Series,
+    patches: &[MailPatch],
+    first_parent: Option<rgit_core::ObjectId>,
+    tip: rgit_core::ObjectId,
+    committer: &rgit_core::write::Signature,
+    thread: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if series.zero_commit {
+        writeln!(
+            bytes,
+            "From {} Mon Sep 17 00:00:00 2001",
+            rgit_core::ObjectId::null(tip.kind())
+        )?;
+    } else {
+        writeln!(bytes, "From {tip} Mon Sep 17 00:00:00 2001")?;
+    }
+    bytes.extend_from_slice(&thread);
+    bytes.extend_from_slice(&sender(&committer.name, &committer.email)?);
     writeln!(
         bytes,
-        "Date: {weekday}, {day} {month} {year} {clock} {zone}"
+        "Date: {}",
+        person_date(
+            &committer.name,
+            &committer.email,
+            committer.seconds,
+            committer.offset_minutes
+        )?
     )?;
-    bytes.write_all(b"Subject: ")?;
-    let prefix = if total == 1 {
-        "[PATCH] ".to_owned()
+    let prefix = series.subject_prefix(0, patches.len());
+    bytes.write_all(&subject_header(prefix.as_bytes(), b"*** SUBJECT HERE ***")?)?;
+    bytes.push(b'\n');
+    let headers = bytes;
+    let mut bytes = b"\n*** BLURB HERE ***\n\n".to_vec();
+    // Shortlog: authors by name, each with subjects oldest first.
+    let mut authors: std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> = Default::default();
+    for patch in patches {
+        let commit = Commit::parse(&patch.commit, patch.id.kind())?;
+        authors
+            .entry(commit.author.name.to_vec())
+            .or_default()
+            .push(pretty::subject(commit.message));
+    }
+    for (index, (name, subjects)) in authors.iter().enumerate() {
+        if index > 0 {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(name);
+        writeln!(bytes, " ({}):", subjects.len())?;
+        for subject in subjects {
+            wrap_shortlog(&mut bytes, subject);
+        }
+    }
+    bytes.push(b'\n');
+    let (stats, patch) = repo.series_diff(first_parent, tip)?;
+    bytes.extend_from_slice(&diffstat(stats, &patch)?);
+    bytes.push(b'\n');
+    if let Some(base) = &series.base {
+        bytes.push(b'\n');
+        bytes.extend_from_slice(base);
+    }
+    series.sign(&mut bytes);
+    let mut message = headers;
+    if !bytes.is_ascii() {
+        message.extend_from_slice(MIME);
+    }
+    message.extend_from_slice(&bytes);
+    Ok(message)
+}
+
+const MIME: &[u8] =
+    b"MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n";
+
+/// Shortlog entries wrap at 72 columns, indented by two and continued by four.
+fn wrap_shortlog(out: &mut Vec<u8>, subject: &[u8]) {
+    const WIDTH: usize = 72;
+    let mut column = 2;
+    out.extend_from_slice(b"  ");
+    let mut first = true;
+    for word in subject
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|word| !word.is_empty())
+    {
+        if !first && column + 1 + word.len() > WIDTH {
+            out.extend_from_slice(b"\n    ");
+            column = 4;
+        } else if !first {
+            out.push(b' ');
+            column += 1;
+        }
+        out.extend_from_slice(word);
+        column += word.len();
+        first = false;
+    }
+    out.push(b'\n');
+}
+
+fn render(
+    patch: MailPatch,
+    number: usize,
+    total: usize,
+    series: &Series,
+    thread: Vec<u8>,
+    attach_base: bool,
+    abbreviations: &mut rgit_core::log_show::Abbreviations,
+) -> Result<(String, Vec<u8>)> {
+    let commit = Commit::parse(&patch.commit, patch.id.kind())?;
+    let subject = pretty::subject(commit.message);
+    let slug = sanitized_subject(&subject);
+    let name = series.file_name(number, if slug.is_empty() { "patch" } else { &slug });
+    let mut bytes = Vec::new();
+    if series.zero_commit {
+        writeln!(
+            bytes,
+            "From {} Mon Sep 17 00:00:00 2001",
+            rgit_core::ObjectId::null(patch.id.kind())
+        )?;
     } else {
-        format!("[PATCH {number}/{total}] ")
-    };
-    bytes.write_all(&patch_exchange::mail_header(
-        &[prefix.as_bytes(), &subject].concat(),
-    )?)?;
-    bytes.write_all(b"\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\n")?;
+        writeln!(bytes, "From {} Mon Sep 17 00:00:00 2001", patch.id)?;
+    }
+    bytes.extend_from_slice(&thread);
+    bytes.extend_from_slice(&sender(commit.author.name, commit.author.email)?);
+    writeln!(
+        bytes,
+        "Date: {}",
+        mail_date(&pretty::date(&commit.author, false))?
+    )?;
+    let prefix = series.subject_prefix(number, total);
+    bytes.write_all(&subject_header(prefix.as_bytes(), &subject)?)?;
+    bytes.push(b'\n');
+    if !commit.message.is_ascii() {
+        bytes.write_all(MIME)?;
+    }
+    bytes.push(b'\n');
     let message = commit.message.trim_ascii_start();
     let mut lines = message.split_inclusive(|&b| b == b'\n');
     for line in lines.by_ref() {
@@ -318,30 +958,46 @@ fn render(patch: MailPatch, number: usize, total: usize) -> Result<(String, Vec<
             break;
         }
     }
+    // Like Git's default (non-mboxrd) output, body lines are not quoted.
+    let mut body = Vec::new();
     for line in lines {
-        if line
-            .iter()
-            .position(|&b| b != b'>')
-            .is_some_and(|i| line[i..].starts_with(b"From "))
-        {
-            bytes.push(b'>');
-        }
-        bytes.extend_from_slice(line);
+        body.extend_from_slice(line);
     }
-    if !bytes.ends_with(b"\n") {
+    if !body.is_empty() && !body.ends_with(b"\n") {
+        body.push(b'\n');
+    }
+    if let Some(signoff) = &series.signoff {
+        let mut message = [subject.as_slice(), b"\n\n", &body].concat();
+        message = rgit_core::trailers::interpret(
+            &message,
+            &rgit_core::trailers::Options {
+                additions: vec![rgit_core::trailers::Addition {
+                    input: signoff.clone(),
+                    rule: rgit_core::trailers::Rule {
+                        position: Some(rgit_core::trailers::Where::End),
+                        exists: Some(rgit_core::trailers::Exists::DifferentNeighbor),
+                        add_missing: Some(true),
+                    },
+                }],
+                ..Default::default()
+            },
+            &rgit_core::trailers::Config::default(),
+        )?;
+        body = message[subject.len()..].trim_ascii().to_vec();
+        body.push(b'\n');
+    }
+    bytes.extend_from_slice(&body);
+    if series.stat {
+        bytes.write_all(b"---\n")?;
+        bytes.extend_from_slice(&diffstat(patch.stats, &patch.patch)?);
+    }
+    bytes.push(b'\n');
+    bytes.extend_from_slice(&abbreviate_index(&patch.patch, abbreviations)?);
+    if attach_base && let Some(base) = &series.base {
         bytes.push(b'\n');
+        bytes.extend_from_slice(base);
     }
-    bytes.write_all(b"---\n")?;
-    pretty::diff(
-        &mut bytes,
-        &CommitDiff {
-            patch: Vec::new(),
-            stats: patch.stats,
-        },
-    )?;
-    bytes.push(b'\n');
-    bytes.extend_from_slice(&patch.patch);
-    bytes.push(b'\n');
+    series.sign(&mut bytes);
     Ok((name, bytes))
 }
 
@@ -353,8 +1009,42 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString]) -> Result<()> {
         .as_secs()
         .try_into()?;
     let committer = crate::identity_with_stack(&repo, "COMMITTER", now, &settings)?;
+    let config = |name: &[u8]| -> Option<bool> {
+        crate::external_git::setting(&settings, b"am", None, name).map(|setting| {
+            !matches!(
+                setting
+                    .entry
+                    .value
+                    .as_deref()
+                    .map(<[u8]>::to_ascii_lowercase)
+                    .as_deref(),
+                Some(b"false" | b"no" | b"off" | b"0" | b"")
+            )
+        })
+    };
+    let choose = |yes: bool, no: bool, key: &[u8]| {
+        if no {
+            false
+        } else {
+            yes || config(key) == Some(true)
+        }
+    };
+    let options = rgit_core::write::AmOptions {
+        three_way: choose(args.three_way, args.no_three_way, b"threeway"),
+        keep_cr: choose(args.keep_cr, args.no_keep_cr, b"keepcr"),
+        scissors: args.scissors && !args.no_scissors,
+        signoff: args.signoff,
+        message_id: choose(args.message_id, args.no_message_id, b"messageid"),
+        empty: match args.empty.as_deref() {
+            None | Some("stop" | "die") => rgit_core::write::AmEmpty::Stop,
+            Some("drop") => rgit_core::write::AmEmpty::Drop,
+            Some("keep") => rgit_core::write::AmEmpty::Keep,
+            Some(other) => return Err(format!("invalid value for '--empty': '{other}'").into()),
+        },
+        allow_empty: args.allow_empty,
+    };
     let mut input = Vec::new();
-    let action = if args.resume {
+    let action = if args.resume || args.allow_empty {
         AmAction::Continue
     } else if args.skip {
         AmAction::Skip
@@ -380,10 +1070,11 @@ fn am(directory: &Path, args: &Am, overrides: &[OsString]) -> Result<()> {
             &[Hook::ApplypatchMsg, Hook::PreApplypatch],
         )?)
     };
-    repo.am_with_hooks(
+    repo.am_with_options(
         action,
         &committer,
         hooks.as_ref().map(|runner| runner as &dyn HookRunner),
+        options,
     )?;
     Ok(())
 }

@@ -1162,7 +1162,7 @@ impl<'a> History<'a> {
                 &self.local.tree(Some(base))?,
                 &merged.worktree,
                 &self.local.tree(Some(tip))?,
-                &state.label,
+                (&abbrev(base)?, &state.label),
                 Some(&merged.blobs),
             )?;
             if !next.stages.is_empty() {
@@ -1367,6 +1367,19 @@ impl<'a> History<'a> {
                 let (base, theirs) = (change.base, change.theirs);
                 (base, theirs, self.replay_request(state, change)?, None)
             };
+            let base_label = match (state.kind, state.control()) {
+                (HistoryKind::Merge, _) | (_, Some(Control::Merge { .. })) => {
+                    base.map(abbrev).transpose()?.unwrap_or_default()
+                }
+                (HistoryKind::Revert, _) => {
+                    replay_label(&self.db, HistoryKind::CherryPick, target)?
+                }
+                _ => [
+                    b"parent of ".as_slice(),
+                    &replay_label(&self.db, HistoryKind::CherryPick, target)?,
+                ]
+                .concat(),
+            };
             let base = self.local.tree(base)?;
             let theirs = self.local.tree(theirs)?;
             let theirs_label = if state.kind == HistoryKind::Merge {
@@ -1377,7 +1390,14 @@ impl<'a> History<'a> {
                 replay_label(&self.db, state.kind, target)?
             };
             (
-                IntegrationPlan::build(self, &base, &ours, &theirs, &theirs_label, None)?,
+                IntegrationPlan::build(
+                    self,
+                    &base,
+                    &ours,
+                    &theirs,
+                    (&base_label, &theirs_label),
+                    None,
+                )?,
                 Some(request),
                 second,
             )
@@ -2459,9 +2479,10 @@ impl IntegrationPlan {
         base: &Tree,
         ours: &Tree,
         theirs: &Tree,
-        label: &[u8],
+        (base_label, label): (&[u8], &[u8]),
         pending: Option<&Blobs>,
     ) -> Result<Self, Error> {
+        let style = history.repo.conflict_style()?;
         let mut plan = Self::clean(Tree::new());
         let paths: BTreeSet<_> = base
             .keys()
@@ -2496,19 +2517,25 @@ impl IntegrationPlan {
                         ours?.unwrap_or_default(),
                         theirs?.unwrap_or_default(),
                     );
-                    let bytes = match merge::merge_blob(&base, &ours, &theirs, b"HEAD", label)
-                        .map_err(|_| WorkflowError::Limit("three-way line matrix"))?
-                    {
-                        BlobPlan::Clean(data) => Some(data),
-                        BlobPlan::Conflict(data) => {
-                            plan.stages.insert((*path).clone(), stages);
-                            Some(data)
-                        }
-                        BlobPlan::BinaryConflict => {
-                            plan.stages.insert((*path).clone(), stages);
-                            None
-                        }
+                    let labels = merge::MergeLabels {
+                        ours: b"HEAD",
+                        base: base_label,
+                        theirs: label,
                     };
+                    let bytes =
+                        match merge::merge_blob_styled(&base, &ours, &theirs, labels, style, 7)
+                            .map_err(|_| WorkflowError::Limit("three-way line matrix"))?
+                        {
+                            BlobPlan::Clean(data) => Some(data),
+                            BlobPlan::Conflict(data) => {
+                                plan.stages.insert((*path).clone(), stages);
+                                Some(data)
+                            }
+                            BlobPlan::BinaryConflict => {
+                                plan.stages.insert((*path).clone(), stages);
+                                None
+                            }
+                        };
                     if let Some(data) = bytes {
                         let oid = hash_object(history.local.hash(), ObjectKind::Blob, &data)?.oid();
                         plan.blobs.insert(oid, data);
@@ -2793,6 +2820,10 @@ fn parse_signature(raw: &[u8]) -> Result<Signature, Error> {
     };
     validate_signature(&signature)?;
     Ok(signature)
+}
+
+fn abbrev(id: Oid) -> Result<Vec<u8>, Error> {
+    Ok(id.to_hex()?[..7].to_vec())
 }
 
 fn replay_label(db: &ObjectDatabase, kind: HistoryKind, id: Oid) -> Result<Vec<u8>, Error> {

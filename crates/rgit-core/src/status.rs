@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::diff::{DiffChange, WorktreeRead, detect_renames, diff_blob};
 use crate::fsx::{Anchor, Kind};
 use crate::inspection::validate_path;
+use crate::pathspec::Pathspec;
 use crate::store::index::IndexView;
 use crate::{Error, IndexEntry, ObjectId, Rename, Repository};
 
@@ -31,7 +32,7 @@ pub struct StatusEntry {
     pub worktree: u8,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StatusOptions {
     pub untracked: UntrackedMode,
     pub ignored: bool,
@@ -39,6 +40,8 @@ pub struct StatusOptions {
     pub rename_threshold: Option<u8>,
     /// Override `submodule.<name>.ignore` and `diff.ignoreSubmodules`.
     pub ignore_submodules: Option<crate::submodule::IgnoreSubmodules>,
+    /// Restrict every reported group. Renames pair only selected paths.
+    pub pathspec: Pathspec,
 }
 
 /// Changes inside a checked-out submodule, as in porcelain v2 `S<c><m><u>`.
@@ -223,6 +226,7 @@ impl Repository {
         let mut staged = staged_against(&head, index)
             .into_iter()
             .filter(|(path, _)| !hidden(path))
+            .filter(|(path, _)| options.pathspec.matches(path))
             .map(diff_entry)
             .collect::<Vec<_>>();
         let mut worktree = WorktreeRead::new_lazy(
@@ -254,7 +258,11 @@ impl Repository {
         } else {
             let cached = match &trust {
                 Some(trust)
-                    if matches!(options.untracked, UntrackedMode::Normal) && !options.ignored =>
+                    // The cache records whole-worktree listings; a pathspec
+                    // can change how directories collapse, so it walks.
+                    if matches!(options.untracked, UntrackedMode::Normal)
+                        && !options.ignored
+                        && options.pathspec.is_empty() =>
                 {
                     trust.untracked_from_cache(
                         self,
@@ -275,10 +283,11 @@ impl Repository {
                     let walk = walk_worktree_with(&wt, |directory, handle, listing| {
                         worktree.read_listed(handle, directory, listing)
                     })?;
-                    untracked_paths_of(
+                    untracked_paths_in(
                         (0..index.len()).map(|position| index.path(position)),
                         options.untracked,
                         options.ignored,
+                        &options.pathspec,
                         &walk,
                         worktree.ignorecase,
                         |path, directory| worktree.is_ignored(path, directory),
@@ -297,6 +306,9 @@ impl Repository {
             id: ObjectId::null(hash),
         };
         for position in 0..index.len() {
+            if !options.pathspec.matches(index.path(position)) {
+                continue;
+            }
             // Most rows of a monitored worktree need no more than this.
             if let Some(trust) = &trust
                 && index.mode(position) != GITLINK
@@ -824,6 +836,28 @@ pub(crate) fn untracked_paths_of<'a>(
     ignorecase: bool,
     is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
 ) -> Result<OtherPaths, Error> {
+    untracked_paths_in(
+        paths,
+        mode,
+        include_ignored,
+        &Pathspec::default(),
+        walk,
+        ignorecase,
+        is_ignored,
+    )
+}
+
+/// Like [`untracked_paths_of`], reporting only paths the pathspec selects.
+/// A directory collapses only when the pathspec covers all of it.
+pub(crate) fn untracked_paths_in<'a>(
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    mode: UntrackedMode,
+    include_ignored: bool,
+    pathspec: &Pathspec,
+    walk: &[WalkEntry],
+    ignorecase: bool,
+    is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+) -> Result<OtherPaths, Error> {
     if matches!(mode, UntrackedMode::None) {
         return Ok((BTreeSet::new(), BTreeSet::new()));
     }
@@ -839,6 +873,7 @@ pub(crate) fn untracked_paths_of<'a>(
         walk,
         ignorecase,
         false,
+        pathspec,
         |key| {
             indexed
                 .binary_search_by(|probe| probe.as_ref().cmp(key))
@@ -861,6 +896,7 @@ pub(crate) fn classify_untracked(
     walk: &[WalkEntry],
     ignorecase: bool,
     root_ignored: bool,
+    pathspec: &Pathspec,
     is_tracked: impl Fn(&[u8]) -> bool,
     has_tracked_below: impl Fn(&[u8]) -> bool,
     mut is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
@@ -883,6 +919,7 @@ pub(crate) fn classify_untracked(
             && matches!(mode, UntrackedMode::Normal)
             && ((!ignored && collapsed.is_none())
                 || (ignored && include_ignored && ignored_dir.is_none()))
+            && pathspec.covers_directory(&item.path)
         {
             let mut prefix = key.into_owned();
             prefix.push(b'/');
@@ -898,6 +935,15 @@ pub(crate) fn classify_untracked(
         let observable = item.nested || matches!(item.kind, Kind::File { .. } | Kind::Symlink);
         if observable && !tracked {
             let group = if ignored { ignored_dir } else { collapsed };
+            if group.is_none()
+                && !(if item.nested {
+                    pathspec.covers_directory(&item.path)
+                } else {
+                    pathspec.matches(&item.path)
+                })
+            {
+                continue;
+            }
             let mut path = group.map_or(&item.path, |i| &walk[i].path).clone();
             if group.is_some() || item.nested {
                 path.push(b'/');

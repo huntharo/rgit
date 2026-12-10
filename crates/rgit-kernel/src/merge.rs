@@ -131,6 +131,55 @@ pub fn merge_blob_with_marker_width(
     theirs_label: &[u8],
     marker_width: usize,
 ) -> Result<BlobPlan, MergeError> {
+    merge_blob_styled(
+        base,
+        ours,
+        theirs,
+        MergeLabels {
+            ours: ours_label,
+            base: b"",
+            theirs: theirs_label,
+        },
+        ConflictStyle::Merge,
+        marker_width,
+    )
+}
+
+impl ConflictStyle {
+    /// Parse a `merge.conflictStyle` value case-insensitively.
+    pub fn parse(value: &[u8]) -> Option<Self> {
+        if value.eq_ignore_ascii_case(b"merge") {
+            Some(Self::Merge)
+        } else if value.eq_ignore_ascii_case(b"diff3") {
+            Some(Self::Diff3)
+        } else if value.eq_ignore_ascii_case(b"zdiff3") {
+            Some(Self::Zdiff3)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MergeLabels<'a> {
+    pub ours: &'a [u8],
+    pub base: &'a [u8],
+    pub theirs: &'a [u8],
+}
+
+pub fn merge_blob_styled(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    labels: MergeLabels<'_>,
+    style: ConflictStyle,
+    marker_width: usize,
+) -> Result<BlobPlan, MergeError> {
+    let MergeLabels {
+        ours: ours_label,
+        base: base_label,
+        theirs: theirs_label,
+    } = labels;
     let marker_width = marker_width.clamp(1, 1024);
     if ours == theirs || theirs == base {
         return Ok(BlobPlan::Clean(ours.to_vec()));
@@ -185,16 +234,36 @@ pub fn merge_blob_with_marker_width(
                     append(&mut output, &left);
                 } else {
                     conflict = true;
-                    // Git's merge style places equal leading/trailing lines
-                    // outside marker pairs, even when the base range overlapped.
-                    let prefix = common_prefix(&left, &right);
-                    let suffix = common_suffix(&left[prefix..], &right[prefix..]);
+                    // Git's merge and zdiff3 styles place equal leading and
+                    // trailing lines outside marker pairs, even when the base
+                    // range overlapped. diff3 keeps both sides whole.
+                    let (prefix, suffix) = if style == ConflictStyle::Diff3 {
+                        (0, 0)
+                    } else {
+                        let prefix = common_prefix(&left, &right);
+                        (prefix, common_suffix(&left[prefix..], &right[prefix..]))
+                    };
                     append(&mut output, &left[..prefix]);
-                    marker(&mut output, b'<', marker_width, ours_label);
+                    // Markers follow the line ending of the line before them,
+                    // or of every side's first line at the start of the file.
+                    let crlf = match last_line(&output) {
+                        Some(line) => line.ends_with(b"\r\n"),
+                        None => {
+                            base.first().is_some_and(|line| line.ends_with(b"\r\n"))
+                                && [&ours, &theirs].iter().all(|lines| {
+                                    lines.first().is_none_or(|line| line.ends_with(b"\r\n"))
+                                })
+                        }
+                    };
+                    marker(&mut output, b'<', marker_width, ours_label, crlf);
                     append(&mut output, &left[prefix..left.len() - suffix]);
-                    marker(&mut output, b'=', marker_width, b"");
+                    if style != ConflictStyle::Merge {
+                        marker(&mut output, b'|', marker_width, base_label, crlf);
+                        append(&mut output, &base[start..end]);
+                    }
+                    marker(&mut output, b'=', marker_width, b"", crlf);
                     append(&mut output, &right[prefix..right.len() - suffix]);
-                    marker(&mut output, b'>', marker_width, theirs_label);
+                    marker(&mut output, b'>', marker_width, theirs_label, crlf);
                     append(&mut output, &left[left.len() - suffix..]);
                 }
                 position = end;
@@ -709,7 +778,19 @@ fn append(output: &mut Vec<u8>, lines: &[&[u8]]) {
     }
 }
 
-fn marker(output: &mut Vec<u8>, marker: u8, width: usize, label: &[u8]) {
+fn last_line(output: &[u8]) -> Option<&[u8]> {
+    if output.is_empty() {
+        return None;
+    }
+    let body = &output[..output.len() - 1];
+    let start = body
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |index| index + 1);
+    Some(&output[start..])
+}
+
+fn marker(output: &mut Vec<u8>, marker: u8, width: usize, label: &[u8], crlf: bool) {
     if !output.is_empty() && !output.ends_with(b"\n") {
         output.push(b'\n');
     }
@@ -717,6 +798,9 @@ fn marker(output: &mut Vec<u8>, marker: u8, width: usize, label: &[u8]) {
     if !label.is_empty() {
         output.push(b' ');
         output.extend_from_slice(label);
+    }
+    if crlf {
+        output.push(b'\r');
     }
     output.push(b'\n');
 }

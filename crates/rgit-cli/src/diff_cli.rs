@@ -6,7 +6,8 @@ use std::{
 
 use clap::Args;
 use rgit_core::{
-    DiffReport, DiffRequest, DiffSource, ObjectId, Repository, SimilarityOptions, diff_no_index,
+    BStr, DiffReport, DiffRequest, DiffSource, ObjectId, Repository, SimilarityOptions,
+    diff_no_index,
     diff_options::{ContentDiff, DiffAlgorithm, DiffFilter, Whitespace, WhitespaceError},
     diff_plumbing::RawDiff,
     log_show::HistoryDiff,
@@ -85,7 +86,13 @@ pub(crate) struct DiffArgs {
     submodule: Option<String>,
     #[arg(long, num_args = 0..=1, default_missing_value = "all", require_equals = true)]
     ignore_submodules: Option<String>,
-    #[arg(num_args = 0..=2)]
+    /// Dense combined diff (`--cc`), the default for unmerged paths.
+    #[arg(long = "cc")]
+    cc: bool,
+    /// Full combined diff, keeping hunks taken from one parent.
+    #[arg(short = 'c', long = "combined")]
+    combined: bool,
+    #[arg(num_args = 0..=33)]
     revisions: Vec<OsString>,
     #[arg(last = true)]
     paths: Vec<OsString>,
@@ -170,6 +177,11 @@ impl DiffArgs {
             Whitespace::Exact
         };
         let request = DiffRequest {
+            combined: if self.combined && !self.cc {
+                rgit_core::Combined::Full
+            } else {
+                rgit_core::Combined::Dense
+            },
             style,
             renames: if self.no_renames {
                 None
@@ -248,6 +260,9 @@ impl DiffArgs {
             }
         } else {
             let repo = repo.as_ref().ok_or("diff requires a repository")?;
+            if let Some(code) = self.combined_revisions(repo, directory, &request, out)? {
+                return Ok(code);
+            }
             let source = match (self.cached, self.revisions.as_slice()) {
                 (false, []) => DiffSource::IndexToWorktree,
                 (true, []) => DiffSource::HeadToIndex,
@@ -283,6 +298,55 @@ impl DiffArgs {
         } else {
             0
         })
+    }
+
+    /// `diff <merge> <parent>...` and `diff <merge>^!` print a combined diff.
+    fn combined_revisions(
+        &self,
+        repo: &Repository,
+        directory: &Path,
+        request: &DiffRequest<'_>,
+        out: &mut impl Write,
+    ) -> Result<Option<u8>> {
+        let mut revisions: Vec<Vec<u8>> = self
+            .revisions
+            .iter()
+            .map(|revision| os_bytes(revision).map(|bytes| bytes.to_vec()))
+            .collect::<Result<Vec<_>>>()?;
+        if let [single] = revisions.as_slice()
+            && let Some(merge) = single.strip_suffix(b"^!")
+        {
+            let parents = repo.commit_parents(BStr::new(merge))?;
+            if parents.len() < 2 {
+                return Ok(None);
+            }
+            revisions = std::iter::once(merge.to_vec())
+                .chain(parents.iter().map(|id| id.to_string().into_bytes()))
+                .collect();
+        }
+        if revisions.len() < 3 || self.cached {
+            return Ok(None);
+        }
+        if request.style != HistoryDiff::Patch {
+            return Err("combined diffs support patch output only".into());
+        }
+        let paths = investigation::paths(repo, directory, &self.paths)?;
+        let parents = revisions[1..]
+            .iter()
+            .map(|revision| BStr::new(revision.as_slice()))
+            .collect::<Vec<_>>();
+        let patch = repo.combined_tree_diff(
+            BStr::new(revisions[0].as_slice()),
+            &parents,
+            &paths,
+            !self.combined || self.cc,
+            &request.content,
+        )?;
+        out.write_all(&patch)?;
+        out.flush()?;
+        Ok(Some(u8::from(
+            (self.output.quiet || self.output.exit_code) && !patch.is_empty(),
+        )))
     }
 
     fn print(

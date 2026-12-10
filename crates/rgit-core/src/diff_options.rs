@@ -9,6 +9,11 @@ use crate::{Error, log_show::FileStat};
 
 pub(crate) mod alignment;
 
+/// Line alignment shared with combined diffs.
+pub(crate) fn line_ops(old: &[&[u8]], new: &[&[u8]], kind: DiffAlgorithm) -> Vec<DiffOp> {
+    alignment::align(old, new, kind)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiffAlgorithm {
     #[default]
