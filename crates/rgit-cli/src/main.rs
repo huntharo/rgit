@@ -21,6 +21,7 @@ use rgit_core::write::{
 };
 use rgit_core::{BStr, GraphLimits, Repository, UntrackedMode};
 
+mod blame_cli;
 mod credential_cli;
 mod daily;
 mod diff_cli;
@@ -162,8 +163,81 @@ struct MergeBaseArgs {
 
 #[derive(Args)]
 struct RerereArgs {
+    #[command(flatten)]
+    autoupdate: RerereAutoupdate,
     #[command(subcommand)]
     action: Option<RerereCommand>,
+}
+
+/// `--[no-]rerere-autoupdate`: whether replayed resolutions are staged.
+#[derive(Args, Clone, Copy, Default)]
+#[group(skip)]
+struct RerereAutoupdate {
+    #[arg(long, overrides_with = "no_rerere_autoupdate")]
+    rerere_autoupdate: bool,
+    #[arg(long, overrides_with = "rerere_autoupdate")]
+    no_rerere_autoupdate: bool,
+}
+
+impl RerereAutoupdate {
+    fn choice(self) -> Option<bool> {
+        if self.rerere_autoupdate {
+            Some(true)
+        } else if self.no_rerere_autoupdate {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// The `--[no-]rerere-autoupdate` choice, or else `rerere.autoUpdate` from
+/// the full configuration stack, including `-c` overrides.
+fn rerere_autoupdate_setting(cli: &Cli) -> Result<Option<bool>> {
+    if let Some(choice) = rerere_autoupdate(&cli.command) {
+        return Ok(Some(choice));
+    }
+    let relevant = matches!(
+        cli.command,
+        Command::Rerere(_)
+            | Command::Workflow(
+                WorkflowCommand::Merge(_)
+                    | WorkflowCommand::CherryPick(_)
+                    | WorkflowCommand::Revert(_)
+                    | WorkflowCommand::Rebase(_)
+                    | WorkflowCommand::Commit(_)
+            )
+    );
+    if !relevant {
+        return Ok(None);
+    }
+    let directory = dunce::canonicalize(&cli.options.directory)?;
+    // Commands that cannot discover a repository report that themselves.
+    let Ok(repo) = Repository::discover_integration(&directory) else {
+        return Ok(None);
+    };
+    let settings = repo.config_stack(&directory, None, true, &cli.options.config_overrides)?;
+    Ok(settings
+        .iter()
+        .rev()
+        .find(|setting| {
+            rgit_core::store::config_stack::matches_key(&setting.entry, b"rerere.autoupdate")
+                .unwrap_or(false)
+        })
+        .map(|setting| setting.entry.boolean())
+        .transpose()?)
+}
+
+fn rerere_autoupdate(command: &Command) -> Option<bool> {
+    match command {
+        Command::Rerere(args) => args.autoupdate.choice(),
+        Command::Workflow(WorkflowCommand::Merge(args)) => args.autoupdate.choice(),
+        Command::Workflow(WorkflowCommand::CherryPick(args) | WorkflowCommand::Revert(args)) => {
+            args.recovery.autoupdate.choice()
+        }
+        Command::Workflow(WorkflowCommand::Rebase(args)) => args.recovery.autoupdate.choice(),
+        _ => None,
+    }
 }
 
 #[derive(Subcommand)]
@@ -255,6 +329,8 @@ struct MergeArgs {
     resume: bool,
     #[arg(long)]
     abort: bool,
+    #[command(flatten)]
+    autoupdate: RerereAutoupdate,
     target: Vec<OsString>,
 }
 
@@ -539,6 +615,8 @@ struct ReplayArgs {
 
 #[derive(Args)]
 struct RecoveryArgs {
+    #[command(flatten)]
+    autoupdate: RerereAutoupdate,
     #[arg(long = "continue")]
     resume: bool,
     #[arg(long)]
@@ -600,7 +678,10 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         if global_value {
             global_value = false;
         } else if arg == "-C"
-            && !matches!(command.as_deref(), Some("diff" | "show" | "log" | "grep"))
+            && !matches!(
+                command.as_deref(),
+                Some("diff" | "show" | "log" | "grep" | "blame")
+            )
             || command.is_none() && arg == "-c"
             || command.as_deref() == Some("grep") && (arg == "-e" || arg == "--regexp")
         {
@@ -656,6 +737,29 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         .filter(|value| !value.is_empty() && !value.starts_with('='))
                     {
                         arg = format!("--find-renames={value}").into();
+                    }
+                }
+                Some(ref name) if name == "blame" => {
+                    // Git attaches the optional -M/-C scores; -C is otherwise
+                    // the global directory option.
+                    if let Some(rest) = text.strip_prefix('-')
+                        && let Some(letter @ ('M' | 'C')) = rest.chars().next()
+                    {
+                        let repeats = rest.chars().take_while(|&c| c == letter).count();
+                        let score = &rest[repeats..];
+                        if score.bytes().all(|byte| byte.is_ascii_digit())
+                            && (letter == 'C' || repeats == 1)
+                        {
+                            let long = if letter == 'M' { "--moves" } else { "--copies" };
+                            for _ in 1..repeats {
+                                args.push(long.into());
+                            }
+                            arg = if score.is_empty() {
+                                long.into()
+                            } else {
+                                format!("{long}={score}").into()
+                            };
+                        }
                     }
                 }
                 Some(ref name) if name == "show-ref" => {
@@ -830,11 +934,17 @@ fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
 }
 
 fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
-    if cli.options.no_replace_objects {
-        rgit_core::without_replace_objects(|| run_configured(cli, out, err))
-    } else {
-        run_configured(cli, out, err)
-    }
+    let autoupdate = rerere_autoupdate_setting(&cli)?;
+    let (result, notices) = rgit_core::write::with_rerere_session(autoupdate, || {
+        if cli.options.no_replace_objects {
+            rgit_core::without_replace_objects(|| run_configured(cli, out, err))
+        } else {
+            run_configured(cli, out, err)
+        }
+    });
+    err.write_all(&notices)?;
+    err.flush()?;
+    result
 }
 
 fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
@@ -1071,6 +1181,7 @@ fn run_in_directory(
                 messages,
                 resume,
                 abort,
+                autoupdate: _,
                 target,
             } = *args;
             let request = integration_request(&repo, &messages)?;
@@ -1136,6 +1247,7 @@ fn run_in_directory(
                 }
             } else {
                 let recovery = RecoveryArgs {
+                    autoupdate: RerereAutoupdate::default(),
                     resume,
                     skip: false,
                     abort,

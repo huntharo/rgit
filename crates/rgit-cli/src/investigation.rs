@@ -1,9 +1,7 @@
 use std::{
-    collections::HashSet,
     ffi::OsString,
     fs::File,
     io::Write,
-    ops::RangeInclusive,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -12,25 +10,20 @@ use clap::{Args, Subcommand, ValueEnum};
 use rgit_core::{
     BStr, Repository,
     archive::ArchiveFormat,
-    blame::{Blame, Origin},
     bundle::BundleHeader,
-    log_show::{Commit, Person},
     mailmap::Mailmap,
     shortlog::{Group, ShortlogOptions},
     trailers,
     write::{BisectAction, BisectOutcome, BisectTerms, publish_interchange_file},
 };
 
-use crate::{
-    Command, Result, external_git, os_bytes, pretty::subject, repo_relative, worktree_prefix,
-    write_entry_path,
-};
+use crate::{Command, Result, external_git, os_bytes, repo_relative, worktree_prefix};
 
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(crate) enum InvestigationCommand {
     /// Trace lines to the commits that introduced them.
-    Blame(Box<BlameArgs>),
+    Blame(Box<crate::blame_cli::BlameArgs>),
     /// Search history for the first bad commit.
     Bisect {
         #[command(subcommand)]
@@ -47,38 +40,6 @@ pub(crate) enum InvestigationCommand {
     },
     /// Export a committed tree as tar or gzip-compressed tar.
     Archive(Box<ArchiveArgs>),
-}
-
-#[derive(Args)]
-pub struct BlameArgs {
-    #[arg(short = 'L', value_parser = line_range)]
-    range: Option<RangeInclusive<usize>>,
-    #[arg(long, conflicts_with = "line_porcelain")]
-    porcelain: bool,
-    #[arg(long)]
-    line_porcelain: bool,
-    #[arg(short = 's')]
-    suppress_author: bool,
-    #[arg(long, overrides_with = "no_mailmap")]
-    mailmap: bool,
-    #[arg(long, overrides_with = "mailmap")]
-    no_mailmap: bool,
-    #[arg(num_args = 0..=2)]
-    operands: Vec<OsString>,
-    #[arg(last = true)]
-    path: Option<OsString>,
-}
-
-fn line_range(spec: &str) -> std::result::Result<RangeInclusive<usize>, &'static str> {
-    let (first, last) = spec
-        .split_once(',')
-        .ok_or("use a numeric start,end range")?;
-    let first = first.parse().map_err(|_| "invalid start line")?;
-    let last = last.parse().map_err(|_| "invalid end line")?;
-    if first == 0 || first > last {
-        return Err("line ranges start at 1 and end at or after the start");
-    }
-    Ok(first..=last)
 }
 
 #[derive(Args)]
@@ -228,7 +189,9 @@ pub fn run(
         return Ok(None);
     };
     let status = match action {
-        InvestigationCommand::Blame(args) => blame(directory, overrides, out, args)?,
+        InvestigationCommand::Blame(args) => {
+            crate::blame_cli::blame(directory, overrides, out, args)?
+        }
         InvestigationCommand::Reflog(args) => reflog(directory, overrides, out, args)?,
         InvestigationCommand::Shortlog(args) => shortlog(directory, overrides, out, args)?,
         InvestigationCommand::Archive(args) => archive(directory, overrides, out, args)?,
@@ -250,200 +213,6 @@ pub fn paths(repo: &Repository, directory: &Path, args: &[OsString]) -> Result<V
     args.iter()
         .map(|arg| repo_relative(&prefix, os_bytes(arg)?))
         .collect()
-}
-
-fn blame(
-    directory: &Path,
-    overrides: &[OsString],
-    out: &mut impl Write,
-    args: &BlameArgs,
-) -> Result<u8> {
-    let (revision, path) = match (&args.operands[..], &args.path) {
-        ([], Some(path)) | ([path], None) => (None, path),
-        ([revision], Some(path)) | ([revision, path], None) => (Some(os_bytes(revision)?), path),
-        _ => return Err("blame requires a path and at most one revision".into()),
-    };
-    let repo = Repository::discover_history(directory)?;
-    let normalized = paths(&repo, directory, std::slice::from_ref(path))?;
-    let blame = repo.blame(revision, &normalized[0], args.range.clone())?;
-    let mailmap = Mailmap::from_config(&repo, directory, overrides, Some(!args.no_mailmap), None)?;
-    let mut output = Vec::new();
-    if args.porcelain || args.line_porcelain {
-        blame_porcelain(&mut output, &blame, &mailmap, args.line_porcelain)?;
-    } else {
-        blame_human(&mut output, &repo, &blame, &mailmap, args.suppress_author)?;
-    }
-    out.write_all(&output)?;
-    Ok(0)
-}
-
-fn blame_porcelain(
-    out: &mut impl Write,
-    blame: &Blame,
-    mailmap: &Mailmap,
-    all_metadata: bool,
-) -> Result<()> {
-    let mut seen = HashSet::new();
-    let mut group_end = 0;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    for (i, line) in blame.lines.iter().enumerate() {
-        let origin = &blame.origins[line.origin];
-        write!(out, "{} {} {}", origin.id, line.original, line.final_number)?;
-        if i == group_end {
-            group_end = i + 1;
-            while let Some(next) = blame.lines.get(group_end) {
-                if next.origin != line.origin || next.original != line.original + group_end - i {
-                    break;
-                }
-                group_end += 1;
-            }
-            write!(out, " {}", group_end - i)?;
-        }
-        writeln!(out)?;
-        if all_metadata || seen.insert(origin.id) {
-            if let Some(data) = &origin.commit {
-                let commit = Commit::parse(data, origin.id.kind())?;
-                blame_person(out, "author", &mailmap.map_person(&commit.author))?;
-                blame_person(out, "committer", &mailmap.map_person(&commit.committer))?;
-                out.write_all(b"summary ")?;
-                out.write_all(&subject(commit.message))?;
-                out.write_all(b"\n")?;
-            } else {
-                for label in ["author", "committer"] {
-                    write!(
-                        out,
-                        "{label} Not Committed Yet\n{label}-mail <not.committed.yet>\n{label}-time {now}\n{label}-tz +0000\n"
-                    )?;
-                }
-                out.write_all(b"summary Version of ")?;
-                out.write_all(&origin.path)?;
-                out.write_all(b" from ")?;
-                out.write_all(&origin.path)?;
-                out.write_all(b"\n")?;
-            }
-            if origin.boundary {
-                out.write_all(b"boundary\n")?;
-            }
-            if let Some((parent, path)) = &origin.previous {
-                write!(out, "previous {parent} ")?;
-                write_entry_path(out, path, false, false)?;
-            }
-            out.write_all(b"filename ")?;
-            write_entry_path(out, &origin.path, false, false)?;
-        }
-        out.write_all(b"\t")?;
-        out.write_all(&line.text)?;
-        if !line.text.ends_with(b"\n") {
-            out.write_all(b"\n")?;
-        }
-    }
-    Ok(())
-}
-
-fn blame_person(out: &mut impl Write, label: &str, person: &Person<'_>) -> Result<()> {
-    write!(out, "{label} ")?;
-    out.write_all(person.name)?;
-    write!(out, "\n{label}-mail <")?;
-    out.write_all(person.email)?;
-    write!(
-        out,
-        ">\n{label}-time {}\n{label}-tz {}\n",
-        person.seconds, person.zone
-    )?;
-    Ok(())
-}
-
-fn blame_human(
-    out: &mut impl Write,
-    repo: &Repository,
-    blame: &Blame,
-    mailmap: &Mailmap,
-    suppress: bool,
-) -> Result<()> {
-    let width = blame
-        .lines
-        .last()
-        .map_or(1, |line| line.final_number.to_string().len());
-    let show_path = blame
-        .origins
-        .iter()
-        .map(|origin| &origin.path)
-        .collect::<HashSet<_>>()
-        .len()
-        > 1;
-    let identities: Vec<_> = blame
-        .origins
-        .iter()
-        .map(|origin| blame_identity(origin, mailmap))
-        .collect::<Result<_>>()?;
-    let author_width = identities
-        .iter()
-        .map(|(name, _)| name.len())
-        .max()
-        .unwrap_or(0);
-    let abbreviations: Vec<_> = blame
-        .origins
-        .iter()
-        .map(|origin| {
-            if origin.id.is_null() {
-                Ok("00000000".to_owned())
-            } else {
-                let short = repo.abbreviate(origin.id)?;
-                if origin.boundary {
-                    Ok(format!("^{short}"))
-                } else {
-                    let hex = origin.id.to_string();
-                    Ok(hex[..(short.len() + 1).min(hex.len())].to_owned())
-                }
-            }
-        })
-        .collect::<std::result::Result<_, rgit_core::Error>>()?;
-    for line in &blame.lines {
-        let origin = &blame.origins[line.origin];
-        let (name, date) = &identities[line.origin];
-        write!(out, "{} ", abbreviations[line.origin])?;
-        if show_path {
-            out.write_all(&origin.path)?;
-            out.write_all(b" ")?;
-        }
-        if !suppress {
-            out.write_all(b"(")?;
-            out.write_all(name)?;
-            write!(
-                out,
-                "{:padding$} {date} ",
-                "",
-                padding = author_width - name.len()
-            )?;
-        }
-        write!(out, "{:>width$}) ", line.final_number)?;
-        out.write_all(&line.text)?;
-        if !line.text.ends_with(b"\n") {
-            out.write_all(b"\n")?;
-        }
-    }
-    Ok(())
-}
-
-fn blame_identity<'a>(origin: &'a Origin, mailmap: &'a Mailmap) -> Result<(&'a [u8], String)> {
-    let Some(data) = &origin.commit else {
-        let person = Person {
-            raw: b"",
-            name: b"Not Committed Yet",
-            email: b"not.committed.yet",
-            seconds: SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .as_secs()
-                .try_into()?,
-            zone: "+0000",
-        };
-        return Ok((person.name, crate::pretty::date(&person, true)));
-    };
-    let commit = Commit::parse(data, origin.id.kind())?;
-    Ok((
-        mailmap.map_person(&commit.author).name,
-        crate::pretty::date(&commit.author, true),
-    ))
 }
 
 fn reflog(

@@ -245,7 +245,8 @@ impl Repository {
             let expected = read_expected(&local)?.ok_or_else(malformed)?;
             let id = parse_oid(local.hash(), expected.trim_ascii_end())?;
             verify_candidate(&local, id)?;
-            if !self.status(UntrackedMode::Normal)?.is_empty() {
+            // A test that leaves build output behind keeps bisecting.
+            if !self.status(UntrackedMode::None)?.is_empty() {
                 return Err(Error::UnsupportedCapability(
                     "bisect requires a clean worktree and index",
                 ));
@@ -299,7 +300,9 @@ impl Repository {
             }
         }
 
-        if !self.status(UntrackedMode::Normal)?.is_empty() {
+        // Untracked files never block bisect (PWR-504): the checkout below
+        // refuses only untracked files it would overwrite, as Git does.
+        if !self.status(UntrackedMode::None)?.is_empty() {
             return Err(Error::UnsupportedCapability(
                 "bisect requires a clean worktree and index",
             ));

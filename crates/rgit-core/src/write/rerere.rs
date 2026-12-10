@@ -1,6 +1,7 @@
 //! Reuse recorded textual conflict resolutions using Git's rr-cache layout.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io::Read,
     time::{SystemTime, UNIX_EPOCH},
@@ -26,6 +27,58 @@ const TRACKING: &[u8] = b"MERGE_RR";
 const CACHE: &[u8] = b"rr-cache";
 const LIMIT: usize = 64 * 1024 * 1024;
 const MAX_VARIANTS: usize = 1024;
+
+struct Session {
+    autoupdate: Option<bool>,
+    notices: Vec<u8>,
+}
+
+thread_local! {
+    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
+
+/// Run `run` with an explicit `--[no-]rerere-autoupdate` choice and collect
+/// the progress notices that C Git prints on standard error.
+///
+/// Without a session, `rerere.autoUpdate` decides staging and notices are
+/// discarded. Sessions nest; the inner session's notices are returned by the
+/// inner call only.
+pub fn with_rerere_session<T>(autoupdate: Option<bool>, run: impl FnOnce() -> T) -> (T, Vec<u8>) {
+    struct Restore(Option<Option<Session>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                SESSION.replace(previous);
+            }
+        }
+    }
+    let mut restore = Restore(Some(SESSION.replace(Some(Session {
+        autoupdate,
+        notices: Vec::new(),
+    }))));
+    let result = run();
+    let previous = restore.0.take().flatten();
+    let notices = SESSION
+        .replace(previous)
+        .map(|session| session.notices)
+        .unwrap_or_default();
+    (result, notices)
+}
+
+fn notice(parts: &[&[u8]]) {
+    SESSION.with_borrow_mut(|session| {
+        if let Some(session) = session {
+            for part in parts {
+                session.notices.extend_from_slice(part);
+            }
+            session.notices.push(b'\n');
+        }
+    });
+}
+
+fn session_autoupdate() -> Option<bool> {
+    SESSION.with_borrow(|session| session.as_ref().and_then(|session| session.autoupdate))
+}
 
 pub enum RerereAction<'a> {
     Run,
@@ -347,13 +400,28 @@ impl Repository {
     }
 
     pub fn rerere(&self, action: RerereAction<'_>) -> Result<Vec<u8>, Error> {
+        if matches!(action, RerereAction::Run)
+            && self.work_dir().is_some()
+            && self.rerere_autoupdate()?
+        {
+            // Refuse staging that `add` would reject before replaying anything.
+            super::merge::can_stage_resolution(self, &self.git_dir_anchor()?)?;
+        }
+        let (output, replayed) = self.rerere_locked(action)?;
+        // Staging takes the index lock, so it runs after the rerere locks
+        // are released and the tracking record is published.
+        self.rerere_stage(replayed)?;
+        Ok(output)
+    }
+
+    fn rerere_locked(&self, action: RerereAction<'_>) -> Result<(Vec<u8>, Vec<Vec<u8>>), Error> {
         let common = self.common_anchor()?;
         let cache = common.lstat(CACHE)?;
         if !self
             .config_bool("rerere.enabled")?
             .unwrap_or(cache.is_some())
         {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let local = LocalRepository::from_store(crate::store::Repository::discover_transport(
             self.work_dir().unwrap_or_else(|| self.git_dir()),
@@ -370,7 +438,9 @@ impl Repository {
         let previous = read(&local.git, TRACKING, LIMIT)?;
         let mut records = parse_records(previous.as_deref().unwrap_or_default(), local.hash())?;
         match action {
-            RerereAction::Status => return Ok(paths_output(records.keys().map(Vec::as_slice))),
+            RerereAction::Status => {
+                return Ok((paths_output(records.keys().map(Vec::as_slice)), Vec::new()));
+            }
             RerereAction::Remaining => {
                 let index = self.read_index_anchored(&local.git)?;
                 let conflicts = conflict_paths(&index.entries);
@@ -392,7 +462,7 @@ impl Repository {
                         remaining.push(path);
                     }
                 }
-                return Ok(paths_output(remaining));
+                return Ok((paths_output(remaining), Vec::new()));
             }
             RerereAction::Diff => {
                 let mut output = Vec::new();
@@ -435,13 +505,13 @@ impl Repository {
                         }
                     }
                 }
-                return Ok(output);
+                return Ok((output, Vec::new()));
             }
             _ => {}
         }
 
         if cache.is_none() && matches!(action, RerereAction::Clear | RerereAction::Gc) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let mut track_lock = LockFile::acquire_at(&local.git, TRACKING)?;
         if read(&local.git, TRACKING, LIMIT)? != previous {
@@ -454,10 +524,14 @@ impl Repository {
         let cache = local.common.sub(CACHE)?;
         let _cache_guard = LockFile::acquire_at(&local.common, b"rr-cache")?;
         let mut forget = Vec::new();
+        let mut forgotten = Vec::new();
+        let mut replayed = Vec::new();
         match action {
-            RerereAction::Run => self.rerere_update(&local, &cache, &mut records)?,
+            RerereAction::Run => {
+                replayed = self.rerere_update(&local, &cache, &mut records)?;
+            }
             RerereAction::Forget(paths) => {
-                forget = self.rerere_forget(&local, &cache, &mut records, paths)?;
+                (forget, forgotten) = self.rerere_forget(&local, &cache, &mut records, paths)?;
             }
             RerereAction::Clear => {
                 for record in records.values() {
@@ -475,7 +549,7 @@ impl Repository {
             }
             RerereAction::Gc => {
                 self.rerere_gc(&cache, &records)?;
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
             RerereAction::Status | RerereAction::Diff | RerereAction::Remaining => {
                 return Err(Error::Injected("rerere read action reached publication"));
@@ -508,7 +582,40 @@ impl Repository {
                 publish(&dir, &path, old.as_deref(), &image)?;
             }
         }
-        Ok(Vec::new())
+        for path in &forgotten {
+            notice(&[b"Updated preimage for '", path, b"'"]);
+            notice(&[b"Forgot resolution for '", path, b"'"]);
+        }
+        Ok((Vec::new(), replayed))
+    }
+
+    fn rerere_autoupdate(&self) -> Result<bool, Error> {
+        Ok(match session_autoupdate() {
+            Some(value) => value,
+            None => self.config_bool("rerere.autoupdate")?.unwrap_or(false),
+        })
+    }
+
+    fn rerere_stage(&self, replayed: Vec<Vec<u8>>) -> Result<(), Error> {
+        if !replayed.is_empty() {
+            let autoupdate = self.rerere_autoupdate()?;
+            if autoupdate {
+                let paths = replayed
+                    .iter()
+                    .map(|path| crate::BStr::new(path.as_slice()))
+                    .collect::<Vec<_>>();
+                self.add(&paths)?;
+            }
+            let verb: &[u8] = if autoupdate {
+                b"Staged '"
+            } else {
+                b"Resolved '"
+            };
+            for path in &replayed {
+                notice(&[verb, path, b"' using previous resolution."]);
+            }
+        }
+        Ok(())
     }
 
     fn rerere_update(
@@ -516,7 +623,8 @@ impl Repository {
         local: &LocalRepository,
         cache: &Anchor,
         records: &mut Records,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let mut replayed = Vec::new();
         let wt = local.workdir()?;
         let index = self.read_index_anchored(&local.git)?;
         let conflicts = conflict_paths(&index.entries);
@@ -540,6 +648,7 @@ impl Repository {
                         let stored = images(&dir, record.variant)?;
                         if stored.pre.is_some() && stored.post.is_none() {
                             publish(&dir, &name(b"postimage", record.variant), None, &data)?;
+                            notice(&[b"Recorded resolution for '", &path, b"'."]);
                         }
                         records.remove(&path);
                     }
@@ -556,6 +665,7 @@ impl Repository {
                         let oid = hash_object(local.hash(), ObjectKind::Blob, &resolution)?.oid();
                         super::switch::replace_regular(wt, &path, meta, &data, (resolution, oid))?;
                         records.remove(&path);
+                        replayed.push(path);
                     } else {
                         let known = records
                             .get(&path)
@@ -585,12 +695,15 @@ impl Repository {
                         let pre = name(b"preimage", variant);
                         let old = read(&dir, &pre, LIMIT)?;
                         publish(&dir, &pre, old.as_deref(), &normalized)?;
+                        if known.is_none() {
+                            notice(&[b"Recorded preimage for '", &path, b"'"]);
+                        }
                         records.insert(path, Record { id, variant });
                     }
                 }
             }
         }
-        Ok(())
+        Ok(replayed)
     }
 
     fn rerere_forget(
@@ -599,7 +712,8 @@ impl Repository {
         cache: &Anchor,
         records: &mut Records,
         paths: &[Vec<u8>],
-    ) -> Result<Vec<Forget>, Error> {
+    ) -> Result<(Vec<Forget>, Vec<Vec<u8>>), Error> {
+        let mut forgotten = Vec::new();
         let index = self.read_index_anchored(&local.git)?;
         let db = local.store.object_database()?;
         let mut attributes = self.metadata_query(true)?;
@@ -664,6 +778,7 @@ impl Repository {
             let post = dir.lstat(&name(b"postimage", variant))?;
             let record = Record { id, variant };
             records.insert(path.to_vec(), record);
+            forgotten.push(path.to_vec());
             if !seen.insert((id, variant)) {
                 continue;
             }
@@ -678,7 +793,7 @@ impl Repository {
                 preimage,
             });
         }
-        Ok(forget)
+        Ok((forget, forgotten))
     }
 
     fn rerere_gc(&self, cache: &Anchor, records: &Records) -> Result<(), Error> {
