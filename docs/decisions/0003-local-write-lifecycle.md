@@ -120,6 +120,8 @@ Pause uses `RGIT_FAILPOINT_READY` / `RGIT_FAILPOINT_RELEASE` file paths.
 | `read-tree.after-worktree` | worktree checkout completed, old index still visible |
 | `update-index.before-lock` | named blobs installed, index lock not yet taken |
 | `update-index.before-publish` | complete index lock content synced, before index rename |
+| `split-index.before-shared` | a new `sharedindex.<oid>` is complete and synced in its lock; the index and its lock are untouched |
+| `split-index.shared-published` | the new shared index is renamed into place and its directory synced; no index or index lock names it yet |
 | `integration.autosquash-before-resolved-ref` | resolved tree and replacement commit synced, journal ready to publish the resolved fold |
 | `commit.objects-written` | tree/commit synced, ref not yet locked |
 | `commit.ref-locked` | commit: `HEAD.lock` and ref lock held, expected value verified, nothing logged |
@@ -365,3 +367,16 @@ state has the old logical values.
 | `transport.refs-locked` | All destination locks are held and expectations verified. Refs and objects are unchanged. |
 | `transport.atomic-packed-prepared` | Packed-refs holds the old logical values and shadowing loose refs are gone. Every ref still has its old value. |
 
+## Split index publication (PWR-489)
+
+A writer that keeps a split index first encodes the complete next index.
+When a new base is needed, the shared image is written to
+`sharedindex.<oid>.lock`, synced, renamed without replacement to
+`sharedindex.<oid>` and its directory synced. Only then is the main index,
+whose `link` names that object ID, written to `index.lock` and published by
+the writer's ordinary compare-and-swap rename. A crash before the shared
+rename leaves only its lock. A crash after it leaves an unreferenced shared
+index. Neither changes the published index, and Git's shared-index expiry
+removes the orphan. Readers verify the base checksum and fail closed when it
+is missing or corrupt. The untracked cache travels inside the main index and
+needs no separate publication.

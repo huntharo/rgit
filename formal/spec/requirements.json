@@ -2662,6 +2662,60 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::native_apfs_stash_branch_rechecks_live_and_final_unmap"
+    },
+    "REQ-IDX-910": {
+      "statement": "Every index reader combines a C Git split index (v2 and v4 main index, link delete/replace bitmaps, sharedindex base) into the same entries C Git lists for ls-files, status, diff and write-tree, and writers keep the split mode, for SHA-1/SHA-256 x files/reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::c_git_split_indexes_read_across_commands"
+    },
+    "REQ-IDX-911": {
+      "statement": "rgit update-index --split-index/--no-split-index, core.splitIndex and splitIndex.maxPercentChange produce split or complete indexes that C Git reads identically, reusing the base below the threshold and warning like C Git against configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::rgit_split_indexes_round_trip_with_c_git"
+    },
+    "REQ-IDX-912": {
+      "statement": "A missing, corrupt, checksum-mismatched or symlinked sharedindex base fails every reader and writer closed with exit 128 and leaves the index and its lock untouched.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::missing_or_corrupt_shared_index_fails_closed"
+    },
+    "REQ-WRITE-913": {
+      "statement": "A new sharedindex.<oid> is synced and renamed into place before any index lock names it; interruptions before or after the shared rename or before the index rename leave the published index unchanged and recoverable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::split_index_publication_failpoints_recover"
+    },
+    "REQ-IDX-914": {
+      "statement": "rgit's fresh UNTR untracked cache is byte-identical to C Git's, core.untrackedCache true/false/keep is honoured, and index writes invalidate every cached directory whose tracked set changed so C Git status stays exact.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::untracked_cache_matches_c_git_and_invalidates_changed_directories"
+    },
+    "REQ-FS-915": {
+      "statement": "update-index --test-untracked-cache probes directory mtimes in the worktree, reports like C Git, leaves the index untouched, and the last untracked-cache option wins.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::test_untracked_cache_reports_like_c_git"
+    },
+    "REQ-APFS-916": {
+      "statement": "A split-index add with the untracked cache enabled observes a same-size writable mmap edit with a closed mapper FD, live and after final unmap, stages the mapped bytes and publishes an index whose shared base exists.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::native_apfs_live_and_final_unmap_split_index_add"
+    },
+    "REQ-IDX-917": {
+      "statement": "The link extension's EWAH bitmaps round-trip C Git's bytes exactly, and truncated, oversized, out-of-range or mispositioned bitmaps are refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/index_ext.rs::link_bitmaps_round_trip_git_bytes"
+    },
+    "REQ-IDX-918": {
+      "statement": "A populated C Git UNTR extension decodes and re-encodes byte for byte, rejects every truncation, and path invalidation clears exactly the directory chain to the changed path.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/index_ext.rs::untracked_cache_round_trips_git_bytes_and_invalidates"
     }
   }
 }

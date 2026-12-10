@@ -307,6 +307,8 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 | `read-tree [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. |
 | `update-index [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. |
 | `update-index [-z] --index-info` | Apply a stream of cache records, removals and numbered conflict stages in one index publication. New staged blobs must exist. Newline-delimited input accepts C-quoted paths. NUL-delimited input uses literal path bytes. |
+| `update-index [--[no-]split-index] [--untracked-cache\|--no-untracked-cache\|--force-untracked-cache]` | Write the index as a split index with a fresh shared base, as a complete index, or with an empty or no untracked cache. The last cache option wins. A request against `core.splitIndex` or `core.untrackedCache` prints Git's warning. |
+| `update-index --test-untracked-cache` | Probe that directory modification times change on create, delete and rmdir inside the worktree, print Git's `Testing mtime in '<worktree>' ...... OK` report, and exit 1 when a check fails. The index is not written. |
 | `update-index --refresh` | Recheck tracked bytes before refreshing clean entries' cached stat data. Reports dirty or unmerged paths and exits 1 when those paths remain. The staged object IDs and modes are preserved. |
 | `diff-tree [-r] [--root] [--no-commit-id] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] [-M[<n>]] [--stdin] [<tree-ish> [<tree-ish>]] [-- <paths>...]` | Compare trees or a commit and its single parent. With `--stdin`, accept commit IDs, a commit ID with a replacement parent, or pairs of tree IDs. |
 | `diff-index [--cached] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] <tree-ish> [-- <paths>...]` | Compare a tree with the index or tracked worktree files. |
@@ -354,15 +356,64 @@ files. Reset permits an already materialized target with matching content.
 At process interruption the index is wholly old or new, and some worktree
 leaves may already be updated. Clear only a lock known to belong to the
 interrupted process and repeat `read-tree --reset -u <tree-ish>` against the
-desired tree. Split and sparse indexes and unsupported checkout conversions
-are refused.
+desired tree. Sparse indexes and unsupported checkout conversions are
+refused here. Split indexes are read and written as described in [split
+index and untracked cache](#split-index-and-untracked-cache).
+
+## Split index and untracked cache
+
+Every index reader (status, diff, ls-files, add, commit, checkout, reset,
+restore, rm, mv, stash, merge, write-tree and the plumbing commands) accepts
+a split index. The `link` extension's delete and replace EWAH bitmaps are
+applied to the entries of `sharedindex.<oid>` read through the index's own
+Git directory (the per-worktree directory for a linked worktree). The
+shared file must be a regular file whose trailing checksum equals the
+linked object ID and which carries no nested link. A missing, corrupt,
+symlinked or mismatched base, a bitmap beyond the base, a renaming or
+doubly marked replacement and an unnamed addition all fail the read with
+exit 128 and leave the index unchanged.
+
+`add`, `commit` (including `-a`), `update-index`, `read-tree`, `reset`,
+branch and path `checkout`, `restore`, `rm` and `mv` keep the split mode:
+`core.splitIndex=true` or `false` forces it on or off, and an unset value
+keeps the current mode. They reuse the current base while the replaced,
+added and deleted rows stay within `splitIndex.maxPercentChange` percent
+(default 20; 0 always writes a new base, 100 never does), and otherwise
+write a new base. Replaced rows use Git's empty-name form, bitmaps use
+Git's exact sizes, and both indexes keep the configured index version.
+A new `sharedindex.<oid>` is written to its lock, synced and renamed
+without replacement before the index lock that names it is written, so a
+published or pending index only names a durable base. An identical
+existing base is reused. Other index writers (merge, rebase, cherry-pick,
+apply, am, bisect, submodule and sparse-checkout) publish a complete
+index, which drops the link and the untracked cache; Git reads it normally.
+rgit never deletes old shared indexes; Git's `splitIndex.sharedIndexExpire`
+cleanup removes unreferenced ones.
+
+The `UNTR` untracked cache is decoded and re-encoded byte for byte. A fresh
+cache from `update-index --untracked-cache` matches Git's bytes, including
+the `Location <worktree real path>, system <kernel name>` environment
+string. The same writers that keep the split mode keep the cache: under
+`core.untrackedCache=true` they create it when it is missing, under `false`
+they drop it, and under `keep` or no setting they keep it. When a write
+adds or removes a tracked path, every cached directory from the root to
+that path's parent is marked invalid and its untracked list cleared, so Git
+rescans exactly those directories. A cache rgit cannot decode is replaced
+by a fresh one. rgit's status ignores the cache and always scans the
+worktree, so a stale or foreign cache cannot change its results.
+
+Differences: `--test-untracked-cache` runs rgit's own six directory-mtime
+checks in a scratch directory named `.rgit-mtime-test-*`; the failure report
+is rgit's. Sparse indexes are never combined with a split index: a sparse
+writer publishes a complete index.
 
 ## Index, status and diffs
 
 Index reads verify present checksums and structural ordering; Git's all-zero
 checksum omission is accepted. Symlink and special index files are refused.
 Missing indexes are
-empty. Split indexes are refused. Sparse v3 and v4 images with an empty
+empty. A split index is combined with its verified `sharedindex.<oid>`
+base. Sparse v3 and v4 images with an empty
 `sdir` extension use stage-zero tree entries with a trailing slash and
 SKIP_WORKTREE. Full-index consumers expand those trees from the object store.
 `ls-files --sparse --stage` lists stored directory entries without opening
@@ -455,7 +506,7 @@ unreferenced loose objects (existing objects, refs, index and worktree are
 unchanged). This follows the objects-before-names rule.
 
 - Repositories: bare repositories for `add` or `commit`, unsupported extensions
-  at discovery, `index.version` outside 2 through 4, and split indexes.
+  at discovery, and `index.version` outside 2 through 4.
   With sparse checkout enabled, add skips paths outside the rules and
   refuses an explicitly named excluded file.
   With `core.symlinks=false` (the C Git default on Windows), a path that is or
@@ -486,7 +537,7 @@ Differences from C Git:
   The default branch is `master` because global `init.defaultBranch` is not read.
 - `add` hashes every file under the pathspec instead of trusting stat data and
   buffers whole files. Racily clean entries are smudged as C Git does.
-  Resolve-undo, untracked-cache and fsmonitor extensions are dropped when the
+  Resolve-undo and fsmonitor extensions are dropped when the
   index is rewritten (after an rgit `add`, `git update-index --unresolve` and
   `git checkout -m` can no longer restore a resolved conflict); `index.skipHash` is ignored and a checksum is always
   written. No `safecrlf` warnings are printed.
