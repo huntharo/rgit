@@ -154,7 +154,14 @@ impl PatchPlan {
                             raw.clone()
                         } else {
                             let conversion = rules.for_path(path)?;
-                            let decoded = conversion.builtin.encoding.decode(raw.clone())?;
+                            let data = filter::clean(
+                                &local.store,
+                                conversion.filter.as_ref(),
+                                path,
+                                &raw,
+                            )?
+                            .unwrap_or_else(|| raw.clone());
+                            let decoded = conversion.builtin.encoding.decode(data)?;
                             let keep = if conversion.builtin.automatic_crlf(&decoded) {
                                 staged
                                     .get(path)
@@ -168,14 +175,7 @@ impl PatchPlan {
                             } else {
                                 false
                             };
-                            let canonical = conversion.builtin.clean(decoded, keep, false)?.0;
-                            filter::clean(
-                                &local.store,
-                                conversion.filter.as_ref(),
-                                path,
-                                &canonical,
-                            )?
-                            .unwrap_or(canonical)
+                            conversion.builtin.clean(decoded, keep, false)?.0
                         };
                         let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
                         put_blob(&mut blobs, &mut bytes, leaf.oid, raw)?;
@@ -291,14 +291,15 @@ impl PatchPlan {
                     canonical
                 } else {
                     let rule = rules.for_path(&path)?;
+                    let physical = rule.builtin.checkout(canonical)?;
                     let output = filter::convert(
                         &local.store,
                         rule.filter.as_ref(),
                         Direction::Smudge,
                         &path,
-                        &canonical,
+                        &physical,
                     )?;
-                    rule.builtin.checkout(output.unwrap_or(canonical))?
+                    output.unwrap_or(physical)
                 };
                 let oid = super::hash_object(hash, ObjectKind::Blob, &data)?.oid();
                 projected.insert(path, Leaf { oid, ..leaf });

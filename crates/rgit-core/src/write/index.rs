@@ -549,7 +549,6 @@ impl Repository {
                 file_mode(config, existing, executable)
             };
             let mut attributes = BTreeMap::new();
-            let mut filter_input = None;
             let conversion = if symlink {
                 Conversion::IDENTITY
             } else {
@@ -563,10 +562,20 @@ impl Repository {
                         reason: "a filter driver",
                     }));
                 }
-                if matches!(attr, Some(Attribute::Value(_))) {
-                    filter_input = Some(super::hash_object(state.hash, ObjectKind::Blob, &data)?);
-                }
                 Conversion::new(config.conversion, &attributes)?
+            };
+            let output = crate::filter::clean(
+                &self.inner,
+                attributes.get(b"filter".as_slice()),
+                path,
+                &data,
+            )?;
+            let (data, filter_input) = match output {
+                Some(output) if output != data => {
+                    let input = super::hash_object(state.hash, ObjectKind::Blob, &data)?;
+                    (output, Some(input))
+                }
+                _ => (data, None),
             };
             let decoded = conversion.encoding.decode(data)?;
             let mut keep_crlf = false;
@@ -586,38 +595,29 @@ impl Repository {
                 }
                 keep_crlf = has_crlf(&object.data);
             }
-            let (data, warning) = conversion.clean(decoded, keep_crlf, true)?;
+            let (canonical, warning) = conversion.clean(decoded, keep_crlf, true)?;
             if let Some(warning) = warning {
                 outcome.warnings.push((path.clone(), warning));
             }
-            let mut filtered = None;
-            if let Some(input) = filter_input
-                && let Some(output) = crate::filter::clean(
-                    &self.inner,
-                    attributes.get(b"filter".as_slice()),
-                    path,
-                    &data,
-                )?
-                && output != data
-            {
-                filter_bytes = filter_bytes.saturating_add(output.len());
-                if filter_bytes > crate::filter::OUTPUT_LIMIT {
-                    return Err(Error::UnsupportedCapability(
-                        "staged filter output exceeds byte limit",
-                    ));
-                }
-                filtered = Some(FilteredBlob { input, output });
-            }
-            let canonical = filtered
-                .as_ref()
-                .map_or(data.as_slice(), |filtered| &filtered.output);
-            if let Some(reason) = conversion_refusal(&attributes, canonical) {
+            if let Some(reason) = conversion_refusal(&attributes, &canonical) {
                 return Err(refuse(AddRefusal::Conversion {
                     path: path.clone(),
                     reason,
                 }));
             }
-            let id = super::hash_object(state.hash, ObjectKind::Blob, canonical)?;
+            let id = super::hash_object(state.hash, ObjectKind::Blob, &canonical)?;
+            let filtered = filter_input.map(|input| {
+                filter_bytes = filter_bytes.saturating_add(canonical.len());
+                FilteredBlob {
+                    input,
+                    output: canonical,
+                }
+            });
+            if filter_bytes > crate::filter::OUTPUT_LIMIT {
+                return Err(Error::UnsupportedCapability(
+                    "staged filter output exceeds byte limit",
+                ));
+            }
             changes.insert(
                 path.clone(),
                 Change::Stage {

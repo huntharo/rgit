@@ -528,48 +528,46 @@ impl Checkout {
                     prepare_clean(repo, wt, rule, path, expected)?;
                 }
             }
+            // Project encoding and newlines before handing any bytes to a
+            // smudge driver, including the delayed process-filter path.
             let mut requests = Vec::new();
-            for (path, change) in &plan.write {
-                if let Some(Attribute::Value(driver)) = output_rules
-                    .get(path.as_slice())
-                    .and_then(|rule| rule.filter.as_ref())
-                {
+            for (path, change) in &mut plan.write {
+                let Some(rule) = output_rules.get(path.as_slice()) else {
+                    continue;
+                };
+                if rule.builtin.active() {
+                    let original = std::mem::take(&mut change.data);
+                    let input_len = original.len();
+                    change.data = rule.builtin.checkout(original)?;
+                    loaded = loaded.saturating_add(change.data.len().saturating_sub(input_len));
+                    if loaded > DATA_LIMIT {
+                        return Err(WorkflowError::Limit("checkout bytes").into());
+                    }
+                    // Same-length projections can still change bytes.
+                    change.smudged = true;
+                }
+                if let Some(Attribute::Value(driver)) = &rule.filter {
                     requests.push(Smudge {
                         path,
                         driver: driver.clone(),
                         input: &change.data,
+                        retry_input: rule.builtin.checkout_bom(),
                     });
                 }
             }
-            let mut output = filter::smudge_batch(&repo.store, requests, DATA_LIMIT - loaded)?
+            let output = filter::smudge_batch(&repo.store, requests, DATA_LIMIT - loaded)?
                 .into_iter()
                 .map(|(path, data)| (path.to_vec(), data))
-                .collect::<BTreeMap<_, _>>();
-            for (path, change) in &mut plan.write {
-                if let Some(rule) = output_rules.get(path.as_slice()) {
-                    let original = std::mem::take(&mut change.data);
-                    let input_len = original.len();
-                    let physical = match output.remove(path) {
-                        Some(filtered) => {
-                            let data = rule.builtin.checkout(filtered)?;
-                            change.smudged = data != original;
-                            data
-                        }
-                        None if rule.builtin.active() => {
-                            let data = rule.builtin.checkout(original)?;
-                            // Built-in output is journaled whenever the rule
-                            // may change bytes, including same-length encodings.
-                            change.smudged = true;
-                            data
-                        }
-                        None => original,
-                    };
-                    loaded = loaded.saturating_add(physical.len().saturating_sub(input_len));
-                    if loaded > DATA_LIMIT {
-                        return Err(WorkflowError::Limit("checkout bytes").into());
-                    }
-                    change.data = physical;
-                }
+                .collect::<Vec<_>>();
+            for (path, data) in output {
+                let change = plan
+                    .write
+                    .get_mut(&path)
+                    .ok_or(Error::UnsupportedCapability(
+                        "filter returned an unplanned checkout path",
+                    ))?;
+                change.smudged |= change.data != data;
+                change.data = data;
             }
             plan.observe(wt, source, require_clean)?;
             plan.confirm(wt)?;
@@ -1156,11 +1154,11 @@ fn prepare_clean(
     }
     let raw = super::hash_object(repo.hash(), crate::ObjectKind::Blob, &input)?.oid();
     let len = input.len() as u64;
-    let decoded = rule.builtin.encoding.decode(input)?;
+    let filtered = filter::clean(&repo.store, rule.filter.as_ref(), path, &input)?;
+    let decoded = rule.builtin.encoding.decode(filtered.unwrap_or(input))?;
     let keep = rule.builtin.automatic_crlf(&decoded) && crate::conversion::has_crlf(&expected.data);
     let canonical = rule.builtin.clean(decoded, keep, false)?.0;
-    let output = filter::clean(&repo.store, rule.filter.as_ref(), path, &canonical)?;
-    if output.as_deref().unwrap_or(&canonical) != expected.data {
+    if canonical != expected.data {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }
     expected.clean_worktree = Some((raw, len));

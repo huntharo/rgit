@@ -173,7 +173,7 @@ impl Repository {
                         attributes.get(name)
                     })?;
                     let rule = crate::conversion::Conversion::new(conversion, &attrs)?;
-                    let data = read_kind(&mut objects, id, ObjectKind::Blob)?;
+                    let data = rule.checkout(read_kind(&mut objects, id, ObjectKind::Blob)?)?;
                     let filtered = filter::convert(
                         &self.inner,
                         attrs.get(b"filter".as_slice()),
@@ -181,7 +181,7 @@ impl Repository {
                         &path,
                         &data,
                     )?;
-                    let data = rule.checkout(filtered.unwrap_or(data))?;
+                    let data = filtered.unwrap_or(data);
                     let permissions = if mode == TreeMode::Executable {
                         0o755
                     } else {

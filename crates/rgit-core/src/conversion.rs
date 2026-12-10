@@ -200,6 +200,23 @@ impl Encoding {
         }
     }
 
+    fn bom(self) -> &'static [u8] {
+        match self {
+            Self::Utf8 { bom: true } => b"\xef\xbb\xbf",
+            Self::Utf16 {
+                little: true,
+                bom: true,
+                ..
+            } => b"\xff\xfe",
+            Self::Utf16 {
+                little: false,
+                bom: true,
+                ..
+            } => b"\xfe\xff",
+            Self::Bytes | Self::Utf8 { bom: false } | Self::Utf16 { bom: false, .. } => b"",
+        }
+    }
+
     fn encode(self, bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
         if matches!(self, Self::Bytes) {
             return Ok(bytes);
@@ -209,10 +226,10 @@ impl Encoding {
         })?;
         Ok(match self {
             Self::Bytes | Self::Utf8 { bom: false } => bytes,
-            Self::Utf8 { bom: true } => [b"\xef\xbb\xbf", bytes.as_slice()].concat(),
-            Self::Utf16 { little, bom, .. } => {
-                let mut output = Vec::new();
-                for word in bom.then_some(0xfeff).into_iter().chain(text.encode_utf16()) {
+            Self::Utf8 { bom: true } => [self.bom(), bytes.as_slice()].concat(),
+            Self::Utf16 { little, .. } => {
+                let mut output = self.bom().to_vec();
+                for word in text.encode_utf16() {
                     output.extend_from_slice(&if little {
                         word.to_le_bytes()
                     } else {
@@ -342,6 +359,11 @@ impl Conversion {
             bytes = expanded;
         }
         self.encoding.encode(bytes)
+    }
+
+    // Only the encoding marker survives projection of a delayed retry's empty input.
+    pub(crate) fn checkout_bom(self) -> &'static [u8] {
+        self.encoding.bom()
     }
 }
 

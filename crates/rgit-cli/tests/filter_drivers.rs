@@ -2,6 +2,8 @@
 
 #[allow(dead_code)]
 mod support;
+#[path = "support/tar.rs"]
+mod tar;
 
 use std::{
     fs,
@@ -10,6 +12,7 @@ use std::{
 };
 
 use support::{Result, git, git_command};
+use tar::tar_member;
 
 const ATTRIBUTES: &[u8] = b"*.bin filter=fixture diff=lfs merge=lfs -text\n";
 const MOCK: &str = include_str!("filter_support/mock.py");
@@ -651,84 +654,215 @@ fn filters_compose_with_crlf_and_utf16_and_replay_private_images() -> Result {
         return Ok(());
     };
     let tmp = tempfile::tempdir()?;
-    let path = "delay-encoded.bin";
-    let utf16 = |text: &str| {
-        text.encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>()
-    };
+    let probe = tmp.path().join("encoding-probe");
+    initialize(&probe, "sha1", "files")?;
+    fs::write(
+        probe.join(".gitattributes"),
+        b"file working-tree-encoding=UTF-16LE-BOM\n",
+    )?;
+    fs::write(probe.join("file"), b"\xff\xfex\0")?;
+    let output = git_command(&probe).args(["add", "file"]).output()?;
+    let bom = output.status.success();
+    if !bom {
+        let why = String::from_utf8_lossy(&output.stderr);
+        assert!(why.contains("failed to encode"), "{why}");
+        eprintln!(
+            "SKIP C Git UTF-16LE-BOM alias: {why}Testing UTF-16LE with the same filter and EOL pipeline."
+        );
+    }
+
     for hash in ["sha1", "sha256"] {
         for refs in ["files", "reftable"] {
             for process in [false, true] {
-                let root = tmp.path().join(format!("{hash}-{refs}-{process}"));
+                let root = tmp.path().join(format!("rgit-{hash}-{refs}-{process}"));
+                let reference = tmp.path().join(format!("git-{hash}-{refs}-{process}"));
+                let reference_log = fixture(&reference, &python, hash, refs, process)?;
                 let log = fixture(&root, &python, hash, refs, process)?;
-                fs::write(
-                    root.join(".gitattributes"),
-                    b"*.bin filter=fixture text eol=crlf working-tree-encoding=UTF-16LE\n",
+                compare_composed_conversion(
+                    &root,
+                    &reference,
+                    [&log, &reference_log],
+                    bom,
+                    process,
                 )?;
-                let old = utf16("work:old λ\r\n");
-                let new = utf16("work:new λ\r\n");
-                fs::write(root.join(path), &old)?;
-                run(&root, &["add", "."])?;
-                assert_eq!(
-                    git(&root, &["show", ":delay-encoded.bin"])?.stdout,
-                    "repo:old λ\n".as_bytes()
-                );
-                run(&root, &["commit", "-qm", "initial"])?;
-                fs::remove_file(root.join(path))?;
-                run(&root, &["checkout", "--", path])?;
-                assert_eq!(fs::read(root.join(path))?, old);
-                assert!(run(&root, &["status", "--porcelain"])?.stdout.is_empty());
-                let archive = run(&root, &["archive", "--format=tar", "HEAD", path])?.stdout;
-                assert!(
-                    archive
-                        .windows(old.len())
-                        .any(|bytes| bytes == old.as_slice())
-                );
-
-                fs::write(root.join(path), &new)?;
-                let diff = run(&root, &["diff", "--", path])?.stdout;
-                assert!(String::from_utf8_lossy(&diff).contains("+repo:new λ"));
-                fs::write(root.join(".git/composed.patch"), diff)?;
-                run(&root, &["checkout", "--", path])?;
-                let args = ["apply", "--index", ".git/composed.patch"];
-                if cfg!(debug_assertions) {
-                    let stopped = cli(&root)
-                        .env("RGIT_FAILPOINT", "apply.journal-published:error")
-                        .args(args)
-                        .output()?;
-                    assert!(!stopped.status.success(), "{stopped:?}");
-                    assert!(root.join(".git/rgit-apply").exists(), "{stopped:?}");
-                    assert_eq!(fs::read(root.join(path))?, old);
-                    let calls = fs::read(&log)?;
-                    let setting = if process {
-                        "filter.fixture.process"
-                    } else {
-                        "filter.fixture.smudge"
-                    };
-                    git(&root, &["config", setting, "missing-recovery-filter"])?;
-                    run(&root, &["apply"])?;
-                    assert_eq!(fs::read(&log)?, calls);
-                    assert!(!root.join(".git/rgit-apply").exists());
-                } else {
-                    run(&root, &args)?;
-                }
-                assert_eq!(fs::read(root.join(path))?, new);
-                assert_eq!(
-                    git(&root, &["show", ":delay-encoded.bin"])?.stdout,
-                    "repo:new λ\n".as_bytes()
-                );
-                let raw =
-                    String::from_utf8(git(&root, &["hash-object", "--no-filters", path])?.stdout)?;
-                assert!(
-                    !git_command(&root)
-                        .args(["cat-file", "-e", raw.trim()])
-                        .output()?
-                        .status
-                        .success()
-                );
             }
         }
+    }
+    Ok(())
+}
+
+fn assert_filter_input(log: &Path, direction: &str, path: &str, input: &[u8]) -> Result {
+    use std::fmt::Write;
+
+    let mut line = format!("input-{direction}:{path} ");
+    for byte in input {
+        write!(line, "{byte:02x}")?;
+    }
+    let events = fs::read_to_string(log)?;
+    assert!(
+        events.lines().any(|event| event == line),
+        "{line}\n{events}"
+    );
+    Ok(())
+}
+
+fn compare_composed_conversion(
+    root: &Path,
+    reference: &Path,
+    [log, reference_log]: [&Path; 2],
+    bom: bool,
+    process: bool,
+) -> Result {
+    let (wide, encoding) = if bom {
+        ("delay-encoded.bin", "UTF-16LE-BOM")
+    } else {
+        ("delay-encoded-le.bin", "UTF-16LE")
+    };
+    let narrow = "plain-eol.bin";
+    let paths = [narrow, wide];
+    let data = |path, text: &str| {
+        if path == wide {
+            let mut bytes = if bom {
+                b"\xff\xfe".to_vec()
+            } else {
+                Vec::new()
+            };
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            bytes
+        } else {
+            text.as_bytes().to_vec()
+        }
+    };
+    let attrs = format!(
+        "{wide} filter=fixture text eol=crlf working-tree-encoding={encoding}\n{narrow} filter=fixture eol=crlf\n"
+    );
+    let old = "work:old λ\r\nlast\n";
+    let old_checkout = "work:old λ\r\nlast\r\n";
+    let new = "work:replacement λλ\r\nlast\n";
+    let new_checkout = "work:replacement λλ\r\nlast\r\n";
+    let compare = |args: &[&str]| -> Result<Vec<u8>> {
+        let expected = git(reference, args)?.stdout;
+        let actual = run(root, args)?.stdout;
+        assert_eq!(actual, expected, "{args:?}");
+        Ok(actual)
+    };
+    for directory in [root, reference] {
+        fs::write(directory.join(".gitattributes"), &attrs)?;
+        for path in paths {
+            fs::write(directory.join(path), data(path, old))?;
+        }
+    }
+    compare(&["add", "."])?;
+    for path in paths {
+        let blob = format!(":{path}");
+        let actual = git(root, &["cat-file", "-p", &blob])?.stdout;
+        assert_eq!(actual, git(reference, &["cat-file", "-p", &blob])?.stdout);
+        assert_eq!(actual, "repo:old λ\nlast\n".as_bytes());
+        for trace in [log, reference_log] {
+            assert_filter_input(trace, "clean", path, &data(path, old))?;
+        }
+    }
+    for directory in [root, reference] {
+        git(directory, &["commit", "-qm", "initial"])?;
+        for path in paths {
+            fs::remove_file(directory.join(path))?;
+        }
+    }
+    compare(&["checkout", "--", narrow, wide])?;
+    for path in paths {
+        let actual = fs::read(root.join(path))?;
+        assert_eq!(actual, fs::read(reference.join(path))?);
+        assert_eq!(actual, data(path, old_checkout));
+        for trace in [log, reference_log] {
+            assert_filter_input(trace, "smudge", path, &data(path, "repo:old λ\r\nlast\r\n"))?;
+        }
+    }
+    assert!(compare(&["status", "--porcelain"])?.is_empty());
+
+    for directory in [root, reference] {
+        for path in paths {
+            fs::write(directory.join(path), data(path, new))?;
+        }
+    }
+    let status = compare(&["status", "--porcelain"])?;
+    assert_eq!(status, format!(" M {wide}\n M {narrow}\n").as_bytes());
+    let patch = compare(&["diff", "--full-index", "--", narrow, wide])?;
+    assert!(String::from_utf8_lossy(&patch).contains("+repo:replacement λλ"));
+    for path in paths {
+        for trace in [log, reference_log] {
+            assert_filter_input(trace, "clean", path, &data(path, new))?;
+        }
+    }
+
+    for directory in [root, reference] {
+        git(directory, &["switch", "-qc", "topic"])?;
+    }
+    compare(&["add", "--", narrow, wide])?;
+    for directory in [root, reference] {
+        git(directory, &["commit", "-qm", "replacement"])?;
+    }
+    let args = ["archive", "--format=tar", "HEAD", narrow, wide];
+    let expected = git(reference, &args)?.stdout;
+    let actual = run(root, &args)?.stdout;
+    for path in paths {
+        assert_eq!(
+            tar_member(&actual, path.as_bytes())?,
+            tar_member(&expected, path.as_bytes())?
+        );
+        assert_eq!(
+            tar_member(&actual, path.as_bytes())?,
+            data(path, new_checkout)
+        );
+    }
+
+    run(root, &["switch", "main"])?;
+    git(reference, &["switch", "-q", "main"])?;
+    for path in paths {
+        assert_eq!(fs::read(root.join(path))?, fs::read(reference.join(path))?);
+        assert_eq!(fs::read(root.join(path))?, data(path, old_checkout));
+    }
+    assert!(compare(&["status", "--porcelain"])?.is_empty());
+
+    fs::write(root.join(".git/composed.patch"), patch)?;
+    let args = ["apply", "--index", ".git/composed.patch"];
+    if cfg!(debug_assertions) {
+        let stopped = cli(root)
+            .env("RGIT_FAILPOINT", "apply.journal-published:error")
+            .args(args)
+            .output()?;
+        assert!(!stopped.status.success(), "{stopped:?}");
+        assert!(root.join(".git/rgit-apply").exists(), "{stopped:?}");
+        for path in paths {
+            assert_eq!(fs::read(root.join(path))?, data(path, old_checkout));
+        }
+        let calls = fs::read(log)?;
+        let setting = if process {
+            "filter.fixture.process"
+        } else {
+            "filter.fixture.smudge"
+        };
+        git(root, &["config", setting, "missing-recovery-filter"])?;
+        run(root, &["apply"])?;
+        assert_eq!(fs::read(log)?, calls);
+        assert!(!root.join(".git/rgit-apply").exists());
+    } else {
+        run(root, &args)?;
+    }
+    for path in paths {
+        assert_eq!(fs::read(root.join(path))?, data(path, new_checkout));
+        let staged = format!(":{path}");
+        assert_eq!(
+            git(root, &["cat-file", "-p", &staged])?.stdout,
+            "repo:replacement λλ\nlast\n".as_bytes()
+        );
+        let raw = String::from_utf8(git(root, &["hash-object", "--no-filters", path])?.stdout)?;
+        assert!(
+            !git_command(root)
+                .args(["cat-file", "-e", raw.trim()])
+                .output()?
+                .status
+                .success()
+        );
     }
     Ok(())
 }

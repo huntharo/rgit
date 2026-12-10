@@ -541,10 +541,10 @@ incorrect BOMs, and other encodings are refused. The built-in encoding
 codec runs in Rust. Configured filter drivers use the existing trusted
 launcher and its required-driver policy.
 
-When both conversions apply, check-in decodes working-tree encoding and
-normalizes line endings before invoking the clean driver. Projection
-invokes the smudge driver before expanding line endings and encoding output.
-This stage order differs from C Git's documented filter/text order.
+With a configured filter, check-in sends working-tree bytes to the clean
+driver before decoding to UTF-8 and normalizing line endings. Checkout,
+apply and archive expand line endings and encode the result before sending
+those bytes to the smudge driver.
 Checkout and apply keep raw filter images in their private journals and
 recovery projects the captured bytes without invoking a filter.
 
@@ -1179,17 +1179,20 @@ The CLI resolves a named filter from `.gitattributes` and the Git config
 hierarchy. `filter.<driver>.process` takes precedence over single-shot
 `clean` and `smudge` commands. One process per driver handles protocol v2
 requests during the command. Checkout batches delayed smudges and retrieves
-them before worktree publication. A filter error preserves the input for an
-optional driver and fails the command for a required driver. A per-file
-`error` leaves the session usable. `abort` retires the driver for the command.
-Malformed framing or a broken pipe closes the process and permits a fresh
-session on a later request.
+them before worktree publication. For BOM-marked encodings, the delayed
+retry sends the encoding's BOM as its payload. A filter error preserves the
+input for an optional driver and fails the command for a required driver.
+A per-file `error` leaves the session usable. `abort` retires the driver
+for the command. Malformed framing or a broken pipe closes the process
+and permits a fresh session on a later request.
 
-`add` and `commit -a` store clean output. `status` and worktree `diff` compare
-clean output with the index. `checkout`, `switch`, `reset --hard`, `restore`,
-`merge`, `rebase`, `apply`, `am` and `archive` materialize smudged bytes.
-Existing command, layout and built-in conversion limits apply. Hard reset remains a files-ref operation. Archive uses the exported
-tree's attributes and requests smudging synchronously. Git LFS can use
+`add` and `commit -a` store the canonical bytes after clean filtering and
+built-in conversions. `status` and worktree `diff` use the same pipeline to
+compare working files with the index. `checkout`, `switch`, `reset --hard`,
+`restore`, `merge`, `rebase`, `apply`, `am` and `archive` materialize smudged
+bytes. Existing command, layout and built-in conversion limits apply. Hard
+reset remains a files-ref operation. Archive uses the exported tree's
+attributes and requests smudging synchronously. Git LFS can use
 `git-lfs filter-process` or the installed `git-lfs clean -- %f` and
 `git-lfs smudge -- %f` commands. Local filter support leaves connected
 transport execution restrictions in effect.

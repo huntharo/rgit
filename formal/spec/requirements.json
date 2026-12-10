@@ -50,7 +50,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::native_apfs_binary_and_transformed_index_publication"
     },
     "REQ-WRITE-502": {
-      "statement": "Built-in encoding and EOL processing compose with one-shot and process filters, and apply replay preserves prepared images without relaunching the driver.",
+      "statement": "Built-in encoding and EOL processing compose in C Git order with one-shot and process filters, and apply replay preserves prepared images without relaunching the driver.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::filters_compose_with_crlf_and_utf16_and_replay_private_images"

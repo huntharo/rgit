@@ -87,7 +87,7 @@ enum Outcome {
 
 #[derive(Default)]
 struct Pending<'a> {
-    paths: BTreeSet<&'a [u8]>,
+    paths: BTreeMap<&'a [u8], &'static [u8]>,
     bytes: usize,
 }
 type RepositoryKey = (PathBuf, FileId, FileId, Option<FileId>);
@@ -162,6 +162,7 @@ pub(crate) struct Smudge<'a> {
     pub(crate) path: &'a [u8],
     pub(crate) driver: Vec<u8>,
     pub(crate) input: &'a [u8],
+    pub(crate) retry_input: &'static [u8],
 }
 
 pub(crate) fn smudge_batch<'a>(
@@ -180,6 +181,7 @@ pub(crate) fn smudge_batch<'a>(
             path,
             driver: name,
             input,
+            retry_input,
         } in requests
         {
             let Some(driver) = drivers.get(&name, Direction::Smudge)? else {
@@ -189,7 +191,7 @@ pub(crate) fn smudge_batch<'a>(
                 Ok(Outcome::Data(data)) => record(&mut result, &mut budget, path, data)?,
                 Ok(Outcome::Delayed) => {
                     let queue = pending.entry(name).or_default();
-                    if queue.paths.insert(path) {
+                    if queue.paths.insert(path, retry_input).is_none() {
                         queue.bytes += path.len();
                     }
                 }
@@ -215,7 +217,7 @@ pub(crate) fn smudge_batch<'a>(
                         driver.stop();
                         driver.failure(
                             &name,
-                            queue.paths.first().copied().unwrap_or_default(),
+                            queue.paths.first_key_value().map_or(b"", |(&path, _)| path),
                             error,
                         )?;
                         break;
@@ -225,15 +227,18 @@ pub(crate) fn smudge_batch<'a>(
                     break;
                 }
                 for path in available {
-                    let path =
-                        queue
-                            .paths
-                            .take(path.as_slice())
-                            .ok_or(Error::UnsupportedCapability(
-                                "missing delayed filter pathname",
-                            ))?;
+                    let (path, retry_input) = queue.paths.remove_entry(path.as_slice()).ok_or(
+                        Error::UnsupportedCapability("missing delayed filter pathname"),
+                    )?;
                     queue.bytes -= path.len();
-                    match driver.convert(launcher, repo, Direction::Smudge, path, b"", false) {
+                    match driver.convert(
+                        launcher,
+                        repo,
+                        Direction::Smudge,
+                        path,
+                        retry_input,
+                        false,
+                    ) {
                         Ok(Outcome::Data(data)) => record(&mut result, &mut budget, path, data)?,
                         Ok(Outcome::Delayed) => {
                             return Err(Error::UnsupportedCapability(
@@ -263,7 +268,7 @@ impl Pending<'_> {
         }
         let mut seen = BTreeSet::new();
         for path in &available {
-            if !self.paths.contains(path.as_slice()) || !seen.insert(path) {
+            if !self.paths.contains_key(path.as_slice()) || !seen.insert(path) {
                 return Err(failed("filter listed an unexpected delayed path"));
             }
         }

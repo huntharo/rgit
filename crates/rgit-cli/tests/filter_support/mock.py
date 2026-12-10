@@ -14,11 +14,13 @@ def log_event(event, path=b""):
 
 
 def convert(direction, content, path):
-    if path.endswith(b"-encoded.bin"):
-        # Composition fixtures specify an LF UTF-8 boundary on both sides.
-        content.decode("utf-8")
-        assert b"\0" not in content and b"\r" not in content
     old, new = (b"work:", b"repo:") if direction == b"clean" else (b"repo:", b"work:")
+    if path.endswith((b"-encoded.bin", b"-encoded-le.bin", b"-eol.bin")):
+        log_event(b"input-" + direction, path + b" " + content.hex().encode())
+    if path.endswith((b"-encoded.bin", b"-encoded-le.bin")):
+        bom = b"\xff\xfe" if path.endswith(b"-encoded.bin") else b""
+        old = bom + old.decode().encode("utf-16-le")
+        new = bom + new.decode().encode("utf-16-le")
     return new + content[len(old):] if content.startswith(old) else content
 
 
@@ -97,7 +99,7 @@ while True:
         delayed[path] = content
         send(b"status=delayed\n")
     elif path in delayed:
-        assert not content
+        assert content == (b"\xff\xfe" if path == b"delay-encoded.bin" else b"")
         success(convert(direction, delayed.pop(path), path))
     else:
         success(convert(direction, content, path))

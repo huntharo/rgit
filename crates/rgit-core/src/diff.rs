@@ -858,7 +858,13 @@ impl<'a> WorktreeRead<'a> {
         let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
-        let mut data = conversion.encoding.decode(data)?;
+        let filtered = crate::filter::clean(
+            &self.repo.inner,
+            attrs.get(b"filter".as_slice()),
+            &entry.path,
+            &data,
+        )?;
+        let mut data = conversion.encoding.decode(filtered.unwrap_or(data))?;
         if attr(b"ident") == &Attribute::Set {
             data = collapse_ident(&data);
         }
@@ -866,14 +872,7 @@ impl<'a> WorktreeRead<'a> {
             && !entry.intent_to_add
             && entry.mode != 0o120000
             && crate::conversion::has_crlf(&diff_blob(&mut self.objects, entry)?.data);
-        let (canonical, warning) = conversion.clean(data, keep, self.warnings.is_some())?;
-        let output = crate::filter::clean(
-            &self.repo.inner,
-            attrs.get(b"filter".as_slice()),
-            &entry.path,
-            &canonical,
-        )?;
-        Ok((output.unwrap_or(canonical), warning))
+        conversion.clean(data, keep, self.warnings.is_some())
     }
 }
 
