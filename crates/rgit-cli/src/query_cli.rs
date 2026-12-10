@@ -14,8 +14,8 @@ use rgit_core::write::{RefLog, SubmoduleAdd, SubmoduleUpdate};
 use rgit_core::{BStr, GraphLimits, Repository};
 
 use crate::{
-    Command, Result, git_path_bytes, identity, os_bytes, repo_relative, worktree_prefix,
-    write_entry_path, write_path,
+    Command, Result, git_path_bytes, identity, metadata_cli, os_bytes, repo_relative,
+    worktree_prefix, write_entry_path, write_path,
 };
 
 #[derive(Subcommand)]
@@ -24,6 +24,14 @@ pub(crate) enum MetadataCommand {
     RevParse(Box<OrderedArgs>),
     /// Describe a commit using the nearest reachable tag.
     Describe(Box<Describe>),
+    /// Find symbolic revision names.
+    NameRev(Box<metadata_cli::NameRev>),
+    /// Resolve canonical names and email addresses.
+    CheckMailmap(Box<metadata_cli::CheckMailmap>),
+    /// Parse or edit commit message trailers.
+    InterpretTrailers(Box<OrderedArgs>),
+    /// Print logical Git variables.
+    Var(Box<metadata_cli::Var>),
     /// Read, set or delete a symbolic reference.
     SymbolicRef(Box<SymbolicRef>),
     /// Diagnose ignore rules for paths.
@@ -42,6 +50,10 @@ pub struct Describe {
     #[arg(long)]
     tags: bool,
     #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    first_parent: bool,
+    #[arg(long)]
     always: bool,
     #[arg(long)]
     exact_match: bool,
@@ -53,7 +65,9 @@ pub struct Describe {
     dirty: Option<OsString>,
     #[arg(long = "match")]
     patterns: Vec<OsString>,
-    revision: Option<OsString>,
+    #[arg(long)]
+    exclude: Vec<OsString>,
+    revisions: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -183,13 +197,35 @@ pub struct UpdateModules {
     paths: Vec<OsString>,
 }
 
-pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
+pub fn run(
+    command: &Command,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<Option<u8>> {
     let discover = || Repository::discover_queries(directory);
     let code = match command {
+        Command::Metadata(MetadataCommand::NameRev(args)) => {
+            metadata_cli::name_rev(args, directory, out, err)?
+        }
+        Command::Metadata(MetadataCommand::CheckMailmap(args)) => {
+            metadata_cli::check_mailmap(args, directory, overrides, out)?
+        }
+        Command::Metadata(MetadataCommand::InterpretTrailers(args)) => {
+            metadata_cli::interpret_trailers(&args.args, directory, overrides, out)?
+        }
+        Command::Metadata(MetadataCommand::Var(args)) => {
+            metadata_cli::var(args, directory, overrides, out)?
+        }
+
         Command::Metadata(MetadataCommand::Describe(args)) => {
             let repo = discover()?;
             let opts = DescribeOptions {
                 tags: args.tags,
+                all: args.all,
+                first_parent: args.first_parent,
+                exclude: &operands(&args.exclude)?,
                 always: args.always,
                 exact_match: args.exact_match,
                 long: args.long,
@@ -202,10 +238,16 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                     .map(AsRef::as_ref),
                 patterns: &operands(&args.patterns)?,
             };
-            out.write_all(
-                &repo.describe(args.revision.as_deref().map(os_bytes).transpose()?, &opts)?,
-            )?;
-            writeln!(out)?;
+            let revisions = operands(&args.revisions)?;
+            if revisions.is_empty() {
+                out.write_all(&repo.describe(None, &opts)?)?;
+                writeln!(out)?;
+            } else {
+                for revision in revisions {
+                    out.write_all(&repo.describe(Some(revision), &opts)?)?;
+                    writeln!(out)?;
+                }
+            }
             0
         }
         Command::RevList(args) => rev_list(&discover()?, out, args, None)?,

@@ -71,6 +71,10 @@ impl FilterArgs {
         })
     }
 
+    pub(crate) fn has_identity_pattern(&self) -> bool {
+        !self.author.is_empty() || !self.committer.is_empty()
+    }
+
     fn active(&self) -> bool {
         !(self.author.is_empty()
             && self.committer.is_empty()

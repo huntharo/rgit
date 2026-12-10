@@ -1,20 +1,37 @@
-//! Group reachable commits by their stored author identity.
+//! Summarize reachable commits by canonical identities and message trailers.
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, HashSet},
+    collections::{BTreeMap, HashSet},
 };
 
 use crate::{
-    BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
+    BStr, Error, GraphLimits, ObjectKind, Repository,
     inspection::{InspectionObjects, store_corrupt},
     log_show::Commit,
+    mailmap::{Contact, Mailmap},
+    rev_list::RevListOptions,
+    trailers,
 };
 
 pub struct AuthorSummary {
     pub author: Vec<u8>,
     pub count: usize,
     pub subjects: Vec<Vec<u8>>,
+}
+
+pub enum Group<'a> {
+    Author,
+    Committer,
+    Trailer(&'a [u8]),
+}
+
+#[derive(Default)]
+pub struct ShortlogOptions<'a> {
+    pub include_email: bool,
+    pub by_count: bool,
+    pub summary_only: bool,
+    pub groups: &'a [Group<'a>],
 }
 
 impl Repository {
@@ -25,67 +42,119 @@ impl Repository {
         by_count: bool,
         summary_only: bool,
     ) -> Result<Vec<AuthorSummary>, Error> {
-        let tip = self.commit_id(revision)?;
+        self.shortlog_grouped(
+            &[revision],
+            &ShortlogOptions {
+                include_email,
+                by_count,
+                summary_only,
+                groups: &[],
+            },
+            &Mailmap::default(),
+            &trailers::Config::default(),
+        )
+    }
+
+    pub fn shortlog_grouped(
+        &self,
+        revisions: &[&BStr],
+        options: &ShortlogOptions<'_>,
+        mailmap: &Mailmap,
+        config: &trailers::Config,
+    ) -> Result<Vec<AuthorSummary>, Error> {
+        let revisions = if revisions.is_empty() {
+            &[BStr::new(b"HEAD")][..]
+        } else {
+            revisions
+        };
+        let rows = self.rev_list(
+            revisions,
+            &RevListOptions::default(),
+            GraphLimits::default(),
+        )?;
+        let groups = if options.groups.is_empty() {
+            &[Group::Author][..]
+        } else {
+            options.groups
+        };
         let common = self.common_anchor()?;
-        let limits = GraphLimits::default();
-        let shallow = self.history_boundaries(&common, limits)?;
         let mut objects = InspectionObjects::new(self, &common)?;
-        let mut seen = HashSet::new();
-        let mut queued = vec![tip];
-        let mut pending = BinaryHeap::<(i64, Reverse<usize>, ObjectId, Vec<u8>)>::new();
         let mut authors = BTreeMap::new();
         let mut bytes = 0usize;
-        let mut links = 0usize;
-        loop {
-            for id in queued.drain(..) {
-                if !seen.insert(id) {
-                    continue;
-                }
-                let (kind, data) = objects.read(id)?;
-                if kind != ObjectKind::Commit {
-                    return Err(Error::UnexpectedKind {
-                        expected: ObjectKind::Commit,
-                        actual: kind,
-                    });
-                }
-                bytes = bytes.saturating_add(data.len());
-                if seen.len() > limits.max_commits || bytes > 512 * 1024 * 1024 {
-                    return Err(store_corrupt("Shortlog history limit exceeded"));
-                }
-                let commit = Commit::parse(&data, self.object_hash())?;
-                pending.push((commit.committer.seconds, Reverse(seen.len()), id, data));
-            }
-            let Some((_, _, id, data)) = pending.pop() else {
-                break;
-            };
-            let commit = Commit::parse(&data, self.object_hash())?;
-            let mut author = commit.author.name.to_vec();
-            if include_email {
-                author.extend_from_slice(b" <");
-                author.extend_from_slice(commit.author.email);
-                author.push(b'>');
-            }
-            let group = authors
-                .entry(author.clone())
-                .or_insert_with(|| AuthorSummary {
-                    author,
-                    count: 0,
-                    subjects: Vec::new(),
+        for row in rows.commits {
+            let (kind, data) = objects.read(row.id)?;
+            if kind != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual: kind,
                 });
-            group.count += 1;
-            if !summary_only {
-                group.subjects.push(subject(commit.message));
             }
-            if !shallow.contains(&id) {
-                links = links.saturating_add(commit.parents.len());
-                if links > limits.max_parent_links {
-                    return Err(store_corrupt("Shortlog parent link limit exceeded"));
+            bytes = bytes.saturating_add(data.len());
+            if bytes > 512 * 1024 * 1024 {
+                return Err(store_corrupt("Shortlog history limit exceeded"));
+            }
+            let commit = Commit::parse(&data, self.object_hash())?;
+            let mut seen = HashSet::new();
+            let mut trailers = None;
+            for group in groups {
+                let contacts = match group {
+                    Group::Author => vec![Contact {
+                        name: commit.author.name,
+                        email: commit.author.email,
+                    }],
+                    Group::Committer => vec![Contact {
+                        name: commit.committer.name,
+                        email: commit.committer.email,
+                    }],
+                    Group::Trailer(key) => {
+                        let entries = trailers.get_or_insert_with(|| {
+                            trailers::message_trailers(commit.message, config)
+                        });
+                        let mut contacts = Vec::new();
+                        for entry in entries
+                            .iter()
+                            .filter(|entry| entry.key.eq_ignore_ascii_case(key))
+                        {
+                            if let Ok(contact) = Contact::parse(&entry.value) {
+                                contacts.push(contact);
+                            } else {
+                                seen.insert(entry.value.to_vec());
+                            }
+                        }
+                        contacts
+                    }
+                };
+                seen.extend(
+                    contacts
+                        .into_iter()
+                        .map(|contact| mailmap.resolve(contact).display(options.include_email)),
+                );
+            }
+            let subject = (!options.summary_only).then(|| {
+                let mut subject = subject(commit.message);
+                if subject.starts_with(b"[PATCH")
+                    && let Some(end) = subject.iter().position(|&byte| byte == b']')
+                {
+                    subject = subject[end + 1..].trim_ascii_start().to_vec();
                 }
-                queued = commit.parents;
+                subject
+            });
+            for author in seen {
+                let group = authors
+                    .entry(author.clone())
+                    .or_insert_with(|| AuthorSummary {
+                        author,
+                        count: 0,
+                        subjects: Vec::new(),
+                    });
+                group.count += 1;
+                if let Some(subject) = &subject {
+                    group.subjects.push(subject.clone());
+                }
             }
         }
         let mut authors: Vec<_> = authors.into_values().collect();
-        if by_count {
+        if options.by_count {
             authors.sort_by_key(|group| Reverse(group.count));
         }
         for group in &mut authors {

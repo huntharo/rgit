@@ -14,6 +14,7 @@ use crate::{
         Commit, CommitDiff, Decorate, FileChange, HistoryDiff, HistoryEntry, HistoryOptions,
         file_stat, matches_path, validate_pathspecs,
     },
+    mailmap::{Contact, Mailmap},
     rename::{self, Rename},
     rev_list::RevListOptions,
     store::odb::ReadSession,
@@ -83,25 +84,42 @@ impl Filter {
     }
 
     pub(crate) fn matches(&mut self, commit: &Commit<'_>) -> Result<bool, Error> {
-        let identity = |raw: &[u8]| {
-            raw.iter()
-                .rposition(|&b| b == b'>')
-                .map_or(raw.len(), |i| i + 1)
-        };
-        for (patterns, raw) in [
-            (&self.author, commit.author.raw),
-            (&self.committer, commit.committer.raw),
+        self.matches_with_mailmap(commit, None)
+    }
+
+    fn matches_with_mailmap(
+        &mut self,
+        commit: &Commit<'_>,
+        mailmap: Option<&Mailmap>,
+    ) -> Result<bool, Error> {
+        for (patterns, person) in [
+            (&self.author, &commit.author),
+            (&self.committer, &commit.committer),
         ] {
-            if !patterns.is_empty()
-                && !any_line(
-                    patterns,
-                    &raw[..identity(raw)],
-                    self.fold,
-                    &mut self.folded,
-                    &mut self.states,
-                    &mut self.work,
-                )?
-            {
+            if patterns.is_empty() {
+                continue;
+            }
+            let contact = Contact {
+                name: person.name,
+                email: person.email,
+            };
+            let mapped = mailmap
+                .map(|map| map.resolve(contact))
+                .filter(|mapped| mapped.name != contact.name || mapped.email != contact.email)
+                .map(|mapped| mapped.display(true));
+            let raw = person
+                .raw
+                .iter()
+                .rposition(|&byte| byte == b'>')
+                .map_or(person.raw, |end| &person.raw[..=end]);
+            if !any_line(
+                patterns,
+                mapped.as_deref().unwrap_or(raw),
+                self.fold,
+                &mut self.folded,
+                &mut self.states,
+                &mut self.work,
+            )? {
                 return Ok(false);
             }
         }
@@ -408,6 +426,15 @@ impl Repository {
         revisions: &[&BStr],
         options: &HistoryOptions<'_>,
     ) -> Result<Vec<HistoryEntry>, Error> {
+        self.history_filtered_with_mailmap(revisions, options, None)
+    }
+
+    pub fn history_filtered_with_mailmap(
+        &self,
+        revisions: &[&BStr],
+        options: &HistoryOptions<'_>,
+        mailmap: Option<&Mailmap>,
+    ) -> Result<Vec<HistoryEntry>, Error> {
         let paths = options.paths;
         let topo = options.graph;
         let walk = &options.walk;
@@ -604,7 +631,10 @@ impl Repository {
                 && (!walk.merges || merge)
                 && (!walk.no_merges || !merge)
                 && filter.within_upper_bound(node.time)
-                && filter.matches(&Commit::parse(&node.data, self.object_hash())?)?
+                && filter.matches_with_mailmap(
+                    &Commit::parse(&node.data, self.object_hash())?,
+                    mailmap,
+                )?
             {
                 let paths = followed.get(&id).map_or(paths, std::slice::from_ref);
                 let mut pair = if (!merge || walk.first_parent)

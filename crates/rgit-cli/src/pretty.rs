@@ -1,7 +1,9 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    ffi::OsString,
     io::{self, IsTerminal, Write},
+    path::Path,
 };
 
 use clap::{Args, ValueEnum};
@@ -11,6 +13,7 @@ use rgit_core::{
         Abbreviations, Commit, CommitDiff, Decorate, FileStat, HistoryEntry, Person, ShowObject,
         split_message,
     },
+    mailmap::Mailmap,
     signing::Verifier,
 };
 
@@ -33,6 +36,10 @@ pub(crate) struct PrettyArgs {
     no_abbrev_commit: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "always", require_equals = true, default_value = "auto")]
     color: Color,
+    #[arg(long, visible_alias = "use-mailmap", overrides_with = "no_mailmap")]
+    mailmap: bool,
+    #[arg(long, visible_alias = "no-use-mailmap", overrides_with = "mailmap")]
+    no_mailmap: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -63,12 +70,20 @@ pub(crate) struct Format<'a> {
     color: Color,
     terminal: bool,
     repo: &'a Repository,
+    mailmap: Mailmap,
+    canonical: Option<Mailmap>,
     short_ids: RefCell<HashMap<ObjectId, String>>,
     abbreviation_view: RefCell<Option<Abbreviations>>,
 }
 
 impl PrettyArgs {
-    pub(crate) fn format<'a>(&'a self, repo: &'a Repository) -> Result<Format<'a>> {
+    pub(crate) fn format<'a>(
+        &'a self,
+        repo: &'a Repository,
+        directory: &Path,
+        overrides: &[OsString],
+        filter_identity: bool,
+    ) -> Result<Format<'a>> {
         let layout = match self.format.as_deref() {
             None if self.oneline => Layout::Oneline,
             None | Some("medium") => Layout::Medium,
@@ -94,8 +109,38 @@ impl PrettyArgs {
                 }
             }
         };
+        let enabled = if self.no_mailmap {
+            Some(false)
+        } else if self.mailmap {
+            Some(true)
+        } else {
+            None
+        };
+        let mailmap = if filter_identity
+            || matches!(
+                layout,
+                Layout::Short | Layout::Medium | Layout::Full | Layout::Fuller
+            ) {
+            Mailmap::from_config(repo, directory, overrides, enabled, Some(b"log.mailmap"))?
+        } else {
+            Mailmap::default()
+        };
+        let canonical = if matches!(layout, Layout::Template { text, .. } if text.windows(3).any(|bytes| matches!(bytes, b"%aN" | b"%aE" | b"%cN" | b"%cE")))
+        {
+            Some(Mailmap::from_config(
+                repo,
+                directory,
+                overrides,
+                Some(true),
+                None,
+            )?)
+        } else {
+            None
+        };
         Ok(Format {
             layout,
+            mailmap,
+            canonical,
             date: Date::parse(self.date.as_deref())?,
             date_selected: self.date.is_some(),
             abbreviate_header: self.oneline && !self.no_abbrev_commit,
@@ -110,6 +155,14 @@ impl PrettyArgs {
 }
 
 impl Format<'_> {
+    pub(crate) fn mailmap(&self) -> &Mailmap {
+        &self.mailmap
+    }
+
+    fn canonical(&self) -> &Mailmap {
+        self.canonical.as_ref().unwrap_or(&self.mailmap)
+    }
+
     pub(crate) fn decorations(&self, requested: Decorate) -> Decorate {
         // Explicit %d and %D work even when the automatic header decorations are off.
         if requested == Decorate::No
@@ -291,15 +344,27 @@ fn metadata(
                 }
                 match other {
                     Layout::Fuller => {
-                        person(out, b"Author:     ", &commit.author)?;
+                        person(
+                            out,
+                            b"Author:     ",
+                            &format.mailmap.map_person(&commit.author),
+                        )?;
                         writeln!(out, "AuthorDate: {}", format.date.render(&commit.author))?;
-                        person(out, b"Commit:     ", &commit.committer)?;
+                        person(
+                            out,
+                            b"Commit:     ",
+                            &format.mailmap.map_person(&commit.committer),
+                        )?;
                         writeln!(out, "CommitDate: {}", format.date.render(&commit.committer))?;
                     }
                     _ => {
-                        person(out, b"Author: ", &commit.author)?;
+                        person(out, b"Author: ", &format.mailmap.map_person(&commit.author))?;
                         if matches!(other, Layout::Full) {
-                            person(out, b"Commit: ", &commit.committer)?;
+                            person(
+                                out,
+                                b"Commit: ",
+                                &format.mailmap.map_person(&commit.committer),
+                            )?;
                         } else if matches!(other, Layout::Medium) {
                             writeln!(out, "Date:   {}", format.date.render(&commit.author))?;
                         }
@@ -406,7 +471,7 @@ fn template(
             }
             [
                 identity @ (b'a' | b'c'),
-                field @ (b'n' | b'e' | b't' | b'd' | b'i' | b'I' | b'D' | b'r'),
+                field @ (b'n' | b'e' | b'N' | b'E' | b't' | b'd' | b'i' | b'I' | b'D' | b'r'),
                 ..,
             ] => {
                 let person = if *identity == b'a' {
@@ -417,6 +482,8 @@ fn template(
                 match field {
                     b'n' => out.write_all(person.name)?,
                     b'e' => out.write_all(person.email)?,
+                    b'N' => out.write_all(format.canonical().map_person(person).name)?,
+                    b'E' => out.write_all(format.canonical().map_person(person).email)?,
                     mode => {
                         let date = match mode {
                             b't' => Date::Unix,
