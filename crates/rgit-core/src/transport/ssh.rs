@@ -575,21 +575,17 @@ fn protected_directory(root: &crate::fsx::Anchor, entries: &[PathBuf]) -> bool {
     if entries.peek().is_none() {
         return false;
     }
-    #[cfg(windows)]
-    let Some(canonical) = canonical_windows_root(root) else {
+    let Some(canonical) = canonical_root(root) else {
         return false;
     };
-    #[cfg(windows)]
     let path = canonical.as_path();
-    #[cfg(not(windows))]
-    let path = root.display_path();
     entries.any(|entry| safe_directory(entry, path))
 }
 
-#[cfg(windows)]
-fn canonical_windows_root(root: &crate::fsx::Anchor) -> Option<PathBuf> {
-    // The CLI can discover a root using a DOS path. Canonicalize it like the
-    // allowance, then verify the name still identifies the held directory.
+fn canonical_root(root: &crate::fsx::Anchor) -> Option<PathBuf> {
+    // Discovery preserves the caller's spelling, which can use a symlink on
+    // Unix or a DOS path on Windows. Canonicalize it like the allowance, then
+    // verify the name still identifies the held directory.
     let path = root.display_path().canonicalize().ok()?;
     let reopened = crate::fsx::Anchor::open(&path, crate::fsx::Root::Worktree).ok()?;
     (reopened.id().ok()? == root.id().ok()?).then_some(path)
@@ -686,6 +682,23 @@ mod tests {
             &config.safe_directories,
             foreign_process
         )?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_directory_matches_a_symlinked_repository_spelling() -> Result<(), Error> {
+        use crate::fsx::{Anchor, Root};
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let native = temp.path().join("repo");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir(&native)?;
+        symlink(&native, &alias)?;
+
+        let held = Anchor::open(&alias, Root::Worktree)?;
+        assert!(protected_directory(&held, std::slice::from_ref(&native)));
         Ok(())
     }
 

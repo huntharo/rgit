@@ -44,7 +44,8 @@ Executable precedence, highest first
 Git's `GIT_SSH_COMMAND` and `core.sshCommand` normally use a local shell.
 rgit accepts POSIX single and double quotes and backslash escapes for
 literal arguments. It refuses shell expansion, command separators, pipes,
-and redirections. Relative explicit executable paths are interpreted from
+redirections, ASCII control bytes, and DEL; an unquoted tab remains an
+argument separator. Relative explicit executable paths are interpreted from
 the caller's current directory. On Windows the launcher requires an
 `.exe` so that batch files cannot introduce an implicit shell.
 
@@ -93,6 +94,9 @@ allowlisted by the workspace policy. It rejects the direct C Git executable
 and paths resolving to its program name. Plugins, scripts and wrappers
 explicitly selected by the operator run with the operator's privileges.
 C Git is never used as a runtime fallback.
+Protected aliases and operator-selected plugins therefore do not require a
+repository trust grant; an alias originating in repository or worktree config
+still passes the ownership gate before it expands or executes.
 
 Core operations receive typed hook calls or credential frames through
 traits. Core owns message-file publication, ref ordering, push update
