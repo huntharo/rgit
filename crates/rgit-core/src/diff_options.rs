@@ -40,6 +40,8 @@ impl DiffAlgorithm {
 pub enum Whitespace {
     #[default]
     Exact,
+    /// `--ignore-space-at-eol`: trailing whitespace, including CR, is ignored.
+    AtEol,
     Change,
     All,
 }
@@ -428,6 +430,9 @@ impl<'a> TextChanges<'a> {
 }
 
 fn normalized(line: &[u8], mode: Whitespace) -> Vec<u8> {
+    if mode == Whitespace::AtEol {
+        return line.trim_ascii_end().to_vec();
+    }
     let mut normalized = Vec::with_capacity(line.len());
     let mut space = false;
     for &byte in line {
@@ -442,6 +447,91 @@ fn normalized(line: &[u8], mode: Whitespace) -> Vec<u8> {
         }
     }
     normalized
+}
+
+/// One run of `--word-diff` output for a block of removed and added lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WordSegment {
+    /// Unchanged words and the whitespace around them, from the new side.
+    Common(Vec<u8>),
+    Removed(Vec<u8>),
+    Added(Vec<u8>),
+}
+
+fn words(text: &[u8]) -> Vec<Range<usize>> {
+    let mut words = Vec::new();
+    let mut start = None;
+    for (index, byte) in text.iter().enumerate() {
+        match (byte.is_ascii_whitespace() || *byte == 0x0b, start) {
+            (false, None) => start = Some(index),
+            (true, Some(begin)) => {
+                words.push(begin..index);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        words.push(begin..text.len());
+    }
+    words
+}
+
+/// Align the whitespace-separated words of `old` and `new` (Git's default
+/// word regex). Unchanged text and whitespace come from `new`; each removed
+/// or added run keeps its own inner whitespace.
+pub fn word_segments(old: &[u8], new: &[u8], algorithm: Option<DiffAlgorithm>) -> Vec<WordSegment> {
+    let (old_words, new_words) = (words(old), words(new));
+    let keys = |text: &[u8], words: &[Range<usize>]| -> Vec<Vec<u8>> {
+        words
+            .iter()
+            .map(|word| text[word.clone()].to_vec())
+            .collect()
+    };
+    let ops = alignment::align(
+        &keys(old, &old_words),
+        &keys(new, &new_words),
+        algorithm.unwrap_or_default(),
+    );
+    let mut segments = Vec::new();
+    let mut position = 0;
+    let push = |segments: &mut Vec<WordSegment>, segment: WordSegment| {
+        let empty = match &segment {
+            WordSegment::Common(text) | WordSegment::Removed(text) | WordSegment::Added(text) => {
+                text.is_empty()
+            }
+        };
+        if !empty {
+            segments.push(segment);
+        }
+    };
+    for op in ops.iter().filter(|op| op.tag() != DiffTag::Equal) {
+        let (removed, added) = (op.old_range(), op.new_range());
+        let start = if let Some(word) = new_words.get(added.start).filter(|_| !added.is_empty()) {
+            word.start
+        } else if added.start > 0 {
+            new_words[added.start - 1].end
+        } else {
+            0
+        };
+        let start = start.max(position);
+        push(
+            &mut segments,
+            WordSegment::Common(new[position..start].to_vec()),
+        );
+        if !removed.is_empty() {
+            let span = old_words[removed.start].start..old_words[removed.end - 1].end;
+            push(&mut segments, WordSegment::Removed(old[span].to_vec()));
+        }
+        position = start;
+        if !added.is_empty() {
+            let span = new_words[added.start].start..new_words[added.end - 1].end;
+            position = span.end;
+            push(&mut segments, WordSegment::Added(new[span].to_vec()));
+        }
+    }
+    push(&mut segments, WordSegment::Common(new[position..].to_vec()));
+    segments
 }
 
 fn edits<'a>(ops: impl Iterator<Item = &'a DiffOp>) -> impl Iterator<Item = &'a DiffOp> {
@@ -478,4 +568,60 @@ fn conflict_marker(line: &[u8]) -> bool {
         line.get(..7).is_some_and(|prefix| prefix == [marker; 7])
             && line.get(7).is_none_or(|byte| byte.is_ascii_whitespace())
     })
+}
+
+#[cfg(test)]
+mod word_diff_tests {
+    use super::{WordSegment, word_segments, words};
+
+    fn text_words(text: &[u8]) -> Vec<Vec<u8>> {
+        words(text)
+            .into_iter()
+            .map(|range| text[range].to_vec())
+            .collect()
+    }
+
+    /// Model: unchanged and added runs rebuild the new text byte for byte,
+    /// while unchanged and removed runs carry exactly the old words in order.
+    #[test]
+    fn segments_rebuild_both_sides() {
+        let mut seed = 0x0483_u64;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        let pieces: [&[u8]; 8] = [b"a", b"b", b"cc", b" ", b"  ", b"\n", b"\t", b"dd"];
+        for _ in 0..5_000 {
+            let mut make = || {
+                (0..next(12))
+                    .flat_map(|_| pieces[next(8) as usize].iter().copied())
+                    .collect::<Vec<u8>>()
+            };
+            let (old, new) = (make(), make());
+            let segments = word_segments(&old, &new, None);
+            let mut rebuilt = Vec::new();
+            let mut old_side = Vec::new();
+            for segment in &segments {
+                match segment {
+                    WordSegment::Common(text) => {
+                        rebuilt.extend_from_slice(text);
+                        old_side.extend(text_words(text));
+                    }
+                    WordSegment::Added(text) => rebuilt.extend_from_slice(text),
+                    WordSegment::Removed(text) => old_side.extend(text_words(text)),
+                }
+                if let WordSegment::Removed(text) | WordSegment::Added(text) = segment {
+                    assert!(!text.is_empty());
+                    assert!(
+                        !text[0].is_ascii_whitespace()
+                            && !text[text.len() - 1].is_ascii_whitespace()
+                    );
+                }
+            }
+            assert_eq!(rebuilt, new, "{old:?} -> {new:?}");
+            assert_eq!(old_side, text_words(&old), "{old:?} -> {new:?}");
+        }
+    }
 }

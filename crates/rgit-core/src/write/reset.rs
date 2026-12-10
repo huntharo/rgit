@@ -33,7 +33,13 @@ pub enum ResetMode {
 }
 
 impl LocalRepository {
+    /// Reset HEAD; a finished `merge --squash` leaves no message behind.
     pub fn reset(&self, mode: ResetMode, revision: &[u8]) -> Result<(), Error> {
+        self.reset_published(mode, revision)?;
+        super::merge::clear_squash_messages(&self.git)
+    }
+
+    fn reset_published(&self, mode: ResetMode, revision: &[u8]) -> Result<(), Error> {
         self.preflight()?;
         let head = self.head()?;
         let old = self.head_oid(&head)?;

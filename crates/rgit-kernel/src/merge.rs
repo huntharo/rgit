@@ -131,7 +131,96 @@ pub fn merge_blob_with_marker_width(
     theirs_label: &[u8],
     marker_width: usize,
 ) -> Result<BlobPlan, MergeError> {
-    let marker_width = marker_width.clamp(1, 1024);
+    merge_blob_with_options(
+        base,
+        ours,
+        theirs,
+        ours_label,
+        theirs_label,
+        BlobOptions {
+            marker_width,
+            ..BlobOptions::default()
+        },
+    )
+}
+
+/// How lines compare while aligning the three versions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LineSpace {
+    #[default]
+    Exact,
+    /// `ignore-space-at-eol`: trailing whitespace, including CR, is ignored.
+    AtEol,
+    /// `ignore-space-change`: runs of whitespace compare equal.
+    Change,
+    /// `ignore-all-space`: whitespace is ignored entirely.
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlobOptions {
+    pub favor: Favor,
+    pub space: LineSpace,
+    pub marker_width: usize,
+}
+
+impl Default for BlobOptions {
+    fn default() -> Self {
+        Self {
+            favor: Favor::None,
+            space: LineSpace::Exact,
+            marker_width: 7,
+        }
+    }
+}
+
+/// C `isspace` in the C locale.
+pub fn space_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// The comparison key of one line under a whitespace mode.
+pub fn line_key(line: &[u8], space: LineSpace) -> Vec<u8> {
+    match space {
+        LineSpace::Exact => line.to_vec(),
+        LineSpace::AtEol => {
+            let mut end = line.len();
+            while end > 0 && space_byte(line[end - 1]) {
+                end -= 1;
+            }
+            line[..end].to_vec()
+        }
+        LineSpace::Change => {
+            let mut key = Vec::with_capacity(line.len());
+            let mut pending = false;
+            for &byte in line {
+                if space_byte(byte) {
+                    pending = true;
+                } else {
+                    if pending && !key.is_empty() {
+                        key.push(b' ');
+                    }
+                    pending = false;
+                    key.push(byte);
+                }
+            }
+            key
+        }
+        LineSpace::All => line.iter().copied().filter(|&b| !space_byte(b)).collect(),
+    }
+}
+
+/// Three-way merge with Git's `-X` strategy options. Unchanged regions and
+/// whitespace-equivalent hunks keep the bytes of our side.
+pub fn merge_blob_with_options(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    ours_label: &[u8],
+    theirs_label: &[u8],
+    options: BlobOptions,
+) -> Result<BlobPlan, MergeError> {
+    let marker_width = options.marker_width.clamp(1, 1024);
     if ours == theirs || theirs == base {
         return Ok(BlobPlan::Clean(ours.to_vec()));
     }
@@ -142,15 +231,52 @@ pub fn merge_blob_with_marker_width(
         .iter()
         .any(|data| data.iter().copied().take(8000).any(binary_byte))
     {
-        return Ok(BlobPlan::BinaryConflict);
+        return Ok(match options.favor {
+            Favor::None | Favor::Union => BlobPlan::BinaryConflict,
+            Favor::Ours => BlobPlan::Clean(ours.to_vec()),
+            Favor::Theirs => BlobPlan::Clean(theirs.to_vec()),
+        });
     }
 
     let base: Vec<_> = base.split_inclusive(|&byte| byte == b'\n').collect();
     let ours: Vec<_> = ours.split_inclusive(|&byte| byte == b'\n').collect();
     let theirs: Vec<_> = theirs.split_inclusive(|&byte| byte == b'\n').collect();
+    let owned = |lines: &[&[u8]]| -> Vec<Vec<u8>> {
+        if options.space == LineSpace::Exact {
+            Vec::new()
+        } else {
+            lines
+                .iter()
+                .map(|line| line_key(line, options.space))
+                .collect()
+        }
+    };
+    let (base_owned, ours_owned, theirs_owned) = (owned(&base), owned(&ours), owned(&theirs));
+    let base_keys: Vec<&[u8]> = if options.space == LineSpace::Exact {
+        base.clone()
+    } else {
+        base_owned.iter().map(Vec::as_slice).collect()
+    };
+    let ours_keys: Vec<&[u8]> = if options.space == LineSpace::Exact {
+        ours.clone()
+    } else {
+        ours_owned.iter().map(Vec::as_slice).collect()
+    };
+    let theirs_keys: Vec<&[u8]> = if options.space == LineSpace::Exact {
+        theirs.clone()
+    } else {
+        theirs_owned.iter().map(Vec::as_slice).collect()
+    };
     let mut work = 0;
-    let ours_edits = edits(&base, &ours, &mut work)?;
-    let theirs_edits = edits(&base, &theirs, &mut work)?;
+    let ours_edits = edits(&base_keys, &ours_keys, &mut work)?;
+    let theirs_edits = edits(&base_keys, &theirs_keys, &mut work)?;
+    // A side without (whitespace-significant) edits yields the other file.
+    if ours_edits.is_empty() {
+        return Ok(BlobPlan::Clean(theirs.concat()));
+    }
+    if theirs_edits.is_empty() {
+        return Ok(BlobPlan::Clean(ours.concat()));
+    }
     let (mut oi, mut ti, mut position) = (0, 0, 0);
     let mut output = Vec::new();
     let mut conflict = false;
@@ -158,7 +284,7 @@ pub fn merge_blob_with_marker_width(
         let oe = ours_edits.get(oi);
         let te = theirs_edits.get(ti);
         match (oe, te) {
-            (Some(o), Some(t)) if !before(o, t) && !before(t, o) => {
+            (Some(o), Some(t)) if !separated(o, t) && !separated(t, o) => {
                 let start = o.base.start.min(t.base.start);
                 let mut end = o.base.end.max(t.base.end);
                 let (os, ts) = (oi, ti);
@@ -166,11 +292,11 @@ pub fn merge_blob_with_marker_width(
                 ti += 1;
                 loop {
                     let previous = (oi, ti);
-                    while let Some(edit) = ours_edits.get(oi).filter(|e| e.base.start < end) {
+                    while let Some(edit) = ours_edits.get(oi).filter(|e| e.base.start <= end) {
                         end = end.max(edit.base.end);
                         oi += 1;
                     }
-                    while let Some(edit) = theirs_edits.get(ti).filter(|e| e.base.start < end) {
+                    while let Some(edit) = theirs_edits.get(ti).filter(|e| e.base.start <= end) {
                         end = end.max(edit.base.end);
                         ti += 1;
                     }
@@ -178,17 +304,26 @@ pub fn merge_blob_with_marker_width(
                         break;
                     }
                 }
-                append(&mut output, &base[position..start]);
-                let left = render(&base, &ours, &ours_edits[os..oi], start..end);
-                let right = render(&base, &theirs, &theirs_edits[ts..ti], start..end);
-                if left == right {
-                    append(&mut output, &left);
+                let gap = aligned(&ours_edits[..os], position);
+                append(&mut output, &ours[gap..gap + (start - position)]);
+                let left = aligned(&ours_edits[..os], start)..aligned(&ours_edits[..oi], end);
+                let right = aligned(&theirs_edits[..ts], start)..aligned(&theirs_edits[..ti], end);
+                let (left_keys, right_keys) =
+                    (&ours_keys[left.clone()], &theirs_keys[right.clone()]);
+                let (left, right) = (&ours[left], &theirs[right]);
+                if left_keys == right_keys || options.favor == Favor::Ours {
+                    append(&mut output, left);
+                } else if options.favor == Favor::Theirs {
+                    append(&mut output, right);
+                } else if options.favor == Favor::Union {
+                    append(&mut output, left);
+                    append(&mut output, right);
                 } else {
                     conflict = true;
                     // Git's merge style places equal leading/trailing lines
                     // outside marker pairs, even when the base range overlapped.
-                    let prefix = common_prefix(&left, &right);
-                    let suffix = common_suffix(&left[prefix..], &right[prefix..]);
+                    let prefix = common_prefix(left_keys, right_keys);
+                    let suffix = common_suffix(&left_keys[prefix..], &right_keys[prefix..]);
                     append(&mut output, &left[..prefix]);
                     marker(&mut output, b'<', marker_width, ours_label);
                     append(&mut output, &left[prefix..left.len() - suffix]);
@@ -199,14 +334,16 @@ pub fn merge_blob_with_marker_width(
                 }
                 position = end;
             }
-            (Some(o), other) if other.is_none_or(|t| before(o, t)) => {
-                append(&mut output, &base[position..o.base.start]);
+            (Some(o), other) if other.is_none_or(|t| separated(o, t)) => {
+                let gap = aligned(&ours_edits[..oi], position);
+                append(&mut output, &ours[gap..gap + (o.base.start - position)]);
                 append(&mut output, &ours[o.side.clone()]);
                 position = o.base.end;
                 oi += 1;
             }
             (_, Some(t)) => {
-                append(&mut output, &base[position..t.base.start]);
+                let gap = aligned(&ours_edits[..oi], position);
+                append(&mut output, &ours[gap..gap + (t.base.start - position)]);
                 append(&mut output, &theirs[t.side.clone()]);
                 position = t.base.end;
                 ti += 1;
@@ -214,7 +351,8 @@ pub fn merge_blob_with_marker_width(
             _ => break,
         }
     }
-    append(&mut output, &base[position..]);
+    let gap = aligned(&ours_edits, position);
+    append(&mut output, &ours[gap..]);
     Ok(if conflict {
         BlobPlan::Conflict(output)
     } else {
@@ -585,14 +723,24 @@ fn trim_ends(chunks: Vec<Chunk<'_>>) -> Vec<Chunk<'_>> {
     result
 }
 
+/// The side index of base line `position`, given every edit that ends at
+/// or before it. Unedited lines align one-to-one after the last such edit.
+fn aligned(done: &[Edit], position: usize) -> usize {
+    match done.last() {
+        Some(edit) => edit.side.end + position.saturating_sub(edit.base.end),
+        None => position,
+    }
+}
+
 struct Edit {
     base: Range<usize>,
     side: Range<usize>,
 }
 
-fn before(left: &Edit, right: &Edit) -> bool {
-    left.base.end <= right.base.start
-        && !(left.base.is_empty() && right.base.is_empty() && left.base.start == right.base.start)
+/// Edits on the two sides are independent only when unchanged base lines
+/// separate them; touching edits form one conflict region, as in Git.
+fn separated(left: &Edit, right: &Edit) -> bool {
+    left.base.end < right.base.start
 }
 
 fn common_prefix(left: &[&[u8]], right: &[&[u8]]) -> usize {

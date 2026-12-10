@@ -39,6 +39,7 @@ mod pack_plumbing_cli;
 mod patch_cli;
 mod plumbing_cli;
 mod porcelain_v2;
+mod power_cli;
 mod pretty;
 mod query_cli;
 mod ref_format;
@@ -102,6 +103,8 @@ enum Command {
     Daily(daily::DailyCommand),
     #[command(flatten)]
     Signing(signing_cli::SigningCommand),
+    #[command(flatten)]
+    Power(power_cli::PowerCommand),
     /// List, create, delete or rename branches.
     Branch(Box<ergonomics_cli::BranchArgs>),
     /// Switch branches or check out a commit.
@@ -332,7 +335,44 @@ struct MergeArgs {
     abort: bool,
     #[command(flatten)]
     autoupdate: RerereAutoupdate,
+    #[arg(long, requires = "target", conflicts_with_all = ["no_ff", "messages"])]
+    squash: bool,
+    #[command(flatten)]
+    strategy: StrategyArgs,
     target: Vec<OsString>,
+}
+
+/// `-s` and `-X` for merge; `-X` alone for the replaying commands.
+#[derive(Args)]
+#[group(skip)]
+struct StrategyArgs {
+    #[arg(
+        short = 's',
+        long = "strategy",
+        value_name = "STRATEGY",
+        requires = "target"
+    )]
+    name: Option<OsString>,
+    #[command(flatten)]
+    options: StrategyOptionArgs,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct StrategyOptionArgs {
+    #[arg(short = 'X', long = "strategy-option", value_name = "OPTION")]
+    values: Vec<OsString>,
+}
+
+impl StrategyOptionArgs {
+    fn parse(&self) -> Result<rgit_core::write::StrategyOptions> {
+        let values = self
+            .values
+            .iter()
+            .map(|value| os_bytes(value).map(AsRef::<[u8]>::as_ref))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(rgit_core::write::StrategyOptions::parse(values)?)
+    }
 }
 
 #[derive(Args)]
@@ -433,6 +473,8 @@ struct CommitArgs {
 struct RebaseArgs {
     #[command(flatten)]
     recovery: RecoveryArgs,
+    #[command(flatten)]
+    strategy: StrategyOptionArgs,
     #[arg(short, long, conflicts_with = "rebase_recovery")]
     interactive: bool,
     #[arg(long)]
@@ -633,6 +675,8 @@ struct PushArgs {
 struct ReplayArgs {
     #[command(flatten)]
     recovery: RecoveryArgs,
+    #[command(flatten)]
+    strategy: StrategyOptionArgs,
     revisions: Vec<OsString>,
 }
 
@@ -1132,6 +1176,9 @@ fn run_in_directory(
     if let Some(code) = credential_cli::run(&cli.command, &directory, overrides, out)? {
         return Ok(code);
     }
+    if let Some(code) = power_cli::run(&cli.command, &directory, overrides, out)? {
+        return Ok(code);
+    }
     if let Some(code) = history_cli::run(&cli.command, &directory, out)? {
         out.flush()?;
         return Ok(code);
@@ -1224,6 +1271,7 @@ fn run_in_directory(
         }
 
         Command::Maintenance(_) => unreachable!("maintenance was handled above"),
+        Command::Power(_) => unreachable!("maintainer command was handled above"),
         Command::Workflow(WorkflowCommand::Init(_))
         | Command::Transport(_)
         | Command::Branch(_)
@@ -1262,9 +1310,28 @@ fn run_in_directory(
                 resume,
                 abort,
                 autoupdate: _,
+                squash,
+                strategy,
                 target,
             } = *args;
             let request = integration_request(&repo, &messages)?;
+            let mut merge_settings = rgit_core::write::MergeSettings {
+                strategy: strategy
+                    .name
+                    .as_deref()
+                    .map(|name| -> Result<_> {
+                        Ok(rgit_core::write::MergeStrategy::parse(os_bytes(name)?)?)
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
+                options: strategy.options.parse()?,
+                squash: None,
+            };
+            if squash {
+                merge_settings.squash = Some(power_cli::squash_message(
+                    &repo, &directory, overrides, &target,
+                )?);
+            }
             let runner = if abort {
                 None
             } else {
@@ -1308,23 +1375,40 @@ fn run_in_directory(
                         &launcher,
                         rgit_core::signing::gpg::Trust::Marginal,
                     )?;
-                    repo.merge_heads_with_verified_targets(
+                    repo.merge_heads_with_settings(
                         &targets,
                         policy,
                         &request,
                         hooks,
-                        &mut verifier,
+                        Some(&mut verifier),
+                        &merge_settings,
                     )
                 } else {
-                    repo.merge_heads_with_hooks(&targets, policy, &request, hooks)
+                    repo.merge_heads_with_settings(
+                        &targets,
+                        policy,
+                        &request,
+                        hooks,
+                        None,
+                        &merge_settings,
+                    )
                 };
-                match result {
+                let result = match result {
                     Err(rgit_core::Error::OctopusConflict) => {
                         eprintln!("{}", rgit_core::Error::OctopusConflict);
                         return Ok(1);
                     }
                     result => result?,
+                };
+                if squash {
+                    if result == HistoryOutcome::UpToDate {
+                        writeln!(out, "Already up to date. (nothing to squash)")?;
+                        out.flush()?;
+                        return Ok(0);
+                    }
+                    writeln!(out, "Squash commit -- not updating HEAD")?;
                 }
+                result
             } else {
                 let recovery = RecoveryArgs {
                     autoupdate: RerereAutoupdate::default(),
@@ -1423,6 +1507,7 @@ fn run_in_directory(
                         autosquash: args.autosquash,
                         keep_empty: !args.no_keep_empty,
                         update_refs,
+                        strategy: args.strategy.parse()?,
                     },
                     &request,
                     hooks,
@@ -1586,7 +1671,7 @@ fn run_in_directory(
                 let initial = if amend {
                     repo.commit_message(rgit_core::BStr::new(b"HEAD"))?
                 } else {
-                    Vec::new()
+                    repo.squash_message()?.unwrap_or_default()
                 };
                 edited_message(&external_git::edit(&repo, &settings, &initial, false)?)
             } else {
@@ -1768,7 +1853,7 @@ fn run_replay(
             .iter()
             .map(|name| os_bytes(name).map(AsRef::as_ref))
             .collect::<Result<Vec<&[u8]>>>()?;
-        repo.replay(kind, &revisions, &request)?
+        repo.replay_with_options(kind, &revisions, &request, args.strategy.parse()?)?
     };
     print_history(out, result)
 }
@@ -3418,6 +3503,29 @@ mod tests {
                     "HEAD~",
                 ],
                 &["rgit", "merge", "first", "second"],
+                &["rgit", "merge", "--squash", "-X", "theirs", "first"],
+                &["rgit", "merge", "-s", "ours", "first", "second"],
+                &["rgit", "rebase", "-X", "ignore-all-space", "base"],
+                &["rgit", "cherry-pick", "--strategy-option=ours", "first"],
+                &[
+                    "rgit",
+                    "diff",
+                    "--word-diff=porcelain",
+                    "--dirstat=lines,cumulative,5",
+                    "--summary",
+                    "-p",
+                ],
+                &["rgit", "fmt-merge-msg", "--log=5", "-m", "message"],
+                &["rgit", "whatchanged", "--i-still-use-this", "-n", "3"],
+                &[
+                    "rgit",
+                    "show-branch",
+                    "--more=2",
+                    "--sha1-name",
+                    "main",
+                    "topic",
+                ],
+                &["rgit", "request-pull", "-p", "base", "origin", "main"],
                 &["rgit", "--no-pager", "log", "--color=always"],
                 &["rgit", "rebase", "-i", "--autosquash", "base"],
                 &["rgit", "grep", "-Ewn", "--context=1", "alpha|beta", "HEAD"],

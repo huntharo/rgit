@@ -84,7 +84,10 @@ pub use lock::{
     LockPublishedUnreachableError, LockPublishedUnsyncedError, ObservedTarget,
     RenameOutcomeUncertainError,
 };
-pub use merge::{HistoryAction, HistoryKind, HistoryOutcome, MergePolicy, RebaseOptions};
+pub use merge::{
+    HistoryAction, HistoryKind, HistoryOutcome, MergePolicy, MergeSettings, MergeStrategy,
+    RebaseOptions, StrategyOptions,
+};
 pub use merge_tree::{MergeTree, MergeTreeMessage};
 pub use rebase::interactive::Runner as RebaseRunner;
 pub use refs::{

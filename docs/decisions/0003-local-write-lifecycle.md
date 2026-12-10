@@ -422,3 +422,22 @@ is per worktree and replaced whole through `FETCH_HEAD.lock`.
 | `transport.refs-locked` | Ref locks (or `tables.list.lock`) are held and the pack is private. Refs, logs and `FETCH_HEAD` are old. |
 | `transport.ref-logged` | Files refs: the pack is visible and this reference's reflog has its new line, but the reference is old and its lock remains. |
 | `transport.fetch-head-before-rename` | Refs and reflogs are new. `FETCH_HEAD.lock` holds the complete new records; `FETCH_HEAD` is old. |
+
+## Squash merges (PWR-483)
+
+`merge --squash` uses the integration journal with a `squash` option.
+It preflights and plans the checkout like a merge, records `ORIG_HEAD`,
+and publishes the worktree and index under the index, `HEAD` and branch
+locks without changing any ref. It then publishes `SQUASH_MSG`, and for
+a conflict `MERGE_MSG`, through lock-then-rename. The journal is removed
+last. An interrupted checkout can only be aborted. After the index is
+published, `merge --continue` rewrites the messages and removes the
+journal, and `merge --abort` restores the original index and worktree and
+removes `SQUASH_MSG`. A plain `commit` refuses while the squash journal
+remains. `-X` strategy options and `-s ours` are journal options for the
+same lifecycle.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `merge.squash-before-message` | The squashed index and worktree are published. HEAD is unchanged and no `SQUASH_MSG` is written. |
+| `merge.squash-before-journal` | `SQUASH_MSG` (and any conflict list) is published. The journal still records the stopped squash. |

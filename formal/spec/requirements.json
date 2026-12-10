@@ -3167,6 +3167,96 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::native_apfs_live_and_final_unmap_graph_bitmap_and_lost_found"
+    },
+    "REQ-MERGE-483": {
+      "statement": "With -X ours or -X theirs every conflicting hunk resolves to that side, equal to resolving the default merge's conflict markers to the same side.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.favor_matches_marker_resolution"
+    },
+    "REQ-MERGE-484": {
+      "statement": "A favored hunk resolution never records a conflict.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.favored_hunks_never_conflict"
+    },
+    "REQ-MERGE-485": {
+      "statement": "When whitespace options leave one side without edits, the merge result is the other side's file.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.unedited_side_yields_other"
+    },
+    "REQ-MERGE-486": {
+      "statement": "Merge -X ours, theirs and whitespace options, -s ours and the default strategy produce C Git's exit status, tree, parents, index, worktree and merge state across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::merge_strategies_and_options_match_c_git"
+    },
+    "REQ-MERGE-487": {
+      "statement": "Merge -s ours records every named head as a parent without changing the tree, and unsupported strategies or options are refused before any write.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::ours_strategy_records_every_head_without_changing_the_tree"
+    },
+    "REQ-MERGE-488": {
+      "statement": "Rebase, cherry-pick and revert apply -X strategy options with the same results as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::replay_commands_accept_strategy_options_like_c_git"
+    },
+    "REQ-MERGE-489": {
+      "statement": "Merge -X renormalize merges line-ending normalization with the same results as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::renormalize_merges_line_ending_normalization_like_c_git"
+    },
+    "REQ-WRITE-485": {
+      "statement": "No merge --squash publication cut moves HEAD or writes MERGE_HEAD, and SQUASH_MSG appears only after the squashed index.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.squash_never_moves_head_or_writes_merge_head"
+    },
+    "REQ-WRITE-486": {
+      "statement": "An interrupted squash aborts to the pre-squash view from every journaled cut, and continues to the completed view once the index is published.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.squash_recovery_converges"
+    },
+    "REQ-WRITE-487": {
+      "statement": "Merge --squash stages C Git's index, worktree, SQUASH_MSG and conflict list without MERGE_HEAD; commit consumes SQUASH_MSG into C Git's single-parent commit, and commit or reset removes the squash messages.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::squash_merge_stages_without_merge_head_and_commit_consumes_squash_msg"
+    },
+    "REQ-FS-483": {
+      "statement": "Interrupted squash merges recover with --continue or --abort at every failpoint, refuse other writers meanwhile, and leave stale locks for the operator.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::interrupted_squash_recovers_with_continue_or_abort"
+    },
+    "REQ-APFS-483": {
+      "statement": "Merge --squash refuses a tracked file changed through a live or final-unmapped shared mapping and leaves HEAD, index and merge state unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::native_apfs_squash_detects_live_and_final_unmapped_changes"
+    },
+    "REQ-FS-484": {
+      "statement": "Diff --word-diff, --summary, --dirstat, --shortstat and the whitespace options match C Git across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::extended_diff_presentation_matches_c_git"
+    },
+    "REQ-FS-485": {
+      "statement": "Word diffs of generated edits match C Git in plain and porcelain modes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::word_diff_model_matches_c_git_on_generated_edits"
+    },
+    "REQ-FS-486": {
+      "statement": "Fmt-merge-msg, whatchanged, show-branch and request-pull match C Git output and exit status across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::maintainer_commands_match_c_git"
     }
   }
 }

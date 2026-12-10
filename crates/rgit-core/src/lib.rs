@@ -175,7 +175,9 @@ pub mod patch_id;
 pub mod pathspec;
 pub mod plumbing;
 mod replace;
-pub use diff::{DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource, SimilarityOptions};
+pub use diff::{
+    DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource, SimilarityOptions, rename_stat_path,
+};
 pub use diff_no_index::diff_no_index;
 pub use replace::without_objects as without_replace_objects;
 

@@ -83,6 +83,7 @@ fn diff_patch_and_errors_never_report_partial_success() -> Result {
         vec!["diff", "--name-status"],
         vec!["diff", "HEAD"],
         vec!["diff", "--", "file.txt"],
+        vec!["diff", "--word-diff"],
     ] {
         let output = rgit(root.path(), &args)?;
         assert_eq!(output.status.code(), Some(128), "{args:?}");
@@ -91,7 +92,7 @@ fn diff_patch_and_errors_never_report_partial_success() -> Result {
     }
     for args in [
         vec!["diff", "HEAD", "HEAD", "HEAD"],
-        vec!["diff", "--word-diff"],
+        vec!["diff", "--word-diff=bogus"],
         vec!["diff", "--name-only", "--name-status"],
     ] {
         let output = rgit(root.path(), &args)?;
