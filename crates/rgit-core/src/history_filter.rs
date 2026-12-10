@@ -709,6 +709,7 @@ impl Repository {
                         };
                         entries.push(HistoryEntry {
                             id,
+                            shallow: shallow.contains(&id),
                             abbreviation: abbreviations.abbreviate(id)?,
                             source: tips[source].1.clone(),
                             data: node.data.clone(),

@@ -133,9 +133,12 @@ impl Repository {
 
     /// Report whether there are shallow commit boundaries in the repository.
     pub fn is_shallow(&self) -> Result<bool, Error> {
-        Ok(!self
-            .read_shallow_boundaries(self.inner.shared(), GraphLimits::default())?
-            .is_empty())
+        Ok(!read_shallow_boundaries(
+            self.inner.shared(),
+            self.object_hash(),
+            GraphLimits::default(),
+        )?
+        .is_empty())
     }
 
     pub(crate) fn history_boundaries(
@@ -143,62 +146,59 @@ impl Repository {
         common: &crate::fsx::Anchor,
         limits: GraphLimits,
     ) -> Result<HashSet<ObjectId>, Error> {
-        if self.inner.has_replacement_refs()? {
-            return Err(Error::UnsupportedHistory("replacement refs"));
-        }
         if common
             .lstat(b"info/grafts")?
             .is_some_and(|meta| meta.len > 0)
         {
             return Err(Error::UnsupportedHistory("commit grafts"));
         }
-        self.read_shallow_boundaries(common, limits)
+        read_shallow_boundaries(common, self.object_hash(), limits)
     }
+}
 
-    fn read_shallow_boundaries(
-        &self,
-        common: &crate::fsx::Anchor,
-        limits: GraphLimits,
-    ) -> Result<HashSet<ObjectId>, Error> {
-        let file = match common.open_read(b"shallow") {
-            Ok((file, _)) => file,
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(HashSet::new());
-            }
-            Err(error) => return Err(error),
-        };
-        // Enough for one SHA-256 ID plus CRLF per permitted record. Reading
-        // through a capped handle also bounds a concurrently growing file.
-        let max_bytes = limits.max_commits.saturating_mul(66);
-        let mut bytes = Vec::new();
-        file.take(
-            u64::try_from(max_bytes)
-                .unwrap_or(u64::MAX)
-                .saturating_add(1),
-        )
-        .read_to_end(&mut bytes)?;
-        if bytes.len() > max_bytes {
+pub(crate) fn read_shallow_boundaries(
+    common: &crate::fsx::Anchor,
+    hash: HashKind,
+    limits: GraphLimits,
+) -> Result<HashSet<ObjectId>, Error> {
+    let file = match common.open_read(b"shallow") {
+        Ok((file, _)) => file,
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HashSet::new());
+        }
+        Err(error) => return Err(error),
+    };
+    // Enough for one SHA-256 ID plus CRLF per permitted record. Reading
+    // through a capped handle also bounds a concurrently growing file.
+    let max_bytes = limits.max_commits.saturating_mul(66);
+    let mut bytes = Vec::new();
+    file.take(
+        u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1),
+    )
+    .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(Error::GraphLimit {
+            resource: "shallow bytes",
+            limit: max_bytes,
+        });
+    }
+    let mut result = HashSet::new();
+    for (index, line) in bytes.lines().enumerate() {
+        if index >= limits.max_commits {
             return Err(Error::GraphLimit {
-                resource: "shallow bytes",
-                limit: max_bytes,
+                resource: "shallow records",
+                limit: limits.max_commits,
             });
         }
-        let mut result = HashSet::new();
-        for (index, line) in bytes.lines().enumerate() {
-            if index >= limits.max_commits {
-                return Err(Error::GraphLimit {
-                    resource: "shallow records",
-                    limit: limits.max_commits,
-                });
-            }
-            let id = ObjectId::from_hex(line).map_err(|_| Error::InvalidShallow)?;
-            if id.kind() != self.object_hash() {
-                return Err(Error::InvalidShallow);
-            }
-            result.insert(id);
+        let id = ObjectId::from_hex(line).map_err(|_| Error::InvalidShallow)?;
+        if id.kind() != hash || id.is_null() {
+            return Err(Error::InvalidShallow);
         }
-        Ok(result)
+        result.insert(id);
     }
+    Ok(result)
 }
 
 pub(crate) fn commit_parents(data: &[u8], hash: HashKind) -> Result<Vec<ObjectId>, Error> {

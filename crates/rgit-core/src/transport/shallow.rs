@@ -11,11 +11,30 @@ use crate::{
 use super::Error;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Depth {
+pub(super) enum Depth<'a> {
     #[default]
     Keep,
     Limit(NonZeroU32),
+    Relative(NonZeroU32),
+    Cut(ShallowCut<'a>),
     Complete,
+}
+
+/// Shallow selection by committer time and/or excluded named remote revisions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShallowCut<'a> {
+    pub since: Option<i64>,
+    pub exclude: &'a [&'a [u8]],
+}
+
+impl<'a> ShallowCut<'a> {
+    pub(super) fn depth(self) -> Depth<'a> {
+        if self.since.is_some() || !self.exclude.is_empty() {
+            Depth::Cut(self)
+        } else {
+            Depth::Keep
+        }
+    }
 }
 
 pub(super) type Boundaries = BTreeSet<Oid>;

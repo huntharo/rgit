@@ -180,6 +180,7 @@ impl IndexSnapshot {
         let mut index = match self.bytes() {
             Some(bytes) => crate::inspection::decode_index(bytes, hash, modified)?,
             None => IndexState {
+                fsmonitor: None,
                 version: 2,
                 hash,
                 entries: Vec::new(),

@@ -547,3 +547,57 @@ fn partial_clone_uses_the_injected_ssh_runner_for_lazy_reads() -> Result {
     assert_eq!(shim.argv()?.len(), before + 2);
     Ok(())
 }
+
+#[test]
+fn ssh_shallow_options_and_push_options_interoperate_with_c_git() -> Result {
+    for (launcher, hash, refs) in [
+        ("ssh", "sha1", "files"),
+        ("ssh", "sha256", "reftable"),
+        ("riser", "sha1", "reftable"),
+        ("riser", "sha256", "files"),
+    ] {
+        let shim = Shim::new()?;
+        let source = shim.path("source");
+        let server = shim.path("server");
+        init(&source, hash, refs, false)?;
+        init(&server, hash, refs, true)?;
+        for contents in ["one", "two", "three", "four"] {
+            commit(&source, contents)?;
+        }
+        git(
+            &source,
+            &["push", server.to_str().ok_or("server path")?, "main"],
+        )?;
+        git(&server, &["config", "receive.advertisePushOptions", "true"])?;
+        let url = format!("ssh://git@example.test{}", server.display());
+        let command = |dir: &Path| {
+            let mut cmd = shim.command(dir);
+            cmd.env("GIT_SSH", shim.path(launcher));
+            cmd
+        };
+        success(command(shim.root.path()).args(["ls-remote", "-o", "hello=world", &url]))?;
+        success(command(shim.root.path()).args([
+            "clone",
+            "--depth=1",
+            "--ref-format",
+            refs,
+            "--server-option=hello=world",
+            &url,
+            "client",
+        ]))?;
+        let client = shim.path("client");
+        success(command(&client).args(["fetch", "--deepen=2", "-o", "hello=world"]))?;
+        assert_eq!(
+            git(&client, &["rev-list", "--count", "HEAD"])?.stdout,
+            b"3\n"
+        );
+        success(command(&client).args(["fetch", "--unshallow"]))?;
+        assert_eq!(
+            git(&client, &["rev-list", "HEAD"])?.stdout,
+            git(&source, &["rev-list", "HEAD"])?.stdout
+        );
+        success(command(&client).args(["push", "-o", "hello=world", "origin", "main:other"]))?;
+        git(&server, &["fsck", "--strict"])?;
+    }
+    Ok(())
+}

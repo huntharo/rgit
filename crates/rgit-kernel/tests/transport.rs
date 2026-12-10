@@ -58,3 +58,18 @@ fn rewrite_longest_prefix_is_checked_for_helper_syntax() {
         Err(Refusal::InvalidUrl)
     );
 }
+
+#[test]
+fn protocol_v2_predicates_cover_all_bytes() {
+    use rgit_kernel::transport::{capability_key_byte, server_option_byte, shallow_revision_byte};
+
+    let key_alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_";
+    for byte in u8::MIN..=u8::MAX {
+        assert_eq!(capability_key_byte(byte), key_alphabet.contains(&byte));
+        assert_eq!(server_option_byte(byte), byte != b'\n' && byte != b'\0');
+        assert_eq!(
+            shallow_revision_byte(byte),
+            !byte.is_ascii_control() && byte != b' '
+        );
+    }
+}

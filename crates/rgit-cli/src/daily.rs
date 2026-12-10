@@ -46,6 +46,8 @@ pub struct Log {
     filters: FilterArgs,
     #[command(flatten)]
     pretty: pretty::PrettyArgs,
+    #[command(flatten)]
+    notes: pretty::NotesArgs,
     #[arg(long, group = "log_diff")]
     stat: bool,
     #[arg(short = 'p', long, group = "log_diff")]
@@ -79,6 +81,8 @@ pub struct Show {
     show_signature: bool,
     #[command(flatten)]
     pretty: pretty::PrettyArgs,
+    #[command(flatten)]
+    notes: pretty::NotesArgs,
     #[arg(long, group = "show_diff")]
     stat: bool,
     #[arg(long, group = "show_diff")]
@@ -288,12 +292,13 @@ pub fn run(
     match command {
         Command::History(HistoryCommand::Log(args)) => {
             let repo = Repository::discover_history(directory)?;
-            let format = args.pretty.format(
+            let mut format = args.pretty.format(
                 &repo,
                 directory,
                 overrides,
                 args.filters.has_identity_pattern(),
             )?;
+            format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
             let paths = if args.paths.is_empty() {
                 Vec::new()
             } else {
@@ -370,7 +375,8 @@ pub fn run(
         }
         Command::Daily(DailyCommand::Show(args)) => {
             let repo = Repository::discover_history(directory)?;
-            let format = args.pretty.format(&repo, directory, overrides, false)?;
+            let mut format = args.pretty.format(&repo, directory, overrides, false)?;
+            format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
             let diff = if args.stat || args.shortstat || args.numstat {
                 HistoryDiff::Stat
             } else if args.name_only {

@@ -1877,6 +1877,75 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/fast_io.rs::incremental_export_and_signed_tag_policies_match_c_git"
+    },
+    "REQ-TRANSPORT-035": {
+      "statement": "Protocol v2 capability names contain only ASCII letters, digits, hyphen and underscore.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/transport.rs::capability_key_byte",
+      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary."
+    },
+    "REQ-TRANSPORT-036": {
+      "statement": "Server and push options preserve arbitrary bytes except NUL and line feed.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/transport.rs::server_option_byte",
+      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary."
+    },
+    "REQ-TRANSPORT-037": {
+      "statement": "A shallow exclusion token contains no ASCII space, controls, or DEL. Non-ASCII bytes are preserved.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/transport.rs::shallow_revision_byte",
+      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary."
+    },
+    "REQ-TRANSPORT-038": {
+      "statement": "Relative, timestamp, and exclusion cuts preserve local C Git shallow history and boundary records across object and ref formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::local_relative_date_and_excluded_shallow_requests_match_git"
+    },
+    "REQ-TRANSPORT-039": {
+      "statement": "Shallow fetch and receive-pack options interoperate with C Git over external SSH launchers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::ssh_shallow_options_and_push_options_interoperate_with_c_git"
+    },
+    "REQ-WRITE-457": {
+      "statement": "Manual notes merges exchange pending state and publish the resolved note across C Git and rgit on both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/notes_replace.rs::manual_notes_merge_exchanges_conflict_state_with_c_git"
+    },
+    "REQ-WRITE-458": {
+      "statement": "An interruption after notes or graft object publication leaves the previously visible names intact.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/notes_replace.rs::notes_and_graft_object_crashes_leave_original_names_and_allow_retry"
+    },
+    "REQ-APFS-457": {
+      "statement": "Notes and replacement mutation leave live mapped edits and unchanged index bytes visible after native APFS writes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/notes_replace.rs::notes_and_graft_preserve_native_apfs_mapped_worktree_edits"
+    },
+    "REQ-FS-457": {
+      "statement": "A slow, absent or malformed monitor reply does not hide tracked worktree edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fsmonitor.rs::daemon_framing_timeouts_and_unavailability_keep_status_and_diff_complete"
+    },
+    "REQ-FS-458": {
+      "statement": "An untrusted repository pointer cannot provide an fsmonitor hook.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fsmonitor.rs::untrusted_git_pointer_does_not_start_fsmonitor_hook"
+    },
+    "REQ-WRITE-459": {
+      "statement": "Manual notes merge can abort an interrupted conflict image and replay cleanup after the ref transaction committed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/notes_replace.rs::manual_notes_merge_recovers_before_state_and_after_ref_publication"
     }
   }
 }

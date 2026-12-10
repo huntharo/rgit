@@ -653,5 +653,98 @@ fn directory_names(mut buffer: &[u8], output: &mut Vec<OsString>) -> io::Result<
     }
 }
 
+/// A bounded client of Git for Windows' byte-stream FSMonitor named pipe.
+pub struct MonitorPipe {
+    file: File,
+    end: std::time::Instant,
+}
+
+impl MonitorPipe {
+    pub fn open(git_dir: &Path, timeout: Duration) -> io::Result<Self> {
+        use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
+
+        let name = monitor_pipe_name(git_dir)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(OsString::from_wide(&name))?;
+        // SAFETY: the owned pipe handle stays live, the mode pointer refers
+        // to an initialized DWORD, and the optional pointers are null.
+        if unsafe { SetNamedPipeHandleState(file.as_raw_handle(), &PIPE_NOWAIT, null(), null()) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file,
+            end: std::time::Instant::now() + timeout,
+        })
+    }
+
+    fn ready(
+        &mut self,
+        mut operation: impl FnMut(&mut File) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            let now = std::time::Instant::now();
+            if now >= self.end {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match operation(&mut self.file) {
+                Ok(0) => {}
+                Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA as i32) => {}
+                result => return result,
+            }
+            std::thread::sleep((self.end - now).min(Duration::from_millis(2)));
+        }
+    }
+}
+
+fn monitor_pipe_name(git_dir: &Path) -> io::Result<Vec<u16>> {
+    let canonical = canonical_pipe_directory(git_dir)?;
+    let mut path: Vec<u16> = canonical.as_os_str().encode_wide().collect();
+    if path.get(1) != Some(&u16::from(b':')) || path.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    path[1] = u16::from(b'_');
+    let mut name: Vec<u16> = r"\\.\pipe\".encode_utf16().collect();
+    name.extend(path);
+    name.extend(r"\fsmonitor--daemon.ipc".encode_utf16());
+    Ok(name)
+}
+
+fn canonical_pipe_directory(path: &Path) -> io::Result<std::path::PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    let mut chars: Vec<u16> = canonical.as_os_str().encode_wide().collect();
+    let prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+    if chars.starts_with(&prefix) {
+        chars.drain(..prefix.len());
+    }
+    Ok(OsString::from_wide(&chars).into())
+}
+
+impl io::Read for MonitorPipe {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.ready(|file| io::Read::read(file, bytes))
+    }
+}
+
+impl io::Write for MonitorPipe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.ready(|file| io::Write::write(file, bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests;

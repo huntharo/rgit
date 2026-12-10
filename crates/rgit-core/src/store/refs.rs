@@ -42,7 +42,7 @@ type RefAndSymref = (Reference, Option<Vec<u8>>);
 impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
         let result = self.reference_names_and_ids()?;
-        let db = self.object_database()?;
+        let db = self.raw_object_database()?;
         let mut reader = ReadSession::new(&db);
         for reference in &result {
             if let Some(peeled) = reference.peeled {
@@ -334,22 +334,6 @@ impl Repository {
         Ok(values)
     }
 
-    pub(crate) fn has_replacement_refs(&self) -> Result<bool, Error> {
-        let refs = RefView::open(self)?;
-        if let Some(table) = &refs.table {
-            return Ok(table.keys().any(|name| name.starts_with(b"refs/replace/")));
-        }
-        let mut names = BTreeSet::new();
-        collect(self.shared(), b"refs/replace", &mut names, true, false)?;
-        if !names.is_empty() {
-            return Ok(true);
-        }
-        Ok(refs
-            .packed
-            .keys()
-            .any(|name| name.starts_with(b"refs/replace/")))
-    }
-
     pub(crate) fn previous_checkout(&self, count: usize) -> Result<Option<Vec<u8>>, Error> {
         if count == 0 {
             return Ok(None);
@@ -455,6 +439,7 @@ impl Repository {
         }
         let mut suffixes = suffixes;
         let mut ancestry_budget = 1_000_000usize;
+        let mut shallow = None;
         for _ in 0..SYMREF_LIMIT {
             if !matches!(suffixes.first(), Some(b'^' | b'~')) {
                 return Err(Error::Unsupported("revision syntax"));
@@ -487,7 +472,22 @@ impl Repository {
                     .ok_or(Error::Limit("revision ancestry"))?;
                 let (commit, mut object) = reader.peel(oid, Some(ObjectKind::Commit))?;
                 oid = commit;
+                if steps != 0 && shallow.is_none() {
+                    shallow = Some(crate::graph::read_shallow_boundaries(
+                        self.shared(),
+                        self.format().hash,
+                        crate::GraphLimits::default(),
+                    )?);
+                }
                 for _ in 0..steps {
+                    if shallow
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&oid.into()))
+                    {
+                        return Err(Error::Malformed(
+                            "missing commit parent at shallow boundary",
+                        ));
+                    }
                     let parents = crate::graph::commit_parents(&object.data, self.format().hash)?;
                     let parent = if operator == b"~" { 0 } else { count - 1 };
                     oid = parents
@@ -569,6 +569,8 @@ impl<'a> RefView<'a> {
                         | b"REBASE_HEAD"
                         | b"MERGE_HEAD"
                         | b"MERGE_AUTOSTASH"
+                        | b"NOTES_MERGE_PARTIAL"
+                        | b"NOTES_MERGE_REF"
                 ) {
                     continue;
                 }

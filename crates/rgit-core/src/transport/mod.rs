@@ -11,6 +11,7 @@ pub(crate) mod quarantine;
 mod shallow;
 pub use push::{Lease, PushOptions, PushOutcome, PushRef, PushStatus, push, push_with};
 pub(crate) use quarantine::links as object_links;
+pub use shallow::ShallowCut;
 mod transfer;
 pub(crate) fn approve_submodule_remote(repo: &Repository, url: &[u8]) -> Result<(), Error> {
     approve(Some(repo), url, false, &Options::default()).map(|_| ())
@@ -185,6 +186,8 @@ pub struct SshCredential {
 #[derive(Default)]
 pub struct Options {
     pub cancellation: Cancellation,
+    /// Ordered options sent to the remote service.
+    pub server_options: Vec<Vec<u8>>,
     /// Opt in to the remote's Git v2 bundle-uri advertisement.
     pub bundle_uri: Option<bool>,
     /// Cap the total bundle scratch bytes below the built-in ceiling.
@@ -313,6 +316,17 @@ pub(crate) fn approve(
     push: bool,
     options: &Options,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+    if options.server_options.len() > 256
+        || options.server_options.iter().any(|option| {
+            option.len() > 4096
+                || !option
+                    .iter()
+                    .copied()
+                    .all(rgit_kernel::transport::server_option_byte)
+        })
+    {
+        return Err(Error::Protocol("invalid Git server option"));
+    }
     let stack = config_stack(repo, options)?;
     let entries: Vec<_> = match &stack {
         Some(stack) => stack.iter().map(|setting| &setting.entry).collect(),

@@ -158,6 +158,8 @@ pub mod check_meta;
 pub mod cherry;
 pub mod describe;
 pub mod filter;
+pub mod fsmonitor;
+
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
 mod conversion;
 pub mod dates;
@@ -170,8 +172,10 @@ pub mod history_filter;
 pub mod patch_exchange;
 pub mod patch_id;
 pub mod plumbing;
+mod replace;
 pub use diff::{DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource, SimilarityOptions};
 pub use diff_no_index::diff_no_index;
+pub use replace::without_objects as without_replace_objects;
 
 mod graph;
 pub use graph::GraphLimits;

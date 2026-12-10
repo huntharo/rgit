@@ -370,7 +370,7 @@ fn malformed_missing_and_noncommit_parents_are_errors_without_partial_output() -
 }
 
 #[test]
-fn replacement_refs_and_grafts_are_explicitly_unsupported() -> Result {
+fn replacement_cycles_and_legacy_grafts_fail_without_partial_output() -> Result {
     let root = fixture("sha1")?;
     fs::write(root.path().join(".git/info/grafts"), b"historical graft\n")?;
     let output = rgit(root.path(), &["rev-list", "--count", "HEAD"])?;
@@ -388,7 +388,16 @@ fn replacement_refs_and_grafts_are_explicitly_unsupported() -> Result {
     )?;
     let output = rgit(root.path(), &["rev-list", "--count", "HEAD"])?;
     assert_eq!(output.status.code(), Some(128));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("replacement"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("replacement cycle"));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        rgit(
+            root.path(),
+            &["--no-replace-objects", "rev-list", "--count", "HEAD"]
+        )?
+        .stdout,
+        b"1\n"
+    );
     Ok(())
 }
 

@@ -1,4 +1,10 @@
-use std::{cell::RefCell, collections::HashMap, ffi::OsString, io::Write, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    ffi::OsString,
+    io::Write,
+    path::Path,
+};
 
 use clap::Args;
 use rgit_core::{
@@ -8,6 +14,7 @@ use rgit_core::{
         split_message,
     },
     mailmap::Mailmap,
+    plumbing::ObjectReader,
     signing::Verifier,
 };
 
@@ -67,6 +74,7 @@ pub(crate) struct Format<'a> {
     canonical: Option<Mailmap>,
     short_ids: RefCell<HashMap<ObjectId, String>>,
     abbreviation_view: RefCell<Option<Abbreviations>>,
+    notes: Option<NotesDisplay<'a>>,
 }
 
 impl PrettyArgs {
@@ -147,7 +155,115 @@ impl PrettyArgs {
             repo,
             short_ids: RefCell::new(HashMap::new()),
             abbreviation_view: RefCell::new(None),
+            notes: None,
         })
+    }
+}
+
+#[derive(Args)]
+pub(crate) struct NotesArgs {
+    #[arg(long, visible_alias = "show-notes", overrides_with = "no_notes", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    notes: Vec<OsString>,
+    #[arg(long, overrides_with = "notes")]
+    no_notes: bool,
+}
+
+struct NotesDisplay<'a> {
+    maps: Vec<(Vec<u8>, BTreeMap<ObjectId, ObjectId>)>,
+    objects: RefCell<ObjectReader<'a>>,
+}
+
+impl<'a> Format<'a> {
+    pub(crate) fn load_notes(
+        &mut self,
+        args: &NotesArgs,
+        pretty: &PrettyArgs,
+        directory: &Path,
+        overrides: &[OsString],
+    ) -> Result<()> {
+        let template = matches!(self.layout, Layout::Template { text, .. } if text.windows(2).any(|pair| pair == b"%N"));
+        let implicit = !pretty.oneline && pretty.format.is_none();
+        if args.no_notes || (args.notes.is_empty() && !implicit && !template) {
+            return Ok(());
+        }
+        let settings = crate::external_git::settings(directory, Some(self.repo), overrides)?;
+        let defaults = args.notes.is_empty() || args.notes.iter().any(|name| name.is_empty());
+        let mut refs = Vec::new();
+        if defaults {
+            refs.push(crate::plumbing_cli::selected_notes_ref(
+                self.repo, None, &settings,
+            )?);
+            if let Some(configured) = std::env::var_os("GIT_NOTES_DISPLAY_REF") {
+                self.repo.add_notes_display_refs(
+                    &mut refs,
+                    configured.as_encoded_bytes().split(|&byte| byte == b':'),
+                )?;
+            } else {
+                self.repo.add_notes_display_refs(
+                    &mut refs,
+                    settings.iter().filter_map(|setting| {
+                        let entry = &setting.entry;
+                        (entry.section.as_ref() == b"notes"
+                            && entry.subsection.is_none()
+                            && entry.name == b"displayref")
+                            .then_some(entry.value.as_deref())
+                            .flatten()
+                    }),
+                )?;
+            }
+        }
+        self.repo.add_notes_display_refs(
+            &mut refs,
+            args.notes
+                .iter()
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| arg.as_encoded_bytes()),
+        )?;
+        let maps = refs
+            .into_iter()
+            .map(|name| Ok((name.clone(), self.repo.notes_list(&name)?)))
+            .collect::<Result<_>>()?;
+        self.notes = Some(NotesDisplay {
+            maps,
+            objects: RefCell::new(ObjectReader::new(self.repo)?),
+        });
+        Ok(())
+    }
+}
+
+impl NotesDisplay<'_> {
+    fn write(&self, out: &mut impl Write, id: ObjectId, formatted: bool) -> Result<()> {
+        let mut first = true;
+        for (name, map) in &self.maps {
+            let Some(&blob) = map.get(&id) else { continue };
+            let note = self.objects.borrow_mut().by_id(blob)?;
+            if note.kind != ObjectKind::Blob {
+                return Err("note object is not a blob".into());
+            }
+            if !formatted {
+                out.write_all(&note.data)?;
+                continue;
+            }
+            if !first {
+                out.write_all(b"\n")?;
+            }
+            first = false;
+            if name == b"refs/notes/commits" {
+                out.write_all(b"Notes:\n")?;
+            } else {
+                out.write_all(b"Notes (")?;
+                out.write_all(name.strip_prefix(b"refs/notes/").unwrap_or(name))?;
+                out.write_all(b"):\n")?;
+            }
+            for line in note.data.split_inclusive(|&byte| byte == b'\n') {
+                out.write_all(b"    ")?;
+                out.write_all(line)?;
+                if !line.ends_with(b"\n") {
+                    out.write_all(b"\n")?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -228,6 +344,25 @@ pub(crate) fn history(
         }
         let mut message = Vec::new();
         metadata(&mut message, entry, format, verifier)?;
+        if let Some(notes) = &format.notes
+            && !matches!(format.layout, Layout::Template { .. })
+            && notes
+                .maps
+                .iter()
+                .any(|(_, notes)| notes.contains_key(&entry.id))
+        {
+            if !matches!(format.layout, Layout::Oneline) {
+                message.push(b'\n');
+            }
+            notes.write(&mut message, entry.id, true)?;
+            if matches!(format.layout, Layout::Oneline)
+                && entry.diff.patch.is_empty()
+                && entry.diff.stats.is_empty()
+                && entry.files.is_empty()
+            {
+                message.push(b'\n');
+            }
+        }
         let separated_template = matches!(
             format.layout,
             Layout::Template {
@@ -327,7 +462,7 @@ fn metadata(
             if matches!(other, Layout::Raw) {
                 out.write_all(split_message(&entry.data)?.0)?;
             } else {
-                let parents = if !entry.display_parents.is_empty() {
+                let parents = if entry.shallow || !entry.display_parents.is_empty() {
                     &entry.display_parents
                 } else {
                     &commit.parents
@@ -403,6 +538,12 @@ fn template(
         out.write_all(&text[..position])?;
         let token = &text[position + 1..];
         let length = match token {
+            [b'N', ..] if format.notes.is_some() => {
+                if let Some(notes) = &format.notes {
+                    notes.write(out, entry.id, false)?;
+                }
+                1
+            }
             [token @ (b'H' | b'h'), ..] => {
                 if automatic {
                     out.write_all(b"\x1b[33m")?;
@@ -425,6 +566,7 @@ fn template(
                 write!(out, "{}", format.short(commit.tree)?)?;
                 1
             }
+            [b'P' | b'p', ..] if entry.shallow => 1,
             [token @ (b'P' | b'p'), ..] => {
                 for (index, &parent) in commit.parents.iter().enumerate() {
                     if index > 0 {

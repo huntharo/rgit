@@ -572,6 +572,7 @@ pub(super) fn snapshot(
     let mut state = match snapshot.bytes() {
         Some(bytes) => repo.decode_index(bytes, snapshot.modified())?,
         None => IndexState {
+            fsmonitor: None,
             entries: Vec::new(),
             hash: repo.object_hash(),
             version: 2,

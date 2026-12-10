@@ -206,7 +206,8 @@ impl Repository {
             new = tree(right)?;
         } else {
             self.inspection_execution_policy()?;
-            index = entries(&self.read_index_anchored(&git)?);
+            let state = self.read_index_anchored(&git)?;
+            index = entries(&state);
             old = match source {
                 IndexToWorktree => index.clone(),
                 HeadToIndex if self.inner.format().reftable => self
@@ -230,6 +231,11 @@ impl Repository {
                 let mut worktree =
                     WorktreeRead::new(self, &anchor, &common, &index, std::iter::empty())?;
                 worktree.enable_diff_warnings();
+                worktree.set_monitor(crate::fsmonitor::refresh(
+                    self,
+                    &git,
+                    state.fsmonitor.as_ref(),
+                ));
                 let mut working = Vec::new();
                 let mut unstaged = Vec::new();
                 for entry in index.iter().filter(|entry| selected(&entry.path)) {
@@ -702,6 +708,7 @@ pub(crate) struct WorktreeRead<'a> {
     snapshot: MetadataSnapshot,
     conversion: crate::conversion::Config,
     warnings: Option<Vec<(Vec<u8>, &'static str)>>,
+    monitor: crate::fsmonitor::Dirty,
     pub(crate) ignorecase: bool,
     filemode: bool,
     symlinks: bool,
@@ -751,11 +758,16 @@ impl<'a> WorktreeRead<'a> {
             snapshot,
             conversion: crate::conversion::Config::read(&repo.inner)?,
             warnings: None,
+            monitor: crate::fsmonitor::Dirty::default(),
             ignorecase,
             filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
             symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
             sparse: repo.config_bool("core.sparseCheckout")? == Some(true),
         })
+    }
+
+    pub(crate) fn set_monitor(&mut self, dirty: crate::fsmonitor::Dirty) {
+        self.monitor = dirty;
     }
 
     fn enable_diff_warnings(&mut self) {
@@ -774,7 +786,9 @@ impl<'a> WorktreeRead<'a> {
         if entry.assume_unchanged || (entry.skip_worktree && !self.sparse) {
             return Ok(None);
         }
-        let version = self.version(entry)?;
+        let version = self
+            .version_with_stat(entry, self.monitor.contains(&entry.path))?
+            .map(|(version, _)| version);
         if entry.skip_worktree && version.is_none() {
             return Ok(None);
         }

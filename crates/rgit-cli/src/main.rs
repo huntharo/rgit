@@ -62,6 +62,8 @@ struct Cli {
     paginate: bool,
     #[arg(short = 'P', long, overrides_with = "paginate")]
     no_pager: bool,
+    #[arg(long, global = true)]
+    no_replace_objects: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -186,10 +188,7 @@ enum WorkflowCommand {
 #[command(defer = true)]
 enum TransportCommand {
     /// List references advertised by a repository.
-    LsRemote {
-        #[arg(default_value = "origin")]
-        remote: OsString,
-    },
+    LsRemote(Box<LsRemoteArgs>),
     /// Clone into a new directory.
     Clone(Box<CloneArgs>),
     /// Fetch branches and tags without updating the worktree.
@@ -363,7 +362,60 @@ struct RebaseArgs {
 }
 
 #[derive(Args)]
+struct LsRemoteArgs {
+    #[command(flatten)]
+    server: ServerOptions,
+    #[arg(default_value = "origin")]
+    remote: OsString,
+}
+
+#[derive(Args)]
+struct ServerOptions {
+    #[arg(short = 'o', long = "server-option")]
+    values: Vec<OsString>,
+}
+
+impl ServerOptions {
+    fn apply(&self, mut options: Options) -> Result<Options> {
+        options.server_options = self
+            .values
+            .iter()
+            .map(|value| os_bytes(value).map(|bytes| bytes.to_vec()))
+            .collect::<Result<_>>()?;
+        Ok(options)
+    }
+}
+
+#[derive(Args)]
+struct ShallowCutArgs {
+    #[arg(long)]
+    shallow_since: Option<String>,
+    #[arg(long)]
+    shallow_exclude: Vec<OsString>,
+}
+
+impl ShallowCutArgs {
+    fn since(&self) -> Result<Option<i64>> {
+        self.shallow_since
+            .as_deref()
+            .map(history_cli::history_date)
+            .transpose()
+    }
+
+    fn exclude(&self) -> Result<Vec<&[u8]>> {
+        self.shallow_exclude
+            .iter()
+            .map(|value| os_bytes(value).map(AsRef::as_ref))
+            .collect()
+    }
+}
+
+#[derive(Args)]
 struct CloneArgs {
+    #[command(flatten)]
+    server: ServerOptions,
+    #[command(flatten)]
+    cut: ShallowCutArgs,
     #[arg(long)]
     bare: bool,
     #[arg(short = 'n', long)]
@@ -386,12 +438,20 @@ struct CloneArgs {
 
 #[derive(Args)]
 struct FetchArgs {
+    #[command(flatten)]
+    server: ServerOptions,
+    #[command(flatten)]
+    cut: ShallowCutArgs,
     #[arg(long)]
     prune: bool,
     #[arg(long)]
     tags: bool,
     #[arg(long, conflicts_with = "unshallow")]
     depth: Option<NonZeroU32>,
+    #[arg(long)]
+    deepen: Option<NonZeroU32>,
+    #[arg(long)]
+    update_shallow: bool,
     #[arg(long)]
     unshallow: bool,
     #[arg(long)]
@@ -402,6 +462,8 @@ struct FetchArgs {
 
 #[derive(Args)]
 struct PushArgs {
+    #[arg(short = 'o', long = "push-option", visible_alias = "server-option")]
+    push_options: Vec<OsString>,
     #[arg(short = 'n', long)]
     no_verify: bool,
     #[arg(long)]
@@ -635,6 +697,9 @@ fn dispatch() -> Result<u8> {
         } else if cli.paginate {
             argv.push("--paginate".into());
         }
+        if cli.no_replace_objects {
+            argv.push("--no-replace-objects".into());
+        }
         for value in cli.config_overrides.drain(..) {
             argv.extend(["-c".into(), value]);
         }
@@ -683,6 +748,14 @@ fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
 }
 
 fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
+    if cli.no_replace_objects {
+        rgit_core::without_replace_objects(|| run_configured(cli, out, err))
+    } else {
+        run_configured(cli, out, err)
+    }
+}
+
+fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     // Canonicalize the explicit start directory, never process-global cwd.
     let directory = dunce::canonicalize(&cli.directory)?;
     let start = directory.clone();
@@ -716,7 +789,18 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
                     directory.clone(),
                     overrides.clone(),
                     external_git::FilterLauncher { overrides },
-                    || run_in_directory(cli, directory, out, err),
+                    || {
+                        if matches!(cli.command, Command::Status(_) | Command::Diff(_)) {
+                            rgit_core::fsmonitor::with_hook(
+                                directory.clone(),
+                                cli.config_overrides.clone(),
+                                external_git::FsmonitorHook,
+                                || run_in_directory(cli, directory, out, err),
+                            )
+                        } else {
+                            run_in_directory(cli, directory, out, err)
+                        }
+                    },
                 )
             } else {
                 run_in_directory(cli, directory, out, err)
@@ -798,7 +882,7 @@ fn run_in_directory(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = plumbing_cli::run(&cli.command, &directory, out)? {
+    if let Some(code) = plumbing_cli::run(&cli.command, &directory, &cli.config_overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -1845,7 +1929,8 @@ fn run_transport(
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
     let code = match command {
-        Command::Transport(TransportCommand::LsRemote { remote }) => {
+        Command::Transport(TransportCommand::LsRemote(args)) => {
+            let LsRemoteArgs { remote, server } = args.as_ref();
             let repo = match transport::TransportRepository::discover(dir) {
                 Ok(repo) => Some(repo),
                 Err(transport::Error::Store(error))
@@ -1858,7 +1943,7 @@ fn run_transport(
             let refs = transport::ls_remote(
                 repo.as_ref(),
                 os_bytes(remote)?,
-                &transport_options(dir, Some(overrides))?,
+                &server.apply(transport_options(dir, Some(overrides))?)?,
             )?;
             for reference in refs.refs {
                 if let Some(id) = reference.id {
@@ -1881,12 +1966,15 @@ fn run_transport(
                 bare,
                 no_checkout,
                 depth,
+                server,
+                cut,
                 single_branch,
                 branch,
                 filter,
                 bundle_uri,
                 ref_format,
             } = args.as_ref();
+            let exclude = cut.exclude()?;
             let raw = os_bytes(remote)?;
             let target = dir.join(match target {
                 Some(path) => path.clone(),
@@ -1899,6 +1987,10 @@ fn run_transport(
                     bare: *bare,
                     checkout: !*no_checkout,
                     depth: *depth,
+                    cut: transport::ShallowCut {
+                        since: cut.since()?,
+                        exclude: &exclude,
+                    },
                     single_branch: *single_branch,
                     filter: filter
                         .as_deref()
@@ -1913,7 +2005,7 @@ fn run_transport(
                         .transpose()?
                         .map(AsRef::as_ref),
                 },
-                &transport_options(dir, Some(overrides))?,
+                &server.apply(transport_options(dir, Some(overrides))?)?,
             )?;
             0
         }
@@ -1923,10 +2015,15 @@ fn run_transport(
                 prune,
                 tags,
                 depth,
+                server,
+                cut,
                 unshallow,
+                deepen,
+                update_shallow,
                 filter,
             } = args.as_ref();
             let repo = transport::TransportRepository::discover(dir)?;
+            let exclude = cut.exclude()?;
             let result = transport::fetch_with(
                 &repo,
                 os_bytes(remote)?,
@@ -1934,14 +2031,20 @@ fn run_transport(
                     prune: *prune,
                     tags: *tags,
                     depth: *depth,
+                    cut: transport::ShallowCut {
+                        since: cut.since()?,
+                        exclude: &exclude,
+                    },
                     unshallow: *unshallow,
+                    deepen: *deepen,
+                    update_shallow: *update_shallow,
                     filter: filter
                         .as_deref()
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
                 },
-                &transport_options(dir, Some(overrides))?,
+                &server.apply(transport_options(dir, Some(overrides))?)?,
             )?;
             print_fetch(out, result)?;
             0
@@ -2042,6 +2145,7 @@ fn run_transport(
                 no_verify,
                 force,
                 force_with_lease,
+                push_options,
                 delete,
                 tags,
             } = args.as_ref();
@@ -2083,6 +2187,10 @@ fn run_transport(
                 }
             }
             let mut options = transport_options(dir, Some(overrides))?;
+            options.server_options = push_options
+                .iter()
+                .map(|option| os_bytes(option).map(|bytes| bytes.to_vec()))
+                .collect::<Result<_>>()?;
             options.skip_pre_push = *no_verify;
             options.pre_push = (!*no_verify).then(|| {
                 Box::new(external_git::PrePush {
@@ -2363,6 +2471,15 @@ mod tests {
                     "--break-rewrites=30%/65%",
                 ],
                 &["rgit", "show", "--find-copies"],
+                &["rgit", "notes", "merge", "-s", "cat_sort_uniq", "review"],
+                &[
+                    "rgit",
+                    "--no-replace-objects",
+                    "replace",
+                    "--graft",
+                    "HEAD",
+                    "HEAD~",
+                ],
                 &["rgit", "merge", "first", "second"],
                 &["rgit", "--no-pager", "log", "--color=always"],
                 &["rgit", "rebase", "-i", "--autosquash", "base"],

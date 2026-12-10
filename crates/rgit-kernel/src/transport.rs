@@ -119,3 +119,26 @@ pub fn config_refusal(section: &[u8], name: &[u8], explicitly_disabled: bool) ->
         _ => None,
     }
 }
+
+/// Bytes permitted in protocol-v2 capability names.
+#[allow(
+    clippy::manual_range_contains,
+    reason = "Anneal uses scalar MIR comparisons"
+)]
+pub fn capability_key_byte(byte: u8) -> bool {
+    ((byte >= b'a') & (byte <= b'z'))
+        | ((byte >= b'A') & (byte <= b'Z'))
+        | ((byte >= b'0') & (byte <= b'9'))
+        | (byte == b'-')
+        | (byte == b'_')
+}
+
+/// Bytes permitted in a Git server or push option.
+pub fn server_option_byte(byte: u8) -> bool {
+    (byte != 0) & (byte != 10)
+}
+
+/// Bytes permitted in the revision argument of a deepen-not request.
+pub fn shallow_revision_byte(byte: u8) -> bool {
+    (byte > 32) & (byte != 127)
+}

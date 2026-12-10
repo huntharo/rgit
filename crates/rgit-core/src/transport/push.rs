@@ -86,6 +86,16 @@ pub fn push_with(
     push: PushOptions<'_>,
     options: &Options,
 ) -> Result<PushOutcome, Error> {
+    crate::without_replace_objects(|| push_raw(repo, remote, refspecs, push, options))
+}
+
+fn push_raw(
+    repo: &super::TransportRepository,
+    remote: Option<&[u8]>,
+    refspecs: &[PushRef<'_>],
+    push: PushOptions<'_>,
+    options: &Options,
+) -> Result<PushOutcome, Error> {
     let repo = &repo.0;
     let (branch, _) = repo.inner.head_reference()?;
     let short = branch
@@ -273,6 +283,13 @@ pub fn push_with(
         }),
         Peer::Local(destination, _) => {
             check_receiver(&destination)?;
+            if !options.server_options.is_empty()
+                && !destination
+                    .config_bool("receive.advertisePushOptions")?
+                    .unwrap_or(false)
+            {
+                return Err(Error::Protocol("remote does not support push options"));
+            }
             let announced = local::list(&destination, cancel)?;
             let remote = ReceiveAdvertisement {
                 hash: announced.object_format,
@@ -280,6 +297,8 @@ pub fn push_with(
                 hash_advertised: false,
                 delete_refs: true,
                 ofs_delta: true,
+                agent: false,
+                push_options: false,
             };
             let (updates, outcomes) = prepare(&remote)?;
             let pack = push_pack(repo, &updates, &boundaries, true, options)?;

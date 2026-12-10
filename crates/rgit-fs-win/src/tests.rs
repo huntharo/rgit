@@ -148,3 +148,55 @@ fn deleting_readonly_temporary_preserves_the_published_link() -> io::Result<()> 
     assert_eq!(std::fs::read(temp.path().join(published_name))?, b"object");
     Ok(())
 }
+
+#[test]
+fn monitor_pipe_exchanges_bytes_and_bounds_a_silent_peer() -> io::Result<()> {
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS,
+    };
+
+    let fixture = tempfile::tempdir()?;
+    let mut name = monitor_pipe_name(fixture.path())?;
+    name.push(0);
+    // SAFETY: name is NUL-terminated and the default security attributes
+    // apply to this fixture-owned local pipe.
+    let raw = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            0,
+            null(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful call transferred ownership of the pipe handle.
+    let mut server = unsafe { File::from_raw_handle(raw) };
+    let mut stream = MonitorPipe::open(fixture.path(), Duration::from_secs(1))?;
+    // SAFETY: server owns an open non-overlapped pipe and both ends are live.
+    if unsafe { ConnectNamedPipe(server.as_raw_handle(), null_mut()) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
+            return Err(error);
+        }
+    }
+    stream.write_all(b"000500000")?;
+    let mut request = [0; 9];
+    server.read_exact(&mut request)?;
+    assert_eq!(&request, b"000500000");
+    server.write_all(b"000ctoken\0/\x000000")?;
+    let mut reply = [0; 16];
+    stream.read_exact(&mut reply)?;
+    assert_eq!(&reply, b"000ctoken\0/\x000000");
+    stream.end = std::time::Instant::now() + Duration::from_millis(25);
+    assert_eq!(
+        stream.read(&mut [0]).err().map(|error| error.kind()),
+        Some(io::ErrorKind::TimedOut)
+    );
+    Ok(())
+}
