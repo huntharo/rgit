@@ -72,7 +72,12 @@ fn run_with_input(mut command: Command, input: &[u8]) -> Result<Output> {
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().ok_or("missing stdin")?;
-    stdin.write_all(input)?;
+    // A command that fails on an early request may exit before reading the
+    // rest of its input; its exit status and output are still compared.
+    match stdin.write_all(input) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        result => result?,
+    }
     drop(stdin);
     Ok(child.wait_with_output()?)
 }

@@ -97,14 +97,30 @@ pub struct RevList {
     reverse: bool,
     #[arg(long)]
     left_right: bool,
-    #[arg(long, conflicts_with = "right_only")]
-    left_only: bool,
-    #[arg(long)]
-    right_only: bool,
     #[arg(long, conflicts_with = "cherry_pick")]
     cherry_mark: bool,
     #[arg(long)]
     cherry_pick: bool,
+    #[arg(long)]
+    count: bool,
+    #[arg(long)]
+    objects: bool,
+    #[arg(long, conflicts_with = "no_use_bitmap_index")]
+    use_bitmap_index: bool,
+    #[arg(long)]
+    no_use_bitmap_index: bool,
+    revisions: Vec<OsString>,
+}
+
+// Separate flattened groups keep each generated clap builder frame small;
+// the parser stack tests run on 256 KiB threads.
+#[derive(Args)]
+#[group(skip)]
+pub struct RevListOrder {
+    #[arg(long, conflicts_with = "right_only")]
+    left_only: bool,
+    #[arg(long)]
+    right_only: bool,
     /// Same as --right-only --cherry-mark --no-merges.
     #[arg(long, conflicts_with_all = ["cherry_pick", "left_only"])]
     cherry: bool,
@@ -118,10 +134,11 @@ pub struct RevList {
     date_order: bool,
     #[arg(long, overrides_with_all = ["topo_order", "date_order"])]
     author_date_order: bool,
-    #[arg(long)]
-    count: bool,
-    #[arg(long)]
-    objects: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub struct RevListObjects {
     /// List objects and mark excluded parents of selected commits with `-`.
     #[arg(long)]
     objects_edge: bool,
@@ -134,11 +151,6 @@ pub struct RevList {
     /// What to do with absent objects: error, allow-any or print.
     #[arg(long, value_name = "ACTION")]
     missing: Option<String>,
-    #[arg(long, conflicts_with = "no_use_bitmap_index")]
-    use_bitmap_index: bool,
-    #[arg(long)]
-    no_use_bitmap_index: bool,
-    revisions: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -419,18 +431,19 @@ fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {
 pub(crate) fn rev_list(
     repo: &Repository,
     out: &mut impl Write,
-    args: &RevList,
+    args: &crate::history_cli::RevList,
     filters: Option<&FilterOptions>,
 ) -> Result<u8> {
     if args.revisions.is_empty() && !(args.all || args.branches || args.tags || args.remotes) {
         return Err("rev-list needs at least one revision or ref selector".into());
     }
-    let objects = args.objects || args.objects_edge;
-    let cherry_mark = args.cherry_mark || args.cherry;
+    let (order, walk) = (&args.order, &args.object_walk);
+    let objects = args.objects || walk.objects_edge;
+    let cherry_mark = args.cherry_mark || order.cherry;
     if args.count && (args.left_right || cherry_mark) && objects {
         return Err("marked counting and --objects cannot be used together".into());
     }
-    let filter = match args.filter.as_deref() {
+    let filter = match walk.filter.as_deref() {
         None => None,
         Some(spec) => {
             if !objects {
@@ -439,13 +452,13 @@ pub(crate) fn rev_list(
             Some(ObjectFilter::parse(spec).ok_or_else(|| format!("invalid filter-spec '{spec}'"))?)
         }
     };
-    let missing = match args.missing.as_deref() {
+    let missing = match walk.missing.as_deref() {
         None | Some("error") => MissingAction::Error,
         Some("allow-any") => MissingAction::AllowAny,
         Some("print") => MissingAction::Print,
         Some(other) => return Err(format!("invalid argument to --missing: '{other}'").into()),
     };
-    let human = match args.disk_usage.as_deref() {
+    let human = match walk.disk_usage.as_deref() {
         None | Some("") => false,
         Some("human") => true,
         Some(other) => {
@@ -462,7 +475,7 @@ pub(crate) fn rev_list(
         remotes: args.remotes,
         first_parent: args.first_parent,
         merges: args.merges,
-        no_merges: args.no_merges || args.cherry,
+        no_merges: args.no_merges || order.cherry,
         max_count: args.max_count,
         skip: args.skip,
         reverse: args.reverse,
@@ -474,27 +487,27 @@ pub(crate) fn rev_list(
         } else {
             PatchEquivalence::Ignore
         },
-        order: if args.topo_order {
+        order: if order.topo_order {
             Order::Topo
-        } else if args.date_order {
+        } else if order.date_order {
             Order::Date
-        } else if args.author_date_order {
+        } else if order.author_date_order {
             Order::AuthorDate
         } else {
             Order::Default
         },
-        left_only: args.left_only,
-        right_only: args.right_only || args.cherry,
-        ancestry_path: args.ancestry_path,
-        boundary: args.boundary,
-        objects_edge: args.objects_edge,
+        left_only: order.left_only,
+        right_only: order.right_only || order.cherry,
+        ancestry_path: order.ancestry_path,
+        boundary: order.boundary,
+        objects_edge: walk.objects_edge,
         filter,
         missing,
     };
     let revisions = operands(&args.revisions)?;
     let limits = GraphLimits::default();
     if args.count
-        && args.disk_usage.is_none()
+        && walk.disk_usage.is_none()
         && (objects || args.use_bitmap_index)
         && !args.no_use_bitmap_index
         && !args.left_right
@@ -509,7 +522,7 @@ pub(crate) fn rev_list(
     } else {
         repo.rev_list(&revisions, &options, limits)?
     };
-    if args.disk_usage.is_some() {
+    if walk.disk_usage.is_some() {
         let total = repo.disk_usage(
             result
                 .commits
