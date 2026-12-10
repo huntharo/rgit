@@ -27,6 +27,16 @@ pub struct StatusOptions {
     pub ignored: bool,
     pub branch: bool,
     pub rename_threshold: Option<u8>,
+    /// Override `submodule.<name>.ignore` and `diff.ignoreSubmodules`.
+    pub ignore_submodules: Option<crate::submodule::IgnoreSubmodules>,
+}
+
+/// Changes inside a checked-out submodule, as in porcelain v2 `S<c><m><u>`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SubmoduleFlags {
+    pub commit_changed: bool,
+    pub modified: bool,
+    pub untracked: bool,
 }
 
 #[derive(Debug)]
@@ -68,6 +78,8 @@ pub struct TrackedStatus {
     pub worktree_mode: u32,
     pub stages: Option<[StatusVersion; 3]>,
     pub rename: Option<Rename>,
+    /// Present when any side of the entry is a gitlink.
+    pub submodule: Option<SubmoduleFlags>,
 }
 
 impl Repository {
@@ -105,15 +117,24 @@ impl Repository {
     }
 
     pub fn status_report(&self, options: StatusOptions) -> Result<StatusReport, Error> {
+        self.status_report_at(options, 0)
+    }
+
+    pub(crate) fn status_report_at(
+        &self,
+        options: StatusOptions,
+        depth: usize,
+    ) -> Result<StatusReport, Error> {
+        use crate::submodule::{
+            GITLINK, IgnoreSubmodules,
+            worktree::{GitlinkObservation, GitlinkProbe},
+        };
         self.inspection_execution_policy()?;
         let wt = self.worktree_anchor()?;
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
         let state = self.read_index_anchored(&git)?;
         let entries = entries(&state);
-        if entries.iter().any(|entry| entry.mode == 0o160000) {
-            return Err(Error::UnsupportedCapability("submodule worktree status"));
-        }
         let (head_name, head_id) = self.inner.head_reference()?;
         let id = head_id.map(ObjectId::from);
         let head = id
@@ -126,8 +147,27 @@ impl Repository {
             .transpose()?;
         let old = stage_zero(&head);
         let index = stage_zero(&entries);
+        let mut probe = None;
+        let mut ignore_modes = BTreeMap::new();
+        for entry in head.iter().chain(&entries) {
+            if entry.mode == GITLINK && entry.stage == 0 && !ignore_modes.contains_key(&entry.path)
+            {
+                let probe = match &mut probe {
+                    Some(probe) => probe,
+                    None => probe.insert(GitlinkProbe::new(self, depth)?),
+                };
+                let mode = probe.ignore_for(
+                    &entry.path,
+                    options.ignore_submodules,
+                    IgnoreSubmodules::None,
+                )?;
+                ignore_modes.insert(entry.path.clone(), mode);
+            }
+        }
+        let hidden = |path: &[u8]| ignore_modes.get(path) == Some(&IgnoreSubmodules::All);
         let mut staged = staged_changes(&head, &entries)
             .into_iter()
+            .filter(|(path, _)| !hidden(path))
             .map(diff_entry)
             .collect::<Vec<_>>();
         let walk = walk_worktree(&wt)?;
@@ -149,6 +189,7 @@ impl Repository {
         let mut working_modes = BTreeMap::new();
         let mut added_versions = BTreeMap::new();
         let mut unstaged = Vec::new();
+        let mut submodules = BTreeMap::new();
         let absent = StatusVersion {
             mode: 0,
             id: ObjectId::null(self.object_hash()),
@@ -158,6 +199,38 @@ impl Repository {
                 let slots = conflicts.entry(entry.path.as_slice()).or_insert([None; 3]);
                 slots[(entry.stage - 1) as usize] = Some(entry);
                 continue;
+            }
+            if entry.mode == GITLINK && !entry.intent_to_add {
+                let ignore = ignore_modes.get(&entry.path).copied().unwrap_or_default();
+                if ignore == IgnoreSubmodules::All {
+                    continue;
+                }
+                let probe = match &mut probe {
+                    Some(probe) => probe,
+                    None => probe.insert(GitlinkProbe::new(self, depth)?),
+                };
+                match probe.observe(&entry.path, ignore)? {
+                    GitlinkObservation::Missing => {
+                        working_modes.insert(entry.path.as_slice(), 0);
+                        unstaged.push(diff_entry((entry.path.clone(), b'D')));
+                        continue;
+                    }
+                    GitlinkObservation::Unpopulated => continue,
+                    GitlinkObservation::Populated(state) => {
+                        let flags = SubmoduleFlags {
+                            commit_changed: state.head != entry.id,
+                            modified: state.modified,
+                            untracked: state.untracked,
+                        };
+                        if flags != SubmoduleFlags::default() {
+                            working_modes.insert(entry.path.as_slice(), GITLINK);
+                            submodules.insert(entry.path.as_slice(), flags);
+                            unstaged.push(diff_entry((entry.path.clone(), b'M')));
+                        }
+                        continue;
+                    }
+                    GitlinkObservation::Replaced => {}
+                }
             }
             if let Some((code, version)) = worktree.change(entry)? {
                 working_modes.insert(
@@ -240,6 +313,7 @@ impl Repository {
                         .get(path.as_slice())
                         .copied()
                         .unwrap_or(index_mode),
+                    submodule: None,
                     entry: StatusEntry {
                         path,
                         index: x,
@@ -280,8 +354,27 @@ impl Repository {
                     worktree_mode: mode,
                     stages: Some(stages.map(|entry| entry.map_or(absent, StatusVersion::from))),
                     rename: None,
+                    submodule: None,
                 },
             );
+        }
+        for row in tracked.values_mut() {
+            let gitlink = row.head.mode == GITLINK
+                || row.index.mode == GITLINK
+                || row.worktree_mode == GITLINK
+                || row
+                    .stages
+                    .iter()
+                    .flatten()
+                    .any(|stage| stage.mode == GITLINK);
+            if gitlink {
+                row.submodule = Some(
+                    submodules
+                        .get(row.entry.path.as_slice())
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            }
         }
         let (untracked, ignored) = untracked_paths(
             &entries,

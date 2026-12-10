@@ -1001,8 +1001,24 @@ impl<'a> History<'a> {
         let worktree = repo.work_dir().ok_or(Error::UnsupportedCapability(
             "integration requires a worktree",
         ))?;
-        let local =
-            LocalRepository::from_store(crate::store::Repository::discover_transport(worktree)?)?;
+        // A submodule Git directory names its worktree with core.worktree,
+        // which path discovery refuses. Reopen it from the roots it holds.
+        let store = match repo.inner.worktree_anchor() {
+            Some(wt)
+                if repo
+                    .inner
+                    .config()
+                    .get(b"core", None, b"worktree")
+                    .is_some() =>
+            {
+                crate::store::Repository::open_submodule(
+                    repo.inner.git_anchor().clone(),
+                    wt.clone(),
+                )?
+            }
+            _ => crate::store::Repository::discover_transport(worktree)?,
+        };
+        let local = LocalRepository::from_store(store)?;
         for (selected, held) in [
             (repo.git_dir_anchor()?, &local.git),
             (repo.common_anchor()?, &local.common),

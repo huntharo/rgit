@@ -57,7 +57,10 @@ mod sparse_checkout;
 mod stash;
 mod submodule;
 pub use sparse_checkout::{SparseAction, SparseOptions};
-pub use submodule::{SubmoduleAdd, SubmoduleUpdate};
+pub(crate) use submodule::checkout_clone as checkout_gitlink_clone;
+pub use submodule::{
+    PopulatedModule, SubmoduleAdd, SubmoduleRegistered, SubmoduleUpdate, SubmoduleUpdated,
+};
 mod switch;
 mod symbolic_ref;
 mod sys;

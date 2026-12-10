@@ -46,6 +46,10 @@ the evidence still needed.
   atomic file publication. Physical durability of third-party objects,
   partial reflog appends, and atomic identity enforcement by actual syscalls
   remain OS-boundary obligations.
+- **Submodule** models the protocol allow decision for a transport a
+  submodule operation starts, the gitlink changes status reports under each
+  ignore mode, and the refusal of command `update` strategies. URL parsing,
+  module repository I/O and the transport are covered by Rust oracles.
 - **Reftable** models prefix-coded key streams including restarts, sorted unique
   ref keys and compaction using newest-first stack order. It retains tombstones
   to preserve lookup when compacting part of a stack. Block framing, binary

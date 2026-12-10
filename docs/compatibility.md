@@ -49,7 +49,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
 | `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
-| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
+| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
 | `rgit repack [-a] [-d] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
@@ -328,8 +328,8 @@ multi-mapper interleavings. Content scanning
 costs more I/O than trusting the stat cache; no performance parity is claimed.
 
 Builtin text/EOL/ident conversions and clean filters participate in worktree
-comparisons. Custom attributes/excludes paths and submodule worktree status
-are refused. Status includes untracked directory collapsing,
+comparisons. Custom attributes/excludes paths are refused. Status inspects
+populated gitlinks: see [submodule inspection](#submodule-status-and-diff). Status includes untracked directory collapsing,
 intent-to-add, mode/type changes and all seven conflict stage combinations.
 Status detects renames by default and accepts `--no-renames`. Status pathspecs and long human output are outside this slice.
 
@@ -337,7 +337,8 @@ Diffs support text patches, binary change notices, modes and symlink targets.
 `diff --binary` emits reversible Git binary patches with literal hunks and full
 object IDs. Apply accepts Git literal and pack-delta hunks and verifies the
 full preimage and postimage IDs before worktree or index publication.
-Combined conflict patches and submodule content diffs remain unsupported. See
+Combined conflict patches remain unsupported. Gitlinks render as in
+[submodule inspection](#submodule-status-and-diff). See
 [revision diff and literal path filtering](#investigation-and-interchange-experimental). Name output can report conflicts
 as U; requesting an unsupported patch is an error before any stdout is written.
 `--no-ext-diff` and `--no-textconv` are accepted; drivers and textconv are never
@@ -1143,12 +1144,13 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
 | `check-attr [-a] [-z] [--stdin] [<attr>...] [--] <path>...` | Read anchored attributes with index fallback for missing files. Named attributes include unspecified values. |
-| `submodule status [--recursive]` | Report indexed gitlinks as uninitialized, clean, different or unmerged. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
-| `submodule init [--] [<path>...]` | Register indexed modules using their `.gitmodules` URL and active setting. Preserve existing repository-local values. |
+| `submodule [status] [--cached] [--recursive] [--] [<path>...]` | Report indexed gitlinks as uninitialized, clean, different or unmerged, with paths relative to the current directory. `--cached` reports and describes the recorded commit. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
+| `submodule init [--] [<path>...]` | Register indexed modules with `active=true` (unless a `submodule.active` pattern selects them), the resolved URL and a copied `update` strategy. Preserve existing repository-local values. |
 | `submodule sync [--recursive] [--] [<path>...]` | Refresh registered URLs and the corresponding absorbed repository's origin. |
-| `submodule add [-b <branch>] [--name <name>] [--force] <remote> [<path>]` | Install a module under `.git/modules/`, publish its checkout, and stage the gitlink and `.gitmodules` together in the index. |
-| `submodule update [--init] [--recursive] [--remote] [--force] [--] [<path>...]` | Materialize registered modules at the indexed commit or an advertised origin branch, with detached HEAD. |
+| `submodule add [-b <branch>] [--name <name>] [-f\|--force] [--depth <n>] <remote> [<path>]` | Install a module under `.git/modules/`, publish its checkout, and stage the gitlink and `.gitmodules` together in the index. |
+| `submodule update [--init] [--recursive] [--remote] [-f\|--force] [--checkout\|--merge\|--rebase] [--depth <n>] [--] [<path>...]` | Check out the recorded commit with a detached HEAD, or merge or rebase the module's current branch with it. Flags override `submodule.<name>.update`; `none` skips the module. A fresh clone is always checked out. |
 | `submodule deinit [-f\|--force] (--all \| <path>...)` | Clear selected checkouts and remove their local configuration while retaining absorbed repositories. Refuse dirty contents without force. |
+| `submodule [--quiet] foreach [--recursive] <command>` | Run an operator command in each active, populated module, depth first, through the audited CLI launcher. |
 | `sparse-checkout init\|set\|add\|list\|reapply\|disable\|check-rules` | Cone and non-cone rules, stdin for set and add, NUL-framed rule queries, SKIP_WORKTREE and optional cone-mode sparse directories. |
 
 The commands support SHA-1 and SHA-256. Queries understand files and reftable
@@ -1166,13 +1168,74 @@ Helper syntax, other URL schemes, unsafe path components and gitdir redirects
 outside the held roots fail closed. Inspection never contacts a submodule URL.
 
 Submodule writes accept literal paths and use the in-process transport policy
-for native local paths, local `file://`, Smart HTTP/HTTPS, and SSH. Module
+for native local paths, local `file://`, Smart HTTP/HTTPS, and SSH. A
+transport that a submodule operation starts follows Git's protocol allow
+policy for a request not made by the user: `GIT_ALLOW_PROTOCOL` is an exact
+list; otherwise the last `protocol.<scheme>.allow`, then `protocol.allow`,
+decides, and `user` denies. Unset, `file` (native paths and `file://`) is
+denied and the network schemes are allowed. Allow rules count only from
+system, global and `-c` configuration. As for other network overrides, a
+repository-local `protocol.*` setting refuses the transport, where C Git
+would honor it. Local submodule fixtures therefore need
+`-c protocol.file.allow=always` or the equivalent global setting, as with C Git. Module
 names and worktree paths are confined to anchored roots. URL resolution
 uses the superproject remote for dot-relative module URLs. New modules use
 the superproject's object and ref formats. Checkout uses the indexed Gitlink
 even when the remote's default branch has advanced. Submodule-specific
 writes require an absorbed module for an existing checkout, and refuse
 worktree-specific configuration. See [the write lifecycle](decisions/0003-local-write-lifecycle.md#submodule-writes).
+
+`.gitmodules` is read from the worktree, falling back to the index. The
+library can also read it from a revision. A symlinked or special
+`.gitmodules` entry is refused. Module names and paths must be valid
+repository paths with no `.`, `..` or `.git` aliases, no separator other than
+`/`, no control bytes and no component starting with `-`. A path cannot start
+with `.gitmodules`. URLs refuse a leading `-`, control bytes, helper syntax
+and SSH hosts spelled as options. Duplicate paths, unknown `update` or
+`ignore` values and `update=!<command>` are refused, including in repository
+configuration, where C Git would run the command. `--depth` is also honored
+for native local paths, where C Git ignores it with a warning. A shallow
+module clone follows only the selected branch. Merge and rebase strategies
+use the caller's identity and a `Merge commit '<id>'` message; C Git also
+prints its merge summary. `init` reports registrations on stderr and `update`
+reports `Submodule path '<path>': checked out|merged in|rebased into '<id>'`.
+`sync` and `deinit` print nothing.
+
+`foreach` runs a single argument with `/bin/sh -c` (`sh.exe` from `PATH` on
+Windows) and several arguments as a literal argument vector, in the module
+worktree. It exports `name`, `sm_path`, `displaypath`, `sha1` and `toplevel`,
+sets `GIT_DIR=.git`, removes the superproject's repository-location variables
+and prints `Entering '<displaypath>'` unless `--quiet` is given. A failing
+command stops the walk with exit status 128, as in C Git. rgit never selects
+C Git for the command, but an operator command may run any program.
+
+### Submodule status and diff
+
+Status and worktree diffs open each populated gitlink through the held roots
+and compare its HEAD with the recorded commit. Under the default ignore mode,
+tracked changes and untracked files inside the module are reported,
+including changes in nested modules. Short status shows ` M` for a moved
+commit, ` m` for modified content and ` ?` for untracked content only.
+Porcelain v1 shows ` M` and porcelain v2 reports `S<c><m><u>`. An
+unpopulated or uninitialized gitlink is unchanged, and a missing checkout
+directory is a deletion. `--ignore-submodules[=none|untracked|dirty|all]`
+overrides `submodule.<name>.ignore` from repository configuration, then
+`.gitmodules`, then `diff.ignoreSubmodules`. `all` also hides staged gitlink
+changes. As in C Git, diff ignores untracked module content unless `none` is
+selected.
+
+Patches show `Subproject commit <id>` lines, with `-dirty` for a modified
+checkout and no index line when the commit is unchanged. Statistics count
+only a commit change. Raw rows keep the recorded ID for a dirty checkout at
+the same commit. `--submodule=log` and `diff.submodule=log` print the module
+header, the `(new submodule)`, `(submodule deleted)`, `(rewind)` or
+`(commits not present)` markers, and first-parent subjects marked `<` and
+`>`. `--submodule=diff` prints the module's own patch with prefixed paths,
+including for added, removed and nested modules. A missing checkout uses the
+absorbed module under `modules/<name>`. Gitlinks never take part in rename
+detection. Checkout, switch, reset and merge in a superproject still refuse
+trees that add, remove or move gitlinks. `clone` and `submodule update`
+populate them.
 
 Sparse checkout enables `extensions.worktreeConfig` and writes its options
 to `config.worktree`. Migration refuses common `core.worktree` or
