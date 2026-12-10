@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub(crate) mod alternates;
 pub mod attributes;
 pub(crate) mod bitmap;
 pub mod config;

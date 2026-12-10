@@ -569,6 +569,7 @@ pub(super) struct ReceiveAdvertisement {
     pub(super) ofs_delta: bool,
     pub(super) agent: bool,
     pub(super) push_options: bool,
+    pub(super) atomic: bool,
 }
 
 pub(super) struct ReceiveUpdate {
@@ -605,6 +606,7 @@ fn receive_advertisement(
     let mut ofs_delta = false;
     let mut agent = false;
     let mut push_options = false;
+    let mut atomic = false;
     for cap in capabilities.split(|&byte| byte == b' ') {
         if let Some(value) = cap.strip_prefix(b"object-format=") {
             if hash_advertised {
@@ -618,6 +620,7 @@ fn receive_advertisement(
         ofs_delta |= cap == b"ofs-delta";
         agent |= cap.starts_with(b"agent=");
         push_options |= cap == b"push-options";
+        atomic |= cap == b"atomic";
     }
     if !report {
         return Err(Error::Protocol("receive-pack requires report-status"));
@@ -664,12 +667,14 @@ fn receive_advertisement(
         ofs_delta,
         agent,
         push_options,
+        atomic,
     })
 }
 
 pub(super) fn push<T>(
     connection: &mut Connection<'_>,
     boundaries: &Boundaries,
+    atomic: bool,
     prepare: impl FnOnce(&ReceiveAdvertisement) -> Result<(Vec<ReceiveUpdate>, Vec<u8>, T), Error>,
 ) -> Result<(Acknowledgments, T), Error> {
     let mut reader = Reader::new(connection.cancel());
@@ -680,7 +685,7 @@ pub(super) fn push<T>(
             let advertisement = receive_advertisement(&mut reader, &mut discovery, true)?;
             http_end(&mut discovery)?;
             let (updates, request, report, data) =
-                prepare_push(&advertisement, boundaries, options, prepare)?;
+                prepare_push(&advertisement, boundaries, options, atomic, prepare)?;
             if updates.is_empty() {
                 return Ok((report, data));
             }
@@ -692,7 +697,7 @@ pub(super) fn push<T>(
         Connection::Ssh(ssh) => ssh.session(Service::Receive, |stream| {
             let advertisement = receive_advertisement(&mut reader, stream, false)?;
             let (updates, request, report, data) =
-                prepare_push(&advertisement, boundaries, options, prepare)?;
+                prepare_push(&advertisement, boundaries, options, atomic, prepare)?;
             stream.write_all(&request)?;
             if updates.is_empty() {
                 return Ok((report, data));
@@ -715,10 +720,16 @@ fn prepare_push<T>(
     advertisement: &ReceiveAdvertisement,
     boundaries: &Boundaries,
     options: &[Vec<u8>],
+    atomic: bool,
     prepare: impl FnOnce(&ReceiveAdvertisement) -> Result<(Vec<ReceiveUpdate>, Vec<u8>, T), Error>,
 ) -> Result<PreparedPush<T>, Error> {
     if !options.is_empty() && !advertisement.push_options {
         return Err(Error::Protocol("remote does not support push options"));
+    }
+    if atomic && !advertisement.atomic {
+        return Err(Error::Protocol(
+            "the receiving end does not support --atomic push",
+        ));
     }
     let (updates, pack, data) = prepare(advertisement)?;
     let mut request = Vec::new();
@@ -740,6 +751,9 @@ fn prepare_push<T>(
             }
             if !options.is_empty() {
                 line.extend_from_slice(b" push-options");
+            }
+            if atomic {
+                line.extend_from_slice(b" atomic");
             }
             if advertisement.ofs_delta {
                 line.extend_from_slice(b" ofs-delta");

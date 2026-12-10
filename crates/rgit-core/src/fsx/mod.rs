@@ -54,6 +54,8 @@ pub(crate) enum Root {
     GitDir,
     CommonDir,
     ExplicitDiff,
+    /// A read-only object directory listed in `objects/info/alternates`.
+    Alternate,
 }
 
 /// Stable identity of a file: `(dev, ino)` on Unix, `(volume serial, file

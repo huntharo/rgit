@@ -387,8 +387,16 @@ pub(crate) fn check_object_store(common: &Anchor) -> Result<(), Error> {
     }
     match common.lstat(b"objects/info/alternates")? {
         None => Ok(()),
+        // Alternates are read-only object sources. Validate the whole
+        // reachable chain before the first write so a malformed or special
+        // nested file refuses the workflow instead of failing mid-way.
         Some(meta) if matches!(meta.kind, Kind::File { .. }) => {
-            Err(Error::UnsupportedCapability("object alternates"))
+            crate::store::alternates::load(&common.sub(b"objects")?)
+                .map(drop)
+                .map_err(|error| match error {
+                    crate::store::Error::Unsupported(_) => special(),
+                    error => error.into(),
+                })
         }
         Some(_) => Err(special()),
     }

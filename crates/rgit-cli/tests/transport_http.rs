@@ -1632,6 +1632,8 @@ fn bundle_uri_failpoint_child() -> Result {
             filter: None,
             bundle_uri: Some(&bundle),
             ref_format: rgit_core::write::RefFormat::Files,
+            references: &[],
+            dissociate: false,
         },
         &Options {
             https_roots: vec![TEST_CA.to_vec()],
@@ -1784,6 +1786,8 @@ fn filtered_bundle_seeding_keeps_omitted_objects_promised() -> Result {
         filter: None,
         bundle_uri: Some(&url),
         ref_format: rgit_core::write::RefFormat::Reftable,
+        references: &[],
+        dissociate: false,
     };
     let rejected = root.join("unfiltered");
     assert!(transport::clone_with(server.url.as_bytes(), &rejected, clone, &options()).is_err());
