@@ -159,11 +159,10 @@ impl IndexSnapshot {
         sparse: bool,
     ) -> Result<IndexState, Error> {
         for (section, key) in [
-            (b"core".as_slice(), b"splitindex".as_slice()),
-            (b"core", b"sparsecheckout"),
+            (b"core".as_slice(), b"sparsecheckout".as_slice()),
             (b"index", b"sparse"),
         ] {
-            if sparse && key != b"splitindex" {
+            if sparse {
                 continue;
             }
             for config in [Some(repo.store.config()), repo.store.worktree_config()]
@@ -171,14 +170,14 @@ impl IndexSnapshot {
                 .flatten()
             {
                 if config.boolean(section, key).map_err(boxed)? == Some(true) {
-                    return Err(Error::UnsupportedCapability("split or sparse index"));
+                    return Err(Error::UnsupportedCapability("sparse index"));
                 }
             }
         }
         let modified = self.modified;
         let hash = repo.hash();
         let mut index = match self.bytes() {
-            Some(bytes) => crate::inspection::decode_index(bytes, hash, modified)?,
+            Some(bytes) => crate::inspection::decode_index(bytes, hash, modified, Some(&repo.git))?,
             None => IndexState {
                 fsmonitor: None,
                 resolve_undo: Default::default(),

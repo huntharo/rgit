@@ -702,7 +702,14 @@ impl Repository {
             }),
         };
         let stage_index = if let Some((staged, worktree)) = staged.as_ref().zip(worktree.as_ref()) {
-            let bytes = super::index::encode_index(&staged.state)?;
+            let bytes = crate::index_ext::policy::finish_with(
+                &self.inner,
+                &anchors.git,
+                staged.snapshot.as_deref(),
+                super::index::encode_index(&staged.state)?,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
+            )?;
             self.install_commit_all_blobs(&anchors, worktree, staged)?;
             let mut index = super::LockFile::acquire_at(&anchors.git, b"index")?;
             if super::index::read_index_bytes(&anchors.git)?.map(|(data, _)| data)

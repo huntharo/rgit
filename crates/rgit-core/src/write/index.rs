@@ -388,7 +388,14 @@ impl Repository {
             match effect {
                 Effect::Preflight => {
                     if prepared.changed {
-                        contents = Some(encode_index(&prepared.state)?);
+                        contents = Some(crate::index_ext::policy::finish_with(
+                            &self.inner,
+                            anchors.git,
+                            prepared.snapshot.as_deref(),
+                            encode_index(&prepared.state)?,
+                            crate::SplitRequest::Config,
+                            crate::UntrackedRequest::Config,
+                        )?);
                     }
                 }
                 Effect::InstallObject(oid) => {
@@ -1828,7 +1835,7 @@ impl Repository {
         super::failpoint("inspect.before-index-read")?;
         match read_index_bytes(git)? {
             Some((bytes, modified)) => {
-                crate::inspection::decode_index(&bytes, self.object_hash(), modified)
+                crate::inspection::decode_index(&bytes, self.object_hash(), modified, Some(git))
             }
             None => self.decode_read_index(None),
         }

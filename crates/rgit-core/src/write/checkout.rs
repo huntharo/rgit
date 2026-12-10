@@ -290,7 +290,14 @@ impl LocalRepository {
         }));
         next.sort_unstable_by_key(|entry| entry.path);
         validate_names(self, next.iter().map(|entry| entry.path))?;
-        let bytes = encode_index(self.hash(), input.version, &next)?;
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.store,
+            &self.git,
+            snapshot.bytes(),
+            encode_index(self.hash(), input.version, &next)?,
+            crate::SplitRequest::Config,
+            crate::UntrackedRequest::Config,
+        )?;
         let db = self.store.object_database()?;
         let paths = updates.difference(&visibility.outside).cloned().collect();
         let mut checkout = Checkout::new(self, Some(wt), &source, &target, &paths, !force, &db)?;
@@ -676,11 +683,13 @@ impl LocalRepository {
             });
             validate_names(self, next.iter().map(|entry| entry.path))?;
             let records = input.resolve_undo.after_entries(&next);
-            Some(encode_index_with(
-                self.hash(),
-                input.version,
-                &next,
-                &records,
+            Some(crate::index_ext::policy::finish_with(
+                &self.store,
+                &self.git,
+                snapshot.bytes(),
+                encode_index_with(self.hash(), input.version, &next, &records)?,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
             )?)
         } else if recreated.values().any(|(_, restored)| *restored) {
             let mut next = input
@@ -709,11 +718,13 @@ impl LocalRepository {
                 (left.path, left.stage).cmp(&(right.path, right.stage))
             });
             let records = resolve_undo.after_entries(&next);
-            Some(encode_index_with(
-                self.hash(),
-                input.version,
-                &next,
-                &records,
+            Some(crate::index_ext::policy::finish_with(
+                &self.store,
+                &self.git,
+                snapshot.bytes(),
+                encode_index_with(self.hash(), input.version, &next, &records)?,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
             )?)
         } else {
             None
