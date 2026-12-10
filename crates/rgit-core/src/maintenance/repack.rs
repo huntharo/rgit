@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
 };
 
 use rgit_kernel::oid::Oid;
@@ -11,7 +11,7 @@ use crate::{
     inspection::store_corrupt,
     store::{
         bitmap, loose, midx,
-        odb::{PackInventory, ReadSession},
+        odb::{Object, ObjectDatabase, PackInventory, ReadSession},
         pack::{
             transfer::encode_index,
             write::{HEADER, PackWriter},
@@ -67,25 +67,34 @@ pub(super) struct PackStrategy<'a> {
     pub aggressive: bool,
     pub keep: Option<&'a [u8]>,
     pub retire_only: Option<&'a BTreeSet<Vec<u8>>>,
+    pub known_links: Option<&'a bitmap::ObjectLinks>,
 }
 
-pub(super) struct Inputs {
+pub(super) struct Inputs<'a> {
     pub(super) loose: BTreeMap<Oid, Meta>,
     pub(super) packed_ids: BTreeSet<Oid>,
     packs: PackInventory,
     pack_files: BTreeMap<Vec<u8>, Meta>,
     midx: Option<Vec<u8>>,
+    reader: ReadSession<&'a ObjectDatabase>,
 }
 
-impl Inputs {
-    pub(super) fn read(storage: &Storage<'_>) -> Result<Self, Error> {
-        let first = Self::inventory(storage)?;
+impl<'a> Inputs<'a> {
+    pub(super) fn read(storage: &'a Storage<'_>) -> Result<Self, Error> {
+        Self::read_visiting(storage, |_, _| {})
+    }
+
+    pub(super) fn read_visiting(
+        storage: &'a Storage<'_>,
+        mut visit: impl FnMut(Oid, &Object),
+    ) -> Result<Self, Error> {
+        let first = Self::inventory(storage, &mut visit)?;
         if first.validate_loose(storage)? {
             return Ok(first);
         }
         // A cooperating Git process can repack between the snapshot and the
         // first open of a loose file. Restart from the packs it published.
-        let latest = Self::inventory(storage)?;
+        let latest = Self::inventory(storage, &mut visit)?;
         if !latest.validate_loose(storage)?
             || first
                 .loose
@@ -107,8 +116,9 @@ impl Inputs {
         Ok(true)
     }
 
-    fn inventory(storage: &Storage<'_>) -> Result<Self, Error> {
-        let packs = ReadSession::new(&storage.db).pack_inventory(true)?;
+    fn inventory(storage: &'a Storage<'_>, visit: impl FnMut(Oid, &Object)) -> Result<Self, Error> {
+        let mut reader = ReadSession::new(&storage.db);
+        let packs = reader.pack_inventory_visiting(true, visit)?;
         let packed_ids = packs
             .values()
             .flat_map(|rows| rows.keys().copied())
@@ -146,11 +156,12 @@ impl Inputs {
             packs,
             pack_files,
             midx,
+            reader,
         })
     }
 
     pub(super) fn run(
-        self,
+        mut self,
         storage: &Storage<'_>,
         options: RepackOptions,
         selected: &BTreeSet<Oid>,
@@ -183,7 +194,22 @@ impl Inputs {
         }
         self.confirm_packs(&pack)?;
 
-        let staged = if selected.is_empty() {
+        let retained = if strategy.aggressive
+            || strategy.keep.is_some()
+            || selected.is_empty()
+            || !self.loose.is_empty()
+        {
+            None
+        } else {
+            self.packs.first_key_value().and_then(|(name, rows)| {
+                let (hash, _) = self.reader.verified_single_pack(name)?;
+                (rows.keys().eq(selected)
+                    && !self.pack_files.contains_key(&sibling(name, b".keep"))
+                    && !self.pack_files.contains_key(&sibling(name, b".mtimes")))
+                .then(|| (name.clone(), hash))
+            })
+        };
+        let staged = if selected.is_empty() || retained.is_some() {
             None
         } else {
             Some(StagedPack::encode(
@@ -191,13 +217,16 @@ impl Inputs {
                 &pack,
                 selected,
                 strategy.aggressive,
+                &mut self.reader,
             )?)
         };
         let mut final_packs = self.packs.clone();
         let mut retire = Vec::new();
+        let mut output = retained;
         if let Some(staged) = &staged {
+            let index_name = staged.idx_name();
             final_packs.insert(
-                staged.idx_name(),
+                index_name.clone(),
                 staged
                     .entries
                     .iter()
@@ -206,7 +235,7 @@ impl Inputs {
             );
             if options.all && options.delete {
                 for name in self.packs.keys() {
-                    if *name != staged.idx_name()
+                    if *name != index_name
                         && Some(name.as_slice()) != strategy.keep
                         && strategy.retire_only.is_none_or(|only| only.contains(name))
                         && !self.pack_files.contains_key(&sibling(name, b".keep"))
@@ -217,6 +246,7 @@ impl Inputs {
                     }
                 }
             }
+            output = Some((index_name, staged.hash));
         }
         if final_packs.len() > MAX_PACKS {
             return Err(crate::store::Error::Limit("pack count").into());
@@ -224,15 +254,22 @@ impl Inputs {
         let mut bitmap = None;
         let midx = if options.write_midx || self.midx.is_some() {
             let mut bytes = midx::encode(storage.hash, &final_packs)?;
-            if let Some(staged) = staged.as_ref().filter(|_| !roots.is_empty()) {
-                bytes = midx::encode_bitmapped(storage.hash, &final_packs, &staged.idx_name())?;
+            if let Some((name, _)) = output.as_ref().filter(|_| !roots.is_empty()) {
+                bytes = midx::encode_bitmapped(storage.hash, &final_packs, name)?;
                 let id = Oid::from_bytes(
                     storage.hash,
                     &bytes[bytes.len() - storage.hash.byte_len()..],
                 )?;
                 let midx = midx::Midx::parse(storage.hash, bytes.clone(), MAX_PACKS)?;
                 if let Some(layout) = midx.bitmap_layout(storage.hash, &pack, id)?
-                    && let Some(data) = bitmap::encode(&storage.db, id, &layout, &roots, true)?
+                    && let Some(data) = bitmap::encode(
+                        &storage.db,
+                        id,
+                        &layout,
+                        &roots,
+                        true,
+                        strategy.known_links,
+                    )?
                 {
                     let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
                     bitmap = Some((name.into_bytes(), data));
@@ -240,17 +277,21 @@ impl Inputs {
             }
             Some(bytes)
         } else {
-            if let Some(staged) = staged.as_ref().filter(|_| !roots.is_empty()) {
-                let layout = bitmap::Layout::pack(
-                    staged
-                        .entries
-                        .iter()
-                        .map(|(&id, &(offset, _))| (id, offset)),
-                );
-                if let Some(data) =
-                    bitmap::encode(&storage.db, staged.hash, &layout, &roots, false)?
-                {
-                    bitmap = Some((sibling(&staged.idx_name(), b".bitmap"), data));
+            if let Some((name, hash)) = output.as_ref().filter(|_| !roots.is_empty()) {
+                let pack_rows = final_packs
+                    .get(name)
+                    .ok_or_else(|| changed("output pack"))?;
+                let layout =
+                    bitmap::Layout::pack(pack_rows.iter().map(|(&id, &offset)| (id, offset)));
+                if let Some(data) = bitmap::encode(
+                    &storage.db,
+                    *hash,
+                    &layout,
+                    &roots,
+                    false,
+                    strategy.known_links,
+                )? {
+                    bitmap = Some((sibling(name, b".bitmap"), data));
                 }
             }
             None
@@ -272,6 +313,15 @@ impl Inputs {
         self.confirm_packs(&pack)?;
         if let Some(staged) = &staged {
             staged.publish()?;
+        } else if let Some((name, hash)) = &output {
+            let (_, index) = self
+                .reader
+                .verified_single_pack(name)
+                .ok_or_else(|| changed("retained pack index"))?;
+            if crate::store::read_optional(&pack, name, MAX_METADATA)?.as_deref() != Some(index) {
+                return Err(changed("retained pack index"));
+            }
+            verify_pack_checksum(&pack, &sibling(name, b".pack"), *hash)?;
         }
         if let Some((lock, old)) = bitmap_lock.take()
             && let Some((name, _)) = &bitmap
@@ -460,6 +510,7 @@ impl<'a> StagedPack<'a> {
         pack: &'a Anchor,
         selected: &BTreeSet<Oid>,
         aggressive: bool,
+        read: &mut ReadSession<&ObjectDatabase>,
     ) -> Result<Self, Error> {
         let name = format!(".rgit-pack-{}", unique_suffix()).into_bytes();
         let mut file = pack.create_new(&name, 0o600)?;
@@ -471,12 +522,18 @@ impl<'a> StagedPack<'a> {
         };
         file.write_all(HEADER)?;
         file.write_all(&(selected.len() as u32).to_be_bytes())?;
-        let mut writer = PackWriter::new(file, u64::MAX).with_aggressive_window(aggressive);
-        let mut read = ReadSession::new(&storage.db);
-        for &id in selected {
+        let mut writer =
+            PackWriter::new(BufWriter::new(file), u64::MAX).with_aggressive_window(aggressive);
+        let reused = if aggressive {
+            BTreeSet::new()
+        } else {
+            read.reuse_pack_records(selected, &mut writer)?
+        };
+        for &id in selected.difference(&reused) {
             writer.add(id, read.read(id)?)?;
         }
-        let (mut file, offset, entries) = writer.finish()?;
+        let (file, offset, entries) = writer.finish()?;
+        let mut file = file.into_inner().map_err(|error| error.into_error())?;
         let (reader, observed) = pack.open_read(&temp.name)?;
         if observed.id != id || observed.len != offset {
             return Err(changed("staged pack"));
@@ -513,13 +570,13 @@ impl<'a> StagedPack<'a> {
                     == Some(&self.index)
                 && matches!(old.kind, Kind::File { .. })
             {
-                self.verify_pack(&pack)
+                verify_pack_checksum(dir, &pack, self.hash)
             } else {
                 Err(changed("existing pack index"))
             };
         }
         if old_pack.is_some() {
-            self.verify_pack(&pack)?;
+            verify_pack_checksum(dir, &pack, self.hash)?;
         } else {
             let mut pack_lock = LockFile::acquire_at(dir, &pack)?;
             check_file(dir, &pack, None)?;
@@ -537,7 +594,7 @@ impl<'a> StagedPack<'a> {
             }
             pack_lock.commit()?;
         }
-        self.verify_pack(&pack)?;
+        verify_pack_checksum(dir, &pack, self.hash)?;
         #[cfg(unix)]
         dir.open_read(&pack)?.0.sync_all()?;
         dir.sync()?;
@@ -547,20 +604,20 @@ impl<'a> StagedPack<'a> {
         check_file(dir, &idx, None)?;
         index_lock.publish_synced()
     }
+}
 
-    fn verify_pack(&self, path: &[u8]) -> Result<(), Error> {
-        let (mut file, meta) = self.temp.dir.open_read(path)?;
-        let width = self.hash.kind().byte_len();
-        let end = meta
-            .len
-            .checked_sub(width as u64)
-            .ok_or_else(|| changed("pack length"))?;
-        let actual = loose::checksum(self.hash.kind(), (&mut file).take(end))?;
-        let mut trailer = [0; 32];
-        file.read_exact(&mut trailer[..width])?;
-        if actual != self.hash || &trailer[..width] != self.hash.as_bytes() {
-            return Err(crate::store::Error::Checksum("published pack").into());
-        }
-        Ok(())
+fn verify_pack_checksum(dir: &Anchor, path: &[u8], hash: Oid) -> Result<(), Error> {
+    let (mut file, meta) = dir.open_read(path)?;
+    let width = hash.kind().byte_len();
+    let end = meta
+        .len
+        .checked_sub(width as u64)
+        .ok_or_else(|| changed("pack length"))?;
+    let actual = loose::checksum(hash.kind(), (&mut file).take(end))?;
+    let mut trailer = [0; 32];
+    file.read_exact(&mut trailer[..width])?;
+    if actual != hash || &trailer[..width] != hash.as_bytes() {
+        return Err(crate::store::Error::Checksum("published pack").into());
     }
+    Ok(())
 }

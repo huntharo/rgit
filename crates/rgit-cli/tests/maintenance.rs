@@ -103,6 +103,51 @@ fn orphan(root: &Path, name: &str) -> Result<String> {
 }
 
 #[test]
+fn already_packed_deltas_are_reused_without_changing_the_pack() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let Some(temp) = fixture(hash, refs)? else {
+                continue;
+            };
+            let root = temp.path();
+            let base: String = (0..500).map(|line| format!("record {line:04}\n")).collect();
+            for revision in 0..12 {
+                fs::write(root.join("tracked"), format!("{base}revision {revision}\n"))?;
+                git(root, &["commit", "-qam", &format!("revision {revision}")])?;
+            }
+            git(
+                root,
+                &["-c", "repack.useDeltaBaseOffset=true", "repack", "-ad"],
+            )?;
+            let indexes = paths(root, "idx")?;
+            let [index] = indexes.as_slice() else {
+                return Err("expected one indexed pack".into());
+            };
+            let records = text(git(
+                root,
+                &["verify-pack", "-v", index.to_str().ok_or("index path")?],
+            )?)?;
+            assert!(
+                records
+                    .lines()
+                    .any(|line| line.split_whitespace().count() == 7)
+            );
+            let before = fs::read(index.with_extension("pack"))?;
+            let index_bytes = fs::read(index)?;
+            let objects = ids(root)?;
+            ok(root, &["repack", "-ad"])?;
+            assert_eq!(paths(root, "idx")?, indexes);
+            assert_eq!(fs::read(index)?, index_bytes);
+            assert_eq!(fs::read(index.with_extension("pack"))?, before);
+            assert_eq!(ids(root)?, objects);
+            pack_oracle(root)?;
+            ok(root, &["fsck", "--full"])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn maintenance_round_trips_both_hashes_and_ref_backends() -> Result {
     for hash in ["sha1", "sha256"] {
         for refs in ["files", "reftable"] {

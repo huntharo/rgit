@@ -1,5 +1,9 @@
 //! Bounded object reads and tag/commit peeling.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs::File,
+    sync::Arc,
+};
 
 use crate::fsx::{Anchor, Kind};
 
@@ -7,7 +11,7 @@ use super::{
     Error, HashKind, ObjectKind, Oid, Repository, loose,
     midx::{Midx, valid_idx},
     oid_from_hex,
-    pack::{self, Entry, Index, Pack},
+    pack::{self, CompressedRecord, Entry, Index, Pack},
     read_optional,
 };
 
@@ -20,7 +24,7 @@ const PACK_CATALOG_RELOADS: usize = 2;
 const DELTA_LIMIT: usize = 512;
 const PEEL_LIMIT: usize = 64;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Object {
     pub kind: ObjectKind,
     pub data: Vec<u8>,
@@ -89,6 +93,55 @@ impl ObjectDatabase {
         let mut session = ReadSession::new(self);
         session.peel(oid, None)
     }
+
+    /// A physical pack with no loose object overlay or MIDX-only entries.
+    /// The caller must verify the copied pack against the returned index.
+    pub(crate) fn single_pack(&self, max_bytes: u64) -> Result<Option<(File, Vec<u8>)>, Error> {
+        let Some(catalog) = Catalog::open(&self.objects, self.kind)? else {
+            return Ok(None);
+        };
+        let [slot] = catalog.slots.as_slice() else {
+            return Ok(None);
+        };
+        if catalog.midx.is_some() || !slot.has_index {
+            return Ok(None);
+        }
+        for (name, kind) in self.objects.read_dir(b"")? {
+            if name.len() == 2
+                && name.iter().all(u8::is_ascii_hexdigit)
+                && (kind != Kind::Dir || !self.objects.read_dir(&name)?.is_empty())
+            {
+                return Ok(None);
+            }
+        }
+        let name = pack_name(&slot.idx_name)?;
+        let stem = &name[..name.len() - b".pack".len()];
+        if catalog
+            .pack_dir
+            .lstat(&[stem, b".promisor"].concat())?
+            .is_some()
+            || catalog
+                .pack_dir
+                .lstat(&[stem, b".mtimes"].concat())?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let (file, meta) = match catalog.pack_dir.open_read(&name) {
+            Ok(opened) => opened,
+            Err(crate::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if meta.len > max_bytes {
+            return Ok(None);
+        }
+        Ok(
+            read_optional(&catalog.pack_dir, &slot.idx_name, PACK_INDEX_LIMIT)?
+                .map(|index| (file, index)),
+        )
+    }
 }
 
 fn loose_path(oid: Oid) -> Result<Vec<u8>, Error> {
@@ -105,6 +158,62 @@ pub(crate) struct LoosePrefixes {
 pub(crate) struct ReadSession<D> {
     db: D,
     catalog: Option<Option<Catalog>>,
+}
+
+#[derive(Clone)]
+struct Resolved {
+    object: Arc<Object>,
+    depth: usize,
+    delta_bytes: usize,
+}
+
+impl From<Object> for Resolved {
+    fn from(object: Object) -> Self {
+        Self {
+            object: Arc::new(object),
+            depth: 0,
+            delta_bytes: 0,
+        }
+    }
+}
+
+/// Decoded, verified bases from this catalog only. Both limits matter for
+/// repositories containing many tiny objects or a few large ones.
+#[derive(Default)]
+struct ResolvedBases {
+    entries: BTreeMap<(usize, u64), Resolved>,
+    fifo: VecDeque<(usize, u64)>,
+    bytes: usize,
+    needed: Option<BTreeSet<(usize, u64)>>,
+}
+
+impl ResolvedBases {
+    fn insert(&mut self, key: (usize, u64), value: &Resolved) {
+        const LIMIT: usize = 1024 * 1024;
+        let len = value.object.data.len();
+        if len > LIMIT
+            || self.entries.contains_key(&key)
+            || self
+                .needed
+                .as_ref()
+                .is_some_and(|needed| !needed.contains(&key))
+        {
+            return;
+        }
+        while self.bytes + len > LIMIT || self.entries.len() >= 1024 {
+            let Some(old) = self
+                .fifo
+                .pop_front()
+                .and_then(|key| self.entries.remove(&key))
+            else {
+                return;
+            };
+            self.bytes -= old.object.data.len();
+        }
+        self.fifo.push_back(key);
+        self.entries.insert(key, value.clone());
+        self.bytes += len;
+    }
 }
 
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
@@ -182,7 +291,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         self.with_catalog(|db, catalog| {
             let catalog = catalog.ok_or(Error::MissingObject(oid))?;
             let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
-            Self::resolve_entry(db, catalog, slot, entry)
+            let object = Self::resolve_entry(Some(db), catalog, slot, entry, None, None)?.object;
+            Ok(Arc::unwrap_or_clone(object))
         })
     }
 
@@ -212,25 +322,47 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     }
 
     fn resolve_entry(
-        db: &ObjectDatabase,
+        db: Option<&ObjectDatabase>,
         catalog: &mut Catalog,
         mut slot: usize,
         mut entry: Entry,
-    ) -> Result<Object, CatalogError> {
+        mut cache: Option<&mut ResolvedBases>,
+        mut first_record: Option<&CompressedRecord>,
+    ) -> Result<Resolved, CatalogError> {
         let mut visited = BTreeSet::new();
         let mut deltas = Vec::new();
         let mut bytes = 0;
-        let mut object = loop {
-            if !visited.insert((slot, entry.offset)) {
+        let mut resolved: Resolved = loop {
+            let key = (slot, entry.offset);
+            let record = first_record.take();
+            if record.is_none()
+                && let Some(cached) = cache.as_ref().and_then(|cache| cache.entries.get(&key))
+            {
+                if cached.depth + deltas.len() > DELTA_LIMIT {
+                    return Err(Error::Limit("delta depth").into());
+                }
+                if cached.delta_bytes + bytes > DELTA_BUDGET {
+                    return Err(Error::Limit("delta chain instructions").into());
+                }
+                break cached.clone();
+            }
+            if !visited.insert(key) {
                 return Err(Error::DeltaCycle.into());
             }
-            let (kind, data) = catalog.read(slot, entry)?;
+            let (kind, data) = match record {
+                Some(record) => record.inflate()?,
+                None => catalog.read(slot, entry)?,
+            };
             if let pack::Kind::Object(kind) = kind {
                 let object = Object { kind, data };
                 if let Some(oid) = entry.oid {
                     loose::verify(oid, &object)?;
                 }
-                break object;
+                let resolved = Resolved::from(object);
+                if let Some(cache) = &mut cache {
+                    cache.insert(key, &resolved);
+                }
+                break resolved;
             }
             if deltas.len() == DELTA_LIMIT {
                 return Err(Error::Limit("delta depth").into());
@@ -239,7 +371,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if bytes > DELTA_BUDGET {
                 return Err(Error::Limit("delta chain instructions").into());
             }
-            deltas.push((entry.oid, data));
+            deltas.push((key, entry.oid, data));
             match kind {
                 pack::Kind::Object(_) => return Err(Error::Malformed("delta kind").into()),
                 pack::Kind::Offset(offset) => entry = catalog.at(slot, offset, None)?,
@@ -253,33 +385,56 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         .flatten()
                     {
                         entry = base_entry;
-                    } else if let Some(object) = loose::read(&db.objects, base)? {
-                        break object;
-                    } else {
+                    } else if let Some(db) = db
+                        && let Some(object) = loose::read(&db.objects, base)?
+                    {
+                        break object.into();
+                    } else if db.is_some() {
                         (slot, entry) = catalog.lookup(base)?.ok_or(Error::MissingObject(base))?;
+                    } else {
+                        return Err(Error::MissingObject(base).into());
                     }
                 }
             }
         };
-        for (id, delta) in deltas.into_iter().rev() {
-            object.data = pack::apply_delta(&object.data, &delta)?;
+        for (key, id, delta) in deltas.into_iter().rev() {
+            let object = Object {
+                kind: resolved.object.kind,
+                data: pack::apply_delta(&resolved.object.data, &delta)?,
+            };
             if let Some(id) = id {
                 loose::verify(id, &object)?;
             }
+            resolved = Resolved {
+                object: Arc::new(object),
+                depth: resolved.depth + 1,
+                delta_bytes: resolved.delta_bytes + delta.len(),
+            };
+            if let Some(cache) = &mut cache {
+                cache.insert(key, &resolved);
+            }
         }
-        Ok(object)
+        Ok(resolved)
     }
 
     /// Inventory every on-disk pack index, including duplicate copies the
     /// MIDX would hide. Full verification decodes each physical record.
     pub(crate) fn pack_inventory(&mut self, verify: bool) -> Result<PackInventory, Error> {
-        self.with_catalog(|db, catalog| Self::inventory(db, catalog, verify))
+        self.pack_inventory_visiting(verify, |_, _| {})
+    }
+
+    pub(crate) fn pack_inventory_visiting(
+        &mut self,
+        verify: bool,
+        mut visit: impl FnMut(Oid, &Object),
+    ) -> Result<PackInventory, Error> {
+        self.with_catalog(|db, catalog| Self::inventory(db, catalog, verify, &mut visit))
     }
 
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
         let db = self.db.borrow();
         let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false)?;
-        Ok(Self::inventory(db, catalog.as_mut(), verify)?)
+        Ok(Self::inventory(db, catalog.as_mut(), verify, |_, _| {})?)
     }
 
     pub(crate) fn packed_ids(&mut self) -> Result<Vec<Oid>, Error> {
@@ -307,10 +462,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         db: &ObjectDatabase,
         catalog: Option<&mut Catalog>,
         verify: bool,
+        mut visit: impl FnMut(Oid, &Object),
     ) -> Result<PackInventory, CatalogError> {
         let Some(catalog) = catalog else {
             return Ok(BTreeMap::new());
         };
+        catalog.verified = false;
         let mut result = BTreeMap::new();
         for slot in 0..catalog.slots.len() {
             let name = catalog.slots[slot].idx_name.clone();
@@ -328,10 +485,19 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 .ok_or(Error::Malformed("MIDX pack has no index"))?;
             let rows = index.rows().collect::<Result<BTreeMap<_, _>, _>>()?;
             if verify {
-                catalog.open_pack(slot)?;
-                for &offset in rows.values() {
-                    let entry = catalog.at(slot, offset, None)?;
-                    Self::resolve_entry(db, catalog, slot, entry)?;
+                let entries = catalog.pack_order(slot)?;
+                let mut cache = catalog.delta_cache(slot, &entries)?;
+                for entry in entries {
+                    let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                    let verified = Self::resolve_entry(
+                        Some(db),
+                        catalog,
+                        slot,
+                        entry,
+                        Some(&mut cache),
+                        None,
+                    )?;
+                    visit(id, &verified.object);
                 }
             }
             result.insert(name, rows);
@@ -352,7 +518,129 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
             }
         }
+        catalog.verified = verify;
         Ok(result)
+    }
+
+    /// Reuse records from the same opened catalog whose physical entries
+    /// were verified by pack_inventory. A base must already be in the output
+    /// so a record can never introduce an external or forward dependency.
+    pub(crate) fn reuse_pack_records<W: std::io::Write>(
+        &mut self,
+        selected: &BTreeSet<Oid>,
+        writer: &mut pack::write::PackWriter<W>,
+    ) -> Result<BTreeSet<Oid>, crate::Error> {
+        let mut reused = BTreeMap::new();
+        let Some(Some(catalog)) = self.catalog.as_mut() else {
+            return Ok(BTreeSet::new());
+        };
+        if !catalog.verified {
+            return Err(Error::Malformed("pack catalog was not verified").into());
+        }
+        let mut cache = ResolvedBases::default();
+        for slot in 0..catalog.slots.len() {
+            for entry in catalog.pack_order(slot).map_err(Error::from)? {
+                let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+                if !selected.contains(&id) || reused.contains_key(&id) {
+                    continue;
+                }
+                let record = catalog
+                    .open_pack(slot)
+                    .map_err(Error::from)?
+                    .read_compressed(entry)?;
+                let base = match record.kind {
+                    pack::Kind::Object(_) => None,
+                    pack::Kind::Offset(offset) => {
+                        catalog.at(slot, offset, None).map_err(Error::from)?.oid
+                    }
+                    pack::Kind::Reference(base) => Some(base),
+                };
+                let base = base.and_then(|id| reused.get(&id).map(|&depth| (id, depth)));
+                if base.is_some() || matches!(record.kind, pack::Kind::Object(_)) {
+                    Self::resolve_entry(
+                        Some(self.db.borrow()),
+                        catalog,
+                        slot,
+                        entry,
+                        Some(&mut cache),
+                        Some(&record),
+                    )
+                    .map_err(Error::from)?;
+                }
+                if let Some(depth) = writer.reuse_record(id, &record, base)? {
+                    reused.insert(id, depth);
+                }
+            }
+        }
+        Ok(reused.into_keys().collect())
+    }
+
+    /// A pack and its index can retain their names when the verified pack
+    /// already contains exactly the requested objects.
+    pub(crate) fn verified_single_pack(&self, name: &[u8]) -> Option<(Oid, &[u8])> {
+        let catalog = self.catalog.as_ref()?.as_ref()?;
+        if !catalog.verified {
+            return None;
+        }
+        let [slot] = catalog.slots.as_slice() else {
+            return None;
+        };
+        let index = slot.index.as_ref()?;
+        let hash = index.pack_hash();
+        let canonical = format!("pack-{}.idx", crate::ObjectId::from(hash));
+        (slot.idx_name == name && canonical.as_bytes() == name).then_some((hash, index.as_bytes()))
+    }
+
+    /// Verify a private pack against its index, keeping only bounded
+    /// delta bases in memory. An index never grants trust in an object's ID.
+    pub(crate) fn inspect_indexed_pack<E: From<Error>>(
+        anchor: &Anchor,
+        hash: HashKind,
+        index: Vec<u8>,
+        mut visit: impl FnMut(Oid, &Object) -> Result<(), E>,
+    ) -> Result<(Oid, Vec<u8>), E> {
+        let index = Index::parse(hash, index)?;
+        let pack_hash = index.pack_hash();
+        let pack = Pack::open(anchor, b"pack", hash, Some(&index))?;
+        let mut catalog = Catalog {
+            pack_dir: anchor.clone(),
+            hash,
+            midx: None,
+            slots: vec![Slot {
+                idx_name: Vec::new(),
+                has_index: true,
+                index: Some(index),
+                pack: Some(pack),
+            }],
+            index_budget: 0,
+            verified: false,
+        };
+        let entries = catalog.pack_order(0).map_err(Error::from)?;
+        if entries.len() > pack::transfer::MAX_OBJECTS {
+            return Err(Error::Limit("indexed transfer pack object count").into());
+        }
+        let mut inflated = 0usize;
+        let mut bases = catalog.delta_cache(0, &entries).map_err(Error::from)?;
+        for entry in entries {
+            let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+            let verified =
+                Self::resolve_entry(None, &mut catalog, 0, entry, Some(&mut bases), None)
+                    .map_err(Error::from)?;
+            inflated = inflated.saturating_add(verified.object.data.len());
+            if verified.depth > usize::from(pack::transfer::MAX_DEPTH)
+                || inflated > pack::transfer::MAX_INFLATED
+            {
+                return Err(
+                    Error::Limit("indexed transfer pack delta depth or inflated size").into(),
+                );
+            }
+            visit(id, &verified.object)?;
+        }
+        let index = catalog.slots[0]
+            .index
+            .take()
+            .ok_or(Error::Malformed("missing local pack index"))?;
+        Ok((pack_hash, index.into_bytes()))
     }
 
     pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
@@ -545,6 +833,7 @@ struct Catalog {
     midx: Option<Midx>,
     slots: Vec<Slot>,
     index_budget: usize,
+    verified: bool,
 }
 
 impl Catalog {
@@ -617,6 +906,7 @@ impl Catalog {
             midx,
             slots,
             index_budget: INDEX_BUDGET,
+            verified: false,
         }))
     }
 
@@ -648,6 +938,42 @@ impl Catalog {
         } else {
             Ok(Entry::from_offset(offset, oid))
         }
+    }
+
+    fn pack_order(&mut self, slot: usize) -> Result<Vec<Entry>, CatalogError> {
+        self.index(slot)?
+            .ok_or(Error::Malformed("MIDX pack has no index"))?
+            .entries_in_pack_order()
+            .collect::<Result<_, _>>()
+            .map_err(CatalogError::from)
+    }
+
+    fn delta_cache(
+        &mut self,
+        slot: usize,
+        entries: &[Entry],
+    ) -> Result<ResolvedBases, CatalogError> {
+        self.open_pack(slot)?;
+        let mut needed = BTreeSet::new();
+        for &entry in entries {
+            let base = match self.open_pack(slot)?.record_kind(entry)? {
+                pack::Kind::Object(_) => None,
+                pack::Kind::Offset(offset) => Some(offset),
+                pack::Kind::Reference(id) => self
+                    .index(slot)?
+                    .map(|index| index.find(id))
+                    .transpose()?
+                    .flatten()
+                    .map(|base| base.offset),
+            };
+            if let Some(offset) = base {
+                needed.insert((slot, offset));
+            }
+        }
+        Ok(ResolvedBases {
+            needed: Some(needed),
+            ..ResolvedBases::default()
+        })
     }
 
     fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {

@@ -49,7 +49,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files-backend stash entries. |
 | `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
-| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
+| `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. |
 | `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
 | `rgit repack [-a] [-d] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
@@ -721,8 +721,17 @@ remain at each interrupted phase under decision 0003.
 | Smart HTTP | Git v2 `ls-refs` | Git v2 `fetch` | Smart receive-pack with per-ref acknowledgment |
 | Smart HTTPS | Same v2 protocol with server certificate verification | Same fetch protocol | Same receive-pack protocol, with optional explicit credentials |
 | SSH URL or SCP-style SSH | Git v2 via `git-upload-pack` on the authenticated server | Git v2 `fetch` | `git-receive-pack` on the authenticated server |
-| Local paths and `file://` | Read anchored refs | Pack and validate the selected closure in process | Validate a native pack and update the target using anchored locks |
+| Local paths and `file://` | Read anchored refs | Copy an eligible pack or generate and validate the selected closure in process | Validate a native pack and update the target using anchored locks |
 | `git://`, remote helpers and dumb HTTP | Refused | Refused | Refused |
+
+Complete local clones can stream a single indexed pack into the private
+destination and verify its checksum, record CRCs, object identities and
+connectivity using a bounded delta-base cache. A `file://` clone uses the
+copy only when every packed object belongs to the selected history. Clones
+with additional packs, loose objects, shallow cuts or filters generate a pack
+for the selected objects and verify it from its index with the same bounded
+delta-base cache. Local copies have independent inodes, including when
+`--no-hardlinks` is given. [Git clone options](https://git-scm.com/docs/git-clone)
 
 ### Serving Git streams and credentials
 
@@ -950,10 +959,14 @@ the supported repository shapes.
 - Native maintenance supports SHA-1 and SHA-256 with files or reftable refs.
   Repack writes pack v2, index v2 with 64-bit offsets where required, and
   optional v1 multi-pack indexes. Repack, GC, bundle and transport share a
-  deterministic OFS_DELTA encoder. It sorts bounded batches by type,
+  deterministic OFS_DELTA encoder for newly encoded objects. It sorts bounded batches by type,
   available tree names, and size. It tries up to four earlier bases of the
   same type and caps depth at 50.
-  Entries use a delta when it saves at least 12 bytes in the encoded pack. `-a -d` preserves packs marked `.keep` and
+  Entries use a delta when it saves at least 12 bytes in the encoded pack.
+  Non-aggressive repack can retain a verified pack that already covers the
+  selection. When combining packs, it can reuse verified compressed records
+  with full contents or a previously emitted delta base. [Git pack format](https://git-scm.com/docs/gitformat-pack)
+  `-a -d` preserves packs marked `.keep` and
   existing cruft packs. If an index already exists at `multi-pack-index`,
   repack refreshes it. The object database's existing object, pack-count and
   metadata read limits apply.

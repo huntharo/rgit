@@ -6,7 +6,7 @@ mod support;
 
 use std::{
     fs,
-    io::Write,
+    io::{self, Read, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -278,6 +278,245 @@ fn receive_hooks_and_atomic_policy_preserve_refs() -> Result {
 }
 
 #[test]
+fn empty_service_and_receive_policy_match_c_git() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for backend in ["files", "reftable"] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            if !init(root, hash, backend, "source", false)? {
+                continue;
+            }
+            let source = root.join("source");
+            for (server, target) in [(false, "git-target"), (true, "rgit-target")] {
+                init(root, hash, backend, target, false)?;
+                let destination = root.join(target);
+                let empty = format!("{target}-empty");
+                let mut clone = git_command(root);
+                clone.args(["clone", "--no-local", "--no-checkout"]);
+                if server {
+                    clone.arg(format!("--upload-pack={RGIT} upload-pack"));
+                }
+                ok(clone.args([target, &empty]))?;
+                let empty = root.join(empty);
+                assert_eq!(
+                    git(&empty, &["symbolic-ref", "HEAD"])?.stdout,
+                    b"refs/heads/main\n"
+                );
+                assert!(
+                    git_command(&empty)
+                        .arg("show-ref")
+                        .output()?
+                        .stdout
+                        .is_empty()
+                );
+                let mut fetch = git_command(&empty);
+                fetch.arg("fetch");
+                if server {
+                    fetch.arg(format!("--upload-pack={RGIT} upload-pack"));
+                }
+                ok(fetch.arg("origin"))?;
+                let push = |args: &[&str]| {
+                    let mut cmd = git_command(&source);
+                    cmd.args(["push", "--atomic", "--porcelain"]);
+                    if server {
+                        cmd.arg(format!("--receive-pack={RGIT} receive-pack"));
+                    }
+                    cmd.arg(&destination).args(args);
+                    cmd
+                };
+                if !server {
+                    commit(&source, b"first", "first")?;
+                    git(&source, &["branch", "old"])?;
+                    commit(&source, b"second", "second")?;
+                }
+                ok(&mut push(&["HEAD:topic"]))?;
+                git(
+                    &destination,
+                    &["config", "receive.denyCurrentBranch", "refuse"],
+                )?;
+                git(
+                    &destination,
+                    &["config", "receive.denyNonFastForwards", "true"],
+                )?;
+                git(&destination, &["config", "receive.denyDeletes", "true"])?;
+                let old = git(&destination, &["show-ref"])?.stdout;
+                for blocked in ["HEAD:main", "+old:topic", ":topic"] {
+                    let result = push(&["HEAD:allowed", blocked]).output()?;
+                    assert!(
+                        !result.status.success(),
+                        "{hash}/{backend}/{target}/{blocked}"
+                    );
+                    assert_eq!(git(&destination, &["show-ref"])?.stdout, old);
+                }
+                git(&destination, &["fsck", "--full", "--strict"])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn service_advertisements_and_pack_io_scale_with_refs_and_objects() -> Result {
+    use rgit_core::transport::server::{self, Protocol, ServiceMode};
+
+    fn packet(out: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+        write!(out, "{:04x}", data.len() + 4)?;
+        out.write_all(data)
+    }
+
+    #[derive(Default)]
+    struct CountedOutput {
+        bytes: Vec<u8>,
+        writes: usize,
+    }
+    impl Write for CountedOutput {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.bytes.write(input)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    struct FragmentedInput<'a> {
+        remaining: &'a [u8],
+        consumed: usize,
+        reads: usize,
+    }
+    impl Read for FragmentedInput<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            let limit = out.len().min(7);
+            let read = self.remaining.read(&mut out[..limit])?;
+            self.consumed += read;
+            Ok(read)
+        }
+    }
+
+    let fixture = tempfile::tempdir()?;
+    let mut observations = Vec::new();
+    for count in [8, 16, 32] {
+        let case = fixture.path().join(count.to_string());
+        fs::create_dir(&case)?;
+        init(&case, "sha1", "files", "source", false)?;
+        init(&case, "sha1", "files", "target", true)?;
+        let source = case.join("source");
+        let target = case.join("target");
+        for index in 0..count {
+            let payload: Vec<_> = (0..1024u32)
+                .map(|offset| {
+                    let word = offset.wrapping_mul(2_654_435_761).rotate_left(index);
+                    (word ^ (word >> 11) ^ (word >> 19)) as u8
+                })
+                .collect();
+            fs::write(source.join(format!("blob-{index:03}")), payload)?;
+        }
+        git(&source, &["add", "."])?;
+        git(&source, &["commit", "-m", "scaling fixture"])?;
+        let tip = String::from_utf8(git(&source, &["rev-parse", "HEAD"])?.stdout)?;
+        let tip = tip.trim_end();
+        let mut commands = Vec::new();
+        for index in 0..count {
+            writeln!(commands, "create refs/heads/ref-{index:03} {tip}")?;
+        }
+        assert!(
+            send(
+                git_command(&source).args(["update-ref", "--stdin"]),
+                &commands
+            )?
+            .status
+            .success()
+        );
+        let origin = server::open(&source)?;
+        let mut upload_advertisement = CountedOutput::default();
+        let mut receive_advertisement = CountedOutput::default();
+        server::upload_pack(
+            &origin,
+            Protocol::V0,
+            ServiceMode::Advertise,
+            &mut io::empty(),
+            &mut upload_advertisement,
+        )?;
+        server::receive_pack(
+            &origin,
+            Protocol::V0,
+            ServiceMode::Advertise,
+            None,
+            &mut io::empty(),
+            &mut receive_advertisement,
+        )?;
+
+        let mut want = Vec::new();
+        packet(&mut want, format!("want {tip} ofs-delta\n").as_bytes())?;
+        want.extend_from_slice(b"0000");
+        packet(&mut want, b"done\n")?;
+        let mut download = CountedOutput::default();
+        server::upload_pack(
+            &origin,
+            Protocol::V0,
+            ServiceMode::Stateless,
+            &mut want.as_slice(),
+            &mut download,
+        )?;
+        let pack = download
+            .bytes
+            .strip_prefix(b"0008NAK\n")
+            .ok_or("legacy pack response")?;
+        assert!(pack.starts_with(b"PACK"));
+        assert_eq!(u32::from_be_bytes(pack[8..12].try_into()?), count + 2);
+        assert_eq!(download.writes, 2, "one NAK and one pack");
+
+        let mut push = Vec::new();
+        let zero = "0".repeat(tip.len());
+        packet(
+            &mut push,
+            format!("{zero} {tip} refs/heads/main\0report-status\n").as_bytes(),
+        )?;
+        push.extend_from_slice(b"0000");
+        push.extend_from_slice(pack);
+        let mut input = FragmentedInput {
+            remaining: &push,
+            consumed: 0,
+            reads: 0,
+        };
+        let mut status = Vec::new();
+        server::receive_pack(
+            &server::open(&target)?,
+            Protocol::V0,
+            ServiceMode::Stateless,
+            None,
+            &mut input,
+            &mut status,
+        )?;
+        assert!(
+            status
+                .windows(b"ok refs/heads/main".len())
+                .any(|w| w == b"ok refs/heads/main")
+        );
+        assert_eq!(input.consumed, push.len());
+        assert_eq!(
+            git(&target, &["rev-parse", "HEAD"])?.stdout,
+            format!("{tip}\n").as_bytes()
+        );
+        git(&target, &["fsck", "--strict"])?;
+        observations.push((
+            upload_advertisement.writes,
+            receive_advertisement.writes,
+            input.reads,
+        ));
+    }
+    let [(u1, r1, p1), (u2, r2, p2), (u4, r4, p4)] = observations.as_slice() else {
+        return Err("expected three scaling observations".into());
+    };
+    assert_eq!(u2 - u1, 8);
+    assert_eq!(u4 - u2, 16);
+    assert_eq!(r2 - r1, 8);
+    assert_eq!(r4 - r2, 16);
+    assert!(*p1 < *p2 && *p2 < *p4 && *p4 <= 5 * p1, "{observations:?}");
+    Ok(())
+}
+
+#[test]
 fn remote_archive_interoperates_in_both_directions() -> Result {
     let root = tempfile::tempdir()?;
     let repo = root.path().join("repo");
@@ -486,6 +725,38 @@ fn credential_store_and_cache_exchange_records_with_git() -> Result {
 }
 
 #[test]
+fn credential_store_duplicates_and_invalid_lines_match_c_git() -> Result {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let initial = b"https://u:first@example.test/p\ninvalid record\nhttps://u:second@example.test/p\nhttps://x:keep@other.test\n\n";
+    fs::write(root.join("git"), initial)?;
+    fs::write(root.join("ours"), initial)?;
+    let selector = b"protocol=https\nhost=example.test\npath=p\nusername=u\n";
+    let replacement = [selector.as_slice(), b"password=updated\n"].concat();
+    for (action, record) in [
+        ("get", selector.as_slice()),
+        ("store", replacement.as_slice()),
+        ("get", selector.as_slice()),
+        ("erase", selector.as_slice()),
+        ("get", selector.as_slice()),
+    ] {
+        let record = [record, b"\n"].concat();
+        let reference = send(
+            git_command(root).args(["credential-store", "--file=git", action]),
+            &record,
+        )?;
+        let actual = send(
+            rgit(root).args(["credential-store", "--file=ours", action]),
+            &record,
+        )?;
+        assert!(reference.status.success() && actual.status.success());
+        assert_eq!(actual.stdout, reference.stdout);
+        assert_eq!(fs::read(root.join("ours"))?, fs::read(root.join("git"))?);
+    }
+    Ok(())
+}
+
+#[test]
 fn receive_failpoint_refusal_releases_locks_and_retries() -> Result {
     for hash in ["sha1", "sha256"] {
         for backend in ["files", "reftable"] {
@@ -497,6 +768,42 @@ fn receive_failpoint_refusal_releases_locks_and_retries() -> Result {
             let source = root.path().join("source");
             let target = root.path().join("target");
             commit(&source, b"object before refs\n", "push transaction")?;
+            for (point, indexed) in [
+                ("transport.pack-before-index", false),
+                ("transport.push-before-refs", true),
+            ] {
+                let name = if indexed {
+                    "after-index"
+                } else {
+                    "before-index"
+                };
+                init(root.path(), hash, backend, name, true)?;
+                let crash_target = root.path().join(name);
+                let output = git_command(&source)
+                    .args([
+                        "push",
+                        "--atomic",
+                        &format!("--receive-pack={RGIT} receive-pack"),
+                    ])
+                    .arg(&crash_target)
+                    .args(["HEAD:main", "HEAD:other"])
+                    .env("RGIT_FAILPOINT", format!("{point}:abort"))
+                    .output()?;
+                assert!(!output.status.success(), "{point}: {output:?}");
+                assert!(
+                    git_command(&crash_target)
+                        .arg("show-ref")
+                        .output()?
+                        .stdout
+                        .is_empty()
+                );
+                let tip = String::from_utf8(git(&source, &["rev-parse", "HEAD"])?.stdout)?;
+                let available = git_command(&crash_target)
+                    .args(["cat-file", "-e", tip.trim_end()])
+                    .output()?;
+                assert_eq!(available.status.success(), indexed, "{point}");
+                git(&crash_target, &["fsck", "--full", "--strict"])?;
+            }
             let push = || {
                 let mut cmd = git_command(&source);
                 cmd.args([

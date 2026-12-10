@@ -251,6 +251,14 @@ impl Index {
         self.pack_hash
     }
 
+    pub(super) fn into_bytes(self) -> Vec<u8> {
+        self.raw
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
     pub(super) fn rows(&self) -> impl Iterator<Item = Result<(Oid, u64), Error>> + '_ {
         self.raw[self.oids.clone()]
             .chunks_exact(self.kind.byte_len())
@@ -281,7 +289,16 @@ impl Index {
             .by_offset
             .binary_search_by_key(&offset, |&row| self.offsets[row])
             .map_err(|_| Error::Malformed("pack offset outside index"))?;
+        self.entry_at(order)
+    }
+
+    pub(super) fn entries_in_pack_order(&self) -> impl Iterator<Item = Result<Entry, Error>> + '_ {
+        (0..self.by_offset.len()).map(|order| self.entry_at(order))
+    }
+
+    fn entry_at(&self, order: usize) -> Result<Entry, Error> {
         let row = self.by_offset[order];
+        let offset = self.offsets[row];
         let width = self.kind.byte_len();
         let oid = Oid::from_bytes(
             self.kind,
@@ -299,9 +316,35 @@ impl Index {
 }
 
 pub(super) struct Pack {
-    file: File,
+    file: BufReader<File>,
+    position: Option<u64>,
     end: u64,
     hash: HashKind,
+}
+
+pub(crate) struct CompressedRecord {
+    pub(super) kind: Kind,
+    pub(super) size: usize,
+    bytes: Vec<u8>,
+    data_offset: usize,
+}
+
+impl CompressedRecord {
+    pub(super) fn inflate(&self) -> Result<(Kind, Vec<u8>), Error> {
+        let data = inflate(self.data(), self.size)?;
+        if data.len() != self.size {
+            return Err(Error::Malformed("pack entry size"));
+        }
+        Ok((self.kind, data))
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(super) fn data(&self) -> &[u8] {
+        &self.bytes[self.data_offset..]
+    }
 }
 
 impl Pack {
@@ -352,10 +395,88 @@ impl Pack {
         if file.read(&mut [0])? != 0 {
             return Err(Error::Malformed("pack grew during read"));
         }
-        Ok(Self { file, end, hash })
+        Ok(Self {
+            file: BufReader::new(file),
+            position: None,
+            end,
+            hash,
+        })
     }
 
     pub(super) fn read(&mut self, entry: Entry) -> Result<(Kind, Vec<u8>), Error> {
+        if entry.crc.is_some() {
+            return self.read_compressed(entry)?.inflate();
+        }
+        let len = self.record_len(entry)?;
+        self.seek_record(entry.offset)?;
+        // The MIDX selects an offset into a validated pack. Decode one
+        // zlib stream even when the next record has no MIDX entry.
+        let mut reader = BufReader::new((&mut self.file).take(len.min(COMPRESSED_LIMIT as u64)));
+        let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
+        let data = inflate_stream(&mut reader, size)?;
+        if data.len() != size {
+            return Err(Error::Malformed("pack entry size"));
+        }
+        Ok((kind, data))
+    }
+
+    pub(super) fn read_compressed(&mut self, entry: Entry) -> Result<CompressedRecord, Error> {
+        let crc = entry
+            .crc
+            .ok_or(Error::Malformed("missing pack entry CRC"))?;
+        let len = self.record_len(entry)?;
+        if len > COMPRESSED_LIMIT as u64 {
+            return Err(Error::Limit("compressed pack entry size"));
+        }
+        self.seek_record(entry.offset)?;
+        let mut bytes = vec![0; len as usize];
+        if let Err(error) = self.file.read_exact(&mut bytes) {
+            return if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                Err(Error::Checksum("pack entry"))
+            } else {
+                Err(error.into())
+            };
+        }
+        self.position = Some(entry.offset + len);
+        if crc32fast::hash(&bytes) != crc {
+            return Err(Error::Checksum("pack entry"));
+        }
+        let mut rest = bytes.as_slice();
+        let (kind, size) = read_header(&mut rest, entry.offset, self.hash)?;
+        let data_offset = bytes.len() - rest.len();
+        Ok(CompressedRecord {
+            kind,
+            size,
+            bytes,
+            data_offset,
+        })
+    }
+
+    /// Read only enough of a record to identify its dependency. Full record
+    /// verification still checks the CRC, zlib stream and reconstructed ID.
+    pub(super) fn record_kind(&mut self, entry: Entry) -> Result<Kind, Error> {
+        let len = self.record_len(entry)?;
+        self.seek_record(entry.offset)?;
+        let mut record = (&mut self.file).take(len);
+        let (kind, _) = read_header(&mut record, entry.offset, self.hash)?;
+        self.position = Some(entry.offset + len - record.limit());
+        Ok(kind)
+    }
+
+    fn seek_record(&mut self, offset: u64) -> Result<(), Error> {
+        match self.position.take() {
+            Some(position) if position == offset => {}
+            Some(position) if position < offset && offset - position <= i64::MAX as u64 => {
+                self.file.seek_relative((offset - position) as i64)?;
+            }
+            _ => {
+                self.file.seek(SeekFrom::Start(offset))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_len(&self, entry: Entry) -> Result<u64, Error> {
         let end = entry.end.unwrap_or(self.end);
         let len = end
             .checked_sub(entry.offset)
@@ -364,31 +485,7 @@ impl Pack {
         if end > self.end {
             return Err(Error::Malformed("pack entry range"));
         }
-        self.file.seek(SeekFrom::Start(entry.offset))?;
-        let (kind, size, data) = if let Some(crc) = entry.crc {
-            if len > COMPRESSED_LIMIT as u64 {
-                return Err(Error::Limit("compressed pack entry size"));
-            }
-            let mut record = Vec::new();
-            (&mut self.file).take(len).read_to_end(&mut record)?;
-            if record.len() as u64 != len || crc32fast::hash(&record) != crc {
-                return Err(Error::Checksum("pack entry"));
-            }
-            let mut rest = record.as_slice();
-            let (kind, size) = read_header(&mut rest, entry.offset, self.hash)?;
-            (kind, size, inflate(rest, size)?)
-        } else {
-            // The MIDX selects an offset into a validated pack. Decode one
-            // zlib stream even when the next record has no MIDX entry.
-            let mut reader =
-                BufReader::new((&mut self.file).take(len.min(COMPRESSED_LIMIT as u64)));
-            let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
-            (kind, size, inflate_stream(&mut reader, size)?)
-        };
-        if data.len() != size {
-            return Err(Error::Malformed("pack entry size"));
-        }
-        Ok((kind, data))
+        Ok(len)
     }
 }
 
@@ -441,6 +538,7 @@ fn read_header(input: &mut impl Read, offset: u64, hash: HashKind) -> Result<(Ki
     Ok((kind, size as usize))
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Kind {
     Object(ObjectKind),
     Offset(u64),

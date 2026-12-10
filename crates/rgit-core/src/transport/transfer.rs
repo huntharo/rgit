@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{Read, Write},
     num::NonZeroU32,
     path::Path,
 };
@@ -261,6 +261,7 @@ fn fetch_with_heads(
             update_shallow: fetch.update_shallow,
             filter: filter.zip(remote_name.as_deref()),
             haves,
+            copy_local_pack: None,
         },
     )?;
     Ok((
@@ -565,6 +566,13 @@ pub fn clone_with(
     let (url, _) = approve(None, remote, false, options)?;
     let depth = depth_request(clone.depth, None, clone.cut, false)?;
     let single = clone.single_branch || depth != Depth::Keep;
+    let copy_local_pack = (!single && clone.branch.is_none() && filter.is_none()).then_some(
+        if url.starts_with(b"file:") {
+            CopyPack::Wanted
+        } else {
+            CopyPack::All
+        },
+    );
     let destination = std::path::absolute(destination)?;
     let parent = destination
         .parent()
@@ -762,6 +770,7 @@ pub fn clone_with(
             update_shallow: true,
             filter: filter.map(|filter| (filter, b"origin".as_slice())),
             haves,
+            copy_local_pack,
         },
     )?;
     if !clone.bare
@@ -836,6 +845,13 @@ struct Receive<'a> {
     update_shallow: bool,
     filter: Option<(Filter, &'a [u8])>,
     haves: BTreeSet<rgit_kernel::oid::Oid>,
+    copy_local_pack: Option<CopyPack>,
+}
+
+#[derive(Clone, Copy)]
+enum CopyPack {
+    All,
+    Wanted,
 }
 
 fn receive(
@@ -886,34 +902,61 @@ fn receive(
         })?;
         return Ok(updates.into_iter().map(|edit| edit.name).collect());
     }
-    let quarantine = Quarantine::new(root)?;
-    let mut file = quarantine.create_pack()?;
     let hash = repo.object_hash();
-    let next = cancel.finish(peer.fetch(
-        &FetchRequest {
-            hash,
-            wants: &wants,
-            previous: &available,
-            depth: plan.depth,
-            filter: plan.filter.map(|(filter, _)| filter),
-            haves: &plan.haves,
-        },
-        &plan.optional_tags,
-        &mut file,
-    ))?;
-    if plan.depth == Depth::Keep
-        && !plan.update_shallow
-        && next.iter().any(|id| !previous.contains(id))
+    let complete = shallow::Boundaries::new();
+    let copied = if let Some(mode) = plan.copy_local_pack
+        && plan.haves.is_empty()
+        && let Some(input) = peer.complete_pack()?
     {
-        return Err(Error::Protocol(
-            "fetch would introduce shallow boundaries; use --update-shallow",
-        ));
-    }
-    file.sync_all()?;
-    drop(file);
-    let (pack, followed) = cancel.finish(quarantine.validate(
-        hash,
-        Validation {
+        copy_pack(
+            root,
+            input,
+            hash,
+            Validation {
+                required: &plan.refs,
+                optional: &[],
+                boundaries: &complete,
+                previous: &complete,
+                destination: None,
+                filter: None,
+                follow_seed_tags: false,
+                wants: &wants,
+            },
+            cancel,
+            mode,
+        )?
+    } else {
+        None
+    };
+    let (quarantine, next, pack, followed) = if let Some((quarantine, hash)) = copied {
+        (quarantine, complete, hash, Vec::new())
+    } else {
+        let quarantine = Quarantine::new(root)?;
+        let mut file = quarantine.create_pack()?;
+        let fetched = cancel.finish(peer.fetch(
+            &FetchRequest {
+                hash,
+                wants: &wants,
+                previous: &available,
+                depth: plan.depth,
+                filter: plan.filter.map(|(filter, _)| filter),
+                haves: &plan.haves,
+            },
+            &plan.optional_tags,
+            &mut file,
+        ))?;
+        let next = fetched.boundaries;
+        if plan.depth == Depth::Keep
+            && !plan.update_shallow
+            && next.iter().any(|id| !previous.contains(id))
+        {
+            return Err(Error::Protocol(
+                "fetch would introduce shallow boundaries; use --update-shallow",
+            ));
+        }
+        file.sync_all()?;
+        drop(file);
+        let validation = Validation {
             required: &plan.refs,
             optional: &plan.optional_tags,
             boundaries: &next,
@@ -922,9 +965,15 @@ fn receive(
             filter: plan.filter.map(|(filter, _)| filter),
             follow_seed_tags: !plan.haves.is_empty(),
             wants: &wants,
-        },
-        cancel,
-    ))?;
+        };
+        let (pack, followed) = match fetched.index {
+            Some(index) => cancel
+                .finish(quarantine.validate_indexed(hash, index, validation, cancel, false))?
+                .ok_or(Error::Protocol("locally generated pack was not staged"))?,
+            None => cancel.finish(quarantine.validate(hash, validation, cancel))?,
+        };
+        (quarantine, next, pack, followed)
+    };
     for reference in followed {
         if let Some(id) = reference.id {
             plan.updates
@@ -964,6 +1013,41 @@ fn receive(
         Ok(())
     })?;
     Ok(updates.into_iter().map(|edit| edit.name).collect())
+}
+
+fn copy_pack<'a>(
+    root: &'a Anchor,
+    (input, index): (std::fs::File, Vec<u8>),
+    hash: HashKind,
+    validation: Validation<'_, '_>,
+    cancel: &super::Cancellation,
+    mode: CopyPack,
+) -> Result<Option<(Quarantine<'a>, rgit_kernel::oid::Oid)>, Error> {
+    let quarantine = Quarantine::new(root)?;
+    let mut file = quarantine.create_pack()?;
+    let mut reader = input.take(super::wire::MAX_PACK as u64 + 1);
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        cancel.check()?;
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        if reader.limit() == 0 {
+            return Err(Error::Protocol("local pack copy exceeds size limit"));
+        }
+        file.write_all(&buffer[..count])?;
+    }
+    file.sync_all()?;
+    drop(file);
+    let copied = cancel.finish(quarantine.validate_indexed(
+        hash,
+        index,
+        validation,
+        cancel,
+        matches!(mode, CopyPack::Wanted),
+    ))?;
+    Ok(copied.map(|(id, _)| (quarantine, id)))
 }
 
 pub(super) fn tracking_prefix(remote: &[u8]) -> Result<Vec<u8>, Error> {
@@ -1105,6 +1189,7 @@ pub(crate) fn clone_submodule(
             update_shallow: true,
             filter: None,
             haves: BTreeSet::new(),
+            copy_local_pack: None,
         },
     )?;
     if let Some(default) = refs
@@ -1185,6 +1270,7 @@ pub(crate) fn fetch_submodule(
             update_shallow: true,
             filter: None,
             haves: BTreeSet::new(),
+            copy_local_pack: None,
         },
     )?;
     Ok(tip)

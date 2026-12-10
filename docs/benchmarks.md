@@ -78,3 +78,38 @@ connection to 6.0 MB/s across three byte ranges. Both runs counted one
 TLS connector initialization. C Git issued one full GET and measured
 2.0 MB/s in both cases. The overall command times include validating
 and installing the bundle and running Git discovery.
+
+## PWR-455 maintenance and inspection comparison
+
+Apple M5 Max, arm64 macOS 27.2.1, APFS, and C Git
+`2.56.1-dev-pwrgit.2`. The before and after release binaries ran on
+committed fixture `4dbb678` under an exclusive CPU checkout. Each reported
+value is the median of three warm samples. For comparison, the historical
+`58a361b` column records the single warm sample from the earlier fixture.
+Wall time is in seconds and peak RSS is in MiB.
+
+| Operation | Historical rgit (`58a361b`) | Before, same fixture | After ([PWR-455](https://linear.app/pwrdrvr/issue/PWR-455)) | C Git, same fixture | Speedup, same fixture |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Repack | 1.154 / 18.1 | 1.213 / 17.2 | 0.120 / 16.3 | 0.018 / 11.1 | 10.1× |
+| GC | 1.491 / 18.5 | 1.598 / 19.2 | 0.175 / 18.9 | 0.050 / 11.2 | 9.1× |
+| Local clone | 0.535 / 55.2 | 0.564 / 55.6 | 0.165 / 18.2 | 0.019 / 8.2 | 3.4× |
+| Status | 0.063 / 11.9 | 0.071 / 11.6 | 0.039 / 11.7 | 0.020 / 8.7 | 1.8× |
+| Diff | 0.060 / 10.7 | 0.061 / 10.6 | 0.031 / 10.7 | 0.018 / 8.2 | 1.9× |
+
+Repack and GC start from separately cloned packed repositories. The local
+clone measurement is a complete plain-path clone with `--no-checkout` from
+a single packed source. Local-clone peak RSS fell from 55.6 to 18.2 MiB.
+Status and diff still read tracked file content. Profiles of the unmodified binary found
+repeated directory opens in inspection and delta search and compression in
+repack and clone.
+
+Run the comparison from a checkout at `4dbb678` or pass a separate checkout
+at that revision to `--repo` to reproduce the fixture.
+
+```sh
+python3 scripts/bench_rgit_vs_git.py --repo . --quick
+python3 scripts/bench_rgit_vs_git.py --repo . --rgit /path/to/before-release \
+  --operations repack gc clone status diff --samples 3 --json .local/benchmarks/before.json
+python3 scripts/bench_rgit_vs_git.py --repo . --rgit /path/to/after-release \
+  --operations repack gc clone status diff --samples 3 --json .local/benchmarks/after.json
+```

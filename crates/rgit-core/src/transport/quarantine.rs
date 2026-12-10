@@ -132,6 +132,38 @@ impl<'a> Quarantine<'a> {
         Ok((pack.hash, followed))
     }
 
+    pub(super) fn validate_indexed<'r>(
+        &self,
+        hash: HashKind,
+        index: Vec<u8>,
+        validation: Validation<'_, 'r>,
+        cancel: &Cancellation,
+        only_wants: bool,
+    ) -> Result<Option<(Oid, Vec<&'r RemoteRef>)>, Error> {
+        let anchor = self.directory.anchor()?;
+        let mut followed = Vec::new();
+        let ((hash, index), graph) =
+            validate_with_objects(hash, &validation, &mut followed, cancel, |visit| {
+                ReadSession::<&ObjectDatabase>::inspect_indexed_pack(&anchor, hash, index, visit)
+            })?;
+        if only_wants {
+            let mut pending = validation.wants.iter().copied().collect::<Vec<_>>();
+            let mut seen = BTreeSet::new();
+            while let Some(oid) = pending.pop() {
+                cancel.check()?;
+                if seen.insert(oid) {
+                    pending.extend(graph[&oid].1.iter().map(|&(target, _)| target));
+                }
+            }
+            if seen.len() != graph.len() {
+                return Ok(None);
+            }
+        }
+        self.stage_index(&index)?;
+        failpoint("transport.pack-validated")?;
+        Ok(Some((hash, followed)))
+    }
+
     pub(super) fn verify<'r>(
         &self,
         hash: HashKind,
@@ -150,18 +182,8 @@ impl<'a> Quarantine<'a> {
                 Ok(())
             }
         })?;
-        let objects = &pack.objects;
-        let mut followed: Vec<_> = validation
-            .optional
-            .iter()
-            .copied()
-            .filter(|reference| {
-                reference
-                    .id
-                    .is_some_and(|id| objects.contains_key(&id.oid()))
-            })
-            .collect();
-        validate_objects(hash, &validation, objects, &mut followed, cancel)?;
+        let mut followed = Vec::new();
+        validate_objects(hash, &validation, &pack.objects, &mut followed, cancel)?;
         Ok((pack, followed))
     }
 
@@ -351,8 +373,26 @@ pub(super) fn validate_objects<'r>(
     followed: &mut Vec<&'r RemoteRef>,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
-    type Edges = Vec<(Oid, ObjectKind)>;
-    let mut graph: BTreeMap<Oid, (ObjectKind, Edges)> = BTreeMap::new();
+    validate_with_objects(hash, validation, followed, cancel, |visit| {
+        for (&oid, object) in objects {
+            visit(oid, object)?;
+        }
+        Ok(())
+    })
+    .map(drop)
+}
+
+type Edges = Vec<(Oid, ObjectKind)>;
+type Connectivity = BTreeMap<Oid, (ObjectKind, Edges)>;
+
+fn validate_with_objects<'r, T>(
+    hash: HashKind,
+    validation: &Validation<'_, 'r>,
+    followed: &mut Vec<&'r RemoteRef>,
+    cancel: &Cancellation,
+    read_pack: impl FnOnce(&mut dyn FnMut(Oid, &Object) -> Result<(), Error>) -> Result<T, Error>,
+) -> Result<(T, Connectivity), Error> {
+    let mut graph = Connectivity::new();
     let mut existing = validation.destination.map(ReadSession::new);
     let mut pending = Vec::new();
     let mut edge_count = 0usize;
@@ -365,11 +405,27 @@ pub(super) fn validate_objects<'r>(
         pending.extend(edges.iter().map(|&(target, kind)| (target, Some(kind))));
         Ok(edges)
     };
-    for (&oid, object) in objects {
+    let result = read_pack(&mut |oid, object| {
         cancel.check()?;
         let edges = check_edges(oid, object, &mut pending)?;
         graph.insert(oid, (object.kind, edges));
-    }
+        Ok(())
+    })?;
+    followed.extend(
+        validation
+            .optional
+            .iter()
+            .copied()
+            .filter(|reference| reference.id.is_some_and(|id| graph.contains_key(&id.oid()))),
+    );
+    let received_tags = if validation.follow_seed_tags {
+        followed
+            .iter()
+            .filter_map(|reference| reference.id.map(ObjectId::oid))
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
     pending.extend(
         validation
             .boundaries
@@ -480,7 +536,7 @@ pub(super) fn validate_objects<'r>(
             let (Some(id), Some(peeled)) = (reference.id, reference.peeled) else {
                 continue;
             };
-            if objects.contains_key(&id.oid())
+            if received_tags.contains(&id.oid())
                 || !graph.contains_key(&peeled.oid())
                 || !reader.contains_local(id.oid())?
             {
@@ -514,7 +570,7 @@ pub(super) fn validate_objects<'r>(
             }
         }
     }
-    Ok(())
+    Ok((result, graph))
 }
 
 pub(super) fn check_store(repo: &Repository) -> Result<(), Error> {
