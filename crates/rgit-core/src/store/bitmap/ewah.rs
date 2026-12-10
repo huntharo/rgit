@@ -5,34 +5,34 @@ use super::{Error, take, take_u32, wide};
 const RUN_MASK: u64 = (1 << 32) - 1;
 
 #[derive(Clone)]
-pub(super) struct Bits(Vec<u64>);
+pub(crate) struct Bits(Vec<u64>);
 
 impl Bits {
-    pub(super) fn new(count: usize) -> Self {
+    pub(crate) fn new(count: usize) -> Self {
         Self(vec![0; count.div_ceil(64)])
     }
 
-    pub(super) fn set(&mut self, index: usize) {
+    pub(crate) fn set(&mut self, index: usize) {
         self.0[index / 64] |= 1 << (index % 64);
     }
 
-    pub(super) fn has(&self, index: usize) -> bool {
+    pub(crate) fn has(&self, index: usize) -> bool {
         self.0[index / 64] & (1 << (index % 64)) != 0
     }
 
-    pub(super) fn or(&mut self, other: &Self) {
+    pub(crate) fn or(&mut self, other: &Self) {
         self.combine(other, |a, b| a | b);
     }
 
-    pub(super) fn and(&mut self, other: &Self) {
+    pub(crate) fn and(&mut self, other: &Self) {
         self.combine(other, |a, b| a & b);
     }
 
-    pub(super) fn and_not(&mut self, other: &Self) {
+    pub(crate) fn and_not(&mut self, other: &Self) {
         self.combine(other, |a, b| a & !b);
     }
 
-    pub(super) fn xor(&mut self, other: &Self) {
+    pub(crate) fn xor(&mut self, other: &Self) {
         self.combine(other, |a, b| a ^ b);
     }
 
@@ -42,11 +42,11 @@ impl Bits {
         }
     }
 
-    pub(super) fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.0.iter().map(|word| word.count_ones() as usize).sum()
     }
 
-    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         let mut words = vec![0u64];
         let mut rlw = 0usize;
         let mut cursor = 0;
@@ -85,14 +85,14 @@ impl Bits {
     }
 }
 
-pub(super) struct Ewah<'a> {
+pub(crate) struct Ewah<'a> {
     data: &'a [u8],
     bits: usize,
     tail: usize,
 }
 
 impl<'a> Ewah<'a> {
-    pub(super) fn parse(input: &mut &'a [u8], max: usize) -> Result<Self, Error> {
+    pub(crate) fn parse(input: &mut &'a [u8], max: usize) -> Result<Self, Error> {
         let bits = take_u32(input)? as usize;
         let count = take_u32(input)? as usize;
         if bits.div_ceil(64) > max.div_ceil(64) || count == 0 {
@@ -148,7 +148,7 @@ impl<'a> Ewah<'a> {
         Ok(())
     }
 
-    pub(super) fn xor_into(&self, max: usize, bits: &mut Bits) -> Result<(), Error> {
+    pub(crate) fn xor_into(&self, max: usize, bits: &mut Bits) -> Result<(), Error> {
         self.visit(max, |start, len, word| {
             if word != 0 {
                 for output in &mut bits.0[start..start + len] {

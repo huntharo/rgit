@@ -152,3 +152,53 @@ run, the changed `status` samples were 0.4598, 0.3802, and 0.0524 seconds. Its
 baseline samples were 0.0458, 0.0486, and 0.0477 seconds. The run shows high
 variance for `status` and leaves the cause of its slowdown unresolved. C Git's
 warm `diff` median also rose from 0.0224 to 0.0346 seconds between runs.
+
+## Mega-repo murder test case (`winget-pkgs`)
+
+[PWR-471](https://linear.app/pwrdrvr/issue/PWR-471) measures `status` in place
+on a shallow `winget-pkgs` checkout at `581da306419`: 824,191 tracked files,
+235,693 directories and a 124 MB v2 index. The run used Apple M2 Max (12
+cores), 32 GB, macOS 27.2.1 APFS and C Git `2.56.1-dev-pwrgit.2`.
+[Mega-repo testing](mega-repo-testing.md) gives the preparation steps and
+configurations. Each value is the median of fresh-process samples with
+`GIT_OPTIONAL_LOCKS=0`: three samples for the stock and stat-trust rows and
+five for the monitor rows. Wall time and CPU time (user plus system) are in
+seconds, and peak RSS is in MiB. "Before" is a build of `main` at `27f0bc1`,
+and "after" is this change on `5b11a1a`.
+
+| Configuration | Command | C Git wall / CPU / RSS | rgit before | rgit after wall / CPU / RSS |
+| --- | --- | ---: | ---: | ---: |
+| Stock | `status --porcelain=v1` | 15.46 / 33.51 / 307 | refused after 41.5 s, 36.4 CPU-s, 909 MiB | 160.09 / 121.69 / 840 |
+| Stock | `status --porcelain=v1 -uno` | 3.39 / 26.06 / 307 | refused after 47.3 s, 37.8 CPU-s, 909 MiB | 128.97 / 96.38 / 623 |
+| `rgit.trustStatCache` | `status --porcelain=v1` | 15.49 / 33.75 / 307 | refused | 53.45 / 38.74 / 840 |
+| `rgit.trustStatCache` | `status --porcelain=v1 -uno` | 3.46 / 27.99 / 307 | refused | 23.52 / 12.48 / 558 |
+| Trust + `core.fsmonitor` + `core.untrackedCache` | `status --porcelain=v1` | 0.183 / 0.176 / 353 | refused | 0.959 / 0.942 / 624 |
+| Trust + `core.fsmonitor` + `core.untrackedCache` | `status --porcelain=v1 -uno` | 0.116 / 0.111 / 353 | refused | 0.751 / 0.736 / 568 |
+
+Before this change, rgit refused the checkout at its 1,000,000-entry walk
+limit, even with `-uno`. Stock rgit verifies tracked content by reading and
+hashing every file, and it confirms each file's parent directory with an
+`lstat` from the worktree root before opening the file. That costs 3.6 times
+C Git's CPU time, most of it in the kernel, and the default stays strict ([ADR-0008](decisions/0008-opt-in-status-stat-trust.md)).
+
+The steady-state configuration is the target. C Git's builtin monitor
+daemon watches the worktree. C Git maintains the `FSMN` token and the `UNTR`
+cache, and rgit reads them read-only with `rgit.trustStatCache=true`. There,
+rgit status uses 97.2% less CPU than stock C Git status (0.94 against
+33.51 CPU-s), and its wall time is 0.96 s against 15.5 s. C Git in the same
+configuration remains about 5.2 times faster. rgit's remaining costs are
+decoding and validating the 124 MB index, checking the whole 282 MB pack's checksum when it opens the
+pack to read the HEAD commit, and validating the 10.9 MB untracked cache.
+Status output was identical to C Git in every stat-trust and monitor row
+(`--require-same-output`).
+
+Stat trust without a monitor still lists and checks every directory and
+file. C Git's `-uno` refresh spreads `lstat` calls over threads, so its wall
+time is lower, though it uses more CPU than rgit. rgit walks on one thread,
+and each directory listing costs an extra `openat` in the directory reader.
+
+```sh
+python3 scripts/bench_rgit_vs_git.py --existing-repo ~/github/winget-pkgs --status-only \
+  --rgit target/release/rgit --samples 5 --require-same-output \
+  --json .local/benchmarks/winget-status.json
+```
