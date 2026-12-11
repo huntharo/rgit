@@ -4,6 +4,7 @@ mod bundle_uri;
 mod client;
 pub use client::tls_initializations;
 mod credential;
+mod daemon;
 #[cfg(unix)]
 pub use credential::cache as credential_cache;
 pub use credential::plumbing::{Credential, credential, credential_store};
@@ -11,6 +12,11 @@ pub use credential::{CREDENTIAL_LIMIT, CredentialOperation, CredentialRunner};
 mod local;
 pub(crate) mod promisor;
 mod push;
+mod remote;
+pub use remote::{
+    BranchState, PullLine, PushLine, PushState, RemoteHead, RemoteShow, SetHead, SetHeadError,
+    SetHeadOutcome, remote_show, set_remote_head,
+};
 pub(crate) mod quarantine;
 pub mod server;
 mod shallow;
@@ -23,8 +29,9 @@ pub(crate) fn approve_submodule_remote(repo: &Repository, url: &[u8]) -> Result<
 }
 pub(crate) use local::path as submodule_remote_path;
 pub use transfer::{
-    CloneOptions, CloneReference, FetchOptions, FetchOutcome, PullPolicy, TagDifference, clone,
-    clone_with, fetch, fetch_with, prune, pull, pull_with_hooks, remote_names,
+    CloneOptions, CloneReference, FetchHeadEntry, FetchOptions, FetchOutcome, PullPolicy,
+    TagDifference, clone, clone_with, fetch, fetch_with, format_fetch_head, prune, pull,
+    pull_with_hooks, remote_names,
 };
 pub(crate) use transfer::{ModuleSelection, clone_submodule, fetch_submodule, prefetch};
 mod ssh;
@@ -211,6 +218,8 @@ pub struct Options {
     pub config_overrides: Option<Vec<std::ffi::OsString>>,
     pub pre_push: Option<Box<dyn PrePush>>,
     pub skip_pre_push: bool,
+    /// Reflog message prefix for fetched refs, such as `fetch origin`.
+    pub reflog_action: Option<Vec<u8>>,
 }
 
 pub trait PrePush: Send + Sync {
@@ -302,6 +311,50 @@ pub fn clone_name(remote: &[u8], bare: bool) -> Result<std::ffi::OsString, Error
     }
 }
 
+/// `ls-remote` pattern matching: a pattern matches a whole trailing run of
+/// path components, with `*`, `?` and brackets crossing slashes.
+pub fn ref_pattern_matches(pattern: &[u8], name: &[u8]) -> bool {
+    let pattern = [b"*/".as_slice(), pattern].concat();
+    let name = [b"/".as_slice(), name].concat();
+    crate::store::glob::wild(&pattern, &name, false, false)
+}
+
+/// The URL a remote name resolves to after one `insteadOf` rewrite, without
+/// approving or contacting it. Unconfigured names are returned unchanged.
+pub fn remote_url(
+    repository: Option<&TransportRepository>,
+    remote: &[u8],
+    options: &Options,
+) -> Result<Vec<u8>, Error> {
+    let repo = repository.map(|repo| &repo.0);
+    let stack = config_stack(repo, options)?;
+    let entries: Vec<_> = match &stack {
+        Some(stack) => stack.iter().map(|setting| &setting.entry).collect(),
+        None => repo.into_iter().flat_map(configuration).collect(),
+    };
+    let mut url = None;
+    let mut rules = Vec::new();
+    for entry in &entries {
+        let value = entry.value.as_deref().unwrap_or_default();
+        match (
+            entry.section.as_ref(),
+            entry.subsection.as_deref(),
+            entry.name.as_slice(),
+        ) {
+            (b"remote", Some(name), b"url") if name == remote && url.is_none() => {
+                url = Some(value);
+            }
+            (b"url", Some(base), b"insteadof") => rules.push(Rewrite {
+                prefix: value,
+                replacement: base,
+            }),
+            _ => {}
+        }
+    }
+    let raw = url.unwrap_or(remote);
+    Ok(policy::rewrite(raw, &rules)?.unwrap_or_else(|| raw.to_vec()))
+}
+
 pub fn ls_remote(
     repository: Option<&TransportRepository>,
     remote: &[u8],
@@ -384,6 +437,7 @@ pub(crate) fn approve(
     }
     let endpoint = rewritten.as_deref().unwrap_or(raw);
     let external_ssh = check_endpoint(endpoint, options)?;
+    check_protocol(&entries, endpoint, push)?;
     if let Some(stack) = &stack {
         let credential = options.credential_runner.is_some()
             && matches!(
@@ -447,6 +501,7 @@ fn protocol_name(endpoint: &[u8]) -> Result<&'static str, Error> {
         policy::Scheme::Http => "http",
         policy::Scheme::Https => "https",
         policy::Scheme::Ssh => "ssh",
+        policy::Scheme::Git => "git",
     })
 }
 
@@ -454,8 +509,8 @@ fn protocol_name(endpoint: &[u8]) -> Result<&'static str, Error> {
 /// operation starts for a URL the user did not name directly
 /// (`GIT_PROTOCOL_FROM_USER=0`). `GIT_ALLOW_PROTOCOL` is an exact list.
 /// Otherwise the last protected `protocol.<name>.allow`, then
-/// `protocol.allow`, decides; repository-local values are refused by
-/// approval. Unset, `file` defaults to `user`, which this context denies.
+/// `protocol.allow`, decides; repository-local values are ignored here.
+/// Unset, `file` defaults to `user`, which this context denies.
 pub(crate) fn submodule_protocol(
     repo: &Repository,
     endpoint: &[u8],
@@ -467,6 +522,7 @@ pub(crate) fn submodule_protocol(
             "file" => "transport 'file' not allowed for a submodule",
             "http" => "transport 'http' not allowed for a submodule",
             "https" => "transport 'https' not allowed for a submodule",
+            "git" => "transport 'git' not allowed for a submodule",
             _ => "transport 'ssh' not allowed for a submodule",
         })
     };
@@ -498,6 +554,67 @@ pub(crate) fn submodule_protocol(
         Some(Some(value)) if value == b"always" => Ok(()),
         Some(Some(value)) if value == b"never" || value == b"user" => Err(denied()),
         Some(_) => Err(Error::Protocol("unknown protocol allow policy")),
+    }
+}
+
+/// Apply `GIT_ALLOW_PROTOCOL`, `protocol.<name>.allow` and `protocol.allow`
+/// to the approved endpoint class before any connection is opened, and keep
+/// the unauthenticated daemon transport read-only.
+fn check_protocol(
+    entries: &[&crate::store::config::Entry],
+    endpoint: &[u8],
+    push: bool,
+) -> Result<(), Error> {
+    let class = if local::path(endpoint)?.is_some() {
+        None
+    } else if ssh::is_ssh(endpoint) {
+        Some(policy::Scheme::Ssh)
+    } else {
+        Some(policy::scheme(endpoint)?)
+    };
+    if push && class.is_some_and(|scheme| !policy::may_push(scheme)) {
+        return Err(Error::Protocol("the git:// transport is read-only"));
+    }
+    let name = policy::protocol_name(class);
+    if let Some(list) = std::env::var_os("GIT_ALLOW_PROTOCOL") {
+        let allowed = list
+            .as_encoded_bytes()
+            .split(|&byte| byte == b':')
+            .any(|item| item == name);
+        return if allowed {
+            Ok(())
+        } else {
+            Err(Refusal::ProtocolPolicy.into())
+        };
+    }
+    let mut specific = None;
+    let mut general = None;
+    for entry in entries {
+        if entry.section.as_ref() != b"protocol" || entry.name != b"allow" {
+            continue;
+        }
+        let value = entry.value.as_deref().unwrap_or_default();
+        let parsed = policy::protocol_policy(value)
+            .ok_or(Error::Protocol("invalid protocol.allow policy"))?;
+        match entry.subsection.as_deref() {
+            Some(subsection) if subsection == name => specific = Some(parsed),
+            Some(_) => {}
+            None => general = Some(parsed),
+        }
+    }
+    let selected = specific
+        .or(general)
+        .unwrap_or_else(|| policy::default_protocol_policy(class));
+    let from_user = std::env::var_os("GIT_PROTOCOL_FROM_USER").is_none_or(|value| {
+        let value = value.as_encoded_bytes();
+        ![b"0".as_slice(), b"false", b"no", b"off"]
+            .iter()
+            .any(|off| value.eq_ignore_ascii_case(off))
+    });
+    if policy::protocol_permits(selected, from_user) {
+        Ok(())
+    } else {
+        Err(Refusal::ProtocolPolicy.into())
     }
 }
 

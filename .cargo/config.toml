@@ -1,0 +1,8 @@
+# Test isolation: Cargo passes these to `cargo test` binaries and every Git or
+# rgit process they spawn, so a developer's ~/.gitconfig (for example SSH
+# commit signing) or /etc/gitconfig cannot change fixture behavior. A test
+# that exercises global configuration sets or removes GIT_CONFIG_GLOBAL on its
+# own command. Values already present in the environment are kept.
+[env]
+GIT_CONFIG_GLOBAL = "/dev/null"
+GIT_CONFIG_NOSYSTEM = "1"

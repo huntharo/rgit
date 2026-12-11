@@ -7,6 +7,8 @@ pub enum Scheme {
     Http,
     Https,
     Ssh,
+    /// Anonymous, unauthenticated and read-only `git://` daemon transport.
+    Git,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +26,8 @@ pub enum Refusal {
     ConfigInclude,
     NetworkOverride,
     Allocation,
+    /// `GIT_ALLOW_PROTOCOL` or a `protocol.*.allow` policy denies the endpoint.
+    ProtocolPolicy,
 }
 
 /// Wire URL spellings contain only visible ASCII except backslash.
@@ -57,7 +61,62 @@ pub fn scheme(url: &[u8]) -> Result<Scheme, Refusal> {
         b"http" => Ok(Scheme::Http),
         b"https" => Ok(Scheme::Https),
         b"ssh" => Ok(Scheme::Ssh),
+        b"git" => Ok(Scheme::Git),
         _ => Err(Refusal::UnsupportedScheme),
+    }
+}
+
+/// Only authenticated or local transports may publish refs. The Git daemon
+/// protocol has no authentication, so it is limited to read-only services.
+pub fn may_push(scheme: Scheme) -> bool {
+    !matches!(scheme, Scheme::Git)
+}
+
+/// `protocol.<name>.allow` and `protocol.allow` values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProtocolPolicy {
+    Always,
+    Never,
+    User,
+}
+
+/// Parse a protocol policy value. Unknown spellings are refused by callers.
+pub fn protocol_policy(value: &[u8]) -> Option<ProtocolPolicy> {
+    match value {
+        b"always" => Some(ProtocolPolicy::Always),
+        b"never" => Some(ProtocolPolicy::Never),
+        b"user" => Some(ProtocolPolicy::User),
+        _ => None,
+    }
+}
+
+/// Git's built-in default: known network transports are always allowed and
+/// local repositories (`file`, represented by `None`) follow the user policy.
+pub fn default_protocol_policy(scheme: Option<Scheme>) -> ProtocolPolicy {
+    match scheme {
+        Some(_) => ProtocolPolicy::Always,
+        None => ProtocolPolicy::User,
+    }
+}
+
+/// `user` permits a transport only when the operator, rather than a
+/// repository-driven recursion, initiated the request.
+pub fn protocol_permits(policy: ProtocolPolicy, from_user: bool) -> bool {
+    match policy {
+        ProtocolPolicy::Always => true,
+        ProtocolPolicy::Never => false,
+        ProtocolPolicy::User => from_user,
+    }
+}
+
+/// The `protocol.<name>` key for an approved endpoint class.
+pub fn protocol_name(scheme: Option<Scheme>) -> &'static [u8] {
+    match scheme {
+        Some(Scheme::Http) => b"http",
+        Some(Scheme::Https) => b"https",
+        Some(Scheme::Ssh) => b"ssh",
+        Some(Scheme::Git) => b"git",
+        None => b"file",
     }
 }
 
@@ -113,8 +172,7 @@ pub fn config_refusal(section: &[u8], name: &[u8], explicitly_disabled: bool) ->
             b"proxy" | b"extraheader" | b"sslcert" | b"sslkey" | b"cookiefile" | b"sslcainfo"
             | b"sslcapath",
         )
-        | (b"remote", b"proxy")
-        | (b"protocol", b"allow") => Some(Refusal::NetworkOverride),
+        | (b"remote", b"proxy") => Some(Refusal::NetworkOverride),
         (b"http", b"sslverify") if explicitly_disabled => Some(Refusal::NetworkOverride),
         _ => None,
     }

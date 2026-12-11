@@ -29,6 +29,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) enum Connection<'a> {
     Http(Http<'a>),
     Ssh(Ssh<'a>),
+    Daemon(super::daemon::Daemon<'a>),
 }
 
 impl<'a> Connection<'a> {
@@ -42,6 +43,9 @@ impl<'a> Connection<'a> {
             return Ok(Self::Ssh(Ssh::new(url, options, repo)?));
         }
         let mode = scheme(url)?;
+        if mode == Scheme::Git {
+            return Ok(Self::Daemon(super::daemon::Daemon::new(url, options)?));
+        }
         let text = std::str::from_utf8(url).map_err(|_| Refusal::InvalidUrl)?;
         let uri: Uri = text.parse().map_err(|_| Refusal::InvalidUrl)?;
         let authority = uri.authority().ok_or(Refusal::InvalidUrl)?;
@@ -82,7 +86,7 @@ impl<'a> Connection<'a> {
                 }
                 Ok(Self::Http(http))
             }
-            Scheme::Ssh => Err(Refusal::InvalidUrl.into()),
+            Scheme::Ssh | Scheme::Git => Err(Refusal::InvalidUrl.into()),
         }
     }
 
@@ -90,6 +94,7 @@ impl<'a> Connection<'a> {
         match self {
             Self::Http(http) => &http.options.server_options,
             Self::Ssh(ssh) => &ssh.options.server_options,
+            Self::Daemon(daemon) => &daemon.options.server_options,
         }
     }
 
@@ -97,6 +102,7 @@ impl<'a> Connection<'a> {
         match self {
             Self::Http(http) => &http.options.cancellation,
             Self::Ssh(ssh) => &ssh.options.cancellation,
+            Self::Daemon(daemon) => &daemon.options.cancellation,
         }
     }
 }
