@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It proves these thirty-three properties for all 256 inputs to each byte function.
+It states these 41 properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -14,6 +14,9 @@ Each call returns the specified value with caller memory unchanged.
 | `config::key_name_byte` | Config variable names admit ASCII alphanumerics and hyphen. |
 | `config::section_name_byte` | Section header names admit ASCII alphanumerics, hyphen and the legacy subsection dot. |
 | `dag::reached_from_both` | Exactly the bytes with residue three modulo four mark reachability from both tips. |
+| `index::assume_valid_flag` | Bit 7 of the high entry flags byte marks assume-valid. |
+| `index::extended_flag` | Bit 6 of the high flags byte announces extended flags. |
+| `index::stage_from_flags` | Bits 5 and 4 of the high flags byte encode the stage. |
 | `merge::binary_byte` | NUL is the only byte that marks a blob prefix as binary. |
 | `merge::select_entry` | The three equality bits select ours, theirs, or divergent-entry processing. |
 | `object::header_size_digit` | Loose object headers declare their size with ASCII decimal digits. |
@@ -39,6 +42,11 @@ Each call returns the specified value with caller memory unchanged.
 | `refname::forbidden_byte` | The result identifies exactly ASCII controls, space, and the punctuation forbidden anywhere in a Git ref. |
 | `reftable::varint_continues` | The upper half of the byte alphabet carries the continuation flag. |
 | `reftable::varint_digit` | Each byte contributes its residue modulo 128 to the decoded digit. |
+| `resolve_undo::field_terminator` | NUL terminates each path or mode field. |
+| `resolve_undo::mode_digit` | Only ASCII octal digits occur in a mode. |
+| `tree::mode_separator` | ASCII space separates the mode from the name. |
+| `tree::name_terminator` | NUL separates the name from the binary object ID. |
+| `write_plan::needs_head_lock` | Either the reflog or required HEAD-target match option requires the HEAD lock for a named ref. |
 
 The specification admits every valid input without additional caller
 preconditions. The proof runs Anneal's symbolic executor over the captured
@@ -64,9 +72,9 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate changes each selected predicate in a separate temporary
-copy. Four pack mutations cover the entry type, initial size, continuation bit
-and offset digit. Every mutant runs against the original Lean specification
-and proof and must exit 1 with an untainted Receipt v3 proof failure without a
-resource-limit reason. The command `python3 formal/anneal/check_mutations.py
+The mutation gate includes 40 mutations across all 19 non-root kernel modules.
+Each mutant changes one selected predicate in a separate temporary copy. The
+verifier runs each copy against the same Lean specification and proof. The gate
+requires exit 1 with an untainted Receipt v3 proof failure unrelated to resource
+limits. The command `python3 formal/anneal/check_mutations.py
 --dry-run` checks root order, proof structure and mutation sites locally.

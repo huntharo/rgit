@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 
 const HEADER_LEN: usize = 12;
 const STAT_WORDS: usize = 10;
-const EXTENDED: u16 = 0x4000;
-const ASSUME_VALID: u16 = 0x8000;
+const EXTENDED: u8 = 0x40;
+const ASSUME_VALID: u8 = 0x80;
 const NAME_MASK: u16 = 0x0fff;
 const SKIP_WORKTREE: u16 = 0x4000;
 const INTENT_TO_ADD: u16 = 0x2000;
@@ -134,6 +134,21 @@ fn entry_size(path_len: usize, extended: bool, kind: HashKind) -> Result<usize, 
     unpadded.checked_add(padding).ok_or(KernelError::Overflow)
 }
 
+/// The high byte of the entry flags carries assume-valid in bit 7.
+pub fn assume_valid_flag(byte: u8) -> bool {
+    byte & ASSUME_VALID != 0
+}
+
+/// Bit 6 of the high flags byte announces a second flags word.
+pub fn extended_flag(byte: u8) -> bool {
+    byte & EXTENDED != 0
+}
+
+/// Bits 5 and 4 of the high flags byte encode the stage number.
+pub fn stage_from_flags(byte: u8) -> u8 {
+    (byte >> 4) & 3
+}
+
 fn decode_entry<'a>(
     bytes: &mut &'a [u8],
     version: Version,
@@ -148,7 +163,8 @@ fn decode_entry<'a>(
     }
     let oid = Oid::from_bytes(kind, take(bytes, kind.byte_len())?)?;
     let flags = halfword(bytes)?;
-    let extended = flags & EXTENDED != 0;
+    let [high_flags, _] = flags.to_be_bytes();
+    let extended = extended_flag(high_flags);
     let extra = if extended {
         if version == Version::V2 {
             return Err(KernelError::InvalidIndexEntry);
@@ -177,8 +193,8 @@ fn decode_entry<'a>(
         stat,
         oid,
         path,
-        stage: ((flags >> 12) & 3) as u8,
-        assume_valid: flags & ASSUME_VALID != 0,
+        stage: stage_from_flags(high_flags),
+        assume_valid: assume_valid_flag(high_flags),
         skip_worktree: extra & SKIP_WORKTREE != 0,
         intent_to_add: extra & INTENT_TO_ADD != 0,
     };
@@ -273,10 +289,10 @@ pub fn encode_body(
         let mut flags = entry.path.len().min(usize::from(NAME_MASK)) as u16;
         flags |= u16::from(entry.stage) << 12;
         if entry.assume_valid {
-            flags |= ASSUME_VALID;
+            flags |= u16::from(ASSUME_VALID) << 8;
         }
         if extended {
-            flags |= EXTENDED;
+            flags |= u16::from(EXTENDED) << 8;
         }
         output.extend_from_slice(&flags.to_be_bytes());
         if extended {

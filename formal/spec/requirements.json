@@ -1,6 +1,115 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-ANNEAL-950": {
+      "statement": "The index assume-valid flag depends only on the top bit of the high flags byte.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.index_assume_valid",
+      "rust_symbol": "crates/rgit-kernel/src/index.rs::assume_valid_flag",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-assume-valid-mutant.json."
+    },
+    "REQ-ANNEAL-951": {
+      "statement": "The high flags byte announces extended index flags exactly when bit 6 is set.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.index_extended",
+      "rust_symbol": "crates/rgit-kernel/src/index.rs::extended_flag",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-extended-mutant.json."
+    },
+    "REQ-ANNEAL-952": {
+      "statement": "Bits 5 and 4 in the high index flags byte select stages 0 through 3 independently of the other flags and name length.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.index_stage",
+      "rust_symbol": "crates/rgit-kernel/src/index.rs::stage_from_flags",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-stage-mutant.json."
+    },
+    "REQ-ANNEAL-953": {
+      "statement": "Only ASCII space separates a raw tree entry's mode from its name.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.tree_mode_separator",
+      "rust_symbol": "crates/rgit-kernel/src/tree.rs::mode_separator",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for tree-mode-separator-mutant.json."
+    },
+    "REQ-ANNEAL-954": {
+      "statement": "Only NUL separates a raw tree entry's name from its binary object ID.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.tree_name_terminator",
+      "rust_symbol": "crates/rgit-kernel/src/tree.rs::name_terminator",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for tree-name-terminator-mutant.json."
+    },
+    "REQ-ANNEAL-955": {
+      "statement": "Only NUL terminates a path or mode field in a resolve-undo record.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.resolve_undo_field_terminator",
+      "rust_symbol": "crates/rgit-kernel/src/resolve_undo.rs::field_terminator",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for resolve-undo-field-terminator-mutant.json."
+    },
+    "REQ-ANNEAL-956": {
+      "statement": "Resolve-undo mode bytes admit exactly the ASCII digits 0 through 7.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.resolve_undo_mode_digit",
+      "rust_symbol": "crates/rgit-kernel/src/resolve_undo.rs::mode_digit",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for resolve-undo-mode-digit-mutant.json."
+    },
+    "REQ-ANNEAL-957": {
+      "statement": "A named ref requires HEAD locked when the reflog option or the required HEAD target match is set.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.write_head_lock",
+      "rust_symbol": "crates/rgit-kernel/src/write_plan.rs::needs_head_lock",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for write-plan-head-lock-mutant.json."
+    },
+    "REQ-ANNEAL-958": {
+      "statement": "Both hash formats decode stage, assume-valid, and extended flags independently from raw v3 index entries, with v2 refusing extended entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/kernel.rs::raw_index_high_flags_decode_independently"
+    },
+    "REQ-ANNEAL-959": {
+      "statement": "Raw trees preserve a space within a name and zero bytes within the binary object ID in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/kernel.rs::raw_tree_delimiters_preserve_spaces_in_names_and_binary_oids"
+    },
+    "REQ-ANNEAL-960": {
+      "statement": "Resolve-undo decoding rejects truncated fields and modes containing non-octal digits with typed errors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/resolve_undo.rs::malformed_payloads_are_typed_errors"
+    },
+    "REQ-ANNEAL-961": {
+      "statement": "The named ref plan acquires and samples HEAD before locking the ref and releases HEAD after syncing the ref directory whenever either HEAD option is set.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/kernel.rs::named_ref_head_lock_tracks_both_publication_options"
+    },
+    "REQ-ANNEAL-962": {
+      "statement": "Each object-ID byte maps to two lowercase hexadecimal digits in high-nibble-first order.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/oid.rs::hex_byte",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for oid-hex-byte-mutant.json."
+    },
+    "REQ-ANNEAL-963": {
+      "statement": "Path byte folding maps ASCII uppercase letters to lowercase and preserves every other byte.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/path.rs::fold_ascii",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for path-fold-ascii-mutant.json."
+    },
+    "REQ-ANNEAL-964": {
+      "statement": "The refname byte classifier rejects controls, space, DEL, tilde, caret, colon, question mark, asterisk, left bracket and backslash.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/refname.rs::forbidden_byte",
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for refname-forbidden-byte-mutant.json."
+    },
     "REQ-PATH-950": {
       "statement": "Pathspec magic parsing partitions every long and short signature, honours global pathspec settings and refuses invalid, incompatible or unimplemented magic with C Git's wording before any read.",
       "tier": "os_oracle",

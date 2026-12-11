@@ -211,6 +211,31 @@ fn tree_order_and_malformed_entries() -> Result<(), KernelError> {
     Ok(())
 }
 
+#[test]
+fn raw_tree_delimiters_preserve_spaces_in_names_and_binary_oids() -> Result<(), KernelError> {
+    for kind in [HashKind::Sha1, HashKind::Sha256] {
+        let mut raw = b"100644 a b\0".to_vec();
+        let oid = [0; 32];
+        raw.extend_from_slice(&oid[..kind.byte_len()]);
+        raw.extend_from_slice(b"next");
+        let (entry, rest) = tree::parse_entry(&raw, kind)?;
+        assert_eq!(entry.mode, TreeMode::File);
+        assert_eq!(entry.name, b"a b");
+        assert_eq!(entry.oid.as_bytes(), &oid[..kind.byte_len()]);
+        assert_eq!(rest, b"next");
+
+        assert_eq!(
+            tree::parse_entry(b"100644\ta\0", kind),
+            Err(KernelError::Truncated)
+        );
+        assert_eq!(
+            tree::parse_entry(b"100644 a", kind),
+            Err(KernelError::Truncated)
+        );
+    }
+    Ok(())
+}
+
 fn index_entry(path: &[u8], oid: Oid, stage: u8) -> Entry<'_> {
     Entry {
         stat: [1, 2, 3, 4, 5, 6, 0o100644, 8, 9, 10],
@@ -221,6 +246,54 @@ fn index_entry(path: &[u8], oid: Oid, stage: u8) -> Entry<'_> {
         skip_worktree: false,
         path,
     }
+}
+
+#[test]
+fn raw_index_high_flags_decode_independently() -> Result<(), KernelError> {
+    for kind in [HashKind::Sha1, HashKind::Sha256] {
+        for stage in 0u8..4 {
+            for assume_valid in [false, true] {
+                for extended in [false, true] {
+                    // Length 0x101 exercises both bytes of the name-length field.
+                    let stage_bits = [0x00, 0x10, 0x20, 0x30][usize::from(stage)];
+                    let assume_bit = if assume_valid { 0x80 } else { 0 };
+                    let extended_bit = if extended { 0x40 } else { 0 };
+                    let mut wire = b"DIRC\0\0\0\x03\0\0\0\x01".to_vec();
+                    let start = wire.len();
+                    wire.extend_from_slice(&[0; 24]);
+                    wire.extend_from_slice(&0o100644u32.to_be_bytes());
+                    wire.resize(start + 40 + kind.byte_len(), 0);
+                    wire.extend_from_slice(&[stage_bits | assume_bit | extended_bit | 1, 1]);
+                    if extended {
+                        wire.extend_from_slice(&[0x40, 0]);
+                    }
+                    wire.resize(wire.len() + 0x101, b'a');
+                    let padding = 8 - (wire.len() - start) % 8;
+                    wire.resize(wire.len() + padding + kind.byte_len(), 0);
+
+                    let decoded = index::decode(&wire, kind)?;
+                    assert_eq!(decoded.entries.len(), 1);
+                    let entry = decoded.entries[0];
+                    assert_eq!(entry.stage, stage);
+                    assert_eq!(entry.assume_valid, assume_valid);
+                    assert_eq!(entry.skip_worktree, extended);
+                    assert_eq!(entry.path, &[b'a'; 0x101]);
+
+                    let mut v2 = wire.clone();
+                    v2[7] = 2;
+                    if extended {
+                        assert_eq!(
+                            index::decode(&v2, kind),
+                            Err(KernelError::InvalidIndexEntry)
+                        );
+                    } else {
+                        assert_eq!(index::decode(&v2, kind)?.entries[0], entry);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -382,6 +455,53 @@ fn dag_rejects_invalid_inputs_and_handles_long_chains() -> Result<(), KernelErro
     let dag = Dag::new(&offsets, &parents)?;
     assert_eq!(dag.reachable_count(20_000)?, 20_001);
     assert_eq!(dag.merge_base_all(10_000, 20_000)?, vec![10_000]);
+    Ok(())
+}
+
+#[test]
+fn named_ref_head_lock_tracks_both_publication_options() -> Result<(), KernelError> {
+    let name = b"refs/heads/main";
+    let new = Oid::Sha1([2; 20]);
+    for (log, require_head_target, expect_head_lock) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let effects = plan(
+            true,
+            HashKind::Sha1,
+            &[],
+            Publication::Ref {
+                name,
+                expected: None,
+                new,
+                log,
+                require_head_target,
+            },
+        )?;
+        if expect_head_lock {
+            assert_eq!(effects[2], Effect::AcquireHeadLock);
+            assert_eq!(
+                effects[3],
+                Effect::ReadHeadTarget {
+                    name,
+                    require_match: require_head_target
+                }
+            );
+            assert_eq!(effects.last(), Some(&Effect::ReleaseHeadLock));
+        } else {
+            assert_eq!(effects[2], Effect::AcquireTargetLock(Target::Ref(name)));
+            assert_eq!(
+                effects.last(),
+                Some(&Effect::SyncTargetDirectory(Target::Ref(name)))
+            );
+        }
+        assert_eq!(
+            effects.contains(&Effect::AppendAndSyncHeadReflogIfMatched { old: None, new }),
+            log
+        );
+    }
     Ok(())
 }
 

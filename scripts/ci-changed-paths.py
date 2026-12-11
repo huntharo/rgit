@@ -239,11 +239,15 @@ def self_test():
          (True, ["src/merge.rs", "src/pack.rs"])),
         # `ssh_argv` imports `transport`, so a transport change re-runs both.
         ("anneal", ["crates/rgit-kernel/src/transport.rs"], (True, ["src/ssh_argv.rs", "src/transport.rs"])),
-        # `oid` has no mutant, but `commit_graph` and `merge` import it.
-        ("anneal", ["crates/rgit-kernel/src/oid.rs"], (True, ["src/commit_graph.rs", "src/merge.rs"])),
-        # No mutant covers `path` or its importers: fail safe to every mutant.
-        ("anneal", ["crates/rgit-kernel/src/path.rs"], full),
-        ("anneal", ["crates/rgit-kernel/src/merge.rs", "crates/rgit-kernel/src/path.rs"], full),
+        # Verified sources select their own mutants and those of their importers.
+        ("anneal", [KERNEL + "src/oid.rs"],
+         (True, ["src/commit_graph.rs", "src/index.rs", "src/merge.rs", "src/oid.rs",
+                 "src/resolve_undo.rs", "src/tree.rs", "src/write_plan.rs"])),
+        ("anneal", [KERNEL + "src/path.rs"],
+         (True, ["src/index.rs", "src/path.rs", "src/tree.rs", "src/write_plan.rs"])),
+        ("anneal", [KERNEL + "src/merge.rs", KERNEL + "src/path.rs"],
+         (True, ["src/index.rs", "src/merge.rs", "src/path.rs", "src/tree.rs", "src/write_plan.rs"])),
+        ("anneal", [KERNEL + "src/refname.rs"], (True, ["src/refname.rs", "src/write_plan.rs"])),
         ("anneal", ["crates/rgit-kernel/src/lib.rs"], full),
         ("anneal", ["crates/rgit-kernel/src/merge.rs", "crates/rgit-kernel/src/lib.rs"], full),
         ("anneal", ["crates/rgit-kernel/Cargo.toml"], full),
@@ -257,12 +261,20 @@ def self_test():
         ("anneal", [".cargo/config.toml"], full),
         ("anneal", ["scripts/ci-changed-paths.py"], full),
     ]
+    # A verified source with no mutant and no covered importers forces a full run.
+    uncovered, covered = "src/uncovered.rs", "src/covered.rs"
+    synthetic = Kernel({uncovered, covered}, {covered}, {})
+    fallback_cases = [
+        ("anneal", [KERNEL + uncovered], full),
+        ("anneal", [KERNEL + covered, KERNEL + uncovered], full),
+    ]
     failures = 0
-    for gate, paths, expected in cases:
-        run, _, sources = decide(gate, paths, kernel)
-        if (run, sources) != expected:
-            failures += 1
-            print(f"FAIL {gate} {paths}: expected {expected}, got {(run, sources)}", file=sys.stderr)
+    for test_kernel, test_cases in ((kernel, cases), (synthetic, fallback_cases)):
+        for gate, paths, expected in test_cases:
+            run, _, sources = decide(gate, paths, test_kernel)
+            if (run, sources) != expected:
+                failures += 1
+                print(f"FAIL {gate} {paths}: expected {expected}, got {(run, sources)}", file=sys.stderr)
     for gate in ("rust-tests", "anneal"):
         for event in ("schedule", "workflow_dispatch", ""):
             os.environ["GITHUB_EVENT_NAME"] = event
@@ -292,7 +304,7 @@ def self_test():
         print("FAIL check_mutations.py mutates an unverified source", file=sys.stderr)
     if failures:
         return 1
-    print(f"ci-changed-paths self-test: {len(cases)} cases passed")
+    print(f"ci-changed-paths self-test: {len(cases) + len(fallback_cases)} cases passed")
     return 0
 
 
