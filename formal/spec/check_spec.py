@@ -13,7 +13,8 @@ SPEC = Path(__file__).resolve().parent
 REPO = SPEC.parent.parent
 LEDGER = "formal/spec/requirements.json"
 FAMILIES = {
-    "OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE", "PARITY",
+    "OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE",
+    "AUDIT", "PARITY",
 }
 REQUIREMENT = re.compile(r"REQ-([A-Z]+)-[0-9]{3}")
 THEOREM = re.compile(r"RgitSpec\.(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*")

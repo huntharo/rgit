@@ -352,8 +352,7 @@ pub fn merge_blob_styled_with_options(
         return Ok(BlobPlan::Clean(ours.concat()));
     }
     let (mut oi, mut ti, mut position) = (0, 0, 0);
-    let mut output = Vec::new();
-    let mut conflict = false;
+    let mut pieces = Vec::new();
     while oi < ours_edits.len() || ti < theirs_edits.len() {
         let oe = ours_edits.get(oi);
         let te = theirs_edits.get(ti);
@@ -379,24 +378,42 @@ pub fn merge_blob_styled_with_options(
                     }
                 }
                 let gap = aligned(&ours_edits[..os], position);
-                append(&mut output, &ours[gap..gap + (start - position)]);
+                push_piece(
+                    &mut pieces,
+                    Piece::Shared(&ours[gap..gap + (start - position)]),
+                );
                 let left = aligned(&ours_edits[..os], start)..aligned(&ours_edits[..oi], end);
                 let right = aligned(&theirs_edits[..ts], start)..aligned(&theirs_edits[..ti], end);
                 let (left_keys, right_keys) =
                     (&ours_keys[left.clone()], &theirs_keys[right.clone()]);
                 let (left, right) = (&ours[left], &theirs[right]);
                 if left_keys == right_keys || options.favor == Favor::Ours {
-                    append(&mut output, left);
+                    push_piece(&mut pieces, Piece::Resolved(left));
                 } else if options.favor == Favor::Theirs {
-                    append(&mut output, right);
+                    push_piece(&mut pieces, Piece::Resolved(right));
                 } else if options.favor == Favor::Union {
-                    append(&mut output, left);
-                    append(&mut output, right);
+                    push_piece(&mut pieces, Piece::Resolved(left));
+                    push_piece(&mut pieces, Piece::Resolved(right));
+                } else if style == ConflictStyle::Merge {
+                    // Git's default style splits a conflict at every run of
+                    // lines both sides share; near conflicts are joined again
+                    // below.
+                    let differences = edits(left_keys, right_keys, &mut work)?;
+                    let mut at = 0;
+                    for edit in &differences {
+                        push_piece(&mut pieces, Piece::Shared(&left[at..edit.base.start]));
+                        pieces.push(Piece::Conflict {
+                            left: left[edit.base.clone()].to_vec(),
+                            right: right[edit.side.clone()].to_vec(),
+                            base: base[start..end].to_vec(),
+                        });
+                        at = edit.base.end;
+                    }
+                    push_piece(&mut pieces, Piece::Shared(&left[at..]));
                 } else {
-                    conflict = true;
-                    // Git's merge and zdiff3 styles place equal leading and
-                    // trailing lines outside marker pairs, even when the base
-                    // range overlapped. diff3 keeps both sides whole.
+                    // zdiff3 places equal leading and trailing lines outside
+                    // marker pairs, even when the base range overlapped.
+                    // diff3 keeps both sides whole.
                     let (prefix, suffix) = if style == ConflictStyle::Diff3 {
                         (0, 0)
                     } else {
@@ -406,42 +423,33 @@ pub fn merge_blob_styled_with_options(
                             common_suffix(&left_keys[prefix..], &right_keys[prefix..]),
                         )
                     };
-                    append(&mut output, &left[..prefix]);
-                    // Markers follow the line ending of the line before them,
-                    // or of every side's first line at the start of the file.
-                    let crlf = match last_line(&output) {
-                        Some(line) => line.ends_with(b"\r\n"),
-                        None => {
-                            base.first().is_some_and(|line| line.ends_with(b"\r\n"))
-                                && [&ours, &theirs].iter().all(|lines| {
-                                    lines.first().is_none_or(|line| line.ends_with(b"\r\n"))
-                                })
-                        }
-                    };
-                    marker(&mut output, b'<', marker_width, ours_label, crlf);
-                    append(&mut output, &left[prefix..left.len() - suffix]);
-                    if style != ConflictStyle::Merge {
-                        marker(&mut output, b'|', marker_width, base_label, crlf);
-                        append(&mut output, &base[start..end]);
-                    }
-                    marker(&mut output, b'=', marker_width, b"", crlf);
-                    append(&mut output, &right[prefix..right.len() - suffix]);
-                    marker(&mut output, b'>', marker_width, theirs_label, crlf);
-                    append(&mut output, &left[left.len() - suffix..]);
+                    push_piece(&mut pieces, Piece::Shared(&left[..prefix]));
+                    pieces.push(Piece::Conflict {
+                        left: left[prefix..left.len() - suffix].to_vec(),
+                        right: right[prefix..right.len() - suffix].to_vec(),
+                        base: base[start..end].to_vec(),
+                    });
+                    push_piece(&mut pieces, Piece::Shared(&left[left.len() - suffix..]));
                 }
                 position = end;
             }
             (Some(o), other) if other.is_none_or(|t| separated(o, t)) => {
                 let gap = aligned(&ours_edits[..oi], position);
-                append(&mut output, &ours[gap..gap + (o.base.start - position)]);
-                append(&mut output, &ours[o.side.clone()]);
+                push_piece(
+                    &mut pieces,
+                    Piece::Shared(&ours[gap..gap + (o.base.start - position)]),
+                );
+                push_piece(&mut pieces, Piece::Resolved(&ours[o.side.clone()]));
                 position = o.base.end;
                 oi += 1;
             }
             (_, Some(t)) => {
                 let gap = aligned(&ours_edits[..oi], position);
-                append(&mut output, &ours[gap..gap + (t.base.start - position)]);
-                append(&mut output, &theirs[t.side.clone()]);
+                push_piece(
+                    &mut pieces,
+                    Piece::Shared(&ours[gap..gap + (t.base.start - position)]),
+                );
+                push_piece(&mut pieces, Piece::Resolved(&theirs[t.side.clone()]));
                 position = t.base.end;
                 ti += 1;
             }
@@ -449,12 +457,105 @@ pub fn merge_blob_styled_with_options(
         }
     }
     let gap = aligned(&ours_edits, position);
-    append(&mut output, &ours[gap..]);
+    push_piece(&mut pieces, Piece::Shared(&ours[gap..]));
+    if style == ConflictStyle::Merge {
+        pieces = join_near_conflicts(pieces);
+    }
+    let mut output = Vec::new();
+    let mut conflict = false;
+    for piece in pieces {
+        let (left, right, base_lines) = match piece {
+            Piece::Shared(lines) | Piece::Resolved(lines) => {
+                append(&mut output, lines);
+                continue;
+            }
+            Piece::Conflict { left, right, base } => (left, right, base),
+        };
+        conflict = true;
+        // Markers follow the line ending of the line before them, or of
+        // every side's first line at the start of the file.
+        let crlf = match last_line(&output) {
+            Some(line) => line.ends_with(b"\r\n"),
+            None => {
+                base.first().is_some_and(|line| line.ends_with(b"\r\n"))
+                    && [&ours, &theirs]
+                        .iter()
+                        .all(|lines| lines.first().is_none_or(|line| line.ends_with(b"\r\n")))
+            }
+        };
+        marker(&mut output, b'<', marker_width, ours_label, crlf);
+        append(&mut output, &left);
+        if style != ConflictStyle::Merge {
+            marker(&mut output, b'|', marker_width, base_label, crlf);
+            append(&mut output, &base_lines);
+        }
+        marker(&mut output, b'=', marker_width, b"", crlf);
+        append(&mut output, &right);
+        marker(&mut output, b'>', marker_width, theirs_label, crlf);
+    }
     Ok(if conflict {
         BlobPlan::Conflict(output)
     } else {
         BlobPlan::Clean(output)
     })
+}
+
+/// One region of a blob merge in output order.
+enum Piece<'a> {
+    /// Lines every side keeps unchanged, including lines both sides of a
+    /// conflict share.
+    Shared(&'a [&'a [u8]]),
+    /// Lines that one side (or a strategy option) changed cleanly.
+    Resolved(&'a [&'a [u8]]),
+    Conflict {
+        left: Vec<&'a [u8]>,
+        right: Vec<&'a [u8]>,
+        base: Vec<&'a [u8]>,
+    },
+}
+
+fn push_piece<'a>(pieces: &mut Vec<Piece<'a>>, piece: Piece<'a>) {
+    if !matches!(piece, Piece::Shared([]) | Piece::Resolved([])) {
+        pieces.push(piece);
+    }
+}
+
+/// Git's default (non-diff3) merge joins two conflicts when at most three
+/// shared lines, and no clean change, separate them. The shared lines count
+/// those both sides of a conflict keep at its edges. Joined conflicts carry
+/// the separating lines on both sides.
+fn join_near_conflicts<'a>(pieces: Vec<Piece<'a>>) -> Vec<Piece<'a>> {
+    let mut result: Vec<Piece<'a>> = Vec::with_capacity(pieces.len());
+    // Shared runs directly after the last conflict in `result`.
+    let mut held: Vec<&'a [&'a [u8]]> = Vec::new();
+    for piece in pieces {
+        let after_conflict = matches!(result.last(), Some(Piece::Conflict { .. }));
+        match piece {
+            Piece::Shared(lines) if after_conflict => held.push(lines),
+            Piece::Conflict {
+                left: next_left,
+                right: next_right,
+                base: next_base,
+            } if after_conflict && held.iter().map(|lines| lines.len()).sum::<usize>() <= 3 => {
+                if let Some(Piece::Conflict { left, right, base }) = result.last_mut() {
+                    for lines in held.drain(..) {
+                        left.extend_from_slice(lines);
+                        right.extend_from_slice(lines);
+                        base.extend_from_slice(lines);
+                    }
+                    left.extend(next_left);
+                    right.extend(next_right);
+                    base.extend(next_base);
+                }
+            }
+            piece => {
+                result.extend(held.drain(..).map(Piece::Shared));
+                result.push(piece);
+            }
+        }
+    }
+    result.extend(held.drain(..).map(Piece::Shared));
+    result
 }
 
 /// The side index of base line `position`, given every edit that ends at

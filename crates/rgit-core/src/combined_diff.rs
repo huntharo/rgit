@@ -232,10 +232,12 @@ fn range(before: usize, count: usize) -> String {
     format!("{},{count}", before + 1)
 }
 
+/// Git's combined format ends an unterminated last line without the
+/// "\ No newline at end of file" marker that two-way patches carry.
 fn push_line(out: &mut Vec<u8>, line: &[u8]) {
     out.extend_from_slice(line);
     if !line.ends_with(b"\n") {
-        out.extend_from_slice(b"\n\\ No newline at end of file\n");
+        out.push(b'\n');
     }
 }
 

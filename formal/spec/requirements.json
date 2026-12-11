@@ -3247,10 +3247,10 @@
       "lean_theorem": "RgitSpec.Merge.styles_share_the_base"
     },
     "REQ-MERGE-594": {
-      "statement": "Seeded conflicts agree on cleanliness across styles, zdiff3 without base sections equals the merge style, and every style resolves to the same ours and theirs files.",
+      "statement": "Seeded conflicts agree on cleanliness across styles and every style resolves to the same ours and theirs files; only the merge style splits conflicts at shared lines and joins conflicts separated by at most three lines, as C Git does.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-kernel/tests/conflict_style.rs::seeded_styles_agree_on_cleanliness_sides_and_zdiff3_is_merge_plus_base"
+      "rust_symbol": "crates/rgit-kernel/tests/conflict_style.rs::seeded_styles_agree_on_cleanliness_and_sides"
     },
     "REQ-MERGE-595": {
       "statement": "An unknown merge.conflictStyle is refused before any merge write.",
@@ -3401,6 +3401,48 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::maintainer_commands_match_c_git"
+    },
+    "REQ-AUDIT-950": {
+      "statement": "The default merge conflict style splits conflicts at lines both sides share and joins conflicts separated by at most three shared lines and no clean change, so merge and cherry-pick write C Git's conflict text and rerere conflict IDs across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::merge_and_cherry_pick_join_near_conflicts_like_c_git"
+    },
+    "REQ-AUDIT-951": {
+      "statement": "Rerere resolutions recorded by C Git replay in rgit merges, and resolutions recorded by rgit replay in C Git merges, for files with several nearby conflicts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::rerere_resolutions_replay_across_c_git_and_rgit"
+    },
+    "REQ-AUDIT-952": {
+      "statement": "Combined worktree diffs of a stopped merge report binary conflicts as Binary files differ and end unterminated lines without a no-newline marker, matching C Git output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::combined_diff_of_a_stopped_merge_reports_binary_conflicts"
+    },
+    "REQ-AUDIT-953": {
+      "statement": "diff --check of a stopped merge checks each unmerged path's ours stage, or the compared tree, against its worktree file and exits 2 on leftover conflict markers, as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::diff_check_reports_conflict_markers_in_unmerged_paths"
+    },
+    "REQ-AUDIT-954": {
+      "statement": "Diffs against a tree compare an unmerged path's worktree file, and patches against the index name it as an unmerged path, matching C Git output and status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::diff_against_tree_or_index_handles_unmerged_paths"
+    },
+    "REQ-AUDIT-955": {
+      "statement": "A leading + on a push refspec forces only its destination, alone or in an atomic push, while other non-fast-forward refspecs stay rejected, matching C Git remote refs on both backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::push_plus_refspec_forces_only_its_destination"
+    },
+    "REQ-AUDIT-956": {
+      "statement": "A C Git split index with an untracked cache reads through rgit with pathspec magic, and rgit rewrites keep the split index readable by C Git across both hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::split_index_untr_and_pathspec_magic_round_trip_with_c_git"
     },
     "REQ-PARITY-950": {
       "statement": "Bisect start --no-checkout keeps HEAD, index and worktree untouched, records the candidate in BISECT_HEAD (a file or a reftable pseudo-ref), marks it when no revision is given, tests it under bisect run and removes it on reset.",
