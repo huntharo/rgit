@@ -2049,6 +2049,9 @@ rgit-only behavior; C Git has no equivalent. See
   run holds `rgit-cow-ledger.lock`. Interrupted runs leave
   `.rgit-reshare-<suffix>-<digest>` entries, which the next run deletes only
   after verifying the digest. Anything unproven is kept and reported.
+  Cleanliness and duplicate grouping hash file content, so a same-size
+  `MAP_SHARED` edit is skipped even when `lstat` is unchanged. Native APFS
+  live and final-unmap gates cover this.
 - Differences and limits: macOS ACLs are inherited from a donor. Windows
   has no reflink path, so `always` and `reshare` are refused there. Run
   `reshare` from the main worktree when linked worktrees use reftable,

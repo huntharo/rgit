@@ -171,6 +171,33 @@ The fixtures rewrite their starting files, because a Git build may already
 reflink identical blobs. Volumes that cannot clone skip only the sharing
 assertions, and say so.
 
-Outstanding: the native live writable-mmap and final-unmap APFS gates
-(PWR-174) for the reshare write workflow, and a model-based oracle over
-reshare interleavings.
+### Native APFS mapping gates (PWR-174)
+
+`native_apfs_live_and_final_unmap_reshare_gates` (REQ-FS-981) runs
+`tests/support/reshare_mmap.py` on SHA-1/files and SHA-256/reftable. Like
+the status gate, it maps a clean duplicate in a linked worktree with libc
+`mmap(PROT_READ|PROT_WRITE, MAP_SHARED)`, closes the mapper file descriptor
+(checked with `EBADF`), and never calls `msync` or `fsync`.
+
+1. A baseline dry run must offer the mapped file as a candidate.
+2. The helper edits the file through the mapping without changing its size.
+   An independent reader must see the new bytes.
+3. In the live phase, the mapping stays open. The observed `mtime` and
+   `ctime` did not change, so `lstat` cannot reveal the edit. In the
+   final-unmap phase, the helper unmaps before any rgit process runs.
+4. A dry run and a live reshare must both report the file as
+   `skipped …: modified` and must not offer or replace it. The same live run
+   must still reshare an unmapped duplicate in that worktree.
+5. Afterwards, the file must keep its inode at its path and still hold the
+   edited bytes. In the live phase, a further write through the mapping must
+   be visible to an independent reader, which proves that the mapping still
+   backs the path.
+
+The Rust test then checks the final bytes after every process has exited,
+the ` M big.bin` reported by C Git, the clean donor and the extent sharing.
+An anti-vacuity mutation shows the gate is effective: grouping by index blob
+instead of content digest, with the dirty check removed, fails both phases
+because the dry run offers the edit. The gate depends on content hashing,
+not on metadata.
+
+Outstanding: a model-based oracle over reshare interleavings.

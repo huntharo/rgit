@@ -541,8 +541,10 @@ pub(super) mod probe {
         .into_bytes()
     }
 
-    /// Permission bits an ordinary `0o777` checkout creation gets here.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Permission bits an ordinary `0o777` checkout creation gets here. Only
+    /// macOS clones inherit donor permissions; Linux `FICLONE` fills a file
+    /// rgit created itself.
+    #[cfg(target_os = "macos")]
     pub(in super::super) fn permissions(dir: &Anchor) -> Result<u32, Error> {
         let name = name("mode");
         let file = dir.create_new(&name, 0o777)?;

@@ -3662,16 +3662,16 @@
       "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::parallel_indexed_clone_preserves_all_pack_records"
     },
     "REQ-FS-980": {
-      "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, and the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats.",
+      "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::checkout_paths_clone_verified_donors_across_the_parity_matrix"
     },
     "REQ-FS-981": {
-      "statement": "Writing a cloned worktree file never changes its donor, and writing a donor never changes the clone.",
+      "statement": "Native APFS gates for worktree reshare: a same-size MAP_SHARED edit of a clean duplicate, made through a mapping whose file descriptor is closed and that leaves lstat unchanged, is detected by both a dry run and a live reshare while the mapping is live and after the final unmap; the edited file is skipped, keeps its inode at its path, and its bytes are preserved.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::checkout_paths_clone_verified_donors_across_the_parity_matrix"
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::native_apfs_live_and_final_unmap_reshare_gates"
     },
     "REQ-FS-982": {
       "statement": "A local clone's checkout uses the worktrees of the local repository named by remote.origin.url as verified donors, with the same byte and mode identity as an ordinary checkout.",

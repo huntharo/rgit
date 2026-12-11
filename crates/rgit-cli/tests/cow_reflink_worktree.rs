@@ -866,3 +866,93 @@ fn reshare_refuses_concurrent_runs_and_skips_unopenable_worktrees() -> Result {
     assert!(!text.contains("linked/big.bin from"), "{text}");
     Ok(())
 }
+
+/// Native APFS `MAP_SHARED` gate for the reshare write workflow (PWR-174).
+/// `support/reshare_mmap.py` edits a clean duplicate through a mapping whose
+/// file descriptor is already closed, without msync or fsync, and requires a
+/// dry run and a live reshare to skip it. This test then checks the final
+/// state with C Git and the independent extent probe.
+#[cfg(target_os = "macos")]
+fn native_apfs_reshare_gate(phase: &str) -> Result {
+    for (hash, refs) in [("sha1", "files"), ("sha256", "reftable")] {
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        let probe = Probe::new(&root);
+        if !probe.cow {
+            eprintln!("SKIP: native APFS reshare {phase} gate needs a cloning volume");
+            return Ok(());
+        }
+        let (main, linked) = duplicated(&root, hash, refs)?;
+        let original = fs::read(main.join("big.bin"))?;
+        let mut helper = Command::new("python3")
+            .arg("-I")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/reshare_mmap.py"))
+            .arg(env!("CARGO_BIN_EXE_rgit"))
+            .arg(&main)
+            .arg(&linked)
+            .arg(phase)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", main.join("no-global-config"))
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("RGIT_FAILPOINT")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let start = Instant::now();
+        while helper.try_wait()?.is_none() {
+            if start.elapsed() > Duration::from_secs(120) {
+                helper.kill()?;
+                return Err(format!("reshare {phase} gate timed out").into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = helper.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{hash}/{refs} {phase}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let evidence = String::from_utf8(output.stdout)?;
+        eprintln!("{hash}/{refs}: {evidence}");
+        if evidence.starts_with("SKIP:") {
+            return Ok(());
+        }
+        assert!(evidence.starts_with("PASS: APFS reshare"), "{evidence}");
+        let mut expected = original.clone();
+        expected[..4096].iter_mut().for_each(|byte| *byte ^= 0xff);
+        if phase == "live" {
+            expected[4096..8192]
+                .iter_mut()
+                .for_each(|byte| *byte ^= 0x0f);
+        }
+        // The edit survives every process exiting and the last unmap.
+        assert_eq!(fs::read(linked.join("big.bin"))?, expected, "{hash}/{refs}");
+        assert_eq!(fs::read(main.join("big.bin"))?, original);
+        let status = git(&linked, &["status", "--porcelain", "--untracked-files=no"])?;
+        assert_eq!(status.stdout, b" M big.bin\n", "{hash}/{refs}");
+        clean(&main)?;
+        probe.assert_sharing(&main.join("big.bin"), &linked.join("big.bin"), false);
+        probe.assert_sharing(&main.join("tool.sh"), &linked.join("tool.sh"), true);
+        // A later run still leaves the edited copy alone.
+        let again = rgit(&main, &["worktree", "reshare", "--dry-run", "--verbose"])?;
+        assert!(
+            reshare_lines(&again).contains("big.bin: modified"),
+            "{}",
+            reshare_lines(&again)
+        );
+    }
+    Ok(())
+}
+
+/// Live writable mapping, then final unmap, each with a closed mapper fd.
+#[test]
+fn native_apfs_live_and_final_unmap_reshare_gates() -> Result {
+    #[cfg(target_os = "macos")]
+    for phase in ["live", "final-unmap"] {
+        native_apfs_reshare_gate(phase)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    eprintln!("SKIP: native APFS live and final-unmap reshare gates require macOS");
+    Ok(())
+}
