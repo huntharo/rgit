@@ -175,11 +175,15 @@ pub(crate) fn read_directory_file(
         .map_or(&[][..], |end| &name[..end]);
     if !parent.is_empty() {
         match worktree.lstat(parent) {
-            // Directories are read; a linked parent stays refused by the
+            // Only a missing parent or one replaced by a regular file holds
+            // no rules. Directories are read, and links or reparse points
+            // (Windows junctions report `Other`) stay refused by the
             // anchored open below.
-            Ok(Some(meta))
-                if matches!(meta.kind, crate::fsx::Kind::Dir | crate::fsx::Kind::Symlink) => {}
-            Ok(_) => return Ok(None),
+            Ok(None) => return Ok(None),
+            Ok(Some(meta)) if matches!(meta.kind, crate::fsx::Kind::File { .. }) => {
+                return Ok(None);
+            }
+            Ok(Some(_)) => {}
             Err(crate::Error::Io(error))
                 if matches!(
                     error.kind(),
