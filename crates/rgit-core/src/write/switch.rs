@@ -30,6 +30,7 @@ use super::{
         LocalRepository, WorkflowError, boxed, headers, join, missing, parents, parse_oid, read,
         read_commit,
     },
+    cow::{DonorFile, Donors},
     failpoint,
     object::unique_suffix,
 };
@@ -850,9 +851,15 @@ impl Checkout {
         Ok(())
     }
 
-    pub(super) fn apply(&self, wt: &Anchor, clone_from: Option<&Anchor>) -> Result<(), Error> {
+    /// Publish the planned worktree changes. `donors` lets regular files be
+    /// materialized as verified copy-on-write clones (decision 0011).
+    pub(super) fn apply(&self, wt: &Anchor, donors: Option<&Donors>) -> Result<(), Error> {
         self.confirm(wt)?;
-        self.apply_inner(wt, clone_from).map_err(|source| {
+        let result = self.apply_inner(wt, donors);
+        if let Some(donors) = donors {
+            donors.flush();
+        }
+        result.map_err(|source| {
             WorkflowError::Interrupted {
                 stage: "worktree publication began; reset --hard to the desired commit to recover",
                 source,
@@ -861,7 +868,7 @@ impl Checkout {
         })
     }
 
-    fn apply_inner(&self, wt: &Anchor, clone_from: Option<&Anchor>) -> Result<(), Error> {
+    fn apply_inner(&self, wt: &Anchor, donors: Option<&Donors>) -> Result<(), Error> {
         for path in &self.remove {
             if let Some(Some(expected)) = self.observed.get(path)
                 && expected.kind != Kind::Dir
@@ -914,8 +921,16 @@ impl Checkout {
                 .filter(|meta| meta.kind != Kind::Dir);
             require_identity(parent, leaf, expected)?;
             self.confirm_leaf(path, parent, leaf)?;
-            let clone_source = clone_from.and_then(|source| clone_candidate(source, path, change));
-            publish_file(parent, leaf, change, expected, clone_source.as_ref(), None)?;
+            let donor = donors
+                .map(|donors| donors.candidate(path, change.leaf, change.data.len()))
+                .transpose()?
+                .flatten();
+            let clone = donors.zip(donor.as_ref());
+            if publish_file(parent, leaf, change, expected, clone, None)?
+                && let Some((donors, donor)) = clone
+            {
+                donors.record(parent, leaf, donor);
+            }
             failpoint("checkout.after-leaf")?;
         }
         Ok(())
@@ -1330,23 +1345,6 @@ fn file_matches(file: File, expected: &[u8]) -> Result<bool, Error> {
     Ok(bytes == expected)
 }
 
-fn clone_candidate(source: &Anchor, path: &[u8], change: &Change) -> Option<File> {
-    if change.leaf.mode == 0o120000 {
-        return None;
-    }
-    let (file, meta) = source.open_read(path).ok()?;
-    if meta.kind
-        != (Kind::File {
-            executable: change.leaf.mode == 0o100755,
-        })
-        || meta.len != change.data.len() as u64
-        || !file_matches(file.try_clone().ok()?, &change.data).ok()?
-    {
-        return None;
-    }
-    Some(file)
-}
-
 pub(super) fn replace_regular(
     wt: &Anchor,
     path: &[u8],
@@ -1371,23 +1369,27 @@ pub(super) fn replace_regular(
         None,
         Some(previous),
     )
+    .map(|_| ())
 }
 
+/// Publish one leaf through a private temporary entry; true when the entry
+/// was a verified clone of the donor.
 fn publish_file(
     parent: &Anchor,
     leaf: &[u8],
     change: &Change,
     expected: Option<Meta>,
-    clone_source: Option<&File>,
+    clone: Option<(&Donors, &DonorFile)>,
     previous: Option<&[u8]>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let temp = format!(".rgit-checkout-{}", unique_suffix());
     let temp = temp.as_bytes();
-    if change.leaf.mode == 0o120000 {
+    let cloned = if change.leaf.mode == 0o120000 {
         parent.symlink(&change.data, temp)?;
+        false
     } else {
-        write_file(parent, temp, change, clone_source)?;
-    }
+        write_file(parent, temp, change, clone)?
+    };
     let result = (|| {
         require_identity(parent, leaf, expected)?;
         if let Some(previous) = previous {
@@ -1406,32 +1408,19 @@ fn publish_file(
     if result.is_err() {
         let _ = parent.unlink(temp);
     }
-    result
+    result.map(|()| cloned)
 }
 
 fn write_file(
     parent: &Anchor,
     name: &[u8],
     change: &Change,
-    source: Option<&File>,
-) -> Result<(), Error> {
-    #[cfg(target_os = "macos")]
-    if let Some(source) = source
-        && parent.try_clone_new_file(source, name)?
+    clone: Option<(&Donors, &DonorFile)>,
+) -> Result<bool, Error> {
+    if let Some((donors, donor)) = clone
+        && donors.materialize(parent, name, &change.data, change.leaf.mode, donor)?
     {
-        let result = (|| {
-            let (file, _) = parent.open_read(name)?;
-            if file_matches(file.try_clone()?, &change.data)? {
-                file.sync_all()?;
-                return Ok(true);
-            }
-            Ok::<_, Error>(false)
-        })();
-        if matches!(result, Ok(true)) {
-            return Ok(());
-        }
-        parent.unlink(name)?;
-        result?;
+        return Ok(true);
     }
     let mode = if change.leaf.mode == 0o100755 {
         0o777
@@ -1440,19 +1429,6 @@ fn write_file(
     };
     let mut file = parent.create_new(name, mode)?;
     let result = (|| {
-        #[cfg(all(
-            target_os = "linux",
-            not(any(target_arch = "sparc", target_arch = "sparc64"))
-        ))]
-        if let Some(source) = source
-            && crate::fsx::try_clone_file_data(source, &file)?
-        {
-            if file_matches(parent.open_read(name)?.0, &change.data)? {
-                return Ok(file.sync_all()?);
-            }
-            file.set_len(0)?;
-        }
-        let _ = source;
         file.write_all(&change.data)?;
         Ok(file.sync_all()?)
     })();
@@ -1460,5 +1436,5 @@ fn write_file(
         drop(file);
         let _ = parent.unlink(name);
     }
-    result
+    result.map(|()| false)
 }

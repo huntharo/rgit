@@ -33,6 +33,8 @@ mod bisect_filters_branch_base;
 mod config_branch_worktree_diff;
 mod config_execution;
 mod conformance;
+#[cfg(unix)]
+mod cow_reflink_worktree;
 mod daily_workflows;
 mod diff;
 mod diff_cli;

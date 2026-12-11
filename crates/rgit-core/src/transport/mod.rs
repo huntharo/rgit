@@ -10,7 +10,7 @@ pub use credential::cache as credential_cache;
 pub use credential::plumbing::{Credential, credential, credential_store};
 pub use credential::{CREDENTIAL_LIMIT, CredentialOperation, CredentialRunner};
 mod local;
-mod local_clone;
+pub(crate) mod local_clone;
 pub(crate) mod promisor;
 mod push;
 mod remote;

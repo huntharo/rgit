@@ -36,6 +36,8 @@ const LOCKED: &[u8] = b"locked";
 
 mod lifecycle;
 pub use lifecycle::PrunedWorktree;
+mod reshare;
+pub use reshare::{ReshareItem, ReshareReport, ReshareSkip};
 
 pub struct Worktree {
     pub path: PathBuf,
@@ -72,6 +74,22 @@ impl LocalRepository {
                 .map(|linked| linked.info),
         );
         Ok(worktrees)
+    }
+
+    /// Every non-bare, present worktree with its per-worktree Git
+    /// directory (the common directory for the main worktree).
+    pub(super) fn worktree_gitdirs(&self) -> Result<Vec<(PathBuf, Anchor)>, Error> {
+        let mut out = Vec::new();
+        let main = self.main_worktree()?;
+        if !main.bare {
+            out.push((main.path, self.common.clone()));
+        }
+        for linked in self.linked_worktrees()? {
+            if !linked.info.prunable {
+                out.push((linked.info.path, linked.admin));
+            }
+        }
+        Ok(out)
     }
 
     fn worktree_head(&self, git: &Anchor) -> Result<Head, Error> {
@@ -207,8 +225,9 @@ impl LocalRepository {
         Ok(())
     }
 
-    /// Add a linked checkout, attempting a reflink for each identical regular
-    /// worktree file. Missing reflink support falls back to verified blob bytes.
+    /// Add a linked checkout, cloning each regular file from a verified donor
+    /// worktree on the same copy-on-write volume (decision 0011). Missing
+    /// reflink support or an unproven donor falls back to blob bytes.
     pub fn add_worktree(&self, path: &Path, target: WorktreeTarget<'_>) -> Result<(), Error> {
         self.add_worktree_with(path, target, None)
     }
@@ -311,6 +330,7 @@ impl LocalRepository {
         let db = self.store.object_database().map_err(boxed)?;
         let paths = target.keys().cloned().collect::<BTreeSet<_>>();
         let plan = Checkout::new(self, None, &Default::default(), &target, &paths, false, &db)?;
+        let donors = super::cow::Donors::discover(self, &parent, false, &target)?;
         let signature = self.log_identity()?;
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;
@@ -345,7 +365,7 @@ impl LocalRepository {
         let result = (|| {
             let wt = &wt_stage.dir;
             let admin = &admin_stage.dir;
-            plan.apply(wt, self.wt.as_ref())?;
+            plan.apply(wt, donors.as_ref())?;
             put(wt, b".git", &pointer)?;
             put(admin, b"gitdir", &[backlink.as_slice(), b"\n"].concat())?;
             put(admin, b"commondir", b"../..\n")?;

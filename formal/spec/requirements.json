@@ -3780,6 +3780,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::parallel_indexed_clone_preserves_all_pack_records"
+    },
+    "REQ-FS-980": {
+      "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::checkout_paths_clone_verified_donors_across_the_parity_matrix"
+    },
+    "REQ-FS-981": {
+      "statement": "Native APFS gates for worktree reshare: a same-size MAP_SHARED edit of a clean duplicate, made through a mapping whose file descriptor is closed and that leaves lstat unchanged, is detected by both a dry run and a live reshare while the mapping is live and after the final unmap; the edited file is skipped, keeps its inode at its path, and its bytes are preserved.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::native_apfs_live_and_final_unmap_reshare_gates"
+    },
+    "REQ-FS-982": {
+      "statement": "A local clone's checkout uses the worktrees of the local repository named by remote.origin.url as verified donors, with the same byte and mode identity as an ordinary checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::local_clone_checkout_clones_from_the_origin_worktree"
+    },
+    "REQ-FS-983": {
+      "statement": "rgit.cowCheckout=never and volumes that refuse cloning fall back to ordinary byte writes; always refuses before the first write on such a volume; an invalid value is refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::never_mode_and_unsupported_volumes_fall_back_to_ordinary_writes"
+    },
+    "REQ-FS-984": {
+      "statement": "Files converted by eol, ident and clean/smudge filters share extents only with a donor whose attribute sources and conversion configuration match the target and whose clone reads back as the exact converted bytes; a differing attribute file or a dirty donor of equal length never reaches the checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::converted_files_share_only_with_matching_attributes_and_bytes"
+    },
+    "REQ-FS-985": {
+      "statement": "A donor modified in place after it was opened and before it was cloned fails the read-back proof, and the checkout publishes the blob's bytes instead.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::a_donor_modified_mid_clone_never_reaches_the_checkout"
+    },
+    "REQ-FS-986": {
+      "statement": "worktree reshare --dry-run reports duplicate clean tracked files and their bytes without changing any file; a live reshare replaces them with clones that keep the target's permissions and modification time, never touches dirty, untracked or hard-linked files, and a repeated dry run reports nothing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::reshare_dry_run_reports_then_live_run_shares_and_protects_files"
+    },
+    "REQ-FS-987": {
+      "statement": "A reshare interrupted at any failpoint leaves every tracked file with its bytes; the next run deletes a private entry only when its bytes hash to the digest in its name and retains any other.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::reshare_crashes_never_lose_bytes_and_recover_on_the_next_run"
+    },
+    "REQ-FS-988": {
+      "statement": "A live reshare refuses to run while another holds the ledger lock, a dry run takes no lock, and a path with conflict stages is never a reshare candidate.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::reshare_refuses_concurrent_runs_and_skips_unopenable_worktrees"
+    },
+    "REQ-FS-989": {
+      "statement": "The copy-on-write sharing ledger round-trips its records and rejects a missing header or malformed record, so a damaged ledger only causes verified work to be repeated.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/cow.rs::records_round_trip_and_reject_damage"
     }
   }
 }

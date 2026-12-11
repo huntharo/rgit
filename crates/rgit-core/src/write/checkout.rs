@@ -317,6 +317,7 @@ impl LocalRepository {
             checkout.require_clean_tree(self, wt, &source, &db)?;
         }
         checkout.refuse_untracked_overwrites(&source)?;
+        let donors = super::cow::Donors::discover(self, wt, true, &target)?;
         self.sync_object(id)?;
 
         let old_label = match &old {
@@ -355,7 +356,7 @@ impl LocalRepository {
                     Some(&bytes),
                 )?;
             }
-            checkout.apply(wt, None)?;
+            checkout.apply(wt, donors.as_ref())?;
             failpoint("switch.after-worktree")?;
             index_lock.publish_synced()?;
             failpoint("switch.after-index")

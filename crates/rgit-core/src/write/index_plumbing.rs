@@ -238,7 +238,8 @@ impl Repository {
             if !reset {
                 plan.refuse_untracked_overwrites(&before)?;
             }
-            Some((wt, plan))
+            let donors = super::cow::Donors::discover(&local, wt, true, &after)?;
+            Some((wt, plan, donors))
         } else {
             None
         };
@@ -247,8 +248,8 @@ impl Repository {
         let lock = prepare(&anchors.git, &snapshot, &bytes)?;
         failpoint("read-tree.before-worktree")?;
         confirm(&anchors.git, &snapshot, &lock)?;
-        if let Some((wt, checkout)) = checkout {
-            checkout.apply(wt, None)?;
+        if let Some((wt, checkout, donors)) = checkout {
+            checkout.apply(wt, donors.as_ref())?;
             let finish = || {
                 failpoint("read-tree.after-worktree")?;
                 confirm(&anchors.git, &snapshot, &lock)?;

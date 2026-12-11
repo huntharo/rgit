@@ -105,15 +105,8 @@ impl LocalRepository {
             )?;
             let plan = if mode == ResetMode::Hard {
                 let paths = paths.difference(&visibility.outside).cloned().collect();
-                Some(Checkout::new(
-                    self,
-                    Some(wt),
-                    &source,
-                    &target,
-                    &paths,
-                    false,
-                    &db,
-                )?)
+                let plan = Checkout::new(self, Some(wt), &source, &target, &paths, false, &db)?;
+                Some((plan, super::cow::Donors::discover(self, wt, true, &target)?))
             } else {
                 for leaf in target.values() {
                     let object = db.read(leaf.oid).map_err(boxed)?;
@@ -142,8 +135,8 @@ impl LocalRepository {
                 lock.sync_content()?;
                 failpoint("reset.before-worktree")?;
                 lock.confirm_ownership()?;
-                if let (Some(wt), Some(plan)) = (wt, plan) {
-                    plan.apply(wt, None)?;
+                if let (Some(wt), Some((plan, donors))) = (wt, plan) {
+                    plan.apply(wt, donors.as_ref())?;
                 }
                 failpoint("reset.after-worktree")?;
                 lock.publish_synced()?;
@@ -214,8 +207,8 @@ impl LocalRepository {
             lock.confirm_ownership()?;
         }
 
-        if let (Some(wt), Some((_, Some(plan)))) = (wt, &checkout) {
-            plan.apply(wt, None)?;
+        if let (Some(wt), Some((_, Some((plan, donors))))) = (wt, &checkout) {
+            plan.apply(wt, donors.as_ref())?;
         }
         let finish = || {
             failpoint("reset.after-worktree")?;
