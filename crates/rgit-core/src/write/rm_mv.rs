@@ -99,11 +99,18 @@ impl LocalRepository {
             })
             .collect::<Vec<_>>();
         let records = state.resolve_undo.after_entries(&next);
-        let bytes = encode_index_with(
-            self.hash(),
-            self.index_version(snapshot.bytes())?,
-            &next,
-            &records,
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.store,
+            &self.git,
+            snapshot.bytes(),
+            encode_index_with(
+                self.hash(),
+                self.index_version(snapshot.bytes())?,
+                &next,
+                &records,
+            )?,
+            crate::SplitRequest::Config,
+            crate::UntrackedRequest::Config,
         )?;
         let plan = if cached {
             None

@@ -199,6 +199,11 @@ struct StashPush {
     message: Option<OsString>,
     #[arg(short = 'u', long)]
     include_untracked: bool,
+    /// Leave changes already added to the index intact.
+    #[arg(short = 'k', long, overrides_with = "no_keep_index")]
+    keep_index: bool,
+    #[arg(long, overrides_with = "keep_index")]
+    no_keep_index: bool,
 }
 
 #[derive(Subcommand)]
@@ -218,16 +223,22 @@ enum StashCommand {
         stash: String,
     },
     Apply {
-        #[arg(default_value = "stash@{0}")]
-        stash: String,
+        #[arg(long)]
+        index: bool,
+        stash: Option<String>,
     },
     Pop {
-        #[arg(default_value = "stash@{0}")]
-        stash: String,
+        #[arg(long)]
+        index: bool,
+        stash: Option<String>,
     },
     Drop {
-        #[arg(default_value = "stash@{0}")]
-        stash: String,
+        stash: Option<String>,
+    },
+    /// Check out a new branch at the stash base and apply the entry there.
+    Branch {
+        branch: OsString,
+        stash: Option<String>,
     },
     Clear,
 }
@@ -657,7 +668,9 @@ pub fn run(
             LocalRepository::discover_tags(directory)?
                 .move_path(&paths[0], &paths[1], args.force)?;
         }
-        Command::Daily(DailyCommand::Stash(args)) => stash(args, directory, out)?,
+        Command::Daily(DailyCommand::Stash(args)) => {
+            return stash(args, directory, overrides, out).map(Some);
+        }
         Command::Daily(DailyCommand::Remote(args)) => {
             remote(args, &LocalRepository::discover_tags(directory)?, out)?
         }
@@ -859,7 +872,12 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
     Ok(())
 }
 
-fn stash(args: &Stash, directory: &Path, out: &mut impl Write) -> Result<()> {
+fn stash(
+    args: &Stash,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<u8> {
     let local = LocalRepository::discover_tags(directory)?;
     let push =
         |options: &StashPush, description: Option<&OsString>, out: &mut dyn Write| -> Result<()> {
@@ -874,6 +892,7 @@ fn stash(args: &Stash, directory: &Path, out: &mut impl Write) -> Result<()> {
             if let Some(summary) = local.push_stash(
                 message,
                 options.include_untracked,
+                options.keep_index,
                 &identity(&repo, "AUTHOR", now)?,
                 &identity(&repo, "COMMITTER", now)?,
             )? {
@@ -885,7 +904,9 @@ fn stash(args: &Stash, directory: &Path, out: &mut impl Write) -> Result<()> {
             }
             Ok(())
         };
-    if args.command.is_some() && (args.options.include_untracked || args.options.message.is_some())
+    let top = &args.options;
+    if args.command.is_some()
+        && (top.include_untracked || top.message.is_some() || top.keep_index || top.no_keep_index)
     {
         return Err("place stash push options after the subcommand".into());
     }
@@ -912,23 +933,54 @@ fn stash(args: &Stash, directory: &Path, out: &mut impl Write) -> Result<()> {
             let diff = Repository::discover_history(directory)?.history_diff(base, entry, style)?;
             pretty::diff(out, &diff)?;
         }
-        Some(StashCommand::Apply { stash }) => {
-            local.apply_stash(stash_number(stash)?, false)?;
+        Some(StashCommand::Apply { index, stash }) => {
+            local.apply_stash(stash_selector(stash.as_deref())?, false, *index)?;
         }
-        Some(StashCommand::Pop { stash }) => {
-            let index = stash_number(stash)?;
-            if let Some(entry) = local.apply_stash(index, true)? {
-                writeln!(out, "Dropped stash@{{{index}}} ({})", entry.id)?;
+        Some(StashCommand::Pop { index, stash }) => {
+            let number = stash_selector(stash.as_deref())?;
+            if let Some(entry) = local.apply_stash(number, true, *index)? {
+                dropped(out, stash.as_deref(), number, &entry.id)?;
             }
         }
         Some(StashCommand::Drop { stash }) => {
-            let index = stash_number(stash)?;
-            let id = local.drop_stash(index)?;
-            writeln!(out, "Dropped stash@{{{index}}} ({id})")?;
+            let number = stash_selector(stash.as_deref())?;
+            let id = local.drop_stash(number)?;
+            dropped(out, stash.as_deref(), number, &id)?;
+        }
+        Some(StashCommand::Branch { branch, stash }) => {
+            let number = stash_selector(stash.as_deref())?;
+            let name = bytes(branch)?;
+            let repo = Repository::discover_history(directory)?;
+            let hook = crate::CheckoutHook::new(&repo, directory, overrides)?;
+            let entry = local.stash_branch(name, number)?;
+            eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
+            dropped(out, stash.as_deref(), number, &entry.id)?;
+            return hook.finish(&repo, true);
         }
         Some(StashCommand::Clear) => local.clear_stashes()?,
     }
+    Ok(0)
+}
+
+/// Git names the dropped entry as given when it was a `stash@{n}` selector,
+/// and as `refs/stash@{n}` otherwise.
+fn dropped(
+    out: &mut impl Write,
+    given: Option<&str>,
+    number: usize,
+    id: &rgit_core::ObjectId,
+) -> Result<()> {
+    match given {
+        Some(given) if given.starts_with("stash@{") || given.starts_with("refs/stash@{") => {
+            writeln!(out, "Dropped {given} ({id})")?;
+        }
+        _ => writeln!(out, "Dropped refs/stash@{{{number}}} ({id})")?,
+    }
     Ok(())
+}
+
+fn stash_selector(value: Option<&str>) -> Result<usize> {
+    value.map_or(Ok(0), stash_number)
 }
 
 fn stash_number(value: &str) -> Result<usize> {

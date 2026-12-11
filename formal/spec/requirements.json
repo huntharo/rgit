@@ -1,6 +1,24 @@
 {
   "version": 1,
   "requirements": {
+    "REQ-PATH-920": {
+      "statement": "A set ident attribute collapses single-line $Id:...$ keywords on check-in after decoding and expands $Id$ to the canonical SHA-1 or SHA-256 blob ID on checkout between line-ending expansion and encoding, so add, commit -a, status, diff, checkout, reset --hard and branch switches match C Git byte for byte.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/attrs.rs::ident_check_in_and_checkout_match_c_git"
+    },
+    "REQ-OBJ-983": {
+      "statement": "Archive omits export-ignore files and directories, expands $Format:...$ placeholders in export-subst files for commit and tag archives only after conversion and smudging, refuses unsupported placeholders before output, and with --worktree-attributes reads only worktree and info attributes, matching C Git tar members under both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/attrs.rs::archive_export_attributes_match_c_git"
+    },
+    "REQ-OBJ-984": {
+      "statement": "ZIP archives omit export-ignore members while keeping directories whose children are all ignored, listing the same members as C Git's tar output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/attrs.rs::archive_zip_omits_export_ignored_members"
+    },
     "REQ-IDX-853": {
       "statement": "Interactive hunk navigation visits undecided hunks and bulk selection preserves prior decisions on canonicalized CRLF text without a final newline.",
       "tier": "os_oracle",
@@ -45,7 +63,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::diff_algorithms_copy_and_rewrite_outputs_match_git"
     },
     "REQ-FS-444": {
-      "statement": "Git and rgit apply each other\u2019s forward and reverse binary patches across both hash and reference formats.",
+      "statement": "Git and rgit apply each other’s forward and reverse binary patches across both hash and reference formats.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::binary_patches_apply_in_both_directions_across_formats"
@@ -57,7 +75,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::octopus_parent_order_and_conflict_refusal_match_git"
     },
     "REQ-MERGE-443": {
-      "statement": "A directory move resolves or records the adding side\u2019s conflict stage according to merge.directoryRenames.",
+      "statement": "A directory move resolves or records the adding side’s conflict stage according to merge.directoryRenames.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::directory_rename_modes_match_git_index_and_worktree"
@@ -1640,7 +1658,7 @@
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_matches_c_git_index_and_worktree_projection"
     },
     "REQ-WRITE-362": {
-      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer\u2019s lock.",
+      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer’s lock.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_recovers_each_publication_boundary_from_fresh_process"
@@ -2158,108 +2176,6 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::rev_parse_quotes_without_discovery_and_detects_the_immediate_superproject"
     },
-    "REQ-OBJ-490": {
-      "statement": "A config section header name admits exactly ASCII alphanumerics, hyphen and the legacy subsection dot.",
-      "tier": "anneal_mir",
-      "status": "specified",
-      "rust_symbol": "crates/rgit-kernel/src/config.rs::section_name_byte",
-      "lean_theorem": "RgitSpec.ConfigSyntax.section_name_byte_excludes_delimiters",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit slash."
-    },
-    "REQ-OBJ-491": {
-      "statement": "A config variable name starts with exactly an ASCII letter.",
-      "tier": "anneal_mir",
-      "status": "specified",
-      "rust_symbol": "crates/rgit-kernel/src/config.rs::key_first_byte",
-      "lean_theorem": "RgitSpec.ConfigSyntax.key_first_byte_continues_name",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit the punctuation between Z and underscore."
-    },
-    "REQ-OBJ-492": {
-      "statement": "Config variable names and dotless section names admit exactly ASCII alphanumerics and hyphen.",
-      "tier": "anneal_mir",
-      "status": "specified",
-      "rust_symbol": "crates/rgit-kernel/src/config.rs::key_name_byte",
-      "lean_theorem": "RgitSpec.ConfigSyntax.key_name_byte_excludes_syntax",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore."
-    },
-    "REQ-OBJ-493": {
-      "statement": "A loose object header declares its payload size with exactly the ASCII decimal digits.",
-      "tier": "anneal_mir",
-      "status": "specified",
-      "rust_symbol": "crates/rgit-kernel/src/object.rs::header_size_digit",
-      "lean_theorem": "RgitSpec.ObjectRecords.size_digit_excludes_header_delimiters",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit colon."
-    },
-    "REQ-OBJ-494": {
-      "statement": "Identity names and emails refuse exactly NUL, line feed and the angle brackets.",
-      "tier": "anneal_mir",
-      "status": "specified",
-      "rust_symbol": "crates/rgit-kernel/src/object.rs::identity_forbidden_byte",
-      "lean_theorem": "RgitSpec.ObjectRecords.identity_admitted_bytes_keep_one_field",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace the closing angle bracket with equals."
-    },
-    "REQ-OBJ-495": {
-      "statement": "Reflog messages copy every byte verbatim except NUL, which ends the message, and space, tab, line feed and carriage return, which collapse.",
-      "tier": "anneal_mir",
-      "status": "specified",
-      "rust_symbol": "crates/rgit-kernel/src/object.rs::reflog_message_byte",
-      "lean_theorem": "RgitSpec.ObjectRecords.reflog_message_byte_is_single_line",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Preserve tab and collapse vertical tab."
-    },
-    "REQ-OBJ-496": {
-      "statement": "Config parsing accepts or rejects every byte at a section-header, first-key and later-key position exactly as C Git does, including form feed and comments after a bare key.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-core/tests/store_conformance.rs::config_name_bytes_match_c_git_for_every_byte"
-    },
-    "REQ-OBJ-497": {
-      "statement": "A reflog message containing every non-NUL byte beside whitespace runs, line feeds and carriage returns is recorded in the same one-line form as C Git in both reference backends.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/write_cli.rs::reflog_message_bytes_match_c_git_for_every_byte"
-    },
-    "REQ-WRITE-900": {
-      "statement": "Rebase with update-refs matches C Git refs, HEAD and status through conflict continue, skip and abort, and its todo and todo edits match C Git.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::update_refs_conflict_then_continue_skip_or_abort_matches_git"
-    },
-    "REQ-WRITE-898": {
-      "statement": "An interrupted update-refs rebase leaves stacked refs all at their old or all at their rewritten values, and abort refuses once publication has begun.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::update_refs_crash_recovery_keeps_refs_all_old_or_all_new"
-    },
-    "REQ-WRITE-899": {
-      "statement": "Sparse-index stash with staged, unstaged and out-of-cone untracked paths matches C Git trees, index and files through push, apply and pop, and survives crash cuts.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::sparse_stash_with_out_of_cone_untracked_and_staged_paths_matches_git"
-    },
-    "REQ-REFTABLE-483": {
-      "statement": "Pruning from a linked worktree keeps every object C Git keeps, including objects reachable from either worktree's HEAD, index and private refs.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::gc_from_a_linked_worktree_keeps_every_root_c_git_keeps"
-    },
-    "REQ-FS-896": {
-      "statement": "Grep context, heading, break, revision and tree-glob output matches C Git, platform-dependent regex escapes are refused, and word-retry work stays linear.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::grep_context_heading_and_tree_globs_match_git"
-    },
-    "REQ-FS-895": {
-      "statement": "rev-parse --git-path classifies shared and per-worktree paths, core.hooksPath and output formats as C Git does from main and linked worktrees.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::rev_parse_git_path_classifies_common_and_private_paths_like_git"
-    },
-    "REQ-OBJ-498": {
-      "statement": "Bundle headers, including prerequisite subject comments and filters, match C Git, and each implementation verifies and unbundles the other's bundles.",
-      "tier": "os_oracle",
-      "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::bundle_headers_prerequisites_and_cross_unbundle_match_git"
-    },
     "REQ-TRANSPORT-580": {
       "statement": "A transport started by a submodule operation follows Git's protocol allow policy: GIT_ALLOW_PROTOCOL is exact, a protected scheme rule overrides protocol.allow, user denies, and file needs an explicit allow.",
       "tier": "lean_spec",
@@ -2729,6 +2645,198 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::native_apfs_atomic_push_replaces_mapped_packed_refs"
     },
+    "REQ-WRITE-930": {
+      "statement": "stash branch checks out a new branch at the entry's first parent, reinstates its worktree, index and untracked files, carries unrelated local edits, and drops only the selected entry with Git's output, matching C Git and interoperating with entries either tool wrote, across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_branch_matches_git_across_formats_and_tools"
+    },
+    "REQ-WRITE-931": {
+      "statement": "stash branch refuses an existing branch with Git's diagnostic, a missing entry, local changes on recorded paths, checkout-blocking edits and another writer's index lock before its first write, leaving refs, index, worktree and the foreign lock unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_branch_refuses_before_the_first_write"
+    },
+    "REQ-WRITE-932": {
+      "statement": "stash apply --index and pop --index reinstate recorded staged changes like C Git, plain apply leaves them unstaged, and an unreinstatable index refuses with Git's conflicts-in-index message before any write while keeping the entry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_apply_and_pop_index_match_git"
+    },
+    "REQ-WRITE-981": {
+      "statement": "stash push and save with --keep-index record Git's trees, leave staged changes in the index and worktree, honour the last of -k and --no-keep-index, and produce entries C Git restores with --index and vice versa.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_keep_index_matches_git"
+    },
+    "REQ-WRITE-982": {
+      "statement": "An interrupted stash branch leaves the branch checked out at the stash base with the entry still listed and holds no lock except during the final drop, and a fresh pop --index or drop reaches C Git's completed state.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::stash_branch_interruptions_keep_the_entry_until_applied"
+    },
+    "REQ-APFS-930": {
+      "statement": "stash branch observes a same-size writable mmap edit with a closed mapper FD on a recorded path, live and after final unmap, and refuses without creating the branch or dropping the entry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/stash.rs::native_apfs_stash_branch_rechecks_live_and_final_unmap"
+    },
+    "REQ-IDX-910": {
+      "statement": "Every index reader combines a C Git split index (v2 and v4 main index, link delete/replace bitmaps, sharedindex base) into the same entries C Git lists for ls-files, status, diff and write-tree, and writers keep the split mode, for SHA-1/SHA-256 x files/reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::c_git_split_indexes_read_across_commands"
+    },
+    "REQ-IDX-911": {
+      "statement": "rgit update-index --split-index/--no-split-index, core.splitIndex and splitIndex.maxPercentChange produce split or complete indexes that C Git reads identically, reusing the base below the threshold and warning like C Git against configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::rgit_split_indexes_round_trip_with_c_git"
+    },
+    "REQ-IDX-912": {
+      "statement": "A missing, corrupt, checksum-mismatched or symlinked sharedindex base fails every reader and writer closed with exit 128 and leaves the index and its lock untouched.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::missing_or_corrupt_shared_index_fails_closed"
+    },
+    "REQ-WRITE-913": {
+      "statement": "A new sharedindex.<oid> is synced and renamed into place before any index lock names it; interruptions before or after the shared rename or before the index rename leave the published index unchanged and recoverable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::split_index_publication_failpoints_recover"
+    },
+    "REQ-IDX-914": {
+      "statement": "rgit's fresh UNTR untracked cache is byte-identical to C Git's, core.untrackedCache true/false/keep is honoured, and index writes invalidate every cached directory whose tracked set changed so C Git status stays exact.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::untracked_cache_matches_c_git_and_invalidates_changed_directories"
+    },
+    "REQ-FS-915": {
+      "statement": "update-index --test-untracked-cache probes directory mtimes in the worktree, reports like C Git, leaves the index untouched, and the last untracked-cache option wins.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::test_untracked_cache_reports_like_c_git"
+    },
+    "REQ-APFS-916": {
+      "statement": "A split-index add with the untracked cache enabled observes a same-size writable mmap edit with a closed mapper FD, live and after final unmap, stages the mapped bytes and publishes an index whose shared base exists.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/split_index.rs::native_apfs_live_and_final_unmap_split_index_add"
+    },
+    "REQ-IDX-917": {
+      "statement": "The link extension's EWAH bitmaps round-trip C Git's bytes exactly, and truncated, oversized, out-of-range or mispositioned bitmaps are refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/index_ext.rs::link_bitmaps_round_trip_git_bytes"
+    },
+    "REQ-IDX-918": {
+      "statement": "A populated C Git UNTR extension decodes and re-encodes byte for byte, rejects every truncation, and path invalidation clears exactly the directory chain to the changed path.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/index_ext.rs::untracked_cache_round_trips_git_bytes_and_invalidates"
+    },
+    "REQ-OBJ-490": {
+      "statement": "A config section header name admits exactly ASCII alphanumerics, hyphen and the legacy subsection dot.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::section_name_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.section_name_byte_excludes_delimiters",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit slash."
+    },
+    "REQ-OBJ-491": {
+      "statement": "A config variable name starts with exactly an ASCII letter.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::key_first_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.key_first_byte_continues_name",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit the punctuation between Z and underscore."
+    },
+    "REQ-OBJ-492": {
+      "statement": "Config variable names and dotless section names admit exactly ASCII alphanumerics and hyphen.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::key_name_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.key_name_byte_excludes_syntax",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore."
+    },
+    "REQ-OBJ-493": {
+      "statement": "A loose object header declares its payload size with exactly the ASCII decimal digits.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::header_size_digit",
+      "lean_theorem": "RgitSpec.ObjectRecords.size_digit_excludes_header_delimiters",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit colon."
+    },
+    "REQ-OBJ-494": {
+      "statement": "Identity names and emails refuse exactly NUL, line feed and the angle brackets.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::identity_forbidden_byte",
+      "lean_theorem": "RgitSpec.ObjectRecords.identity_admitted_bytes_keep_one_field",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace the closing angle bracket with equals."
+    },
+    "REQ-OBJ-495": {
+      "statement": "Reflog messages copy every byte verbatim except NUL, which ends the message, and space, tab, line feed and carriage return, which collapse.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::reflog_message_byte",
+      "lean_theorem": "RgitSpec.ObjectRecords.reflog_message_byte_is_single_line",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Preserve tab and collapse vertical tab."
+    },
+    "REQ-OBJ-496": {
+      "statement": "Config parsing accepts or rejects every byte at a section-header, first-key and later-key position exactly as C Git does, including form feed and comments after a bare key.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/store_conformance.rs::config_name_bytes_match_c_git_for_every_byte"
+    },
+    "REQ-OBJ-497": {
+      "statement": "A reflog message containing every non-NUL byte beside whitespace runs, line feeds and carriage returns is recorded in the same one-line form as C Git in both reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/write_cli.rs::reflog_message_bytes_match_c_git_for_every_byte"
+    },
+    "REQ-WRITE-900": {
+      "statement": "Rebase with update-refs matches C Git refs, HEAD and status through conflict continue, skip and abort, and its todo and todo edits match C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::update_refs_conflict_then_continue_skip_or_abort_matches_git"
+    },
+    "REQ-WRITE-898": {
+      "statement": "An interrupted update-refs rebase leaves stacked refs all at their old or all at their rewritten values, and abort refuses once publication has begun.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::update_refs_crash_recovery_keeps_refs_all_old_or_all_new"
+    },
+    "REQ-WRITE-899": {
+      "statement": "Sparse-index stash with staged, unstaged and out-of-cone untracked paths matches C Git trees, index and files through push, apply and pop, and survives crash cuts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::sparse_stash_with_out_of_cone_untracked_and_staged_paths_matches_git"
+    },
+    "REQ-REFTABLE-483": {
+      "statement": "Pruning from a linked worktree keeps every object C Git keeps, including objects reachable from either worktree's HEAD, index and private refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::gc_from_a_linked_worktree_keeps_every_root_c_git_keeps"
+    },
+    "REQ-FS-896": {
+      "statement": "Grep context, heading, break, revision and tree-glob output matches C Git, platform-dependent regex escapes are refused, and word-retry work stays linear.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::grep_context_heading_and_tree_globs_match_git"
+    },
+    "REQ-FS-895": {
+      "statement": "rev-parse --git-path classifies shared and per-worktree paths, core.hooksPath and output formats as C Git does from main and linked worktrees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::rev_parse_git_path_classifies_common_and_private_paths_like_git"
+    },
+    "REQ-OBJ-498": {
+      "statement": "Bundle headers, including prerequisite subject comments and filters, match C Git, and each implementation verifies and unbundles the other's bundles.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::bundle_headers_prerequisites_and_cross_unbundle_match_git"
+    },
     "REQ-IDX-979": {
       "statement": "The slab index view accepts exactly the version 2, 3 and 4 indexes the owned reader accepts and yields the same rows, flags and extension payloads.",
       "tier": "os_oracle",
@@ -2808,13 +2916,13 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_names_broken_links_like_c_git"
     },
-    "REQ-WRITE-930": {
+    "REQ-WRITE-950": {
       "statement": "Fsck --lost-found writes the same lost-found files as C Git.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_lost_found_writes_the_same_files_as_c_git"
     },
-    "REQ-WRITE-931": {
+    "REQ-WRITE-951": {
       "statement": "Interrupted split commit-graph, MIDX bitmap and lost-found publications leave a state C Git verifies and a retry completes.",
       "tier": "os_oracle",
       "status": "tested",

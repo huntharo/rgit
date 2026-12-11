@@ -94,7 +94,8 @@ impl Repository {
         data: &[u8],
         modified: SystemTime,
     ) -> Result<IndexState, Error> {
-        let index = decode_index(data, self.object_hash(), modified)?;
+        let git = self.git_dir_anchor()?;
+        let index = decode_index(data, self.object_hash(), modified, Some(&git))?;
         if index.entries.iter().any(|entry| entry.mode == 0o040000) {
             expand_sparse_index(index, &self.inner.local_object_database()?)
         } else {
@@ -134,11 +135,15 @@ pub(crate) fn find_tree_entry(
     Ok(None)
 }
 
-pub(crate) fn decode_index(
-    data: &[u8],
-    hash: HashKind,
-    modified: SystemTime,
-) -> Result<IndexState, Error> {
+/// Entries, version and extension area of one index file, before a split
+/// index is combined with its shared base.
+pub(crate) struct RawIndex<'a> {
+    pub entries: Vec<StoredEntry>,
+    pub version: u8,
+    pub extensions: &'a [u8],
+}
+
+pub(crate) fn decode_raw_index(data: &[u8], hash: HashKind) -> Result<RawIndex<'_>, Error> {
     let (body, stored) = index::split_checksum(data, hash)?;
     if stored.as_bytes().iter().any(|&byte| byte != 0) {
         index::verify_checksum(stored, hash_bytes(hash, body)?.oid())?;
@@ -159,6 +164,7 @@ pub(crate) fn decode_index(
         Err(
             KernelError::InvalidPath
             | KernelError::InvalidIndexEntry
+            | KernelError::InvalidIndexOrder
             | KernelError::UnsupportedIndexExtension,
         ) if body.starts_with(b"DIRC\0\0\0") && matches!(body.get(7), Some(2 | 3)) => {
             let (entries, extensions) = decode_native_index(body, hash, body[7])?;
@@ -166,17 +172,58 @@ pub(crate) fn decode_index(
         }
         Err(error) => return Err(error.into()),
     };
+    Ok(RawIndex {
+        entries,
+        version,
+        extensions,
+    })
+}
+
+/// Decode an index image. A split index is combined with the verified
+/// `sharedindex.<oid>` read through `shared` (the index's Git directory);
+/// without that anchor, or when the base is missing or corrupt, the read
+/// fails closed.
+pub(crate) fn decode_index(
+    data: &[u8],
+    hash: HashKind,
+    modified: SystemTime,
+    shared: Option<&Anchor>,
+) -> Result<IndexState, Error> {
+    let raw = decode_raw_index(data, hash)?;
+    let mut entries = raw.entries;
+    for (signature, body) in crate::index_ext::extensions(raw.extensions)? {
+        if &signature != b"link" {
+            continue;
+        }
+        let link = crate::index_ext::Link::decode(body, hash)?;
+        let base = if link.has_base() {
+            let git = shared.ok_or(Error::UnsupportedCapability(
+                "split index outside its Git directory",
+            ))?;
+            let bytes = crate::index_ext::policy::read_shared(git, link.base)?;
+            crate::index_ext::policy::shared_entries(&bytes, hash)?
+        } else {
+            Vec::new()
+        };
+        entries = crate::index_ext::merge(entries, &link, base)?;
+        index::validate_order(
+            &entries
+                .iter()
+                .map(StoredEntry::kernel_entry)
+                .collect::<Vec<_>>(),
+        )?;
+    }
     validate_index_paths(entries.iter())?;
-    let resolve_undo = ResolveUndo::decode(extensions, hash, &entries)?;
+    let resolve_undo = ResolveUndo::decode(raw.extensions, hash, &entries)?;
     // The cache-tree is an optional cache: like the slab reader, treat a
     // malformed `TREE` extension as absent rather than failing the read.
-    let cache_tree = cache_tree_ids(extensions, hash).unwrap_or_default();
+    let cache_tree = cache_tree_ids(raw.extensions, hash).unwrap_or_default();
     Ok(IndexState {
         entries,
         hash,
-        version,
+        version: raw.version,
         modified,
-        fsmonitor: crate::fsmonitor::index_token(extensions),
+        fsmonitor: crate::fsmonitor::index_token(raw.extensions),
         resolve_undo,
         cache_tree,
     })
@@ -365,6 +412,7 @@ pub(crate) struct IndexState {
     pub cache_tree: Vec<ObjectId>,
 }
 
+#[derive(Clone)]
 pub(crate) struct StoredEntry {
     pub path: Vec<u8>,
     pub id: ObjectId,
@@ -547,12 +595,14 @@ fn decode_native_index(
     }
     let extensions = body;
     let mut sparse = false;
+    let mut split = false;
     while !body.is_empty() {
         let signature = read_array::<4>(&mut body)?;
         let size = u32::from_be_bytes(read_array(&mut body)?) as usize;
         take(&mut body, size)?;
         match &signature {
-            b"link" => return Err(Error::UnsupportedCapability("split index")),
+            b"link" if !split => split = true,
+            b"link" => return Err(KernelError::InvalidIndexEntry.into()),
             b"sdir" if size == 0 && !sparse => sparse = true,
             b"sdir" => return Err(KernelError::InvalidIndexEntry.into()),
             _ if signature[0].is_ascii_uppercase() => {}
@@ -561,6 +611,11 @@ fn decode_native_index(
     }
     if !sparse && entries.iter().any(|entry| entry.mode == 0o040000) {
         return Err(KernelError::InvalidIndexEntry.into());
+    }
+    if split {
+        // Replacements of a split index carry empty names; the combined
+        // entries are ordered and validated after merging the shared base.
+        return Ok((entries, extensions));
     }
     index::validate_order(
         &entries
@@ -1317,7 +1372,7 @@ mod native_index_tests {
             let decode = |mut data: Vec<u8>| {
                 let checksum = hash_bytes(hash, &data)?;
                 data.extend_from_slice(checksum.as_slice());
-                decode_index(&data, hash, SystemTime::UNIX_EPOCH)
+                decode_index(&data, hash, SystemTime::UNIX_EPOCH, None)
             };
             let decoded = decode(body.clone())?;
             assert_eq!(decoded.entries.len(), 3);
@@ -1378,7 +1433,7 @@ mod native_index_tests {
                     assert_eq!(&data[eoie + 12..], expected.as_slice());
                 }
                 data.extend_from_slice(hash_bytes(hash, &data)?.as_slice());
-                let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH)?;
+                let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH, None)?;
                 assert_eq!(decoded.resolve_undo.records, records, "v{version}");
                 // An in-place edit keeps the record; the conflict snapshot is empty.
                 let kept = decoded.resolve_undo.after_entries(&entries);
@@ -1394,7 +1449,7 @@ mod native_index_tests {
                 .collect();
             let mut data = encode_native_index(&conflict, 2, hash)?;
             data.extend_from_slice(hash_bytes(hash, &data)?.as_slice());
-            let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH)?;
+            let decoded = decode_index(&data, hash, SystemTime::UNIX_EPOCH, None)?;
             let after = decoded.resolve_undo.after_entries(&entries);
             assert_eq!(
                 after,
@@ -1411,7 +1466,7 @@ mod native_index_tests {
                 b"REUC\0\0\0\x04x\x000\0",
             )?;
             malformed.extend_from_slice(hash_bytes(hash, &malformed)?.as_slice());
-            assert!(decode_index(&malformed, hash, SystemTime::UNIX_EPOCH).is_err());
+            assert!(decode_index(&malformed, hash, SystemTime::UNIX_EPOCH, None).is_err());
         }
         Ok(())
     }

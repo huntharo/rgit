@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Error,
-    store::{self, attributes::Attribute},
+    Error, ObjectKind,
+    store::{self, HashKind, attributes::Attribute},
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -33,6 +33,7 @@ pub(crate) struct Config {
     eol: Eol,
     safe: Safe,
     diff_warn: bool,
+    hash: HashKind,
 }
 
 impl Config {
@@ -91,6 +92,7 @@ impl Config {
             eol,
             safe,
             diff_warn,
+            hash: repo.format().hash,
         })
     }
 }
@@ -248,6 +250,8 @@ pub(crate) struct Conversion {
     eol: Eol,
     safe: Safe,
     pub(crate) encoding: Encoding,
+    /// Object format used to name the blob in `$Id$`, when `ident` is set.
+    ident: Option<HashKind>,
 }
 
 impl Conversion {
@@ -256,6 +260,7 @@ impl Conversion {
         eol: Eol::Lf,
         safe: Safe::Off,
         encoding: Encoding::Bytes,
+        ident: None,
     };
 
     pub(crate) fn new(
@@ -295,23 +300,32 @@ impl Conversion {
                 .unwrap_or(config.eol),
             safe: config.safe,
             encoding: Encoding::parse(attr(b"working-tree-encoding"))?,
+            // Only a set `ident` enables keywords; `ident=<value>` does not.
+            ident: (attr(b"ident") == &Attribute::Set).then_some(config.hash),
         })
     }
 
     pub(crate) fn active(self) -> bool {
-        self.text != Text::Binary || !matches!(self.encoding, Encoding::Bytes)
+        self.text != Text::Binary
+            || !matches!(self.encoding, Encoding::Bytes)
+            || self.ident.is_some()
     }
 
     pub(crate) fn automatic_crlf(self, data: &[u8]) -> bool {
         self.text == Text::Auto && has_crlf(data) && looks_like_text(data)
     }
 
+    /// Convert decoded working-tree bytes to canonical blob bytes. Check-in
+    /// collapses `ident` keywords before normalizing line endings.
     pub(crate) fn clean(
         self,
-        decoded: Vec<u8>,
+        mut decoded: Vec<u8>,
         keep_index_crlf: bool,
         check_round_trip: bool,
     ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
+        if self.ident.is_some() {
+            decoded = collapse_ident(decoded);
+        }
         if self.text == Text::Binary
             || self.text == Text::Auto && (keep_index_crlf || !looks_like_text(&decoded))
         {
@@ -343,7 +357,18 @@ impl Conversion {
         Ok((normalized, warning))
     }
 
+    /// Convert canonical blob bytes to working-tree bytes: line endings are
+    /// expanded, then `ident` keywords name the canonical blob, then the
+    /// result is encoded.
     pub(crate) fn checkout(self, mut bytes: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let blob = match self.ident {
+            Some(hash) if contains(&bytes, b"$Id") => Some(
+                crate::write::hash_object(hash, ObjectKind::Blob, &bytes)?
+                    .to_string()
+                    .into_bytes(),
+            ),
+            _ => None,
+        };
         if self.eol == Eol::Crlf
             && self.text != Text::Binary
             && has_lone_lf(&bytes)
@@ -358,6 +383,9 @@ impl Conversion {
             }
             bytes = expanded;
         }
+        if let Some(blob) = blob {
+            bytes = expand_ident(&bytes, &blob);
+        }
         self.encoding.encode(bytes)
     }
 
@@ -365,6 +393,66 @@ impl Conversion {
     pub(crate) fn checkout_bom(self) -> &'static [u8] {
         self.encoding.bom()
     }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Length of a `$Id:<value>$` keyword at the start of `data`, where the value
+/// stays on one line. Returns `None` for an unterminated or multi-line value.
+fn expanded_keyword(data: &[u8]) -> Option<usize> {
+    let value = data.strip_prefix(b"$Id:")?;
+    let end = value
+        .iter()
+        .position(|&byte| matches!(byte, b'$' | b'\n'))?;
+    (value[end] == b'$').then_some(4 + end + 1)
+}
+
+/// Check-in: replace each single-line `$Id:<value>$` with `$Id$`.
+pub(crate) fn collapse_ident(data: Vec<u8>) -> Vec<u8> {
+    if !contains(&data, b"$Id:") {
+        return data;
+    }
+    let mut output = Vec::with_capacity(data.len());
+    let mut index = 0;
+    while index < data.len() {
+        if let Some(length) = expanded_keyword(&data[index..]) {
+            output.extend_from_slice(b"$Id$");
+            index += length;
+        } else {
+            output.push(data[index]);
+            index += 1;
+        }
+    }
+    output
+}
+
+/// Checkout: replace each `$Id$` and single-line `$Id:<value>$` with
+/// `$Id: <blob> $`.
+fn expand_ident(data: &[u8], blob: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(data.len() + blob.len() + 3);
+    let mut index = 0;
+    while index < data.len() {
+        let rest = &data[index..];
+        let length = if rest.starts_with(b"$Id$") {
+            Some(4)
+        } else {
+            expanded_keyword(rest)
+        };
+        if let Some(length) = length {
+            output.extend_from_slice(b"$Id: ");
+            output.extend_from_slice(blob);
+            output.extend_from_slice(b" $");
+            index += length;
+        } else {
+            output.push(data[index]);
+            index += 1;
+        }
+    }
+    output
 }
 
 pub(crate) fn has_crlf(data: &[u8]) -> bool {
@@ -405,6 +493,7 @@ mod tests {
             eol: Eol::Lf,
             safe: Safe::Reject,
             diff_warn: true,
+            hash: HashKind::Sha1,
         };
         for (name, prefix) in [
             (b"UTF-8".as_slice(), b"".as_slice()),
@@ -462,6 +551,7 @@ mod tests {
                 eol,
                 safe: Safe::Warn,
                 diff_warn: true,
+                hash: HashKind::Sha1,
             };
             let normalize = Conversion::new(config, &BTreeMap::new())?;
             let (canonical, observed) = normalize.clean(input.to_vec(), false, true)?;
@@ -478,6 +568,140 @@ mod tests {
                 b"\0a\r\n"
             );
         }
+        Ok(())
+    }
+
+    fn ident_conversion(hash: HashKind, extra: &[(&[u8], Attribute)]) -> Result<Conversion, Error> {
+        let config = Config {
+            autocrlf: None,
+            eol: Eol::Lf,
+            safe: Safe::Off,
+            diff_warn: false,
+            hash,
+        };
+        let mut attributes = BTreeMap::from([(b"ident".to_vec(), Attribute::Set)]);
+        for (name, value) in extra {
+            attributes.insert(name.to_vec(), value.clone());
+        }
+        Conversion::new(config, &attributes)
+    }
+
+    #[test]
+    fn ident_check_in_collapses_single_line_keywords() -> Result<(), Error> {
+        let conversion = ident_conversion(HashKind::Sha1, &[])?;
+        for (input, expected) in [
+            (b"a $Id$ b".as_slice(), b"a $Id$ b".as_slice()),
+            (b"a $Id: foo $ b", b"a $Id$ b"),
+            (b"a $Id:foo$ b", b"a $Id$ b"),
+            (b"a $Id: $ c", b"a $Id$ c"),
+            (b"a $Id:$ c", b"a $Id$ c"),
+            (b"a $Id: x $ $Id: y $ c", b"a $Id$ $Id$ c"),
+            (b"a $Id$Id: z $ c", b"a $Id$Id$ c"),
+            (b"a $Id: foo\r $ b", b"a $Id$ b"),
+            // A newline ends the candidate; scanning resumes after it.
+            (b"a $Id: foo\nbar $ b", b"a $Id: foo\nbar $ b"),
+            (b"$Id: a\n$Id: b $", b"$Id: a\n$Id$"),
+            // Unterminated, differently cased or spaced keywords stay.
+            (b"a $Id: foo", b"a $Id: foo"),
+            (b"a $ID: foo $ b", b"a $ID: foo $ b"),
+            (b"a $Id : foo $ b", b"a $Id : foo $ b"),
+            // Binary content is not exempt.
+            (b"a\0$Id: q $ b", b"a\0$Id$ b"),
+        ] {
+            let (output, warning) = conversion.clean(input.to_vec(), false, true)?;
+            assert_eq!(output, expected, "{:?}", String::from_utf8_lossy(input));
+            assert!(warning.is_none());
+        }
+        let plain = ident_conversion(
+            HashKind::Sha1,
+            &[(b"ident", Attribute::Value(b"yes".to_vec()))],
+        )?;
+        assert!(!plain.active());
+        assert_eq!(
+            plain.clean(b"$Id: q $".to_vec(), false, true)?.0,
+            b"$Id: q $"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ident_checkout_names_the_canonical_blob() -> Result<(), Error> {
+        for (hash, width) in [(HashKind::Sha1, 40), (HashKind::Sha256, 64)] {
+            let conversion = ident_conversion(hash, &[])?;
+            assert!(conversion.active());
+            for canonical in [
+                b"a $Id$ b".as_slice(),
+                b"a $Id: stale $ b",
+                b"a $Id:$ b",
+                b"$Id$ $Id$",
+                b"a $Id$Id$ c",
+                b"x\0$Id$",
+            ] {
+                let blob =
+                    crate::write::hash_object(hash, ObjectKind::Blob, canonical)?.to_string();
+                assert_eq!(blob.len(), width);
+                let worktree = conversion.checkout(canonical.to_vec())?;
+                let keyword = format!("$Id: {blob} $");
+                assert!(
+                    worktree
+                        .windows(keyword.len())
+                        .any(|window| window == keyword.as_bytes()),
+                    "{:?}",
+                    String::from_utf8_lossy(canonical)
+                );
+                // Expanded keywords collapse back to `$Id$` on check-in.
+                let cleaned = conversion.clean(worktree, false, false)?.0;
+                assert_eq!(cleaned, collapse_ident(canonical.to_vec()));
+            }
+            let doubled = conversion.checkout(b"$Id$ $Id$".to_vec())?;
+            let blob = crate::write::hash_object(hash, ObjectKind::Blob, b"$Id$ $Id$")?;
+            assert_eq!(doubled, format!("$Id: {blob} $ $Id: {blob} $").into_bytes());
+            let tail = conversion.checkout(b"a $Id$Id$ c".to_vec())?;
+            let blob = crate::write::hash_object(hash, ObjectKind::Blob, b"a $Id$Id$ c")?;
+            assert_eq!(tail, format!("a $Id: {blob} $Id$ c").into_bytes());
+            for unchanged in [
+                b"a $Id: x\ny $ b".as_slice(),
+                b"a $Id: foo",
+                b"a $ID$ b",
+                b"no keyword",
+            ] {
+                assert_eq!(conversion.checkout(unchanged.to_vec())?, unchanged);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ident_runs_between_line_endings_and_encoding() -> Result<(), Error> {
+        let crlf = ident_conversion(
+            HashKind::Sha1,
+            &[
+                (b"text", Attribute::Set),
+                (b"eol", Attribute::Value(b"crlf".to_vec())),
+            ],
+        )?;
+        let canonical = b"a\n$Id$\nb\n";
+        let blob = crate::write::hash_object(HashKind::Sha1, ObjectKind::Blob, canonical)?;
+        let worktree = crlf.checkout(canonical.to_vec())?;
+        assert_eq!(
+            worktree,
+            format!("a\r\n$Id: {blob} $\r\nb\r\n").into_bytes()
+        );
+        assert_eq!(crlf.clean(worktree, false, true)?.0, canonical);
+
+        let utf16 = ident_conversion(
+            HashKind::Sha1,
+            &[(
+                b"working-tree-encoding",
+                Attribute::Value(b"UTF-16LE-BOM".to_vec()),
+            )],
+        )?;
+        let canonical = b"$Id$\n";
+        let blob = crate::write::hash_object(HashKind::Sha1, ObjectKind::Blob, canonical)?;
+        let worktree = utf16.checkout(canonical.to_vec())?;
+        let decoded = utf16.encoding.decode(worktree)?;
+        assert_eq!(decoded, format!("$Id: {blob} $\n").into_bytes());
+        assert_eq!(utf16.clean(decoded, false, true)?.0, canonical);
         Ok(())
     }
 }

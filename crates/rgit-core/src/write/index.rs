@@ -388,7 +388,14 @@ impl Repository {
             match effect {
                 Effect::Preflight => {
                     if prepared.changed {
-                        contents = Some(encode_index(&prepared.state)?);
+                        contents = Some(crate::index_ext::policy::finish_with(
+                            &self.inner,
+                            anchors.git,
+                            prepared.snapshot.as_deref(),
+                            encode_index(&prepared.state)?,
+                            crate::SplitRequest::Config,
+                            crate::UntrackedRequest::Config,
+                        )?);
                     }
                 }
                 Effect::InstallObject(oid) => {
@@ -605,12 +612,6 @@ impl Repository {
             let (canonical, warning) = conversion.clean(decoded, keep_crlf, true)?;
             if let Some(warning) = warning {
                 outcome.warnings.push((path.clone(), warning));
-            }
-            if let Some(reason) = conversion_refusal(&attributes, &canonical) {
-                return Err(refuse(AddRefusal::Conversion {
-                    path: path.clone(),
-                    reason,
-                }));
             }
             let id = super::hash_object(state.hash, ObjectKind::Blob, &canonical)?;
             let filtered = filter_input.map(|input| {
@@ -935,25 +936,6 @@ fn check_spelling(
         }
     }
     Ok(())
-}
-
-/// Refuse external filters and keyword expansion before staging.
-fn conversion_refusal(
-    attributes: &BTreeMap<Vec<u8>, Attribute>,
-    data: &[u8],
-) -> Option<&'static str> {
-    let attr = |key: &[u8]| attributes.get(key).unwrap_or(&Attribute::Unspecified);
-    let enabled = |attr: &Attribute| matches!(attr, Attribute::Set | Attribute::Value(_));
-    if enabled(attr(b"ident")) && contains(data, b"$Id") {
-        return Some("ident keyword collapsing");
-    }
-    None
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
 }
 
 struct Expander<'a> {
@@ -1889,7 +1871,7 @@ impl Repository {
         super::failpoint("inspect.before-index-read")?;
         match read_index_bytes(git)? {
             Some((bytes, modified)) => {
-                crate::inspection::decode_index(&bytes, self.object_hash(), modified)
+                crate::inspection::decode_index(&bytes, self.object_hash(), modified, Some(git))
             }
             None => self.decode_read_index(None),
         }
