@@ -940,3 +940,43 @@ fn ref_delta_cycles_are_refused_even_with_valid_trailers() -> Result {
     assert!(matches!(fixture.db()?.read(cycle), Err(Error::DeltaCycle)));
     Ok(())
 }
+
+/// Every byte at the three config name boundaries (section header, first key
+/// byte, later key byte) parses or fails exactly as `git config --list` does.
+/// This is the native oracle for the `rgit_kernel::config` Anneal roots.
+#[test]
+fn config_name_bytes_match_c_git_for_every_byte() -> Result {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("config");
+    let file_arg = file.to_str().ok_or("non-UTF-8 temporary path")?;
+    let mut mismatches = Vec::new();
+    for byte in 1..=u8::MAX {
+        for (shape, bytes) in [
+            (
+                "section",
+                [b"[s".as_slice(), &[byte], b"x]\n\tk = v\n"].concat(),
+            ),
+            (
+                "key first",
+                [b"[s]\n\t".as_slice(), &[byte], b"k = v\n"].concat(),
+            ),
+            (
+                "key later",
+                [b"[s]\n\tk".as_slice(), &[byte], b"x = v\n"].concat(),
+            ),
+        ] {
+            fs::write(&file, &bytes)?;
+            let git = run(root.path(), &["config", "--file", file_arg, "--list"], b"")?;
+            let ours = Config::parse(bytes);
+            if git.status.success() != ours.is_ok() {
+                mismatches.push(format!(
+                    "{shape} byte {byte:#04x}: C Git {}, rgit {:?}",
+                    git.status,
+                    ours.err()
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}

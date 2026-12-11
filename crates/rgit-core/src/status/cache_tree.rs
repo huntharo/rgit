@@ -5,27 +5,36 @@
 //! the same directory, every entry below it is unchanged, so the HEAD tree is
 //! read only where the two differ.
 
-use std::collections::HashMap;
-
 use rgit_kernel::oid::HashKind;
 use rgit_kernel::tree;
 
 use crate::inspection::{InspectionObjects, decode_tree, tree_mode_bits, validate_path};
+use crate::store::index::IndexView;
 use crate::{Error, IndexEntry, ObjectId, ObjectKind};
 
-/// Valid nodes keyed by directory path ("" is the root), without a trailing
-/// slash. Paths are only compared with validated HEAD directories, so a
-/// node with an invalid path never matches.
-pub(crate) struct CacheTree {
-    nodes: HashMap<Vec<u8>, (usize, ObjectId)>,
+/// One directory of the cache-tree, in preorder.
+struct Node<'a> {
+    /// The last path component ("" for the root), borrowed from the
+    /// extension or the index.
+    name: &'a [u8],
+    /// Entry count and tree ID of a valid node.
+    valid: Option<(usize, ObjectId)>,
+    /// One past this node's last descendant.
+    end: usize,
 }
 
-impl CacheTree {
+/// Cache-tree nodes in preorder; the root is first. Names borrow from the
+/// index, so no directory path is allocated. Sibling names are unique.
+pub(crate) struct CacheTree<'a> {
+    nodes: Vec<Node<'a>>,
+}
+
+impl<'a> CacheTree<'a> {
     /// Parse the extension; malformed data yields `None` (no shortcut).
-    pub(crate) fn parse(mut data: &[u8], hash: HashKind) -> Option<Self> {
-        let mut nodes = HashMap::new();
-        // (path, children still to read) for each open ancestor.
-        let mut open: Vec<(Vec<u8>, usize)> = Vec::new();
+    pub(crate) fn parse(mut data: &'a [u8], hash: HashKind) -> Option<Self> {
+        let mut nodes: Vec<Node<'a>> = Vec::new();
+        // (node, children still to read) for each open ancestor.
+        let mut open: Vec<(usize, usize)> = Vec::new();
         let mut first = true;
         while first || !open.is_empty() {
             let nul = data.iter().position(|&byte| byte == 0)?;
@@ -37,51 +46,85 @@ impl CacheTree {
             let newline = data.iter().position(|&byte| byte == b'\n')?;
             let children = usize::try_from(parse_count(&data[..newline])?).ok()?;
             data = &data[newline + 1..];
-            let path = match open.last_mut() {
-                None if first && name.is_empty() => Vec::new(),
-                Some((parent, remaining)) if !name.is_empty() && !name.contains(&b'/') => {
+            match open.last_mut() {
+                None if first && name.is_empty() => {}
+                Some((_, remaining)) if !name.is_empty() && !name.contains(&b'/') => {
                     *remaining -= 1;
-                    crate::status::join(parent, name)
                 }
                 _ => return None,
-            };
+            }
             first = false;
-            if count >= 0 {
+            let valid = if count >= 0 {
                 let (id, rest) = data.split_at_checked(hash.byte_len())?;
                 data = rest;
                 let id = ObjectId::from(rgit_kernel::oid::Oid::from_bytes(hash, id).ok()?);
-                let count = usize::try_from(count).ok()?;
-                if nodes.insert(path.clone(), (count, id)).is_some() {
-                    return None;
-                }
-            }
+                Some((usize::try_from(count).ok()?, id))
+            } else {
+                None
+            };
             // Bound nesting by the remaining input: every child needs bytes.
             if children > data.len() {
                 return None;
             }
-            open.push((path, children));
-            while open.last().is_some_and(|(_, remaining)| *remaining == 0) {
+            open.push((nodes.len(), children));
+            nodes.push(Node {
+                name,
+                valid,
+                end: 0,
+            });
+            while let Some(&(node, 0)) = open.last() {
+                nodes[node].end = nodes.len();
                 open.pop();
             }
         }
-        data.is_empty().then_some(Self { nodes })
+        let tree = Self { nodes };
+        (data.is_empty() && tree.unique_siblings()).then_some(tree)
+    }
+
+    /// A repeated sibling name makes a path ambiguous.
+    fn unique_siblings(&self) -> bool {
+        (0..self.nodes.len()).all(|node| {
+            let mut names: Vec<&[u8]> = self.children(node).map(|(name, _)| name).collect();
+            names.sort_unstable();
+            names.windows(2).all(|pair| pair[0] != pair[1])
+        })
+    }
+
+    fn children(&self, node: usize) -> impl Iterator<Item = (&'a [u8], usize)> + '_ {
+        let end = self.nodes.get(node).map_or(0, |node| node.end);
+        let mut next = node + 1;
+        std::iter::from_fn(move || {
+            let child = self.nodes.get(next).filter(|_| next < end)?;
+            let found = (child.name, next);
+            next = child.end.max(next + 1);
+            Some(found)
+        })
+    }
+
+    /// Children of `node` sorted by name, for repeated lookups.
+    fn child_index(&self, node: usize) -> Vec<(&'a [u8], usize)> {
+        let mut children: Vec<_> = self.children(node).collect();
+        children.sort_unstable();
+        children
     }
 
     /// Compute the tree ID of every directory whose index rows are all plain
     /// stage-zero entries, as `write-tree` would, without storing objects.
-    /// Directories holding conflicts or intent-to-add rows get no node.
-    pub(crate) fn from_index(index: &[IndexEntry], hash: HashKind) -> Result<Self, Error> {
+    /// Directories holding conflicts or intent-to-add rows get no tree ID.
+    pub(crate) fn from_index(index: &'a IndexView, hash: HashKind) -> Result<Self, Error> {
         struct Level<'a> {
             path: &'a [u8],
+            node: usize,
             start: usize,
             data: Vec<u8>,
             valid: bool,
         }
-        fn close(
-            stack: &mut Vec<Level<'_>>,
+        fn close<'a>(
+            stack: &mut Vec<Level<'a>>,
             end: usize,
             hash: HashKind,
-            nodes: &mut HashMap<Vec<u8>, (usize, ObjectId)>,
+            nodes: &mut [Node<'a>],
+            next: usize,
         ) -> Result<(), Error> {
             let Some(level) = stack.pop() else {
                 return Ok(());
@@ -90,8 +133,9 @@ impl CacheTree {
                 .valid
                 .then(|| crate::write::hash_object(hash, ObjectKind::Tree, &level.data))
                 .transpose()?;
-            if let Some(id) = id {
-                nodes.insert(level.path.to_vec(), (end - level.start, id));
+            if let Some(node) = nodes.get_mut(level.node) {
+                node.valid = id.map(|id| (end - level.start, id));
+                node.end = next;
             }
             if let Some(parent) = stack.last_mut() {
                 match id {
@@ -111,15 +155,20 @@ impl CacheTree {
             Ok(())
         }
 
-        let mut nodes = HashMap::new();
+        let mut nodes = vec![Node {
+            name: b"",
+            valid: None,
+            end: 0,
+        }];
         let mut stack = vec![Level {
             path: b"",
+            node: 0,
             start: 0,
             data: Vec::new(),
             valid: true,
         }];
         for (position, entry) in index.iter().enumerate() {
-            let path = entry.path.as_slice();
+            let path = entry.path;
             let (directory, name) = match path.iter().rposition(|&byte| byte == b'/') {
                 Some(slash) => (&path[..slash], &path[slash + 1..]),
                 None => (&path[..0], path),
@@ -129,7 +178,8 @@ impl CacheTree {
                 && directory != open
                 && !(directory.starts_with(open) && directory.get(open.len()) == Some(&b'/'))
             {
-                close(&mut stack, position, hash, &mut nodes)?;
+                let next = nodes.len();
+                close(&mut stack, position, hash, &mut nodes, next)?;
             }
             let open = stack.last().map_or(0, |level| level.path.len());
             if directory.len() > open {
@@ -139,9 +189,15 @@ impl CacheTree {
                     end += component.len();
                     stack.push(Level {
                         path: &directory[..end],
+                        node: nodes.len(),
                         start: position,
                         data: Vec::new(),
                         valid: true,
+                    });
+                    nodes.push(Node {
+                        name: component,
+                        valid: None,
+                        end: 0,
                     });
                     end += 1;
                 }
@@ -167,7 +223,8 @@ impl CacheTree {
             }
         }
         while !stack.is_empty() {
-            close(&mut stack, index.len(), hash, &mut nodes)?;
+            let next = nodes.len();
+            close(&mut stack, index.len(), hash, &mut nodes, next)?;
         }
         Ok(Self { nodes })
     }
@@ -198,16 +255,16 @@ impl HeadView {
         }
     }
 
-    /// Index rows outside the ranges identical to HEAD, in order.
-    pub(crate) fn outside_shared<'a>(&self, index: &'a [IndexEntry]) -> Vec<&'a IndexEntry> {
-        let mut rows = Vec::new();
+    /// Positions of index rows outside the ranges identical to HEAD, in order.
+    pub(crate) fn outside_shared(&self, len: usize) -> impl Iterator<Item = usize> + use<> {
+        let mut gaps = Vec::with_capacity(self.shared.len() + 1);
         let mut cursor = 0;
         for &(start, end) in &self.shared {
-            rows.extend(&index[cursor..start]);
-            cursor = end;
+            gaps.push(cursor..start.max(cursor));
+            cursor = end.max(cursor);
         }
-        rows.extend(&index[cursor..]);
-        rows
+        gaps.push(cursor..len.max(cursor));
+        gaps.into_iter().flatten()
     }
 
     /// Whether index row `position` lies in a range identical to HEAD.
@@ -219,36 +276,35 @@ impl HeadView {
     }
 
     /// HEAD's version of `path`: materialized, or the identical index row.
-    pub(crate) fn get<'a>(
-        &'a self,
-        path: &[u8],
-        index: &'a [IndexEntry],
-    ) -> Option<&'a IndexEntry> {
+    pub(crate) fn get(&self, path: &[u8], index: &IndexView) -> Option<IndexEntry> {
         if let Ok(found) = self
             .entries
             .binary_search_by(|entry| entry.path.as_slice().cmp(path))
         {
-            return Some(&self.entries[found]);
+            return self.entries.get(found).cloned();
         }
-        let position = index.partition_point(|entry| entry.path.as_slice() < path);
-        (index.get(position)?.path == path && self.is_shared(position)).then(|| &index[position])
+        let position = index.lower_bound(path);
+        let entry = index.get(position)?;
+        (entry.path == path && self.is_shared(position)).then(|| entry.to_index_entry())
     }
 }
 
-/// Read HEAD's tree, skipping every directory whose cache-tree node names the
-/// same tree and covers exactly the plain stage-zero index rows below it.
+/// Read HEAD's tree `root`, skipping every directory whose cache-tree node
+/// names the same tree and covers exactly the plain stage-zero index rows
+/// below it.
 pub(crate) fn head_view(
     objects: &mut InspectionObjects,
-    head: ObjectId,
+    root: ObjectId,
     hash: HashKind,
-    index: &[IndexEntry],
-    cache: Option<&CacheTree>,
+    index: &IndexView,
+    cache: Option<&CacheTree<'_>>,
 ) -> Result<HeadView, Error> {
-    let root = objects.tree_id(head, hash)?;
     let mut view = HeadView::empty();
-    let mut pending = vec![(Vec::new(), root)];
-    while let Some((directory, id)) = pending.pop() {
-        if let Some(range) = cache.and_then(|cache| shared_range(cache, &directory, id, index))
+    let root_node = cache.filter(|cache| !cache.nodes.is_empty()).map(|_| 0);
+    let mut pending = vec![(Vec::new(), root, root_node)];
+    while let Some((directory, id, node)) = pending.pop() {
+        if let (Some(cache), Some(node)) = (cache, node)
+            && let Some(range) = shared_range(cache, node, &directory, id, index)
             && !objects.is_replaced(id)?
         {
             view.shared.push(range);
@@ -261,11 +317,20 @@ pub(crate) fn head_view(
                 actual,
             });
         }
+        let children = match (cache, node) {
+            (Some(cache), Some(node)) => cache.child_index(node),
+            _ => Vec::new(),
+        };
         for row in decode_tree(&data, hash)? {
             let path = crate::status::join(&directory, row.name);
             validate_path(&path)?;
             if row.mode == tree::TreeMode::Tree {
-                pending.push((path, row.oid.into()));
+                let child = children
+                    .binary_search_by(|(name, _)| name.cmp(&row.name))
+                    .ok()
+                    .and_then(|found| children.get(found))
+                    .map(|&(_, child)| child);
+                pending.push((path, row.oid.into(), child));
             } else {
                 view.entries.push(IndexEntry {
                     path,
@@ -285,29 +350,48 @@ pub(crate) fn head_view(
 }
 
 fn shared_range(
-    cache: &CacheTree,
+    cache: &CacheTree<'_>,
+    node: usize,
     directory: &[u8],
     id: ObjectId,
-    index: &[IndexEntry],
+    index: &IndexView,
 ) -> Option<(usize, usize)> {
-    let &(count, cached) = cache.nodes.get(directory)?;
+    let (count, cached) = cache.nodes.get(node)?.valid?;
     if cached != id {
         return None;
     }
-    let (start, end) = if directory.is_empty() {
-        (0, index.len())
-    } else {
-        let prefix = [directory, b"/"].concat();
-        let start = index.partition_point(|entry| entry.path < prefix);
-        let len = index[start..].partition_point(|entry| entry.path.starts_with(&prefix));
-        (start, start + len)
-    };
-    let rows = &index[start..end];
-    (rows.len() == count
-        && rows.iter().all(|entry| {
-            entry.stage == 0 && !entry.intent_to_add && entry.mode & 0o170000 != 0o040000
+    let (start, end) = index.directory_range(directory);
+    (end - start == count
+        && (start..end).all(|position| {
+            index.stage(position) == 0
+                && index.mode(position) & 0o170000 != 0o040000
+                && !index.intent_to_add(position)
         }))
     .then_some((start, end))
+}
+
+#[cfg(test)]
+impl CacheTree<'_> {
+    /// Full paths, entry counts and IDs of the valid nodes.
+    fn valid_paths(&self) -> Vec<(Vec<u8>, usize, ObjectId)> {
+        let mut out = Vec::new();
+        let mut stack: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (position, node) in self.nodes.iter().enumerate() {
+            while stack.last().is_some_and(|&(end, _)| end <= position) {
+                stack.pop();
+            }
+            let path = match stack.last() {
+                Some((_, parent)) => crate::status::join(parent, node.name),
+                None => Vec::new(),
+            };
+            if let Some((count, id)) = node.valid {
+                out.push((path.clone(), count, id));
+            }
+            stack.push((node.end, path));
+        }
+        out.sort();
+        out
+    }
 }
 
 #[cfg(test)]
@@ -329,10 +413,16 @@ mod tests {
         data.extend(b"c\x001 0\n");
         data.extend(oid(3));
         let tree = CacheTree::parse(&data, HashKind::Sha1).ok_or("valid cache tree")?;
-        let mut keys: Vec<_> = tree.nodes.keys().cloned().collect();
-        keys.sort();
+        let valid = tree.valid_paths();
+        let keys: Vec<_> = valid.iter().map(|(path, _, _)| path.clone()).collect();
         assert_eq!(keys, [b"".to_vec(), b"a/b".to_vec(), b"c".to_vec()]);
-        assert_eq!(tree.nodes[b"a/b".as_slice()].0, 1);
+        assert_eq!(valid[1].1, 1);
+        let root: Vec<_> = tree
+            .child_index(0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(root, [b"a".as_slice(), b"c"]);
         for end in 0..data.len() {
             assert!(
                 CacheTree::parse(&data[..end], HashKind::Sha1).is_none(),
@@ -356,31 +446,93 @@ mod tests {
         slash.extend(b"a/b\x001 0\n");
         slash.extend(oid(5));
         assert!(CacheTree::parse(&slash, HashKind::Sha1).is_none());
+        // Repeated sibling names make a path ambiguous.
+        let mut repeated = b"\x00-1 2\n".to_vec();
+        repeated.extend(b"a\x001 0\n");
+        repeated.extend(oid(6));
+        repeated.extend(b"a\x00-1 0\n");
+        assert!(CacheTree::parse(&repeated, HashKind::Sha1).is_none());
+        Ok(())
+    }
+
+    /// The cache-tree computed from index rows names the trees `write-tree`
+    /// would write, in preorder, and skips directories with conflicts.
+    #[test]
+    fn from_index_matches_written_trees() -> Result<(), Box<dyn std::error::Error>> {
+        let id = |byte: u8| ObjectId::Sha1([byte; 20]);
+        let entry = |path: &[u8], stage: u32| IndexEntry {
+            path: path.to_vec(),
+            mode: 0o100644,
+            id: id(path.len() as u8),
+            stage,
+            assume_unchanged: false,
+            skip_worktree: false,
+            intent_to_add: false,
+        };
+        let rows = [
+            entry(b"a/b/c", 0),
+            entry(b"a/d", 0),
+            entry(b"e/f", 1),
+            entry(b"e/f", 2),
+            entry(b"g", 0),
+        ];
+        let view = crate::store::index::view_of(&rows, HashKind::Sha1)?;
+        let tree = CacheTree::from_index(&view, HashKind::Sha1)?;
+        let valid = tree.valid_paths();
+        let paths: Vec<_> = valid
+            .iter()
+            .map(|(path, count, _)| (path.clone(), *count))
+            .collect();
+        assert_eq!(paths, [(b"a".to_vec(), 2), (b"a/b".to_vec(), 1)]);
+        let tree_of = |entries: &[(&[u8], &[u8], ObjectId)]| -> Result<ObjectId, Error> {
+            let mut data = Vec::new();
+            for (mode, name, id) in entries {
+                data.extend_from_slice(mode);
+                data.push(b' ');
+                data.extend_from_slice(name);
+                data.push(0);
+                data.extend_from_slice(id.as_bytes());
+            }
+            crate::write::hash_object(HashKind::Sha1, ObjectKind::Tree, &data)
+        };
+        let b = tree_of(&[(b"100644", b"c", id(5))])?;
+        let a = tree_of(&[(b"40000", b"b", b), (b"100644", b"d", id(3))])?;
+        assert_eq!(valid[0].2, a);
+        assert_eq!(valid[1].2, b);
+        let names: Vec<_> = tree
+            .child_index(0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, [b"a".as_slice(), b"e"]);
         Ok(())
     }
 
     #[test]
-    fn shared_ranges_answer_membership_and_lookup() {
+    fn shared_ranges_answer_membership_and_lookup() -> Result<(), Box<dyn std::error::Error>> {
         let entry = |path: &[u8]| IndexEntry {
             path: path.to_vec(),
             mode: 0o100644,
-            id: ObjectId::null(HashKind::Sha1),
+            id: ObjectId::Sha1([7; 20]),
             stage: 0,
             assume_unchanged: false,
             skip_worktree: false,
             intent_to_add: false,
         };
-        let index = [entry(b"a/x"), entry(b"a/y"), entry(b"b"), entry(b"c/z")];
+        let rows = [entry(b"a/x"), entry(b"a/y"), entry(b"b"), entry(b"c/z")];
+        let index = crate::store::index::view_of(&rows, HashKind::Sha1)?;
         let view = HeadView {
             entries: vec![entry(b"b")],
             shared: vec![(0, 2), (3, 4)],
         };
         let shared: Vec<_> = (0..4).map(|i| view.is_shared(i)).collect();
         assert_eq!(shared, [true, true, false, true]);
+        assert_eq!(view.outside_shared(4).collect::<Vec<_>>(), [2]);
         assert!(view.get(b"a/y", &index).is_some());
         assert!(view.get(b"b", &index).is_some());
         assert!(view.get(b"c/z", &index).is_some());
         assert!(view.get(b"a", &index).is_none());
         assert!(view.get(b"d", &index).is_none());
+        Ok(())
     }
 }

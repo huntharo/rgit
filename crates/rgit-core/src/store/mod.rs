@@ -19,6 +19,7 @@ pub mod odb;
 pub mod refs;
 
 pub(crate) mod glob;
+pub(crate) mod index;
 pub(crate) mod loose;
 pub(crate) mod midx;
 pub(crate) mod pack;

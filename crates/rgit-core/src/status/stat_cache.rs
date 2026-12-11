@@ -9,7 +9,8 @@ use std::time::SystemTime;
 
 use crate::fsx::{Anchor, Kind, Meta};
 use crate::inspection::Stat;
-use crate::{Error, IndexEntry, Repository};
+use crate::store::index::EntryRef;
+use crate::{Error, Repository};
 
 /// How status decides that a stage-zero tracked file is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +65,8 @@ impl StatPolicy {
     /// Whether `meta` proves `entry` unchanged. Racily clean entries, whose
     /// modification time is not older than the index's, are never trusted:
     /// a same-second write after the index was refreshed leaves them equal.
-    pub(crate) fn unchanged(&self, entry: &IndexEntry, stat: &Stat, meta: &Meta) -> bool {
+    pub(crate) fn unchanged(&self, entry: &EntryRef<'_>, meta: &Meta) -> bool {
+        let stat = &entry.stat;
         if entry.stage != 0 || entry.intent_to_add || *stat == Stat::default() {
             return false;
         }

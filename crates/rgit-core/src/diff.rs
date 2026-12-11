@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use crate::diff_options::{CheckPath, ContentDiff, DiffFilter, TextChanges, is_binary};
 use crate::diff_plumbing::{DiffEndpoint, RawDiff};
 use crate::fsx::{Anchor, Kind, Meta};
-use crate::inspection::{InspectionObjects, Stat, Time, entries};
+use crate::inspection::{InspectionObjects, Stat, Time};
 use crate::log_show::{CommitDiff, HistoryDiff};
 use crate::rename::{self, Rename};
 use crate::store::attributes::Attribute;
@@ -238,8 +238,13 @@ impl Repository {
             new = tree(right)?;
         } else {
             self.inspection_execution_policy()?;
-            let state = self.read_index_anchored(&git)?;
-            index = entries(&state);
+            let view = self.read_index_view(&git)?;
+            let monitor_token = view.fsmonitor().cloned();
+            index = view
+                .iter()
+                .map(|entry| entry.to_index_entry())
+                .collect::<Vec<_>>();
+            drop(view);
             old = match source {
                 IndexToWorktree => index.clone(),
                 HeadToIndex if self.inner.format().reftable => self
@@ -260,7 +265,7 @@ impl Repository {
                 worktree.set_monitor(crate::fsmonitor::refresh(
                     self,
                     &git,
-                    state.fsmonitor.as_ref(),
+                    monitor_token.as_ref(),
                 ));
                 let mut working = Vec::new();
                 let mut unstaged = Vec::new();
@@ -948,7 +953,7 @@ impl<'a> WorktreeRead<'a> {
         repo: &'a Repository,
         anchor: &'a Anchor,
         common: &'a Anchor,
-        entries: &[IndexEntry],
+        candidates: impl IntoIterator<Item = IndexEntry>,
     ) -> Result<Self, Error> {
         let mut objects = InspectionObjects::new(repo, common)?;
         crate::write::failpoint("inspect.before-info-read")?;
@@ -956,10 +961,11 @@ impl<'a> WorktreeRead<'a> {
         let ignorecase = repo.config_bool("core.ignorecase")?.unwrap_or(false);
         let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
         snapshot.read_directory(anchor, b"")?;
-        let indexed_attributes: BTreeMap<_, _> = entries
-            .iter()
-            .filter(|entry| indexed_attributes(entry))
-            .map(|entry| (entry.path.clone(), entry.clone()))
+        // Only `.gitattributes` rows matter; callers may pass any rows.
+        let indexed_attributes: BTreeMap<_, _> = candidates
+            .into_iter()
+            .filter(indexed_attributes)
+            .map(|entry| (entry.path.clone(), entry))
             .collect();
         if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
             && snapshot.bytes(&entry.path).is_none()

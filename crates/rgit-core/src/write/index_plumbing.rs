@@ -599,7 +599,6 @@ pub(super) fn snapshot(
             fsmonitor: None,
             resolve_undo: Default::default(),
             cache_tree: Vec::new(),
-            extensions: Default::default(),
             entries: Vec::new(),
             hash: repo.object_hash(),
             version: 2,

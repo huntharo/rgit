@@ -77,10 +77,11 @@ impl Repository {
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
         super::commit::validate_signature(&log.committer)?;
-        if log.message.contains(&0) || log.message.contains(&b'\n') || log.message.contains(&b'\r')
-        {
-            return Err(Error::UnsupportedCapability("invalid reflog message"));
-        }
+        // Both backends record C Git's one-line form of the message.
+        let log = &RefLog {
+            committer: log.committer.clone(),
+            message: super::refs::normalize_reflog_message(&log.message),
+        };
         for edit in edits {
             self.ref_location(&edit.name)?;
             if let RefExpectation::MustEqual(id) = edit.expected

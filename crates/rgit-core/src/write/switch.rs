@@ -183,7 +183,6 @@ impl IndexSnapshot {
                 fsmonitor: None,
                 resolve_undo: Default::default(),
                 cache_tree: Vec::new(),
-                extensions: Default::default(),
                 version: 2,
                 hash,
                 entries: Vec::new(),

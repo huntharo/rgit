@@ -9,9 +9,11 @@ use alloc::vec::Vec;
 
 pub mod bundle;
 pub mod commit_graph;
+pub mod config;
 pub mod dag;
 pub mod index;
 pub mod merge;
+pub mod object;
 pub mod oid;
 pub mod pack;
 pub mod path;

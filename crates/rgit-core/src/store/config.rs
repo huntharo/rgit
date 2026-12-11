@@ -2,6 +2,8 @@
 
 use std::{ops::Range, sync::Arc};
 
+use rgit_kernel::config::{key_first_byte, key_name_byte, section_name_byte};
+
 use super::{Error, HashKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,14 +79,15 @@ impl Config {
                 continue;
             }
             let (section, subsection) = section.as_ref().ok_or_else(syntax)?;
-            let key_end = line.iter().take_while(|&&b| name_byte(b)).count();
-            if key_end == 0 || !line[0].is_ascii_alphabetic() {
+            let key_end = line.iter().take_while(|&&b| key_name_byte(b)).count();
+            if key_end == 0 || !key_first_byte(line[0]) {
                 return Err(syntax());
             }
             let name = line[..key_end].to_ascii_lowercase();
             let tail = trim_start(&line[key_end..]);
+            // A comment can follow a value, but not a bare key.
             let value = match tail {
-                [] | [b'#' | b';', ..] => None,
+                [] => None,
                 [b'=', value @ ..] => Some(parse_value(value).ok_or_else(syntax)?),
                 _ => return Err(syntax()),
             };
@@ -150,20 +153,28 @@ fn trailing_trivia(line: &[u8]) -> usize {
             b'\\' => escaped = true,
             b'"' => quoted = !quoted,
             b'#' | b';' if !quoted => {
-                return line.len() - line[..position].trim_ascii_end().len();
+                return line.len() - trim_end(&line[..position]).len();
             }
             _ => {}
         }
     }
-    line.len() - line.trim_ascii_end().len()
+    line.len() - trim_end(line).len()
 }
 
-fn name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-'
+/// Config syntax whitespace. Unlike Rust's ASCII whitespace, Git keeps form
+/// feed as an ordinary byte in names, values and between tokens.
+fn space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 fn trim_start(bytes: &[u8]) -> &[u8] {
-    bytes.trim_ascii_start()
+    let start = bytes.iter().position(|&byte| !space(byte));
+    &bytes[start.unwrap_or(bytes.len())..]
+}
+
+fn trim_end(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().rposition(|&byte| !space(byte));
+    &bytes[..end.map_or(0, |end| end + 1)]
 }
 
 /// A continuation is an unescaped backslash immediately before a newline,
@@ -194,7 +205,7 @@ type Section = (Arc<[u8]>, Option<Arc<[u8]>>);
 
 fn parse_section(line: &[u8]) -> Option<(Section, &[u8])> {
     let mut cursor = 1;
-    while line.get(cursor).is_some_and(|&b| name_byte(b) || b == b'.') {
+    while line.get(cursor).copied().is_some_and(section_name_byte) {
         cursor += 1;
     }
     let name = &line[1..cursor];
@@ -259,7 +270,7 @@ fn parse_value(input: &[u8]) -> Option<Vec<u8>> {
                     _ => return None,
                 });
             }
-            b if b.is_ascii_whitespace() && !quoted => {
+            b if space(b) && !quoted => {
                 value.push(b);
                 continue;
             }
