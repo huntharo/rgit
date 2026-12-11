@@ -34,7 +34,7 @@ pass the granted CPU count `N` in the command environment.
 
 - **Focused tests and targeted checks: 4 CPUs.** Single-crate or filtered test
   runs and targeted `cargo check`/`cargo clippy` on an already-warm `target/`
-  directory (for example `cargo test --locked -p rgit-cli --test diff`). Never
+  directory (for example `cargo test --locked -p rgit-cli --test cli_suite diff::`). Never
   inflate a sequence of focused commands into a heavy checkout; keep the budget
   at 4 CPUs and run them sequentially.
 - **Heavy builds and full test suites: up to `min(8, capacity - 2)` CPUs**
@@ -61,7 +61,7 @@ and pass it in the environment:
 # Focused check on a warm target directory (N=4)
 N=4
 RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N \
-    cargo test --locked -p rgit-cli --test diff
+    cargo test --locked -p rgit-cli --test cli_suite diff::
 
 # Full workspace clippy / test / failpoints (N=8 on an 18-CPU shared host)
 N=8

@@ -1,8 +1,8 @@
 //! Deterministic model-based sequences over the supported local-write surface.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 

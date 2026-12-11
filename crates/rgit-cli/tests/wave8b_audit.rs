@@ -1,8 +1,8 @@
 //! Black-box C Git oracles for the metadata indexes and scripting queries.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::fs;
 

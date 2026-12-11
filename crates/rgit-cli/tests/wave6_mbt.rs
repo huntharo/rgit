@@ -1,9 +1,9 @@
 //! Seeded models for Wave 5-C and Wave 6 reference workflows.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
-mod wave6_support;
+#[allow(unused_imports)]
+use crate::support;
+use crate::wave6_support;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

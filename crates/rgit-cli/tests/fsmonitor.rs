@@ -2,13 +2,13 @@
 
 #![cfg(unix)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::net::UnixListener,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -111,8 +111,7 @@ fn hook_versions_run_through_the_cli_and_malformed_output_falls_back() -> Result
         &["config", "core.fsmonitor", "./.git/hooks/fsmonitor-test"],
     )?;
     let path = repo.join(".git/hooks/fsmonitor-test");
-    fs::write(&path, b"#!/bin/sh\nprintf '%s %s' \"$1\" \"$2\" > .git/hook-args\ncase \"$1\" in\n 1) printf 'sub/a\\000' ;;\n 2) printf 'token\\000sub/a' ;;\nesac\n")?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    support::write_executable(&path, b"#!/bin/sh\nprintf '%s %s' \"$1\" \"$2\" > .git/hook-args\ncase \"$1\" in\n 1) printf 'sub/a\\000' ;;\n 2) printf 'token\\000sub/a' ;;\nesac\n")?;
     for version in ["1", "2"] {
         git(repo, &["config", "core.fsmonitorHookVersion", version])?;
         check(repo, &["status", "--porcelain", "-uno"], &expected)?;
@@ -130,11 +129,10 @@ fn untrusted_git_pointer_does_not_start_fsmonitor_hook() -> Result {
     let repo = fixture.path();
     let expected = git(repo, &["status", "--porcelain", "-uno"])?.stdout;
     let hook = repo.join("hook-test");
-    fs::write(
+    support::write_executable(
         &hook,
         b"#!/bin/sh\nprintf reached > hook-ran\nprintf '\\000'\n",
     )?;
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700))?;
     git(repo, &["config", "core.fsmonitor", "./hook-test"])?;
     fs::rename(repo.join(".git"), repo.join("separate-gitdir"))?;
     fs::write(repo.join(".git"), b"gitdir: separate-gitdir\n")?;

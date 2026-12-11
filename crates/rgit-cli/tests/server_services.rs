@@ -1,8 +1,8 @@
 //! Independent Git peers exercise the service entry points on real repositories.
 #![cfg(unix)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,
@@ -63,9 +63,7 @@ fn send(command: &mut Command, input: &[u8]) -> Result<Output> {
 }
 
 fn write_executable(path: &Path, script: &str) -> Result {
-    fs::write(path, script)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
+    support::write_executable(path, script)
 }
 
 fn init(root: &Path, hash: &str, backend: &str, name: &str, bare: bool) -> Result<bool> {

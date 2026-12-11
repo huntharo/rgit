@@ -1,8 +1,8 @@
 //! SHA-1/SHA-256 parity for local index, commit and stash workflows.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{fs, path::Path, process::Command, thread};
 

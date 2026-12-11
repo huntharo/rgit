@@ -1,7 +1,7 @@
 //! Independent Git histories and filesystem pairs for porcelain output.
 #![allow(dead_code)]
 
-mod support;
+use crate::support;
 
 use std::{
     fs,

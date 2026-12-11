@@ -28,4 +28,4 @@ Audit boundaries where two storage, protocol, hash, or OS paths must produce ide
 3. **Write parameterized differential parity tests:**
    - Factor scenario helpers over `(ObjectFormat, RefBackend)` (and `(Loose, Packed, MidxOnly)` where applicable) so every workflow runs identically across the full matrix and asserts zero semantic diff against C Git (`git fsck --strict`).
    - Prove every new parity test catches a real discrepancy (or fails when one axis is broken) and stays fast in CI.
-4. **Verify all gates:** `python3 scripts/check-policy.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo +1.88.0 test --workspace --locked` (when Rust 1.88 is installed).
+4. **Verify all gates:** `python3 scripts/check-policy.py`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`.

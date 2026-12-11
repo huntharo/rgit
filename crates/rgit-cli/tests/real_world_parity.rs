@@ -16,8 +16,8 @@
 //! C Git is used only as a fixture generator and as the comparison
 //! implementation.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     ffi::OsString,

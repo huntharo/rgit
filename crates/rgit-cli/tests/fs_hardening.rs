@@ -18,12 +18,12 @@
 //! The results show behaviour at those boundaries only; they do not prove
 //! that no other interleaving between system calls exists.
 
-#[allow(dead_code)]
-#[path = "lifecycle_support/mod.rs"]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
+use crate::rgit_only;
 
-#[allow(dead_code)]
-mod fs_hardening_support;
+#[allow(unused_imports)]
+use crate::fs_hardening_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};

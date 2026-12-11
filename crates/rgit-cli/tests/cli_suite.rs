@@ -1,0 +1,97 @@
+//! The single `rgit-cli` integration-test binary (PWR-536).
+//!
+//! `Cargo.toml` sets `autotests = false`, so Cargo builds only this target.
+//! Every top-level `tests/*.rs` file is one module below; the shared fixture
+//! modules are mounted once here and imported by each test module.
+//! `scripts/check-policy.py` fails when a test file is not declared below, and
+//! tests that re-run this binary must filter on `<module>::<test>`.
+
+// Shared fixtures.
+#[allow(dead_code)]
+mod fs_hardening_support;
+#[allow(dead_code)]
+mod lifecycle_support;
+#[allow(dead_code)]
+mod support;
+#[allow(dead_code)]
+#[path = "support/tar.rs"]
+mod tar;
+#[allow(dead_code)]
+mod wave6_support;
+
+// Test modules, one per former integration-test binary.
+mod advanced_diff_merge_attributes;
+mod alternates_atomic_push_shallow;
+mod audit_dst;
+mod audit_mbt;
+mod audit_parity;
+mod audit_parity_layout;
+mod audit_parity_local;
+mod audit_policy_matrix;
+mod config_branch_worktree_diff;
+mod config_execution;
+mod conformance;
+mod daily_workflows;
+mod diff;
+mod diff_cli;
+mod fast_io;
+mod filter_drivers;
+mod fs_hardening;
+mod fsmonitor;
+mod g1_local;
+mod gdat_midx_bitmap_fsck;
+mod graph;
+mod history;
+mod history_diff_ergonomics;
+mod history_search_autosquash;
+mod inspection;
+mod interactive_workflows;
+mod investigation_interchange;
+mod lifecycle;
+mod lifecycle_bare_init;
+mod lifecycle_concurrency;
+mod lifecycle_failpoints;
+mod lifecycle_write_gates;
+mod ls_files_mainline_graph;
+mod maintenance;
+mod merge_strategies_and_power_cmds;
+mod metadata_porcelain;
+mod notes_replace;
+mod operational_parity;
+mod pack_plumbing;
+mod pack_write;
+mod partial_clone_bundle_uri;
+mod patch_conflict_status;
+mod patch_grep_notes_plumbing;
+mod pathspec_magic;
+mod plumbing_and_reuc;
+mod queries_sparse;
+mod real_world_parity;
+mod ref_format_rev_list_cat_file;
+mod reftable_parity_porcelain_v2;
+mod rerere_and_blame;
+mod server_services;
+mod signing_worktree;
+mod split_index_untr_attrs_stash;
+mod status;
+mod status_trust;
+mod submodule_zip_bundle;
+mod submodules;
+mod transport_external_ssh;
+mod transport_http;
+mod transport_local;
+mod transport_remote_fetch_head;
+mod transport_ssh;
+mod tree_plumbing;
+mod wave20b_audit;
+mod wave21_audit;
+mod wave6_dst;
+mod wave6_mbt;
+mod wave6_parity;
+mod wave6_parsers;
+mod wave6_scaling;
+mod wave6c_audit;
+mod wave7b_audit;
+mod wave8b_audit;
+mod workflow_ergonomics;
+mod write_cli;

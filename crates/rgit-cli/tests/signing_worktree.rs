@@ -1,7 +1,7 @@
 //! Independent C Git and OpenSSH oracles for signed objects and registrations.
 
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
 
 use std::{
     fs,
@@ -253,8 +253,6 @@ fn gnupg_home_matches_the_programs_path_syntax() -> Result {
 #[cfg(unix)]
 #[test]
 fn mock_gpg_and_gpgsm_across_object_and_reference_formats() -> Result {
-    use std::os::unix::fs::PermissionsExt;
-
     for hash in HASHES {
         for backend in BACKENDS {
             for (format, armor, program) in [
@@ -263,7 +261,7 @@ fn mock_gpg_and_gpgsm_across_object_and_reference_formats() -> Result {
             ] {
                 let fixture = Fixture::new(hash, backend)?;
                 let tool = fixture.home.join("gpg-fixture");
-                fs::write(
+                crate::support::write_executable(
                     &tool,
                     format!(
                         r#"#!/bin/sh
@@ -298,7 +296,6 @@ exit 2
 "#
                     ),
                 )?;
-                fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
                 fixture.git(&["config", "gpg.format", format])?;
                 fixture.git(&[
                     "config",

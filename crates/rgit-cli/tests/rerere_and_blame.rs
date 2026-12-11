@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(debug_assertions)]
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
 
 use std::{
     fs,

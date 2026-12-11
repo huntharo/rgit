@@ -1,8 +1,8 @@
 //! Repository-level refusal matrices and pre-mutation policy oracles.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 

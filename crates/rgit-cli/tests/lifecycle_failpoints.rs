@@ -5,8 +5,9 @@
 //! allowed), stale locks must refuse the next writer until removed, and the
 //! retry must reach exactly the model's new state.
 
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
+use crate::rgit_only;
 
 use std::fs;
 use std::path::PathBuf;

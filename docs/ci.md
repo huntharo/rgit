@@ -12,7 +12,6 @@ still reports success.
 
 - `Format and Clippy`
 - `Test (ubuntu-latest, Rust 1.94.1)`
-- `Test (ubuntu-latest, Rust 1.88.0)`
 - `Test (macos-latest, Rust 1.94.1)`
 - `Test (windows-latest, Rust 1.94.1)`
 
@@ -37,12 +36,37 @@ and are never cancelled or replaced.
   - `rust-tests`: the four `Test (...)` jobs skip toolchain setup and
     `cargo test` only when every changed path is under `docs/` or is a
     top-level `*.md` file. No Rust test reads those files.
-  - `anneal`: `Verify kernel MIR (Profile v2)` runs `cargo anneal verify`
-    and `check_mutations.py` only when the PR changes `crates/rgit-kernel/`,
-    `formal/anneal/`, `.github/workflows/anneal.yml`, the workspace
-    `Cargo.toml` or `Cargo.lock`, a root `rust-toolchain` file, `.cargo/`, or
-    the classifier itself. Pushes to `main` and manual runs always verify.
+  - `anneal`: `Verify kernel MIR (Profile v2)` classifies pull requests and
+    single-commit pushes to `main` (diffed against the push's `before`
+    commit; forced, multi-commit or unreadable pushes run in full):
+    - full (every root, all mutants): `formal/anneal/`, `.cargo/`,
+      `.github/workflows/anneal.yml`, the workspace `Cargo.toml` or
+      `Cargo.lock`, a root `rust-toolchain` file, the classifier itself,
+      `crates/rgit-kernel/Cargo.toml` or `build.rs`, or the kernel crate root
+      `src/lib.rs`;
+    - scoped (every root, some mutants): only verified kernel sources
+      (`formal/anneal/request.json` `compilation.source_files`) changed.
+      `check_mutations.py --only-sources` runs the mutants in those sources
+      and in the verified sources that import them. If no mutant covers a
+      changed source or its importers, every mutant runs;
+    - skipped: nothing above changed, including kernel tests and unverified
+      kernel modules.
+    A nightly schedule (07:17 UTC) and manual runs always verify in full.
 - The `Workspace policy and LOC` job runs the classifier self-test.
+
+## Test binaries
+
+`rgit-cli` and `rgit-core` set `autotests = false` and each build one
+integration-test binary, `cli_suite` and `core_suite`, whose root declares every
+`tests/*.rs` file as a module. One binary runs all of a crate's tests on the
+same thread pool, so slow modules no longer serialize the run, and Cargo links
+two test executables instead of 88. `scripts/check-policy.py` fails when a test
+file is not declared in its suite or when a test re-runs its suite binary with
+an `--exact` filter that omits the module prefix (such a child would match no
+test and pass vacuously). Scripts that tests execute are written by
+`support::write_executable`, which keeps writable descriptors for executables
+out of the shared test process and so avoids Linux `ETXTBSY` races with
+children forked by sibling tests.
 
 ## Caching
 
@@ -73,7 +97,20 @@ Measured on PR #64 (`fcdffd0d`) before these changes:
 | `Test (ubuntu-latest, Rust 1.94.1)` | 6.4 min | 1.4 min | 4.8 min |
 | `Verify kernel MIR (Profile v2)` | 18.7 min | | 16.0 min mutations |
 
-`cargo test` runs the 86 test binaries one after another, so the slowest
-tests in each binary set the pace. `graph.rs` alone takes 116 s on Linux and
-195 s on macOS. Running tests across binaries in parallel (for example with
-`cargo nextest`) is the largest remaining lever for macOS and Windows.
+`cargo test` ran the 86 test binaries one after another, so the slowest
+tests in each binary set the pace. `graph.rs` alone took 116 s on Linux and
+195 s on macOS.
+
+PWR-536 compiled the `rgit-cli` and `rgit-core` integration tests into two
+binaries (see [Test binaries](#test-binaries)) and dropped the Rust 1.88.0
+job. Measured locally on macOS with `CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`:
+
+| | 88 binaries | 2 binaries |
+| --- | ---: | ---: |
+| `cargo test --workspace --locked` wall time | 801 s | 632 s |
+| Tests passed | 1010 | 1010 |
+| Size of the cli/core test executables | 533 MB | 89 MB |
+
+`opt-level = 2` for third-party dependencies cut test CPU time by about 15%
+but wall time only from 632 s to 612 s, within run-to-run noise on a shared
+host, while slowing every cold dev build. It is not enabled.

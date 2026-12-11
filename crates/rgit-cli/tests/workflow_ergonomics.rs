@@ -1,8 +1,8 @@
 //! Independent C Git fixtures for daily commands across the storage matrix.
 #![allow(dead_code)]
 
-mod lifecycle_support;
-mod support;
+use crate::lifecycle_support;
+use crate::support;
 
 use std::{
     fs,

@@ -4,8 +4,8 @@
 //! linear work-budget tripwires.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
 
 use std::{
     collections::BTreeMap,
@@ -121,10 +121,8 @@ impl Repo {
 
     #[cfg(unix)]
     fn script(&self, name: &str, body: &str) -> Result<PathBuf> {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.home.join(name);
-        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n"))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        crate::support::write_executable(&path, format!("#!/bin/sh\nset -eu\n{body}\n"))?;
         Ok(path)
     }
 }

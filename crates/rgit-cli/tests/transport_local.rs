@@ -1,7 +1,7 @@
 //! Local endpoint oracles use separate C Git processes and native repositories.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{fs, path::Path, process::Output};
 
@@ -576,8 +576,8 @@ fn local_endpoint_policy_refuses_helpers_filters_hooks_and_ancestor_discovery() 
 }
 
 #[cfg(debug_assertions)]
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
 
 #[cfg(debug_assertions)]
 #[test]

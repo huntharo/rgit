@@ -83,3 +83,36 @@ pub fn same(root: &Path, args: &[&str]) -> Result {
     }
     Ok(())
 }
+
+/// Writes an executable script that another process will run.
+///
+/// All tests share one multi-threaded process. A writable descriptor opened
+/// here is inherited by every child that a sibling test forks until that child
+/// calls `exec`, and Linux refuses to execute a file with a writer open
+/// (`ETXTBSY`). A short-lived `/bin/sh` therefore writes the file, so this
+/// process never holds a writable descriptor for an executable.
+pub fn write_executable(path: &Path, contents: impl AsRef<[u8]>) -> Result {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\"", "write_executable"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("missing script input stream")?;
+        stdin.write_all(contents.as_ref())?;
+        drop(stdin);
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(format!("writing {}: {status}", path.display()).into());
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    fs::write(path, contents)?;
+    Ok(())
+}

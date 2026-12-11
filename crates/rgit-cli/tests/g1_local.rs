@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used)]
 #![allow(dead_code)] // Other integration binaries use the remaining fixture helpers.
 
-mod support;
+use crate::support;
 
 use std::{fs, path::Path, process::Output};
 

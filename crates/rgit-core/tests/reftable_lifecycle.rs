@@ -352,7 +352,7 @@ fn crash_before_and_after_list_rename_recovers_acknowledged_state() -> TestResul
         fs::write(&input_lock, b"another compactor")?;
         let result = Command::new(std::env::current_exe()?)
             .arg("--exact")
-            .arg("crash_child")
+            .arg("reftable_lifecycle::crash_child")
             .env("RGIT_REFTABLE_CRASH_DIR", root.path())
             .env("RGIT_FAILPOINT", point)
             .output()?;
@@ -434,7 +434,11 @@ fn writer_superseded_between_list_rename_and_observation_is_acknowledged() -> Te
     let ready = control.path().join("ready");
     let release = control.path().join("release");
     let mut child = Command::new(std::env::current_exe()?)
-        .args(["--exact", "superseded_child", "--nocapture"])
+        .args([
+            "--exact",
+            "reftable_lifecycle::superseded_child",
+            "--nocapture",
+        ])
         .env("RGIT_REFTABLE_SUPERSEDED_DIR", root.path())
         .env("RGIT_FAILPOINT", "lock.renamed-unverified:pause")
         .env("RGIT_FAILPOINT_READY", &ready)
@@ -565,7 +569,7 @@ if phase == 'final-unmap':
     assert libc.munmap(mapped, before.st_size) == 0
 os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 assert os.stat(path).st_mtime_ns == before.st_mtime_ns
-subprocess.run([executable, '--exact', 'mapped_compaction_child'], check=True, timeout=30)
+subprocess.run([executable, '--exact', 'reftable_lifecycle::mapped_compaction_child'], check=True, timeout=30)
 if phase == 'live':
     assert libc.munmap(mapped, before.st_size) == 0
 ";

@@ -1,5 +1,5 @@
 //! Black-box compatibility oracles for input read through inspection anchors.
-mod common;
+use crate::common;
 
 use std::fs;
 

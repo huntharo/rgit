@@ -371,7 +371,7 @@ fn differential_crash_child() -> TestResult {
 fn git_observes_native_recovery(root: &Path, stack: &Stack, format: &str, id: &str) -> TestResult {
     for (point, published) in [("lock.before-rename", false), ("lock.after-rename", true)] {
         let child = Command::new(std::env::current_exe()?)
-            .args(["--exact", "differential_crash_child"])
+            .args(["--exact", "reftable_interop::differential_crash_child"])
             .env("RGIT_REFTABLE_INTEROP_CRASH", root)
             .env("RGIT_REFTABLE_INTEROP_HASH", format)
             .env("RGIT_REFTABLE_INTEROP_ID", id)

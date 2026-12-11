@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use rgit_core::{Repository, UntrackedMode};
 use tempfile::{TempDir, tempdir};
 
-#[allow(dead_code)] // Other integration targets use the shared fixture builder.
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 use support::*;
 
 fn init(hash: &str) -> Result<TempDir> {

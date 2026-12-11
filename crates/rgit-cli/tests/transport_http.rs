@@ -1,8 +1,8 @@
 //! Black-box Smart HTTP oracle using C Git's CGI backend.
 #![allow(clippy::unwrap_used)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,
@@ -534,12 +534,7 @@ fn smart_http_c_git_oracle() -> Result {
         git(&local, &["commit", "-m", "new commit"])?;
 
         let hook = server_git.join("hooks/update");
-        fs::write(&hook, b"#!/bin/sh\ntest \"$1\" != refs/heads/reject\n")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
-        }
+        support::write_executable(&hook, b"#!/bin/sh\ntest \"$1\" != refs/heads/reject\n")?;
         let pushed = transport::push(
             &repo,
             b"origin",
@@ -1293,17 +1288,15 @@ fn smart_http_shallow_fetch_interoperates_with_c_git() -> Result {
 #[cfg(unix)]
 #[test]
 fn smart_http_credentials_query_store_and_erase_through_the_cli() -> Result {
-    use std::{os::unix::fs::PermissionsExt, process::Command};
+    use std::process::Command;
     let source = fixture("sha1")?;
     let root = source.path();
     git(root, &["clone", "--bare", ".", "server.git"])?;
     let server = Server::new(root)?;
     let runner = root.join("helper");
-    fs::write(&runner, b"#!/bin/sh\nprintf '%s\\n' \"$1\" >> requests\ncat >> requests\nif [ \"$1\" = get ]; then printf 'password=secret\\n\\n'; fi\n")?;
-    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755))?;
+    support::write_executable(&runner, b"#!/bin/sh\nprintf '%s\\n' \"$1\" >> requests\ncat >> requests\nif [ \"$1\" = get ]; then printf 'password=secret\\n\\n'; fi\n")?;
     let forbidden = root.join("forbidden");
-    fs::write(&forbidden, b"#!/bin/sh\ntouch forbidden-ran\nexit 1\n")?;
-    fs::set_permissions(&forbidden, fs::Permissions::from_mode(0o755))?;
+    support::write_executable(&forbidden, b"#!/bin/sh\ntouch forbidden-ran\nexit 1\n")?;
     let settings = format!(
         "[credential]\nhelper = {}\n[credential \"{}\"]\nhelper =\nhelper = {}\nuseHttpPath = true\nusername = alice\n",
         forbidden.display(),
@@ -1548,7 +1541,7 @@ fn bundle_uri_is_opt_in_and_seeds_incremental_fetch_over_https() -> Result {
             let isolated = tempfile::tempdir_in(root)?;
             let target = isolated.path().join("private");
             let output = std::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "bundle_uri_failpoint_child"])
+                .args(["--exact", "transport_http::bundle_uri_failpoint_child"])
                 .env("RGIT_BUNDLE_TEST_TARGET", &target)
                 .env("RGIT_BUNDLE_TEST_REMOTE", &server.url)
                 .env("RGIT_BUNDLE_TEST_URI", &url)
@@ -1685,7 +1678,7 @@ fn native_apfs_bundle_seed_preserves_live_and_unmapped_worktree_edits() -> Resul
                     .arg(phase)
                     .arg("::command::")
                     .arg(std::env::current_exe()?)
-                    .args(["--exact", "bundle_uri_failpoint_child"])
+                    .args(["--exact", "transport_http::bundle_uri_failpoint_child"])
                     .env("RGIT_BUNDLE_TEST_TARGET", &receiver)
                     .env("RGIT_BUNDLE_TEST_FETCH", "1")
                     .output()?;

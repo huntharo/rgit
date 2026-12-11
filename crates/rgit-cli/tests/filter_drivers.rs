@@ -1,9 +1,8 @@
 //! Black-box parity against public Git commands and independently implemented filters.
 
-#[allow(dead_code)]
-mod support;
-#[path = "support/tar.rs"]
-mod tar;
+#[allow(unused_imports)]
+use crate::support;
+use crate::tar;
 
 use std::{
     fs,

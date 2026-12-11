@@ -1,8 +1,8 @@
 //! Cross-axis semantic parity for object hashes, ref stores and object layouts.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{fs, path::Path, process::Command, thread};
 

@@ -1,8 +1,8 @@
 //! PWR-460: differential oracles for text, attribute and pack plumbing and
 //! the index `REUC` (resolve-undo) extension against black-box C Git.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::fs;
 use std::io::Write;

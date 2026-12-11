@@ -2,7 +2,7 @@
 //! validates every repository rgit creates, and `add` results are compared
 //! with `git add` on an identical twin worktree.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1168,7 +1168,7 @@ fn init_bare_keeps_a_working_directory_inside_the_target_valid() -> Result {
     let output = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "bare_init_child",
+            "init_add::bare_init_child",
             "--nocapture",
             "--test-threads=1",
         ])

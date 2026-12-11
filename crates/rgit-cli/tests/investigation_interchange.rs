@@ -1,7 +1,7 @@
 //! Black-box C Git and native filesystem oracles for investigation workflows.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,
@@ -402,7 +402,7 @@ fn invoke_bisect_run(root: &Path, config: &[&str], mode: &str) -> Result<Output>
         .args(config)
         .args(["bisect", "run"])
         .arg(exe)
-        .args(["--exact", "bisect_runner_probe"])
+        .args(["--exact", "investigation_interchange::bisect_runner_probe"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
         .env_remove("GIT_CONFIG_COUNT")
@@ -463,7 +463,7 @@ fn bisect_custom_terms_and_run_interoperate_with_git() -> Result {
             let oracle = git_command(root)
                 .args(["bisect", "run"])
                 .arg(exe.file_name().ok_or("test executable name")?)
-                .args(["--exact", "bisect_runner_probe"])
+                .args(["--exact", "investigation_interchange::bisect_runner_probe"])
                 .env("PATH", search)
                 .env("RGIT_TEST_BISECT_PROBE", "threshold")
                 .output()?;

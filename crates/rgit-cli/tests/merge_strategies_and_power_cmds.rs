@@ -2,8 +2,8 @@
 //! and maintainer commands, checked against black-box C Git on independent
 //! fixtures across SHA-1/SHA-256 and files/reftable.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,

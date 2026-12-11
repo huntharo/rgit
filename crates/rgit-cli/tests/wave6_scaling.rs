@@ -1,10 +1,10 @@
 //! Count bytes written by packed-files to reftable migration.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
-#[allow(dead_code)]
-mod wave6_support;
+#[allow(unused_imports)]
+use crate::support;
+#[allow(unused_imports)]
+use crate::wave6_support;
 
 use std::fs;
 

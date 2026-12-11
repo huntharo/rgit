@@ -1,8 +1,8 @@
 //! SSH loopback with an independent C Git upload-pack/receive-pack process.
 #![allow(clippy::unwrap_used)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,

@@ -1,7 +1,7 @@
 //! Independent C Git and native filesystem oracles for patch exchange and plumbing.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,

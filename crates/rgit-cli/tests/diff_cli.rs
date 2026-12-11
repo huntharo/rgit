@@ -1,7 +1,7 @@
 //! CLI formatting and exit semantics, independently compared with C Git.
 use std::fs;
 
-mod support;
+use crate::support;
 use support::*;
 
 #[test]

@@ -7,7 +7,7 @@ use std::process::{Command, Output, Stdio};
 use rgit_core::{BStr, GraphLimits, ObjectId, Repository};
 use tempfile::{TempDir, tempdir};
 
-mod support;
+use crate::support;
 use support::*;
 
 type Parents = Vec<Vec<usize>>;

@@ -6,8 +6,9 @@
 // Several helpers exercise Unix-only behaviour (symlinks, FIFOs, modes).
 #![cfg_attr(not(unix), allow(unused_imports, unused_variables, dead_code))]
 
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
+use crate::rgit_only;
 
 use std::fs;
 use std::path::{Path, PathBuf};

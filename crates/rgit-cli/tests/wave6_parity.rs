@@ -1,9 +1,9 @@
 //! Cross-backend bundle and archive interchange with independent readers.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
-mod wave6_support;
+#[allow(unused_imports)]
+use crate::support;
+use crate::wave6_support;
 
 use std::{fs, path::Path, process::Command};
 

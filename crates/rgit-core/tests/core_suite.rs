@@ -1,0 +1,25 @@
+//! The single `rgit-core` integration-test binary (PWR-536).
+//!
+//! `Cargo.toml` sets `autotests = false`, so Cargo builds only this target.
+//! Every top-level `tests/*.rs` file is one module below; the shared `common`
+//! fixtures are mounted once here and imported by each test module.
+//! `scripts/check-policy.py` fails when a test file is not declared below, and
+//! tests that re-run this binary must filter on `<module>::<test>`.
+
+// Shared fixtures (`common` allows its own dead code).
+mod common;
+
+// Test modules, one per former integration-test binary.
+mod anchored_readonly;
+mod commit_refs;
+mod fs_hardening_selection;
+mod fsx_unix;
+mod fsx_unix_worktree;
+mod fsx_windows_lock;
+mod g1_reftable;
+mod init_add;
+mod init_add_failpoints;
+mod reftable_interop;
+mod reftable_lifecycle;
+mod store_conformance;
+mod symlinks_false;

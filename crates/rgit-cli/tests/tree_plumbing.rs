@@ -1,11 +1,11 @@
 //! Cross-tool tree, index and patch series interchange.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 #[cfg(debug_assertions)]
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
 
 use std::fs;
 use std::io::Write;
