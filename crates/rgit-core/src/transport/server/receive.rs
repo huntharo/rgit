@@ -388,6 +388,7 @@ fn unpack(
             filter: None,
             follow_seed_tags: false,
             wants: &BTreeSet::new(),
+            ancestry: None,
         },
         &indexed.objects,
         &mut Vec::new(),

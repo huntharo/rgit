@@ -12,7 +12,11 @@ cargo test --workspace --locked
 ```
 
 The runtime does not depend on a Git executable. Tests use C Git to create
-disposable repositories and compare observable results. See
+disposable repositories and compare observable results. `.cargo/config.toml`
+sets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1` for Cargo test
+processes, so global settings such as SSH commit signing cannot change
+fixtures. A test of global configuration sets or removes `GIT_CONFIG_GLOBAL`
+on its own command. See
 [the compatibility contract](docs/compatibility.md) before extending the command
 set. Work on a branch and submit a focused PR/MR with the invariant, supported
 behavior and validation results. Platform-specific semantics belong behind

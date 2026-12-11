@@ -283,6 +283,28 @@ pub(crate) enum RemoteCommand {
         name: OsString,
         url: OsString,
     },
+    Show {
+        /// Do not query the remote; describe local tracking state only.
+        #[arg(short = 'n')]
+        no_query: bool,
+        names: Vec<OsString>,
+    },
+    #[command(group(clap::ArgGroup::new("set_head_mode").required(true).args(["auto", "delete", "branch"])))]
+    SetHead {
+        #[arg(short = 'a', long)]
+        auto: bool,
+        #[arg(short = 'd', long)]
+        delete: bool,
+        name: OsString,
+        branch: Option<OsString>,
+    },
+    SetBranches {
+        #[arg(long)]
+        add: bool,
+        name: OsString,
+        #[arg(required = true)]
+        branches: Vec<OsString>,
+    },
 }
 
 pub fn run(
@@ -647,7 +669,9 @@ pub fn run(
             return stash(args, directory, overrides, out).map(Some);
         }
         Command::Daily(DailyCommand::Remote(args)) => {
-            remote(args, &LocalRepository::discover_tags(directory)?, out)?
+            if let Some(code) = remote(args, &LocalRepository::discover_tags(directory)?, out)? {
+                return Ok(Some(code));
+            }
         }
         Command::Daily(DailyCommand::Config(args)) => {
             return crate::config_cli::run(args, directory, overrides, out).map(Some);
@@ -672,7 +696,7 @@ fn current_seconds() -> Result<i64> {
         .try_into()?)
 }
 
-fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Result<()> {
+fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Result<Option<u8>> {
     match &args.command {
         Some(RemoteCommand::Add { name, url }) => local.add_remote(bytes(name)?, bytes(url)?)?,
         Some(RemoteCommand::Remove { name }) => local.remove_remote(bytes(name)?)?,
@@ -691,7 +715,25 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
             out.write_all(url)?;
             out.write_all(b"\n")?;
         }
-        Some(RemoteCommand::Prune { .. } | RemoteCommand::Update { .. }) => {
+        Some(RemoteCommand::SetBranches {
+            add,
+            name,
+            branches,
+        }) => {
+            let name = bytes(name)?;
+            if !local.remotes()?.contains_key(name) {
+                eprintln!("error: No such remote '{}'", name.escape_ascii());
+                return Ok(Some(2));
+            }
+            let branches = branches.iter().map(bytes).collect::<Result<Vec<_>>>()?;
+            local.set_remote_branches(name, &branches, *add)?;
+        }
+        Some(
+            RemoteCommand::Prune { .. }
+            | RemoteCommand::Update { .. }
+            | RemoteCommand::Show { .. }
+            | RemoteCommand::SetHead { .. },
+        ) => {
             unreachable!("handled by transport")
         }
         None => {
@@ -714,7 +756,7 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn stash(

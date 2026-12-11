@@ -92,6 +92,87 @@ impl LocalRepository {
         Ok(())
     }
 
+    /// Replace (or with `add`, extend) `remote.<name>.fetch` with one
+    /// standard tracking refspec per branch name or glob, under `config.lock`.
+    pub fn set_remote_branches(
+        &self,
+        name: &[u8],
+        branches: &[&[u8]],
+        add: bool,
+    ) -> Result<(), Error> {
+        validate_remote(name)?;
+        let mut lines = Vec::new();
+        for branch in branches {
+            let source = [b"refs/heads/".as_slice(), branch].concat();
+            let target = [b"refs/remotes/", name, b"/", branch].concat();
+            let sample = |name: &[u8]| {
+                name.iter()
+                    .map(|&byte| if byte == b'*' { b'x' } else { byte })
+                    .collect::<Vec<_>>()
+            };
+            if branch.is_empty()
+                || branch.iter().filter(|&&byte| byte == b'*').count() > 1
+                || validate_refname(&sample(&source)).is_err()
+                || validate_refname(&sample(&target)).is_err()
+            {
+                return Err(Error::InvalidRefName(branch.to_vec()));
+            }
+            let spec = [b"+", source.as_slice(), b":", &target].concat();
+            lines.extend_from_slice(b"\t");
+            lines.extend_from_slice(&plain_assignment(b"fetch", &spec)?);
+            lines.push(b'\n');
+        }
+        self.edit_config(|config| {
+            require_remote(config, name, true)?;
+            let raw = config.raw();
+            let line_of = |range: &std::ops::Range<usize>| {
+                let start = raw[..range.start]
+                    .iter()
+                    .rposition(|&byte| byte == b'\n')
+                    .map_or(0, |index| index + 1);
+                let start = if raw[start..range.start]
+                    .iter()
+                    .all(|&byte| byte == b' ' || byte == b'\t')
+                {
+                    start
+                } else {
+                    range.start
+                };
+                let end = raw[range.end..]
+                    .iter()
+                    .position(|&byte| byte == b'\n')
+                    .map_or(raw.len(), |index| range.end + index + 1);
+                start..end
+            };
+            let mut edits: Vec<Edit> = Vec::new();
+            let mut insert = None;
+            for ((section, subsection), span) in &config.headers {
+                if section.as_ref() == b"remote" && subsection.as_deref() == Some(name) {
+                    insert = Some(line_of(span).end);
+                }
+            }
+            for (entry, span) in config.entries().iter().zip(&config.variables) {
+                if entry.section.as_ref() != b"remote" || entry.subsection.as_deref() != Some(name)
+                {
+                    continue;
+                }
+                let line = line_of(span);
+                insert = Some(line.end);
+                if !add && entry.name == b"fetch" {
+                    edits.push((line, Vec::new()));
+                }
+            }
+            let insert = insert.ok_or_else(|| WorkflowError::Conflict(name.to_vec()))?;
+            let mut bytes = lines;
+            if insert != 0 && raw.get(insert - 1) != Some(&b'\n') {
+                bytes.insert(0, b'\n');
+            }
+            edits.push((insert..insert, bytes));
+            Ok(edits)
+        })?;
+        Ok(())
+    }
+
     pub fn remove_remote(&self, name: &[u8]) -> Result<(), Error> {
         self.change_remote(name, None)
     }
@@ -189,6 +270,18 @@ impl LocalRepository {
             |tracking| tracking.publish(self),
         )?;
         Ok(())
+    }
+}
+
+/// `name = value` without quotes when Git would write the value bare.
+fn plain_assignment(name: &[u8], value: &[u8]) -> Result<Vec<u8>, Error> {
+    if value
+        .iter()
+        .all(|&byte| byte.is_ascii_graphic() && !b"\"\\#;".contains(&byte))
+    {
+        Ok([name, b" = ", value].concat())
+    } else {
+        assignment(name, value)
     }
 }
 
