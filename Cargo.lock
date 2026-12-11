@@ -473,6 +473,7 @@ dependencies = [
  "dunce",
  "puressh",
  "rgit-core",
+ "rgit-fs-macos",
  "rustls",
  "tempfile",
 ]
@@ -496,6 +497,13 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "zlib-rs",
+]
+
+[[package]]
+name = "rgit-fs-macos"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

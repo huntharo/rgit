@@ -190,3 +190,6 @@ jobs:
       - name: Check Windows FFI lint rules
         if: runner.os == 'Windows' && steps.paths.outputs.run == 'true'
         run: cargo +${{ matrix.rust }} clippy -p rgit-fs-win --all-targets --locked -- -D warnings
+      - name: Check macOS FFI lint rules
+        if: runner.os == 'macOS' && steps.paths.outputs.run == 'true'
+        run: cargo +${{ matrix.rust }} clippy -p rgit-fs-macos --all-targets --locked -- -D warnings

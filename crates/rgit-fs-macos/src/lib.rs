@@ -1,0 +1,101 @@
+//! Darwin filesystem observations over held descriptors.
+#![cfg(target_os = "macos")]
+
+use std::io;
+use std::mem::MaybeUninit;
+use std::num::NonZeroU32;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::ptr;
+
+/// Whether the held descriptor belongs to an APFS volume.
+pub fn is_apfs(file: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: The fd stays borrowed and the output pointer is aligned and
+    // writable for the macOS statfs ABI. A successful call initializes it.
+    let info = unsafe {
+        if libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        info.assume_init()
+    };
+    Ok(info.f_fstypename.starts_with(&[
+        b'a' as libc::c_char,
+        b'p' as libc::c_char,
+        b'f' as libc::c_char,
+        b's' as libc::c_char,
+        0,
+    ]))
+}
+
+/// Read a write generation from an open APFS file without reading its bytes.
+///
+/// An absent attribute, zero, or a different filesystem yields `None`. An I/O
+/// error is reported separately. The token is only comparable with a prior
+/// token for the same filesystem object, taken when its bytes were verified.
+pub fn write_generation(file: BorrowedFd<'_>) -> io::Result<Option<NonZeroU32>> {
+    if !is_apfs(file)? {
+        return Ok(None);
+    }
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_GEN_COUNT,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // Length, five words of returned attribute masks, optional generation.
+    let mut result = [0u32; 7];
+    // SAFETY: The borrowed fd is live and both pointers refer to initialized
+    // writable storage. The result buffer is aligned to Darwin's 4-byte
+    // attribute packing and the supplied byte length bounds all writes.
+    let status = unsafe {
+        libc::fgetattrlist(
+            file.as_raw_fd(),
+            ptr::from_mut(&mut attrs).cast(),
+            result.as_mut_ptr().cast(),
+            size_of_val(&result),
+            libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(decode_generation(result))
+}
+
+fn decode_generation(result: [u32; 7]) -> Option<NonZeroU32> {
+    let [length, common, volume, directory, file, fork, generation] = result;
+    if length as usize != size_of_val(&result)
+        || common != libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_GEN_COUNT
+        || [volume, directory, file, fork] != [0; 4]
+    {
+        return None;
+    }
+    NonZeroU32::new(generation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_invalid_and_malformed_generations_are_unavailable() {
+        let present = libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_GEN_COUNT;
+        assert_eq!(
+            decode_generation([28, present, 0, 0, 0, 0, 8]),
+            NonZeroU32::new(8)
+        );
+        for result in [
+            [28, present, 0, 0, 0, 0, 0],
+            [24, libc::ATTR_CMN_RETURNED_ATTRS, 0, 0, 0, 0, 8],
+            [24, present, 0, 0, 0, 0, 8],
+            [32, present, 0, 0, 0, 0, 8],
+            [28, present, 1, 0, 0, 0, 8],
+            [28, libc::ATTR_CMN_GEN_COUNT, 0, 0, 0, 0, 8],
+        ] {
+            assert_eq!(decode_generation(result), None, "{result:?}");
+        }
+    }
+}
