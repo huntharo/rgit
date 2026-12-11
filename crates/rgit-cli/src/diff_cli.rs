@@ -81,6 +81,22 @@ pub(crate) struct DiffArgs {
     diff_filter: Option<String>,
     #[arg(long)]
     no_index: bool,
+    #[command(flatten)]
+    drivers: DiffDrivers,
+    #[command(flatten)]
+    merges: CombinedArgs,
+    #[arg(num_args = 0..=33)]
+    revisions: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
+}
+
+// Flattened groups keep each generated clap builder frame small: x86_64
+// debug frames grow by several KiB per argument, and the parser stack tests
+// run on 256 KiB threads.
+#[derive(Args)]
+#[group(skip)]
+struct DiffDrivers {
     #[arg(long)]
     no_ext_diff: bool,
     #[arg(long)]
@@ -89,16 +105,17 @@ pub(crate) struct DiffArgs {
     submodule: Option<String>,
     #[arg(long, num_args = 0..=1, default_missing_value = "all", require_equals = true)]
     ignore_submodules: Option<String>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CombinedArgs {
     /// Dense combined diff (`--cc`), the default for unmerged paths.
     #[arg(long = "cc")]
     cc: bool,
     /// Full combined diff, keeping hunks taken from one parent.
     #[arg(short = 'c', long = "combined")]
     combined: bool,
-    #[arg(num_args = 0..=33)]
-    revisions: Vec<OsString>,
-    #[arg(last = true)]
-    paths: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -185,7 +202,7 @@ impl DiffArgs {
             Whitespace::Exact
         };
         let request = DiffRequest {
-            combined: if self.combined && !self.cc {
+            combined: if self.merges.combined && !self.merges.cc {
                 rgit_core::Combined::Full
             } else {
                 rgit_core::Combined::Dense
@@ -237,6 +254,7 @@ impl DiffArgs {
             check: self.output.check && !self.output.quiet,
             submodule: SubmoduleFormat::Short,
             ignore_submodules: self
+                .drivers
                 .ignore_submodules
                 .as_deref()
                 .map(|value| IgnoreSubmodules::parse(value.as_bytes()))
@@ -258,7 +276,7 @@ impl DiffArgs {
                     })
                     .transpose()?;
         }
-        request.submodule = match (&self.submodule, &repo) {
+        request.submodule = match (&self.drivers.submodule, &repo) {
             (Some(format), _) => SubmoduleFormat::parse(format.as_bytes())?,
             (None, Some(repo)) => repo.diff_submodule_format()?,
             (None, None) => SubmoduleFormat::Short,
@@ -365,7 +383,7 @@ impl DiffArgs {
             BStr::new(revisions[0].as_slice()),
             &parents,
             &paths,
-            !self.combined || self.cc,
+            !self.merges.combined || self.merges.cc,
             &request.content,
         )?;
         out.write_all(&patch)?;
