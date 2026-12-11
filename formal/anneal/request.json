@@ -40,6 +40,9 @@
       "config::key_name_byte",
       "config::section_name_byte",
       "dag::reached_from_both",
+      "index::assume_valid_flag",
+      "index::extended_flag",
+      "index::stage_from_flags",
       "merge::binary_byte",
       "merge::select_entry",
       "object::header_size_digit",
@@ -55,6 +58,8 @@
       "refname::forbidden_byte",
       "reftable::varint_continues",
       "reftable::varint_digit",
+      "resolve_undo::field_terminator",
+      "resolve_undo::mode_digit",
       "ssh_argv::first_byte_allowed",
       "ssh_argv::name_byte",
       "ssh_argv::path_byte",
@@ -64,7 +69,10 @@
       "transport::capability_key_byte",
       "transport::server_option_byte",
       "transport::shallow_revision_byte",
-      "transport::url_byte_allowed"
+      "transport::url_byte_allowed",
+      "tree::mode_separator",
+      "tree::name_terminator",
+      "write_plan::needs_head_lock"
     ]
   },
   "proof": {

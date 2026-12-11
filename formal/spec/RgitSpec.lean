@@ -28,3 +28,4 @@ import RgitSpec.RefFormat
 import RgitSpec.Submodule
 import RgitSpec.ResolveUndo
 import RgitSpec.AlternatesAtomic
+import RgitSpec.AnnealBytes

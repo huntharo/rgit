@@ -98,10 +98,20 @@ fn validate_order(entries: &[TreeEntry<'_>]) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// A space separates the mode from the name in a raw tree entry.
+pub fn mode_separator(byte: u8) -> bool {
+    byte == b' '
+}
+
+/// A NUL separates the name from the binary object ID.
+pub fn name_terminator(byte: u8) -> bool {
+    byte == 0
+}
+
 /// Parse one raw tree entry and return the remaining bytes.
 pub fn parse_entry(bytes: &[u8], kind: HashKind) -> Result<(TreeEntry<'_>, &[u8]), KernelError> {
     let mut separator = 0;
-    while separator < bytes.len() && bytes[separator] != b' ' {
+    while separator < bytes.len() && !mode_separator(bytes[separator]) {
         separator += 1;
     }
     if separator == bytes.len() {
@@ -110,7 +120,7 @@ pub fn parse_entry(bytes: &[u8], kind: HashKind) -> Result<(TreeEntry<'_>, &[u8]
     let mode = TreeMode::parse(&bytes[..separator])?;
     let start = separator + 1;
     let mut end = start;
-    while end < bytes.len() && bytes[end] != 0 {
+    while end < bytes.len() && !name_terminator(bytes[end]) {
         end += 1;
     }
     if end == bytes.len() {

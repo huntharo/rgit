@@ -12,7 +12,7 @@ import sys
 SPEC = Path(__file__).resolve().parent
 REPO = SPEC.parent.parent
 LEDGER = "formal/spec/requirements.json"
-FAMILIES = {"OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE"}
+FAMILIES = {"OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE", "ANNEAL"}
 REQUIREMENT = re.compile(r"REQ-([A-Z]+)-[0-9]{3}")
 THEOREM = re.compile(r"RgitSpec\.(?:[A-Za-z_][A-Za-z0-9_]*\.)+[A-Za-z_][A-Za-z0-9_]*")
 RUST_SYMBOL = re.compile(r"(crates/(?:[\w-]+/)+[\w-]+\.rs)::([A-Za-z_][A-Za-z0-9_]*)")
@@ -63,7 +63,7 @@ def verify_rust_symbol(symbol):
         raise ValueError(f"expected repository-relative Rust file::function, got {symbol}")
     filename, function = match.groups()
     source = (REPO / filename).read_text(encoding="utf-8")
-    declaration = rf"^\s*(?:pub(?:\([^\n]*\))?\s+)?(?:async\s+)?fn\s+{function}\s*(?:\(|<)"
+    declaration = rf"^\s*(?:pub(?:\([^\n]*\))?\s+)?(?:(?:async|const)\s+)?fn\s+{function}\s*(?:\(|<)"
     if not re.search(declaration, source, re.MULTILINE):
         raise ValueError(f"missing Rust function {symbol}")
 

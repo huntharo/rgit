@@ -29,12 +29,20 @@ MUTATIONS = (
      "config-key-name-mutant.json"),
     ("src/config.rs", "(byte <= b'.')", "(byte <= b'/')",
      "config-section-name-mutant.json"),
+    ("src/index.rs", "byte & ASSUME_VALID != 0", "byte & EXTENDED != 0",
+     "index-assume-valid-mutant.json"),
+    ("src/index.rs", "byte & EXTENDED != 0", "byte & 0x20 != 0",
+     "index-extended-mutant.json"),
+    ("src/index.rs", "(byte >> 4) & 3", "(byte >> 4) & 1",
+     "index-stage-mutant.json"),
     ("src/object.rs", "(byte <= b'9')", "(byte <= b':')",
      "object-size-digit-mutant.json"),
     ("src/object.rs", "(byte == b'>')", "(byte == b'=')",
      "identity-forbidden-mutant.json"),
     ("src/object.rs", "(byte != b'\\t')", "(byte != 11)",
      "reflog-message-mutant.json"),
+    ("src/oid.rs", "39 * (low >= 10)", "40 * (low >= 10)",
+     "oid-hex-byte-mutant.json"),
     ("src/pack.rs", "(byte >> 4) & 7", "(byte >> 4) & 3",
      "pack-type-mutant.json"),
     ("src/pack.rs", "byte & 15", "byte & 7",
@@ -43,10 +51,18 @@ MUTATIONS = (
      "pack-continuation-mutant.json"),
     ("src/pack.rs", "byte & 127", "byte & 63",
      "pack-offset-digit-mutant.json"),
+    ("src/path.rs", "byte <= b'Z'", "byte < b'Z'",
+     "path-fold-ascii-mutant.json"),
     ("src/dag.rs", "mark & 3 == 3", "mark & 3 == 2",
      None),
+    ("src/refname.rs", "(byte == b'~')", "(byte == b'`')",
+     "refname-forbidden-byte-mutant.json"),
     ("src/reftable.rs", "byte & 0x7f", "byte & 0x3f",
      "reftable-mutant.json"),
+    ("src/resolve_undo.rs", "byte == 0", "byte == 1",
+     "resolve-undo-field-terminator-mutant.json"),
+    ("src/resolve_undo.rs", "byte & 0xf8 == b'0'", "byte & 0xf0 == b'0'",
+     "resolve-undo-mode-digit-mutant.json"),
     ("src/pktline.rs", "(byte & 31) + 9", "(byte & 31) + 8",
      "pktline-mutant.json"),
     ("src/sshsig.rs", "byte == 1", "byte == 2",
@@ -73,6 +89,12 @@ MUTATIONS = (
      "merge-choice-mutant.json"),
     ("src/merge.rs", "byte == 0", "byte == 1",
      "merge-binary-mutant.json"),
+    ("src/tree.rs", "byte == b' '", "byte == b'\\t'",
+     "tree-mode-separator-mutant.json"),
+    ("src/tree.rs", "byte == 0", "byte == 1",
+     "tree-name-terminator-mutant.json"),
+    ("src/write_plan.rs", "flags & 0b11 != 0", "flags & 0b01 != 0",
+     "write-plan-head-lock-mutant.json"),
 )
 
 
@@ -160,6 +182,10 @@ def check_structure(here, request):
     roots = request["scope"]["roots"]
     if roots != sorted(roots):
         raise SystemExit("Anneal assigns body IDs in sorted Rust-path order")
+    root_sources = {f"src/{root.split('::')[0]}.rs" for root in roots}
+    mutation_sources = {source for source, _, _, _ in MUTATIONS}
+    if missing := sorted(root_sources - mutation_sources):
+        raise SystemExit(f"Anneal root modules without a mutant: {', '.join(missing)}")
     spec = (here / "Specs.lean").read_text()
     identities = re.findall(r'returnsByteFunction p "rust-path-v1::([^"]+)" (\w+)', spec)
     if [identity for identity, _ in identities] != roots:
