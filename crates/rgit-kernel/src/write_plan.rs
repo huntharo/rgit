@@ -90,6 +90,12 @@ pub enum Effect<'a> {
     ReleaseHeadLock,
 }
 
+/// A named ref needs HEAD locked if it may log HEAD (bit 0) or must match
+/// HEAD's symbolic target (bit 1).
+pub fn needs_head_lock(flags: u8) -> bool {
+    flags & 0b11 != 0
+}
+
 /// Construct a plan after checking caller-known capabilities and typed inputs.
 /// The executor must pass Preflight before the first mutating effect.
 pub fn plan<'a>(
@@ -156,8 +162,9 @@ pub fn plan<'a>(
     }
 
     let mut head_lock = false;
+    let head_flags = u8::from(log) | (u8::from(head_match) << 1);
     if let Target::Ref(name) = target
-        && (log || head_match)
+        && needs_head_lock(head_flags)
     {
         head_lock = true;
         effects.push(Effect::AcquireHeadLock);

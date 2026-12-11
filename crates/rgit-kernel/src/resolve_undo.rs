@@ -39,9 +39,20 @@ fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Result<&'a [u8], KernelError
     Ok(head)
 }
 
+/// A NUL ends each path or mode field in a resolve-undo record.
+pub fn field_terminator(byte: u8) -> bool {
+    byte == 0
+}
+
+/// A resolve-undo mode is written with ASCII octal digits.
+pub fn mode_digit(byte: u8) -> bool {
+    // The eight octal digits share the upper five ASCII bits.
+    byte & 0xf8 == b'0'
+}
+
 fn field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], KernelError> {
     let mut end = 0;
-    while end < bytes.len() && bytes[end] != 0 {
+    while end < bytes.len() && !field_terminator(bytes[end]) {
         end += 1;
     }
     if end == bytes.len() {
@@ -60,7 +71,7 @@ fn octal(text: &[u8]) -> Result<u32, KernelError> {
     let mut index = 0;
     while index < text.len() {
         let digit = text[index];
-        if !(b'0'..=b'7').contains(&digit) {
+        if !mode_digit(digit) {
             return Err(KernelError::InvalidIndexEntry);
         }
         value = value

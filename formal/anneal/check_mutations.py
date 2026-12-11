@@ -29,12 +29,20 @@ MUTATIONS = (
      "config-key-name-mutant.json"),
     ("src/config.rs", "(byte <= b'.')", "(byte <= b'/')",
      "config-section-name-mutant.json"),
+    ("src/index.rs", "byte & ASSUME_VALID != 0", "byte & EXTENDED != 0",
+     "index-assume-valid-mutant.json"),
+    ("src/index.rs", "byte & EXTENDED != 0", "byte & 0x20 != 0",
+     "index-extended-mutant.json"),
+    ("src/index.rs", "(byte >> 4) & 3", "(byte >> 4) & 1",
+     "index-stage-mutant.json"),
     ("src/object.rs", "(byte <= b'9')", "(byte <= b':')",
      "object-size-digit-mutant.json"),
     ("src/object.rs", "(byte == b'>')", "(byte == b'=')",
      "identity-forbidden-mutant.json"),
     ("src/object.rs", "(byte != b'\\t')", "(byte != 11)",
      "reflog-message-mutant.json"),
+    ("src/oid.rs", "39 * (low >= 10)", "40 * (low >= 10)",
+     "oid-hex-byte-mutant.json"),
     ("src/pack.rs", "(byte >> 4) & 7", "(byte >> 4) & 3",
      "pack-type-mutant.json"),
     ("src/pack.rs", "byte & 15", "byte & 7",
@@ -43,10 +51,18 @@ MUTATIONS = (
      "pack-continuation-mutant.json"),
     ("src/pack.rs", "byte & 127", "byte & 63",
      "pack-offset-digit-mutant.json"),
+    ("src/path.rs", "byte <= b'Z'", "byte < b'Z'",
+     "path-fold-ascii-mutant.json"),
     ("src/dag.rs", "mark & 3 == 3", "mark & 3 == 2",
      None),
+    ("src/refname.rs", "(byte == b'~')", "(byte == b'`')",
+     "refname-forbidden-byte-mutant.json"),
     ("src/reftable.rs", "byte & 0x7f", "byte & 0x3f",
      "reftable-mutant.json"),
+    ("src/resolve_undo.rs", "byte == 0", "byte == 1",
+     "resolve-undo-field-terminator-mutant.json"),
+    ("src/resolve_undo.rs", "byte & 0xf8 == b'0'", "byte & 0xf0 == b'0'",
+     "resolve-undo-mode-digit-mutant.json"),
     ("src/pktline.rs", "(byte & 31) + 9", "(byte & 31) + 8",
      "pktline-mutant.json"),
     ("src/sshsig.rs", "byte == 1", "byte == 2",
@@ -73,7 +89,37 @@ MUTATIONS = (
      "merge-choice-mutant.json"),
     ("src/merge.rs", "byte == 0", "byte == 1",
      "merge-binary-mutant.json"),
+    ("src/tree.rs", "byte == b' '", "byte == b'\\t'",
+     "tree-mode-separator-mutant.json"),
+    ("src/tree.rs", "byte == 0", "byte == 1",
+     "tree-name-terminator-mutant.json"),
+    ("src/write_plan.rs", "flags & 0b11 != 0", "flags & 0b01 != 0",
+     "write-plan-head-lock-mutant.json"),
 )
+
+
+def parse_shard(value):
+    if re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*", value) is None:
+        raise argparse.ArgumentTypeError("expected a 1-based shard index and total (for example 1/4)")
+    index, total = map(int, value.split("/"))
+    if index > total:
+        raise argparse.ArgumentTypeError("shard index must not exceed the total")
+    return index, total
+
+
+def select_shard(selected, index, total):
+    return selected[index - 1::total]
+
+
+def check_shard_partition():
+    shards = [select_shard(MUTATIONS, index, 4) for index in range(1, 5)]
+    assigned = [mutation for shard in shards for mutation in shard]
+    if len(assigned) != len(set(assigned)) or set(assigned) != set(MUTATIONS):
+        raise SystemExit("Anneal shards 1/4 through 4/4 must cover every mutant exactly once")
+    sizes = [len(shard) for shard in shards]
+    if max(sizes) - min(sizes) > 1:
+        raise SystemExit("Anneal shard sizes must differ by at most one mutant")
+    print(f"Shards 1/4 through 4/4 partition all {len(assigned)} kernel mutants exactly once.")
 
 
 def main():
@@ -81,6 +127,8 @@ def main():
     parser.add_argument("--receipt-out", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="check roots and mutation sites without running Anneal")
     parser.add_argument("--jobs", type=int, default=1, help="maximum simultaneous mutation proofs")
+    parser.add_argument("--shard", type=parse_shard, default="1/1", metavar="INDEX/TOTAL",
+                        help="run one 1-based shard after filtering sources (default: 1/1)")
     parser.add_argument(
         "--only-sources",
         default="",
@@ -90,9 +138,6 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if not args.dry_run and args.receipt_out is None:
-        parser.error("--receipt-out is required for a verification run")
-    dag_receipt = (args.receipt_out or Path("dag-mutant.json")).resolve()
     here = Path(__file__).resolve().parent
     request = json.loads((here / "request.json").read_text())
     check_structure(here, request)
@@ -100,9 +145,19 @@ def main():
         selected = select_mutations(request, args.only_sources)
     except ValueError as error:
         parser.error(str(error))
+    index, total = args.shard
+    shard = select_shard(selected, index, total)
+    if args.dry_run:
+        check_shard_partition()
+    if not shard:
+        print(f"No kernel mutants assigned to shard {index}/{total}.")
+        return
+    if not args.dry_run and args.receipt_out is None:
+        parser.error("--receipt-out is required for a verification run")
+    dag_receipt = (args.receipt_out or Path("dag-mutant.json")).resolve()
     mutations = [
         (source, original, replacement, dag_receipt.with_name(name) if name else dag_receipt)
-        for source, original, replacement, name in selected
+        for source, original, replacement, name in shard
     ]
     # Check against every mutant, not just the selection, so a scoped run
     # accepts exactly the --receipt-out values that a full run accepts.
@@ -114,7 +169,7 @@ def main():
             raise SystemExit(f"Expected one mutation site for {source}: {original}")
     scope = "all sources" if len(selected) == len(MUTATIONS) else ", ".join(
         sorted({source for source, _, _, _ in selected}))
-    print(f"Selected {len(mutations)} of {len(MUTATIONS)} kernel mutants ({scope}):")
+    print(f"Selected {len(mutations)} of {len(MUTATIONS)} kernel mutants ({scope}, shard {index}/{total}):")
     for source, _, _, receipt in mutations:
         print(f"  {source}: {receipt.name}")
     if args.dry_run:
@@ -160,6 +215,10 @@ def check_structure(here, request):
     roots = request["scope"]["roots"]
     if roots != sorted(roots):
         raise SystemExit("Anneal assigns body IDs in sorted Rust-path order")
+    root_sources = {f"src/{root.split('::')[0]}.rs" for root in roots}
+    mutation_sources = {source for source, _, _, _ in MUTATIONS}
+    if missing := sorted(root_sources - mutation_sources):
+        raise SystemExit(f"Anneal root modules without a mutant: {', '.join(missing)}")
     spec = (here / "Specs.lean").read_text()
     identities = re.findall(r'returnsByteFunction p "rust-path-v1::([^"]+)" (\w+)', spec)
     if [identity for identity, _ in identities] != roots:
