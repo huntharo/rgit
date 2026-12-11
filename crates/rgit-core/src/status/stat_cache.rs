@@ -1,11 +1,9 @@
 //! Opt-in stat-cache trust for status (`rgit.trustStatCache`).
 //!
-//! By default status reads every tracked file because a writable shared
-//! mapping can change bytes without changing any stat field. Darwin offers a
-//! write generation, but the index has no verified generation to compare
-//! against (ADR-0010). With the opt-in set, a stage-zero entry whose recorded
-//! stat data still matches the file, and that is not racily clean, is reported
-//! unchanged without reading it.
+//! Matching index stat fields cannot detect all changes through a shared
+//! mapping. Default inspection requires verified bytes or a matching APFS
+//! generation baseline. The explicit opt-in also permits non-racy stat
+//! data and precise monitor replies, subject to the Darwin mmap guard.
 
 use std::time::SystemTime;
 
@@ -17,7 +15,7 @@ use crate::{Error, Repository};
 /// How status decides that a stage-zero tracked file is unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verification {
-    /// Hash every tracked file (the default).
+    /// Verify tracked content, with verified APFS generation reuse.
     Content,
     /// Trust matching, non-racy stat data and precise monitor replies.
     StatCache,

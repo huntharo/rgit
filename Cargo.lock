@@ -486,6 +486,7 @@ dependencies = [
  "bstr",
  "crc32fast",
  "puressh",
+ "rgit-fs-macos",
  "rgit-fs-win",
  "rgit-kernel",
  "rustix",

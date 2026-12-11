@@ -1742,6 +1742,7 @@ impl MetadataSnapshot {
 
     /// `read_directory` through a held handle for `directory`. Returns
     /// whether the directory was newly read.
+    #[cfg(unix)]
     pub(crate) fn read_directory_held(
         &mut self,
         handle: &Anchor,

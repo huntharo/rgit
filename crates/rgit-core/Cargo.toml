@@ -31,6 +31,9 @@ zlib-rs = "0.6.9"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rgit-fs-macos = { path = "../rgit-fs-macos" }
+
 [target.'cfg(windows)'.dependencies]
 rgit-fs-win = { path = "../rgit-fs-win" }
 

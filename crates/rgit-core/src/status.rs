@@ -7,6 +7,8 @@ use crate::inspection::validate_path;
 use crate::store::index::IndexView;
 use crate::{Error, IndexEntry, ObjectId, Rename, Repository};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod apfs;
 mod cache_tree;
 mod stat_cache;
 mod trust;
@@ -93,8 +95,8 @@ pub struct TrackedStatus {
 }
 
 impl Repository {
-    /// Compare anchored worktree content. Stat data and filesystem monitor
-    /// replies are trusted only with the `rgit.trustStatCache` opt-in.
+    /// Compare anchored content, reusing verified APFS generations when available.
+    /// Index stat data and monitor replies require the explicit stat-cache opt-in.
     pub fn status(&self, untracked: UntrackedMode) -> Result<Vec<StatusEntry>, Error> {
         let report = self.status_report(StatusOptions {
             untracked,
@@ -256,6 +258,8 @@ impl Repository {
                 .filter(|entry| entry.path.ends_with(b".gitattributes"))
                 .map(|entry| entry.to_index_entry()),
         )?;
+        #[cfg(target_os = "macos")]
+        worktree.enable_apfs_cache(&git, index.modified());
         let monitor = crate::fsmonitor::precise(self, &git, index.fsmonitor());
         // Reported paths always recheck metadata while reading content.
         worktree.set_monitor(monitor.clone().unwrap_or_default());
@@ -325,7 +329,8 @@ impl Repository {
         };
         for position in 0..index.len() {
             // Most rows of a monitored worktree need no more than this.
-            if let Some(trust) = &trust
+            if cfg!(not(target_os = "macos"))
+                && let Some(trust) = &trust
                 && index.mode(position) != GITLINK
                 && index.plain(position)
                 && trust.monitor_clean(position, index.path(position))
@@ -385,11 +390,11 @@ impl Repository {
             if row.mode != GITLINK
                 && let Some(trust) = &trust
                 && trust.unchanged(position, &row, &mut dirs)
+                && worktree.stat_trust_safe(row)?
             {
                 continue;
             }
-            let entry = row.to_index_entry();
-            if let Some((code, version)) = worktree.change(&entry)? {
+            if let Some((code, version)) = worktree.change_row(row, None)? {
                 working_modes.insert(row.path, version.as_ref().map_or(0, |version| version.mode));
                 if options.rename_threshold.is_some()
                     && code == b'A'
@@ -397,7 +402,7 @@ impl Repository {
                 {
                     added_versions.insert(row.path, version);
                 }
-                unstaged.push(diff_entry((entry.path, code)));
+                unstaged.push(diff_entry((row.path.to_vec(), code)));
             }
         }
         drop(dirs);
@@ -567,6 +572,8 @@ impl Repository {
             }
             tracked = kept;
         }
+        #[cfg(target_os = "macos")]
+        worktree.finish_apfs_cache();
         Ok(StatusReport {
             branch,
             tracked: tracked.into_values().collect(),

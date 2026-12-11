@@ -517,7 +517,11 @@ impl Repository {
                 let from_index = matches!(source, IndexToWorktree);
                 let mut working = Vec::new();
                 let mut unstaged = Vec::new();
-                let mut stats = WorktreeStats::new(&anchor, &view, paths.is_empty());
+                #[cfg(target_os = "macos")]
+                let use_bulk = worktree.enable_apfs_cache(&git, view.modified());
+                #[cfg(not(target_os = "macos"))]
+                let use_bulk = false;
+                let mut stats = WorktreeStats::new(&anchor, &view, paths.is_empty() && !use_bulk);
                 for (pos, entry) in view
                     .iter()
                     .enumerate()
@@ -631,6 +635,8 @@ impl Repository {
                     }
                     legacy = Some(unstaged);
                 }
+                #[cfg(target_os = "macos")]
+                worktree.finish_apfs_cache();
                 conversion_warnings = worktree.warnings.unwrap_or_default();
                 new = working;
             } else {
@@ -1438,6 +1444,8 @@ pub(crate) struct WorktreeRead<'a> {
     #[cfg_attr(not(unix), allow(dead_code))]
     dirs: crate::status::DirCache<'a>,
     lazy: Option<LazyMetadata>,
+    #[cfg(target_os = "macos")]
+    apfs: Option<crate::status::apfs::Inspection>,
 }
 
 /// Directories whose attribute and ignore files are read on first use.
@@ -1497,6 +1505,8 @@ impl<'a> WorktreeRead<'a> {
             symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
             sparse: repo.config_bool("core.sparseCheckout")? == Some(true),
             dirs: crate::status::DirCache::new(anchor),
+            #[cfg(target_os = "macos")]
+            apfs: None,
             lazy: Some(LazyMetadata {
                 ensured: std::collections::HashSet::new(),
                 indexed_attributes,
@@ -1668,6 +1678,8 @@ impl<'a> WorktreeRead<'a> {
             symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
             sparse: repo.config_bool("core.sparseCheckout")? == Some(true),
             dirs: crate::status::DirCache::new(anchor),
+            #[cfg(target_os = "macos")]
+            apfs: None,
             lazy: None,
         })
     }
@@ -1690,6 +1702,57 @@ impl<'a> WorktreeRead<'a> {
         self.snapshot.is_ignored(path, is_dir)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn enable_apfs_cache(
+        &mut self,
+        git: &Anchor,
+        modified: std::time::SystemTime,
+    ) -> bool {
+        let inspection =
+            crate::status::apfs::Inspection::new(self.repo, self.anchor, git, modified);
+        let enabled = inspection.enabled();
+        self.apfs = Some(inspection);
+        enabled
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn finish_apfs_cache(&mut self) {
+        if let Some(inspection) = &mut self.apfs {
+            inspection.finish();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_raw(&mut self, path: &[u8]) -> Result<bool, Error> {
+        crate::inspection::validate_path(path)?;
+        self.ensure_metadata(path)?;
+        let attrs = self.snapshot.attributes(path)?;
+        Ok(!matches!(
+            attrs.get(b"filter".as_slice()),
+            Some(Attribute::Set | Attribute::Value(_))
+        ) && !crate::conversion::Conversion::new(self.conversion, &attrs)?.active())
+    }
+
+    pub(crate) fn stat_trust_safe(&mut self, entry: EntryRef<'_>) -> Result<bool, Error> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.monitor.contains(entry.path)
+                || !self
+                    .apfs
+                    .as_mut()
+                    .is_some_and(|apfs| apfs.permits_stat_trust(entry))
+            {
+                return Ok(false);
+            }
+            self.is_raw(entry.path)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = entry;
+            Ok(true)
+        }
+    }
+
     pub(crate) fn change(
         &mut self,
         entry: &IndexEntry,
@@ -1697,7 +1760,7 @@ impl<'a> WorktreeRead<'a> {
         self.change_row(entry.into(), None)
     }
 
-    fn change_row(
+    pub(crate) fn change_row(
         &mut self,
         entry: EntryRef<'_>,
         stat: Option<Meta>,
@@ -1705,8 +1768,28 @@ impl<'a> WorktreeRead<'a> {
         if entry.assume_valid || (entry.skip_worktree && !self.sparse) {
             return Ok(None);
         }
+        let refresh = self.monitor.contains(entry.path);
+        #[cfg(target_os = "macos")]
+        let cacheable = !refresh
+            && self.apfs.as_ref().is_some_and(|apfs| apfs.candidate(entry))
+            && self.is_raw(entry.path)?;
+        #[cfg(target_os = "macos")]
+        if cacheable
+            && self
+                .apfs
+                .as_mut()
+                .is_some_and(|apfs| apfs.unchanged(entry, self.filemode))
+        {
+            return Ok(None);
+        }
         let version = self
-            .version_row(entry, self.monitor.contains(entry.path), stat)?
+            .read_row(
+                entry,
+                refresh,
+                stat,
+                #[cfg(target_os = "macos")]
+                cacheable,
+            )?
             .map(|(version, _)| version);
         if entry.skip_worktree && version.is_none() {
             return Ok(None);
@@ -1773,6 +1856,22 @@ impl<'a> WorktreeRead<'a> {
         refresh: bool,
         prefetched: Option<Meta>,
     ) -> Result<Option<(Version, Stat)>, Error> {
+        self.read_row(
+            entry,
+            refresh,
+            prefetched,
+            #[cfg(target_os = "macos")]
+            false,
+        )
+    }
+
+    fn read_row(
+        &mut self,
+        entry: EntryRef<'_>,
+        refresh: bool,
+        prefetched: Option<Meta>,
+        #[cfg(target_os = "macos")] cacheable: bool,
+    ) -> Result<Option<(Version, Stat)>, Error> {
         let path = entry.path;
         self.ensure_metadata(path)?;
         #[cfg(not(windows))]
@@ -1808,6 +1907,8 @@ impl<'a> WorktreeRead<'a> {
         let changed = || Error::UnsupportedCapability("tracked path changed while opening");
         let mut stat = Stat::default();
         let mut warning = None;
+        #[cfg(target_os = "macos")]
+        let mut witness = None;
         let (mode, data) = match meta.kind {
             Kind::Dir => return Ok(None),
             Kind::Symlink => {
@@ -1825,6 +1926,14 @@ impl<'a> WorktreeRead<'a> {
                 if opened.id != meta.id || refresh && opened != meta {
                     return Err(changed());
                 }
+                #[cfg(target_os = "macos")]
+                let before = if cacheable {
+                    let before = crate::status::apfs::BeforeRead::sample(&file, opened);
+                    crate::write::failpoint("apfs-gen-cache.after-pre-generation")?;
+                    before
+                } else {
+                    None
+                };
                 let (mode, data) = if entry.mode == 0o120000 && !self.symlinks {
                     let mut data = Vec::new();
                     file.read_to_end(&mut data)?;
@@ -1836,6 +1945,15 @@ impl<'a> WorktreeRead<'a> {
                         entry.mode == 0o100755
                     };
                     let mode = if executable { 0o100755 } else { 0o100644 };
+                    #[cfg(target_os = "macos")]
+                    let (data, issue) = if cacheable {
+                        let mut data = std::mem::take(&mut self.read_buffer);
+                        file.read_to_end(&mut data)?;
+                        (data, None)
+                    } else {
+                        self.convert(&mut file, entry)?
+                    };
+                    #[cfg(not(target_os = "macos"))]
                     let (data, issue) = self.convert(&mut file, entry)?;
                     warning = issue;
                     (mode, data)
@@ -1853,6 +1971,10 @@ impl<'a> WorktreeRead<'a> {
                         stat.gid = metadata.gid();
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(before) = before {
+                    witness = Some((file, before));
+                }
                 (mode, data)
             }
             Kind::Other => {
@@ -1862,6 +1984,10 @@ impl<'a> WorktreeRead<'a> {
             }
         };
         let id = hash_object(self.repo.object_hash(), ObjectKind::Blob, &data)?;
+        #[cfg(target_os = "macos")]
+        if let (Some(apfs), Some((file, before))) = (&mut self.apfs, witness) {
+            apfs.record(entry, mode, id, data.len(), &file, before);
+        }
         if id != entry.id
             && let (Some(reason), Some(warnings)) = (warning, &mut self.warnings)
         {

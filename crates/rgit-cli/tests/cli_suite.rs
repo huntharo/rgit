@@ -22,6 +22,7 @@ mod wave6_support;
 // Test modules, one per former integration-test binary.
 mod advanced_diff_merge_attributes;
 mod alternates_atomic_push_shallow;
+mod apfs_generation_cache;
 mod apfs_mmap_detection;
 mod audit_dst;
 mod audit_mbt;

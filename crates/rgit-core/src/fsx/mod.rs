@@ -148,6 +148,29 @@ impl Anchor {
 
     /// `lstat` relative to the anchor; `None` when absent.
     /// Metadata of the held directory itself.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_apfs(&self) -> std::io::Result<bool> {
+        rgit_fs_macos::is_apfs(self.inner.fd())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn apfs_entries(
+        &self,
+        limit: usize,
+    ) -> std::io::Result<Option<Vec<rgit_fs_macos::DirectoryEntry>>> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::os::fd::AsFd;
+        // Bulk iteration advances the offset. Reopen the held directory
+        // relative to itself to get an independent open file description.
+        let fd = openat(
+            self.inner.fd(),
+            c".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        rgit_fs_macos::read_directory(fd.as_fd(), limit)
+    }
+
     pub(crate) fn meta(&self) -> Result<Meta, Error> {
         self.inner.meta()
     }

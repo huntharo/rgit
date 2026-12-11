@@ -1,44 +1,69 @@
 # 0010. APFS write generations and worktree inspection
 
-Status: native probe tested. Default acceleration requires a verified
-generation baseline. [PWR-578](https://linear.app/pwrdrvr/issue/PWR-578).
+Accepted. [PWR-578](https://linear.app/pwrdrvr/issue/PWR-578) established the
+native observations. [PWR-588](https://linear.app/pwrdrvr/issue/PWR-588) uses
+them for default worktree inspection.
 
 ## Decision
 
-Default status and diff continue to verify tracked content. Ordinary Git
-index rows carry timestamps, identity fields, size, mode and a blob ID.
-They carry no APFS write generation from the moment the bytes were
-verified. A current nonzero generation alone gives no information about
-whether a final-unmapped write postdates the index.
+On APFS, default status, index-to-worktree diff and tree-to-worktree diff
+may reuse an observed write generation paired with previously verified
+content. An ordinary Git index carries stat data and a blob ID. A fresh
+nonzero generation alone cannot show whether a final-unmapped write
+occurred since Git recorded that blob.
 
-`rgit-fs-macos` exposes the APFS write generation of a held descriptor.
-It checks the filesystem type with `fstatfs` and reads
-`ATTR_CMN_GEN_COUNT` using `fgetattrlist` with
-`FSOPT_ATTR_CMN_EXTENDED` and `ATTR_CMN_RETURNED_ATTRS`. The probe
-accepts only a complete result with a nonzero generation. A missing
-attribute, malformed result, zero, or a non-APFS volume provides no
-generation. System call errors retain their OS cause. The probe reads no
-file content and uses two system calls per APFS descriptor, independent
-of process count. In this change it is linked only into tests.
+For an eligible stage-zero regular file, rgit samples a positive generation
+on the same held descriptor it uses to read the file. It hashes the exact
+bytes and checks the Git mode and blob ID against the index row. It then
+samples the generation again and checks descriptor identity, size, mode,
+mtime and ctime against the metadata from opening the descriptor. Only
+matching positive generations and unchanged metadata can seed a baseline.
 
-`getattrlist(2)` documents equality of nonzero write generations for the
-same filesystem object as evidence of identical data. `munmap(2)`
-describes file-backed writeback as implementation-dependent. It gives no
-guarantee that an index timestamp changes by the time a fresh process can
-read bytes dirtied through a mapping. `st_gen`, the stat inode generation,
-is a different field. Repeated observations of change time advancing on
-final unmap do not establish the timestamp guarantee needed by the
-default policy.
+Subsequent commands check the baseline's object ID and mode against the
+index. They observe directory entries in chunks through an independent
+read descriptor opened relative to the held worktree directory. Each
+`getattrlistbulk` call returns names, object types and metadata, including
+`ATTR_CMN_GEN_COUNT`. The decoder checks framing, bounds and returned
+attribute masks. The fast path needs an exact byte name, a regular file,
+matching device, file ID, size and nanosecond timestamps, an executable
+bit consistent with current `core.filemode`, and the same positive
+generation. Each visited parent is batched at most
+once per inspection. An unavailable or ambiguous observation falls back
+to descriptor-based content verification.
 
-A live process scan cannot supply historical evidence. A mapper can close
-the only descriptor, change protections, exit, or unmap before inspection.
-There is also a permission boundary. On the test host, an unprivileged
-`PROC_PIDREGIONPATHINFO` query against PID 1 returned `EPERM`.
-Process enumeration is unnecessary for the descriptor probe and would
-add process-dependent work to every inspection.
+The sidecar is `rgit-apfs-gen` in the per-worktree Git directory. Its
+versioned format has a SHA-256 checksum for accidental corruption and
+preserves native path bytes. The cache is optional derived data. Missing
+or invalid data, a held lock, racy timestamps, conflicts, filters and
+conversion rules all decline generation reuse. A non-APFS observation
+also declines reuse. Set the repository-local `rgit.apfsGenCache=never`
+to disable baseline reads and writes. The default is `auto`.
 
-The [stat-cache opt-in](0008-opt-in-status-stat-trust.md) keeps its
-existing semantics. Linux and Windows retain their existing defaults.
+Publication follows [ADR-0003](0003-local-write-lifecycle.md). The writer
+acquires `rgit-apfs-gen.lock` exclusively, compares the previous image
+under the lock, writes and syncs the complete replacement, then publishes
+by rename and syncs the parent. Inspection succeeds when publication
+cannot proceed, including in an unwritable Git directory. A crash may
+leave a lock that later readers respect. The cache transaction has no
+index or ref writes. The existing publication model covers CAS before
+publish and whole-image crash safety in `RgitSpec.WriteLifecycle`.
+The APFS ledger records the native evidence for this sidecar.
+
+The [stat-cache opt-in](0008-opt-in-status-stat-trust.md) also requires
+a positive APFS generation before trusting stat or monitor data, even
+with an ordinary C Git index and no sidecar. This guard catches a live
+writable mapping. With no historical baseline, the explicit opt-in
+retains its existing risks after final unmap. Linux and Windows retain
+their existing inspection policy.
+
+Darwin documents equality of nonzero write generations for the same
+filesystem object as evidence of identical data. `st_gen` is a distinct
+inode field. A live process scan cannot supply historical evidence. The
+mapper can close its descriptor, change protections, exit or unmap before
+inspection. A descriptor or bulk attribute query is independent of mapper
+enumeration and process permissions.
+[Darwin getattrlist(2)](https://man.freebsd.org/cgi/man.cgi?manpath=macOS+27.0&query=getattrlist&sektion=2)
+[Darwin getattrlistbulk(2)](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getattrlistbulk.2)
 
 ## Native observations
 
@@ -72,7 +97,7 @@ mtime and ctime stayed equal to the baseline taken after the first write,
 through the second write and final unmap. Windows mmap metadata was
 outside the environments measured here.
 
-## Worktree measurements
+## PWR-578 probe measurements
 
 The macOS APFS fixture held 8,000 tracked 4 KiB files in one directory,
 with a C Git index and old file mtimes. A single file was mapped for each
@@ -98,20 +123,42 @@ table measures the cost of the generation pass on its own. The command
 measurements include full content verification in both builds and vary
 with shared-host load.
 
+## PWR-588 release measurements
+
+The before build was `bbdce3f`. Both builds used Rust 1.94.1 and default
+configuration on a shared Apple M5 Max running macOS 27.2.1 (26B131).
+The fixture used a C Git index and 8,000 tracked 4 KiB files with old mtimes
+in a single APFS directory. Each cell gives median elapsed milliseconds
+over 11 fresh processes after two warmups. Build order alternated within
+each pair. A cold sample starts without the sidecar and includes
+publication. The OS file cache was warm in all four cases.
+
+| Worktree | Status before | Status after | Diff before | Diff after |
+| --- | ---: | ---: | ---: | ---: |
+| Unmapped, sidecar cold | 304.3 | 395.8 | 320.0 | 376.8 |
+| Unmapped, sidecar warm | 310.3 | 38.5 | 309.3 | 56.0 |
+| One read-only shared mapping, sidecar warm | 403.2 | 68.5 | 322.7 | 68.7 |
+| One writable shared mapping with an edit, sidecar warm | 314.0 | 63.9 | 320.6 | 54.0 |
+
+The commands were `status --porcelain=v1 -uno -z` and
+`diff --name-only -z`. Both builds reported exactly the edited path in
+the writable case, and the index byte image matched throughout. The
+cold run pays for descriptor checks and cache publication. The warm
+unmapped median was 8.1× faster for status and 5.5× faster for diff.
+
 ## Verification
 
-- `apfs_mmap_detection::default_status_and_diff_see_native_shared_mapping_edits`
-  uses a non-racy index built by C Git. Fresh processes check the APFS
-  generation, status and diff during the live mapping, after the writable
-  unmap with a read-only mapping still present, and after final unmap.
-  The test verifies the bytes independently and checks the index byte
-  image before and after.
-- Existing closed-descriptor live and final-unmap APFS gates remain
-  unchanged. The decoder rejects absent, zero, truncated and inconsistent
-  generation records.
-- Before enabling an APFS fast path, a writer must bind the verified blob
-  ID to the filesystem object and a stable generation captured around the
-  content read. Readers must validate that binding and fall back to content
-  for ordinary Git indexes, missing or incompatible baselines, and
-  ambiguous observations. Any persisted baseline would need transaction
-  and recovery coverage under [ADR-0003](0003-local-write-lifecycle.md).
+- The native descriptor oracle in `apfs_mmap_detection` measures generations
+  before, during and after shared mappings while independent processes check
+  bytes and porcelain output.
+- `apfs_generation_cache` compares bulk attributes with an independent
+  descriptor and uses `inspect.before-leaf-open` to prove zero tracked
+  leaf opens on warm status and diff. It covers both object formats,
+  linked worktree isolation, read-only mappings, potential write mappings
+  and live edits with closed descriptors, including after final unmap.
+- Cache recovery is tested with malformed, truncated and stale images, a
+  foreign lock, an unwritable Git directory, and crash cuts before the lock,
+  after acquisition, after writing, and before and after rename. A
+  competing writer publishes between observation and lock acquisition to
+  test the CAS. A paused content read proves that matching bytes alone cannot
+  seed a baseline when the generation changes during the read.
