@@ -34,7 +34,7 @@ pub(super) struct FetchRequest<'a> {
     pub wants: &'a BTreeSet<Oid>,
     pub previous: &'a Boundaries,
     pub depth: Depth<'a>,
-    pub filter: Option<Filter>,
+    pub filter: Option<&'a Filter>,
     pub haves: &'a BTreeSet<Oid>,
 }
 
@@ -96,6 +96,19 @@ impl<'a> Peer<'a> {
             Self::Network(connection) => wire::bundle_uris(connection),
             Self::Local(_, _) => Ok(Vec::new()),
         }
+    }
+
+    /// Validate a local sparse expression even when no objects are wanted.
+    pub(super) fn validate_filter(&self, filter: &Filter) -> Result<(), Error> {
+        if let Self::Local(repo, cancel) = self {
+            cancel.check()?;
+            if let Some(rules) = filter.sparse_rules(repo)? {
+                rules
+                    .matcher()
+                    .map_err(|error| Error::InvalidSparseFilter(Box::new(error)))?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn complete_pack(&self) -> Result<Option<(File, Vec<u8>)>, Error> {

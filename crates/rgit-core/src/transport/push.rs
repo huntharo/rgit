@@ -657,7 +657,7 @@ fn push_pack(
 pub(super) struct PackSelection<'a> {
     pub bitmap: bool,
     pub ofs_delta: bool,
-    pub filter: Option<super::promisor::Filter>,
+    pub filter: Option<&'a super::promisor::Filter>,
     pub haves: &'a BTreeSet<Oid>,
     pub promisor_options: Option<&'a Options>,
 }
@@ -723,7 +723,21 @@ pub(super) fn build_pack(
     let hash = repo.object_hash();
     let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
+    let rules = selection
+        .filter
+        .map(|filter| filter.sparse_rules(repo))
+        .transpose()?
+        .flatten();
+    let sparse = rules
+        .as_ref()
+        .map(|rules| rules.matcher())
+        .transpose()
+        .map_err(|error| Error::InvalidSparseFilter(Box::new(error)))?;
     let mut visited = BTreeSet::new();
+    let max_depth = selection.filter.and_then(|filter| filter.tree_depth());
+    let walk_tree_occurrences = sparse.is_some() || max_depth.is_some_and(|depth| depth != 0);
+    let mut visited_paths = BTreeMap::new();
+    let mut path_bytes = 0;
     let roots: BTreeSet<_> = roots.collect();
     let preselected = if selection.bitmap
         && boundaries.is_empty()
@@ -748,7 +762,12 @@ pub(super) fn build_pack(
     } else {
         None
     };
-    let excluded = if preselected.is_none() {
+    let excluded = if walk_tree_occurrences {
+        // A have can reach an object only under paths or at depths the
+        // filter omitted. Walk the newer tree occurrences even if they
+        // reference objects also reachable from haves.
+        selection.haves.clone()
+    } else if preselected.is_none() {
         have_closure(&mut reader, hash, selection.haves, cancel)?
     } else {
         BTreeSet::new()
@@ -757,7 +776,7 @@ pub(super) fn build_pack(
         .as_ref()
         .unwrap_or(&roots)
         .iter()
-        .copied()
+        .map(|&oid| (oid, 0, None::<Vec<u8>>))
         .collect();
     let mut annotated = BTreeMap::<_, Vec<_>>::new();
     for tag in tags {
@@ -773,11 +792,22 @@ pub(super) fn build_pack(
     if !selection.ofs_delta {
         writer = writer.without_deltas();
     }
-    while let Some(oid) = todo.pop() {
+    while let Some((oid, depth, path)) = todo.pop() {
         cancel.check()?;
-        if excluded.contains(&oid) || !visited.insert(oid) {
+        if excluded.contains(&oid) {
             continue;
         }
+        let first_visit = visited.insert(oid);
+        if let Some(path) = &path {
+            let shallowest = visited_paths.entry((oid, path.clone())).or_insert(u64::MAX);
+            if *shallowest <= depth {
+                continue;
+            }
+            *shallowest = depth;
+        } else if !first_visit {
+            continue;
+        }
+        let path = path.unwrap_or_default();
         if visited.len() > 262_144 {
             return Err(Error::Protocol("transfer pack exceeds object count limit"));
         }
@@ -803,28 +833,76 @@ pub(super) fn build_pack(
         {
             continue;
         }
-        raw += object.data.len();
+        raw += if first_visit { object.data.len() } else { 0 };
         if raw > wire::MAX_PACK {
             return Err(Error::Protocol("transfer pack exceeds inflated size limit"));
         }
         if preselected.as_ref().is_none_or(|set| !set.contains(&oid)) {
-            let links = scoped_links(hash, oid, &object, boundaries)?;
-            edges += links.len();
+            let allowed = |oid, kind, depth| {
+                roots.contains(&oid)
+                    || !selection
+                        .filter
+                        .is_some_and(|filter| filter.omits_without_size(kind))
+                        && (!matches!(kind, ObjectKind::Blob | ObjectKind::Tree)
+                            || max_depth.is_none_or(|limit| depth < limit))
+            };
+            let child_depth = if object.kind == ObjectKind::Tree {
+                depth + 1
+            } else {
+                0
+            };
+            if let Some(sparse) = &sparse
+                && object.kind == ObjectKind::Tree
+            {
+                use rgit_kernel::tree::TreeMode;
+                let entries = crate::inspection::decode_tree(&object.data, hash)?;
+                edges += entries.len();
+                for entry in entries {
+                    let kind = match entry.mode {
+                        TreeMode::Gitlink => continue,
+                        TreeMode::Tree => ObjectKind::Tree,
+                        _ => ObjectKind::Blob,
+                    };
+                    if !allowed(entry.oid, kind, child_depth) {
+                        continue;
+                    }
+                    let child = [&path[..], entry.name].concat();
+                    if kind == ObjectKind::Tree {
+                        let mut child = child;
+                        child.push(b'/');
+                        path_bytes += child.len();
+                        if path_bytes > 64 * 1024 * 1024 {
+                            return Err(Error::Protocol("sparse transfer exceeds tree path limit"));
+                        }
+                        todo.push((entry.oid, child_depth, Some(child)));
+                    } else if roots.contains(&entry.oid) || sparse.includes(&child)? {
+                        todo.push((entry.oid, child_depth, None));
+                    }
+                }
+            } else {
+                let links = scoped_links(hash, oid, &object, boundaries)?;
+                edges += links.len();
+                todo.extend(
+                    links
+                        .into_iter()
+                        .filter(|&(oid, kind)| allowed(oid, kind, child_depth))
+                        .map(|(oid, kind)| {
+                            let path =
+                                (walk_tree_occurrences && kind == ObjectKind::Tree).then(Vec::new);
+                            (oid, child_depth, path)
+                        }),
+                );
+            }
             if edges > 4_000_000 {
                 return Err(Error::Protocol("transfer pack exceeds object link limit"));
             }
-            todo.extend(links.into_iter().filter_map(|(oid, kind)| {
-                (roots.contains(&oid)
-                    || !selection
-                        .filter
-                        .is_some_and(|filter| filter.omits_without_size(kind)))
-                .then_some(oid)
-            }));
         }
-        if let Some(tags) = annotated.remove(&oid) {
-            todo.extend(tags);
+        if first_visit {
+            if let Some(tags) = annotated.remove(&oid) {
+                todo.extend(tags.into_iter().map(|oid| (oid, 0, None)));
+            }
+            writer.add(oid, object)?;
         }
-        writer.add(oid, object)?;
     }
     let (mut pack, _, entries) = writer.finish()?;
     pack[8..12].copy_from_slice(&(entries.len() as u32).to_be_bytes());

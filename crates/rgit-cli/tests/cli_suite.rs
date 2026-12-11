@@ -35,6 +35,7 @@ mod conformance;
 mod daily_workflows;
 mod diff;
 mod diff_cli;
+mod diff_ranges_and_filter_transport;
 mod fast_io;
 mod filter_drivers;
 mod fs_hardening;

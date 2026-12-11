@@ -10,14 +10,22 @@ use crate::fsx::Anchor;
 use super::odb::{OBJECT_LIMIT, Object};
 
 pub(crate) fn read(objects: &Anchor, oid: Oid) -> Result<Option<Object>, Error> {
+    read_bounded(objects, oid, OBJECT_LIMIT)
+}
+
+pub(super) fn read_bounded(
+    objects: &Anchor,
+    oid: Oid,
+    limit: usize,
+) -> Result<Option<Object>, Error> {
     let mut path = oid.to_hex()?;
     path.insert(2, b'/');
-    let Some(compressed) = read_optional(objects, &path, OBJECT_LIMIT + 1024 * 1024)? else {
+    let Some(compressed) = read_optional(objects, &path, limit + 1024 * 1024)? else {
         return Ok(None);
     };
-    let mut raw = inflate(&compressed, OBJECT_LIMIT + 32)?;
+    let mut raw = inflate(&compressed, limit + 32)?;
     let (header, payload) = parse_loose(&raw)?;
-    if header.size > OBJECT_LIMIT {
+    if header.size > limit {
         return Err(Error::Limit("object size"));
     }
     if checksum(oid.kind(), raw.as_slice())? != oid {

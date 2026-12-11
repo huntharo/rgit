@@ -90,7 +90,7 @@ impl ObjectFilter {
         Self::parse_nested(spec.as_bytes(), 0)
     }
 
-    fn parse_nested(spec: &[u8], depth: usize) -> Result<Self, String> {
+    pub(crate) fn parse_nested(spec: &[u8], depth: usize) -> Result<Self, String> {
         let invalid = || format!("invalid filter-spec '{}'", String::from_utf8_lossy(spec));
         if depth > 16 {
             return Err(invalid());
@@ -134,7 +134,10 @@ impl ObjectFilter {
                 if part.is_empty() {
                     continue;
                 }
-                if let Some(&byte) = part.iter().find(|byte| RESERVED.contains(byte)) {
+                if let Some(&byte) = part
+                    .iter()
+                    .find(|&&byte| byte <= b' ' || RESERVED.contains(&byte))
+                {
                     return Err(format!(
                         "must escape char in sub-filter-spec: '{}'",
                         char::from(byte)
@@ -184,26 +187,17 @@ struct CompiledFilter {
 const SPARSE_FILTER_LIMIT: usize = 8 * 1024 * 1024;
 
 impl CompiledFilter {
-    fn compile(
-        repo: &Repository,
-        objects: &mut InspectionObjects,
-        filter: &ObjectFilter,
-    ) -> Result<Self, Error> {
+    fn compile(repo: &Repository, filter: &ObjectFilter) -> Result<Self, Error> {
         let mut compiled = Self {
             blob_limit: None,
             max_depth: None,
             sparse: Vec::new(),
         };
-        compiled.add(repo, objects, filter)?;
+        compiled.add(repo, filter)?;
         Ok(compiled)
     }
 
-    fn add(
-        &mut self,
-        repo: &Repository,
-        objects: &mut InspectionObjects,
-        filter: &ObjectFilter,
-    ) -> Result<(), Error> {
+    fn add(&mut self, repo: &Repository, filter: &ObjectFilter) -> Result<(), Error> {
         let min = |slot: &mut Option<u64>, value: u64| {
             *slot = Some(slot.map_or(value, |old| old.min(value)));
         };
@@ -213,7 +207,7 @@ impl CompiledFilter {
             ObjectFilter::TreeDepth(depth) => min(&mut self.max_depth, *depth),
             ObjectFilter::Combine(filters) => {
                 for filter in filters {
-                    self.add(repo, objects, filter)?;
+                    self.add(repo, filter)?;
                 }
             }
             ObjectFilter::SparseOid(spec) => {
@@ -224,28 +218,61 @@ impl CompiledFilter {
                         "combining more than one sparse:oid filter",
                     ));
                 }
-                let failure = |message: String| Error::Other(Box::new(RevisionError(message)));
-                let access = || {
-                    failure(format!(
-                        "unable to access sparse blob in '{}'",
-                        String::from_utf8_lossy(spec)
-                    ))
-                };
-                let id = repo.resolve(BStr::new(spec)).map_err(|_| access())?;
-                if !objects.contains_local(id).map_err(|_| access())? {
-                    return Err(access());
-                }
-                let (kind, data) = objects.read(id).map_err(|_| access())?;
-                if kind != ObjectKind::Blob || data.len() > SPARSE_FILTER_LIMIT {
-                    return Err(failure(format!(
-                        "unable to parse sparse filter data in {id}"
-                    )));
-                }
-                self.sparse.push(crate::write::SparseFilterRules::new(data));
+                self.sparse.push(load_sparse_rules(repo, spec)?);
             }
         }
         Ok(())
     }
+}
+
+// Both rev-list and pack selection resolve the pattern expression entirely in
+// the local object database. The bounded session also covers packed deltas.
+pub(crate) fn load_sparse_rules(
+    repo: &Repository,
+    spec: &[u8],
+) -> Result<crate::write::SparseFilterRules, Error> {
+    use crate::store::{Error as StoreError, odb::ReadSession};
+
+    let failure = |message: String| Error::Other(Box::new(RevisionError(message)));
+    let spelling = BStr::new(spec);
+    let access = || failure(format!("unable to access sparse blob in '{spelling}'"));
+    let parse =
+        |id: &dyn std::fmt::Display| failure(format!("unable to parse sparse filter data in {id}"));
+    let db = repo.inner.local_object_database()?;
+    let mut reader = ReadSession::bounded(&db, SPARSE_FILTER_LIMIT);
+    let (base, path) = spec
+        .iter()
+        .position(|&byte| byte == b':')
+        .map_or((spec, None), |offset| {
+            (&spec[..offset], Some(&spec[offset + 1..]))
+        });
+    let oid = repo
+        .inner
+        .resolve_with(base, &mut reader)
+        .map_err(|error| {
+            if matches!(error, StoreError::Limit(_)) {
+                parse(&spelling)
+            } else {
+                access()
+            }
+        })?;
+    let id = match path {
+        Some(path) => repo
+            .resolve_tree_path(&mut reader, oid, path)
+            .map_err(|_| access())?,
+        None => oid.into(),
+    };
+    let (resolved, object) = reader.peel(id.oid(), None).map_err(|error| {
+        if matches!(error, StoreError::Limit(_)) {
+            parse(&id)
+        } else {
+            access()
+        }
+    })?;
+    if object.kind != rgit_kernel::oid::ObjectKind::Blob {
+        return Err(parse(&ObjectId::from(resolved)));
+    }
+    Ok(crate::write::SparseFilterRules::new(object.data))
 }
 
 /// What an object walk does when an object is absent.
@@ -1288,7 +1315,7 @@ impl Repository {
             let compiled = options
                 .filter
                 .as_ref()
-                .map(|filter| CompiledFilter::compile(self, &mut walk.objects, filter))
+                .map(|filter| CompiledFilter::compile(self, filter))
                 .transpose()?;
             walk.list_objects(
                 positive,

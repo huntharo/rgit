@@ -178,6 +178,7 @@ pub(crate) struct ReadSession<D> {
     db: D,
     catalog: Option<Option<Catalog>>,
     alternates: Vec<ReadSession<Arc<ObjectDatabase>>>,
+    object_limit: usize,
 }
 
 #[derive(Clone)]
@@ -238,17 +239,22 @@ impl ResolvedBases {
 
 impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn new(db: D) -> Self {
+        Self::bounded(db, OBJECT_LIMIT)
+    }
+
+    pub(crate) fn bounded(db: D, object_limit: usize) -> Self {
         let alternates = db
             .borrow()
             .alternates
             .iter()
             .cloned()
-            .map(ReadSession::new)
+            .map(|db| ReadSession::bounded(db, object_limit))
             .collect();
         Self {
             db,
             catalog: None,
             alternates,
+            object_limit,
         }
     }
 
@@ -274,7 +280,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if oid.kind() != db.kind {
             return Err(Error::Malformed("object ID for this repository"));
         }
-        if let Some(object) = loose::read(&db.objects, oid)? {
+        if let Some(object) = loose::read_bounded(&db.objects, oid, self.object_limit)? {
             return Ok(object);
         }
         self.read_packed(oid)
@@ -388,10 +394,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// Read a packed object from this repository's own object directory,
     /// without consulting alternates or promisors.
     pub(crate) fn read_packed_local(&mut self, oid: Oid) -> Result<Object, Error> {
+        let limit = self.object_limit;
         self.with_catalog(|db, catalog| {
             let catalog = catalog.ok_or(Error::MissingObject(oid))?;
             let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
-            let object = Self::resolve_entry(Some(db), catalog, slot, entry, None, None)?.object;
+            let object =
+                Self::resolve_entry(Some(db), catalog, slot, entry, None, None, limit)?.object;
             Ok(Arc::unwrap_or_clone(object))
         })
     }
@@ -428,6 +436,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         mut entry: Entry,
         mut cache: Option<&mut ResolvedBases>,
         mut first_record: Option<&CompressedRecord>,
+        limit: usize,
     ) -> Result<Resolved, CatalogError> {
         let mut visited = BTreeSet::new();
         let mut deltas = Vec::new();
@@ -451,7 +460,15 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             let (kind, data) = match record {
                 Some(record) => record.inflate()?,
-                None => catalog.read(slot, entry)?,
+                None => catalog.read(
+                    slot,
+                    entry,
+                    if deltas.is_empty() {
+                        limit
+                    } else {
+                        OBJECT_LIMIT
+                    },
+                )?,
             };
             if let pack::Kind::Object(kind) = kind {
                 let object = Object { kind, data };
@@ -497,10 +514,19 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 }
             }
         };
-        for (key, id, delta) in deltas.into_iter().rev() {
+        let mut deltas = deltas.into_iter().rev().peekable();
+        while let Some((key, id, delta)) = deltas.next() {
             let object = Object {
                 kind: resolved.object.kind,
-                data: pack::apply_delta(&resolved.object.data, &delta)?,
+                data: pack::apply_delta_bounded(
+                    &resolved.object.data,
+                    &delta,
+                    if deltas.peek().is_none() {
+                        limit
+                    } else {
+                        OBJECT_LIMIT
+                    },
+                )?,
             };
             if let Some(id) = id {
                 loose::verify(id, &object)?;
@@ -608,6 +634,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         entry,
                         Some(&mut cache),
                         None,
+                        OBJECT_LIMIT,
                     )?;
                     visit(id, &verified.object);
                 }
@@ -663,6 +690,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                         entry,
                         Some(&mut cache),
                         Some(&record),
+                        OBJECT_LIMIT,
                     )
                     .map_err(Error::from)?;
                 }
@@ -792,8 +820,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         let mut bases = catalog.delta_cache(0, entries).map_err(Error::from)?;
         for &entry in entries {
             let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
-            let verified = Self::resolve_entry(None, catalog, 0, entry, Some(&mut bases), None)
-                .map_err(Error::from)?;
+            let verified = Self::resolve_entry(
+                None,
+                catalog,
+                0,
+                entry,
+                Some(&mut bases),
+                None,
+                OBJECT_LIMIT,
+            )
+            .map_err(Error::from)?;
             bytes = bytes.saturating_add(verified.object.data.len());
             if verified.depth > usize::from(pack::transfer::MAX_DEPTH)
                 || bytes > pack::transfer::MAX_INFLATED
@@ -1222,9 +1258,14 @@ impl Catalog {
             .ok_or_else(|| Error::Malformed("pack slot").into())
     }
 
-    fn read(&mut self, slot: usize, entry: Entry) -> Result<(pack::Kind, Vec<u8>), CatalogError> {
+    fn read(
+        &mut self,
+        slot: usize,
+        entry: Entry,
+        limit: usize,
+    ) -> Result<(pack::Kind, Vec<u8>), CatalogError> {
         let mut decode = self.decode.take().unwrap_or_default();
-        let result = self.open_pack(slot)?.read(entry, &mut decode);
+        let result = self.open_pack(slot)?.read(entry, &mut decode, limit);
         if result.is_ok() {
             self.decode = Some(decode);
         }

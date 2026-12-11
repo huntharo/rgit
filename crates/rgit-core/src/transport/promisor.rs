@@ -1,8 +1,8 @@
 //! Partial transfer policy, configuration and exact-object retrieval.
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::BTreeSet,
-    fmt,
     rc::Rc,
 };
 
@@ -10,6 +10,7 @@ use rgit_kernel::oid::{ObjectKind, Oid};
 
 use crate::{
     ObjectId, Repository,
+    rev_list::ObjectFilter,
     store::{
         self,
         config::{Config, boolean},
@@ -27,15 +28,74 @@ use super::{
     shallow::Depth,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Filter {
     BlobNone,
     TreeZero,
     BlobLimit(u64),
+    Extended(Box<ExtendedFilter>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExtendedFilter {
+    spec: Vec<u8>,
+    tree_depth: Option<u64>,
+    blob_limit: Option<u64>,
+    sparse: Option<Vec<u8>>,
+}
+
+impl ExtendedFilter {
+    fn add(&mut self, filter: ObjectFilter) -> Result<(), Error> {
+        match filter {
+            ObjectFilter::BlobNone => self.blob_limit = Some(0),
+            ObjectFilter::BlobLimit(limit) => {
+                self.blob_limit = Some(self.blob_limit.map_or(limit, |old| old.min(limit)));
+            }
+            ObjectFilter::TreeDepth(depth) => {
+                self.tree_depth = Some(self.tree_depth.map_or(depth, |old| old.min(depth)));
+            }
+            ObjectFilter::SparseOid(spec)
+                if self.sparse.is_none()
+                    && !spec.is_empty()
+                    && !spec.iter().any(|byte| byte.is_ascii_control()) =>
+            {
+                self.sparse = Some(spec);
+            }
+            ObjectFilter::Combine(filters) => {
+                for filter in filters {
+                    self.add(filter)?;
+                }
+            }
+            ObjectFilter::SparseOid(_) => {
+                return Err(Error::InvalidFilter);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Filter {
     pub(crate) fn parse(input: &[u8]) -> Result<Self, Error> {
+        if !input.starts_with(b"combine:") && !input.starts_with(b"sparse:oid=") {
+            return Self::parse_simple(input);
+        }
+        // Include pkt-line framing, the argument name, and the final LF.
+        if input.len() > rgit_kernel::pktline::MAX_PACKET - 12
+            || input.iter().any(|byte| byte.is_ascii_control())
+        {
+            return Err(Error::InvalidFilter);
+        }
+        let mut extended = ExtendedFilter {
+            spec: input.to_vec(),
+            tree_depth: None,
+            blob_limit: None,
+            sparse: None,
+        };
+        extended.add(ObjectFilter::parse_nested(input, 0).map_err(|_| Error::InvalidFilter)?)?;
+        Ok(Self::Extended(Box::new(extended)))
+    }
+
+    pub(crate) fn parse_simple(input: &[u8]) -> Result<Self, Error> {
         match input {
             b"blob:none" => Ok(Self::BlobNone),
             b"tree:0" => Ok(Self::TreeZero),
@@ -55,32 +115,79 @@ impl Filter {
         }
     }
 
-    pub(super) fn omits_without_size(self, kind: ObjectKind) -> bool {
-        matches!(
-            (self, kind),
-            (Self::BlobNone | Self::TreeZero, ObjectKind::Blob)
-                | (Self::TreeZero, ObjectKind::Tree)
-        )
+    fn blob_limit(&self) -> Option<u64> {
+        match self {
+            Self::BlobNone | Self::TreeZero => Some(0),
+            Self::BlobLimit(limit) => Some(*limit),
+            Self::Extended(filter) if filter.tree_depth == Some(0) => Some(0),
+            Self::Extended(filter) => filter.blob_limit,
+        }
     }
 
-    pub(crate) fn may_omit(self, kind: ObjectKind) -> bool {
-        self.omits_without_size(kind)
-            || matches!((self, kind), (Self::BlobLimit(_), ObjectKind::Blob))
+    pub(super) fn tree_depth(&self) -> Option<u64> {
+        match self {
+            Self::TreeZero => Some(0),
+            Self::Extended(filter) => filter.tree_depth,
+            Self::BlobNone | Self::BlobLimit(_) => None,
+        }
     }
 
-    pub(crate) fn omits(self, kind: ObjectKind, len: usize) -> bool {
+    fn sparse(&self) -> Option<&[u8]> {
+        match self {
+            Self::Extended(filter) => filter.sparse.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn sparse_rules(
+        &self,
+        repo: &Repository,
+    ) -> Result<Option<crate::write::SparseFilterRules>, Error> {
+        self.sparse()
+            .map(|spec| crate::rev_list::load_sparse_rules(repo, spec))
+            .transpose()
+            .map_err(|error| Error::InvalidSparseFilter(Box::new(error)))
+    }
+
+    pub(super) fn omits_without_size(&self, kind: ObjectKind) -> bool {
+        match kind {
+            ObjectKind::Tree => self.tree_depth() == Some(0),
+            ObjectKind::Blob => self.blob_limit() == Some(0),
+            ObjectKind::Commit | ObjectKind::Tag => false,
+        }
+    }
+
+    pub(crate) fn may_omit(&self, kind: ObjectKind) -> bool {
+        match kind {
+            ObjectKind::Tree => self.tree_depth().is_some(),
+            ObjectKind::Blob => {
+                self.blob_limit().is_some()
+                    || self.sparse().is_some()
+                    || self.tree_depth().is_some()
+            }
+            ObjectKind::Commit | ObjectKind::Tag => false,
+        }
+    }
+
+    pub(crate) fn omits(&self, kind: ObjectKind, len: usize) -> bool {
         self.omits_without_size(kind)
-            || matches!((self, kind), (Self::BlobLimit(limit), ObjectKind::Blob) if len as u64 >= limit)
+            || kind == ObjectKind::Blob
+                && self.blob_limit().is_some_and(|limit| len as u64 >= limit)
+    }
+
+    pub(super) fn spec(&self) -> Cow<'_, [u8]> {
+        match self {
+            Self::BlobNone => Cow::Borrowed(b"blob:none"),
+            Self::TreeZero => Cow::Borrowed(b"tree:0"),
+            Self::BlobLimit(limit) => Cow::Owned(format!("blob:limit={limit}").into_bytes()),
+            Self::Extended(filter) => Cow::Borrowed(&filter.spec),
+        }
     }
 }
 
-impl fmt::Display for Filter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BlobNone => f.write_str("blob:none"),
-            Self::TreeZero => f.write_str("tree:0"),
-            Self::BlobLimit(limit) => write!(f, "blob:limit={limit}"),
-        }
+impl std::fmt::Display for Filter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&String::from_utf8_lossy(&self.spec()))
     }
 }
 
@@ -114,10 +221,10 @@ pub(super) fn remote_filter(repo: &Repository, remote: &[u8]) -> Result<Option<F
 pub(super) fn install_config(
     repo: &Repository,
     remote: &[u8],
-    filter: Filter,
+    filter: &Filter,
 ) -> Result<(), Error> {
     let current = repo.inner.config();
-    let filter = filter.to_string();
+    let filter = filter.spec();
     let mut edits = Vec::new();
     let mut add = Vec::new();
     let mut set =
@@ -145,12 +252,7 @@ pub(super) fn install_config(
         set(b"extensions", None, b"partialclone", remote)?;
     }
     set(b"remote", Some(remote), b"promisor", b"true")?;
-    set(
-        b"remote",
-        Some(remote),
-        b"partialclonefilter",
-        filter.as_bytes(),
-    )?;
+    set(b"remote", Some(remote), b"partialclonefilter", &filter)?;
     let common = repo.inner.shared();
     let mut lock = LockFile::acquire_at(common, b"config")?;
     let disk = store::read_optional(common, b"config", store::METADATA_LIMIT)?;
@@ -413,7 +515,7 @@ fn retrieve(
     let destination = repo.inner.local_object_database()?;
     // Bound the pkt-line request even when the caller batches a large checkout.
     let mut ids = missing.iter().copied().peekable();
-    let mut filter = Some(Filter::BlobNone);
+    let mut filter = Some(&Filter::BlobNone);
     while ids.peek().is_some() {
         let wants = ids.by_ref().take(4096).collect();
         let quarantine = Quarantine::new(&root)?;
@@ -484,12 +586,12 @@ mod tests {
     fn unchanged_promisor_configuration_still_checks_the_locked_preimage() -> Result<(), Error> {
         let dir = tempfile::tempdir()?;
         let repo = crate::write::init(dir.path(), &crate::write::InitOptions::default())?;
-        install_config(&repo, b"origin", Filter::BlobNone)?;
+        install_config(&repo, b"origin", &Filter::BlobNone)?;
         let stale = Repository::discover(dir.path())?;
         let local = crate::write::LocalRepository::discover(dir.path())?;
         local.config_unset(b"remote.origin.promisor", false)?;
         assert!(matches!(
-            install_config(&stale, b"origin", Filter::BlobNone),
+            install_config(&stale, b"origin", &Filter::BlobNone),
             Err(Error::Protocol(
                 "repository config changed during partial fetch"
             ))

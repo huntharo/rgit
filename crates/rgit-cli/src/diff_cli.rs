@@ -6,8 +6,8 @@ use std::{
 
 use clap::Args;
 use rgit_core::{
-    BStr, DiffReport, DiffRequest, DiffSource, ObjectId, Repository, SimilarityOptions,
-    diff_no_index,
+    BStr, DiffRange, DiffRangeEndpoints, DiffReport, DiffRequest, DiffSource, ObjectId, Repository,
+    SimilarityOptions, diff_no_index,
     diff_options::{
         ContentDiff, DiffAlgorithm, DiffFilter, Whitespace, WhitespaceError, WhitespaceRules,
         moved::ColorMoved,
@@ -82,6 +82,8 @@ pub(crate) struct DiffArgs {
     drivers: DiffDrivers,
     #[command(flatten)]
     merges: CombinedArgs,
+    #[arg(skip)]
+    pub(crate) path_separator: bool,
 }
 
 /// What to compare and which renames, filters and submodules apply.
@@ -344,7 +346,7 @@ impl DiffArgs {
             (None, Some(repo)) => repo.diff_submodule_format()?,
             (None, None) => SubmoduleFormat::Short,
         };
-        let (report, hash) = if self.selection.no_index {
+        let (report, hash, patch_report) = if self.selection.no_index {
             let inputs = self
                 .selection
                 .revisions
@@ -355,7 +357,7 @@ impl DiffArgs {
                 return Err("diff --no-index requires two paths".into());
             };
             match diff_no_index(directory, Path::new(left), Path::new(right), &request) {
-                Ok(report) => (report, HashKind::Sha1),
+                Ok(report) => (report, HashKind::Sha1, None),
                 Err(rgit_core::Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
                     eprintln!("error: {err}");
                     return Ok(1);
@@ -364,22 +366,83 @@ impl DiffArgs {
             }
         } else {
             let repo = repo.as_ref().ok_or("diff requires a repository")?;
-            if let Some(code) = self.combined_revisions(repo, directory, &request, out)? {
-                return Ok(code);
-            }
-            let source = match (self.selection.cached, self.selection.revisions.as_slice()) {
-                (false, []) => DiffSource::IndexToWorktree,
-                (true, []) => DiffSource::HeadToIndex,
-                (true, [rev]) => DiffSource::TreeToIndex(os_bytes(rev)?),
-                (false, [rev]) => DiffSource::TreeToWorktree(os_bytes(rev)?),
-                (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
-                _ => return Err("diff --cached accepts at most one revision".into()),
+            let range = self
+                .selection
+                .revisions
+                .iter()
+                .map(|operand| os_bytes(operand))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .find_map(|operand| DiffRange::parse(operand).map(|range| (operand, range)));
+            let source = if let Some((operand, range)) = range {
+                match repo.diff_range(range)? {
+                    DiffRangeEndpoints::MissingRevision if self.path_separator => {
+                        return Err(format!("bad revision '{operand}'").into());
+                    }
+                    DiffRangeEndpoints::MissingRevision => {
+                        return Err(format!(
+                            "ambiguous argument '{operand}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'"
+                        ).into());
+                    }
+                    DiffRangeEndpoints::InvalidSymmetric(objects) => {
+                        for (id, kind) in objects {
+                            eprintln!("error: object {id} is a {kind}, not a commit");
+                        }
+                        return Err(
+                            format!("Invalid symmetric difference expression {operand}").into()
+                        );
+                    }
+                    DiffRangeEndpoints::NoMergeBase => {
+                        return Err(format!("{operand}: no merge base").into());
+                    }
+                    DiffRangeEndpoints::Pair {
+                        left,
+                        right,
+                        multiple_bases,
+                    } => {
+                        if self.selection.cached || self.selection.revisions.len() != 1 {
+                            eprintln!(
+                                "usage: rgit diff [<options>] <commit>..<commit> [--] [<path>...]"
+                            );
+                            eprintln!(
+                                "   or: rgit diff [<options>] <commit>...<commit> [--] [<path>...]"
+                            );
+                            return Ok(129);
+                        }
+                        if multiple_bases {
+                            eprintln!("warning: {operand}: multiple merge bases, using {left}");
+                        }
+                        DiffSource::TreesById(left, right)
+                    }
+                }
+            } else {
+                if let Some(code) = self.combined_revisions(repo, directory, &request, out)? {
+                    return Ok(code);
+                }
+                match (self.selection.cached, self.selection.revisions.as_slice()) {
+                    (false, []) => DiffSource::IndexToWorktree,
+                    (true, []) => DiffSource::HeadToIndex,
+                    (true, [rev]) => DiffSource::TreeToIndex(os_bytes(rev)?),
+                    (false, [rev]) => DiffSource::TreeToWorktree(os_bytes(rev)?),
+                    (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
+                    _ => return Err("diff --cached accepts at most one revision".into()),
+                }
             };
             let paths = investigation::pathspecs(repo, directory, &self.selection.paths)?;
-            (
-                repo.diff_report(source, &paths, &request)?,
-                repo.object_hash(),
-            )
+            let report = repo.diff_report(source, &paths, &request)?;
+            let patch_report = also_patch
+                .then(|| {
+                    repo.diff_report(
+                        source,
+                        &paths,
+                        &DiffRequest {
+                            style: HistoryDiff::Patch,
+                            ..request
+                        },
+                    )
+                })
+                .transpose()?;
+            (report, repo.object_hash(), patch_report)
         };
         let moved = match self.color_moved(directory, repo.as_ref(), overrides) {
             Ok(moved) => moved,
@@ -387,26 +450,6 @@ impl DiffArgs {
                 eprintln!("error: {error}");
                 return Ok(129);
             }
-        };
-        let patch_report = if also_patch && !self.selection.no_index {
-            let repo = repo.as_ref().ok_or("diff requires a repository")?;
-            let source = match (self.selection.cached, self.selection.revisions.as_slice()) {
-                (false, []) => DiffSource::IndexToWorktree,
-                (true, []) => DiffSource::HeadToIndex,
-                (true, [rev]) => DiffSource::TreeToIndex(os_bytes(rev)?),
-                (false, [rev]) => DiffSource::TreeToWorktree(os_bytes(rev)?),
-                (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
-                _ => return Err("diff --cached accepts at most one revision".into()),
-            };
-            let paths = investigation::pathspecs(repo, directory, &self.selection.paths)?;
-            let patch_request = DiffRequest {
-                style: HistoryDiff::Patch,
-                filter: &filter,
-                ..request
-            };
-            Some(repo.diff_report(source, &paths, &patch_request)?)
-        } else {
-            None
         };
         for (path, reason) in &report.conversion_warnings {
             crate::line_ending_warning(path, reason);

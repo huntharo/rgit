@@ -177,8 +177,8 @@ pub mod pathspec;
 pub mod plumbing;
 mod replace;
 pub use diff::{
-    Combined, DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource, SimilarityOptions,
-    rename_stat_path,
+    Combined, DiffChange, DiffEntry, DiffRange, DiffRangeEndpoints, DiffReport, DiffRequest,
+    DiffSource, SimilarityOptions, rename_stat_path,
 };
 pub use diff_no_index::diff_no_index;
 pub use replace::without_objects as without_replace_objects;
@@ -472,7 +472,16 @@ impl Repository {
             return Ok(oid.into());
         };
         let db = self.inner.object_database()?;
-        let (mut oid, mut directory) = db.peel(oid, oid::ObjectKind::Tree)?;
+        self.resolve_tree_path(&mut store::odb::ReadSession::new(&db), oid, path)
+    }
+
+    pub(crate) fn resolve_tree_path(
+        &self,
+        reader: &mut store::odb::ReadSession<&store::odb::ObjectDatabase>,
+        oid: oid::Oid,
+        path: &[u8],
+    ) -> Result<ObjectId, Error> {
+        let (mut oid, mut directory) = reader.peel(oid, Some(oid::ObjectKind::Tree))?;
         if path.is_empty() {
             return Ok(oid.into());
         }
@@ -490,7 +499,7 @@ impl Repository {
             if entry.mode != rgit_kernel::tree::TreeMode::Tree {
                 return Err(inspection::store_corrupt("Path component is not a tree"));
             }
-            directory = db.read(oid)?;
+            directory = reader.read(oid)?;
             if directory.kind != oid::ObjectKind::Tree {
                 return Err(Error::UnexpectedKind {
                     expected: ObjectKind::Tree,
