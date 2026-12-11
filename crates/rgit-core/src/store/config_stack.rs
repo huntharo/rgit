@@ -107,8 +107,7 @@ pub fn load(
     overrides: &[OsString],
 ) -> Result<Vec<Setting>, Error> {
     let allows = |scope| selected.is_none_or(|selected| scope == selected);
-    let mut sources = Vec::new();
-    let mut budget = TOTAL_LIMIT;
+    let mut sources: Vec<Source> = Vec::new();
     let no_system = env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|value| {
         !matches!(
             value.to_ascii_lowercase().as_encoded_bytes(),
@@ -156,7 +155,40 @@ pub fn load(
     if allows(Scope::Command) {
         sources.push((Scope::Command, None, Some(command_entries(overrides)?)));
     }
+    expand_sources(repo, includes, &sources)
+}
 
+/// Read one explicitly named config file (`config --file`). Its entries use
+/// the command scope, as in C Git.
+pub fn load_file(
+    path: &Path,
+    repo: Option<&Repository>,
+    includes: bool,
+) -> Result<Vec<Setting>, Error> {
+    expand_sources(
+        repo,
+        includes,
+        &[(Scope::Command, Some(path.to_owned()), None)],
+    )
+}
+
+/// Expand already parsed entries (`config --blob`) in the command scope.
+pub fn load_entries(
+    entries: Vec<Entry>,
+    repo: Option<&Repository>,
+    includes: bool,
+) -> Result<Vec<Setting>, Error> {
+    expand_sources(repo, includes, &[(Scope::Command, None, Some(entries))])
+}
+
+type Source = (Scope, Option<PathBuf>, Option<Vec<Entry>>);
+
+fn expand_sources(
+    repo: Option<&Repository>,
+    includes: bool,
+    sources: &[Source],
+) -> Result<Vec<Setting>, Error> {
+    let mut budget = TOTAL_LIMIT;
     let mut loader = Loader {
         home: home(),
         gitdir: includes
@@ -178,7 +210,7 @@ pub fn load(
     let mut settings = Vec::new();
     // First resolve includes independent of remote URLs. Reuse the same
     // opened file contents in the second pass, even if paths are replaced.
-    for (scope, path, entries) in &sources {
+    for (scope, path, entries) in sources {
         loader.expand(
             *scope,
             path.as_deref(),
@@ -201,7 +233,7 @@ pub fn load(
     }
     settings.clear();
     loader.expansion_budget = EXPANSION_LIMIT;
-    for (scope, path, entries) in &sources {
+    for (scope, path, entries) in sources {
         loader.expand(
             *scope,
             path.as_deref(),
