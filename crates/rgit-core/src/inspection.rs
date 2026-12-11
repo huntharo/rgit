@@ -215,6 +215,9 @@ pub(crate) fn decode_index(
     }
     validate_index_paths(entries.iter())?;
     let resolve_undo = ResolveUndo::decode(raw.extensions, hash, &entries)?;
+    // The cache-tree is an optional cache: like the slab reader, treat a
+    // malformed `TREE` extension as absent rather than failing the read.
+    let cache_tree = cache_tree_ids(raw.extensions, hash).unwrap_or_default();
     Ok(IndexState {
         entries,
         hash,
@@ -222,7 +225,70 @@ pub(crate) fn decode_index(
         modified,
         fsmonitor: crate::fsmonitor::index_token(raw.extensions),
         resolve_undo,
+        cache_tree,
     })
+}
+
+/// Tree IDs of the valid nodes in a cache-tree (`TREE`) extension that are
+/// reached through valid ancestors, in preorder.
+///
+/// Each node is `<path>\0<entry count> <subtree count>\n` followed by the
+/// tree ID unless the entry count is `-1` (an invalidated node). Its subtree
+/// nodes follow it.
+fn cache_tree_ids(extensions: &[u8], hash: HashKind) -> Result<Vec<ObjectId>, Error> {
+    let mut ids = Vec::new();
+    let mut rest = extensions;
+    while !rest.is_empty() {
+        let signature = read_array::<4>(&mut rest)?;
+        let size = u32::from_be_bytes(read_array(&mut rest)?) as usize;
+        let mut data = take(&mut rest, size)?;
+        if &signature != b"TREE" {
+            continue;
+        }
+        let malformed = || store_corrupt("malformed cache-tree extension");
+        // Remaining children and validity of each open ancestor.
+        let mut open: Vec<(u32, bool)> = Vec::new();
+        while !data.is_empty() {
+            let nul = data.iter().position(|&b| b == 0).ok_or_else(malformed)?;
+            data = &data[nul + 1..];
+            let newline = data
+                .iter()
+                .position(|&b| b == b'\n')
+                .ok_or_else(malformed)?;
+            let header = std::str::from_utf8(&data[..newline]).map_err(|_| malformed())?;
+            data = &data[newline + 1..];
+            let (entries, subtrees) = header.split_once(' ').ok_or_else(malformed)?;
+            let entries: i64 = entries.parse().map_err(|_| malformed())?;
+            let subtrees: u32 = subtrees.parse().map_err(|_| malformed())?;
+            if entries < -1 {
+                return Err(malformed());
+            }
+            let parent_valid = match open.last_mut() {
+                Some((remaining, valid)) => {
+                    *remaining = remaining.checked_sub(1).ok_or_else(malformed)?;
+                    *valid
+                }
+                None => true,
+            };
+            let valid = parent_valid && entries >= 0;
+            if entries >= 0 {
+                let id = take(&mut data, hash.byte_len())?;
+                if valid {
+                    ids.push(ObjectId::from(rgit_kernel::oid::Oid::from_bytes(hash, id)?));
+                }
+            }
+            if subtrees > 0 {
+                open.push((subtrees, valid));
+            }
+            while open.last().is_some_and(|&(remaining, _)| remaining == 0) {
+                open.pop();
+            }
+        }
+        if !open.is_empty() {
+            return Err(malformed());
+        }
+    }
+    Ok(ids)
 }
 
 /// Resolve-undo (`REUC`) records and the conflict stages present when the
@@ -342,6 +408,8 @@ pub(crate) struct IndexState {
     pub modified: SystemTime,
     pub fsmonitor: Option<crate::fsmonitor::Token>,
     pub resolve_undo: ResolveUndo,
+    /// Valid cache-tree node IDs from the `TREE` extension.
+    pub cache_tree: Vec<ObjectId>,
 }
 
 #[derive(Clone)]

@@ -628,6 +628,7 @@ pub(super) fn snapshot(
         None => IndexState {
             fsmonitor: None,
             resolve_undo: Default::default(),
+            cache_tree: Vec::new(),
             entries: Vec::new(),
             hash: repo.object_hash(),
             version: 2,
