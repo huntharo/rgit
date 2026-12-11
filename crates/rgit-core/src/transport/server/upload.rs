@@ -72,7 +72,7 @@ pub fn upload_pack(
         ));
     }
     let filter = repo.config_bool("uploadpack.allowfilter")?.unwrap_or(false);
-    if version == Protocol::V2 {
+    let result = if version == Protocol::V2 {
         if mode != ServiceMode::Stateless {
             line(output, b"version 2\n")?;
             line(output, &[b"agent=", wire::AGENT, b"\n"].concat())?;
@@ -97,9 +97,10 @@ pub fn upload_pack(
             )?;
             finish(output)?;
         }
-        if mode != ServiceMode::Advertise {
-            serve_v2(repo, mode, filter, input, output, &cancel)?;
+        if mode == ServiceMode::Advertise {
+            return Ok(());
         }
+        serve_v2(repo, mode, filter, input, output, &cancel)
     } else {
         let refs = local::list(repo, &cancel)?;
         if mode != ServiceMode::Stateless {
@@ -108,11 +109,19 @@ pub fn upload_pack(
             }
             advertise_legacy(&refs, filter, output)?;
         }
-        if mode != ServiceMode::Advertise {
-            serve_legacy(repo, mode, filter, &refs, input, output, &cancel)?;
+        if mode == ServiceMode::Advertise {
+            return Ok(());
         }
+        serve_legacy(repo, mode, filter, &refs, input, output, &cancel)
+    };
+    if matches!(
+        result,
+        Err(Error::InvalidFilter | Error::InvalidSparseFilter(_))
+    ) {
+        line(output, wire::FILTER_ERR)?;
+        output.flush()?;
     }
-    Ok(())
+    result
 }
 
 fn advertise_legacy(refs: &RemoteRefs, filter: bool, output: &mut impl Write) -> Result<(), Error> {
@@ -357,6 +366,7 @@ impl Request {
             (b"filter", Some(value)) if filter && self.filter.is_none() => {
                 self.filter = Some(Filter::parse(value)?);
             }
+            (b"filter", _) => return Err(Error::InvalidFilter),
             (b"done", None) => self.done = true,
             (b"include-tag", None) => self.include_tags = true,
             (b"ofs-delta", None) => self.ofs_delta = true,
@@ -542,7 +552,7 @@ fn prepare(
         push::PackSelection {
             bitmap: request.shallow.is_empty(),
             ofs_delta: request.ofs_delta,
-            filter: request.filter,
+            filter: request.filter.as_ref(),
             haves: &known,
             promisor_options: None,
         },

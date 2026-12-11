@@ -114,12 +114,12 @@ pub(super) fn plan(
     peer: &mut Peer<'_>,
     explicit: Option<Uri>,
     enabled: bool,
-    filter: Option<Filter>,
+    filter: Option<&Filter>,
 ) -> Result<Vec<Entry>, Error> {
     if let Some(uri) = explicit {
         return Ok(vec![Entry {
             uri,
-            filter,
+            filter: filter.cloned(),
             token: None,
         }]);
     }
@@ -130,7 +130,7 @@ pub(super) fn plan(
     parse_list(&lines, filter)
 }
 
-fn parse_list(lines: &[Vec<u8>], filter: Option<Filter>) -> Result<Vec<Entry>, Error> {
+fn parse_list(lines: &[Vec<u8>], filter: Option<&Filter>) -> Result<Vec<Entry>, Error> {
     if lines.is_empty() {
         return Ok(Vec::new());
     }
@@ -170,7 +170,7 @@ fn parse_list(lines: &[Vec<u8>], filter: Option<Filter>) -> Result<Vec<Entry>, E
                     std::str::from_utf8(value).map_err(|_| Error::InvalidBundleUri)?,
                 )?);
             } else if attribute.eq_ignore_ascii_case(b"filter") {
-                entry.filter = Some(Filter::parse(value)?);
+                entry.filter = Some(Filter::parse_simple(value)?);
             } else if attribute.eq_ignore_ascii_case(b"creationToken") {
                 if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
                     return Err(invalid);
@@ -200,7 +200,7 @@ fn parse_list(lines: &[Vec<u8>], filter: Option<Filter>) -> Result<Vec<Entry>, E
         if tokens && entry.token.is_none() {
             return Err(invalid);
         }
-        if entry.filter == filter {
+        if entry.filter.as_ref() == filter {
             selected.push(Entry {
                 uri,
                 filter: entry.filter,
@@ -247,7 +247,7 @@ pub(super) fn seed(
         )?;
         budget -= len;
         let header = BundleHeader::read(&mut scratch.open_read(&name)?.0)?;
-        pending.push((name, header, entry.filter));
+        pending.push((name, header, entry.filter.clone()));
     }
     let db = repo.inner.local_object_database()?;
     let mut haves = BTreeSet::new();
@@ -278,13 +278,13 @@ pub(super) fn seed(
         let header = options.cancellation.finish(
             repo.unbundle_transport(
                 scratch.open_read(&name)?.0,
-                filter,
+                filter.clone(),
                 Some(&options.cancellation),
                 || {
                     let remote = promisor_remote.ok_or(crate::Error::UnsupportedCapability(
                         "filtered bundle requires a named promisor remote",
                     ))?;
-                    let filter = filter.ok_or(crate::Error::UnsupportedCapability(
+                    let filter = filter.as_ref().ok_or(crate::Error::UnsupportedCapability(
                         "filtered bundle requires a filter",
                     ))?;
                     super::promisor::install_config(repo, remote, filter)
@@ -717,7 +717,7 @@ mod tests {
             "bundle.a.filter=blob:none",
             "bundle.a.creationToken=1",
         ];
-        let entries = parse_list(&list(&valid), Some(Filter::BlobNone))?;
+        let entries = parse_list(&list(&valid), Some(&Filter::BlobNone))?;
         assert_eq!(
             entries.iter().map(|entry| entry.token).collect::<Vec<_>>(),
             [Some(1), Some(2)]

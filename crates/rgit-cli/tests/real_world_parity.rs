@@ -70,16 +70,14 @@ const CASES: &[Case] = &[
     case(&["for-each-ref"], None),
     case(&["rev-list", "--count", "HEAD"], Some("HEAD")),
     case(&["log", "-n", "20", "--oneline"], Some("HEAD")),
-    Case {
-        // KNOWN DIFF: rgit refuses two-dot (and three-dot) operands to
-        // `diff` with exit 128 "unsupported repository capability: revision
-        // syntax"; C Git compares the two endpoints. Recorded under "Known
-        // diff differences" in docs/compatibility.md.
-        known_diff: Some("`diff A..B` range operand refused"),
-        ..case(&["diff", "--stat", "HEAD~5..HEAD"], Some("HEAD~5"))
-    },
-    // The same comparison spelled as two operands, so the statistics are
-    // still compared while the range spelling is refused.
+    case(
+        &["diff", "--name-only", "--no-renames", "HEAD~5..HEAD"],
+        Some("HEAD~5"),
+    ),
+    case(
+        &["diff", "--name-only", "--no-renames", "HEAD~5...HEAD"],
+        Some("HEAD~5"),
+    ),
     Case {
         // KNOWN DIFF: (1) rgit `diff` does not detect renames by default
         // (C Git's `diff.renames` defaults to true; `rgit diff -M` matches);

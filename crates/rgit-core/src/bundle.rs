@@ -52,7 +52,7 @@ impl BundleHeader {
     }
 
     pub fn filter(&self) -> Option<impl std::fmt::Display> {
-        self.filter
+        self.filter.clone()
     }
 
     /// Read the header and leave the file positioned at the start of the pack.
@@ -115,7 +115,7 @@ impl Repository {
                     if filter.is_some() {
                         return Err(Error::UnsupportedCapability("multiple bundle filters"));
                     }
-                    filter = Some(Filter::parse(&arg[9..]).map_err(boxed)?);
+                    filter = Some(Filter::parse_simple(&arg[9..]).map_err(boxed)?);
                 }
                 arg if arg.starts_with(b"-") => {
                     return Err(Error::UnsupportedCapability("bundle revision option"));
@@ -187,7 +187,7 @@ impl Repository {
             |id, object| pack.add(id, object),
             &excluded,
             &mut WalkChecks {
-                filter,
+                filter: filter.as_ref(),
                 omit_present: true,
                 ..WalkChecks::default()
             },
@@ -334,7 +334,7 @@ impl Repository {
         let db = self.inner.local_object_database()?;
         let mut reader = ReadSession::new(&db);
         let mut checks = WalkChecks {
-            filter: header.filter,
+            filter: header.filter.as_ref(),
             cancellation,
             ..WalkChecks::default()
         };
@@ -465,7 +465,7 @@ fn parse_header(reader: &mut impl BufRead) -> Result<BundleHeader, Error> {
             }
             match key {
                 b"filter" if filter.is_none() => {
-                    filter = Some(Filter::parse(value).map_err(boxed)?)
+                    filter = Some(Filter::parse_simple(value).map_err(boxed)?)
                 }
                 b"object-format" if !explicit_hash => {
                     hash = match value {
@@ -535,7 +535,7 @@ fn check_cancel(cancellation: Option<&Cancellation>) -> Result<(), Error> {
 
 #[derive(Default)]
 struct WalkChecks<'a> {
-    filter: Option<Filter>,
+    filter: Option<&'a Filter>,
     omit_present: bool,
     cancellation: Option<&'a Cancellation>,
     omitted: BTreeMap<Oid, ObjectKind>,
@@ -543,7 +543,9 @@ struct WalkChecks<'a> {
 
 impl WalkChecks<'_> {
     fn may_omit(&self, kind: ObjectKind) -> bool {
-        self.filter.is_some_and(|filter| filter.may_omit(kind))
+        self.filter
+            .as_ref()
+            .is_some_and(|filter| filter.may_omit(kind))
     }
 
     fn omit(&mut self, id: Oid, kind: ObjectKind) -> Result<(), Error> {

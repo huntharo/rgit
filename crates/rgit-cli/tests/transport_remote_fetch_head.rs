@@ -491,7 +491,7 @@ fn remote_show_set_head_and_set_branches_match_c_git() -> Result {
 /// A pure-Rust loopback Git daemon serving rgit's upload-pack and
 /// upload-archive services. `legacy` ignores `version=2`, exercising the
 /// v0 fallback. Requests are recorded for request-format assertions.
-struct Daemon {
+pub(super) struct Daemon {
     port: u16,
     stop: Arc<AtomicBool>,
     requests: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
@@ -499,7 +499,7 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn start(base: &Path, legacy: bool) -> Result<Self> {
+    pub(super) fn start(base: &Path, legacy: bool) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -525,7 +525,7 @@ impl Daemon {
         })
     }
 
-    fn url(&self, path: &str) -> String {
+    pub(super) fn url(&self, path: &str) -> String {
         format!("git://127.0.0.1:{}/{path}", self.port)
     }
 }

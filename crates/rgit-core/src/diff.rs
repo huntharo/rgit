@@ -1,5 +1,6 @@
 //! Read-only index/tree/worktree comparisons and byte-preserving patches.
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{Read, Write};
 
 use crate::diff_options::{CheckPath, ContentDiff, DiffFilter, TextChanges, is_binary};
@@ -42,6 +43,49 @@ pub enum DiffSource<'a> {
     TreeToIndex(&'a crate::BStr),
     TreeToWorktree(&'a crate::BStr),
     Trees(&'a crate::BStr, &'a crate::BStr),
+    TreesById(ObjectId, ObjectId),
+}
+
+/// The two revision expressions in one diff operand.
+#[derive(Clone, Copy)]
+pub struct DiffRange<'a> {
+    left: &'a crate::BStr,
+    right: &'a crate::BStr,
+    symmetric: bool,
+}
+
+impl DiffRange<'_> {
+    pub fn parse(operand: &crate::BStr) -> Option<DiffRange<'_>> {
+        let raw: &[u8] = operand.as_ref();
+        let offset = raw.windows(2).position(|pair| pair == b"..")?;
+        let (left, rest) = raw.split_at(offset);
+        let symmetric = rest.starts_with(b"...");
+        let right = &rest[if symmetric { 3 } else { 2 }..];
+        fn endpoint(name: &[u8]) -> &crate::BStr {
+            crate::BStr::new(if name.is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                name
+            })
+        }
+        Some(DiffRange {
+            left: endpoint(left),
+            right: endpoint(right),
+            symmetric,
+        })
+    }
+}
+
+/// A resolved diff range. The CLI owns diagnostics and output.
+pub enum DiffRangeEndpoints {
+    MissingRevision,
+    InvalidSymmetric(Vec<(ObjectId, ObjectKind)>),
+    NoMergeBase,
+    Pair {
+        left: ObjectId,
+        right: ObjectId,
+        multiple_bases: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +170,160 @@ pub fn change_damage(old: &[u8], new: &[u8]) -> usize {
 }
 
 impl Repository {
+    /// Resolve tree-ish endpoints or choose the first best merge base for a
+    /// symmetric comparison. The right endpoint always supplies the new side.
+    pub fn diff_range(&self, range: DiffRange<'_>) -> Result<DiffRangeEndpoints, Error> {
+        use crate::store::Error as StoreError;
+        let resolve = |name| match self.resolve(name) {
+            Ok(id) => Ok(Some(id)),
+            Err(Error::MissingObject(_)) => Ok(None),
+            Err(Error::Store(error))
+                if matches!(
+                    *error,
+                    StoreError::MissingRef(_)
+                        | StoreError::InvalidRef(_)
+                        | StoreError::Unsupported("revision syntax")
+                        | StoreError::Malformed(
+                            "missing commit parent"
+                                | "missing commit parent at shallow boundary"
+                                | "Path is absent from the tree"
+                        )
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+        let (Some(left), Some(right)) = (resolve(range.left)?, resolve(range.right)?) else {
+            return Ok(DiffRangeEndpoints::MissingRevision);
+        };
+        if !range.symmetric {
+            return Ok(DiffRangeEndpoints::Pair {
+                left,
+                right,
+                multiple_bases: false,
+            });
+        }
+        let db = self.inner.object_database()?;
+        let mut invalid = Vec::new();
+        let mut peel = |id: ObjectId| -> Result<ObjectId, Error> {
+            let (oid, object) = db.peel_tags(id.oid())?;
+            if object.kind != ObjectKind::Commit.kernel() {
+                invalid.push((oid.into(), object.kind.into()));
+            }
+            Ok(oid.into())
+        };
+        let (left, right) = (peel(left)?, peel(right)?);
+        if !invalid.is_empty() {
+            return Ok(DiffRangeEndpoints::InvalidSymmetric(invalid));
+        }
+        let bases = self.integration_bases(left, right)?;
+        let left = match bases.as_slice() {
+            [] => return Ok(DiffRangeEndpoints::NoMergeBase),
+            [base] => *base,
+            _ => self.first_diff_merge_base(left, right, &bases)?,
+        };
+        Ok(DiffRangeEndpoints::Pair {
+            left,
+            right,
+            multiple_bases: bases.len() > 1,
+        })
+    }
+
+    fn first_diff_merge_base(
+        &self,
+        left: ObjectId,
+        right: ObjectId,
+        bases: &[ObjectId],
+    ) -> Result<ObjectId, Error> {
+        let limits = crate::GraphLimits::default();
+        let common = self.common_anchor()?;
+        let shallow = self.history_boundaries(&common, limits)?;
+        // Parent edges from the ODB establish the bases. An internally valid
+        // commit-graph can affect their ordering, as it does in C Git.
+        let commit_graph = if shallow.is_empty()
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && self.config_bool("core.commitgraph")? != Some(false)
+        {
+            common.sub(b"objects").ok().and_then(|objects| {
+                crate::store::commit_graph::load(&objects, self.object_hash())
+                    .ok()
+                    .flatten()
+                    .map(|(graph, _)| graph)
+            })
+        } else {
+            None
+        };
+        let mut objects = InspectionObjects::new(self, &common)?;
+        let mut read = |id| {
+            let (_, data) = objects.read(id)?;
+            let commit = crate::log_show::Commit::parse(&data, self.object_hash())?;
+            let parents = if shallow.contains(&id) {
+                Vec::new()
+            } else {
+                commit.parents
+            };
+            let date = commit.committer.seconds;
+            let generation = commit_graph.as_ref().map_or(0, |graph| {
+                graph
+                    .position(id.oid())
+                    .filter(|&row| {
+                        let recorded = &graph.commits[row];
+                        u64::try_from(date) == Ok(recorded.time)
+                            && recorded
+                                .parents
+                                .iter()
+                                .copied()
+                                .eq(parents.iter().map(|parent| parent.oid()))
+                    })
+                    .map_or(u64::MAX, |row| graph.generation(row))
+            });
+            Ok::<_, Error>(((generation, date), parents))
+        };
+        let mut dates = BTreeMap::new();
+        for &base in bases {
+            dates.insert(base, read(base)?.0.1);
+        }
+        let newest = dates.values().max().copied();
+        let mut queue = BinaryHeap::new();
+        let mut sequence = 0;
+        let mut walk = BTreeMap::new();
+        let mut enqueue = |queue: &mut BinaryHeap<_>, walk: &mut BTreeMap<_, _>, id, side| {
+            use std::collections::btree_map::Entry;
+            let (sides, priority, _) = match walk.entry(id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let (priority, parents) = read(id)?;
+                    entry.insert((0u8, priority, parents))
+                }
+            };
+            if *sides & side == 0 {
+                *sides |= side;
+                sequence += 1;
+                // Stable ordering preserves endpoint and parent order for ties.
+                queue.push((*priority, Reverse(sequence), id));
+            }
+            Ok::<_, Error>(())
+        };
+        enqueue(&mut queue, &mut walk, left, 1)?;
+        enqueue(&mut queue, &mut walk, right, 2)?;
+        while let Some((_, _, id)) = queue.pop() {
+            let (sides, _, parents) = &walk[&id];
+            if *sides == 3 {
+                if dates.get(&id).is_some_and(|date| Some(*date) == newest) {
+                    return Ok(id);
+                }
+                // An ancestor of an already-common commit cannot be a best base.
+                continue;
+            }
+            let sides = *sides;
+            for parent in parents.clone() {
+                enqueue(&mut queue, &mut walk, parent, sides)?;
+            }
+        }
+        Err(crate::inspection::store_corrupt("merge base disappeared"))
+    }
+
     /// Compare HEAD to the index (`cached`) or the index to tracked worktree files.
     /// Rename detection is disabled; conflicts are reported once with code U.
     pub fn diff_entries(&self, cached: bool) -> Result<Vec<DiffEntry>, Error> {
@@ -245,7 +443,9 @@ impl Repository {
             GITLINK, GitlinkChange, IgnoreSubmodules, SubmoduleFormat,
             worktree::{GitlinkObservation, gitlink_text},
         };
-        use DiffSource::{HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees};
+        use DiffSource::{
+            HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees, TreesById,
+        };
         let mut options = *request;
         if options.content.algorithm.is_none() {
             options.content.algorithm = self
@@ -285,6 +485,9 @@ impl Repository {
         if let Trees(left, right) = source {
             old = tree(left)?;
             new = tree(right)?;
+        } else if let TreesById(left, right) = source {
+            old = self.tree_entries_at(&common, left)?;
+            new = self.tree_entries_at(&common, right)?;
         } else {
             self.inspection_execution_policy()?;
             let (view, baseline) = self.read_index_view_with(&git, || match source {
@@ -297,7 +500,7 @@ impl Repository {
                     .unwrap_or_default()),
                 HeadToIndex => self.head_entries(&git, &common),
                 TreeToIndex(rev) | TreeToWorktree(rev) => tree(rev),
-                Trees(_, _) => unreachable!("handled before reading the index"),
+                Trees(_, _) | TreesById(_, _) => unreachable!("handled before reading the index"),
             })?;
             old = baseline?;
             if matches!(source, IndexToWorktree | TreeToWorktree(_)) {

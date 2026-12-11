@@ -3679,6 +3679,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/bisect.rs::midpoint_matches_transitive_closure_for_every_five_node_dag"
     },
+    "REQ-PARITY-970": {
+      "statement": "Diff two-dot ranges compare the selected endpoints, defaulting either omitted endpoint to HEAD.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::diff_range_endpoints_output_and_errors_match_c_git"
+    },
+    "REQ-PARITY-971": {
+      "statement": "Diff three-dot ranges compare the first best merge base with the right endpoint, with C Git warnings for multiple bases and errors for no base.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::diff_range_endpoints_output_and_errors_match_c_git"
+    },
+    "REQ-PARITY-972": {
+      "statement": "Diff range operands accept pathspecs and the patch, stat, numstat, name-only, name-status, word-diff, and whitespace-check output modes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::diff_range_endpoints_output_and_errors_match_c_git"
+    },
+    "REQ-PARITY-973": {
+      "statement": "Diff rejects cached range comparisons and reports a missing or unborn range endpoint.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::diff_range_endpoints_output_and_errors_match_c_git"
+    },
+    "REQ-PARITY-974": {
+      "statement": "Filtered local clones select the same object sets as C Git for sparse object filters and nested combined filters.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filtered_local_clones_round_trip_between_implementations"
+    },
+    "REQ-PARITY-975": {
+      "statement": "C Git receives the same filtered object sets from rgit upload-pack as from C Git upload-pack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filtered_local_clones_round_trip_between_implementations"
+    },
+    "REQ-PARITY-976": {
+      "statement": "Protocol v2 sends extended filter specs over Git and Smart HTTP transports, interoperating with C Git servers and clients.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filter_protocol_v2_interoperates_over_git_and_http"
+    },
+    "REQ-PARITY-977": {
+      "statement": "Filtered fetch reuses the saved promisor spec and traverses new paths to objects absent under previous sparse paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filtered_local_clones_round_trip_between_implementations"
+    },
+    "REQ-PARITY-978": {
+      "statement": "Promisor registration persists the combined or sparse spec and both implementations can lazily fill objects omitted by it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filtered_local_clones_round_trip_between_implementations"
+    },
+    "REQ-PARITY-979": {
+      "statement": "Malformed, unsupported, non-ODB and over-limit sparse filters fail before clone publication, with the sparse pattern cap enforced for loose and packed objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::invalid_filters_and_oversize_sparse_blobs_fail_before_publication"
+    },
     "REQ-PERF-950": {
       "statement": "Covered revision packs, upload-pack responses and repacks preserve the exact object selection of the ordinary walk, and a corrupt active bitmap is refused.",
       "tier": "os_oracle",

@@ -790,23 +790,6 @@ fn combine_and_sparse_oid_filters_match_c_git() -> Result {
         )?;
         assert_eq!(refused.status.code(), Some(128), "{refused:?}");
         assert!(refused.stdout.is_empty());
-        // Transfers accept only blob and tree:0 filters and refuse the rest
-        // before creating the destination.
-        let url = format!("file://{}", root.display());
-        for filter in ["combine:blob:none+tree:0", "sparse:oid=HEAD:spec"] {
-            let destination = root.join(".git/clone-target");
-            let refused = rgit(
-                root,
-                &[
-                    "clone",
-                    &format!("--filter={filter}"),
-                    &url,
-                    destination.to_str().ok_or("path")?,
-                ],
-            )?;
-            assert_eq!(refused.status.code(), Some(128), "{filter}: {refused:?}");
-            assert!(!destination.exists(), "{filter}");
-        }
         // Absent and non-blob pattern objects fail closed without output.
         let tree = rev(root, "HEAD:a")?;
         let refused = rev_list(run_rgit, root, &format!("sparse:oid={tree}"))?;

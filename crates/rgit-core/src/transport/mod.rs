@@ -62,6 +62,7 @@ pub enum Error {
     Refused(Refusal),
     Protocol(&'static str),
     InvalidFilter,
+    InvalidSparseFilter(Box<crate::Error>),
     FilterUnsupported,
     PromisorUnavailable,
     InvalidBundleUri,
@@ -82,6 +83,7 @@ impl fmt::Display for Error {
             Self::Refused(reason) => write!(f, "transport capability refused ({reason:?})"),
             Self::Protocol(reason) => write!(f, "Git transport: {reason}"),
             Self::InvalidFilter => f.write_str("unsupported or malformed partial clone filter"),
+            Self::InvalidSparseFilter(error) => error.fmt(f),
             Self::FilterUnsupported => f.write_str("remote does not advertise Git v2 fetch filter"),
             Self::PromisorUnavailable => {
                 f.write_str("no configured promisor transport is available")
@@ -109,7 +111,7 @@ impl std::error::Error for Error {
             Self::Ssh(error) => Some(error.as_ref()),
             Self::Io(error) => Some(error),
             Self::Store(error) => Some(error.as_ref()),
-            Self::Repository(error) => Some(error.as_ref()),
+            Self::Repository(error) | Self::InvalidSparseFilter(error) => Some(error.as_ref()),
             _ => None,
         }
     }

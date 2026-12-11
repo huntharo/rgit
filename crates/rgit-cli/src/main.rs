@@ -998,6 +998,9 @@ fn dispatch() -> Result<u8> {
         let mut matches = Cli::command().get_matches_from(&argv);
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
         let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        if let Command::Diff(args) = &mut cli.command {
+            args.path_separator = argv.iter().any(|arg| arg == "--");
+        }
         let Command::External(args) = &cli.command else {
             return run_with_pager(cli, &subcommand);
         };

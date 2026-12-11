@@ -20,6 +20,7 @@ use super::{
 pub(super) const MAX_REFS: usize = 65_536;
 pub(super) const AGENT: &[u8] = concat!("rgit/", env!("CARGO_PKG_VERSION")).as_bytes();
 const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const FILTER_ERR: &[u8] = b"ERR malformed or unavailable partial clone filter\n";
 pub(super) const MAX_PACK: usize = 512 * 1024 * 1024;
 
 pub(super) enum Packet<'a> {
@@ -70,6 +71,9 @@ impl<'a> Reader<'a> {
             Header::Data(length) => {
                 let data = &mut self.buffer[..length];
                 input.read_exact(data)?;
+                if data == FILTER_ERR {
+                    return Err(Error::InvalidFilter);
+                }
                 if data.starts_with(b"ERR ") {
                     return Err(Error::Protocol("server reported a Git protocol error"));
                 }
@@ -481,7 +485,10 @@ fn fetch_request(
         if !cap.filter {
             return Err(Error::FilterUnsupported);
         }
-        pktline::append(&mut request, format!("filter {filter}\n").as_bytes())?;
+        pktline::append(
+            &mut request,
+            &[b"filter ".as_slice(), &filter.spec(), b"\n"].concat(),
+        )?;
     }
     for oid in haves {
         let hex = oid.to_hex().map_err(crate::Error::from)?;
@@ -1148,7 +1155,7 @@ mod tests {
                 since: Some(42),
                 exclude: &[b"refs/tags/old"],
             }),
-            filter: Some(super::super::promisor::Filter::BlobNone),
+            filter: Some(&super::super::promisor::Filter::BlobNone),
             haves: &empty,
         };
         let mut options = vec![b"mode=one".to_vec(), b"mode=two".to_vec()];
