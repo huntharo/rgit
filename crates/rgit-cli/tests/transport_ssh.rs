@@ -253,6 +253,7 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
                 &[PushRef {
                     source: b"main",
                     destination: b"refs/heads/main",
+                    force: false,
                 }],
                 &options,
             )?;

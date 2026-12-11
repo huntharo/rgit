@@ -42,6 +42,12 @@ fn fixture(hash: &str, refs: &str) -> Result<Option<tempfile::TempDir>> {
         "{hash}/{refs}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // C Git's `commit` (and other porcelain) spawns a detached
+    // `maintenance run --auto`, which briefly holds
+    // `objects/maintenance.lock` and races rgit's `gc` and `maintenance run`
+    // for it. rgit reads neither key, only `maintenance.<task>.auto`.
+    git(root.path(), &["config", "maintenance.auto", "false"])?;
+    git(root.path(), &["config", "gc.auto", "0"])?;
     fs::write(root.path().join("tracked"), b"initial\n")?;
     git(root.path(), &["add", "tracked"])?;
     git(root.path(), &["commit", "-qm", "baseline"])?;

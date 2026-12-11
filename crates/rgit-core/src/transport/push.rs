@@ -31,6 +31,9 @@ use super::{
 pub struct PushRef<'a> {
     pub source: &'a [u8],
     pub destination: &'a [u8],
+    /// A leading `+` on the refspec: allow a non-fast-forward update of
+    /// this destination only, as `--force` does for every destination.
+    pub force: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -132,6 +135,7 @@ fn push_raw(
     let local = local_refs(repo)?;
     let null = ObjectId::null(repo.object_hash());
     let mut specs = BTreeMap::new();
+    let mut forced = BTreeSet::new();
     let mut push_sources = BTreeMap::new();
     let mut deletions = BTreeSet::new();
     let db = repo.inner.object_database()?;
@@ -145,6 +149,7 @@ fn push_raw(
         implicit = [PushRef {
             source: branch,
             destination: branch,
+            force: false,
         }];
         mappings = &implicit;
     }
@@ -159,6 +164,9 @@ fn push_raw(
         let dest = destination(&local, spec.destination)?;
         if specs.contains_key(&dest) {
             return Err(Error::Protocol("duplicate push destination"));
+        }
+        if spec.force {
+            forced.insert(dest.clone());
         }
         let id = if spec.source.is_empty() {
             null
@@ -246,8 +254,15 @@ fn push_raw(
                     .or_insert_with(|| tracking_value(name));
             }
         }
-        let (mut updates, mut statuses) =
-            plan_updates(repo, advertisement, &specs, &leases, push.force, cancel)?;
+        let (mut updates, mut statuses) = plan_updates(
+            repo,
+            advertisement,
+            &specs,
+            &leases,
+            push.force,
+            &forced,
+            cancel,
+        )?;
         if push.atomic
             && statuses
                 .values()
@@ -407,6 +422,7 @@ fn plan_updates(
     specs: &BTreeMap<Vec<u8>, ObjectId>,
     leases: &BTreeMap<Vec<u8>, ObjectId>,
     force: bool,
+    forced: &BTreeSet<Vec<u8>>,
     cancel: &Cancellation,
 ) -> Result<(Vec<ReceiveUpdate>, Statuses), Error> {
     let hash = repo.object_hash();
@@ -437,7 +453,12 @@ fn plan_updates(
             Some(PushStatus::Rejected(
                 b"remote does not support deletion".to_vec(),
             ))
-        } else if !old.is_null() && !new.is_null() && !force && lease.is_none() {
+        } else if !old.is_null()
+            && !new.is_null()
+            && !force
+            && !forced.contains(name)
+            && lease.is_none()
+        {
             non_fast_forward(repo, name, old, new)?.map(PushStatus::Rejected)
         } else {
             None

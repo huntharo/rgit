@@ -2862,6 +2862,11 @@ fn run_transport(
             let mut mappings = Vec::with_capacity(refspecs.len());
             for argument in refspecs {
                 let raw: &[u8] = os_bytes(argument)?;
+                // `+<src>:<dst>` forces this destination alone.
+                let (force, raw) = match raw.strip_prefix(b"+") {
+                    Some(rest) if !*delete => (true, rest),
+                    _ => (false, raw),
+                };
                 let mut fields = raw.splitn(2, |byte| *byte == b':');
                 let first = fields.next().unwrap_or_default();
                 let second = fields.next();
@@ -2876,6 +2881,7 @@ fn run_transport(
                 mappings.push(PushRef {
                     source,
                     destination,
+                    force,
                 });
             }
             let mut leases = Vec::new();
