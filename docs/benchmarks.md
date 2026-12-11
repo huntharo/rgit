@@ -292,3 +292,41 @@ Fixture creation is outside the timed interval.
 
 The core work probe consumes each slab row once at 4,096, 8,192 and 16,384
 rows and checks that stat prefetch reuses storage for at most 8,192 rows.
+
+## PWR-552 release comparison, round 3
+
+Apple M5 Max, arm64 macOS 27.2.1 on APFS, C Git
+`2.56.1-dev-pwrgit.2`. The baseline binary is `cec4a23` and the changed
+binary is `a413245`. Both used the same pinned `cec4a23` fixture, with
+one 2,650,579-byte pack, under an exclusive 18-slot CPU checkout.
+Repack and GC each receive independent copies of that fixture's packed
+store. The table reports the median of three warm samples in seconds and
+MiB of peak RSS.
+
+| Operation | rgit before | rgit after | C Git |
+| --- | ---: | ---: | ---: |
+| Status | 0.0298 / 11.7 | 0.0298 / 11.8 | 0.0253 / 8.8 |
+| Diff | 0.0345 / 10.8 | 0.0344 / 10.6 | 0.0231 / 8.2 |
+| Repack | 0.2700 / 18.4 | 0.2633 / 16.2 | 0.0196 / 12.4 |
+| GC | 0.3240 / 21.2 | 0.3190 / 20.7 | 0.0561 / 12.4 |
+| Local clone | 0.3105 / 20.2 | 0.1330 / 25.1 | 0.0209 / 8.2 |
+
+The local clone was 2.33× faster on `cec4a23`. On the historical PWR-455
+fixture `4dbb678` with a 1,849,739-byte pack, warm medians were 0.1432 s
+before, 0.0750 s after, and 0.0216 s for C Git. The changed binary exceeded
+the 0.035 s target on both fixtures. It verifies the pack checksum, each
+record CRC, reconstructed object identities and connectivity before
+publication. Its parallel pack validation raised peak RSS.
+
+The repack and GC trials start with one pack before bitmap creation. The
+object-set oracle covers bitmap selection with pack and MIDX bitmaps,
+reintroduced blobs, annotated tags and octopus merges.
+
+```sh
+python3 scripts/bench_rgit_vs_git.py --repo . --revision cec4a23 \
+  --rgit target/release/rgit --baseline-rgit /path/to/baseline-rgit \
+  --operations status diff repack gc local-clone --json .local/benchmarks/pwr552-paired.json
+python3 scripts/bench_rgit_vs_git.py --repo . --revision 4dbb678 \
+  --rgit target/release/rgit --baseline-rgit /path/to/baseline-rgit \
+  --operations local-clone --json .local/benchmarks/pwr552-historical-paired.json
+```

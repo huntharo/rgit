@@ -341,13 +341,25 @@ def benchmark(args, root):
     env = isolated_env(root)
     source, path = make_source(args, env, root)
     revision = git([args.git, "-C", source, "rev-parse", "HEAD"], env).decode().strip()
+    fixture_packs = {pack.name: pack.stat().st_size
+                     for pack in sorted((source / ".git/objects/pack").glob("*.pack"))}
     bundle, padded = make_transport(args, env, root, source)
     http = serve(root, args, env)
     https = serve(root, args, env, bundle)
+    implementations = [("rgit", args.rgit), ("git", args.git)]
+    if args.baseline_rgit is not None:
+        implementations.insert(0, ("before", args.baseline_rgit))
+    def clone_worktree(work):
+        # Paired comparisons give each mutating trial its own copy of the
+        # exact encoded source pack and index, independent of pack generation.
+        if args.baseline_rgit is not None:
+            git([args.git, "clone", "--quiet", "--local", "--no-hardlinks", source, work], env)
+        else:
+            git([args.git, "clone", "--quiet", "--no-local", source.as_uri(), work], env)
     rows = []
     try:
         for operation in args.operations:
-            for label, binary in (("rgit", args.rgit), ("git", args.git)):
+            for label, binary in implementations:
                 for phase in ("first", "warm"):
                     trials = []
                     for index in range(args.samples):
@@ -356,7 +368,7 @@ def benchmark(args, root):
                         work = source
                         if operation in ("repack", "gc"):
                             work = case / "work"
-                            git([args.git, "clone", "--quiet", "--no-local", source.as_uri(), work], env)
+                            clone_worktree(work)
                         args_for_op = operation_args(binary, operation, work, path,
                                                      case / "destination", source,
                                                      local_url(http, "origin.git"),
@@ -365,7 +377,7 @@ def benchmark(args, root):
                         tls.allow_ranges = operation == "bundle-range"
                         if operation in ("status", "diff") and phase == "first":
                             work = case / "work"
-                            git([args.git, "clone", "--quiet", "--no-local", source.as_uri(), work], env)
+                            clone_worktree(work)
                             args_for_op[2] = str(work)
                         if phase == "warm" and operation in ("status", "diff", "log", "rev-list", "blame"):
                             measure(args_for_op, env)
@@ -375,7 +387,7 @@ def benchmark(args, root):
                             sample.update(tls.telemetry.snapshot())
                             if sample["bundle_bytes"] != bundle.stat().st_size:
                                 raise RuntimeError(f"{label} did not consume exactly one bundle")
-                            if operation == "bundle-range" and label == "rgit" and args.min_bundle_mib >= 4:
+                            if operation == "bundle-range" and label != "git" and args.min_bundle_mib >= 4:
                                 if sample["range_requests"] < 2 or sample["full_gets"]:
                                     raise RuntimeError("rgit did not exercise Range fanout")
                         trials.append(sample)
@@ -397,7 +409,8 @@ def benchmark(args, root):
         stop(https)
         stop(http)
     return {"repository": str(args.repo), "revision": revision, "platform": platform.platform(),
-            "blame_path": path, "rgit": args.rgit,
+            "blame_path": path, "rgit": args.rgit, "baseline_rgit": args.baseline_rgit,
+            "fixture_packs": fixture_packs,
             "git": git([args.git, "--version"], env).decode().strip(),
             "bundle_bytes": bundle.stat().st_size, "bundle_padded": padded,
             "latency_ms": args.latency_ms, "stream_mbps": args.stream_mbps, "rows": rows}
@@ -536,6 +549,8 @@ def main():
     parser.add_argument("--repo", type=Path, default=ROOT)
     parser.add_argument("--revision", help="pin the fixture to this commit in --repo")
     parser.add_argument("--rgit", type=executable, default=str(ROOT / "target/release/rgit"))
+    parser.add_argument("--baseline-rgit", type=executable,
+                        help="also time an earlier rgit binary on the same packed fixture")
     parser.add_argument("--git", type=executable, default="git")
     parser.add_argument("--operations", nargs="+", choices=(*OPERATIONS, "local-clone"),
                         default=OPERATIONS)
