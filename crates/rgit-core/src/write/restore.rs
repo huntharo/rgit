@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::{
     Error,
-    log_show::{matches_path, validate_pathspecs},
+    pathspec::{MatchKind, Pathspecs},
 };
 
 use super::{
@@ -38,7 +38,7 @@ impl LocalRepository {
             None if staged => self.tree(Some(self.resolve_commit(b"HEAD")?))?,
             None => source.clone(),
         };
-        let paths = select_paths(paths, &source, &target)?;
+        let paths = select_paths(self, paths, &source, &target)?;
         let mut new_index = source.clone();
         for path in &paths {
             match target.get(path) {
@@ -91,31 +91,65 @@ impl LocalRepository {
 }
 
 pub(super) fn select_paths(
+    repo: &LocalRepository,
     specs: &[Vec<u8>],
     before: &Tree,
     after: &Tree,
 ) -> Result<BTreeSet<Vec<u8>>, Error> {
-    validate_pathspecs(specs)?;
+    select_paths_by_kind(repo, specs, before, after).map(|(paths, _)| paths)
+}
+
+/// Select tracked paths and report whether any was selected only through a
+/// leading directory (which `rm` refuses without `-r`).
+pub(super) fn select_paths_by_kind(
+    repo: &LocalRepository,
+    specs: &[Vec<u8>],
+    before: &Tree,
+    after: &Tree,
+) -> Result<(BTreeSet<Vec<u8>>, bool), Error> {
     if specs.is_empty() {
         return Err(WorkflowError::Malformed("empty pathspec list").into());
     }
+    let compiled = Pathspecs::with_attributes(&repo.store, specs)?;
+    let mut hits = vec![false; specs.len()];
     let mut paths = BTreeSet::new();
-    for spec in specs {
-        let mut matched = false;
-        for path in before
-            .keys()
-            .chain(after.keys())
-            .filter(|path| matches_path(spec, path))
-        {
-            matched = true;
+    let mut leading = false;
+    let candidates: BTreeSet<&Vec<u8>> = before.keys().chain(after.keys()).collect();
+    for path in candidates {
+        if let Some(found) = compiled.matches_marking(path, &mut hits)? {
+            leading |= found.kind == MatchKind::Leading;
             paths.insert(path.clone());
         }
-        if !matched {
-            return Err(WorkflowError::ChangedPath(spec.clone()).into());
-        }
     }
-    Ok(paths)
+    if let Some(item) = compiled.first_unmatched(&hits) {
+        let spec = specs
+            .iter()
+            .zip(compiled.items())
+            .find(|(_, candidate)| *candidate == item)
+            .map_or_else(|| item.original.clone(), |(spec, _)| spec.clone());
+        if item.is_plain() && !item.has_wildcards() {
+            return Err(WorkflowError::ChangedPath(spec).into());
+        }
+        return Err(Error::Other(Box::new(PathspecNoMatch(spec))));
+    }
+    Ok((paths, leading))
 }
+
+/// A magic or glob pathspec selected no tracked path.
+#[derive(Debug)]
+pub struct PathspecNoMatch(pub Vec<u8>);
+
+impl std::fmt::Display for PathspecNoMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pathspec '{}' did not match any file(s) known to git",
+            String::from_utf8_lossy(&self.0)
+        )
+    }
+}
+
+impl std::error::Error for PathspecNoMatch {}
 
 pub(super) fn prepare_index<'a>(
     repo: &'a LocalRepository,

@@ -7,7 +7,7 @@ use crate::{
         InspectionObjects, decode_tree, tree_mode_bits, validate_git_path, validate_path,
     },
     log_show::matches_path,
-    status::{UntrackedMode, WalkEntry, join, untracked_paths, walk_worktree},
+    status::{UntrackedMode, WalkEntry, join, untracked_paths_filtered, walk_worktree},
     store::{self, odb::ReadSession},
 };
 use rgit_kernel::tree::TreeMode;
@@ -227,7 +227,6 @@ impl Repository {
         selection: &FileSelection,
         paths: &[Vec<u8>],
     ) -> Result<FileListing, Error> {
-        validate_query_paths(paths)?;
         let opts = selection;
         let has_excludes =
             opts.exclude_standard || !opts.excludes.is_empty() || !opts.exclude_files.is_empty();
@@ -260,12 +259,9 @@ impl Repository {
             others_eol: Vec::new(),
             index_eol: Vec::new(),
         };
-        let selected = |path: &[u8]| {
-            paths.is_empty()
-                || paths.iter().any(|spec| {
-                    matches_path(spec, path) || store::glob::wild(spec, path, false, false)
-                })
-        };
+        let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
+        let selector = specs.selector();
+        let selected = |path: &[u8]| selector.select(path);
         if !inspect_worktree {
             for entry in entries {
                 if selected(&entry.path) && (!opts.unmerged || entry.stage != 0) {
@@ -273,6 +269,7 @@ impl Repository {
                     listing.index.push(entry);
                 }
             }
+            selector.check()?;
             self.fill_line_endings(opts, &mut listing)?;
             return Ok(listing);
         }
@@ -314,10 +311,15 @@ impl Repository {
             } else {
                 UntrackedMode::All
             };
-            let (others, ignored_paths) =
-                untracked_paths(&entries, mode, opts.ignored, &walk, fold, |path, is_dir| {
-                    is_ignored(path, is_dir)
-                })?;
+            let (others, ignored_paths) = untracked_paths_filtered(
+                &entries,
+                mode,
+                opts.ignored,
+                &walk,
+                fold,
+                |path, is_dir| is_ignored(path, is_dir),
+                (!specs.is_empty()).then_some(&specs),
+            )?;
             let mut files = if opts.ignored { ignored_paths } else { others };
             if opts.directory && !opts.ignored {
                 // C Git still names a wholly untracked directory whose files
@@ -379,6 +381,7 @@ impl Repository {
                 }
             }
         }
+        selector.check()?;
         self.fill_line_endings(opts, &mut listing)?;
         Ok(listing)
     }

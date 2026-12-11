@@ -432,11 +432,14 @@ impl Repository {
                 .collect::<BTreeMap<_, _>>()
         };
         let (old, new) = (map(old), map(new));
-        let paths = old
-            .keys()
-            .chain(new.keys())
-            .filter(|path| matches_paths(paths, path))
-            .collect::<BTreeSet<_>>();
+        let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
+        let mut selected = BTreeSet::new();
+        for path in old.keys().chain(new.keys()) {
+            if specs.is_match(path)? {
+                selected.insert(path);
+            }
+        }
+        let paths = selected;
         let mut result = CommitDiff::default();
         let mut objects = InspectionObjects::new(self, common)?;
         objects.prefetch(paths.iter().flat_map(|path| {
@@ -553,6 +556,8 @@ pub(crate) fn file_stat(path: Vec<u8>, old: Option<&Version>, new: Option<&Versi
     stat
 }
 
+/// Validate literal path operands (`mv`); pathspec operands use
+/// [`crate::pathspec::Pathspecs`].
 pub(crate) fn validate_pathspecs(paths: &[Vec<u8>]) -> Result<(), Error> {
     for path in paths {
         let path = path.strip_suffix(b"/").unwrap_or(path);
@@ -575,8 +580,4 @@ pub(crate) fn matches_path(spec: &[u8], path: &[u8]) -> bool {
         || path
             .strip_prefix(spec)
             .is_some_and(|tail| tail.starts_with(b"/"))
-}
-
-fn matches_paths(paths: &[Vec<u8>], path: &[u8]) -> bool {
-    paths.is_empty() || paths.iter().any(|spec| matches_path(spec, path))
 }

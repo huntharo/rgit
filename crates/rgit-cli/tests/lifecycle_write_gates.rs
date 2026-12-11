@@ -506,6 +506,8 @@ fn native_apfs_live_and_final_unmap_daily_workflows() -> Result {
                     (&["rm", "mapped"][..], 128),
                     (&["restore", "--worktree", "mapped"][..], 0),
                     (&["stash", "push", "-m", "mapped"][..], 0),
+                    // PWR-488: the partial (pathspec) stash write path.
+                    (&["stash", "push", "-m", "mapped", "--", "mapp*"][..], 0),
                     (&["mv", "mapped", "renamed"][..], 0),
                     (&["commit", "--amend", "--no-edit"][..], 0),
                     (&["tag", "mapped-base"][..], 0),

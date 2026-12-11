@@ -155,7 +155,11 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
             } else {
                 prefix(&repo, directory)?
             };
-            let paths = listing_paths(&prefix, &args.paths)?;
+            let paths = if args.paths.is_empty() {
+                listing_paths(&prefix, &args.paths)?
+            } else {
+                crate::literal_pathspec_arguments(&repo, &prefix, &args.paths)?
+            };
             let output_prefix = if args.full_tree || args.full_name {
                 &[]
             } else {
@@ -197,7 +201,11 @@ fn ls_files(
     out: &mut impl Write,
 ) -> Result<u8> {
     let prefix = prefix(repo, directory)?;
-    let paths = listing_paths(&prefix, &args.paths)?;
+    let paths = if args.paths.is_empty() {
+        listing_paths(&prefix, &args.paths)?
+    } else {
+        crate::cwd_pathspec_arguments(repo, &prefix, &args.paths)?
+    };
     let exclude_files = args
         .exclusion
         .exclude_from
@@ -392,7 +400,7 @@ fn listing_paths(prefix: &[u8], paths: &[OsString]) -> Result<Vec<Vec<u8>>> {
     }
 }
 
-fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     if prefix.is_empty() {
         return path.to_vec();
     }
@@ -764,7 +772,8 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
         .map(AsRef::as_ref);
     if !args.paths.is_empty() {
         let repo = Repository::discover_history(directory)?;
-        let paths = path_arguments(&worktree_prefix(&repo, directory)?, &args.paths)?;
+        let paths =
+            crate::pathspec_arguments(&repo, &worktree_prefix(&repo, directory)?, &args.paths)?;
         let stage = if args.ours {
             CheckoutStage::Ours
         } else if args.theirs {
@@ -774,7 +783,9 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
         } else {
             CheckoutStage::Index
         };
-        let recreated = local.checkout_paths_counted(&paths, target, stage, args.force)?;
+        let recreated = local
+            .checkout_paths_counted(&paths, target, stage, args.force)
+            .map_err(|error| crate::pathspec_no_match(error, &paths, &args.paths, false))?;
         if recreated > 0 {
             eprintln!(
                 "Recreated {recreated} merge conflict{}",

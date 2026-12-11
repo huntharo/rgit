@@ -13,7 +13,7 @@ use crate::{
     inspection::{InspectionObjects, decode_tree, store_corrupt, tree_mode_bits, validate_path},
     log_show::{
         Commit, CommitDiff, Decorate, FileChange, HistoryDiff, HistoryEntry, HistoryOptions,
-        file_stat, matches_path, validate_pathspecs,
+        file_stat,
     },
     mailmap::{Contact, Mailmap},
     rename::{self, Rename},
@@ -211,6 +211,16 @@ impl TreeChanges {
         after: ObjectId,
         paths: &[Vec<u8>],
     ) -> Result<Changes, Error> {
+        self.between_with(before, after, &crate::pathspec::Pathspecs::new(paths)?)
+    }
+
+    /// [`TreeChanges::between`] with a compiled pathspec list.
+    pub(crate) fn between_with(
+        &mut self,
+        before: Option<ObjectId>,
+        after: ObjectId,
+        specs: &crate::pathspec::Pathspecs<'_>,
+    ) -> Result<Changes, Error> {
         let hash = after.kind();
         let mut changes = Changes::new();
         let mut pending = vec![(Vec::new(), before, Some(after))];
@@ -247,8 +257,8 @@ impl TreeChanges {
                 }
                 let path = [prefix.as_slice(), &name].concat();
                 validate_path(&path)?;
-                let leaf = paths.is_empty() || paths.iter().any(|spec| matches_path(spec, &path));
-                let allowed = leaf || paths.iter().any(|spec| matches_path(&path, spec));
+                let leaf = specs.matches_in_tree(&path)?;
+                let allowed = leaf || specs.may_match_below(&path);
                 if !allowed {
                     continue;
                 }
@@ -584,8 +594,8 @@ impl Repository {
         let topo = options.graph || options.line_trace.is_some();
         let walk = &options.walk;
         let limit = walk.max_count.unwrap_or(usize::MAX);
-        validate_pathspecs(paths)?;
-        if options.follow && (paths.len() != 1 || paths[0].ends_with(b"/")) {
+        let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
+        if options.follow && (paths.len() != 1 || paths[0].ends_with(b"/") || specs.has_magic()) {
             return Err(Error::UnsupportedCapability(
                 "--follow requires one file path",
             ));
@@ -739,13 +749,20 @@ impl Repository {
                 show = entry.output.is_some();
                 parents.clone_from(&entry.parents);
             }
+            let followed_specs;
+            let active_specs = if tracked.is_some() {
+                followed_specs = crate::pathspec::Pathspecs::new(active)?;
+                &followed_specs
+            } else {
+                &specs
+            };
             if !active.is_empty() {
                 if parents.is_empty() {
-                    show = !changes.between(None, tree, active)?.is_empty();
+                    show = !changes.between_with(None, tree, active_specs)?.is_empty();
                 }
                 for parent in &parents {
                     if changes
-                        .between(Some(nodes[parent].tree), tree, active)?
+                        .between_with(Some(nodes[parent].tree), tree, active_specs)?
                         .is_empty()
                     {
                         parents = vec![*parent];
@@ -839,16 +856,18 @@ impl Repository {
                     mailmap,
                 )?
             {
-                let paths = followed.get(&id).map_or(paths, std::slice::from_ref);
+                let followed_path = followed.get(&id);
+                let paths = followed_path.map_or(paths, std::slice::from_ref);
                 let mut pair = if trace.is_none()
                     && (!merge || walk.first_parent)
                     && (options.diff != HistoryDiff::None || pickaxe.is_some())
                 {
-                    changes.between(
-                        node.parents.first().map(|id| nodes[id].tree),
-                        node.tree,
-                        paths,
-                    )?
+                    let parent = node.parents.first().map(|id| nodes[id].tree);
+                    if followed_path.is_some() {
+                        changes.between(parent, node.tree, paths)?
+                    } else {
+                        changes.between_with(parent, node.tree, &specs)?
+                    }
                 } else {
                     Changes::new()
                 };

@@ -765,7 +765,13 @@ fn blame_follows_edited_renames_and_diff_treats_metacharacters_literally() -> Re
             0
         )?
         .stdout,
-        b"a[1]\n"
+        // C Git tries the literal name and then the glob, which also
+        // selects `a1` (PWR-488).
+        git(
+            root,
+            &["diff", "--name-only", "HEAD^", "HEAD", "--", "a[1]"]
+        )?
+        .stdout
     );
     std::os::unix::fs::symlink("destination", root.join("symlink"))?;
     commit(root, "add symlink")?;
