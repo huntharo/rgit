@@ -479,7 +479,7 @@ fn slab_diff_scales_from_a_clean_index_and_preserves_split_index_output() -> Res
         fs::write(root.join("file-00003"), b"staged\n")?;
         git(root, &["add", "file-00003"])?;
         for flags in [
-            &["diff", "--raw", "--no-abbrev"][..],
+            &["diff", "--raw", "--abbrev=40"][..],
             &["diff", "--cached", "--name-status"][..],
             &["diff", "--word-diff", "--", "file-00019"][..],
             &["diff", "--check"][..],

@@ -9,7 +9,7 @@ use std::{
 use crate::{
     ObjectId, Repository,
     fsx::{Anchor, Kind},
-    store::{loose, odb::ReadSession},
+    store::{loose, odb::ReadSession, pack::check_pack_trailer},
     write::failpoint,
 };
 
@@ -107,9 +107,10 @@ pub(super) fn transfer(
 
     if let Some(pack) = &pack {
         let target = root.sub(b"pack")?;
-        for [data, index] in pairs.values() {
+        for (id, [data, index]) in &pairs {
             cancel.check()?;
             install(pack, data, &target, hardlinks, super::wire::MAX_PACK as u64)?;
+            check_pack_trailer(&target, data, id.oid())?;
             failpoint("transport.pack-before-index")?;
             install(pack, index, &target, hardlinks, 32 * 1024 * 1024)?;
         }

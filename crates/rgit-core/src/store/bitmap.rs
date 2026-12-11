@@ -2,10 +2,7 @@
 
 pub(crate) mod ewah;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{Read, Seek, SeekFrom},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fsx::{Anchor, Kind};
 
@@ -13,7 +10,7 @@ use super::{
     Error, HashKind, ObjectKind, Oid, loose,
     midx::Midx,
     odb::{ObjectDatabase, ReadSession},
-    pack::{Index, verify_index, wide, word},
+    pack::{Index, check_pack_trailer, verify_index, wide, word},
     read_optional,
 };
 use ewah::{Bits, Ewah};
@@ -610,23 +607,6 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
         checked += 1;
     }
     Ok(checked)
-}
-
-fn check_pack_trailer(pack: &Anchor, name: &[u8], oid: Oid) -> Result<(), Error> {
-    let (mut file, meta) = pack.open_read(name)?;
-    let width = oid.kind().byte_len();
-    let start = meta
-        .len
-        .checked_sub(width as u64)
-        .filter(|&length| length >= super::pack::PACK_HEADER)
-        .ok_or(Error::Malformed("bitmap pack bounds"))?;
-    let mut trailer = [0; 32];
-    file.seek(SeekFrom::Start(start))?;
-    file.read_exact(&mut trailer[..width])?;
-    if &trailer[..width] != oid.as_bytes() {
-        return Err(Error::Checksum("bitmap backing pack"));
-    }
-    Ok(())
 }
 
 pub(crate) struct BitmapFiles {

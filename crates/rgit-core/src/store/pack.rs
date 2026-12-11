@@ -21,6 +21,23 @@ pub(super) const LARGE: u32 = 1 << 31;
 const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
 
+pub(crate) fn check_pack_trailer(pack: &Anchor, name: &[u8], oid: Oid) -> Result<(), Error> {
+    let (mut file, meta) = pack.open_read(name)?;
+    let width = oid.kind().byte_len();
+    let start = meta
+        .len
+        .checked_sub(width as u64)
+        .filter(|&length| length >= PACK_HEADER)
+        .ok_or(Error::Malformed("pack trailer bounds"))?;
+    let mut trailer = [0; 32];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut trailer[..width])?;
+    if &trailer[..width] != oid.as_bytes() {
+        return Err(Error::Checksum("pack trailer name"));
+    }
+    Ok(())
+}
+
 pub(super) fn word(bytes: &[u8], offset: usize) -> Result<u32, Error> {
     let data = bytes
         .get(offset..)

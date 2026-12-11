@@ -534,7 +534,19 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     pub(crate) fn physical_pack_inventory(&self, verify: bool) -> Result<PackInventory, Error> {
         let db = self.db.borrow();
         let mut catalog = Catalog::open_with_midx(&db.objects, db.kind, false)?;
-        Ok(Self::inventory(db, catalog.as_mut(), verify, |_, _| {})?)
+        let inventory = Self::inventory(db, catalog.as_mut(), verify, |_, _| {})?;
+        if let Some(catalog) = catalog {
+            for slot in catalog.slots {
+                let index = slot
+                    .index
+                    .ok_or(Error::Malformed("missing physical pack index"))?;
+                let spelling = &slot.idx_name[b"pack-".len()..slot.idx_name.len() - b".idx".len()];
+                if index.pack_hash() != oid_from_hex(db.kind, spelling)? {
+                    return Err(Error::Checksum("pack index name"));
+                }
+            }
+        }
+        Ok(inventory)
     }
 
     pub(crate) fn packed_ids(&mut self) -> Result<Vec<Oid>, Error> {
@@ -1120,12 +1132,7 @@ impl Catalog {
             )?
             .ok_or(CatalogError::Unavailable("disappearing pack index"))?;
             self.index_budget -= raw.len();
-            let index = Index::parse(self.hash, raw)?;
-            let spelling = &slot.idx_name[b"pack-".len()..slot.idx_name.len() - b".idx".len()];
-            if index.pack_hash() != super::oid_from_hex(self.hash, spelling)? {
-                return Err(Error::Checksum("pack index name").into());
-            }
-            slot.index = Some(Arc::new(index));
+            slot.index = Some(Arc::new(Index::parse(self.hash, raw)?));
         }
         Ok(slot.index.as_deref())
     }
