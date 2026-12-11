@@ -168,7 +168,9 @@ pub(crate) fn decode_index(
     };
     validate_index_paths(entries.iter())?;
     let resolve_undo = ResolveUndo::decode(extensions, hash, &entries)?;
-    let cache_tree = cache_tree_ids(extensions, hash)?;
+    // The cache-tree is an optional cache: like the slab reader, treat a
+    // malformed `TREE` extension as absent rather than failing the read.
+    let cache_tree = cache_tree_ids(extensions, hash).unwrap_or_default();
     Ok(IndexState {
         entries,
         hash,
