@@ -131,11 +131,33 @@ impl Repository {
         self.status_report_at(options, 0)
     }
 
+    /// Status limited to canonical pathspecs (see [`crate::pathspec`]).
+    /// Untracked directories collapse only where a pathspec selects the
+    /// whole directory; otherwise their selected files are listed.
+    pub fn status_report_paths(
+        &self,
+        options: StatusOptions,
+        paths: &[Vec<u8>],
+    ) -> Result<StatusReport, Error> {
+        self.status_report_filtered(options, 0, paths)
+    }
+
     pub(crate) fn status_report_at(
         &self,
         options: StatusOptions,
         depth: usize,
     ) -> Result<StatusReport, Error> {
+        self.status_report_filtered(options, depth, &[])
+    }
+
+    fn status_report_filtered(
+        &self,
+        options: StatusOptions,
+        depth: usize,
+        paths: &[Vec<u8>],
+    ) -> Result<StatusReport, Error> {
+        let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
+        let filter = (!specs.is_empty()).then_some(&specs);
         use crate::submodule::{
             GITLINK, IgnoreSubmodules,
             worktree::{GitlinkObservation, GitlinkProbe},
@@ -252,9 +274,13 @@ impl Repository {
             // Nothing below the root is listed when untracked files are hidden.
             (BTreeSet::new(), BTreeSet::new())
         } else {
+            // The untracked cache records unfiltered collapsed directories,
+            // so a pathspec always walks.
             let cached = match &trust {
                 Some(trust)
-                    if matches!(options.untracked, UntrackedMode::Normal) && !options.ignored =>
+                    if matches!(options.untracked, UntrackedMode::Normal)
+                        && !options.ignored
+                        && filter.is_none() =>
                 {
                     trust.untracked_from_cache(
                         self,
@@ -282,6 +308,7 @@ impl Repository {
                         &walk,
                         worktree.ignorecase,
                         |path, directory| worktree.is_ignored(path, directory),
+                        filter,
                     )?
                 }
             }
@@ -527,6 +554,18 @@ impl Repository {
                         .unwrap_or_default(),
                 );
             }
+        }
+        if let Some(filter) = filter {
+            let mut kept = BTreeMap::new();
+            for (path, row) in tracked {
+                let source = row.rename.as_ref().map(|rename| rename.from.as_slice());
+                if filter.is_match(&path)?
+                    || source.map_or(Ok(false), |from| filter.is_match(from))?
+                {
+                    kept.insert(path, row);
+                }
+            }
+            tracked = kept;
         }
         Ok(StatusReport {
             branch,
@@ -811,11 +850,37 @@ pub(crate) fn untracked_paths(
         walk,
         ignorecase,
         is_ignored,
+        None,
+    )
+}
+
+/// Untracked (and optionally ignored) paths. With a pathspec filter, a
+/// wholly untracked directory collapses only where the filter selects the
+/// whole directory; below it, selected files are listed individually.
+pub(crate) fn untracked_paths_filtered(
+    entries: &[IndexEntry],
+    mode: UntrackedMode,
+    include_ignored: bool,
+    walk: &[WalkEntry],
+    ignorecase: bool,
+    is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+    filter: Option<&crate::pathspec::Pathspecs<'_>>,
+) -> Result<OtherPaths, Error> {
+    untracked_paths_of(
+        entries.iter().map(|entry| entry.path.as_slice()),
+        mode,
+        include_ignored,
+        walk,
+        ignorecase,
+        is_ignored,
+        filter,
     )
 }
 
 /// `untracked_paths` for any tracked paths. Keys borrow the paths unless
-/// case folding changes them.
+/// case folding changes them. With a pathspec filter, a wholly untracked
+/// directory collapses only where the filter selects the whole directory;
+/// below it, selected files are listed individually.
 pub(crate) fn untracked_paths_of<'a>(
     paths: impl IntoIterator<Item = &'a [u8]>,
     mode: UntrackedMode,
@@ -823,6 +888,7 @@ pub(crate) fn untracked_paths_of<'a>(
     walk: &[WalkEntry],
     ignorecase: bool,
     is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+    filter: Option<&crate::pathspec::Pathspecs<'_>>,
 ) -> Result<OtherPaths, Error> {
     if matches!(mode, UntrackedMode::None) {
         return Ok((BTreeSet::new(), BTreeSet::new()));
@@ -833,7 +899,7 @@ pub(crate) fn untracked_paths_of<'a>(
         .collect();
     indexed.sort_unstable();
     indexed.dedup();
-    classify_untracked(
+    classify_untracked_filtered(
         mode,
         include_ignored,
         walk,
@@ -851,6 +917,7 @@ pub(crate) fn untracked_paths_of<'a>(
                 .is_some_and(|candidate| candidate.starts_with(prefix))
         },
         is_ignored,
+        filter,
     )
 }
 
@@ -863,7 +930,34 @@ pub(crate) fn classify_untracked(
     root_ignored: bool,
     is_tracked: impl Fn(&[u8]) -> bool,
     has_tracked_below: impl Fn(&[u8]) -> bool,
+    is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+) -> Result<OtherPaths, Error> {
+    classify_untracked_filtered(
+        mode,
+        include_ignored,
+        walk,
+        ignorecase,
+        root_ignored,
+        is_tracked,
+        has_tracked_below,
+        is_ignored,
+        None,
+    )
+}
+
+/// [`classify_untracked`] limited by a pathspec filter (see
+/// [`untracked_paths_filtered`]).
+#[allow(clippy::too_many_arguments)]
+fn classify_untracked_filtered(
+    mode: UntrackedMode,
+    include_ignored: bool,
+    walk: &[WalkEntry],
+    ignorecase: bool,
+    root_ignored: bool,
+    is_tracked: impl Fn(&[u8]) -> bool,
+    has_tracked_below: impl Fn(&[u8]) -> bool,
     mut is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+    filter: Option<&crate::pathspec::Pathspecs<'_>>,
 ) -> Result<OtherPaths, Error> {
     let mut ignored_paths = BTreeSet::new();
     let mut untracked = BTreeSet::new();
@@ -872,13 +966,23 @@ pub(crate) fn classify_untracked(
     }
     let mut states = Vec::with_capacity(walk.len());
     for (index, item) in walk.iter().enumerate() {
-        let (parent_ignored, mut collapsed, mut ignored_dir) = item
+        let (parent_ignored, mut collapsed, mut ignored_dir, mut pruned) = item
             .parent
-            .map_or((root_ignored, None, None), |i| states[i]);
+            .map_or((root_ignored, None, None, false), |i| states[i]);
         let is_dir = item.kind == Kind::Dir;
         let ignored = parent_ignored || is_ignored(&item.path, is_dir)?;
         let key = untracked_key(&item.path, ignorecase);
         let tracked = is_tracked(key.as_ref());
+        if is_dir
+            && !pruned
+            && let Some(filter) = filter
+            && filter.has_attributes()
+        {
+            let mut prefix = key.to_vec();
+            prefix.push(b'/');
+            pruned =
+                !has_tracked_below(&prefix) && !filter.admits_untracked_directory(&item.path)?;
+        }
         if is_dir
             && matches!(mode, UntrackedMode::Normal)
             && ((!ignored && collapsed.is_none())
@@ -886,7 +990,9 @@ pub(crate) fn classify_untracked(
         {
             let mut prefix = key.into_owned();
             prefix.push(b'/');
-            if !has_tracked_below(&prefix) {
+            if !has_tracked_below(&prefix)
+                && filter.map_or(Ok(true), |filter| filter.matches_directory(&item.path))?
+            {
                 if ignored {
                     ignored_dir = Some(index);
                 } else {
@@ -894,13 +1000,25 @@ pub(crate) fn classify_untracked(
                 }
             }
         }
-        states.push((ignored, collapsed, ignored_dir));
+        states.push((ignored, collapsed, ignored_dir, pruned));
         let observable = item.nested || matches!(item.kind, Kind::File { .. } | Kind::Symlink);
-        if observable && !tracked {
+        if observable && !tracked && !pruned {
             let group = if ignored { ignored_dir } else { collapsed };
             let mut path = group.map_or(&item.path, |i| &walk[i].path).clone();
             if group.is_some() || item.nested {
                 path.push(b'/');
+            }
+            if group.is_none()
+                && let Some(filter) = filter
+            {
+                let selected = if item.nested {
+                    filter.matches_directory(&item.path)?
+                } else {
+                    filter.is_match(&item.path)?
+                };
+                if !selected {
+                    continue;
+                }
             }
             if !ignored {
                 untracked.insert(path);

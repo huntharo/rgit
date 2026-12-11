@@ -274,7 +274,7 @@ enum WorkflowCommand {
     },
     /// Switch branches or restore paths.
     Checkout(Box<ergonomics_cli::CheckoutArgs>),
-    /// Stage literal paths or directories (experimental; no pathspec magic).
+    /// Stage paths selected by pathspecs, including globs and magic (experimental).
     Add(Box<ergonomics_cli::AddArgs>),
     /// Record the index as a new commit on HEAD (experimental).
     Commit(Box<CommitArgs>),
@@ -398,6 +398,8 @@ struct StatusArgs {
     untracked_files: String,
     #[arg(long, num_args = 0..=1, default_missing_value = "all", require_equals = true)]
     ignore_submodules: Option<String>,
+    /// Limit the report to these pathspecs.
+    paths: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -832,10 +834,62 @@ fn main() -> ExitCode {
             {
                 return ExitCode::SUCCESS;
             }
+            if let Some(report) = error.downcast_ref::<PathspecReport>() {
+                eprintln!("{}", report.message);
+                return ExitCode::from(report.code);
+            }
             eprintln!("fatal: {error}");
             ExitCode::from(128)
         }
     }
+}
+
+/// A preformatted report printed as-is (C Git `error:` lines) with its own
+/// exit status.
+#[derive(Debug)]
+pub(crate) struct PathspecReport {
+    pub(crate) message: String,
+    pub(crate) code: u8,
+}
+
+impl std::fmt::Display for PathspecReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PathspecReport {}
+
+/// Report a glob or magic pathspec that matched nothing with the user's
+/// spelling: `rm` is fatal, path checkout and restore print `error:` and
+/// exit 1, as in C Git.
+pub(crate) fn pathspec_no_match(
+    error: rgit_core::Error,
+    canonical: &[Vec<u8>],
+    raw: &[OsString],
+    fatal: bool,
+) -> Box<dyn std::error::Error> {
+    if let rgit_core::Error::Other(inner) = &error
+        && let Some(rgit_core::write::PathspecNoMatch(item)) = inner.downcast_ref()
+    {
+        let shown = canonical
+            .iter()
+            .position(|spec| spec == item)
+            .and_then(|at| raw.get(at))
+            .map_or_else(
+                || BStr::new(item).to_string(),
+                |raw| raw.to_string_lossy().into_owned(),
+            );
+        if fatal {
+            return format!("pathspec '{shown}' did not match any files").into();
+        }
+        return PathspecReport {
+            message: format!("error: pathspec '{shown}' did not match any file(s) known to git"),
+            code: 1,
+        }
+        .into();
+    }
+    error.into()
 }
 
 fn dispatch() -> Result<u8> {
@@ -1399,10 +1453,47 @@ fn run_in_directory(
                 return Ok(0);
             }
             let prefix = worktree_prefix(&repo, &directory)?;
-            let paths = paths
-                .iter()
-                .map(|path| repo_relative(&prefix, os_bytes(path)?))
-                .collect::<Result<Vec<_>>>()?;
+            let raw_paths = paths;
+            let paths = pathspec_arguments(&repo, &prefix, &raw_paths)?;
+            let magic = paths.iter().any(|path| {
+                path.starts_with(b":") || path.iter().any(|byte| b"*?[\\".contains(byte))
+            });
+            if magic {
+                let specs: Vec<&BStr> = paths.iter().map(BStr::new).collect();
+                let result = repo
+                    .add_with_options(&specs, rgit_core::write::AddOptions { update, all, force });
+                if let Err(rgit_core::Error::Other(error)) = &result
+                    && let Some(refusal) = error.downcast_ref::<rgit_core::write::AddRefusal>()
+                {
+                    match refusal {
+                        rgit_core::write::AddRefusal::Ignored(path) => {
+                            eprintln!(
+                                "The following paths are ignored by one of your .gitignore files:"
+                            );
+                            eprintln!("{}", BStr::new(path));
+                            return Ok(1);
+                        }
+                        rgit_core::write::AddRefusal::PathspecNoMatch(path) => {
+                            let original = paths
+                                .iter()
+                                .position(|candidate| candidate == path)
+                                .and_then(|at| raw_paths.get(at))
+                                .map_or_else(
+                                    || BStr::new(path).to_string(),
+                                    |raw| raw.to_string_lossy().into_owned(),
+                                );
+                            return Err(
+                                format!("pathspec '{original}' did not match any files").into()
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                for (path, reason) in result?.warnings {
+                    line_ending_warning(&path, reason);
+                }
+                return Ok(0);
+            }
             let root = repo
                 .work_dir()
                 .ok_or("this operation must be run in a work tree")?;
@@ -1578,7 +1669,9 @@ fn run_in_directory(
                 branch,
                 ignored,
                 ignore_submodules,
+                paths,
             } = *args;
+            let paths = pathspec_arguments(&repo, &worktree_prefix(&repo, &directory)?, &paths)?;
             let version_two = match porcelain.as_deref() {
                 Some("v2" | "2") => true,
                 Some("v1" | "1") | None => false,
@@ -1595,16 +1688,21 @@ fn run_in_directory(
             } else {
                 repo.status_rename_threshold()?
             };
-            let report = repo.status_report(rgit_core::StatusOptions {
-                untracked,
-                ignored,
-                branch,
-                rename_threshold,
-                ignore_submodules: ignore_submodules
-                    .as_deref()
-                    .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
-                    .transpose()?,
-            })?;
+            let report = repo.status_report_paths(
+                rgit_core::StatusOptions {
+                    untracked,
+                    ignored,
+                    branch,
+                    rename_threshold,
+                    ignore_submodules: ignore_submodules
+                        .as_deref()
+                        .map(|value| {
+                            rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes())
+                        })
+                        .transpose()?,
+                },
+                &paths,
+            )?;
             let color = porcelain.is_none()
                 && !nul
                 && color
@@ -1876,6 +1974,138 @@ fn worktree_prefix(repo: &Repository, directory: &Path) -> Result<Vec<u8>> {
         prefix.extend_from_slice(os_bytes(component.as_os_str())?);
     }
     Ok(prefix)
+}
+
+/// Read `GIT_{LITERAL,GLOB,NOGLOB,ICASE}_PATHSPECS` as Git booleans.
+fn pathspec_defaults() -> Result<rgit_core::pathspec::Defaults> {
+    let flag = |name: &str| -> Result<bool> {
+        let Some(value) = std::env::var_os(name) else {
+            return Ok(false);
+        };
+        let value = value.to_string_lossy().to_ascii_lowercase();
+        match value.as_str() {
+            "" | "0" | "false" | "no" | "off" => Ok(false),
+            "1" | "true" | "yes" | "on" => Ok(true),
+            other => other.parse::<i64>().map(|number| number != 0).map_err(|_| {
+                format!("bad boolean environment value '{value}' for '{name}'").into()
+            }),
+        }
+    };
+    let defaults = rgit_core::pathspec::Defaults {
+        literal: flag("GIT_LITERAL_PATHSPECS")?,
+        glob: flag("GIT_GLOB_PATHSPECS")?,
+        noglob: flag("GIT_NOGLOB_PATHSPECS")?,
+        icase: flag("GIT_ICASE_PATHSPECS")?,
+    };
+    defaults.validate()?;
+    Ok(defaults)
+}
+
+/// Parse one pathspec argument relative to the `-C` prefix, with C Git's
+/// refusal wording.
+fn parse_pathspec(
+    repo: &Repository,
+    prefix: &[u8],
+    raw: &BStr,
+    defaults: &rgit_core::pathspec::Defaults,
+) -> Result<rgit_core::pathspec::Pathspec> {
+    if raw.is_empty() {
+        return Err("empty path is not a valid pathspec".into());
+    }
+    if raw.starts_with(b"/") {
+        return Err(format!("unsupported pathspec: {raw:?}").into());
+    }
+    rgit_core::pathspec::Pathspec::parse(raw, prefix, defaults).map_err(|error| {
+        if error.outside {
+            let root = repo
+                .work_dir()
+                .map(|root| root.display().to_string())
+                .unwrap_or_default();
+            format!("{raw}: '{raw}' is outside repository at '{root}'").into()
+        } else {
+            error.into()
+        }
+    })
+}
+
+/// Resolve pathspec arguments (globs and `:(magic)`) into the canonical
+/// top-relative items repository operations accept. Literal paths keep their
+/// joined spelling. With only exclude items, the whole tree is the implicit
+/// include, as for C Git's `status`, `diff`, `log`, `add`, `restore`,
+/// `checkout` and `stash`.
+pub(crate) fn pathspec_arguments(
+    repo: &Repository,
+    prefix: &[u8],
+    paths: &[OsString],
+) -> Result<Vec<Vec<u8>>> {
+    resolve_pathspecs(repo, prefix, paths, false)
+}
+
+/// Like [`pathspec_arguments`], but an exclude-only list includes just the
+/// current directory, as for C Git's `ls-files`, `grep` and `rm`.
+pub(crate) fn cwd_pathspec_arguments(
+    repo: &Repository,
+    prefix: &[u8],
+    paths: &[OsString],
+) -> Result<Vec<Vec<u8>>> {
+    resolve_pathspecs(repo, prefix, paths, true)
+}
+
+fn resolve_pathspecs(
+    repo: &Repository,
+    prefix: &[u8],
+    paths: &[OsString],
+    prefer_cwd: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let defaults = pathspec_defaults()?;
+    let mut result = Vec::with_capacity(paths.len() + 1);
+    let mut includes = false;
+    for path in paths {
+        let spec = parse_pathspec(repo, prefix, os_bytes(path)?, &defaults)?;
+        includes |= !spec.magic.exclude;
+        result.push(spec.canonical());
+    }
+    if !result.is_empty() && !includes {
+        result.push(if prefix.is_empty() || !prefer_cwd {
+            b".".to_vec()
+        } else {
+            prefix.to_vec()
+        });
+    }
+    Ok(result)
+}
+
+/// `ls-tree` accepts only literal pathspecs, `top` and `literal` magic.
+pub(crate) fn literal_pathspec_arguments(
+    repo: &Repository,
+    prefix: &[u8],
+    paths: &[OsString],
+) -> Result<Vec<Vec<u8>>> {
+    let defaults = pathspec_defaults()?;
+    let mut result = Vec::with_capacity(paths.len());
+    for path in paths {
+        let raw = os_bytes(path)?;
+        if !raw.starts_with(b":") && !defaults.glob && !defaults.icase {
+            result.push(repo_relative(prefix, raw)?);
+            continue;
+        }
+        let spec = parse_pathspec(repo, prefix, raw, &defaults)?;
+        if let Some((name, mnemonic)) = spec.magic_names().first() {
+            let mnemonic = mnemonic
+                .map(|mnemonic| format!(" (mnemonic: '{mnemonic}')"))
+                .unwrap_or_default();
+            return Err(format!(
+                "{raw}: pathspec magic not supported by this command: '{name}'{mnemonic}"
+            )
+            .into());
+        }
+        result.push(if spec.pattern.is_empty() {
+            b".".to_vec()
+        } else {
+            spec.pattern
+        });
+    }
+    Ok(result)
 }
 
 /// Lexically join a command-line path onto the prefix without touching the

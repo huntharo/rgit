@@ -824,11 +824,16 @@ fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
                 Err(error) => return Err(error.into()),
             }
         }
-        paths.push(crate::repo_relative(&prefix, raw)?);
+        paths.push(operand.clone());
     }
-    for path in &args.paths {
-        paths.push(crate::repo_relative(&prefix, os_bytes(path)?)?);
-    }
+    paths.extend(args.paths.iter().cloned());
+    let mut paths = match &repo {
+        Some(repo) if !paths.is_empty() => crate::cwd_pathspec_arguments(repo, &prefix, &paths)?,
+        _ => paths
+            .iter()
+            .map(|path| crate::repo_relative(&prefix, os_bytes(path)?))
+            .collect::<Result<Vec<_>>>()?,
+    };
     if paths.is_empty() && !prefix.is_empty() {
         paths.push(prefix.clone());
     }
@@ -852,15 +857,12 @@ fn grep(directory: &Path, args: &Grep, out: &mut impl Write) -> Result<u8> {
     let context = query.before != 0 || query.after != 0;
     let mut printed = false;
     let visit = |matches: Matches| {
-        let path = matches
-            .path
-            .strip_prefix(prefix.as_slice())
-            .and_then(|relative| relative.strip_prefix(b"/"))
-            .unwrap_or(&matches.path);
+        // Paths outside the current directory print as `../`, as in C Git.
+        let path = crate::ergonomics_cli::relative(&prefix, &matches.path);
         let name = if matches.revision.is_empty() {
-            path.to_vec()
+            path
         } else {
-            [matches.revision.as_slice(), b":", path].concat()
+            [matches.revision.as_slice(), b":", &path].concat()
         };
         if args.files_with_matches || args.files_without_match {
             out.write_all(&name)?;

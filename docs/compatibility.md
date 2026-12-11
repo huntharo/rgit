@@ -31,7 +31,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
-| `rgit add [-u\|-A] [-f] [--] [<path>...]` | Stage literal files or directories relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. |
+| `rgit add [-u\|-A] [-f] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. |
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--no-ff\|--ff-only] [-m <message>] <revision>` | Integrate one commit. The default fast-forwards when possible and otherwise creates a two-parent merge. |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
@@ -48,7 +48,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit remote show [-n] [<name>...]`, `rgit remote set-head <name> (-a\|--auto\|-d\|--delete\|<branch>)`, `rgit remote set-branches [--add] <name> <branch>...` | Report URLs, remote HEAD, tracked, new and stale branches and pull/push configuration in Git's layout; maintain `refs/remotes/<name>/HEAD` on files or reftable refs with a `remote set-head` reflog entry; replace or extend `remote.<name>.fetch` under `config.lock`. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
-| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
+| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. `stash push [-u] [-m <msg>] -- <pathspec>...` stashes only the selected paths (see [pathspecs](#pathspecs)). |
 | `rgit ls-remote [-o <option>] [-b\|--branches\|--heads] [-t\|--tags] [--refs] [--symref] [--get-url] [--exit-code] [-q] [--sort=<key>] [<remote-or-url> [<pattern>...]]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row unless `--symref` shows its target. Patterns match trailing path components with glob bytes. Sort keys are `refname`, `version:refname`/`v:refname` and `objectname`, optionally negated; the last key is primary. `--exit-code` exits 2 when nothing matches. `--get-url` prints the configured URL after one `insteadOf` rewrite without connecting. |
 | `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [-q] [--prune] [--tags] [--no-write-fetch-head] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs, import objects, write `FETCH_HEAD` and record fetch reflogs. Depth can change even when the remote tip is unchanged. |
@@ -137,7 +137,7 @@ the expected old value. Recovery compares the observed images to the journal
 and refuses unrelated edits. After a process interruption, remove stale locks
 only after confirming their owner has exited. Reftable checkout currently
 covers standalone worktrees. The checkout CLI uses silent success output and
-literal file and directory pathspecs. Explicit ignored add operands refuse the
+[pathspecs](#pathspecs). Explicit ignored add operands refuse the
 whole command.
 
 ## History search and patch equivalence
@@ -437,6 +437,58 @@ checks in a scratch directory named `.rgit-mtime-test-*`; the failure report
 is rgit's. Sparse indexes are never combined with a split index: a sparse
 writer publishes a complete index.
 
+## Pathspecs
+
+PWR-488 adds one byte-preserving pathspec engine (`rgit-core::pathspec`) for
+`status`, `diff`, `diff-tree`, `diff-index`, `diff-files`, `log`, `grep`,
+`ls-files`, `add`, `rm`, `restore`, `checkout -- <pathspec>` and
+`stash push -- <pathspec>`.
+
+- **Wildcards.** Default items use Git wildmatch where `*` and `?` also match
+  `/`; `:(glob)` follows pathname rules (`*` stops at `/`, `**/`, `/**` and
+  `/**/` span directories). Brackets, character classes and backslash escapes
+  are supported, and `:(literal)` disables them. An item first matches its
+  exact spelling and leading directories literally, so `[x]` and `star*` select
+  files with those names. Matching is dynamic programming over pattern and path
+  bytes, bounded by their product; no pattern backtracks exponentially.
+- **Magic.** Long form `:(top,literal,glob,icase,exclude,attr:...)` and short
+  forms `:/`, `:!`, `:^` and `::` are accepted. Unknown, unimplemented and
+  incompatible magic (`glob` with `literal`) refuse with C Git's message before
+  any read. Items are joined to the `-C` directory unless `top` is given; that
+  prefix stays literal and case-sensitive under `icase`. `attr:` requirements
+  (`NAME`, `-NAME`, `!NAME`, `NAME=VALUE`, space-separated) are evaluated with
+  the anchored worktree `.gitattributes` and `info/attributes` engine.
+  `GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS` and
+  `GIT_ICASE_PATHSPECS` apply with C Git's precedence and incompatibility
+  errors.
+- **Exclude-only lists.** As in C Git, `ls-files`, `grep` and `rm` include the
+  current directory implicitly; the other commands include the whole tree.
+- **Untracked directories.** `status` collapses an untracked directory only
+  when an item selects the whole directory; otherwise selected files are
+  listed. As in C Git, `attr:` items never collapse a directory, and a wholly
+  untracked directory is entered only when an item without attributes may
+  select below it or an item's attributes hold for the directory itself.
+- **Tree walks.** `log` and tree diffs also match a glob against the rest of a
+  path whose leading directories equal the pattern's leading bytes, as C Git's
+  tree walk does.
+- **ls-tree** accepts only literal items with `top` and `literal` magic; glob
+  characters are literal and other magic refuses with C Git's wording.
+- **Partial stash.** The index commit records the whole index and the worktree
+  commit records the index with the selected paths' worktree content; with
+  `-u`, only selected untracked files are saved. Selected paths then return to
+  `HEAD` in the index and worktree, while other paths keep their staged and
+  unstaged changes. The workflow is the existing stash lifecycle: objects
+  first, stash ref and reflog under locks with compare-and-swap, worktree
+  cleanup, then the index. Items matching nothing refuse with C Git's
+  `:(prefix:N)` wording before any write.
+- **Differences.** Lexical `..` past the worktree root always refuses (C Git
+  silently ignores `:(top)../x`). `.git` components refuse instead of matching
+  nothing. `attr:` items in `grep` and the diff plumbing commands refuse with
+  an unsupported-capability error. `log --follow` requires one literal path.
+  Literal `restore`/`checkout` items matching nothing keep rgit's existing
+  refusal; glob and magic items use C Git's `error: pathspec ... did not match`
+  report.
+
 ## Index, status and diffs
 
 Index reads verify present checksums and structural ordering; Git's all-zero
@@ -499,7 +551,7 @@ Builtin text/EOL/ident conversions and clean filters participate in worktree
 comparisons. Custom attributes/excludes paths are refused. Status inspects
 populated gitlinks: see [submodule inspection](#submodule-status-and-diff). Status includes untracked directory collapsing,
 intent-to-add, mode/type changes and all seven conflict stage combinations.
-Status detects renames by default and accepts `--no-renames`. Status pathspecs and long human output are outside this slice.
+Status detects renames by default and accepts `--no-renames`. Status accepts [pathspecs](#pathspecs); long human output is outside this slice.
 
 Diffs support text patches, binary change notices, modes and symlink targets.
 `diff --binary` emits reversible Git binary patches with literal hunks and full
@@ -561,8 +613,8 @@ unchanged). This follows the objects-before-names rule.
   is tracked as a symbolic link; in-progress merge, cherry-pick, revert, rebase or
   sequencer state started by another implementation. See [History
   integration](#history-integration-experimental) for rgit's stopped operations.
-- Paths: globs and `:` magic, absolute paths and paths leaving the worktree,
-  pathspecs matching nothing, explicitly named ignored paths and any pathspec
+- Paths: absolute paths and paths leaving the worktree, pathspecs matching
+  nothing, explicitly named ignored paths and any pathspec
   under an ignored directory (C Git stages tracked content there but exits 1;
   rgit refuses the whole call), symlinked parents, explicitly named special
   files (FIFOs/sockets found while walking a directory are skipped), nested
@@ -879,8 +931,8 @@ conflict patch exclusion.
   Other percent sequences are literal. Tree listings are nonrecursive and
   blobs are byte-exact. Patch hunk selection, stat bars, and display widths
   can differ from C Git.
-- **Path edits.** Pathspecs use native bytes, with literal paths, directory
-  prefixes and `.`. Globs and pathspec magic are unsupported. Restore's
+- **Path edits.** Pathspecs use native bytes, with globs and magic as
+  described in [pathspecs](#pathspecs). Restore's
   default source is the index for worktree-only restore and HEAD when
   `--staged` is given. Explicit worktree restore discards edits to selected
   tracked leaves. Untracked collisions and

@@ -172,6 +172,7 @@ pub mod grep;
 pub mod history_filter;
 pub mod patch_exchange;
 pub mod patch_id;
+pub mod pathspec;
 pub mod plumbing;
 mod replace;
 pub use diff::{DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource, SimilarityOptions};

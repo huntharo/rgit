@@ -7,7 +7,7 @@ use crate::{
         InspectionObjects, decode_tree, tree_mode_bits, validate_git_path, validate_path,
     },
     log_show::matches_path,
-    status::{UntrackedMode, join, untracked_paths, walk_worktree},
+    status::{UntrackedMode, join, untracked_paths_filtered, walk_worktree},
     store::{self, odb::ReadSession},
 };
 use rgit_kernel::tree::TreeMode;
@@ -125,7 +125,6 @@ impl Repository {
         selection: &FileSelection,
         paths: &[Vec<u8>],
     ) -> Result<FileListing, Error> {
-        validate_query_paths(paths)?;
         let opts = selection;
         if opts.ignored && (!(opts.cached || opts.others) || !opts.exclude_standard) {
             return Err(Error::UnsupportedCapability(
@@ -146,17 +145,15 @@ impl Repository {
             others: Vec::new(),
             index: Vec::new(),
         };
-        let selected = |path: &[u8]| {
-            paths.is_empty()
-                || paths.iter().any(|spec| {
-                    matches_path(spec, path) || store::glob::wild(spec, path, false, false)
-                })
-        };
+        let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
+        let selector = specs.selector();
+        let selected = |path: &[u8]| selector.select(path);
         if !inspect_worktree {
             listing.index = entries
                 .into_iter()
                 .filter(|entry| selected(&entry.path) && (!opts.unmerged || entry.stage != 0))
                 .collect();
+            selector.check()?;
             return Ok(listing);
         }
 
@@ -170,7 +167,7 @@ impl Repository {
         };
         if opts.others {
             let walk = walk_worktree(&anchor)?;
-            let (others, ignored) = untracked_paths(
+            let (others, ignored) = untracked_paths_filtered(
                 &entries,
                 UntrackedMode::All,
                 opts.ignored,
@@ -183,6 +180,7 @@ impl Repository {
                         Ok(false)
                     }
                 },
+                (!specs.is_empty()).then_some(&specs),
             )?;
             let files = if opts.ignored { ignored } else { others };
             listing
@@ -222,6 +220,7 @@ impl Repository {
                 }
             }
         }
+        selector.check()?;
         Ok(listing)
     }
 

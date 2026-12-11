@@ -340,7 +340,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             let repo = repo()?;
             let rows = repo.diff_index_files(
                 Some(os_bytes(&args.revision)?),
-                &investigation::paths(&repo, directory, &args.paths)?,
+                &investigation::pathspecs(&repo, directory, &args.paths)?,
                 args.cached,
                 args.output.stats() && !args.status.quiet,
             )?;
@@ -350,7 +350,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             let repo = repo()?;
             let rows = repo.diff_index_files(
                 None,
-                &investigation::paths(&repo, directory, &args.paths)?,
+                &investigation::pathspecs(&repo, directory, &args.paths)?,
                 false,
                 args.output.stats() && !args.status.quiet,
             )?;
@@ -538,7 +538,7 @@ fn diff_tree(
     args: &DiffTreeArgs,
     out: &mut impl Write,
 ) -> Result<u8> {
-    let paths = investigation::paths(repo, directory, &args.paths)?;
+    let paths = investigation::pathspecs(repo, directory, &args.paths)?;
     let options = TreeDiffOptions {
         recursive: args.recursive,
         stats: args.output.stats() && !args.status.quiet,

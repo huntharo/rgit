@@ -758,16 +758,19 @@ fn add_refuses_bad_pathspecs_before_any_write() -> Result {
         &[b"new.txt", b"missing"],
         is("pathspec 'missing' did not match any files"),
     )?;
+    // Globs and magic are expanded (PWR-488), but an item that selects
+    // nothing, or malformed magic, still refuses the whole call.
     assert_refused(
         &root,
-        &[b"*.txt"],
-        is("pathspec '*.txt' uses glob or magic syntax; only literal paths are supported"),
+        &[b"*.txt", b"*.zz"],
+        is("pathspec '*.zz' did not match any files"),
     )?;
-    assert_refused(
-        &root,
-        &[b":(top)new.txt"],
-        is("pathspec ':(top)new.txt' uses glob or magic syntax; only literal paths are supported"),
-    )?;
+    assert_refused(&root, &[b"new.txt", b":(foo)x"], |error| {
+        error.to_string() == "Invalid pathspec magic 'foo' in ':(foo)x'"
+    })?;
+    assert_refused(&root, &[b":(glob,literal)x"], |error| {
+        error.to_string() == ":(glob,literal)x: 'literal' and 'glob' are incompatible"
+    })?;
     for path in [
         &b"../outside"[..],
         b"/abs",
@@ -780,6 +783,22 @@ fn add_refuses_bad_pathspecs_before_any_write() -> Result {
             matches!(error, Error::InvalidPath(_))
         })?;
     }
+    Ok(())
+}
+
+#[test]
+fn add_expands_globs_and_magic_from_canonical_pathspecs() -> Result {
+    let temp = tempdir()?;
+    let root = committed_repo(&temp)?;
+    fs::write(root.join("dir/other.txt"), b"other\n")?;
+    fs::write(root.join("dir/skip.md"), b"skip\n")?;
+    let outcome = add(
+        &Repository::discover(&root)?,
+        &[b":(glob)**/*.txt", b":(exclude,prefix:0)new.txt"],
+    )?;
+    assert_eq!(outcome.staged, [b"dir/other.txt".to_vec()]);
+    let listed = text(&root, &["ls-files", "--", "dir"])?;
+    assert_eq!(listed, "dir/file.txt\ndir/other.txt");
     Ok(())
 }
 

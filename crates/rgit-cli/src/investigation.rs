@@ -203,6 +203,19 @@ pub fn run(
     Ok(Some(status))
 }
 
+/// Pathspec operands (globs and magic) resolved for diff-style commands.
+pub fn pathspecs(repo: &Repository, directory: &Path, args: &[OsString]) -> Result<Vec<Vec<u8>>> {
+    if args.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix = if repo.work_dir().is_some() {
+        worktree_prefix(repo, directory)?
+    } else {
+        Vec::new()
+    };
+    crate::pathspec_arguments(repo, &prefix, args)
+}
+
 pub fn paths(repo: &Repository, directory: &Path, args: &[OsString]) -> Result<Vec<Vec<u8>>> {
     if args.is_empty() {
         return Ok(Vec::new());
