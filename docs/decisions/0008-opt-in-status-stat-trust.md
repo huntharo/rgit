@@ -22,6 +22,9 @@ The default stays strict. Status reads tracked content unless the
 repository-local setting `rgit.trustStatCache` is true. The native APFS
 gates run against the default.
 
+[ADR-0010](0010-apfs-mmap-detection.md) records the Darwin write-generation
+probe and the evidence a default APFS shortcut would require.
+
 With `rgit.trustStatCache=true`, status may skip work in three ways.
 Each shortcut proves its result from recorded data or declines, and status
 then falls back to reading.

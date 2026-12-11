@@ -8,7 +8,8 @@ import re
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-CRATES = ("rgit-kernel", "rgit-core", "rgit-cli", "rgit-fs-win")
+FFI_BOUNDARIES = ("rgit-fs-win", "rgit-fs-macos")
+CRATES = ("rgit-kernel", "rgit-core", "rgit-cli", *FFI_BOUNDARIES)
 GIT_EXTENSION_LAUNCHER = Path("crates/rgit-cli/src/external_git.rs")
 SSH_LAUNCHER = Path("crates/rgit-cli/src/external_ssh.rs")
 # Crates whose integration tests compile into one binary (PWR-536).
@@ -150,7 +151,7 @@ def check_source(path, boundary, errors):
         git_launcher = path.relative_to(ROOT) == GIT_EXTENSION_LAUNCHER
         for i, word in enumerate(words):
             if word == "unsafe" and not boundary:
-                message = "unsafe Rust outside the Windows boundary"
+                message = "unsafe Rust outside an audited filesystem boundary"
             elif (ssh_launcher or git_launcher) and words[i:i + 2] == ["Command", "as"]:
                 message = "launcher must not alias the audited process constructor"
             elif (
@@ -239,16 +240,22 @@ def main():
     check_test_suites(errors)
     for crate in CRATES:
         src = ROOT / "crates" / crate / "src"
-        boundary = crate == "rgit-fs-win"
+        boundary = crate in FFI_BOUNDARIES
         if not src.is_dir():
             errors.append(f"Missing runtime source directory {src.relative_to(ROOT)}")
         for path in sorted(src.rglob("*.rs")):
             check_source(path, boundary, errors)
 
-    manifest = load(ROOT / "crates" / "rgit-fs-win" / "Cargo.toml")
-    lint = manifest.get("lints", {}).get("clippy", {}).get("undocumented_unsafe_blocks")
-    if lint != "deny":
-        errors.append("rgit-fs-win must deny clippy::undocumented_unsafe_blocks")
+    for crate in FFI_BOUNDARIES:
+        manifest = load(ROOT / "crates" / crate / "Cargo.toml")
+        lints = manifest.get("lints", {})
+        for provider, rules in (
+            ("rust", ("unsafe_op_in_unsafe_fn",)),
+            ("clippy", ("undocumented_unsafe_blocks", "unwrap_used", "expect_used")),
+        ):
+            for rule in rules:
+                if lints.get(provider, {}).get(rule) != "deny":
+                    errors.append(f"{crate} must deny {provider}::{rule}")
 
     workspace = sum("source" not in package for package in packages)
     status = "Failed" if errors else "Passed"
@@ -260,7 +267,7 @@ def main():
         "",
     ]
     if not errors:
-        lines.append("Zero gix dependencies, zero kernel dependencies, no unsafe outside the audited Windows boundary, "
+        lines.append("Zero gix dependencies, zero kernel dependencies, no unsafe outside the audited filesystem boundaries, "
                      "runtime process creation restricted to the audited CLI launchers, and every integration "
                      "test file declared in its crate's single test suite.")
     else:
