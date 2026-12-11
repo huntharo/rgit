@@ -98,11 +98,37 @@ MUTATIONS = (
 )
 
 
+def parse_shard(value):
+    if re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*", value) is None:
+        raise argparse.ArgumentTypeError("expected a 1-based shard index and total (for example 1/4)")
+    index, total = map(int, value.split("/"))
+    if index > total:
+        raise argparse.ArgumentTypeError("shard index must not exceed the total")
+    return index, total
+
+
+def select_shard(selected, index, total):
+    return selected[index - 1::total]
+
+
+def check_shard_partition():
+    shards = [select_shard(MUTATIONS, index, 4) for index in range(1, 5)]
+    assigned = [mutation for shard in shards for mutation in shard]
+    if len(assigned) != len(set(assigned)) or set(assigned) != set(MUTATIONS):
+        raise SystemExit("Anneal shards 1/4 through 4/4 must cover every mutant exactly once")
+    sizes = [len(shard) for shard in shards]
+    if max(sizes) - min(sizes) > 1:
+        raise SystemExit("Anneal shard sizes must differ by at most one mutant")
+    print(f"Shards 1/4 through 4/4 partition all {len(assigned)} kernel mutants exactly once.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt-out", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="check roots and mutation sites without running Anneal")
     parser.add_argument("--jobs", type=int, default=1, help="maximum simultaneous mutation proofs")
+    parser.add_argument("--shard", type=parse_shard, default="1/1", metavar="INDEX/TOTAL",
+                        help="run one 1-based shard after filtering sources (default: 1/1)")
     parser.add_argument(
         "--only-sources",
         default="",
@@ -112,9 +138,6 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if not args.dry_run and args.receipt_out is None:
-        parser.error("--receipt-out is required for a verification run")
-    dag_receipt = (args.receipt_out or Path("dag-mutant.json")).resolve()
     here = Path(__file__).resolve().parent
     request = json.loads((here / "request.json").read_text())
     check_structure(here, request)
@@ -122,9 +145,19 @@ def main():
         selected = select_mutations(request, args.only_sources)
     except ValueError as error:
         parser.error(str(error))
+    index, total = args.shard
+    shard = select_shard(selected, index, total)
+    if args.dry_run:
+        check_shard_partition()
+    if not shard:
+        print(f"No kernel mutants assigned to shard {index}/{total}.")
+        return
+    if not args.dry_run and args.receipt_out is None:
+        parser.error("--receipt-out is required for a verification run")
+    dag_receipt = (args.receipt_out or Path("dag-mutant.json")).resolve()
     mutations = [
         (source, original, replacement, dag_receipt.with_name(name) if name else dag_receipt)
-        for source, original, replacement, name in selected
+        for source, original, replacement, name in shard
     ]
     # Check against every mutant, not just the selection, so a scoped run
     # accepts exactly the --receipt-out values that a full run accepts.
@@ -136,7 +169,7 @@ def main():
             raise SystemExit(f"Expected one mutation site for {source}: {original}")
     scope = "all sources" if len(selected) == len(MUTATIONS) else ", ".join(
         sorted({source for source, _, _, _ in selected}))
-    print(f"Selected {len(mutations)} of {len(MUTATIONS)} kernel mutants ({scope}):")
+    print(f"Selected {len(mutations)} of {len(MUTATIONS)} kernel mutants ({scope}, shard {index}/{total}):")
     for source, _, _, receipt in mutations:
         print(f"  {source}: {receipt.name}")
     if args.dry_run:
