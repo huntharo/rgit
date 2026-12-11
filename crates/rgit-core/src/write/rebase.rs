@@ -123,6 +123,12 @@ pub(super) struct State {
     pub ours_strategy: bool,
     /// `merge --squash`: stage the result and write `SQUASH_MSG` only.
     pub squash: bool,
+    /// 1-based parent of each replayed merge (`-m`/`--mainline`).
+    pub mainline: Option<u32>,
+    /// Apply changes to the index and worktree without committing.
+    pub no_commit: bool,
+    /// With `no_commit`, the tree staged by the completed steps.
+    pub staged: Option<Oid>,
 }
 
 impl State {
@@ -149,7 +155,20 @@ impl State {
             || self.keep_empty
             || !self.updates.is_empty()
             || self.rewrites.is_some();
-        let mut raw = if let Some(interactive) = &self.interactive {
+        let options = self.mainline.is_some() || self.no_commit;
+        if options
+            && (!matches!(self.kind, HistoryKind::CherryPick | HistoryKind::Revert)
+                || advanced
+                || !self.actions.is_empty()
+                || self.interactive.is_some()
+                || self.mainline == Some(0)
+                || (self.staged.is_some() && !self.no_commit))
+        {
+            return Err(WorkflowError::Malformed("replay options journal").into());
+        }
+        let mut raw = if options {
+            b"rgit integration 7\n".to_vec()
+        } else if let Some(interactive) = &self.interactive {
             if interactive.refs.is_empty() {
                 b"rgit integration 5\n".to_vec()
             } else {
@@ -164,17 +183,17 @@ impl State {
         } else {
             b"rgit integration 2\n".to_vec()
         };
-        let mut options = self.strategy.tokens();
+        let mut tokens = self.strategy.tokens();
         if self.ours_strategy {
-            options.push(b"strategy-ours");
+            tokens.push(b"strategy-ours");
         }
         if self.squash {
-            options.push(b"squash");
+            tokens.push(b"squash");
         }
-        if !options.is_empty() {
+        if !tokens.is_empty() {
             raw.pop();
             raw.extend_from_slice(b" options=");
-            raw.extend_from_slice(&options.join(&b',')[..]);
+            raw.extend_from_slice(&tokens.join(&b',')[..]);
             raw.push(b'\n');
         }
         raw.extend_from_slice(self.kind.name());
@@ -210,6 +229,18 @@ impl State {
         }
         for &id in &self.todo {
             raw.extend_from_slice(&id.to_hex()?);
+            raw.push(b'\n');
+        }
+        if options {
+            raw.extend_from_slice(
+                format!(
+                    "{} {} ",
+                    self.mainline.unwrap_or(0),
+                    u8::from(self.no_commit)
+                )
+                .as_bytes(),
+            );
+            raw.extend_from_slice(&hex(self.staged)?);
             raw.push(b'\n');
         }
         if advanced || !self.actions.is_empty() {
@@ -294,13 +325,13 @@ impl State {
         let invalid = || WorkflowError::Malformed("integration journal");
         let mut chunks = raw.split(|&byte| byte == b'\n');
         let header = chunks.next().ok_or_else(invalid)?;
-        let (header, options) = match header.windows(9).position(|window| window == b" options=") {
+        let (header, suffix) = match header.windows(9).position(|window| window == b" options=") {
             Some(at) => (&header[..at], Some(&header[at + 9..])),
             None => (header, None),
         };
         let (mut strategy, mut ours_strategy, mut squash) =
             (StrategyOptions::default(), false, false);
-        for token in options
+        for token in suffix
             .into_iter()
             .flat_map(|list| list.split(|&byte| byte == b','))
         {
@@ -310,16 +341,18 @@ impl State {
                 token => strategy.decode_token(token).ok_or_else(invalid)?,
             }
         }
-        if options.is_some_and(|list| list.is_empty()) {
+        if suffix.is_some_and(|list| list.is_empty()) {
             return Err(invalid().into());
         }
-        let version = match Some(header) {
-            Some(b"rgit integration 1") => 1,
-            Some(b"rgit integration 2") => 2,
-            Some(b"rgit integration 3") => 3,
-            Some(b"rgit integration 4") => 4,
-            Some(b"rgit integration 5") => 5,
-            Some(b"rgit integration 6") => 6,
+        let (version, options) = match header {
+            b"rgit integration 1" => (1, false),
+            b"rgit integration 2" => (2, false),
+            b"rgit integration 3" => (3, false),
+            b"rgit integration 4" => (4, false),
+            b"rgit integration 5" => (5, false),
+            b"rgit integration 6" => (6, false),
+            // Version 1 plus one replay options record after the todo list.
+            b"rgit integration 7" => (1, true),
             _ => return Err(invalid().into()),
         };
         let kind = HistoryKind::parse(chunks.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -368,6 +401,46 @@ impl State {
         for _ in 0..count {
             todo.push(parse_oid(hash, chunks.next().ok_or_else(invalid)?)?);
         }
+        let (mainline, no_commit, staged) = if options {
+            let mut fields = chunks
+                .next()
+                .ok_or_else(invalid)?
+                .split(|&byte| byte == b' ');
+            let mainline = match fields.next().ok_or_else(invalid)? {
+                b"0" => None,
+                value
+                    if value
+                        .first()
+                        .is_some_and(|byte| (b'1'..=b'9').contains(byte)) =>
+                {
+                    Some(
+                        std::str::from_utf8(value)
+                            .map_err(super::branch::boxed)?
+                            .parse::<u32>()
+                            .map_err(super::branch::boxed)?,
+                    )
+                }
+                _ => return Err(invalid().into()),
+            };
+            let no_commit = match fields.next() {
+                Some(b"0") => false,
+                Some(b"1") => true,
+                _ => return Err(invalid().into()),
+            };
+            let staged = optional_oid(hash, fields.next().ok_or_else(invalid)?)?;
+            if fields.next().is_some()
+                || !matches!(kind, HistoryKind::CherryPick | HistoryKind::Revert)
+                || (mainline.is_none() && !no_commit)
+                || (staged.is_some() && !no_commit)
+                || fast_forward
+                || no_fast_forward
+            {
+                return Err(invalid().into());
+            }
+            (mainline, no_commit, staged)
+        } else {
+            (None, false, None)
+        };
         let actions = if version >= 2 {
             let raw = chunks.next().ok_or_else(invalid)?;
             if kind != HistoryKind::Rebase
@@ -530,6 +603,9 @@ impl State {
             strategy,
             ours_strategy,
             squash,
+            mainline,
+            no_commit,
+            staged,
         })
     }
 }
@@ -622,6 +698,9 @@ mod tests {
             strategy,
             ours_strategy: false,
             squash: true,
+            mainline: None,
+            no_commit: false,
+            staged: None,
         };
         let encoded = state.encode()?;
         assert!(encoded.starts_with(
@@ -708,6 +787,9 @@ mod tests {
                 strategy: StrategyOptions::default(),
                 ours_strategy: false,
                 squash: false,
+                mainline: None,
+                no_commit: false,
+                staged: None,
             };
             let prior = state.encode()?;
             assert!(prior.starts_with(b"rgit integration 1\n"));
@@ -738,6 +820,111 @@ mod tests {
             }
             state.position = state.todo.len();
             assert!(State::decode(&state.encode()?, hash).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_options_journal_round_trips_and_rejects_invalid_records() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let id = |byte: u8| match hash {
+                HashKind::Sha1 => Oid::Sha1([byte; 20]),
+                HashKind::Sha256 => Oid::Sha256([byte; 32]),
+            };
+            for kind in [HistoryKind::CherryPick, HistoryKind::Revert] {
+                for (mainline, no_commit, staged) in [
+                    (Some(1), false, None),
+                    (Some(2), true, Some(id(9))),
+                    (None, true, None),
+                    (Some(31), true, None),
+                ] {
+                    let state = State {
+                        kind,
+                        original_head: Head::Branch(b"refs/heads/main".to_vec()),
+                        original: id(1),
+                        current: id(1),
+                        onto: None,
+                        todo: vec![id(2), id(3)],
+                        position: 1,
+                        phase: Phase::Stopped(id(4)),
+                        fast_forward: false,
+                        no_fast_forward: false,
+                        manual_merge_commit: false,
+                        interactive: None,
+                        actions: Vec::new(),
+                        root_replay: false,
+                        keep_empty: false,
+                        updates: BTreeMap::new(),
+                        rewrites: None,
+                        label: Vec::new(),
+                        message: b"msg\n".to_vec(),
+                        mainline,
+                        no_commit,
+                        staged,
+                        strategy: StrategyOptions::default(),
+                        ours_strategy: false,
+                        squash: false,
+                    };
+                    let encoded = state.encode()?;
+                    assert!(encoded.starts_with(b"rgit integration 7\n"));
+                    let decoded = State::decode(&encoded, hash)?;
+                    assert_eq!(decoded.mainline, mainline);
+                    assert_eq!(decoded.no_commit, no_commit);
+                    assert_eq!(decoded.staged, staged);
+                    assert_eq!(decoded.todo, state.todo);
+                    assert_eq!(decoded.message, state.message);
+                    assert_eq!(decoded.encode()?, encoded);
+                    // Corrupt the options record in every invalid way.
+                    let text = encoded.clone();
+                    let mut lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
+                    let index = 10 + state.todo.len();
+                    for bad in [
+                        b"0 0 ".as_slice(),
+                        b"x 1 ",
+                        b"01 1 ",
+                        b"1 2 ",
+                        b"1 0 aa",
+                        b"1 1",
+                        b"1 1  extra",
+                    ] {
+                        lines[index] = bad;
+                        assert!(State::decode(&lines.join(&b'\n'), hash).is_err(), "{bad:?}");
+                    }
+                }
+            }
+            // Only cherry-pick and revert carry replay options.
+            let mut rebase = State {
+                kind: HistoryKind::Rebase,
+                original_head: Head::Detached(id(1)),
+                original: id(1),
+                current: id(1),
+                onto: Some(id(2)),
+                todo: vec![id(2)],
+                position: 0,
+                phase: Phase::Ready,
+                fast_forward: false,
+                no_fast_forward: false,
+                manual_merge_commit: false,
+                interactive: None,
+                actions: Vec::new(),
+                root_replay: false,
+                keep_empty: false,
+                updates: BTreeMap::new(),
+                rewrites: None,
+                label: Vec::new(),
+                message: Vec::new(),
+                mainline: Some(1),
+                no_commit: false,
+                staged: None,
+                strategy: StrategyOptions::default(),
+                ours_strategy: false,
+                squash: false,
+            };
+            assert!(rebase.encode().is_err());
+            rebase.kind = HistoryKind::CherryPick;
+            rebase.onto = None;
+            rebase.staged = Some(id(3));
+            assert!(rebase.encode().is_err());
         }
         Ok(())
     }

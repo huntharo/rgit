@@ -123,6 +123,7 @@ Pause uses `RGIT_FAILPOINT_READY` / `RGIT_FAILPOINT_RELEASE` file paths.
 | `split-index.before-shared` | a new `sharedindex.<oid>` is complete and synced in its lock; the index and its lock are untouched |
 | `split-index.shared-published` | the new shared index is renamed into place and its directory synced; no index or index lock names it yet |
 | `integration.autosquash-before-resolved-ref` | resolved tree and replacement commit synced, journal ready to publish the resolved fold |
+| `integration.no-commit-before-advance` | `cherry-pick`/`revert -n --continue`: resolved tree synced, `index.lock` held, journal still names the stopped step |
 | `commit.objects-written` | tree/commit synced, ref not yet locked |
 | `commit.ref-locked` | commit: `HEAD.lock` and ref lock held, expected value verified, nothing logged |
 | `ref.locked` | `update_ref`: locks held, expected value verified, nothing logged |

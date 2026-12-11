@@ -141,14 +141,103 @@ impl IgnoreCache {
             |budget| read_optional(repo.shared(), b"info/exclude", budget),
             compile,
         )?;
-        evaluate::<Arc<IgnoreRules>>(path, is_directory, fold, exclude, |name| {
-            self.files.read(
-                name,
-                &mut byte_budget,
-                |budget| read_optional(worktree, name, budget),
-                compile,
-            )
+        let low = exclude
+            .map(|rules| (b"info/exclude".to_vec(), Source::Shared(rules)))
+            .into_iter()
+            .collect();
+        evaluate(path, is_directory, fold, low, None, |name| {
+            Ok(self
+                .files
+                .read(
+                    name,
+                    &mut byte_budget,
+                    |budget| super::read_directory_file(worktree, name, budget),
+                    compile,
+                )?
+                .map(Source::Shared))
         })
+    }
+
+    /// Evaluate `ls-files` exclusions. Command-line patterns take
+    /// precedence over per-directory `.gitignore` files, which take
+    /// precedence over `--exclude-from` files and `info/exclude`. The
+    /// standard sources are consulted only when `standard` is set.
+    pub(crate) fn matching_with(
+        &mut self,
+        repo: &Repository,
+        path: &[u8],
+        is_directory: bool,
+        standard: bool,
+        command_line: Option<&IgnoreRules>,
+        files: &[IgnoreRules],
+    ) -> Result<Option<IgnoreMatch>, Error> {
+        let path = if is_directory {
+            path.strip_suffix(b"/").unwrap_or(path)
+        } else {
+            path
+        };
+        glob::validate_path(path)?;
+        let fold = repo.settings().ignore_case;
+        let mut low = Vec::new();
+        if !standard {
+            low.extend(
+                files
+                    .iter()
+                    .map(|rules| (b"--exclude-from".to_vec(), Source::Borrowed(rules))),
+            );
+            return evaluate(path, is_directory, fold, low, command_line, |_| Ok(None));
+        }
+        let worktree = repo
+            .worktree
+            .as_ref()
+            .ok_or(Error::Unsupported("ignore rules without a worktree"))?;
+        if repo.config().get(b"core", None, b"excludesfile").is_some()
+            || repo
+                .worktree_config()
+                .is_some_and(|cfg| cfg.get(b"core", None, b"excludesfile").is_some())
+        {
+            return Err(Error::Unsupported("core.excludesFile"));
+        }
+        let mut byte_budget = METADATA_LIMIT;
+        let compile = |bytes: &[u8]| IgnoreRules::new(bytes, fold);
+        if let Some(rules) = self.files.read(
+            b"info/exclude",
+            &mut byte_budget,
+            |budget| read_optional(repo.shared(), b"info/exclude", budget),
+            compile,
+        )? {
+            low.push((b"info/exclude".to_vec(), Source::Shared(rules)));
+        }
+        low.extend(
+            files
+                .iter()
+                .map(|rules| (b"--exclude-from".to_vec(), Source::Borrowed(rules))),
+        );
+        evaluate(path, is_directory, fold, low, command_line, |name| {
+            Ok(self
+                .files
+                .read(
+                    name,
+                    &mut byte_budget,
+                    |budget| super::read_directory_file(worktree, name, budget),
+                    compile,
+                )?
+                .map(Source::Shared))
+        })
+    }
+}
+
+enum Source<'a> {
+    Shared(Arc<IgnoreRules>),
+    Borrowed(&'a IgnoreRules),
+}
+
+impl Borrow<IgnoreRules> for Source<'_> {
+    fn borrow(&self) -> &IgnoreRules {
+        match self {
+            Self::Shared(rules) => rules,
+            Self::Borrowed(rules) => rules,
+        }
     }
 }
 
@@ -159,23 +248,30 @@ pub(crate) fn from_snapshot<'a>(
     exclude: Option<&'a IgnoreRules>,
     mut get: impl FnMut(&[u8]) -> Option<&'a IgnoreRules>,
 ) -> Result<bool, Error> {
+    let low = exclude
+        .map(|rules| (b"info/exclude".to_vec(), rules))
+        .into_iter()
+        .collect();
     Ok(
-        evaluate(path, is_directory, fold, exclude, |name| Ok(get(name)))?
+        evaluate(path, is_directory, fold, low, None, |name| Ok(get(name)))?
             .is_some_and(|rule| rule.ignored),
     )
 }
 
+/// `low` lists top-level sources in increasing precedence below every
+/// per-directory file; `high` is a top-level source above all of them.
 fn evaluate<T: Borrow<IgnoreRules>>(
     path: &[u8],
     is_directory: bool,
     fold: bool,
-    exclude: Option<T>,
+    low: Vec<(Vec<u8>, T)>,
+    high: Option<&IgnoreRules>,
     mut read: impl FnMut(&[u8]) -> Result<Option<T>, Error>,
 ) -> Result<Option<IgnoreMatch>, Error> {
-    let mut sources = Vec::new();
-    if let Some(exclude) = exclude {
-        sources.push((0, b"info/exclude".to_vec(), exclude));
-    }
+    let mut sources: Vec<_> = low
+        .into_iter()
+        .map(|(name, rules)| (0, name, rules))
+        .collect();
     let mut start = 0usize;
     let mut budget = glob::budget();
     let mut result = None;
@@ -186,24 +282,36 @@ fn evaluate<T: Borrow<IgnoreRules>>(
             sources.push((start, name, rules));
         }
         let is_dir = end != path.len() || is_directory;
-        for (base, source, rules) in sources.iter().rev() {
-            if let Some(rule) =
-                rules
-                    .borrow()
-                    .matching(&path[*base..end], is_dir, fold, &mut budget)?
-            {
-                if rule.ignored || end == path.len() {
-                    result = Some(IgnoreMatch {
-                        source: source.clone(),
-                        line: rule.line,
-                        pattern: rule.pattern.clone(),
-                        ignored: rule.ignored,
-                    });
+        let command_line = match high {
+            Some(rules) => rules
+                .matching(&path[..end], is_dir, fold, &mut budget)?
+                .map(|rule| (b"--exclude".as_slice(), rule)),
+            None => None,
+        };
+        let mut found = command_line;
+        if found.is_none() {
+            for (base, source, rules) in sources.iter().rev() {
+                if let Some(rule) =
+                    rules
+                        .borrow()
+                        .matching(&path[*base..end], is_dir, fold, &mut budget)?
+                {
+                    found = Some((source.as_slice(), rule));
+                    break;
                 }
-                if rule.ignored {
-                    return Ok(result);
-                }
-                break;
+            }
+        }
+        if let Some((source, rule)) = found {
+            if rule.ignored || end == path.len() {
+                result = Some(IgnoreMatch {
+                    source: source.to_vec(),
+                    line: rule.line,
+                    pattern: rule.pattern.clone(),
+                    ignored: rule.ignored,
+                });
+            }
+            if rule.ignored {
+                return Ok(result);
             }
         }
         start = end + 1;

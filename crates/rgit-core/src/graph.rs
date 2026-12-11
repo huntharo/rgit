@@ -187,6 +187,128 @@ impl Repository {
             .merge_bases()
     }
 
+    /// Best common ancestors of `first` and a hypothetical merge of
+    /// `others`, sorted by object ID. With one other commit this equals
+    /// [`Repository::merge_bases`].
+    pub fn merge_bases_many(
+        &self,
+        first: &BStr,
+        others: &[&BStr],
+        limits: GraphLimits,
+    ) -> Result<Vec<ObjectId>, Error> {
+        let mut roots = vec![self.commit_id(first)?];
+        for other in others {
+            roots.push(self.commit_id(other)?);
+        }
+        let graph = self.commit_graph(&roots, limits)?;
+        let mut result = graph.hypothetical_bases(graph.roots[0], &graph.roots[1..]);
+        result.sort_unstable();
+        Ok(result)
+    }
+
+    /// Bases for a single n-way merge. Each commit is folded into the
+    /// current base set, as `git merge-base --octopus` documents.
+    pub fn octopus_merge_bases(
+        &self,
+        revisions: &[&BStr],
+        limits: GraphLimits,
+    ) -> Result<Vec<ObjectId>, Error> {
+        let roots = revisions
+            .iter()
+            .map(|revision| self.commit_id(revision))
+            .collect::<Result<Vec<_>, _>>()?;
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let graph = self.commit_graph(&roots, limits)?;
+        let mut bases = vec![graph.roots[0]];
+        for &next in &graph.roots[1..] {
+            let mut combined = Vec::new();
+            for &base in &bases {
+                for candidate in graph.hypothetical_bases_index(base, &[next]) {
+                    if !combined.contains(&candidate) {
+                        combined.push(candidate);
+                    }
+                }
+            }
+            bases = graph.independent(&combined);
+            if bases.is_empty() {
+                break;
+            }
+        }
+        let mut result: Vec<_> = bases.into_iter().map(|index| graph.nodes[index]).collect();
+        result.sort_unstable();
+        Ok(result)
+    }
+
+    /// The given commits that are not reachable from another given commit,
+    /// in first-seen input order with duplicates removed.
+    pub fn independent_commits(
+        &self,
+        revisions: &[&BStr],
+        limits: GraphLimits,
+    ) -> Result<Vec<ObjectId>, Error> {
+        let roots = revisions
+            .iter()
+            .map(|revision| self.commit_id(revision))
+            .collect::<Result<Vec<_>, _>>()?;
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let graph = self.commit_graph(&roots, limits)?;
+        Ok(graph
+            .independent(&graph.roots)
+            .into_iter()
+            .map(|index| graph.nodes[index])
+            .collect())
+    }
+
+    /// Find where `commit` forked from any recorded value of `reference`.
+    /// The candidate set is the reference's current value and every value
+    /// recorded in its reflog, on either reference backend. A best common
+    /// ancestor is reported only when it is one of those values.
+    pub fn fork_point(
+        &self,
+        reference: &BStr,
+        commit: &BStr,
+        limits: GraphLimits,
+    ) -> Result<Option<ObjectId>, Error> {
+        let raw: &[u8] = reference.as_ref();
+        let mut found = None;
+        for candidate in crate::reflog::log_candidates(raw) {
+            if let Ok(Some(id)) = self.inner.exact_ref_id(&candidate) {
+                found = Some((candidate, ObjectId::from(id)));
+                break;
+            }
+        }
+        let (name, tip) = found.ok_or_else(|| Error::Other(Box::new(NoSuchRef(raw.to_vec()))))?;
+        let commit = self.commit_id(commit)?;
+        let db = self.inner.object_database()?;
+        let mut values = Vec::new();
+        let mut seen = HashSet::new();
+        let entries = self
+            .inner
+            .read_reflog(&name, limits.max_commits)?
+            .unwrap_or_default();
+        for id in std::iter::once(tip).chain(entries.into_iter().map(|entry| entry.new)) {
+            if id.is_null() || !seen.insert(id) {
+                continue;
+            }
+            // Pruned or non-commit reflog values cannot be fork points.
+            if let Ok((oid, _)) = db.peel(id.oid(), ObjectKind::Commit.kernel())
+                && ObjectId::from(oid) == id
+            {
+                values.push(id);
+            }
+        }
+        let mut roots = vec![commit];
+        roots.extend(&values);
+        let graph = self.commit_graph(&roots, limits)?;
+        let mut bases = graph.hypothetical_bases(graph.roots[0], &graph.roots[1..]);
+        bases.sort_unstable();
+        Ok(bases.into_iter().find(|base| values.contains(base)))
+    }
+
     pub(crate) fn commit_id(&self, revision: &BStr) -> Result<ObjectId, Error> {
         let id = self.resolve(revision)?;
         let (oid, _) = self
@@ -307,6 +429,18 @@ pub(crate) fn commit_parents(data: &[u8], hash: HashKind) -> Result<Vec<ObjectId
     Err(store_corrupt("Malformed commit identity headers"))
 }
 
+/// `merge-base --fork-point` named a reference that does not exist.
+#[derive(Debug)]
+pub struct NoSuchRef(pub Vec<u8>);
+
+impl std::fmt::Display for NoSuchRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No such ref: '{}'", self.0.as_bstr())
+    }
+}
+
+impl std::error::Error for NoSuchRef {}
+
 impl Graph {
     fn load(
         roots: &[ObjectId],
@@ -370,6 +504,66 @@ impl Graph {
         nodes.push(id);
         indices.insert(id, index);
         Ok(index)
+    }
+
+    fn reach(&self, roots: &[usize]) -> Vec<bool> {
+        let mut reached = vec![false; self.nodes.len()];
+        let mut pending = roots.to_vec();
+        while let Some(node) = pending.pop() {
+            if !reached[node] {
+                reached[node] = true;
+                pending
+                    .extend_from_slice(&self.parents[self.offsets[node]..self.offsets[node + 1]]);
+            }
+        }
+        reached
+    }
+
+    /// Maximal elements of `ancestors(first) ∩ ancestors(others)`. The
+    /// intersection is closed under ancestry, so its maximal elements are
+    /// exactly its members with no child inside it.
+    fn hypothetical_bases_index(&self, first: usize, others: &[usize]) -> Vec<usize> {
+        let left = self.reach(&[first]);
+        let right = self.reach(others);
+        let common: Vec<bool> = left.iter().zip(&right).map(|(l, r)| *l && *r).collect();
+        let mut covered = vec![false; self.nodes.len()];
+        for (node, _) in common.iter().enumerate().filter(|(_, inside)| **inside) {
+            for &parent in &self.parents[self.offsets[node]..self.offsets[node + 1]] {
+                covered[parent] = true;
+            }
+        }
+        (0..self.nodes.len())
+            .filter(|&node| common[node] && !covered[node])
+            .collect()
+    }
+
+    fn hypothetical_bases(&self, first: usize, others: &[usize]) -> Vec<ObjectId> {
+        self.hypothetical_bases_index(first, others)
+            .into_iter()
+            .map(|index| self.nodes[index])
+            .collect()
+    }
+
+    /// Remove duplicates and every member reachable from another member,
+    /// keeping first-seen order.
+    fn independent(&self, members: &[usize]) -> Vec<usize> {
+        let mut unique = Vec::new();
+        for &member in members {
+            if !unique.contains(&member) {
+                unique.push(member);
+            }
+        }
+        let mut below = vec![false; self.nodes.len()];
+        for &member in &unique {
+            let parents = &self.parents[self.offsets[member]..self.offsets[member + 1]];
+            for (index, reached) in self.reach(parents).into_iter().enumerate() {
+                below[index] |= reached;
+            }
+        }
+        unique
+            .into_iter()
+            .filter(|&member| !below[member])
+            .collect()
     }
 
     fn merge_bases(&self) -> Result<Vec<ObjectId>, Error> {

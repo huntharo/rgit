@@ -1711,6 +1711,48 @@ boundaries are `update-index.before-publish`,
 `merge-file.before-publish`. See
 [decision 0003](decisions/0003-local-write-lifecycle.md).
 
+## Listings, merge replays, merge bases and graph filters (PWR-503)
+
+| Invocation | Contract |
+| --- | --- |
+| `ls-files [-c] [-o] [-i] [-m] [-d] [-u] [-k] [-s] [-t\|-v] [--exclude-standard] [-x <pattern>]... [-X <file>]... [--directory [--no-empty-directory]] [--full-name] [--abbrev[=<n>]] [-z] [--eol] [<pathspec>...]` | Others, then killed paths, then index rows (cached, deleted, modified). `-t` tags rows `?`, `K`, `H`, `M` (unmerged), `S` (skip-worktree), `R` (deleted) and `C` (modified); `-v` lowercases tags of assume-unchanged entries. Paths display relative to the `-C` directory unless `--full-name`. `-i` needs `-o` or `-c` and an exclude source, with C Git's diagnostics. |
+| `cherry-pick\|revert [-n\|--no-commit] [-m\|--mainline <n>] <commit>...` | A merge needs `-m`; `-m <n>` diffs against parent `n`. A non-merge or root commit accepts only `-m 1`. A missing `-m` or parent reports C Git's `error:`/`fatal: <command> failed` lines and exits 128. `revert -m` of a merge adds C Git's "reversing changes made to <parent>" text. |
+| `merge-base [-a] <commit> <commit>...` | Best common ancestors of the first commit and a hypothetical merge of the others. |
+| `merge-base [-a] --octopus <commit>...`, `--independent <commit>...` | Folded n-way bases; the given commits not reachable from another, in first-seen order. |
+| `merge-base --fork-point <ref> [<commit>]` | Uses the reference's current value and its reflog values on files and reftable backends. Prints a best common ancestor only when it is one of those values, otherwise exits 1. A missing reference prints `No such ref: '<ref>'` and exits 128. |
+| `log`/`rev-list` `--min-parents=<n>`, `--max-parents=<n>`, `--no-min-parents`, `--no-max-parents` | Parent-count bounds; `--merges` and `--no-merges` are the 2-minimum and 1-maximum forms, and the last of each family wins. |
+| `log`/`rev-list` `--ancestry-path[=<commit>]...`, `--left-only`, `--right-only`, `--cherry`, `--cherry-pick`, `--cherry-mark`, `--boundary` | Ancestry paths keep commits that are, descend from, or are ancestors of a named commit (default: the range bottoms). `--boundary` lists every unshown parent of a shown commit: excluded parents newest first, then unshown reachable parents. `log` marks oneline and medium headers with `-`, `<`, `>`, `+` or `=`; templates show no mark. |
+
+Exclusion precedence follows gitignore(5): `--exclude` patterns, then
+per-directory `.gitignore` files, then `--exclude-from` files and
+`info/exclude`. A per-directory `.gitignore` or `.gitattributes` behind a
+missing parent, or a parent replaced by a file, holds no rules; a linked
+parent is still refused. `--eol`
+classifies index blobs and worktree files as `lf`, `crlf`, `mixed`, `none`
+or `-text` and reports the `text` and `eol` attributes.
+
+The sequencer journal records the mainline, no-commit mode and the tree
+staged by completed `-n` steps (journal version 7, cherry-pick and revert
+only), so `--continue`, `--skip` and `--abort` keep them. A `-n` step that
+stops writes no `CHERRY_PICK_HEAD` or `REVERT_HEAD`. Its `--skip` returns
+the index and worktree to `HEAD`, as C Git does. Its `--continue` accepts
+the resolved index as the next step's base, which C Git refuses because
+the staged earlier steps look like local changes. Interrupting a `-n`
+resolution at `integration.no-commit-before-advance` leaves its locks;
+see [decision 0003](decisions/0003-local-write-lifecycle.md).
+
+Differences: `-n` requires the index to match `HEAD` at the start and a
+successful `-n` sequence leaves no `MERGE_MSG`. Every commit of a sequence
+is checked against `-m` before the first write, where C Git may apply
+earlier commits first. `--fork-point` reads the values a reflog moved the
+reference to, not the values it moved from. `log --graph --boundary` is
+refused, and `log` boundary entries carry no diff. The set of boundary
+commits matches C Git, but C Git's order among several of them follows
+its object table rather than the graph, so rgit's order (excluded parents
+newest first, then unshown reachable parents) can differ. `ls-files -i -o
+--directory` does not repeat the files of an ignored directory after the
+directory row. Invalid `-m` values are argument errors (exit 2).
+
 ## Fast stream interchange (PWR-451)
 
 `fast-import` handles blobs, commits, annotated tags, resets, file

@@ -425,6 +425,9 @@ fn metadata(
     let subject = subject(commit.message);
     match format.layout {
         Layout::Oneline => {
+            if let Some(mark) = entry.mark {
+                out.write_all(&[mark, b' '])?;
+            }
             if format.abbreviate_header {
                 out.write_all(entry.abbreviation.as_bytes())?;
             } else {
@@ -459,7 +462,11 @@ fn metadata(
             }
         }
         other => {
-            write!(out, "commit {}", entry.id)?;
+            out.write_all(b"commit ")?;
+            if let Some(mark) = entry.mark {
+                out.write_all(&[mark, b' '])?;
+            }
+            write!(out, "{}", entry.id)?;
             decorate(out, entry, true)?;
             out.write_all(b"\n")?;
             signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;

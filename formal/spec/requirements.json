@@ -3168,6 +3168,60 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::native_apfs_live_and_final_unmap_graph_bitmap_and_lost_found"
     },
+    "REQ-IDX-503": {
+      "statement": "ls-files -c/-o/-i/-m/-d/-u/-k/-s/-t/-v, --exclude/--exclude-from/--exclude-standard precedence, --directory/--no-empty-directory, --abbrev, --full-name, -z and --eol match C Git, including -C subdirectory display and anchored ignore evaluation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::ls_files_extended_flags_match_c_git"
+    },
+    "REQ-IDX-504": {
+      "statement": "ls-files tags unmerged entries M, assume-unchanged entries in lowercase with -v, and lists unmerged stages with abbreviated IDs as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::ls_files_unmerged_and_assume_unchanged_tags_match_c_git"
+    },
+    "REQ-DAG-503": {
+      "statement": "merge-base for N commits, --all, --octopus, --independent and --is-ancestor agree with C Git on linear, merged and criss-cross histories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::merge_base_modes_match_c_git"
+    },
+    "REQ-DAG-504": {
+      "statement": "merge-base --fork-point considers the reference's current value and reflog values on files and reftable backends and reports a base only when it is one of them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::merge_base_fork_point_reads_reflogs_on_both_backends"
+    },
+    "REQ-DAG-505": {
+      "statement": "log and rev-list parent-count bounds, --ancestry-path, --cherry/--cherry-pick/--cherry-mark, --left-only/--right-only and --boundary select and mark the commits C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::rev_list_and_log_graph_filters_match_c_git"
+    },
+    "REQ-MERGE-503": {
+      "statement": "cherry-pick and revert -m replay a merge against the chosen parent, reject a missing -m or parent before any write with C Git's diagnostics, and produce C Git's commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::mainline_replays_match_c_git"
+    },
+    "REQ-MERGE-504": {
+      "statement": "A stopped -m or --no-commit sequence keeps its options in the journal; --continue, --skip and --abort produce C Git's final state.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::mainline_sequences_continue_skip_and_abort_like_c_git"
+    },
+    "REQ-WRITE-530": {
+      "statement": "An interrupted -m replay recovers through the journal with --continue or --abort, and a crashed --no-commit resolution keeps its locks until an operator removes them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::interrupted_mainline_replays_recover_through_the_journal"
+    },
+    "REQ-APFS-530": {
+      "statement": "cherry-pick -m, revert -m and cherry-pick -n refuse a live or finally unmapped writable APFS change before writing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::native_apfs_mainline_replays_detect_live_and_final_unmapped_changes"
+    },
     "REQ-MERGE-483": {
       "statement": "With -X ours or -X theirs every conflicting hunk resolves to that side, equal to resolving the default merge's conflict markers to the same side.",
       "tier": "lean_spec",

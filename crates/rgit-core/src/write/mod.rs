@@ -85,8 +85,8 @@ pub use lock::{
     RenameOutcomeUncertainError,
 };
 pub use merge::{
-    HistoryAction, HistoryKind, HistoryOutcome, MergePolicy, MergeSettings, MergeStrategy,
-    RebaseOptions, StrategyOptions,
+    HistoryAction, HistoryKind, HistoryOutcome, MainlineError, MergePolicy, MergeSettings,
+    MergeStrategy, RebaseOptions, ReplayOptions, StrategyOptions,
 };
 pub use merge_tree::{MergeTree, MergeTreeMessage};
 pub use rebase::interactive::Runner as RebaseRunner;

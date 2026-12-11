@@ -222,6 +222,41 @@ pub struct MergeSettings {
     pub squash: Option<Vec<u8>>,
 }
 
+/// Cherry-pick and revert options that persist across a stopped sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplayOptions {
+    /// 1-based parent number of each replayed merge commit (`-m`).
+    pub mainline: Option<u32>,
+    /// Update the index and worktree without committing (`-n`).
+    pub no_commit: bool,
+    /// `-X` options for every content merge of the sequence.
+    pub strategy: StrategyOptions,
+}
+
+/// A replayed commit is incompatible with the requested mainline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainlineError {
+    /// A merge commit was named without `-m`.
+    MergeWithoutMainline(ObjectId),
+    /// `-m` named a parent the commit does not have.
+    MissingParent { commit: ObjectId, parent: u32 },
+}
+
+impl std::fmt::Display for MainlineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MergeWithoutMainline(commit) => {
+                write!(f, "commit {commit} is a merge but no -m option was given.")
+            }
+            Self::MissingParent { commit, parent } => {
+                write!(f, "commit {commit} does not have parent {parent}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MainlineError {}
+
 #[derive(Default)]
 pub struct RebaseOptions<'a> {
     pub upstream: Option<&'a [u8]>,
@@ -447,20 +482,26 @@ impl Repository {
         revisions: &[&[u8]],
         request: &CommitRequest,
     ) -> Result<HistoryOutcome, Error> {
-        self.replay_with_options(kind, revisions, request, StrategyOptions::default())
+        self.replay_with_options(kind, revisions, request, ReplayOptions::default())
     }
 
-    /// Cherry-pick or revert with `-X` strategy options.
+    /// Cherry-pick or revert commits in order. Every commit is checked
+    /// against `options.mainline` before the first write.
     pub fn replay_with_options(
         &self,
         kind: HistoryKind,
         revisions: &[&[u8]],
         request: &CommitRequest,
-        strategy: StrategyOptions,
+        options: ReplayOptions,
     ) -> Result<HistoryOutcome, Error> {
         if !matches!(kind, HistoryKind::CherryPick | HistoryKind::Revert) || revisions.is_empty() {
             return Err(Error::UnsupportedCapability(
                 "replay requires cherry-pick or revert commits",
+            ));
+        }
+        if options.mainline == Some(0) {
+            return Err(Error::UnsupportedCapability(
+                "mainline expects a number greater than zero",
             ));
         }
         let history = History::open(self, request)?;
@@ -470,10 +511,12 @@ impl Repository {
             .map(|name| history.local.resolve_commit(name))
             .collect::<Result<Vec<_>, _>>()?;
         for &commit in &todo {
-            replay_change(&history.db, kind, commit)?;
+            replay_change(&history.db, kind, commit, options.mainline)?;
         }
         let mut state = State::new(kind, head, old, todo);
-        state.strategy = strategy;
+        state.mainline = options.mainline;
+        state.no_commit = options.no_commit;
+        state.strategy = options.strategy;
         history.begin(&mut state)
     }
 
@@ -619,7 +662,7 @@ impl Repository {
             }
             let start = usize::from(!root_replay);
             for &commit in &todo[start..] {
-                replay_change(&history.db, HistoryKind::Rebase, commit)?;
+                replay_change(&history.db, HistoryKind::Rebase, commit, None)?;
             }
         }
         let mut state = State::new(HistoryKind::Rebase, head, old, todo);
@@ -711,7 +754,11 @@ impl Repository {
                             "skip requires a stopped replay",
                         ));
                     }
+                    // As in C Git, skipping a -n step also drops the
+                    // changes staged by earlier steps: the index and
+                    // worktree return to HEAD.
                     history.restore(&state, state.current)?;
+                    state.staged = None;
                     self.rerere_clear()?;
                     history.advance(&mut state, None)?;
                 }
@@ -735,7 +782,9 @@ impl Repository {
                 if matches!(state.phase, Phase::Paused(_)) {
                     history.resume_pause(&mut state)?;
                 }
-                if matches!(state.phase, Phase::Stopped(_)) {
+                if matches!(state.phase, Phase::Stopped(_)) && state.no_commit {
+                    history.stage_resolution(&mut state)?;
+                } else if matches!(state.phase, Phase::Stopped(_)) {
                     state.manual_merge_commit = kind == HistoryKind::Merge;
                     let message = if state.manual_merge_commit && history.hooks.is_some() {
                         Some(history.manual_merge_message(&state, &request.message)?)
@@ -890,6 +939,9 @@ impl State {
             strategy: StrategyOptions::default(),
             ours_strategy: false,
             squash: false,
+            mainline: None,
+            no_commit: false,
+            staged: None,
         }
     }
 
@@ -1059,7 +1111,7 @@ impl<'a> History<'a> {
                             "duplicate interactive rebase commit",
                         ));
                     }
-                    replay_change(&self.db, HistoryKind::Rebase, id)?;
+                    replay_change(&self.db, HistoryKind::Rebase, id, None)?;
                     if todo.is_empty() && action == ReplayAction::Drop {
                         continue;
                     }
@@ -1511,10 +1563,19 @@ impl<'a> History<'a> {
         }
     }
 
+    /// The tree the next step applies to: the staged result of earlier
+    /// `--no-commit` steps, otherwise the current commit's tree.
+    fn base_tree(&self, state: &State) -> Result<Tree, Error> {
+        match state.staged {
+            Some(tree) if state.no_commit => self.local.flatten_tree(&self.db, tree),
+            _ => self.local.tree(Some(state.current)),
+        }
+    }
+
     fn prepare(&self, state: &State) -> Result<Prepared, Error> {
         self.local.check_head(&state.head(), Some(state.current))?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
-        let ours = self.local.tree(Some(state.current))?;
+        let ours = self.base_tree(state)?;
         if self.indexed(&snapshot)? != ours {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
@@ -1545,7 +1606,7 @@ impl<'a> History<'a> {
             (
                 IntegrationPlan::clean(self.local.tree(Some(target))?),
                 if state.replaying_root() {
-                    let change = replay_change(&self.db, state.kind, target)?;
+                    let change = replay_change(&self.db, state.kind, target, state.mainline)?;
                     Some(self.replay_request(state, change)?)
                 } else {
                     None
@@ -1586,7 +1647,7 @@ impl<'a> History<'a> {
                     Some(target),
                 )
             } else {
-                let change = replay_change(&self.db, state.kind, target)?;
+                let change = replay_change(&self.db, state.kind, target, state.mainline)?;
                 let (base, theirs) = (change.base, change.theirs);
                 (base, theirs, self.replay_request(state, change)?, None)
             };
@@ -1803,7 +1864,7 @@ impl<'a> History<'a> {
             }
         }
         let worktree = self.write_tree(&plan.worktree)?;
-        let result = if squash || conflict || merge_hooks.is_some() {
+        let result = if squash || conflict || merge_hooks.is_some() || state.no_commit {
             None
         } else if let Some(request) = &request {
             Some(
@@ -1852,11 +1913,17 @@ impl<'a> History<'a> {
         failpoint("integration.before-checkout")?;
         checkout.apply(wt, None)?;
         index_lock.publish_synced()?;
-        state.phase = result.map_or(Phase::Stopped(worktree), |result| Phase::Publishing {
-            worktree,
-            result,
-        });
-        self.write_state(state)?;
+        if state.no_commit && !conflict {
+            // The staged tree is the next step's base; HEAD never moves.
+            state.staged = Some(worktree);
+            self.advance(state, None)?;
+        } else {
+            state.phase = result.map_or(Phase::Stopped(worktree), |result| Phase::Publishing {
+                worktree,
+                result,
+            });
+            self.write_state(state)?;
+        }
         drop(branch_lock);
         drop(packed_guard);
         drop(head_lock);
@@ -1985,6 +2052,40 @@ impl<'a> History<'a> {
         Ok(edited)
     }
 
+    /// Accept a resolved `--no-commit` step: the index becomes the base of
+    /// the next step without creating a commit.
+    fn stage_resolution(&self, state: &mut State) -> Result<(), Error> {
+        if !matches!(state.phase, Phase::Stopped(_)) || !state.no_commit {
+            return Err(WorkflowError::Malformed("integration phase").into());
+        }
+        self.local.check_head(&state.head(), Some(state.current))?;
+        let lock = LockFile::acquire_at(&self.local.git, b"index")?;
+        let snapshot = IndexSnapshot::read(&self.local.git)?;
+        if self
+            .decode(&snapshot)?
+            .entries
+            .iter()
+            .any(|entry| entry.stage != 0)
+        {
+            return Err(Error::UnmergedIndex);
+        }
+        let tree = self.indexed(&snapshot)?;
+        self.repo.rerere_automatic()?;
+        for leaf in tree.values() {
+            blob(&self.db, leaf.oid)?;
+            self.local.sync_object(leaf.oid)?;
+        }
+        validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
+        let staged = self.write_tree(&tree)?;
+        lock.confirm_ownership()?;
+        snapshot.confirm(&self.local.git)?;
+        state.staged = Some(staged);
+        failpoint("integration.no-commit-before-advance")?;
+        self.advance(state, None)?;
+        drop(lock);
+        Ok(())
+    }
+
     fn commit_resolution(
         &self,
         state: &mut State,
@@ -2008,7 +2109,12 @@ impl<'a> History<'a> {
         } else {
             self.replay_request(
                 state,
-                replay_change(&self.db, state.kind, state.todo[state.position])?,
+                replay_change(
+                    &self.db,
+                    state.kind,
+                    state.todo[state.position],
+                    state.mainline,
+                )?,
             )?
         };
         if let Some(message) = message {
@@ -2281,6 +2387,10 @@ impl<'a> History<'a> {
             write_file(&dir, b"stopped-sha", &direct(commit)?)?;
             write_file(&dir, b"message", message)?;
             self.rebase_todo(state, &dir)?;
+        }
+        if state.no_commit {
+            // C Git records no CHERRY_PICK_HEAD or REVERT_HEAD for -n.
+            return Ok(());
         }
         write_file(git, state.kind.marker(), &state.marker_contents()?)
     }
@@ -2598,11 +2708,15 @@ impl<'a> History<'a> {
     }
 
     fn restore(&self, state: &State, destination: Oid) -> Result<(), Error> {
+        let target = self.local.tree(Some(destination))?;
+        self.restore_tree(state, target)
+    }
+
+    fn restore_tree(&self, state: &State, target: Tree) -> Result<(), Error> {
         let wt = self.local.workdir()?;
         let git = &self.local.git;
         let snapshot = IndexSnapshot::read(git)?;
-        let target = self.local.tree(Some(destination))?;
-        let mut source = self.local.tree(Some(state.current))?;
+        let mut source = self.base_tree(state)?;
         let planned = match state.phase {
             Phase::Ready | Phase::Paused(_) => None,
             Phase::Applying(tree)
@@ -3042,23 +3156,65 @@ impl ReplayChange {
     }
 }
 
+/// Choose the parent a replay diffs against. A merge needs `mainline`;
+/// any other commit accepts only `-m 1`, which selects its sole parent.
+fn mainline_parent(
+    data: &[u8],
+    target: Oid,
+    mainline: Option<u32>,
+) -> Result<(Option<Oid>, bool), Error> {
+    let parents = headers(data, b"parent ")
+        .map(|id| parse_oid(target.kind(), id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let merge = parents.len() > 1;
+    match mainline {
+        None if merge => Err(Error::Other(Box::new(MainlineError::MergeWithoutMainline(
+            target.into(),
+        )))),
+        None => Ok((parents.first().copied(), false)),
+        Some(number) => {
+            let index = usize::try_from(number).unwrap_or(usize::MAX);
+            match index.checked_sub(1).and_then(|i| parents.get(i)) {
+                Some(&parent) => Ok((Some(parent), merge)),
+                None if number == 1 && parents.is_empty() => Ok((None, false)),
+                None => Err(Error::Other(Box::new(MainlineError::MissingParent {
+                    commit: target.into(),
+                    parent: number,
+                }))),
+            }
+        }
+    }
+}
+
 fn replay_change(
     db: &ObjectDatabase,
     kind: HistoryKind,
     target: Oid,
+    mainline: Option<u32>,
 ) -> Result<ReplayChange, Error> {
-    let parent = single_parent(db, target)?;
     let data = read_commit(db, target)?.data;
+    let (parent, merge) = if kind == HistoryKind::Rebase {
+        (single_parent(db, target)?, false)
+    } else {
+        mainline_parent(&data, target, mainline)?
+    };
     if kind == HistoryKind::Revert {
         let title = subject(&data);
-        let message = [
+        let mut message = [
             b"Revert \"".as_slice(),
             title.as_slice(),
             b"\"\n\nThis reverts commit ",
             &target.to_hex()?,
-            b".\n",
         ]
         .concat();
+        match parent {
+            Some(parent) if merge => {
+                message.extend_from_slice(b", reversing\nchanges made to ");
+                message.extend_from_slice(&parent.to_hex()?);
+                message.extend_from_slice(b".\n");
+            }
+            _ => message.extend_from_slice(b".\n"),
+        }
         return Ok(ReplayChange {
             base: Some(target),
             theirs: parent,
