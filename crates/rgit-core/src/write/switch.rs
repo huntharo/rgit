@@ -181,7 +181,6 @@ impl IndexSnapshot {
             None => IndexState {
                 fsmonitor: None,
                 resolve_undo: Default::default(),
-                extensions: Default::default(),
                 version: 2,
                 hash,
                 entries: Vec::new(),

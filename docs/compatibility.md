@@ -304,6 +304,17 @@ pattern operators are unsupported. Paths accept literal names, directory
 prefixes and globs. Search and patch context matching have fixed work budgets.
 Grep counts lines present in the file. Some C Git regex searches can also
 report a zero-length match after the final newline.
+Escapes whose meaning depends on the platform regex library (`\w`, `\s`,
+`\b`, `\<`, `\>`, `\d`, backreferences and other backslash-letter or digit
+escapes) are refused with exit 128 in basic and extended patterns, including
+`log --grep`, instead of matching a literal letter. With `-A`, `-B`, `-C` or
+`--break`, C Git 2.56 can omit or reorder binary-match notices; rgit reports
+each matching binary file once in path order.
+
+`-m` reasons, including those containing line feeds or carriage returns,
+are recorded in C Git's one-line form in both reference backends. The
+message ends at NUL, and each run of space, tab, line feed or carriage
+return becomes one space, with leading and trailing runs dropped.
 
 Files-ref batches prepare all checks and acquire publication locks before
 committing. Each files-ref rename remains separately visible to readers and
@@ -435,6 +446,12 @@ SKIP_WORKTREE. Full-index consumers expand those trees from the object store.
 `ls-files --sparse --stage` lists stored directory entries without opening
 their trees when no pathspec or worktree selection is given. Trees and index
 paths retain byte ordering and conflict stages. Malformed paths fail.
+Read-only commands decode the index into one contiguous byte image with
+fixed-size row offsets ([ADR-0009](decisions/0009-slab-index-reader.md)).
+That reader accepts exactly what the owned reader accepts. For indexes of
+4 MiB or more it verifies the checksum on a helper thread while status
+resolves `HEAD`. Nothing derived from the index is used unless the checksum
+matches, and a mismatch is reported before structural errors.
 Status, diff and listing never refresh or write an index, store a Git blob, or
 acquire an index lock. Tests snapshot repository and worktree bytes around inspection;
 those snapshots do not detect same-byte rewrites or metadata-only touches.
@@ -460,7 +477,12 @@ exclude sources and directory list still match. It rescans directories
 that are reported or whose stat data changed. A changed `.gitignore` falls
 back to the full walk. Under this setting, a shared-mapping write that
 preserves size, times and inode is not seen, as in C Git. Status never
-refreshes the index or its extensions; C Git keeps them current. rgit reads
+refreshes the index or its extensions; C Git keeps them current. rgit
+connects to the builtin monitor daemon by the socket's absolute path. When
+`.git/fsmonitor--daemon.ipc` is longer than the platform's Unix socket path
+limit (104 bytes on macOS), rgit cannot connect. It then declines the
+monitor and checks every row's stat data, while C Git still uses the
+daemon. rgit reads
 no global excludes file, so it does not reuse a cache that consulted one.
 Stat comparisons include nanoseconds, so rgit can read a file that a
 seconds-only C Git build trusts.
@@ -488,6 +510,13 @@ as U; requesting an unsupported patch is an error before any stdout is written.
 executed. Diff output need not choose the same hunks as C Git; patch tests apply
 the result with C Git and compare resulting tree IDs. Output and file contents
 are buffered; there is no total-memory bound for large files or patches yet.
+
+Known diff differences, recorded by `crates/rgit-cli/tests/real_world_parity.rs`:
+- `diff A..B` and `diff A...B` operands are refused as unsupported revision
+  syntax. C Git treats them as two-revision diffs. `diff A B` is supported.
+- Revision diffs detect renames only with `-M`. C Git detects them by default.
+- `--stat` neither shortens long names with `.../` to fit 80 columns nor
+  scales the graph bars as C Git does.
 
 Before reading worktree content or attribute/ignore metadata, inspection rejects
 symlinked tracked parents, special tracked leaves and symlink/special metadata
@@ -1199,6 +1228,11 @@ can complete the ref update by repeating the request after removing the
 interrupted writer's stale locks. Linked-worktree reftable expiry is outside
 the supported repository shapes.
 
+Pruning keeps objects reachable from every worktree's HEAD, index and private
+refs (`refs/bisect`, `refs/worktree`, `refs/rewritten`), including when run
+from a linked worktree. C Git 2.56 can prune objects reachable only from
+another worktree's private refs; rgit retains them.
+
 - Native maintenance supports SHA-1 and SHA-256 with files or reftable refs.
   Repack writes pack v2, index v2 with 64-bit offsets where required, and
   optional v1 multi-pack indexes. Repack, GC, bundle and transport share a
@@ -1571,6 +1605,9 @@ before `--continue`. The private journal records step progress, labels,
 and rewrites. `--abort` restores the original checkout, and `--skip` skips
 stopped conflict steps. A failed or interrupted `exec` can be continued or
 skipped. See [ADR-0007](decisions/0007-hardened-external-execution.md).
+An `update-ref` todo line naming a branch that does not exist yet is
+refused with exit 128 before any ref or rebase state changes; C Git creates
+the branch.
 
 Interactive mode accepts explicit commit IDs in the todo. A root rebase
 without `--onto` must start with the original root commit. Automatic
@@ -1671,6 +1708,12 @@ An explicit file selector defaults to no expansion. `--includes` and
 including file and `~/` expands to the operator's home. Supported include
 conditions are `gitdir:`, `gitdir/i:`, `onbranch:`, and
 `hasconfig:remote.*.url:`.
+
+Config syntax treats only space, tab, carriage return and line feed as
+whitespace. Form feed is an ordinary byte, so it is kept in values and makes
+a name or header invalid. A comment may follow a value but not a bare key:
+`flag #note` and `flag;note` are syntax errors, as in C Git. Section, key and
+first-key bytes follow the Anneal-verified `rgit_kernel::config` predicates.
 
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,

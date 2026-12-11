@@ -9,10 +9,12 @@
     "source_files": [
       "src/bundle.rs",
       "src/commit_graph.rs",
+      "src/config.rs",
       "src/dag.rs",
       "src/index.rs",
       "src/lib.rs",
       "src/merge.rs",
+      "src/object.rs",
       "src/oid.rs",
       "src/pack.rs",
       "src/path.rs",
@@ -34,9 +36,15 @@
       "bundle::capability_key_byte",
       "bundle::capability_value_byte",
       "commit_graph::last_edge",
+      "config::key_first_byte",
+      "config::key_name_byte",
+      "config::section_name_byte",
       "dag::reached_from_both",
       "merge::binary_byte",
       "merge::select_entry",
+      "object::header_size_digit",
+      "object::identity_forbidden_byte",
+      "object::reflog_message_byte",
       "oid::hex_byte",
       "pack::entry_type",
       "pack::size_nibble",
@@ -63,8 +71,16 @@
     "source_root": ".",
     "specification": "Specs.specs",
     "sources": [
-      { "module": "Specs", "path": "Specs.lean", "role": "specification" },
-      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+      {
+        "module": "Specs",
+        "path": "Specs.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
     ]
   }
 }
