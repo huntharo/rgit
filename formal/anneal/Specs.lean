@@ -20,6 +20,27 @@ def bundleKeyByte (n : Nat) : Val :=
 /-- Capability values use the visible ASCII alphabet, without space or DEL. -/
 def bundleValueByte (n : Nat) : Val := .bool (decide (33 ≤ n ∧ n ≤ 126))
 
+/-- Section header names admit ASCII alphanumerics, hyphen and the legacy subsection dot. -/
+def configSectionNameByte (n : Nat) : Val :=
+  .bool (decide ((48 ≤ n ∧ n ≤ 57) ∨ (65 ≤ n ∧ n ≤ 90) ∨ (97 ≤ n ∧ n ≤ 122) ∨ n = 45 ∨ n = 46))
+
+/-- A config variable name starts with an ASCII letter. -/
+def configKeyFirstByte (n : Nat) : Val :=
+  .bool (decide ((65 ≤ n ∧ n ≤ 90) ∨ (97 ≤ n ∧ n ≤ 122)))
+
+/-- Config variable names admit ASCII alphanumerics and hyphen. -/
+def configKeyNameByte (n : Nat) : Val :=
+  .bool (decide ((48 ≤ n ∧ n ≤ 57) ∨ (65 ≤ n ∧ n ≤ 90) ∨ (97 ≤ n ∧ n ≤ 122) ∨ n = 45))
+
+/-- A loose object header declares its payload size in ASCII decimal. -/
+def objectSizeDigit (n : Nat) : Val := .bool (decide (48 ≤ n ∧ n ≤ 57))
+
+/-- NUL, line feed and the angle brackets would delimit or end an identity field. -/
+def identityForbidden (n : Nat) : Val := .bool ([0, 10, 60, 62].contains n)
+
+/-- NUL ends a reflog message, and space, tab, line feed and carriage return collapse. -/
+def reflogMessageByte (n : Nat) : Val := .bool (!([0, 9, 10, 13, 32].contains n))
+
 /-- The upper half of the byte alphabet marks the final octopus parent. -/
 def terminalEdge (n : Nat) : Val := .bool (decide (128 ≤ n))
 
@@ -115,9 +136,15 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::bundle::capability_key_byte" bundleKeyByte ∧
     returnsByteFunction p "rust-path-v1::bundle::capability_value_byte" bundleValueByte ∧
     returnsByteFunction p "rust-path-v1::commit_graph::last_edge" terminalEdge ∧
+    returnsByteFunction p "rust-path-v1::config::key_first_byte" configKeyFirstByte ∧
+    returnsByteFunction p "rust-path-v1::config::key_name_byte" configKeyNameByte ∧
+    returnsByteFunction p "rust-path-v1::config::section_name_byte" configSectionNameByte ∧
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
     returnsByteFunction p "rust-path-v1::merge::binary_byte" mergeBinary ∧
     returnsByteFunction p "rust-path-v1::merge::select_entry" mergeChoice ∧
+    returnsByteFunction p "rust-path-v1::object::header_size_digit" objectSizeDigit ∧
+    returnsByteFunction p "rust-path-v1::object::identity_forbidden_byte" identityForbidden ∧
+    returnsByteFunction p "rust-path-v1::object::reflog_message_byte" reflogMessageByte ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
     returnsByteFunction p "rust-path-v1::pack::entry_type" packType ∧
     returnsByteFunction p "rust-path-v1::pack::size_nibble" packSizeNibble ∧

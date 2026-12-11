@@ -289,6 +289,17 @@ pattern operators are unsupported. Paths accept literal names, directory
 prefixes and globs. Search and patch context matching have fixed work budgets.
 Grep counts lines present in the file. Some C Git regex searches can also
 report a zero-length match after the final newline.
+Escapes whose meaning depends on the platform regex library (`\w`, `\s`,
+`\b`, `\<`, `\>`, `\d`, backreferences and other backslash-letter or digit
+escapes) are refused with exit 128 in basic and extended patterns, including
+`log --grep`, instead of matching a literal letter. With `-A`, `-B`, `-C` or
+`--break`, C Git 2.56 can omit or reorder binary-match notices; rgit reports
+each matching binary file once in path order.
+
+`-m` reasons, including those containing line feeds or carriage returns,
+are recorded in C Git's one-line form in both reference backends. The
+message ends at NUL, and each run of space, tab, line feed or carriage
+return becomes one space, with leading and trailing runs dropped.
 
 Files-ref batches prepare all checks and acquire publication locks before
 committing. Each files-ref rename remains separately visible to readers and
@@ -1096,6 +1107,11 @@ can complete the ref update by repeating the request after removing the
 interrupted writer's stale locks. Linked-worktree reftable expiry is outside
 the supported repository shapes.
 
+Pruning keeps objects reachable from every worktree's HEAD, index and private
+refs (`refs/bisect`, `refs/worktree`, `refs/rewritten`), including when run
+from a linked worktree. C Git 2.56 can prune objects reachable only from
+another worktree's private refs; rgit retains them.
+
 - Native maintenance supports SHA-1 and SHA-256 with files or reftable refs.
   Repack writes pack v2, index v2 with 64-bit offsets where required, and
   optional v1 multi-pack indexes. Repack, GC, bundle and transport share a
@@ -1468,6 +1484,9 @@ before `--continue`. The private journal records step progress, labels,
 and rewrites. `--abort` restores the original checkout, and `--skip` skips
 stopped conflict steps. A failed or interrupted `exec` can be continued or
 skipped. See [ADR-0007](decisions/0007-hardened-external-execution.md).
+An `update-ref` todo line naming a branch that does not exist yet is
+refused with exit 128 before any ref or rebase state changes; C Git creates
+the branch.
 
 Interactive mode accepts explicit commit IDs in the todo. A root rebase
 without `--onto` must start with the original root commit. Automatic
@@ -1568,6 +1587,12 @@ An explicit file selector defaults to no expansion. `--includes` and
 including file and `~/` expands to the operator's home. Supported include
 conditions are `gitdir:`, `gitdir/i:`, `onbranch:`, and
 `hasconfig:remote.*.url:`.
+
+Config syntax treats only space, tab, carriage return and line feed as
+whitespace. Form feed is an ordinary byte, so it is kept in values and makes
+a name or header invalid. A comment may follow a value but not a bare key:
+`flag #note` and `flag;note` are syntax errors, as in C Git. Section, key and
+first-key bytes follow the Anneal-verified `rgit_kernel::config` predicates.
 
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,
