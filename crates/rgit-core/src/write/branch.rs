@@ -525,7 +525,20 @@ impl LocalRepository {
         if old == new {
             return Ok(());
         }
-        let replaced = self.direct_ref(&new)?;
+        // C Git frees the old path through a temporary name before creating
+        // the nested one; rgit has no such recovery journal, so it refuses
+        // before any write.
+        if is_parent(&old, &new) || is_parent(&new, &old) {
+            return Err(Error::UnsupportedCapability(
+                "renaming a branch to a name nested with its old name",
+            ));
+        }
+        // A file where `new` needs a directory is a name conflict, reported
+        // by the new-branch preflight below rather than as an I/O failure.
+        let replaced = match self.direct_ref(&new) {
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotADirectory => None,
+            result => result?,
+        };
         if replaced.is_some() && !force {
             return Err(WorkflowError::BranchExists(new).into());
         }
@@ -876,6 +889,15 @@ impl Packed {
         self.refs.get(name).copied()
     }
 
+    /// The first packed name below the directory `dir` (which ends in `/`).
+    pub(super) fn first_under(&self, dir: &[u8]) -> Option<&[u8]> {
+        self.refs
+            .range::<[u8], _>((std::ops::Bound::Included(dir), std::ops::Bound::Unbounded))
+            .next()
+            .map(|(name, _)| name.as_slice())
+            .filter(|name| name.starts_with(dir))
+    }
+
     pub(super) fn into_ids(self) -> BTreeMap<Vec<u8>, Oid> {
         self.refs
     }
@@ -1147,6 +1169,23 @@ impl<'a> ReftableBranches<'a> {
                 let head = live(table, HEAD);
                 if head == Some(RefValue::Symbolic(new.clone())) {
                     return Err(crate::reftable::Error::Conflict(new.clone()));
+                }
+                // The new name must not nest with a live ref other than a
+                // renamed source, as for every other reftable update.
+                for row in &table.refs {
+                    let live_ref = matches!(
+                        &row.record,
+                        Record::Ref { value, .. } if *value != RefValue::Deletion
+                    );
+                    if live_ref
+                        && !(kind == Transfer::Rename && row.key == old)
+                        && (is_parent(&row.key, &new) || is_parent(&new, &row.key))
+                    {
+                        return Err(crate::reftable::Error::Unavailable {
+                            name: new.clone(),
+                            existing: row.key.clone(),
+                        });
+                    }
                 }
                 let moves_head =
                     kind == Transfer::Rename && head == Some(RefValue::Symbolic(old.clone()));

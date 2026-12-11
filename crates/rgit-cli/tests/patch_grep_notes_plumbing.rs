@@ -558,6 +558,7 @@ fn native_apfs_apply_and_am_refuse_stale_mapped_preimages() {
     eprintln!("SKIP apply and am live/final-unmap requires native APFS");
 }
 
+// upstream=t4151
 #[test]
 fn am_abort_skip_and_manual_resolution_handle_a_stopped_series() -> Result {
     for hash in FORMATS {

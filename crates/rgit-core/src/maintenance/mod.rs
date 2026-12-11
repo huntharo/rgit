@@ -158,6 +158,31 @@ impl<'a> Storage<'a> {
         Ok(roots)
     }
 
+    /// Like [`Self::refs`], but a defective reference is returned beside
+    /// the roots of every other reference instead of failing them all.
+    /// The named roots are each reference (then `HEAD`) and its target.
+    fn fsck_refs(&self) -> Result<(Roots, NamedRoots, crate::store::refs::RefDefects), Error> {
+        let mut roots = Vec::new();
+        let mut named = Vec::new();
+        let head = self.repo.inner.head_id()?;
+        if let Some(head) = head {
+            push_root(&mut roots, head, Some(ObjectKind::Commit))?;
+        }
+        let (references, defects) = self.repo.inner.fsck_references()?;
+        for reference in references {
+            let expected = reference
+                .name
+                .starts_with(b"refs/heads/")
+                .then_some(ObjectKind::Commit);
+            push_root(&mut roots, reference.oid, expected)?;
+            named.push((reference.name, reference.oid));
+        }
+        if let Some(head) = head {
+            named.push((b"HEAD".to_vec(), head));
+        }
+        Ok((roots, named, defects))
+    }
+
     fn stack(&self) -> Result<Option<Stack>, Error> {
         Ok(self.repo.inner.transport_reftable()?)
     }
@@ -407,6 +432,9 @@ impl<'a> Storage<'a> {
         Ok(reached)
     }
 }
+
+/// Reference names with the object each names.
+type NamedRoots = Vec<(Vec<u8>, Oid)>;
 
 fn push_root(roots: &mut Roots, id: Oid, kind: Option<ObjectKind>) -> Result<(), Error> {
     if !ObjectId::from(id).is_null() {

@@ -47,6 +47,10 @@ pub struct AddOptions {
     pub update: bool,
     pub all: bool,
     pub force: bool,
+    /// Restage tracked files through the current clean conversion, even
+    /// where the staged blob keeps CRLF line endings (`add --renormalize`,
+    /// which implies `update`).
+    pub renormalize: bool,
 }
 
 /// Why `add` refused; carried as the source of [`Error::Other`].
@@ -159,6 +163,7 @@ struct AddConfig {
     resolve_conflicts: bool,
     tracked_only: bool,
     force: bool,
+    renormalize: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -284,6 +289,7 @@ impl Repository {
                 lenient.push(false);
             }
         }
+        let update = options.update || options.renormalize;
         if pathspecs.is_empty() {
             if options.all || options.update {
                 pathspecs.push(Vec::new());
@@ -292,8 +298,9 @@ impl Repository {
                 return Ok(AddOutcome::default());
             }
         }
-        config.tracked_only = options.update;
+        config.tracked_only = update;
         config.force = options.force;
+        config.renormalize = options.renormalize;
         // Every root is opened before the first mutation; all worktree, Git
         // directory and object access below is relative to these handles.
         let worktree = self.worktree_anchor()?;
@@ -386,6 +393,7 @@ impl Repository {
             resolve_conflicts: false,
             tracked_only: false,
             force: false,
+            renormalize: false,
         })
     }
 
@@ -641,7 +649,8 @@ impl Repository {
             };
             let decoded = conversion.encoding.decode(data)?;
             let mut keep_crlf = false;
-            if conversion.automatic_crlf(&decoded)
+            if !config.renormalize
+                && conversion.automatic_crlf(&decoded)
                 && let Some(entry) = tracked
                     .get(path)
                     .and_then(|slot| slot.stage0)

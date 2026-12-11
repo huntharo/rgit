@@ -1252,8 +1252,16 @@ fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Resu
         } else {
             fields.insert(0, b"update".to_vec());
         }
-        repo.edit_refs(&[ref_edit(repo, &fields, false)?], &log, || Ok(true))?;
-        Ok(())
+        let edit = ref_edit(repo, &fields, false)?;
+        match repo.edit_refs(&[edit], &log, || Ok(true)) {
+            // C Git reports a refused single deletion as an error, exit 1.
+            Err(error) if args.delete => Err(crate::PathspecReport {
+                message: format!("error: {error}"),
+                code: 1,
+            }
+            .into()),
+            result => result.map(drop).map_err(Into::into),
+        }
     }
 }
 

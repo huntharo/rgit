@@ -666,6 +666,7 @@ fn text(path: &Path) -> Result<&str> {
         .ok_or_else(|| "expected UTF-8 fixture path".into())
 }
 
+// upstream=t2401 upstream=t2406
 #[test]
 fn worktree_lifecycle_matches_independent_git() -> Result {
     for hash in HASHES {

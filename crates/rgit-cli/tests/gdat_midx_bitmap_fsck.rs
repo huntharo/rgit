@@ -306,6 +306,7 @@ fn generation_pruned_ancestry_agrees_with_c_git() -> Result {
     Ok(())
 }
 
+// upstream=t5318
 #[test]
 fn corrupt_generation_data_fails_verify_and_fsck() -> Result {
     for hash in ["sha1", "sha256"] {
@@ -431,6 +432,7 @@ fn compare_bitmap_queries(root: &Path, label: &str) -> Result {
     Ok(())
 }
 
+// upstream=t7705
 #[test]
 fn midx_bitmaps_round_trip_and_answer_rev_list_like_c_git() -> Result {
     for (hash, refs) in SHAPES {

@@ -246,6 +246,7 @@ fn replay_commits_match_c_git() -> Result {
     Ok(())
 }
 
+// upstream=t3407
 #[test]
 fn stopped_replay_can_skip_abort_or_continue() -> Result {
     for hash in ["sha1", "sha256"] {
