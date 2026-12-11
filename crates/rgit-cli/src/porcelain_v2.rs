@@ -4,22 +4,50 @@ use rgit_core::{BranchStatus, StatusReport, TrackedStatus};
 
 use crate::{Result, write_entry_path, write_quoted_path};
 
+pub(crate) struct Options<'a> {
+    pub(crate) version_two: bool,
+    pub(crate) nul: bool,
+    pub(crate) color: bool,
+    /// Show paths relative to this worktree directory (short format only).
+    pub(crate) prefix: Option<&'a [u8]>,
+    /// Count commits ahead and behind; otherwise only report a difference.
+    pub(crate) ahead_behind: bool,
+    /// The short format (not porcelain) marks dirty-only submodules.
+    pub(crate) short: bool,
+}
+
 pub(crate) fn write_status(
     out: &mut impl Write,
     status: StatusReport,
-    version_two: bool,
-    nul: bool,
-    color: bool,
-    short: bool,
+    options: Options<'_>,
 ) -> Result<()> {
+    let Options {
+        version_two,
+        nul,
+        color,
+        prefix,
+        ahead_behind,
+        short,
+    } = options;
+    let display = |path: &[u8]| -> Vec<u8> {
+        match prefix {
+            Some(prefix) => crate::status_cli::relative(prefix, path),
+            None => path.to_vec(),
+        }
+    };
     if let Some(branch) = status.branch {
         if version_two {
-            write_branch(out, branch, nul)?;
+            write_branch(out, branch, nul, ahead_behind)?;
         } else {
-            write_short_branch(out, branch, nul)?;
+            write_short_branch(out, branch, nul, ahead_behind)?;
         }
     }
-    for tracked in status.tracked {
+    // Porcelain v2 lists unmerged entries after the other tracked entries.
+    let mut tracked = status.tracked;
+    if version_two {
+        tracked.sort_by_key(|tracked| tracked.stages.is_some());
+    }
+    for tracked in tracked {
         if version_two {
             write_tracked(out, &tracked, nul)?;
         } else {
@@ -58,12 +86,12 @@ pub(crate) fn write_status(
                     write_entry_path(out, &entry.path, true, false)?;
                     write_entry_path(out, &rename.from, true, false)?;
                 } else {
-                    write_quoted_path(out, &rename.from, false, true)?;
+                    write_quoted_path(out, &display(&rename.from), false, true)?;
                     out.write_all(b" -> ")?;
-                    write_entry_path(out, &entry.path, false, true)?;
+                    write_entry_path(out, &display(&entry.path), false, true)?;
                 }
             } else {
-                write_entry_path(out, &entry.path, nul, true)?;
+                write_entry_path(out, &display(&entry.path), nul, true)?;
             }
         }
     }
@@ -75,13 +103,18 @@ pub(crate) fn write_status(
                 color.then_some(b"\x1b[31m"),
                 &prefix[usize::from(version_two)..],
             )?;
-            write_entry_path(out, &path, nul, !version_two)?;
+            write_entry_path(out, &display(&path), nul, !version_two)?;
         }
     }
     Ok(())
 }
 
-fn write_branch(out: &mut impl Write, branch: BranchStatus, nul: bool) -> Result<()> {
+fn write_branch(
+    out: &mut impl Write,
+    branch: BranchStatus,
+    nul: bool,
+    ahead_behind: bool,
+) -> Result<()> {
     let end = [if nul { 0 } else { b'\n' }];
     out.write_all(b"# branch.oid ")?;
     match branch.id {
@@ -98,13 +131,22 @@ fn write_branch(out: &mut impl Write, branch: BranchStatus, nul: bool) -> Result
         out.write_all(&end)?;
     }
     if let Some((ahead, behind)) = branch.ahead_behind {
-        write!(out, "# branch.ab +{ahead} -{behind}")?;
+        if ahead_behind || (ahead, behind) == (0, 0) {
+            write!(out, "# branch.ab +{ahead} -{behind}")?;
+        } else {
+            out.write_all(b"# branch.ab +? -?")?;
+        }
         out.write_all(&end)?;
     }
     Ok(())
 }
 
-fn write_short_branch(out: &mut impl Write, branch: BranchStatus, nul: bool) -> Result<()> {
+fn write_short_branch(
+    out: &mut impl Write,
+    branch: BranchStatus,
+    nul: bool,
+    ahead_behind: bool,
+) -> Result<()> {
     out.write_all(b"## ")?;
     match branch.name {
         None => out.write_all(b"HEAD (no branch)")?,
@@ -119,6 +161,7 @@ fn write_short_branch(out: &mut impl Write, branch: BranchStatus, nul: bool) -> 
                 match branch.ahead_behind {
                     None => out.write_all(b" [gone]")?,
                     Some((0, 0)) => {}
+                    Some(_) if !ahead_behind => out.write_all(b" [different]")?,
                     Some((ahead, 0)) => write!(out, " [ahead {ahead}]")?,
                     Some((0, behind)) => write!(out, " [behind {behind}]")?,
                     Some((ahead, behind)) => write!(out, " [ahead {ahead}, behind {behind}]")?,

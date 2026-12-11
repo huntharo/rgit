@@ -115,12 +115,7 @@ impl Repository {
             _ => None,
         };
         if let Some(stack) = self.inner.transport_reftable()? {
-            if expected_head.is_some() {
-                return Err(Error::UnsupportedCapability(
-                    "pinned HEAD update on reftable",
-                ));
-            }
-            self.edit_table(&stack, edits, log, logging, decide)
+            self.edit_table(&stack, edits, log, logging, expected_head, decide)
         } else {
             self.edit_files(&anchors, edits, log, logging, expected_head, decide)
         }
@@ -132,6 +127,7 @@ impl Repository {
         edits: &[RefEdit],
         log: &RefLog,
         logging: Option<bool>,
+        expected_head: Option<&[u8]>,
         decide: impl FnOnce() -> Result<bool, Error>,
     ) -> Result<bool, Error> {
         let mut existing = BTreeMap::new();
@@ -157,6 +153,14 @@ impl Repository {
                 _ => None,
             })
         })?;
+        // A pinned HEAD (mailbox replay) must still name the same branch, or
+        // still be detached. The table check below verifies HEAD under lock.
+        let pinned = expected_head.is_some();
+        if expected_head.is_some_and(|name| name != head_target.as_deref().unwrap_or(HEAD)) {
+            return Err(Error::UnsupportedCapability(
+                "HEAD changed during mailbox replay",
+            ));
+        }
         let mut changes = Vec::with_capacity(edits.len());
         let mut checks = Vec::new();
         let mut logs = Vec::new();
@@ -222,7 +226,7 @@ impl Repository {
         }
         // Protect the symbolic HEAD used to choose both the ref and log.
         if let Some(target) = head_target
-            && edits.contains_key(&target)
+            && (edits.contains_key(&target) || pinned)
         {
             checks.push((HEAD.to_vec(), existing.get(HEAD).cloned()));
         }

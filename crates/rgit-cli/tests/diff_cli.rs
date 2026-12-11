@@ -90,8 +90,11 @@ fn diff_patch_and_errors_never_report_partial_success() -> Result {
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
     }
+    // Three revisions form a combined diff, empty when nothing differs.
+    let combined = rgit(root.path(), &["diff", "HEAD", "HEAD", "HEAD"])?;
+    assert_eq!(combined.status.code(), Some(0), "{combined:?}");
+    assert!(combined.stdout.is_empty());
     for args in [
-        vec!["diff", "HEAD", "HEAD", "HEAD"],
         vec!["diff", "--word-diff=bogus"],
         vec!["diff", "--name-only", "--name-status"],
     ] {

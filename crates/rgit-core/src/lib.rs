@@ -161,6 +161,7 @@ pub mod filter;
 pub mod fsmonitor;
 
 pub use branch_query::{BranchListing, BranchSelection, TrackingStatus};
+pub mod combined_diff;
 mod conversion;
 pub mod date_format;
 pub mod dates;
@@ -176,7 +177,8 @@ pub mod pathspec;
 pub mod plumbing;
 mod replace;
 pub use diff::{
-    DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource, SimilarityOptions, rename_stat_path,
+    Combined, DiffChange, DiffEntry, DiffReport, DiffRequest, DiffSource, SimilarityOptions,
+    rename_stat_path,
 };
 pub use diff_no_index::diff_no_index;
 pub use replace::without_objects as without_replace_objects;
@@ -205,6 +207,7 @@ pub use inspection::IndexEntry;
 mod rename;
 pub use rename::Rename;
 mod status;
+pub mod status_long;
 pub use status::{
     BranchStatus, StatusEntry, StatusOptions, StatusReport, StatusVersion, SubmoduleFlags,
     TrackedStatus, UntrackedMode,
@@ -429,6 +432,16 @@ impl Repository {
     pub(crate) fn config_value(&self, key: &str) -> Option<&[u8]> {
         self.config_entry(key)
             .map(|(_, entry)| entry.value.as_deref().unwrap_or_default())
+    }
+
+    /// The configured `merge.conflictStyle`. An unknown style is refused
+    /// before any merge writes.
+    pub fn conflict_style(&self) -> Result<rgit_kernel::merge::ConflictStyle, Error> {
+        match self.config_value("merge.conflictstyle") {
+            None => Ok(rgit_kernel::merge::ConflictStyle::Merge),
+            Some(value) => rgit_kernel::merge::ConflictStyle::parse(value)
+                .ok_or(Error::UnsupportedCapability("unknown merge.conflictStyle")),
+        }
     }
 
     /// A repository-local configuration value as raw bytes, if set.

@@ -59,6 +59,17 @@ pub struct DiffRequest<'a> {
     /// `core.whitespace` from the caller's full config stack; None reads the
     /// repository configuration.
     pub whitespace: Option<crate::diff_options::WhitespaceRules>,
+    /// How unmerged worktree paths render in patches.
+    pub combined: Combined,
+}
+
+/// Combined diff density: `--cc` (the default for unmerged paths) omits
+/// hunks taken unchanged from one parent; `-c` shows every changed hunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Combined {
+    #[default]
+    Dense,
+    Full,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -168,6 +179,7 @@ impl Repository {
                 check: false,
                 submodule: crate::submodule::SubmoduleFormat::Short,
                 ignore_submodules: None,
+                combined: Combined::Dense,
                 whitespace: None,
             },
         )?;
@@ -212,6 +224,7 @@ impl Repository {
                 check: false,
                 submodule: crate::submodule::SubmoduleFormat::Short,
                 ignore_submodules: None,
+                combined: Combined::Dense,
                 whitespace: None,
             },
             true,
@@ -263,6 +276,7 @@ impl Repository {
         let index;
         let new;
         let mut versions = BTreeMap::new();
+        let mut unmerged_worktree = BTreeMap::<Vec<u8>, Option<Version>>::new();
         let mut legacy = None;
         let mut conversion_warnings = Vec::new();
         // Gitlink worktree state: (modified, untracked) by path.
@@ -346,6 +360,13 @@ impl Repository {
                         }
                     };
                     if entry.stage != 0 {
+                        if style == HistoryDiff::Patch
+                            && matches!(source, IndexToWorktree)
+                            && !unmerged_worktree.contains_key(&entry.path)
+                        {
+                            let version = worktree.version(entry)?;
+                            unmerged_worktree.insert(entry.path.clone(), version);
+                        }
                         working.push(entry.clone());
                     } else if let Some((code, version)) = change {
                         if let Some(version) = version {
@@ -383,8 +404,21 @@ impl Repository {
             .filter(|entry| entry.stage != 0 && selected(&entry.path))
             .map(|entry| entry.path.clone())
             .collect();
-        if style != HistoryDiff::None && !conflicts.is_empty() {
+        let combined_worktree = style == HistoryDiff::Patch && matches!(source, IndexToWorktree);
+        if style != HistoryDiff::None && !conflicts.is_empty() && !combined_worktree {
             return Err(Error::UnsupportedCapability("combined conflict patches"));
+        }
+        let mut stages = BTreeMap::<Vec<u8>, [Option<IndexEntry>; 3]>::new();
+        if combined_worktree {
+            for entry in new.iter().filter(|entry| conflicts.contains(&entry.path)) {
+                if let Some(slot) = stages
+                    .entry(entry.path.clone())
+                    .or_default()
+                    .get_mut(entry.stage.saturating_sub(1) as usize)
+                {
+                    *slot = Some(entry.clone());
+                }
+            }
         }
         let mut changes: Vec<_> = legacy
             .unwrap_or_else(|| {
@@ -574,6 +608,19 @@ impl Repository {
                 }
             } else {
                 report.different = true;
+                if change.code == b'U'
+                    && combined_worktree
+                    && let Some(stages) = stages.get(path)
+                {
+                    render_unmerged(
+                        &mut report.diff.patch,
+                        path,
+                        stages,
+                        unmerged_worktree.remove(path).flatten(),
+                        &mut objects,
+                        &options,
+                    )?;
+                }
             }
             if request.raw || style == HistoryDiff::Stat {
                 report.raw.push(raw_row(
@@ -1610,6 +1657,7 @@ pub(crate) fn render_classified(
             check: false,
             submodule: crate::submodule::SubmoduleFormat::Short,
             ignore_submodules: None,
+            combined: Combined::Dense,
             whitespace: None,
         },
     )?;
@@ -1744,6 +1792,102 @@ fn render_pair(
         }
         PatchText::Default => TextChanges::new(old_data, new_data, options).write_patch(output)?,
     }
+    Ok(())
+}
+
+/// Render one unmerged path as Git's combined worktree patch against the
+/// "ours" and "theirs" stages.
+fn render_unmerged(
+    output: &mut Vec<u8>,
+    path: &[u8],
+    stages: &[Option<IndexEntry>; 3],
+    worktree: Option<Version>,
+    objects: &mut InspectionObjects,
+    request: &DiffRequest<'_>,
+) -> Result<(), Error> {
+    let (Some(ours), Some(theirs)) = (&stages[1], &stages[2]) else {
+        output.extend_from_slice(b"* Unmerged path ");
+        output.extend_from_slice(path);
+        output.push(b'\n');
+        return Ok(());
+    };
+    let dense = request.combined == Combined::Dense;
+    let label = path.to_vec();
+    let parents = [diff_blob(objects, ours)?, diff_blob(objects, theirs)?];
+    let result_data = worktree
+        .as_ref()
+        .map_or(&[][..], |version| version.data.as_slice());
+    if parents
+        .iter()
+        .any(|parent| is_binary(&parent.data, result_data))
+    {
+        return Err(Error::UnsupportedCapability("binary combined diff"));
+    }
+    let hunks = crate::combined_diff::combined_hunks(
+        &[
+            crate::combined_diff::CombinedSide {
+                data: &parents[0].data,
+            },
+            crate::combined_diff::CombinedSide {
+                data: &parents[1].data,
+            },
+        ],
+        result_data,
+        dense,
+        request.content.context,
+        request.content.algorithm.unwrap_or_default(),
+    );
+    output.extend_from_slice(if dense {
+        b"diff --cc ".as_slice()
+    } else {
+        b"diff --combined "
+    });
+    output.extend_from_slice(&label);
+    output.push(b'\n');
+    let abbreviate = |id: ObjectId| {
+        let text = id.to_string();
+        let len = request
+            .content
+            .abbreviation
+            .unwrap_or(text.len())
+            .clamp(4, text.len());
+        text[..len].to_owned()
+    };
+    let null = ObjectId::null(ours.id.kind());
+    writeln!(
+        output,
+        "index {},{}..{}",
+        abbreviate(ours.id),
+        abbreviate(theirs.id),
+        abbreviate(null)
+    )?;
+    match &worktree {
+        None => {
+            writeln!(
+                output,
+                "deleted file mode {:06o},{:06o}",
+                ours.mode, theirs.mode
+            )?;
+            output.extend_from_slice(b"--- a/");
+            output.extend_from_slice(&label);
+            output.extend_from_slice(b"\n+++ /dev/null\n");
+            return Ok(());
+        }
+        Some(version) if version.mode != ours.mode || version.mode != theirs.mode => {
+            writeln!(
+                output,
+                "mode {:06o},{:06o}..{:06o}",
+                ours.mode, theirs.mode, version.mode
+            )?;
+        }
+        Some(_) => {}
+    }
+    output.extend_from_slice(b"--- a/");
+    output.extend_from_slice(&label);
+    output.extend_from_slice(b"\n+++ b/");
+    output.extend_from_slice(&label);
+    output.push(b'\n');
+    output.extend_from_slice(&hunks);
     Ok(())
 }
 

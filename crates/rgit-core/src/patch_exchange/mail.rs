@@ -9,38 +9,100 @@ pub(crate) struct Mail {
     pub(crate) author: Signature,
     pub(crate) message: Vec<u8>,
     pub(crate) files: Vec<super::FilePatch>,
+    /// The `Message-ID` header without surrounding whitespace.
+    pub(crate) message_id: Option<Vec<u8>>,
 }
 
-pub fn mail_header(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+/// Mailbox splitting and message extraction choices (`git am` flags).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MailOptions {
+    /// Keep a carriage return before each line feed (`--keep-cr`).
+    pub keep_cr: bool,
+    /// Drop the message body up to and including a scissors line.
+    pub scissors: bool,
+}
+
+/// The RFC 2047 context of a header value: an address phrase must also
+/// encode punctuation, while a subject keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderKind {
+    Subject,
+    Address,
+}
+
+/// Encode a header value as Git's patch mail does. Plain ASCII stays as is
+/// (an address phrase with specials is quoted). Other text becomes UTF-8
+/// `Q` encoded words, folded so no line exceeds 76 columns, counting from
+/// `column` on the first line.
+pub fn encode_header(bytes: &[u8], kind: HeaderKind, column: usize) -> Result<Vec<u8>, Error> {
     if bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err(invalid());
     }
     if bytes.is_ascii() && !bytes.windows(2).any(|pair| pair == b"=?") {
+        if kind == HeaderKind::Address && bytes.iter().any(|byte| b"()<>[]:;@\\,.\"".contains(byte))
+        {
+            let mut quoted = vec![b'"'];
+            for &byte in bytes {
+                if matches!(byte, b'"' | b'\\') {
+                    quoted.push(b'\\');
+                }
+                quoted.push(byte);
+            }
+            quoted.push(b'"');
+            return Ok(quoted);
+        }
         return Ok(bytes.to_vec());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let mut output = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let mut end = rest.len().min(42);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
+    const START: &[u8] = b"=?UTF-8?q?";
+    let mut output = START.to_vec();
+    let mut line = column + START.len();
+    let special = |byte: u8| {
+        !(0x20..0x7f).contains(&byte)
+            || b"=?_ ".contains(&byte)
+            || (kind == HeaderKind::Address
+                && !(byte.is_ascii_alphanumeric() || b"!*+-/".contains(&byte)))
+    };
+    let mut buffer = [0u8; 4];
+    for character in text.chars() {
+        let mut chunk = Vec::new();
+        for &byte in character.encode_utf8(&mut buffer).as_bytes() {
+            if special(byte) {
+                chunk.extend_from_slice(format!("={byte:02X}").as_bytes());
+            } else {
+                chunk.push(byte);
+            }
         }
-        if !output.is_empty() {
-            output.extend_from_slice(b"\n ");
+        if line + chunk.len() + 2 > 76 {
+            output.extend_from_slice(b"?=\n ");
+            output.extend_from_slice(START);
+            line = 1 + START.len();
         }
-        output.extend_from_slice(
-            format!("=?UTF-8?B?{}?=", STANDARD.encode(&rest.as_bytes()[..end])).as_bytes(),
-        );
-        rest = &rest[end..];
+        output.extend_from_slice(&chunk);
+        line += chunk.len();
     }
+    output.extend_from_slice(b"?=");
     Ok(output)
 }
 
-pub(crate) fn read_mbox(input: &[u8]) -> Result<Vec<Mail>, Error> {
+/// Encode a subject that starts right after `Subject: `.
+pub fn mail_header(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    encode_header(bytes, HeaderKind::Subject, b"Subject: ".len())
+}
+
+pub(crate) fn read_mbox_with(input: &[u8], options: MailOptions) -> Result<Vec<Mail>, Error> {
     if input.len() > super::PATCH_LIMIT || input.contains(&0) {
         return Err(invalid());
     }
+    // Like Git's mailsplit, drop the CR of each CRLF line unless asked to
+    // keep it. Encoded bodies are decoded afterwards and keep their bytes.
+    let stripped;
+    let input = if options.keep_cr || !input.windows(2).any(|pair| pair == b"\r\n") {
+        input
+    } else {
+        stripped = strip_cr(input);
+        stripped.as_slice()
+    };
     let mut mail = Vec::new();
     let mut position = 0;
     let mut begin = 0;
@@ -55,7 +117,7 @@ pub(crate) fn read_mbox(input: &[u8]) -> Result<Vec<Mail>, Error> {
             })
         {
             if position > begin {
-                mail.push(parse_mail(&input[begin..position])?);
+                mail.push(parse_mail(&input[begin..position], options)?);
                 if mail.len() >= 10_000 {
                     return Err(invalid());
                 }
@@ -65,7 +127,7 @@ pub(crate) fn read_mbox(input: &[u8]) -> Result<Vec<Mail>, Error> {
         position += line.len();
     }
     if begin < input.len() {
-        mail.push(parse_mail(&input[begin..])?);
+        mail.push(parse_mail(&input[begin..], options)?);
     }
     if mail.is_empty() {
         return Err(invalid());
@@ -73,7 +135,79 @@ pub(crate) fn read_mbox(input: &[u8]) -> Result<Vec<Mail>, Error> {
     Ok(mail)
 }
 
-fn parse_mail(raw: &[u8]) -> Result<Mail, Error> {
+fn strip_cr(input: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len());
+    for line in input.split_inclusive(|&byte| byte == b'\n') {
+        match line.strip_suffix(b"\r\n") {
+            Some(body) => {
+                output.extend_from_slice(body);
+                output.push(b'\n');
+            }
+            None => output.extend_from_slice(line),
+        }
+    }
+    output
+}
+
+/// A scissors line: a run of dashes with at least one `>8`, `8<`, `>%` or
+/// `%<` mark that spans at least eight columns, whose blank gaps are short
+/// next to the perforation. Text around the run is a comment.
+pub(crate) fn is_scissors(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    let (mut marks, mut perforation) = (0usize, 0usize);
+    let (mut gap, mut widest) = (0usize, 0usize);
+    let (mut start, mut end) = (None, 0usize);
+    let mut index = 0;
+    while index < line.len() {
+        let width = if matches!(
+            line.get(index..index + 2),
+            Some(b">8" | b"8<" | b">%" | b"%<")
+        ) {
+            marks += 1;
+            2
+        } else if line[index] == b'-' {
+            1
+        } else {
+            if line[index].is_ascii_whitespace() {
+                gap += usize::from(start.is_some());
+            } else {
+                gap = 0;
+            }
+            index += 1;
+            continue;
+        };
+        perforation += width;
+        start.get_or_insert(index);
+        widest = widest.max(gap);
+        gap = 0;
+        index += width;
+        end = index;
+    }
+    marks > 0 && start.is_some_and(|start| end - start >= 8) && widest * 2 < perforation
+}
+
+/// Git's `stripspace`: trim trailing whitespace, collapse blank-line runs,
+/// drop leading and trailing blank lines and end with one newline.
+pub(crate) fn stripspace(message: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(message.len() + 1);
+    let mut blank = false;
+    for line in message.split(|&byte| byte == b'\n') {
+        let line = line.trim_ascii_end();
+        if line.is_empty() {
+            blank = !output.is_empty();
+            continue;
+        }
+        if blank {
+            output.push(b'\n');
+            blank = false;
+        }
+        output.extend_from_slice(line);
+        output.push(b'\n');
+    }
+    output
+}
+
+fn parse_mail(raw: &[u8], options: MailOptions) -> Result<Mail, Error> {
     let mut headers = Vec::<(&[u8], Vec<u8>)>::new();
     let mut offset = 0;
     let mut ended = false;
@@ -143,20 +277,17 @@ fn parse_mail(raw: &[u8]) -> Result<Mail, Error> {
         .strip_prefix(b"\"")
         .and_then(|n| n.strip_suffix(b"\""))
         .unwrap_or(name);
-    let author = Signature {
+    let mut author = Signature {
         name: name.to_vec(),
         email: sender[open + 1..close].to_vec(),
         seconds,
         offset_minutes,
     };
     let decoded = decode_header(header(b"Subject").ok_or_else(invalid)?)?;
-    let mut subject = decoded.trim_ascii();
-    while subject.starts_with(b"[") {
-        let Some(end) = subject.find_byte(b']') else {
-            break;
-        };
-        subject = subject[end + 1..].trim_ascii_start();
-    }
+    let mut subject = strip_subject(&decoded).to_vec();
+    let message_id = header(b"Message-ID")
+        .map(|value| value.trim_ascii().to_vec())
+        .filter(|value| !value.is_empty());
     let mut start = 0;
     let mut separator = None;
     let mut diff_start = None;
@@ -170,9 +301,25 @@ fn parse_mail(raw: &[u8]) -> Result<Mail, Error> {
         }
         start += line.len();
     }
-    let start = diff_start.ok_or_else(invalid)?;
-    let text = body[..separator.unwrap_or(start)].trim_ascii_end();
-    let mut message = subject.to_vec();
+    // A mail without a diff is an empty patch; `am --empty` decides.
+    let start = diff_start.unwrap_or(body.len());
+    let mut text = &body[..separator.unwrap_or(start)];
+    if options.scissors {
+        let mut offset = 0;
+        let mut cut = None;
+        for line in text.split_inclusive(|&byte| byte == b'\n') {
+            offset += line.len();
+            if is_scissors(line) {
+                cut = Some(offset);
+            }
+        }
+        if let Some(cut) = cut {
+            text = &text[cut..];
+        }
+    }
+    text = in_body_headers(text, &mut subject, &mut author)?;
+    let text = text.trim_ascii_end();
+    let mut message = subject;
     if !text.is_empty() {
         message.extend_from_slice(b"\n\n");
         for line in text.split_inclusive(|&byte| byte == b'\n') {
@@ -184,11 +331,79 @@ fn parse_mail(raw: &[u8]) -> Result<Mail, Error> {
         }
     }
     message.push(b'\n');
+    let files = if start < body.len() {
+        super::parse(&body[start..], 1, false)?
+    } else {
+        Vec::new()
+    };
     Ok(Mail {
         author,
-        message,
-        files: super::parse(&body[start..], 1, false)?,
+        message: stripspace(&message),
+        files,
+        message_id,
     })
+}
+
+fn strip_subject(decoded: &[u8]) -> &[u8] {
+    let mut subject = decoded.trim_ascii();
+    while subject.starts_with(b"[") {
+        let Some(end) = subject.find_byte(b']') else {
+            break;
+        };
+        subject = subject[end + 1..].trim_ascii_start();
+    }
+    subject
+}
+
+/// Apply `From:`, `Subject:` and `Date:` lines at the start of the body, as
+/// Git's mailinfo does, and return the remaining body.
+fn in_body_headers<'a>(
+    mut text: &'a [u8],
+    subject: &mut Vec<u8>,
+    author: &mut Signature,
+) -> Result<&'a [u8], Error> {
+    while let Some(rest) = text.strip_prefix(b"\n") {
+        text = rest;
+    }
+    let mut seen = false;
+    loop {
+        let end = text
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(text.len(), |index| index + 1);
+        let line = text[..end].trim_ascii_end();
+        if let Some(value) = line.strip_prefix(b"Subject:") {
+            *subject = strip_subject(&decode_header(value.trim_ascii())?).to_vec();
+        } else if let Some(value) = line.strip_prefix(b"From:") {
+            let sender = decode_header(value.trim_ascii())?;
+            let open = sender
+                .iter()
+                .rposition(|&b| b == b'<')
+                .ok_or_else(invalid)?;
+            let close = sender
+                .iter()
+                .rposition(|&b| b == b'>')
+                .filter(|&index| index > open)
+                .ok_or_else(invalid)?;
+            let name = sender[..open].trim_ascii();
+            let name = name
+                .strip_prefix(b"\"")
+                .and_then(|n| n.strip_suffix(b"\""))
+                .unwrap_or(name);
+            author.name = name.to_vec();
+            author.email = sender[open + 1..close].to_vec();
+        } else if let Some(value) = line.strip_prefix(b"Date:") {
+            (author.seconds, author.offset_minutes) = rfc_date(value.trim_ascii())?;
+        } else {
+            break;
+        }
+        seen = true;
+        text = &text[end..];
+    }
+    if seen && let Some(rest) = text.strip_prefix(b"\n") {
+        text = rest;
+    }
+    Ok(text)
 }
 
 fn decode_base64(bytes: &[u8]) -> Result<Vec<u8>, Error> {
@@ -325,6 +540,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scissors_lines_match_git_mailinfo_observations() {
+        for (line, expected) in [
+            ("-- >8 --", true),
+            ("->8-", false),
+            ("-->8--", false),
+            ("--->8", false),
+            (" -- 8< -- ", true),
+            (">8", false),
+            ("-- >8 -- cut here -- >8 --", true),
+            ("- - >8 - -", true),
+            ("--------", false),
+            ("-- >% --", true),
+            ("abc -- >8 -- def", true),
+            ("--    >8    --", false),
+            ("--   >8   --", false),
+            ("abcdefghijklmnop -- >8 --", true),
+            ("-- >8 --   tail   text", true),
+        ] {
+            assert_eq!(is_scissors(line.as_bytes()), expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn stripspace_trims_and_collapses() {
+        assert_eq!(
+            stripspace(b"\n\nsubject  \n\n\n\nbody\t\n\n"),
+            b"subject\n\nbody\n"
+        );
+        assert_eq!(stripspace(b""), b"");
+    }
+
+    #[test]
     fn mbox_header_folding_and_encoding_matrix() -> Result<(), Error> {
         let separator =
             |oid: &[u8]| [b"From ".as_slice(), oid, b" Mon Sep 17 00:00:00 2001\n"].concat();
@@ -346,7 +593,7 @@ mod tests {
                 (b"=?ISO-8859-1?Q?unsupported?=", None),
             ] {
                 let input = [envelope.as_slice(), prefix, subject, patch].concat();
-                let parsed = read_mbox(&input);
+                let parsed = read_mbox_with(&input, MailOptions::default());
                 if let Some(expected) = expected {
                     let mails = parsed?;
                     assert_eq!(mails.len(), 1);

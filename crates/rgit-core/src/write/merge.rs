@@ -1424,7 +1424,7 @@ impl<'a> History<'a> {
                 &self.local.tree(Some(base))?,
                 &merged.worktree,
                 &self.local.tree(Some(tip))?,
-                &state.label,
+                (&abbrev(base)?, &state.label),
                 Some(&merged.blobs),
                 state.strategy,
             )?;
@@ -1651,6 +1651,19 @@ impl<'a> History<'a> {
                 let (base, theirs) = (change.base, change.theirs);
                 (base, theirs, self.replay_request(state, change)?, None)
             };
+            let base_label = match (state.kind, state.control()) {
+                (HistoryKind::Merge, _) | (_, Some(Control::Merge { .. })) => {
+                    base.map(abbrev).transpose()?.unwrap_or_default()
+                }
+                (HistoryKind::Revert, _) => {
+                    replay_label(&self.db, HistoryKind::CherryPick, target)?
+                }
+                _ => [
+                    b"parent of ".as_slice(),
+                    &replay_label(&self.db, HistoryKind::CherryPick, target)?,
+                ]
+                .concat(),
+            };
             let base = self.local.tree(base)?;
             let theirs = self.local.tree(theirs)?;
             let theirs_label = if state.kind == HistoryKind::Merge {
@@ -1666,7 +1679,7 @@ impl<'a> History<'a> {
                     &base,
                     &ours,
                     &theirs,
-                    &theirs_label,
+                    (&base_label, &theirs_label),
                     None,
                     state.strategy,
                 )?,
@@ -2856,10 +2869,11 @@ impl IntegrationPlan {
         base: &Tree,
         ours: &Tree,
         theirs: &Tree,
-        label: &[u8],
+        (base_label, label): (&[u8], &[u8]),
         pending: Option<&Blobs>,
         strategy: StrategyOptions,
     ) -> Result<Self, Error> {
+        let style = history.repo.conflict_style()?;
         let mut plan = Self::clean(Tree::new());
         let paths: BTreeSet<_> = base
             .keys()
@@ -2923,12 +2937,17 @@ impl IntegrationPlan {
                             *bytes = rule.builtin.clean(decoded, false, false)?.0;
                         }
                     }
-                    let bytes = match merge::merge_blob_with_options(
+                    let labels = merge::MergeLabels {
+                        ours: b"HEAD",
+                        base: base_label,
+                        theirs: label,
+                    };
+                    let bytes = match merge::merge_blob_styled_with_options(
                         &base,
                         &ours,
                         &theirs,
-                        b"HEAD",
-                        label,
+                        labels,
+                        style,
                         strategy.blob_options(),
                     )
                     .map_err(|_| WorkflowError::Limit("three-way line matrix"))?
@@ -3269,6 +3288,10 @@ fn parse_signature(raw: &[u8]) -> Result<Signature, Error> {
     };
     validate_signature(&signature)?;
     Ok(signature)
+}
+
+fn abbrev(id: Oid) -> Result<Vec<u8>, Error> {
+    Ok(id.to_hex()?[..7].to_vec())
 }
 
 fn replay_label(db: &ObjectDatabase, kind: HistoryKind, id: Oid) -> Result<Vec<u8>, Error> {

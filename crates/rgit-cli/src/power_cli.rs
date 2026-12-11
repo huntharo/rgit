@@ -1158,6 +1158,7 @@ fn request_pull(
         submodule: rgit_core::submodule::SubmoduleFormat::Short,
         ignore_submodules: None,
         whitespace: None,
+        combined: rgit_core::Combined::default(),
     };
     let source = || {
         DiffSource::Trees(

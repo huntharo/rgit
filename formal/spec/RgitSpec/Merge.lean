@@ -149,4 +149,55 @@ theorem squash_recovery_converges (cut : SquashCut) :
       ((squashView cut).indexNew = true → squashContinue cut = some (squashView .done)) := by
   cases cut <;> simp [squashView, squashAbort, squashContinue]
 
+/-- `merge.conflictStyle` for one conflict region. `pre` and `suf` are the
+lines both sides share at the region's ends, `left`/`right` the differing
+middles and `base` the whole base range. Markers are opaque tokens. -/
+inductive ConflictStyle where
+  | merge
+  | diff3
+  | zdiff3
+  deriving DecidableEq
+
+structure Region (α : Type) where
+  pre : List α
+  left : List α
+  right : List α
+  suf : List α
+  base : List α
+
+def renderRegion (start split close mark : α) : ConflictStyle → Region α → List α
+  | .merge, r => r.pre ++ [start] ++ r.left ++ [split] ++ r.right ++ [close] ++ r.suf
+  | .zdiff3, r =>
+      r.pre ++ [start] ++ r.left ++ [mark] ++ r.base ++ [split] ++ r.right ++ [close] ++ r.suf
+  | .diff3, r =>
+      [start] ++ (r.pre ++ r.left ++ r.suf) ++ [mark] ++ r.base ++ [split] ++
+        (r.pre ++ r.right ++ r.suf) ++ [close]
+
+/-- zdiff3 is the merge style with the base section inserted after "ours". -/
+theorem zdiff3_is_merge_with_base (start split close mark : α) (r : Region α) :
+    renderRegion start split close mark .zdiff3 r =
+        (r.pre ++ [start] ++ r.left) ++ ([mark] ++ r.base) ++
+          ([split] ++ r.right ++ [close] ++ r.suf) ∧
+      renderRegion start split close mark .merge r =
+        (r.pre ++ [start] ++ r.left) ++ ([split] ++ r.right ++ [close] ++ r.suf) := by
+  constructor <;> simp [renderRegion]
+
+/-- diff3 keeps each side whole: "ours" follows the opening marker intact. -/
+theorem diff3_keeps_ours_whole (start split close mark : α) (r : Region α) :
+    ∃ rest, renderRegion start split close mark .diff3 r =
+      [start] ++ (r.pre ++ r.left ++ r.suf) ++ rest :=
+  ⟨[mark] ++ r.base ++ [split] ++ (r.pre ++ r.right ++ r.suf) ++ [close],
+    by simp [renderRegion]⟩
+
+/-- Every style shows the same base range, or none for the merge style. -/
+theorem styles_share_the_base (start split close mark : α) (r : Region α) :
+    (∃ head tail, renderRegion start split close mark .zdiff3 r =
+        head ++ [mark] ++ r.base ++ [split] ++ tail) ∧
+      (∃ head tail, renderRegion start split close mark .diff3 r =
+        head ++ [mark] ++ r.base ++ [split] ++ tail) := by
+  constructor
+  · exact ⟨r.pre ++ [start] ++ r.left, r.right ++ [close] ++ r.suf, by simp [renderRegion]⟩
+  · exact ⟨[start] ++ (r.pre ++ r.left ++ r.suf), (r.pre ++ r.right ++ r.suf) ++ [close],
+      by simp [renderRegion]⟩
+
 end RgitSpec.Merge

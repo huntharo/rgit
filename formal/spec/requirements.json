@@ -3222,6 +3222,96 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::native_apfs_mainline_replays_detect_live_and_final_unmapped_changes"
     },
+    "REQ-MERGE-590": {
+      "statement": "merge.conflictStyle merge, diff3 and zdiff3 produce C Git's conflict files, stages and labels for merge, cherry-pick, revert, rebase and merge-tree across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::conflict_styles_match_git_for_history_commands_and_merge_tree"
+    },
+    "REQ-MERGE-591": {
+      "statement": "The zdiff3 conflict layout is the merge layout with the base section inserted after the ours section.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.zdiff3_is_merge_with_base"
+    },
+    "REQ-MERGE-592": {
+      "statement": "The diff3 conflict layout keeps the ours side whole after the opening marker.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.diff3_keeps_ours_whole"
+    },
+    "REQ-MERGE-593": {
+      "statement": "The diff3 and zdiff3 layouts present the same base range between the base and split markers.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Merge.styles_share_the_base"
+    },
+    "REQ-MERGE-594": {
+      "statement": "Seeded conflicts agree on cleanliness across styles, zdiff3 without base sections equals the merge style, and every style resolves to the same ours and theirs files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/conflict_style.rs::seeded_styles_agree_on_cleanliness_sides_and_zdiff3_is_merge_plus_base"
+    },
+    "REQ-MERGE-595": {
+      "statement": "An unknown merge.conflictStyle is refused before any merge write.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::unknown_conflict_style_is_refused_before_any_write"
+    },
+    "REQ-MERGE-596": {
+      "statement": "Combined conflict patches for unmerged worktree paths and combined merge-commit diffs (--cc and -c) match C Git across both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::combined_diffs_match_git_for_conflicts_and_merge_commits"
+    },
+    "REQ-MERGE-597": {
+      "statement": "Seeded combined diffs over unambiguous line sets match C Git for conflicts and resolved merges.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::seeded_combined_diffs_match_git_on_unambiguous_inputs"
+    },
+    "REQ-IDX-590": {
+      "statement": "The long human status format and status pathspecs match C Git for branch, detached, unborn, upstream, stash and in-progress operation states across every status format, both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::long_status_and_pathspecs_match_git_across_states"
+    },
+    "REQ-IDX-591": {
+      "statement": "Long status labels, hints and footers for every unmerged stage combination match C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::long_status_unmerged_kinds_and_hints_match_git"
+    },
+    "REQ-WRITE-590": {
+      "statement": "am three-way fallback, keep-cr, scissors, signoff, message-id and empty-patch handling reach C Git's commits, stages and files on both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::am_options_and_three_way_match_git_on_both_backends"
+    },
+    "REQ-WRITE-591": {
+      "statement": "An am three-way stop interrupted at each publication cut completes through the apply journal and resumes to the uninterrupted result on both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::am_three_way_recovers_from_every_publication_cut"
+    },
+    "REQ-WRITE-592": {
+      "statement": "am --abort after a three-way conflict restores the original branch, index and worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::am_three_way_abort_restores_the_original_branch"
+    },
+    "REQ-WRITE-593": {
+      "statement": "format-patch series numbering, cover letters, threading, rerolls, prefixes, sign-off, base information and header encoding match C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::format_patch_series_options_match_git"
+    },
+    "REQ-APFS-590": {
+      "statement": "am -3 refuses a tracked file changed through a live or unmapped shared mapping before any write on both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::native_apfs_am_three_way_refuses_stale_mapped_preimages"
+    },
     "REQ-MERGE-483": {
       "statement": "With -X ours or -X theirs every conflicting hunk resolves to that side, equal to resolving the default merge's conflict markers to the same side.",
       "tier": "lean_spec",
