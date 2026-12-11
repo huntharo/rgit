@@ -101,6 +101,7 @@ pub(crate) use failpoint::hit as failpoint;
 pub(crate) use index::{MetadataSnapshot, read_info_metadata};
 pub(crate) use lock::LockFile;
 pub(crate) use object::{hash_object, read_inspection_loose};
+pub(crate) use refs::TransportLog;
 #[cfg_attr(unix, allow(unused_imports))]
 pub(crate) use sys::{open_leaf_nofollow, rename_noreplace};
 

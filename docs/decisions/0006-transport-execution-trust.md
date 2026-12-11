@@ -11,7 +11,10 @@ the requested Git service, and read or publish the objects and refs required by
 that service. Transport approval grants no local execution capability.
 
 The HTTP peer can read or modify any unencrypted request and response. HTTP
-supports anonymous transport only. HTTPS verifies certificate chains and host
+supports anonymous transport only. The same holds for the `git://` daemon
+transport ([PWR-482](https://linear.app/pwrdrvr/issue/PWR-482)), which has no
+authentication at all: it is read-only, rejects explicit credentials and is
+refused for push before any connection is opened. HTTPS verifies certificate chains and host
 names through the OS trust store. The platform verifier uses Security.framework
 on macOS, CryptoAPI on Windows, and the system CA bundle on Linux. Explicit
 DER trust anchors supplied through the API replace the platform roots for
@@ -46,7 +49,10 @@ HTTPS agent.
    `insteadOf`. Validate the result through the same allowlist as direct
    input. Helper spellings such as `ext::` and `fd::` are refused, including
    when they originate in a rewrite. Approved endpoints are `http://`,
-   `https://`, `ssh://`, a native path, or a local `file://` URL. Local
+   `https://`, `ssh://`, read-only `git://`, a native path, or a local
+   `file://` URL. Before any effect the endpoint class must also pass
+   `GIT_ALLOW_PROTOCOL`, `protocol.<name>.allow` and `protocol.allow`, with
+   Git's defaults (`always` for the network schemes, `user` for `file`). Local
    endpoints open the exact repository and retain its anchors. Repository
    pointer files and worktrees with a separate common directory are refused.
    A transport that a submodule operation starts is not a user request. It
@@ -58,7 +64,12 @@ HTTPS agent.
    the chain at four. It refuses protocol-relative, cross-origin and
    push/fetch POST redirects. No proxy or cookie state is imported.
 4. Read service advertisements with a bounded pkt-line decoder. Fetch and
-   ls-remote require Git protocol v2. Push requires receive-pack's
+   ls-remote require Git protocol v2, except that a `git://` daemon which
+   ignores the `version=2` request parameter may answer with a v0/v1
+   advertisement. That fallback lists refs and performs a complete fetch
+   (wants, flush, `done`, `NAK`, side-band-64k pack); shallow, filtered and
+   server-option requests are refused. TCP connects and every read and
+   write carry timeouts. Push requires receive-pack's
    `report-status` protocol with explicit old/new IDs. Negotiate one object
    hash. Git v2 shallow requests carry existing cuts and a requested depth.
    Local fetch computes the same cut by counting commit edges from wanted tips.

@@ -731,6 +731,10 @@ impl<'a> RefView<'a> {
     }
 
     fn resolve_name(&self, name: &[u8]) -> Result<Oid, Error> {
+        if name == b"FETCH_HEAD" {
+            return fetch_head(&self.repo.git, self.kind)?
+                .ok_or_else(|| Error::MissingRef(name.to_vec()));
+        }
         if name == b"ORIG_HEAD"
             && let Some(reference) = self.follow(name)?
         {
@@ -762,6 +766,28 @@ impl<'a> RefView<'a> {
             .ok_or_else(|| Error::MissingRef(name.to_vec()))
     }
 }
+
+/// The first record of this worktree's `FETCH_HEAD`, which names the
+/// object a revision lookup of `FETCH_HEAD` resolves to.
+fn fetch_head(git: &Anchor, kind: HashKind) -> Result<Option<Oid>, Error> {
+    let Some(bytes) = read_optional(git, b"FETCH_HEAD", FETCH_HEAD_LIMIT)? else {
+        return Ok(None);
+    };
+    let Some(first) = bytes
+        .split(|&byte| byte == b'\n')
+        .next()
+        .filter(|line| !line.is_empty())
+    else {
+        return Ok(None);
+    };
+    let end = first
+        .iter()
+        .position(|&byte| byte == b'\t' || byte == b' ')
+        .unwrap_or(first.len());
+    oid_from_hex(kind, &first[..end]).map(Some)
+}
+
+const FETCH_HEAD_LIMIT: usize = 64 * 1024 * 1024;
 
 fn dwim(name: &[u8]) -> [Vec<u8>; 6] {
     [

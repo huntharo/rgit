@@ -649,16 +649,7 @@ impl Repository {
                 }
                 Err(error) => return Err(error),
             };
-            let create = match mode {
-                LogMode::Always => true,
-                LogMode::Normal => {
-                    name == b"HEAD"
-                        || name.starts_with(b"refs/heads/")
-                        || name.starts_with(b"refs/remotes/")
-                        || name.starts_with(b"refs/notes/")
-                }
-                LogMode::Never => false,
-            };
+            let create = mode.creates(&name);
             if exists || create {
                 paths.push((target.shared, log));
             }
@@ -696,6 +687,44 @@ enum LogMode {
     Never,
     Normal,
     Always,
+}
+
+impl LogMode {
+    /// Whether an update creates a missing reflog for `name`.
+    fn creates(self, name: &[u8]) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Normal => {
+                name == b"HEAD"
+                    || name.starts_with(b"refs/heads/")
+                    || name.starts_with(b"refs/remotes/")
+                    || name.starts_with(b"refs/notes/")
+            }
+            Self::Never => false,
+        }
+    }
+}
+
+/// Reflog identity and per-reference messages for a transport transaction.
+#[derive(Debug, Clone)]
+pub(crate) struct TransportLog {
+    pub(crate) committer: Signature,
+    pub(crate) messages: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+fn table_has_log(logs: &[crate::reftable::Entry], name: &[u8]) -> Result<bool, Error> {
+    let start = logs.partition_point(|entry| entry.key.as_slice() < name);
+    for entry in &logs[start..] {
+        let (candidate, _) =
+            crate::reftable::split_log_key(&entry.key).map_err(super::branch::boxed)?;
+        if candidate != name {
+            break;
+        }
+        if matches!(entry.record, crate::reftable::Record::Log(Some(_))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) struct RefLocation {
@@ -1127,12 +1156,34 @@ impl Repository {
         protect_head: bool,
         publish_objects: impl FnOnce() -> Result<(), crate::transport::Error>,
     ) -> Result<(), crate::transport::Error> {
+        self.publish_transport_refs_logged(edits, protect_head, None, publish_objects)
+    }
+
+    /// [`Self::publish_transport_refs`] that also records one reflog line for
+    /// each set edit named in `log`, subject to `core.logAllRefUpdates`. Files
+    /// refs append each line under the held reference lock after the objects
+    /// are visible and before that reference is renamed. Reftable writes the
+    /// log records in the same table as the refs.
+    pub(crate) fn publish_transport_refs_logged(
+        &self,
+        edits: &[super::RefEdit],
+        protect_head: bool,
+        transport_log: Option<&TransportLog>,
+        publish_objects: impl FnOnce() -> Result<(), crate::transport::Error>,
+    ) -> Result<(), crate::transport::Error> {
         use super::{RefAction, branch::Packed};
         use crate::transport::Error as TransportError;
 
         if edits.is_empty() {
             return publish_objects();
         }
+        let message = |edit: &super::RefEdit| {
+            transport_log.and_then(|log| {
+                matches!(edit.action, RefAction::Set(_))
+                    .then(|| log.messages.get(&edit.name))
+                    .flatten()
+            })
+        };
         let protect = |head: Option<&[u8]>| -> Result<(), TransportError> {
             if let Some(branch) = head
                 && edits.iter().any(|edit| {
@@ -1147,7 +1198,9 @@ impl Repository {
             }
             Ok(())
         };
+        let reftable = self.inner.transport_reftable()?;
         let mut previous: Option<&[u8]> = None;
+        let mut log_paths = BTreeMap::new();
         for edit in edits {
             let name = edit.name.as_slice();
             if previous.is_some_and(|old| old >= name)
@@ -1160,9 +1213,22 @@ impl Repository {
                 ));
             }
             previous = Some(name);
-            self.ref_location(name)?;
+            let location = self.ref_location(name)?;
             if let RefAction::Set(id) = edit.action {
                 self.check_object_id(id)?;
+            }
+            if message(edit).is_some() && reftable.is_none() {
+                let anchors = RefAnchors::open(self)?;
+                let targets = self.reflog_targets(&anchors, &location, false)?;
+                for (shared, path) in &targets {
+                    let root = if *shared {
+                        &anchors.common
+                    } else {
+                        &anchors.git
+                    };
+                    super::branch::preflight_path(root, path)?;
+                }
+                log_paths.insert(name.to_vec(), targets);
             }
         }
         let expected_id = |expected| match expected {
@@ -1174,10 +1240,20 @@ impl Repository {
             expected: expected_id(edit.expected),
             actual,
         };
-        if let Some(stack) = self.inner.transport_reftable()? {
+        if let Some(stack) = reftable {
             use crate::reftable::{Change, Record, RefValue};
             let mut refs = BTreeMap::new();
+            let mut table_logs = Vec::new();
+            let log_mode = if transport_log.is_some() {
+                self.log_all_ref_updates()?
+            } else {
+                LogMode::Never
+            };
+            let mut logs = Vec::new();
             if let Some(table) = stack.snapshot().map_err(super::branch::boxed)? {
+                if transport_log.is_some() {
+                    table_logs = table.logs;
+                }
                 for entry in table.refs {
                     if let Record::Ref { value, .. } = entry.record
                         && value != RefValue::Deletion
@@ -1219,6 +1295,30 @@ impl Repository {
                         return Err(TransportError::Protocol("unexpected transport verify"));
                     }
                 };
+                if let (Some(log), Some(text), RefAction::Set(new)) =
+                    (transport_log, message(edit), edit.action)
+                    && (log_mode.creates(&edit.name) || table_has_log(&table_logs, &edit.name)?)
+                {
+                    let committer = &log.committer;
+                    let offset = committer.offset_minutes;
+                    logs.push(crate::reftable::LogChange {
+                        name: edit.name.clone(),
+                        value: Some(crate::reftable::LogUpdate {
+                            old: actual
+                                .unwrap_or_else(|| ObjectId::null(self.object_hash()))
+                                .as_bytes()
+                                .to_vec(),
+                            new: new.as_bytes().to_vec(),
+                            name: committer.name.clone(),
+                            email: committer.email.clone(),
+                            seconds: u64::try_from(committer.seconds).map_err(|_| {
+                                Error::UnsupportedCapability("negative reflog time")
+                            })?,
+                            offset_hhmm: (offset / 60 * 100 + offset % 60) as i16,
+                            message: text.clone(),
+                        }),
+                    });
+                }
                 changes.push(Change {
                     name: edit.name.clone(),
                     expected,
@@ -1228,7 +1328,7 @@ impl Repository {
             let mut prerequisite_error = None;
             let publication = stack.update_scripting(
                 &changes,
-                &[],
+                &logs,
                 &checks,
                 self.inner.settings().ignore_case,
                 || {
@@ -1342,7 +1442,29 @@ impl Repository {
                 packed_lock.publish_synced()?;
             }
             for (edit, lock, original, log, log_meta, log_lock) in staged {
-                if matches!(edit.action, RefAction::Set(_)) {
+                if let RefAction::Set(new) = edit.action {
+                    if let (Some(transport_log), Some(text), Some(targets)) =
+                        (transport_log, message(edit), log_paths.get(&edit.name))
+                    {
+                        let old = match edit.expected {
+                            RefExpectation::MustEqual(old) => old,
+                            _ => ObjectId::null(self.object_hash()),
+                        };
+                        let line = reflog_line(
+                            old,
+                            new,
+                            &RefLog {
+                                committer: transport_log.committer.clone(),
+                                message: text.clone(),
+                            },
+                        );
+                        lock.confirm_ownership()?;
+                        for (shared, path) in targets {
+                            let root = if *shared { anchor } else { git };
+                            append_reflog(root, path, &line).map_err(Error::from)?;
+                        }
+                        super::failpoint("transport.ref-logged")?;
+                    }
                     lock.publish_synced()?;
                     continue;
                 }

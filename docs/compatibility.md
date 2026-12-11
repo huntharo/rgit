@@ -46,11 +46,12 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. Listing also accepts `-i`, `--format`, `--sort`, `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at`; the filters imply `-l`. See [reference formats](#reference-formats). |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
+| `rgit remote show [-n] [<name>...]`, `rgit remote set-head <name> (-a\|--auto\|-d\|--delete\|<branch>)`, `rgit remote set-branches [--add] <name> <branch>...` | Report URLs, remote HEAD, tracked, new and stale branches and pull/push configuration in Git's layout; maintain `refs/remotes/<name>/HEAD` on files or reftable refs with a `remote set-head` reflog entry; replace or extend `remote.<name>.fetch` under `config.lock`. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
-| `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
+| `rgit ls-remote [-o <option>] [-b\|--branches\|--heads] [-t\|--tags] [--refs] [--symref] [--get-url] [--exit-code] [-q] [--sort=<key>] [<remote-or-url> [<pattern>...]]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row unless `--symref` shows its target. Patterns match trailing path components with glob bytes. Sort keys are `refname`, `version:refname`/`v:refname` and `objectname`, optionally negated; the last key is primary. `--exit-code` exits 2 when nothing matches. `--get-url` prints the configured URL after one `insteadOf` rewrite without connecting. |
 | `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
-| `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
+| `rgit fetch [-q] [--prune] [--tags] [--no-write-fetch-head] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs, import objects, write `FETCH_HEAD` and record fetch reflogs. Depth can change even when the remote tip is unchanged. |
 | `rgit repack [-a] [-d] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
 | `rgit maintenance run [--auto] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
@@ -963,7 +964,8 @@ the entry still listed. Before application, finish with `stash pop
 | Smart HTTPS | Same v2 protocol with server certificate verification | Same fetch protocol | Same receive-pack protocol, with optional explicit credentials |
 | SSH URL or SCP-style SSH | Git v2 via `git-upload-pack` on the authenticated server | Git v2 `fetch` | `git-receive-pack` on the authenticated server |
 | Local paths and `file://` | Read anchored refs | Copy an eligible pack or generate and validate the selected closure in process | Validate a native pack and update the target using anchored locks |
-| `git://`, remote helpers and dumb HTTP | Refused | Refused | Refused |
+| `git://` daemon | Git v2 `ls-refs`, or the v0/v1 advertisement when the daemon ignores `version=2` | Git v2 `fetch`; v0 complete fetch without shallow, filter or server options | Refused (read-only) |
+| Remote helpers and dumb HTTP | Refused | Refused | Refused |
 
 Complete local clones can stream a single indexed pack into the private
 destination and verify its checksum, record CRCs, object identities and
@@ -990,8 +992,8 @@ delta-base cache. Local copies have independent inodes, including when
   one packed-refs replacement. `receive.denyCurrentBranch=updateInstead` requires a clean
   standalone worktree and index. A batch that also projects the
   checked-out branch requires one ref when atomic was requested.
-- `archive --remote=<url> [--exec=<program>]` uses the local file or
-  external SSH service. The local path uses the built-in encoder.
+- `archive --remote=<url> [--exec=<program>]` uses the local file,
+  `git://` daemon or external SSH service. The local path uses the built-in encoder.
   SSH accepts a literal executable name or path and the explicit
   `rgit upload-archive` service spelling. `upload-archive` accepts named refs and their subtrees by
   default, with tar, tar.gz or ZIP output.
@@ -999,7 +1001,11 @@ delta-base cache. Local copies have independent inodes, including when
   existing execution trust checks. The built-in `credential-store`
   uses the usual home and XDG credential files or an explicit path.
   On Unix it publishes plaintext files at mode 0600. `credential-cache`
-  uses a private Unix socket and expiring in-memory entries. Windows
+  uses a private Unix socket and expiring in-memory entries. The daemon
+  puts each accepted socket in blocking mode (BSD systems inherit the
+  listener's non-blocking flag), and both sides retry `EAGAIN`, `EINTR`
+  and per-call timeouts with exponential backoff capped at 250 ms inside a
+  10-second exchange deadline. Windows
   reports that credential-cache is unsupported.
 
 Receiver hooks run in the CLI’s audited launcher and receive push metadata
@@ -1029,8 +1035,60 @@ Fetch supports exact and trailing-wildcard branch tracking refspecs in
 `refs/remotes/`. A literal URL can fetch objects without updating tracking
 refs. `--prune` and `remote prune` remove stale destinations covered by a
 named remote's tracking refspecs. `remote update` fetches configured remotes or
-the names supplied. Fetch leaves the branch, index and worktree in place and
-does not write FETCH_HEAD or reflogs.
+the names supplied. Fetch leaves the branch, index and worktree in place.
+
+Fetch and pull publish `FETCH_HEAD` in the worktree's Git directory through
+`FETCH_HEAD.lock` after the pack and the tracking refs are visible. Records
+use C Git's layout and LF on every platform: the object ID, a tab, an empty
+field for merge candidates or `not-for-merge`, a tab, and `branch '<name>'
+of <url>`, `tag '<name>' of <url>`, `remote-tracking branch` or the full
+ref name, with trailing slashes and `.git` removed from the URL. A literal
+URL records the remote `HEAD` as `<id>\t\t<url>`. Merge candidates come first:
+the current branch's `branch.<name>.merge` when its `branch.<name>.remote`
+names the fetched remote, the pulled branch, or a literal URL's HEAD. Records
+follow the matched branches in advertisement order, then `--tags` tags or
+tags followed with new history. `--no-write-fetch-head` keeps the previous
+file. `rev-parse`, `merge` and other revision readers resolve `FETCH_HEAD`
+to its first record. Merging every candidate of a multi-record file is not
+implemented.
+
+Fetch records one reflog line per updated tracking ref or tag when
+`core.logAllRefUpdates` creates or the log already exists. The message is
+`GIT_REFLOG_ACTION`, else the command and its arguments (`fetch origin`,
+`pull --ff-only`), followed by `storing head`, `fast-forward`,
+`forced-update` or `storing tag`. Fast-forward classification walks parents
+from the fetched pack and the local object store before publication. The
+identity is `GIT_COMMITTER_NAME`/`GIT_COMMITTER_EMAIL`, then repository
+`user.name`/`user.email`, else `rgit <rgit@localhost>`, with a UTC offset.
+Files refs append each line under the held ref lock after the pack is
+visible and before that ref's rename; reftable writes the log records in
+the same table as the refs. Failpoints `transport.ref-logged` and
+`transport.fetch-head-before-rename` mark those boundaries.
+
+`remote show` without `-n` lists the remote once. `set-head -a` follows the
+advertised HEAD symref and prints Git's created, unchanged or changed
+message; a branch argument must name an existing tracking ref. `set-head`
+uses the symbolic-ref transaction on files or reftable refs. `set-branches`
+writes bare `+refs/heads/<branch>:refs/remotes/<name>/<branch>` lines
+inside the remote's section and removes previous fetch lines unless
+`--add` is given.
+
+The `git://host[:port]/path` transport opens one TCP connection per service
+exchange to port 9418 by default, sends `<service> <path>\0host=<host>\0`
+and, for upload-pack, `\0version=2\0`. Connects are bounded to 15 seconds
+per resolved address (at most eight) and each read or write to 60 seconds;
+pkt-lines, control sections and packs keep the existing size limits. The
+URL admits only an ASCII host name, an IPv4 or bracketed IPv6 literal, an
+optional nonzero port and a visible-ASCII path, and refuses user info,
+queries and fragments. The daemon is unauthenticated, so push is refused
+before any connection and credentials are rejected. `archive --remote`
+uses the daemon's `git-upload-archive` service without `--exec`.
+
+Every endpoint is subject to `GIT_ALLOW_PROTOCOL` (a colon-separated
+allowlist), then `protocol.<name>.allow`, then `protocol.allow`, with Git's
+defaults: `http`, `https`, `ssh` and `git` are `always`, and local paths
+(`file`) are `user`, which `GIT_PROTOCOL_FROM_USER=0` disables. Values are
+`always`, `never` and `user`; other values are refused.
 
 Shallow boundaries are stored in the common Git directory as sorted full
 object IDs. Log, ancestry queries, fsck and GC treat those commits as roots.
@@ -1423,9 +1481,8 @@ policy for a request not made by the user: `GIT_ALLOW_PROTOCOL` is an exact
 list; otherwise the last `protocol.<scheme>.allow`, then `protocol.allow`,
 decides, and `user` denies. Unset, `file` (native paths and `file://`) is
 denied and the network schemes are allowed. Allow rules count only from
-system, global and `-c` configuration. As for other network overrides, a
-repository-local `protocol.*` setting refuses the transport, where C Git
-would honor it. Local submodule fixtures therefore need
+system, global and `-c` configuration; repository-local `protocol.*`
+settings apply only to transports the user starts directly. Local submodule fixtures therefore need
 `-c protocol.file.allow=always` or the equivalent global setting, as with C Git. Module
 names and worktree paths are confined to anchored roots. URL resolution
 uses the superproject remote for dot-relative module URLs, including

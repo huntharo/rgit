@@ -2922,6 +2922,126 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::diff_color_moved_modes_match_c_git"
     },
+    "REQ-TRANSPORT-980": {
+      "statement": "The git:// daemon transport is read-only: push is refused before any connection for every policy input.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.daemon_never_pushes"
+    },
+    "REQ-TRANSPORT-981": {
+      "statement": "A never protocol policy refuses its endpoint class, and an environment allowlist refuses every unlisted class.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.never_policy_refuses"
+    },
+    "REQ-TRANSPORT-982": {
+      "statement": "GIT_ALLOW_PROTOCOL replaces configuration and excludes unlisted endpoint classes.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.allow_list_excludes_unlisted"
+    },
+    "REQ-TRANSPORT-983": {
+      "statement": "A user protocol policy permits a transport only for an operator-initiated request.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.user_policy_requires_operator"
+    },
+    "REQ-TRANSPORT-984": {
+      "statement": "git:// ls-remote, clone, fetch and archive --remote interoperate with Git v2 and the v0 fallback across SHA-1/SHA-256 and files/reftable, with Git's daemon request framing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::git_daemon_transport_lists_clones_fetches_and_archives_v2_and_v0"
+    },
+    "REQ-TRANSPORT-985": {
+      "statement": "git:// refuses push and honors protocol.git.allow, protocol.allow, GIT_ALLOW_PROTOCOL and GIT_PROTOCOL_FROM_USER from command and repository configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::git_daemon_transport_is_read_only_and_policy_gated"
+    },
+    "REQ-TRANSPORT-986": {
+      "statement": "Hostile git:// daemon responses and malformed daemon URLs fail promptly with bounded reads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::git_daemon_transport_rejects_hostile_responses_with_bounded_io"
+    },
+    "REQ-TRANSPORT-987": {
+      "statement": "rgit's git:// client interoperates with C Git's daemon for listing, clone, fetch and remote archive when the daemon is available.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::c_git_daemon_interoperates_with_rgit_git_transport"
+    },
+    "REQ-TRANSPORT-988": {
+      "statement": "FETCH_HEAD records and fetch reflogs (storing head, fast-forward, forced-update) match C Git byte-for-byte across SHA-1/SHA-256 and files/reftable, and both implementations resolve and merge them.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_head_and_fetch_reflogs_match_c_git_across_formats"
+    },
+    "REQ-TRANSPORT-989": {
+      "statement": "FETCH_HEAD merge marking follows branch.<name>.remote/merge, a literal URL records HEAD with Git's URL normalization, and --no-write-fetch-head keeps the previous file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_head_merge_marking_follows_branch_configuration_and_urls"
+    },
+    "REQ-TRANSPORT-990": {
+      "statement": "Pull writes Git's FETCH_HEAD for implicit and explicit branches and records pull reflog actions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::pull_writes_fetch_head_and_pull_reflogs_like_c_git"
+    },
+    "REQ-TRANSPORT-991": {
+      "statement": "Fetch reflog creation follows core.logAllRefUpdates (always, default and false), including storing tag entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_reflogs_follow_log_all_ref_updates"
+    },
+    "REQ-TRANSPORT-992": {
+      "statement": "ls-remote --heads/--branches, --tags, --refs, --symref, --get-url, --exit-code, --sort and tail patterns match C Git across hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::ls_remote_extended_flags_match_c_git"
+    },
+    "REQ-TRANSPORT-993": {
+      "statement": "remote show, set-head and set-branches match C Git output, exit codes, symbolic remote HEAD and config bytes on files and reftable refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::remote_show_set_head_and_set_branches_match_c_git"
+    },
+    "REQ-TRANSPORT-994": {
+      "statement": "The credential-cache daemon serves concurrent clients without EAGAIN failures.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::credential_cache_daemon_serves_concurrent_clients"
+    },
+    "REQ-WRITE-980": {
+      "statement": "FETCH_HEAD is published only after the pack and the tracking refs it names are visible.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.fetch_head_names_published_refs"
+    },
+    "REQ-WRITE-983": {
+      "statement": "A files tracking ref is renamed only after its fetch reflog line, and that line names objects already visible.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.Transport.published_ref_was_logged_first"
+    },
+    "REQ-WRITE-984": {
+      "statement": "Interrupted FETCH_HEAD, ref-transaction and reflog publication leave whole old or new files and recover after the dead writer's locks are removed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_head_and_fetch_reflog_failpoints_recover_after_lock_removal"
+    },
+    "REQ-WRITE-985": {
+      "statement": "Interrupted remote set-head and set-branches leave the previous symbolic ref and config until a retry after lock removal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::set_head_and_set_branches_failpoints_leave_whole_old_state"
+    },
+    "REQ-APFS-980": {
+      "statement": "Fetch, FETCH_HEAD, set-head and set-branches publish correctly while a worktree file is changed through live and finally unmapped APFS mappings, without staging it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::native_apfs_live_and_final_unmap_fetch_head_and_set_head"
+    },
     "REQ-MERGE-590": {
       "statement": "merge.conflictStyle merge, diff3 and zdiff3 produce C Git's conflict files, stages and labels for merge, cherry-pick, revert, rebase and merge-tree across both hashes and ref backends.",
       "tier": "os_oracle",

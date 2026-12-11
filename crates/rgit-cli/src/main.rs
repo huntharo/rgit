@@ -454,8 +454,24 @@ struct RebaseArgs {
 struct LsRemoteArgs {
     #[command(flatten)]
     server: ServerOptions,
-    #[arg(default_value = "origin")]
-    remote: OsString,
+    #[arg(short = 'b', long = "branches", visible_alias = "heads")]
+    heads: bool,
+    #[arg(short = 't', long)]
+    tags: bool,
+    #[arg(long)]
+    refs: bool,
+    #[arg(long)]
+    symref: bool,
+    #[arg(long)]
+    get_url: bool,
+    #[arg(long)]
+    exit_code: bool,
+    #[arg(short = 'q', long)]
+    quiet: bool,
+    #[arg(long, value_name = "KEY")]
+    sort: Vec<String>,
+    remote: Option<OsString>,
+    patterns: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -560,6 +576,10 @@ struct FetchArgs {
     unshallow: bool,
     #[arg(long)]
     filter: Option<OsString>,
+    #[arg(long)]
+    no_write_fetch_head: bool,
+    #[arg(short = 'q', long)]
+    quiet: bool,
     #[arg(default_value = "origin")]
     remote: OsString,
 }
@@ -2148,7 +2168,6 @@ fn run_transport(
 ) -> Result<Option<u8>> {
     let code = match command {
         Command::Transport(TransportCommand::LsRemote(args)) => {
-            let LsRemoteArgs { remote, server } = args.as_ref();
             let repo = match transport::TransportRepository::discover(dir) {
                 Ok(repo) => Some(repo),
                 Err(transport::Error::Store(error))
@@ -2158,24 +2177,7 @@ fn run_transport(
                 }
                 Err(error) => return Err(error.into()),
             };
-            let refs = transport::ls_remote(
-                repo.as_ref(),
-                os_bytes(remote)?,
-                &server.apply(transport_options(dir, Some(overrides))?)?,
-            )?;
-            for reference in refs.refs {
-                if let Some(id) = reference.id {
-                    write!(out, "{id}\t")?;
-                    out.write_all(&reference.name)?;
-                    out.write_all(b"\n")?;
-                }
-                if let Some(id) = reference.peeled {
-                    write!(out, "{id}\t")?;
-                    out.write_all(&reference.name)?;
-                    out.write_all(b"^{}\n")?;
-                }
-            }
-            0
+            return ls_remote(args, repo.as_ref(), dir, overrides, out).map(Some);
         }
         Command::Transport(TransportCommand::Clone(args)) => {
             let CloneArgs {
@@ -2273,9 +2275,13 @@ fn run_transport(
                 deepen,
                 update_shallow,
                 filter,
+                no_write_fetch_head,
+                quiet,
             } = args.as_ref();
             let repo = transport::TransportRepository::discover(dir)?;
             let exclude = cut.exclude()?;
+            let mut options = server.apply(transport_options(dir, Some(overrides))?)?;
+            options.reflog_action = reflog_action("fetch");
             let result = transport::fetch_with(
                 &repo,
                 os_bytes(remote)?,
@@ -2295,10 +2301,13 @@ fn run_transport(
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
+                    no_write_fetch_head: *no_write_fetch_head,
                 },
-                &server.apply(transport_options(dir, Some(overrides))?)?,
+                &options,
             )?;
-            print_fetch(out, result)?;
+            if !*quiet {
+                print_fetch(out, result)?;
+            }
             0
         }
         Command::Daily(daily::DailyCommand::Remote(args)) => match &args.command {
@@ -2313,6 +2322,76 @@ fn run_transport(
                     write_transport_line(out, b"pruned ", &name, b"")?;
                 }
                 0
+            }
+            Some(daily::RemoteCommand::Show { no_query, names }) => {
+                let repo = transport::TransportRepository::discover(dir)?;
+                let options = transport_options(dir, Some(overrides))?;
+                if names.is_empty() {
+                    for name in transport::remote_names(&repo) {
+                        out.write_all(&name)?;
+                        out.write_all(b"\n")?;
+                    }
+                }
+                for name in names {
+                    let show =
+                        transport::remote_show(&repo, os_bytes(name)?, !*no_query, &options)?;
+                    print_remote_show(out, &show)?;
+                }
+                0
+            }
+            Some(daily::RemoteCommand::SetHead {
+                auto,
+                delete,
+                name,
+                branch,
+            }) => {
+                let repo = transport::TransportRepository::discover(dir)?;
+                let options = transport_options(dir, Some(overrides))?;
+                let name = os_bytes(name)?;
+                let action = if *auto {
+                    transport::SetHead::Auto
+                } else if *delete {
+                    transport::SetHead::Delete
+                } else {
+                    transport::SetHead::Branch(
+                        branch
+                            .as_deref()
+                            .map(os_bytes)
+                            .transpose()?
+                            .ok_or("missing branch")?,
+                    )
+                };
+                match transport::set_remote_head(&repo, name, action, &options) {
+                    Ok(outcome) => {
+                        if *auto && let Some(current) = &outcome.current {
+                            let (name, current) = (name.escape_ascii(), current.escape_ascii());
+                            match &outcome.previous {
+                                None => writeln!(
+                                    out,
+                                    "'{name}/HEAD' is now created and points to '{current}'"
+                                )?,
+                                Some(previous) if Some(previous) == outcome.current.as_ref() => {
+                                    writeln!(
+                                        out,
+                                        "'{name}/HEAD' is unchanged and points to '{current}'"
+                                    )?
+                                }
+                                Some(previous) => writeln!(
+                                    out,
+                                    "'{name}/HEAD' has changed from '{}' and now points to '{current}'",
+                                    previous.escape_ascii()
+                                )?,
+                            }
+                        }
+                        0
+                    }
+                    Err(transport::Error::Repository(error)) if matches!(error.as_ref(), rgit_core::Error::Other(inner) if inner.is::<transport::SetHeadError>()) =>
+                    {
+                        eprintln!("error: {error}");
+                        1
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             Some(daily::RemoteCommand::Update { prune, names }) => {
                 let repo = transport::TransportRepository::discover(dir)?;
@@ -2385,7 +2464,11 @@ fn run_transport(
                     .map(AsRef::as_ref),
                 policy,
                 &request,
-                &transport_options(dir, Some(overrides))?,
+                &{
+                    let mut options = transport_options(dir, Some(overrides))?;
+                    options.reflog_action = reflog_action("pull");
+                    options
+                },
                 hooks,
             )?;
             return print_history(out, result).map(Some);
@@ -2495,6 +2578,341 @@ fn run_transport(
     };
     out.flush()?;
     Ok(Some(code))
+}
+
+fn ls_remote(
+    args: &LsRemoteArgs,
+    repo: Option<&transport::TransportRepository>,
+    dir: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<u8> {
+    let remote = args
+        .remote
+        .as_deref()
+        .unwrap_or(std::ffi::OsStr::new("origin"));
+    let remote = os_bytes(remote)?;
+    let options = args
+        .server
+        .apply(transport_options(dir, Some(overrides))?)?;
+    if args.get_url {
+        out.write_all(&transport::remote_url(repo, remote, &options)?)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        return Ok(0);
+    }
+    let refs = transport::ls_remote(repo, remote, &options)?;
+    if args.remote.is_none() && !args.quiet {
+        let url = transport::remote_url(repo, remote, &options)?;
+        let mut stderr = std::io::stderr().lock();
+        stderr.write_all(b"From ")?;
+        stderr.write_all(&url)?;
+        stderr.write_all(b"\n")?;
+    }
+    let keys = args
+        .sort
+        .iter()
+        .map(|key| {
+            let (reverse, field) = match key.strip_prefix('-') {
+                Some(field) => (true, field),
+                None => (false, key.as_str()),
+            };
+            let field = match field {
+                "refname" => LsRemoteSort::Name,
+                "version:refname" | "v:refname" => LsRemoteSort::Version,
+                "objectname" => LsRemoteSort::Object,
+                _ => return Err(format!("unknown field name: {field}").into()),
+            };
+            Ok((field, reverse))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let patterns = args
+        .patterns
+        .iter()
+        .map(|pattern| os_bytes(pattern).map(|bytes| bytes.to_vec()))
+        .collect::<Result<Vec<_>>>()?;
+    struct Row {
+        name: Vec<u8>,
+        id: Option<rgit_core::ObjectId>,
+        symref: Option<Vec<u8>>,
+    }
+    let mut rows = Vec::new();
+    for reference in refs.refs {
+        let name = reference.name;
+        let pseudo = !name.starts_with(b"refs/");
+        let kind_ok = (!args.heads && !args.tags)
+            || (args.heads && name.starts_with(b"refs/heads/"))
+            || (args.tags && name.starts_with(b"refs/tags/"));
+        if !kind_ok || (args.refs && pseudo) {
+            continue;
+        }
+        let matches = |name: &[u8]| {
+            patterns.is_empty()
+                || patterns
+                    .iter()
+                    .any(|pattern| transport::ref_pattern_matches(pattern, name))
+        };
+        if matches(&name)
+            && (reference.id.is_some() || (args.symref && reference.symref_target.is_some()))
+        {
+            rows.push(Row {
+                name: name.clone(),
+                id: reference.id,
+                symref: reference.symref_target.filter(|_| args.symref),
+            });
+        }
+        if let Some(peeled) = reference.peeled.filter(|_| !args.refs) {
+            let name = [name.as_slice(), b"^{}"].concat();
+            if matches(&name) {
+                rows.push(Row {
+                    name,
+                    id: Some(peeled),
+                    symref: None,
+                });
+            }
+        }
+    }
+    for (field, reverse) in keys {
+        rows.sort_by(|left, right| {
+            let order = match field {
+                LsRemoteSort::Name => left.name.cmp(&right.name),
+                LsRemoteSort::Version => version_cmp(&left.name, &right.name),
+                LsRemoteSort::Object => left
+                    .id
+                    .map(|id| id.to_string())
+                    .cmp(&right.id.map(|id| id.to_string())),
+            };
+            if reverse { order.reverse() } else { order }
+        });
+    }
+    for row in &rows {
+        if let Some(target) = &row.symref {
+            out.write_all(b"ref: ")?;
+            out.write_all(target)?;
+            out.write_all(b"\t")?;
+            out.write_all(&row.name)?;
+            out.write_all(b"\n")?;
+        }
+        if let Some(id) = row.id {
+            write!(out, "{id}\t")?;
+            out.write_all(&row.name)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    out.flush()?;
+    Ok(if args.exit_code && rows.is_empty() {
+        2
+    } else {
+        0
+    })
+}
+
+#[derive(Clone, Copy)]
+enum LsRemoteSort {
+    Name,
+    Version,
+    Object,
+}
+
+/// Version ordering of names: runs of decimal digits compare numerically.
+fn version_cmp(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut a, mut b) = (left, right);
+    loop {
+        match (a.first(), b.first()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let run = |bytes: &[u8]| bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+                let (na, nb) = (run(a), run(b));
+                let trim = |digits: &[u8]| {
+                    let zeros = digits.iter().take_while(|&&b| b == b'0').count();
+                    digits[zeros..].to_vec()
+                };
+                let (da, db) = (trim(&a[..na]), trim(&b[..nb]));
+                let order = da.len().cmp(&db.len()).then_with(|| da.cmp(&db));
+                if order != Ordering::Equal {
+                    return order;
+                }
+                a = &a[na..];
+                b = &b[nb..];
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(y);
+                }
+                a = &a[1..];
+                b = &b[1..];
+            }
+        }
+    }
+}
+
+fn print_remote_show(out: &mut impl Write, show: &transport::RemoteShow) -> Result<()> {
+    use transport::{BranchState, PushState, RemoteHead};
+    let plural = |count: usize, one: &str, many: &str| {
+        if count == 1 {
+            one.to_owned()
+        } else {
+            many.to_owned()
+        }
+    };
+    out.write_all(b"* remote ")?;
+    out.write_all(&show.name)?;
+    out.write_all(b"\n")?;
+    for url in &show.fetch_urls {
+        out.write_all(b"  Fetch URL: ")?;
+        out.write_all(url)?;
+        out.write_all(b"\n")?;
+    }
+    for url in &show.push_urls {
+        out.write_all(b"  Push  URL: ")?;
+        out.write_all(url)?;
+        out.write_all(b"\n")?;
+    }
+    match &show.head {
+        RemoteHead::NotQueried => out.write_all(b"  HEAD branch: (not queried)\n")?,
+        RemoteHead::Unknown => out.write_all(b"  HEAD branch: (unknown)\n")?,
+        RemoteHead::Branch(branch) => {
+            out.write_all(b"  HEAD branch: ")?;
+            out.write_all(branch)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    let queried = !matches!(show.head, RemoteHead::NotQueried);
+    if !show.branches.is_empty() {
+        let heading = plural(show.branches.len(), "Remote branch:", "Remote branches:");
+        if queried {
+            writeln!(out, "  {heading}")?;
+        } else {
+            writeln!(out, "  {heading} (status not queried)")?;
+        }
+        let width = show
+            .branches
+            .iter()
+            .map(|(name, _)| name.len())
+            .max()
+            .unwrap_or(0);
+        for (name, state) in &show.branches {
+            out.write_all(b"    ")?;
+            out.write_all(name)?;
+            let status = match state {
+                BranchState::NotQueried => {
+                    out.write_all(b"\n")?;
+                    continue;
+                }
+                BranchState::Tracked => "tracked".to_owned(),
+                BranchState::New => format!(
+                    "new (next fetch will store in remotes/{})",
+                    show.name.escape_ascii()
+                ),
+                BranchState::Stale => "stale (use 'git remote prune' to remove)".to_owned(),
+            };
+            out.write_all(&vec![b' '; width - name.len() + 1])?;
+            writeln!(out, "{status}")?;
+        }
+    }
+    if !show.pulls.is_empty() {
+        writeln!(
+            out,
+            "  {}",
+            plural(
+                show.pulls.len(),
+                "Local branch configured for 'git pull':",
+                "Local branches configured for 'git pull':"
+            )
+        )?;
+        let width = show
+            .pulls
+            .iter()
+            .map(|line| line.local.len())
+            .max()
+            .unwrap_or(0);
+        // Git right-aligns "merges" under "rebases" when both appear.
+        let rebases = show.pulls.iter().any(|line| line.rebase);
+        for line in &show.pulls {
+            out.write_all(b"    ")?;
+            out.write_all(&line.local)?;
+            out.write_all(&vec![b' '; width - line.local.len() + 1])?;
+            out.write_all(if line.rebase {
+                b"rebases onto remote "
+            } else if rebases {
+                b" merges with remote "
+            } else {
+                b"merges with remote "
+            })?;
+            out.write_all(&line.remote)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    match &show.pushes {
+        None => {
+            out.write_all(b"  Local ref configured for 'git push' (status not queried):\n")?;
+            out.write_all(b"    (matching) pushes to (matching)\n")?;
+        }
+        Some(lines) if lines.is_empty() => {}
+        Some(lines) => {
+            let heading = plural(
+                lines.len(),
+                "Local ref configured for 'git push'",
+                "Local refs configured for 'git push'",
+            );
+            if queried {
+                writeln!(out, "  {heading}:")?;
+            } else {
+                writeln!(out, "  {heading} (status not queried):")?;
+            }
+            let source = lines
+                .iter()
+                .map(|line| line.source.len())
+                .max()
+                .unwrap_or(0);
+            let target = lines
+                .iter()
+                .map(|line| line.destination.len())
+                .max()
+                .unwrap_or(0);
+            for line in lines {
+                out.write_all(b"    ")?;
+                out.write_all(&line.source)?;
+                out.write_all(&vec![b' '; source - line.source.len() + 1])?;
+                out.write_all(if line.forced {
+                    b"forces to "
+                } else {
+                    b"pushes to "
+                })?;
+                out.write_all(&line.destination)?;
+                if let Some(state) = line.state {
+                    out.write_all(&vec![b' '; target - line.destination.len() + 1])?;
+                    out.write_all(match state {
+                        PushState::UpToDate => b"(up to date)",
+                        PushState::FastForwardable => b"(fast-forwardable)",
+                        PushState::LocalOutOfDate => b"(local out of date)",
+                        PushState::Create => b"(create)",
+                    })?;
+                }
+                out.write_all(b"\n")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Git's reflog action for a transport command: `GIT_REFLOG_ACTION`, else
+/// the subcommand followed by its own arguments (`fetch -q origin`).
+fn reflog_action(command: &str) -> Option<Vec<u8>> {
+    if let Some(value) = std::env::var_os("GIT_REFLOG_ACTION") {
+        return Some(value.to_string_lossy().as_bytes().to_vec());
+    }
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let position = args.iter().position(|arg| arg == command)?;
+    let mut action = command.as_bytes().to_vec();
+    for arg in &args[position + 1..] {
+        action.push(b' ');
+        action.extend_from_slice(arg.to_string_lossy().as_bytes());
+    }
+    Some(action)
 }
 
 fn print_fetch(out: &mut impl Write, result: transport::FetchOutcome) -> Result<()> {

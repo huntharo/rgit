@@ -173,6 +173,10 @@ fn capabilities(
     if http && lines.as_slice() == [b"# service=git-upload-pack".to_vec()] {
         lines = read.lines(input)?;
     }
+    v2_capabilities(&lines)
+}
+
+fn v2_capabilities(lines: &[Vec<u8>]) -> Result<Capabilities, Error> {
     if lines.first().map(Vec::as_slice) != Some(b"version 2") {
         return Err(Error::Protocol("server did not offer Git protocol v2"));
     }
@@ -287,9 +291,38 @@ pub(super) fn ls_refs(conn: &mut Connection<'_>, filter: bool) -> Result<RemoteR
             stream.write_all(b"0000")?;
             Ok((cap, lines))
         })?,
+        Connection::Daemon(daemon) => {
+            match daemon.session(Service::Upload, |stream| {
+                match daemon_advertisement(&mut reader, stream)? {
+                    Advertisement::V2(cap) => {
+                        stream.write_all(&ls_request(&cap, filter, options)?)?;
+                        let lines = reader.lines(stream)?;
+                        stream.write_all(b"0000")?;
+                        Ok(Ok((cap, lines)))
+                    }
+                    Advertisement::V0(legacy) => {
+                        stream.write_all(b"0000")?;
+                        if filter {
+                            return Err(Error::FilterUnsupported);
+                        }
+                        if !options.is_empty() {
+                            return Err(Error::Protocol("remote does not support server options"));
+                        }
+                        Ok(Err(legacy.refs))
+                    }
+                }
+            })? {
+                Ok(v2) => v2,
+                Err(refs) => return Ok(refs),
+            }
+        }
     };
+    parse_ls_refs(&cap, &lines)
+}
+
+fn parse_ls_refs(cap: &Capabilities, lines: &[Vec<u8>]) -> Result<RemoteRefs, Error> {
     let mut refs = BTreeMap::new();
-    for line in &lines {
+    for line in lines {
         let mut words = line.split(|&byte| byte == b' ');
         let raw_id = words
             .next()
@@ -362,6 +395,20 @@ pub(super) fn bundle_uris(conn: &mut Connection<'_>) -> Result<Vec<Vec<u8>>, Err
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
             let cap = capabilities(&mut reader, stream, false)?;
+            let Some(request) = request(&cap)? else {
+                stream.write_all(b"0000")?;
+                return Ok(Vec::new());
+            };
+            stream.write_all(&request)?;
+            let lines = reader.lines(stream)?;
+            stream.write_all(b"0000")?;
+            Ok(lines)
+        }),
+        Connection::Daemon(daemon) => daemon.session(Service::Upload, |stream| {
+            let Advertisement::V2(cap) = daemon_advertisement(&mut reader, stream)? else {
+                stream.write_all(b"0000")?;
+                return Ok(Vec::new());
+            };
             let Some(request) = request(&cap)? else {
                 stream.write_all(b"0000")?;
                 return Ok(Vec::new());
@@ -473,6 +520,28 @@ pub(super) fn fetch(
             stream.write_all(b"0000")?;
             Ok(next)
         }),
+        Connection::Daemon(daemon) => daemon.session(Service::Upload, |stream| {
+            match daemon_advertisement(&mut reader, stream)? {
+                Advertisement::V2(cap) => {
+                    stream.write_all(&fetch_request(&cap, plan, include_tag, options)?)?;
+                    let next = fetch_response(&mut reader, stream, out, &cap, plan.previous)?;
+                    stream.write_all(b"0000")?;
+                    Ok(next)
+                }
+                Advertisement::V0(legacy) => {
+                    let request = match legacy_fetch_request(&legacy, plan, include_tag, options) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            stream.write_all(b"0000")?;
+                            return Err(error);
+                        }
+                    };
+                    stream.write_all(&request)?;
+                    legacy_fetch_response(&mut reader, stream, out)?;
+                    Ok(plan.previous.clone())
+                }
+            }
+        }),
     }
 }
 
@@ -517,6 +586,16 @@ fn fetch_response(
     if !matches!(section, Packet::Data(b"packfile\n" | b"packfile")) {
         return Err(Error::Protocol("expected Git v2 packfile section"));
     }
+    sideband_pack(reader, input, out)?;
+    Ok(next)
+}
+
+/// Copy band 1 of a side-band-64k pack stream until its final flush.
+fn sideband_pack(
+    reader: &mut Reader<'_>,
+    input: &mut (impl Read + ?Sized),
+    out: &mut impl Write,
+) -> Result<(), Error> {
     let mut total = 0;
     let mut wire_bytes = 0;
     loop {
@@ -539,7 +618,7 @@ fn fetch_response(
                     _ => return Err(Error::Protocol("invalid pack sideband")),
                 }
             }
-            Packet::Flush if total != 0 => return Ok(next),
+            Packet::Flush if total != 0 => return Ok(()),
             _ => return Err(Error::Protocol("incomplete Git pack response")),
         }
     }
@@ -705,6 +784,8 @@ pub(super) fn push<T>(
             let report = receive_status(&mut reader, stream, &updates)?;
             Ok((report, data))
         }),
+        // Approval refuses push to git:// before any connection is opened.
+        Connection::Daemon(_) => Err(Error::Protocol("the git:// transport is read-only")),
     }
 }
 
@@ -814,6 +895,221 @@ fn receive_status(
         }
     }
     Ok(report)
+}
+
+/// The first response on a `git://` connection: a v2 capability list when
+/// the daemon honored `version=2`, otherwise a v0/v1 ref advertisement.
+enum Advertisement {
+    V2(Capabilities),
+    V0(Legacy),
+}
+
+/// A parsed v0/v1 upload-pack advertisement.
+struct Legacy {
+    refs: RemoteRefs,
+    side_band_64k: bool,
+    ofs_delta: bool,
+    include_tag: bool,
+    no_progress: bool,
+    agent: bool,
+    object_format: bool,
+}
+
+fn daemon_advertisement(
+    reader: &mut Reader<'_>,
+    input: &mut (impl Read + ?Sized),
+) -> Result<Advertisement, Error> {
+    let lines = reader.lines(input)?;
+    if lines.first().map(Vec::as_slice) == Some(b"version 2") {
+        return v2_capabilities(&lines).map(Advertisement::V2);
+    }
+    legacy_advertisement(&lines).map(Advertisement::V0)
+}
+
+fn legacy_advertisement(lines: &[Vec<u8>]) -> Result<Legacy, Error> {
+    let lines = match lines.first().map(Vec::as_slice) {
+        Some(b"version 1") => &lines[1..],
+        _ => lines,
+    };
+    let (first, rest) = lines
+        .split_first()
+        .ok_or(Error::Protocol("empty Git ref advertisement"))?;
+    let nul = first
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or(Error::Protocol("Git ref advertisement lacks capabilities"))?;
+    let mut legacy = Legacy {
+        refs: RemoteRefs {
+            object_format: HashKind::Sha1,
+            refs: Vec::new(),
+        },
+        side_band_64k: false,
+        ofs_delta: false,
+        include_tag: false,
+        no_progress: false,
+        agent: false,
+        object_format: false,
+    };
+    let mut symrefs = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    for word in first[nul + 1..].split(|&byte| byte == b' ') {
+        if word.is_empty() {
+            continue;
+        }
+        let mut parts = word.splitn(2, |&byte| byte == b'=');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next();
+        if !key.iter().copied().all(capability_key_byte) {
+            return Err(Error::Protocol("invalid Git capability name"));
+        }
+        if key != b"symref" && !keys.insert(key) {
+            return Err(Error::Protocol("duplicate Git capability"));
+        }
+        match (key, value) {
+            (b"side-band-64k", None) => legacy.side_band_64k = true,
+            (b"ofs-delta", None) => legacy.ofs_delta = true,
+            (b"include-tag", None) => legacy.include_tag = true,
+            (b"no-progress", None) => legacy.no_progress = true,
+            (b"agent", Some(_)) => legacy.agent = true,
+            (b"object-format", Some(name)) => {
+                legacy.refs.object_format = hash_kind(name)?;
+                legacy.object_format = true;
+            }
+            (b"symref", Some(mapping)) => {
+                let colon = mapping
+                    .iter()
+                    .position(|&byte| byte == b':')
+                    .ok_or(Error::Protocol("invalid symref capability"))?;
+                let (name, target) = (&mapping[..colon], &mapping[colon + 1..]);
+                ref_name(name)?;
+                ref_name(target)?;
+                if symrefs.insert(name.to_vec(), target.to_vec()).is_some() {
+                    return Err(Error::Protocol("duplicate symref target"));
+                }
+            }
+            _ => {} // Unrequested optional capabilities do not affect the grammar.
+        }
+    }
+    let hash = legacy.refs.object_format;
+    let mut refs: Vec<RemoteRef> = Vec::new();
+    let mut names = BTreeSet::new();
+    for (index, line) in std::iter::once(&first[..nul])
+        .chain(rest.iter().map(Vec::as_slice))
+        .enumerate()
+    {
+        if line.starts_with(b"shallow ") {
+            return Err(Error::Protocol("shallow remote requires Git protocol v2"));
+        }
+        let space = line
+            .iter()
+            .position(|&byte| byte == b' ')
+            .ok_or(Error::Protocol("invalid Git ref advertisement"))?;
+        let oid = id(hash, &line[..space])?;
+        let name = &line[space + 1..];
+        if index == 0 && name == b"capabilities^{}" {
+            if !rest.is_empty() || oid.as_bytes().iter().any(|&byte| byte != 0) {
+                return Err(Error::Protocol("invalid empty Git ref advertisement"));
+            }
+            break;
+        }
+        if let Some(base) = name.strip_suffix(b"^{}") {
+            let previous = refs
+                .last_mut()
+                .filter(|reference| reference.name == base && reference.peeled.is_none())
+                .ok_or(Error::Protocol("unexpected peeled Git ref"))?;
+            previous.peeled = Some(oid.into());
+            continue;
+        }
+        ref_name(name)?;
+        if !names.insert(name.to_vec()) {
+            return Err(Error::Protocol("duplicate advertised reference"));
+        }
+        refs.push(RemoteRef {
+            name: name.to_vec(),
+            id: Some(oid.into()),
+            symref_target: symrefs.get(name).cloned(),
+            peeled: None,
+        });
+    }
+    refs.sort_by(|left, right| {
+        (left.name != b"HEAD")
+            .cmp(&(right.name != b"HEAD"))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    legacy.refs.refs = refs;
+    Ok(legacy)
+}
+
+/// A complete v0 fetch: wants, flush and `done` without haves or shallow
+/// state, so the server returns a self-contained pack after `NAK`.
+fn legacy_fetch_request(
+    legacy: &Legacy,
+    plan: &FetchRequest<'_>,
+    include_tag: bool,
+    options: &[Vec<u8>],
+) -> Result<Vec<u8>, Error> {
+    if legacy.refs.object_format != plan.hash {
+        return Err(Error::Protocol(
+            "server changed fetch capability or object format",
+        ));
+    }
+    if plan.filter.is_some() {
+        return Err(Error::FilterUnsupported);
+    }
+    if plan.depth != Depth::Keep || !plan.previous.is_empty() {
+        return Err(Error::Protocol(
+            "shallow fetch over git:// requires Git protocol v2",
+        ));
+    }
+    if !options.is_empty() {
+        return Err(Error::Protocol("remote does not support server options"));
+    }
+    if !legacy.side_band_64k {
+        return Err(Error::Protocol("remote does not support side-band-64k"));
+    }
+    let mut request = Vec::new();
+    for (index, oid) in plan.wants.iter().enumerate() {
+        let hex = oid.to_hex().map_err(crate::Error::from)?;
+        let mut line = [b"want ", hex.as_slice()].concat();
+        if index == 0 {
+            line.extend_from_slice(b" side-band-64k");
+            if legacy.ofs_delta {
+                line.extend_from_slice(b" ofs-delta");
+            }
+            if legacy.no_progress {
+                line.extend_from_slice(b" no-progress");
+            }
+            if include_tag && legacy.include_tag {
+                line.extend_from_slice(b" include-tag");
+            }
+            if legacy.agent {
+                line.extend_from_slice(&[b" agent=", AGENT].concat());
+            }
+            if legacy.object_format {
+                line.extend_from_slice(&[b" object-format=", format_name(plan.hash)].concat());
+            }
+        }
+        line.push(b'\n');
+        pktline::append(&mut request, &line)?;
+    }
+    if request.is_empty() {
+        return Err(Error::Protocol("fetch has no wanted objects"));
+    }
+    request.extend_from_slice(b"0000");
+    pktline::append(&mut request, b"done\n")?;
+    Ok(request)
+}
+
+fn legacy_fetch_response(
+    reader: &mut Reader<'_>,
+    input: &mut (impl Read + ?Sized),
+    out: &mut impl Write,
+) -> Result<(), Error> {
+    match reader.packet(input)? {
+        Packet::Data(b"NAK\n" | b"NAK") => {}
+        _ => return Err(Error::Protocol("expected Git v0 NAK before pack")),
+    }
+    sideband_pack(reader, input, out)
 }
 
 #[cfg(test)]
