@@ -31,7 +31,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
-| `rgit add [-u\|-A] [-f] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. |
+| `rgit add [-u\|-A] [-f] [--renormalize] [--pathspec-from-file=<file> [--pathspec-file-nul]] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. `--renormalize` restages tracked paths through the current clean conversion, including CRLF text that `-u` would keep; like C Git it needs a pathspec unless `-u` is given. `--pathspec-from-file` reads one pathspec per line (C-quoted lines are decoded, a CR before LF is dropped; `-` is standard input) or NUL-separated names with `--pathspec-file-nul`, and refuses pathspec arguments, `-p` and empty entries as C Git does. |
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [-m <message>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
@@ -58,7 +58,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit fast-export [--all] [<revision>...]`, `rgit fast-import [--force] [--done]` | Exchange bounded native fast-import streams with C Git. |
 | `rgit commit-graph write --reachable [--split[=no-merge\|replace]] [--size-multiple=<n>] [--max-commits=<n>]` | Publish a single commit-graph or a split chain from HEAD and refs, including annotated tags. Graphs carry generation data v2 (GDA2/GDO2) unless `commitGraph.generationVersion=1`. |
 | `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
-| `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. |
+| `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. As in C Git, an absent object is missing only when reachable and not promised by an object in a `.promisor` pack; a ref naming an absent object reports `<ref>: invalid sha1 pointer`; an unreadable loose ref (`badRefContent`, status 10) or invalid loose name (`badRefName`, status 8) is reported without dropping the roots of the other refs. `refs verify` is not provided. |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
 | `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. A leading `+` on a refspec forces that destination alone. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 
@@ -278,7 +278,7 @@ from C Git. Each marking invocation accepts one revision.
 
 | Invocation | Contract |
 | --- | --- |
-| `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path bytes and apply the working-tree conversion rules. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. |
+| `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path bytes and apply the working-tree conversion rules. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. Refusals exit 128 where C Git exits 1. A path below an untracked symlink is refused for `--index` too, where C Git writes through the link. |
 | `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [-3] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
 | `grep [-n] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-E] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, and 128 on a search error. |
@@ -286,7 +286,7 @@ from C Git. Each marking invocation accepts one revision.
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
 | `hash-object [-w] [-t <type>] (--stdin\|<file>...)` | Hash raw object bytes and optionally store a loose object. Uses the repository hash, or SHA-1 outside a repository. |
 | `mktree [--missing] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
-| `update-ref [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands are `update`, `create`, `delete`, and `verify`. `start`, `prepare`, `commit`, and `abort` delimit explicit transactions. |
+| `update-ref [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands are `update`, `create`, `delete`, and `verify`. `start`, `prepare`, `commit`, and `abort` delimit explicit transactions. Every name in a batch, whatever its action, is refused when an existing ref (even one the batch deletes) is its leading directory or lies below it, or when two names in the batch nest, with C Git's diagnostics on both backends. A refused single `-d` exits 1. A `reference-transaction` hook is not run. |
 | `for-each-ref [--count=<n>] [--sort=<key>...] [--format=<format>] [--merged[=<commit>]] [--no-merged[=<commit>]] [--contains[=<commit>]] [--no-contains[=<commit>]] [--points-at=<object>] [--ignore-case] [<patterns>...]` | List refs with prefix or glob filtering. See [reference formats](#reference-formats). |
 | `cat-file -p <object>` and `cat-file (--batch\|--batch-check\|--batch-command)[=<format>] [--buffer] [-Z]` | Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited (or, with `-Z`, NUL-delimited) request, including a `missing` response for an unresolved name. `--batch-command` reads `contents <object>`, `info <object>` and, with `--buffer`, `flush`. Formats accept `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectsize:disk)` and `%(rest)`. Without `--buffer`, each response is flushed. |
 
@@ -1759,7 +1759,7 @@ boundaries are `update-index.before-publish`,
 | Invocation | Contract |
 | --- | --- |
 | `ls-files [-c] [-o] [-i] [-m] [-d] [-u] [-k] [-s] [-t\|-v] [--exclude-standard] [-x <pattern>]... [-X <file>]... [--directory [--no-empty-directory]] [--full-name] [--abbrev[=<n>]] [-z] [--eol] [<pathspec>...]` | Others, then killed paths, then index rows (cached, deleted, modified). `-t` tags rows `?`, `K`, `H`, `M` (unmerged), `S` (skip-worktree), `R` (deleted) and `C` (modified); `-v` lowercases tags of assume-unchanged entries. Paths display relative to the `-C` directory unless `--full-name`. `-i` needs `-o` or `-c` and an exclude source, with C Git's diagnostics. |
-| `cherry-pick\|revert [-n\|--no-commit] [-m\|--mainline <n>] <commit>...` | A merge needs `-m`; `-m <n>` diffs against parent `n`. A non-merge or root commit accepts only `-m 1`. A missing `-m` or parent reports C Git's `error:`/`fatal: <command> failed` lines and exits 128. `revert -m` of a merge adds C Git's "reversing changes made to <parent>" text. A pick whose result equals `HEAD` is dropped without a commit and exits 0, as rebase does; C Git stops with "The previous cherry-pick is now empty" and exits 1. |
+| `cherry-pick\|revert [-n\|--no-commit] [-m\|--mainline <n>] <commit>...` | A merge needs `-m`; `-m <n>` diffs against parent `n`. A non-merge or root commit accepts only `-m 1`. A missing `-m` or parent reports C Git's `error:`/`fatal: <command> failed` lines and exits 128. `revert -m` of a merge adds C Git's "reversing changes made to <parent>" text. A pick whose result equals `HEAD` is dropped without a commit and exits 0, as rebase does; C Git stops with "The previous cherry-pick is now empty" and exits 1. `cherry-pick --empty=drop` requests that behavior explicitly and matches C Git; `--empty=keep` and `--empty=stop` are refused before any write, an unknown value exits 129, and `revert` has no `--empty`. |
 | `merge-base [-a] <commit> <commit>...` | Best common ancestors of the first commit and a hypothetical merge of the others. |
 | `merge-base [-a] --octopus <commit>...`, `--independent <commit>...` | Folded n-way bases; the given commits not reachable from another, in first-seen order. |
 | `merge-base --fork-point <ref> [<commit>]` | Uses the reference's current value and its reflog values on files and reftable backends. Prints a best common ancestor only when it is one of those values, otherwise exits 1. A missing reference prints `No such ref: '<ref>'` and exits 128. |
@@ -1844,7 +1844,8 @@ stopped conflict steps. A failed or interrupted `exec` can be continued or
 skipped. See [ADR-0007](decisions/0007-hardened-external-execution.md).
 An `update-ref` todo line naming a branch that does not exist yet is
 refused with exit 128 before any ref or rebase state changes; C Git creates
-the branch.
+the branch. A todo with an unknown command is likewise refused with exit 128
+before any write; C Git stops with exit 1 so `--edit-todo` can repair it.
 
 Interactive mode accepts explicit commit IDs in the todo. A root rebase
 without `--onto` must start with the original root commit. Automatic
@@ -1972,7 +1973,10 @@ reflog, then one `Branch: copied <old> to <new>` entry. Copied
 `branch.<old>.*` settings are written in a new section after the source's
 last setting. `branch -m` and `-M` move the reflog and rename the
 `branch.<old>` section headers. Their reflog entry is `Branch: renamed <old>
-to <new>`, also written to `HEAD` for the current branch. `-C` and `-M`
+to <new>`, also written to `HEAD` for the current branch. A new name that
+nests with an existing branch is refused, as in C Git. With the files backend,
+renaming a branch into its own directory (`x` to `x/sub`) or back is refused
+before any write; C Git frees the old path through a temporary name. `-C` and `-M`
 replace an existing branch only if no worktree has it checked out. With the
 files backend, the replaced reflog is overwritten by the source history. With
 reftable, the replaced branch's entries are kept and the source history is
@@ -2148,7 +2152,14 @@ limits below. Unknown mandatory extensions also fail.
 Native discovery uses anchored local metadata to decide repository format,
 worktree layout, and ref backend. Config queries, extension dispatch, and
 the CLI transport layer use the config hierarchy. Repository selection
-environment overrides are outside native discovery. The runtime dependency
+environment overrides are outside native discovery. When protected
+configuration (system, global or `-c`) sets `safe.bareRepository=explicit`,
+every command except `init`, `clone` and `version` refuses a bare
+repository found by discovery, unless its Git directory is named `.git` or
+lies below `.git/worktrees/` or `.git/modules/`. rgit has no explicit
+repository selection, so repository-free commands such as `config --global`
+also refuse inside such a directory, where C Git runs them outside any
+repository. The runtime dependency
 graph is free of Gitoxide. Pager, editor, and remote transport helper
 launchers are outside this contract. CI checks the lockfile, manifests and
 runtime source policy.

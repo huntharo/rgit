@@ -33,6 +33,12 @@ pub enum Error {
     ChangedStack,
     InvalidBatch,
     Conflict(Vec<u8>),
+    /// The update would leave `name` and `existing` nested as file and
+    /// directory.
+    Unavailable {
+        name: Vec<u8>,
+        existing: Vec<u8>,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -50,6 +56,12 @@ impl std::fmt::Display for Error {
             Self::Conflict(name) => write!(
                 f,
                 "reftable compare-and-swap failed for {}",
+                String::from_utf8_lossy(name)
+            ),
+            Self::Unavailable { name, existing } => write!(
+                f,
+                "'{}' exists; cannot create '{}'",
+                String::from_utf8_lossy(existing),
                 String::from_utf8_lossy(name)
             ),
         }
@@ -230,8 +242,10 @@ impl Stack {
             .map_or(Some(1), |layer| layer.table.header.max.checked_add(1))
             .ok_or(FormatError::UpdateRange)?;
         let table = self.prepare(&layers, changes, logs, update)?;
-        let delete_names = if let Some(fold) = scripting {
-            check_namespaces(&layers, changes, fold)?;
+        // Every update keeps the resulting name space free of file/directory
+        // overlaps; scripting batches also fold case as the caller decides.
+        check_namespaces(&layers, changes, scripting.unwrap_or(false))?;
+        let delete_names = if scripting.is_some() {
             changes
                 .iter()
                 .filter(|change| change.value == RefValue::Deletion)
@@ -560,16 +574,22 @@ fn check_namespaces(layers: &[Layer], changes: &[Change], fold: bool) -> Result<
         }
         let name = key(&change.name);
         let prefix = [&name[..], b"/"].concat();
-        if name
+        let existing = name
             .iter()
             .enumerate()
-            .any(|(i, &b)| b == b'/' && names.contains_key(&name[..i]))
-            || names
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|(name, _)| name.starts_with(&prefix))
-        {
-            return Err(Error::Conflict(change.name.clone()));
+            .find_map(|(i, &b)| (b == b'/').then(|| names.get(&name[..i])).flatten())
+            .or_else(|| {
+                names
+                    .range(prefix.clone()..)
+                    .next()
+                    .filter(|(name, _)| name.starts_with(&prefix))
+                    .map(|(_, original)| original)
+            });
+        if let Some(existing) = existing {
+            return Err(Error::Unavailable {
+                name: change.name.clone(),
+                existing: existing.to_vec(),
+            });
         }
     }
     Ok(())

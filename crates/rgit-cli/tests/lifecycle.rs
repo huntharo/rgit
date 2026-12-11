@@ -901,6 +901,7 @@ fn loose_object_path_guard(_: Driver) -> Result {
     Ok(())
 }
 
+// upstream=t0010
 /// Same-size rewrite in the same second with mtime restored right after add
 /// (racy-clean): status must report it and the next add must stage it.
 fn racy_same_second_edit(driver: Driver) -> Result {

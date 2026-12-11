@@ -301,6 +301,7 @@ fn interactive_patch_stages_mode_only_changes_like_git() -> Result {
     Ok(())
 }
 
+// upstream=t3424
 #[cfg(unix)]
 #[test]
 fn interactive_rebase_matches_git_across_storage_formats() -> Result {

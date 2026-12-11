@@ -153,6 +153,7 @@ fn already_packed_deltas_are_reused_without_changing_the_pack() -> Result {
     Ok(())
 }
 
+// upstream=t7705
 #[test]
 fn maintenance_round_trips_both_hashes_and_ref_backends() -> Result {
     for hash in ["sha1", "sha256"] {

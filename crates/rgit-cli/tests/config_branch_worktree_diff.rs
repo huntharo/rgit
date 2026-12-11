@@ -264,6 +264,7 @@ fn config_fixture(root: &Path, hash: &str, backend: &str) -> Result<bool> {
     Ok(true)
 }
 
+// upstream=t1308
 #[test]
 fn config_queries_types_and_url_matching_match_c_git() -> Result {
     for (hash, backend) in MATRIX {
@@ -778,6 +779,7 @@ fn worktree_add_orphan_and_lock_match_c_git() -> Result {
     Ok(())
 }
 
+// upstream=t2401
 #[test]
 fn worktree_prune_expire_matches_c_git() -> Result {
     for (hash, backend) in MATRIX {

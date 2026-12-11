@@ -3613,6 +3613,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::split_index_untr_and_pathspec_magic_round_trip_with_c_git"
     },
+    "REQ-AUDIT-990": {
+      "statement": "An update-ref transaction, branch creation, copy or rename that would nest a reference name as file and directory with an existing ref or another name in the same batch is refused whole on files and reftable backends, with C Git's diagnostics, before any ref changes (upstream t1404).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::update_ref_transactions_refuse_file_directory_overlaps"
+    },
+    "REQ-AUDIT-991": {
+      "statement": "A stale expected old object ID refuses update-ref updates (exit 128) and single deletions (exit 1) on both backends and both hashes, and the current value survives (upstream t1400).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::stale_expected_old_ids_refuse_update_and_delete"
+    },
+    "REQ-AUDIT-992": {
+      "statement": "fsck reports unreadable loose refs (badRefContent, status 10), invalid loose names (badRefName, status 8) and refs naming absent objects (invalid sha1 pointer, status 2) like C Git, without dropping the reachability roots of the other refs (upstream t0602).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::fsck_classifies_inconsistent_loose_refs_without_losing_roots"
+    },
+    "REQ-AUDIT-993": {
+      "statement": "fsck reports an absent object only when it is reachable from the selected roots; unreachable commits and trees that name absent objects are only dangling, matching C Git output and status (upstream t1450).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::fsck_distinguishes_missing_dependencies_from_dangling_objects"
+    },
+    "REQ-AUDIT-994": {
+      "statement": "In a blob-filtered clone, fsck treats objects promised by promisor-pack objects as expected absences and rev-list --missing reports match C Git, while --missing=allow-promisor is refused explicitly (upstream t0410).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::filtered_clone_missing_objects_match_c_git"
+    },
+    "REQ-AUDIT-995": {
+      "statement": "Protected safe.bareRepository=explicit refuses an implicitly discovered bare repository exactly where C Git does, admitting .git, linked worktree and submodule administrative directories and ignoring repository-local settings (upstream t0035).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::safe_bare_repository_explicit_admission_matches_c_git"
+    },
+    "REQ-AUDIT-996": {
+      "statement": "add --pathspec-from-file decodes C-quoted lines and drops CR before LF, --pathspec-file-nul takes NUL-framed names verbatim, and misuse is refused, with C Git's staged sets and exit statuses (upstream t0067).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::pathspec_from_file_line_and_nul_framing_match_c_git"
+    },
+    "REQ-AUDIT-997": {
+      "statement": "add --pathspec-from-file stages exactly the named set relative to the current directory, honors pathspec magic and -u, and refuses unmatched names like C Git (upstream t3704).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::add_pathspec_from_file_stages_the_exact_set"
+    },
+    "REQ-AUDIT-998": {
+      "statement": "add --renormalize restages tracked CRLF text through the current clean conversion where add -u keeps it, leaves worktree bytes and untracked files alone, and needs a pathspec unless -u is given, matching C Git index state (upstream t0025).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::add_renormalize_restages_tracked_text_like_c_git"
+    },
+    "REQ-AUDIT-999": {
+      "statement": "cherry-pick --empty=drop matches C Git for a change already in HEAD, while --empty=keep and --empty=stop are refused and invalid values or revert --empty fail before any write (upstream t3505).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::cherry_pick_empty_modes_match_or_refuse_before_writing"
+    },
     "REQ-PARITY-950": {
       "statement": "Bisect start --no-checkout keeps HEAD, index and worktree untouched, records the candidate in BISECT_HEAD (a file or a reftable pseudo-ref), marks it when no revision is given, tests it under bisect run and removes it on reset.",
       "tier": "os_oracle",

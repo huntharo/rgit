@@ -685,6 +685,7 @@ fn standalone_indexing_and_garbage_counts_match_c_git() -> Result {
     Ok(())
 }
 
+// upstream=t3424
 #[test]
 fn rebase_onto_omits_patches_already_applied_upstream() -> Result {
     for hash in HASHES {

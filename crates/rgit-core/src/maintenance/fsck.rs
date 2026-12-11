@@ -149,6 +149,19 @@ impl Repository {
                 BTreeMap::new()
             }
         };
+        // Objects in a pack with a `.promisor` marker came from a promisor
+        // remote; the objects they name may be absent by design.
+        let mut promisor = BTreeSet::new();
+        for (name, rows) in &packs {
+            if let Some(stem) = name.strip_suffix(b".idx")
+                && storage
+                    .objects
+                    .lstat(&[b"pack/".as_slice(), stem, b".promisor"].concat())?
+                    .is_some()
+            {
+                promisor.extend(rows.keys().copied());
+            }
+        }
         let mut ids: BTreeSet<_> = loose.keys().copied().collect();
         ids.extend(packs.values().flat_map(|rows| rows.keys().copied()));
         if ids.len() > MAX_OBJECTS {
@@ -156,8 +169,30 @@ impl Repository {
         }
 
         let mut roots = Vec::new();
-        match storage.refs() {
-            Ok(refs) => roots.extend(refs),
+        let mut named: BTreeMap<Oid, Vec<Vec<u8>>> = BTreeMap::new();
+        match storage.fsck_refs() {
+            Ok((refs, names, defects)) => {
+                roots.extend(refs);
+                for (name, id) in names {
+                    named.entry(id).or_default().push(name);
+                }
+                for (name, defect) in defects {
+                    match defect {
+                        store::refs::RefDefect::BadName => {
+                            report.error(8, boxed(RefDefectError { name, source: None }));
+                        }
+                        // As in C Git, an unreadable value is both a refs
+                        // error and an invalid (null) object pointer.
+                        store::refs::RefDefect::BadContent(source) => report.error(
+                            8 | 2,
+                            boxed(RefDefectError {
+                                name,
+                                source: Some(source.into()),
+                            }),
+                        ),
+                    }
+                }
+            }
             Err(error) => report.error(8, error),
         }
         storage.index_roots(&storage.git, &mut roots)?;
@@ -330,6 +365,7 @@ impl Repository {
         // in C Git, a missing object reports one broken link: the first edge
         // that reaches it, and none when it is itself a root.
         let mut reachable = BTreeSet::new();
+        let mut promised = BTreeSet::new();
         let mut pending = VecDeque::new();
         for &(id, _) in &roots {
             if reachable.insert(id) {
@@ -344,7 +380,9 @@ impl Repository {
                 if !reachable.insert(target) {
                     continue;
                 }
-                if absent.contains_key(&target) {
+                if absent.contains_key(&target) && promisor.contains(&id) {
+                    promised.insert(target);
+                } else if absent.contains_key(&target) {
                     report.broken.push(BrokenLink {
                         from: (kind.into(), id.into()),
                         to: (Some(expected.into()), target.into()),
@@ -378,8 +416,29 @@ impl Repository {
         if options.name_objects {
             report.names = self.object_names(&storage, &scan, reflogs)?;
         }
+        // As in C Git, only an absent object reachable from the selected
+        // roots is missing; one named only by unreachable objects, or
+        // promised by a promisor-pack object, is not.
+        // A reference naming an absent object is reported against the
+        // reference, as C Git's "invalid sha1 pointer".
         for (id, kind) in absent {
-            report.missing(kind, id);
+            if !reachable.contains(&id) || promised.contains(&id) {
+                continue;
+            }
+            match named.get(&id) {
+                Some(names) => {
+                    for name in names {
+                        report.error(
+                            2,
+                            boxed(InvalidPointerError {
+                                name: name.clone(),
+                                id: id.into(),
+                            }),
+                        );
+                    }
+                }
+                None => report.missing(kind, id),
+            }
         }
         report.missing.sort_unstable_by_key(|&(_, id)| id);
         report.missing.dedup_by_key(|&mut (_, id)| id);
@@ -652,6 +711,51 @@ fn reflog_names(
     }
     Ok(result)
 }
+
+/// A stored reference with an invalid name (no source) or an unreadable
+/// value, named with C Git's fsck message IDs.
+#[derive(Debug)]
+struct RefDefectError {
+    name: Vec<u8>,
+    source: Option<Error>,
+}
+
+impl std::fmt::Display for RefDefectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = crate::BStr::new(&self.name);
+        match &self.source {
+            None => write!(f, "{name}: badRefName: invalid refname format"),
+            Some(source) => write!(f, "{name}: badRefContent: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for RefDefectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
+
+#[derive(Debug)]
+struct InvalidPointerError {
+    name: Vec<u8>,
+    id: ObjectId,
+}
+
+impl std::fmt::Display for InvalidPointerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: invalid sha1 pointer {}",
+            crate::BStr::new(&self.name),
+            self.id
+        )
+    }
+}
+
+impl std::error::Error for InvalidPointerError {}
 
 #[derive(Debug)]
 struct CacheTreeError(ObjectId);

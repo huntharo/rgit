@@ -1,0 +1,98 @@
+# Upstream test matrix coverage
+
+This ledger maps the clean-room priority matrix of C Git's `t0000`–`t9999`
+suites to rgit tests. The matrix describes each case as an independent
+black-box check; no upstream test source was read. Each rgit test that
+covers a case carries a `// upstream=tXXXX` comment above it.
+
+Statuses:
+
+- `covered`: an existing rgit test already proves the boundary.
+- `added`: a new black-box comparison with C Git proves it.
+- `fixed+added`: the new test failed against rgit before the fix in the
+  same change, and passes after it.
+- `out-of-scope`: rgit deliberately does not provide the capability. The
+  test, if any, pins rgit's refusal.
+- `deferred`: the capability is not implemented yet. rgit refuses it
+  explicitly.
+
+Unless noted otherwise, new tests are in
+`crates/rgit-cli/tests/t_matrix_batch1.rs`. Other paths are relative to
+`crates/rgit-cli/tests/`.
+
+## Batch 1 (cases 1–50, PWR-580)
+
+### Discovery, configuration and input normalization
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 1 | `t0001` | added | `separate_git_dir_pointer_resolves_and_reinit_is_refused_unchanged` | Discovery through a separate Git directory's pointer matches C Git. `init` never reinitializes an existing repository (see [compatibility](compatibility.md) and [ADR-0003](decisions/0003-local-write-lifecycle.md)). It refuses and leaves the pointer and storage unchanged. |
+| 2 | `t0002` | added | `malformed_gitfile_pointers_are_refused_before_discovery_continues` | Garbage, empty, valueless and non-repository `gitdir:` pointers exit 128 in both tools. An empty `.git` *directory* also fails closed in rgit, where C Git continues to the parent repository. |
+| 3 | `t0033` | out-of-scope | — | In [ADR-0007](decisions/0007-hardened-external-execution.md), `safe.directory` decides whether repository configuration may launch programs. It does not decide whether a repository can be opened. Protected-scope behavior is covered by `filter_drivers.rs::protected_safe_directory_is_required_for_filter_execution_from_a_pointer`, `config_execution.rs::repository_settings_cannot_grant_execution_trust_to_a_git_pointer` and `transport_external_ssh.rs::ownership_and_protected_config_scopes_control_ssh_selection`. |
+| 4 | `t0035` | fixed+added | `safe_bare_repository_explicit_admission_matches_c_git` | rgit ignored `safe.bareRepository=explicit`. It now refuses a bare repository found by discovery when protected configuration sets the value. `.git`, `.git/worktrees/<id>` and `.git/modules/<name>` directories stay admitted, and the repository's own setting is ignored, as in C Git. rgit has no `--git-dir`, so every discovery is implicit. |
+| 5 | `t1305` | added | `nested_includes_resolve_relative_paths_in_read_order` | |
+| 6 | `t1308` | covered | `config_branch_worktree_diff.rs::config_queries_types_and_url_matching_match_c_git` | Also covered in core: `rgit-core/tests/store_conformance.rs::config_retains_bytes_and_refuses_unsupported_extensions`. |
+| 7 | `t0025` | fixed+added | `add_renormalize_restages_tracked_text_like_c_git` | `add --renormalize` was missing. It now restages CRLF text that `-u` keeps under `text=auto`. Like C Git, it needs a pathspec unless `-u` is also given. |
+| 8 | `t0028` | added | `working_tree_encoding_bom_acceptance_matches_c_git` | |
+| 9 | `t0067` | fixed+added | `pathspec_from_file_line_and_nul_framing_match_c_git` | `--pathspec-from-file` and `--pathspec-file-nul` were missing. They are now implemented for `add`. |
+| 10 | `t0055` | added | `add_through_a_symlinked_leading_component_is_refused` | Also covered in core: `rgit-core/tests/init_add.rs::add_refuses_ignored_symlinked_nested_and_special_paths`. |
+
+### Refs, reflogs and locking
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 11 | `t0031` | added | `held_ref_lock_refuses_competing_writers_and_survives` | Also covered in core: `rgit-core/tests/commit_refs.rs::held_locks_refuse_and_are_left_alone`. |
+| 12 | `t0602` | fixed+added | `fsck_classifies_inconsistent_loose_refs_without_losing_roots` | Three bugs, fixed. One malformed loose ref dropped every ref root, so commits that other refs kept reachable were reported as dangling. Invalid loose names were skipped silently. A ref naming an absent object was printed as `missing`. `refs verify` is deferred. |
+| 13 | `t0614` | added | `damaged_reftable_is_a_refs_corruption` | rgit exits 8 and names the reftable. On this fixture, C Git's ref checker crashes, but its fsck still fails. |
+| 14 | `t1400` | fixed+added | `stale_expected_old_ids_refuse_update_and_delete` | A refused single `update-ref -d` exited 128. It now exits 1, as in C Git. |
+| 15 | `t1404` | fixed+added | `update_ref_transactions_refuse_file_directory_overlaps` | On reftable, rgit accepted D/F-overlapping transactions and created or renamed a branch under an existing one. The files backend failed with raw I/O errors. Both backends now apply C Git's name-availability rule with its diagnostics. Renaming a branch into its own directory on the files backend is refused before any write. |
+| 16 | `t1415` | added | `per_worktree_and_shared_ref_namespaces_match_c_git` | The `main-worktree/` and `worktrees/<id>/` ref syntax is deferred and resolves as a missing ref. Linked worktrees on reftable are refused explicitly. |
+| 17 | `t1416` | out-of-scope | `reference_transaction_hook_is_never_executed_locally` | rgit never runs a `reference-transaction` hook for local ref writes (see the hook list in [compatibility](compatibility.md) and [ADR-0007](decisions/0007-hardened-external-execution.md)). The test pins that the hook is never executed. |
+| 18 | `t1422` | added | `show_ref_exists_distinguishes_stored_refs_from_names` | |
+| 19 | `t1460` | covered | `reftable_parity_porcelain_v2.rs::migration_preserves_refs_reflogs_and_symrefs` | |
+| 20 | `t1465` | deferred | — | The `git refs update` subcommand is not implemented (`rgit refs` has only `migrate`). The equivalent stale-ID behavior of `update-ref` is in case 14. `update-ref` refuses a symbolic target explicitly instead of offering `--no-deref`. |
+
+### Index, pathspec, checkout and worktrees
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 21 | `t0010` | covered | `lifecycle.rs::racy_same_second_edit` | |
+| 22 | `t0093` | added | `write_tree_refuses_nonadjacent_gitlink_child_conflicts` | |
+| 23 | `t1701` | added | `split_index_racily_clean_rewrite_is_detected` | |
+| 24 | `t2005` | deferred | — | `checkout-index` is not implemented and is refused with exit 128. Restoring a path below a symlinked parent is covered by `daily_workflows.rs::worktree_edits_refuse_symlink_parents_fifos_and_untracked_obstructions` and `status.rs::tracked_paths_with_symlinked_parents_are_refused`. |
+| 25 | `t2015` | deferred | — | `checkout --orphan` and `switch --orphan` are not implemented. `conformance.rs::unsupported_commands_options_and_missing_objects_fail` pins the refusal. |
+| 26 | `t2081` | out-of-scope | `case_colliding_checkout_is_refused_before_writing` | rgit has no parallel checkout. It refuses case-fold spelling collisions before writing (see [compatibility](compatibility.md)), where C Git checks out one survivor. |
+| 27 | `t2401` | covered | `config_branch_worktree_diff.rs::worktree_prune_expire_matches_c_git`, `signing_worktree.rs::worktree_lifecycle_matches_independent_git` | |
+| 28 | `t2406` | covered | `signing_worktree.rs::worktree_lifecycle_matches_independent_git` | |
+| 29 | `t3704` | fixed+added | `add_pathspec_from_file_stages_the_exact_set` | See case 9. |
+| 30 | `t6137` | added | `wildcard_and_literal_pathspecs_select_the_same_paths` | `pathspec_magic.rs` covers the other commands. The global `--literal-pathspecs` option is not provided; `GIT_LITERAL_PATHSPECS` is. |
+
+### History rewriting and patch application
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 31 | `t3404` | added | `interactive_rebase_invalid_todo_and_edit_stop` | rgit refuses an unknown todo command before any write (documented). C Git stops so the todo can be edited. |
+| 32 | `t3407` | covered | `wave20b_audit.rs::update_refs_conflict_then_continue_skip_or_abort_matches_git`, `history.rs::stopped_replay_can_skip_abort_or_continue` | |
+| 33 | `t3424` | covered | `pack_plumbing.rs::rebase_onto_omits_patches_already_applied_upstream`, `interactive_workflows.rs::interactive_rebase_matches_git_across_storage_formats` | `rebase --empty` is deferred. |
+| 34 | `t3505` | fixed+added | `cherry_pick_empty_modes_match_or_refuse_before_writing` | `cherry-pick --empty=drop` is now accepted and matches C Git. `keep` and `stop` are deferred and refused before any write. By default rgit drops a redundant pick (documented), where C Git stops. |
+| 35 | `t3507` | added | `conflicted_cherry_pick_refuses_until_resolved` | |
+| 36 | `t3906` | out-of-scope | `stash_with_submodule_changes_is_refused_before_writing` | `stash` refuses any index that holds a gitlink before it writes anything. |
+| 37 | `t4108` | deferred | — | `apply --3way` is not implemented. `am -3` is covered by `patch_conflict_status.rs::am_options_and_three_way_match_git_on_both_backends`. |
+| 38 | `t4122` | added | `apply_refuses_paths_beyond_a_symbolic_link` | rgit exits 128 where C Git exits 1 (documented). Under `--index`, C Git writes through an untracked symlink to the outside; rgit refuses. |
+| 39 | `t4135` | added | `apply_decodes_quoted_and_unusual_path_bytes` | |
+| 40 | `t4151` | covered | `patch_grep_notes_plumbing.rs::am_abort_skip_and_manual_resolution_handle_a_stopped_series`, `patch_conflict_status.rs::am_three_way_abort_restores_the_original_branch` | |
+
+### Object storage, packs and graph integrity
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 41 | `t0410` | fixed+added | `filtered_clone_missing_objects_match_c_git` | rgit's fsck reported the blobs a promisor pack promises as broken links. It now treats them as C Git does. `rev-list --missing=allow-promisor` is deferred and refused. |
+| 42 | `t1450` | fixed+added | `fsck_distinguishes_missing_dependencies_from_dangling_objects` | Objects named only by unreachable objects were reported as missing (exit 2). |
+| 43 | `t5303` | added | `damaged_pack_data_fails_verification_and_reads` | |
+| 44 | `t5309` | added | `cyclic_delta_packs_are_refused_without_publication` | |
+| 45 | `t5313` | added | `out_of_range_pack_index_offsets_are_rejected` | `cat-file` and `verify-pack` match. For fsck, C Git aborts with 128 and rgit reports 3. |
+| 46 | `t5318` | covered | `gdat_midx_bitmap_fsck.rs::corrupt_generation_data_fails_verify_and_fsck` | |
+| 47 | `t5319` | added | `midx_over_overlapping_packs_and_a_removed_pack` | Lookups through a MIDX that names a deleted pack fail closed in rgit. C Git may serve a surviving duplicate instead. |
+| 48 | `t5324` | added | `split_commit_graph_with_a_missing_layer_fails_verification` | |
+| 49 | `t5330` | deferred | — | The case counts lazy-fetch invocations through trace output. rgit emits no trace2 events, and promisor packs are outside maintenance's write boundary (see [compatibility](compatibility.md)). |
+| 50 | `t7705` | covered | `maintenance.rs::maintenance_round_trips_both_hashes_and_ref_backends`, `gdat_midx_bitmap_fsck.rs::midx_bitmaps_round_trip_and_answer_rev_list_like_c_git` | `repack --geometric` is deferred. |

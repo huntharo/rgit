@@ -677,6 +677,10 @@ struct ReplayArgs {
     /// Update the index and worktree without committing.
     #[arg(short = 'n', long, conflicts_with_all = ["resume", "skip", "abort"])]
     no_commit: bool,
+    /// What to do with a cherry-pick whose change is already in `HEAD`.
+    /// Only `drop`, rgit's behavior for such a pick, is supported.
+    #[arg(long, value_name = "drop|keep|stop")]
+    empty: Option<OsString>,
     revisions: Vec<OsString>,
 }
 
@@ -998,6 +1002,11 @@ fn dispatch() -> Result<u8> {
         let mut matches = Cli::command().get_matches_from(&argv);
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
         let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        if !matches!(subcommand.as_str(), "init" | "clone" | "version")
+            && let Ok(directory) = dunce::canonicalize(&cli.options.directory)
+        {
+            external_git::admit_bare_repository(&directory, &cli.options.config_overrides)?;
+        }
         if let Command::Diff(args) = &mut cli.command {
             args.path_separator = argv.iter().any(|arg| arg == "--");
         }
@@ -1581,8 +1590,48 @@ fn run_in_directory(
                 update,
                 all,
                 force,
+                renormalize,
                 patch,
+                pathspec_from_file,
+                pathspec_file_nul,
             } = *args;
+            if pathspec_file_nul && pathspec_from_file.is_none() {
+                return Err(
+                    "the option '--pathspec-file-nul' requires '--pathspec-from-file'".into(),
+                );
+            }
+            let paths = match pathspec_from_file {
+                None => paths,
+                Some(_) if patch => {
+                    return Err("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together".into());
+                }
+                Some(_) if !paths.is_empty() => {
+                    return Err(
+                        "'--pathspec-from-file' and pathspec arguments cannot be used together"
+                            .into(),
+                    );
+                }
+                Some(file) => {
+                    let specs = pathspec_file(&directory, &file, pathspec_file_nul)?;
+                    if specs.is_empty() && !update && !all {
+                        eprintln!("Nothing specified, nothing added.");
+                        eprintln!("hint: Maybe you wanted to say 'git add .'?");
+                        eprintln!(
+                            "hint: Disable this message with \"git config set advice.addEmptyPathspec false\""
+                        );
+                        return Ok(0);
+                    }
+                    specs
+                }
+            };
+            if renormalize && paths.is_empty() && !update && !all {
+                eprintln!("Nothing specified, nothing added.");
+                eprintln!("hint: Maybe you wanted to say 'git add .'?");
+                eprintln!(
+                    "hint: Disable this message with \"git config set advice.addEmptyPathspec false\""
+                );
+                return Ok(0);
+            }
             if patch {
                 patch_cli::interactive(
                     &repo,
@@ -1603,8 +1652,15 @@ fn run_in_directory(
             });
             if magic {
                 let specs: Vec<&BStr> = paths.iter().map(BStr::new).collect();
-                let result = repo
-                    .add_with_options(&specs, rgit_core::write::AddOptions { update, all, force });
+                let result = repo.add_with_options(
+                    &specs,
+                    rgit_core::write::AddOptions {
+                        update,
+                        all,
+                        force,
+                        renormalize,
+                    },
+                );
                 if let Err(rgit_core::Error::Other(error)) = &result
                     && let Some(refusal) = error.downcast_ref::<rgit_core::write::AddRefusal>()
                 {
@@ -1664,8 +1720,15 @@ fn run_in_directory(
                 }
             }
             let paths = literal;
-            let result =
-                repo.add_with_options(&paths, rgit_core::write::AddOptions { update, all, force });
+            let result = repo.add_with_options(
+                &paths,
+                rgit_core::write::AddOptions {
+                    update,
+                    all,
+                    force,
+                    renormalize,
+                },
+            );
             if let Err(rgit_core::Error::Other(error)) = &result
                 && let Some(rgit_core::write::AddRefusal::Ignored(path)) = error.downcast_ref()
             {
@@ -1875,6 +1938,41 @@ fn run_replay(
     kind: HistoryKind,
     args: ReplayArgs,
 ) -> Result<u8> {
+    if let Some(empty) = &args.empty {
+        // C Git's revert has no --empty, and an unknown value is a usage
+        // error; keep and stop would need a stopped empty pick.
+        if kind == HistoryKind::Revert {
+            eprintln!("error: unknown option `empty'");
+            return Ok(129);
+        }
+        let recovery = &args.recovery;
+        if let Some(action) = [
+            (recovery.resume, "continue"),
+            (recovery.skip, "skip"),
+            (recovery.abort, "abort"),
+        ]
+        .into_iter()
+        .find_map(|(set, name)| set.then_some(name))
+        {
+            return Err(format!("cherry-pick: --empty cannot be used with --{action}").into());
+        }
+        match empty.as_encoded_bytes() {
+            b"drop" => {}
+            b"keep" | b"stop" => {
+                return Err(rgit_core::Error::UnsupportedCapability(
+                    "cherry-pick --empty=keep or --empty=stop",
+                )
+                .into());
+            }
+            other => {
+                eprintln!(
+                    "error: invalid value for '--empty': '{}'",
+                    String::from_utf8_lossy(other)
+                );
+                return Ok(129);
+            }
+        }
+    }
     let request = integration_request(repo, &[])?;
     let result = if let Some(action) = args.recovery.action() {
         repo.recover_history(kind, action, &request)?
@@ -2502,6 +2600,61 @@ fn write_quoted_path(
         out.write_all(b"\"")?;
     }
     Ok(())
+}
+
+/// Pathspecs read from `file` (relative to `directory`, or `-` for standard
+/// input) as C Git's `--pathspec-from-file` does: one per line, a trailing
+/// carriage return dropped and a leading `"` decoded as a C-style quoted
+/// name; or, with `nul`, NUL-separated names taken verbatim.
+fn pathspec_file(directory: &Path, file: &std::ffi::OsStr, nul: bool) -> Result<Vec<OsString>> {
+    use std::io::Read as _;
+
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    if file == "-" {
+        io::stdin().lock().take(LIMIT + 1).read_to_end(&mut bytes)?;
+    } else {
+        std::fs::File::open(directory.join(file))
+            .map_err(|error| {
+                format!(
+                    "could not open '{}' for reading: {error}",
+                    file.to_string_lossy()
+                )
+            })?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+    }
+    if bytes.len() as u64 > LIMIT {
+        return Err("pathspec file exceeds byte limit".into());
+    }
+    let separator = if nul { 0 } else { b'\n' };
+    let body = bytes.strip_suffix(&[separator]).unwrap_or(&bytes);
+    let mut specs = Vec::new();
+    if bytes.is_empty() {
+        return Ok(specs);
+    }
+    for record in body.split(|&byte| byte == separator) {
+        let spec = if nul {
+            record.to_vec()
+        } else {
+            let line = record.strip_suffix(b"\r").unwrap_or(record);
+            if line.starts_with(b"\"") {
+                match rgit_core::plumbing::quoted_path(line) {
+                    Ok((decoded, [])) => decoded,
+                    _ => {
+                        return Err(format!("line is badly quoted: {}", BStr::new(line)).into());
+                    }
+                }
+            } else {
+                line.to_vec()
+            }
+        };
+        if spec.is_empty() {
+            return Err("empty string is not a valid pathspec. please use . instead if you meant to match all paths".into());
+        }
+        specs.push(native_path(&spec)?.into_os_string());
+    }
+    Ok(specs)
 }
 
 #[cfg(unix)]

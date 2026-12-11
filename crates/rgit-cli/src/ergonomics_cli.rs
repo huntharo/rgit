@@ -134,7 +134,19 @@ pub(crate) struct AddArgs {
     pub all: bool,
     #[arg(short, long)]
     pub force: bool,
-    #[arg(required_unless_present_any = ["update", "all", "patch"])]
+    /// Restage tracked files through the current clean conversion (implies
+    /// `-u`).
+    #[arg(long, conflicts_with = "patch")]
+    pub renormalize: bool,
+    /// Read pathspecs from this file (`-` for standard input), one per line
+    /// with C-style quoting, or NUL-separated with `--pathspec-file-nul`.
+    #[arg(long, value_name = "file")]
+    pub pathspec_from_file: Option<OsString>,
+    #[arg(long)]
+    pub pathspec_file_nul: bool,
+    #[arg(required_unless_present_any = [
+        "update", "all", "patch", "renormalize", "pathspec_from_file", "pathspec_file_nul",
+    ])]
     pub paths: Vec<OsString>,
 }
 

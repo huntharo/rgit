@@ -199,6 +199,7 @@ fn stacked_conflict(repo: &Repo) -> Result {
     Ok(())
 }
 
+// upstream=t3407
 #[test]
 fn update_refs_conflict_then_continue_skip_or_abort_matches_git() -> Result {
     for hash in HASHES {

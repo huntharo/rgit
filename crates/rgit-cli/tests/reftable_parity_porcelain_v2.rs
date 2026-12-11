@@ -359,6 +359,7 @@ fn migration_fixture(root: &Path, hash: &str) -> Result<bool> {
     Ok(true)
 }
 
+// upstream=t1460
 #[test]
 fn migration_preserves_refs_reflogs_and_symrefs() -> Result {
     for hash in ["sha1", "sha256"] {

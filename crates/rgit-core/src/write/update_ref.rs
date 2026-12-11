@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     BStr, Error, ObjectId, ObjectKind, Repository,
-    fsx::Anchor,
+    fsx::{Anchor, Kind},
     reftable::{Change, LogChange, LogUpdate, Record, RefValue, Stack},
 };
 
@@ -147,12 +147,25 @@ impl Repository {
                 }
             }
         }
+        let input = edits;
         let (edits, head_target) = normalize(edits, |name| {
             Ok(match existing.get(name) {
                 Some(RefValue::Symbolic(target)) => Some(target.clone()),
                 _ => None,
             })
         })?;
+        check_name_availability(
+            &ordered_names(input, head_target.as_deref()),
+            |name| Ok(existing.contains_key(name).then_some(false)),
+            |dir| {
+                Ok(existing
+                    .range::<[u8], _>((std::ops::Bound::Included(dir), std::ops::Bound::Unbounded))
+                    .next()
+                    .map(|(name, _)| name.clone())
+                    .filter(|name| name.starts_with(dir))
+                    .map(|name| (name, false)))
+            },
+        )?;
         // A pinned HEAD (mailbox replay) must still name the same branch, or
         // still be detached. The table check below verifies HEAD under lock.
         let pinned = expected_head.is_some();
@@ -281,7 +294,13 @@ impl Repository {
             }
         };
         let head_lock = LockFile::acquire_at(&anchors.git, HEAD)?;
+        let input = edits;
         let (edits, head_target) = normalize(edits, |name| {
+            // A directory or a file parent is a name conflict, reported by
+            // the availability check below rather than as an I/O failure.
+            if matches!(loose_kind(root(name), name)?, None | Some(Kind::Dir)) {
+                return Ok(None);
+            }
             Ok(match read_loose(root(name), name, hash)? {
                 Some(Loose::Symbolic(target)) => Some(target),
                 _ => None,
@@ -292,6 +311,36 @@ impl Repository {
                 "HEAD changed during mailbox replay",
             ));
         }
+        // Names are checked against the refs that exist before the batch,
+        // before any path below a conflicting name is touched. The
+        // compare-and-swap under the locks below still guards publication.
+        let unlocked_packed = Packed::parse(
+            read(&anchors.common, PACKED, 64 * 1024 * 1024)?.unwrap_or_default(),
+            hash,
+        )?;
+        let shared = |name: &[u8]| std::ptr::eq(root(name), &anchors.common);
+        check_name_availability(
+            &ordered_names(input, head_target.as_deref()),
+            |name| {
+                Ok(match loose_kind(root(name), name)? {
+                    Some(kind) if kind != Kind::Dir => Some(true),
+                    _ if shared(name) && unlocked_packed.value(name).is_some() => Some(false),
+                    _ => None,
+                })
+            },
+            |dir| {
+                let name = &dir[..dir.len() - 1];
+                if loose_kind(root(name), name)? == Some(Kind::Dir)
+                    && let Some(child) = first_loose_ref(root(name), name)?
+                {
+                    return Ok(Some((child, true)));
+                }
+                Ok(shared(name)
+                    .then(|| unlocked_packed.first_under(dir))
+                    .flatten()
+                    .map(|child| (child.to_vec(), false)))
+            },
+        )?;
         for (name, edit) in &edits {
             preflight_path(root(name), name)?;
             preflight_path(root(name), &join(b"logs", name))?;
@@ -446,6 +495,149 @@ impl Repository {
         }
         Ok(true)
     }
+}
+
+/// A transaction name that overlaps another reference as file and directory.
+#[derive(Debug)]
+pub struct RefNameUnavailable {
+    conflict: NameConflict,
+}
+
+#[derive(Debug)]
+enum NameConflict {
+    /// `existing` was a reference before the batch began, even if the batch
+    /// deletes it; `loose` selects the files backend's lock wording.
+    Existing {
+        name: Vec<u8>,
+        existing: Vec<u8>,
+        loose: bool,
+    },
+    /// Two names in the same batch.
+    Batch { parent: Vec<u8>, child: Vec<u8> },
+}
+
+impl std::fmt::Display for RefNameUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.conflict {
+            NameConflict::Existing {
+                name,
+                existing,
+                loose,
+            } => {
+                let name = BStr::new(name);
+                if *loose {
+                    write!(f, "cannot lock ref '{name}': ")?;
+                }
+                write!(
+                    f,
+                    "'{}' exists; cannot create '{name}'",
+                    BStr::new(existing)
+                )
+            }
+            NameConflict::Batch { parent, child } => write!(
+                f,
+                "cannot process '{}' and '{}' at the same time",
+                BStr::new(parent),
+                BStr::new(child)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RefNameUnavailable {}
+
+/// Each edit's name in input order, with a symbolic `HEAD` resolved.
+fn ordered_names<'a>(edits: &'a [RefEdit], head_target: Option<&'a [u8]>) -> Vec<&'a [u8]> {
+    edits
+        .iter()
+        .map(|edit| match head_target {
+            Some(target) if edit.name == HEAD => target,
+            _ => edit.name.as_slice(),
+        })
+        .collect()
+}
+
+/// The leading directories of `name` below `refs/`, shortest first.
+fn name_parents(name: &[u8]) -> impl Iterator<Item = &[u8]> {
+    name.iter()
+        .enumerate()
+        .skip(b"refs/".len())
+        .filter(|(_, byte)| **byte == b'/')
+        .map(move |(index, _)| &name[..index])
+}
+
+/// Refuse a batch in which any name (whatever its action) has an existing
+/// reference as a leading directory or below it, checked in input order,
+/// then a batch whose own names nest. `existing` reports a stored ref (and
+/// whether it is loose); `child` reports a stored ref below a `dir/`.
+fn check_name_availability(
+    names: &[&[u8]],
+    mut existing: impl FnMut(&[u8]) -> Result<Option<bool>, Error>,
+    mut child: impl FnMut(&[u8]) -> Result<Option<(Vec<u8>, bool)>, Error>,
+) -> Result<(), Error> {
+    let refused = |conflict| Err(Error::Other(Box::new(RefNameUnavailable { conflict })));
+    let names: Vec<&[u8]> = names
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with(b"refs/"))
+        .collect();
+    for name in &names {
+        for parent in name_parents(name) {
+            if let Some(loose) = existing(parent)? {
+                return refused(NameConflict::Existing {
+                    name: name.to_vec(),
+                    existing: parent.to_vec(),
+                    loose,
+                });
+            }
+        }
+        let dir = [*name, b"/"].concat();
+        if let Some((found, loose)) = child(&dir)? {
+            return refused(NameConflict::Existing {
+                name: name.to_vec(),
+                existing: found,
+                loose,
+            });
+        }
+    }
+    let batch: BTreeSet<&[u8]> = names.iter().copied().collect();
+    for name in &batch {
+        if let Some(parent) = name_parents(name).find(|parent| batch.contains(parent)) {
+            return refused(NameConflict::Batch {
+                parent: parent.to_vec(),
+                child: name.to_vec(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The kind of `rel` below `anchor`, or `None` when it or a parent is absent
+/// or a parent is not a directory.
+fn loose_kind(anchor: &Anchor, rel: &[u8]) -> Result<Option<Kind>, Error> {
+    match anchor.lstat(rel) {
+        Ok(meta) => Ok(meta.map(|meta| meta.kind)),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The first loose reference file below the directory `dir`, ignoring lock
+/// files and empty directories.
+fn first_loose_ref(anchor: &Anchor, dir: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let mut entries = anchor.read_dir_types(dir)?;
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    for (entry, kind) in entries {
+        let path = [dir, b"/", &entry].concat();
+        if kind == Kind::Dir {
+            if let Some(found) = first_loose_ref(anchor, &path)? {
+                return Ok(Some(found));
+            }
+        } else if !entry.ends_with(b".lock") {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 fn parent_exists(anchor: &Anchor, path: &[u8]) -> Result<bool, Error> {

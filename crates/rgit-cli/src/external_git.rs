@@ -394,6 +394,52 @@ pub fn discover(directory: &Path) -> Result<Option<Repository>> {
     }
 }
 
+/// Refuse a bare repository found by walking from `directory` when protected
+/// configuration (system, global or command line; never the repository's
+/// own) sets `safe.bareRepository=explicit`, as C Git does. rgit has no
+/// explicit repository selection, so every bare discovery is implicit. A
+/// Git directory named `.git`, or one below `.git/worktrees/` or
+/// `.git/modules/`, belongs to a worktree or submodule and stays admitted.
+pub fn admit_bare_repository(directory: &Path, overrides: &[OsString]) -> Result<()> {
+    let settings = config_stack::load(directory, None, None, true, overrides)?;
+    let mut explicit = false;
+    for setting in &settings {
+        if setting.protected() && config_stack::matches_key(&setting.entry, b"safe.bareRepository")?
+        {
+            explicit = setting
+                .entry
+                .value
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(b"explicit"));
+        }
+    }
+    if !explicit {
+        return Ok(());
+    }
+    let repo = match Repository::discover(directory) {
+        Ok(repo) => repo,
+        Err(_) => return Ok(()),
+    };
+    if repo.work_dir().is_some() || inside_dot_git(repo.git_dir()) {
+        return Ok(());
+    }
+    Err(format!(
+        "cannot use bare repository '{}' (safe.bareRepository is 'explicit')",
+        repo.git_dir().display()
+    )
+    .into())
+}
+
+fn inside_dot_git(git_dir: &Path) -> bool {
+    if git_dir.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        return true;
+    }
+    let parts: Vec<_> = git_dir.components().map(|part| part.as_os_str()).collect();
+    parts
+        .windows(2)
+        .any(|pair| pair[0] == ".git" && (pair[1] == "worktrees" || pair[1] == "modules"))
+}
+
 pub fn require_trust(repo: &Repository, settings: &[Setting]) -> Result<()> {
     if !repo.execution_trusted(&config_stack::safe_directories(settings)?)? {
         return Err("untrusted repository cannot supply executable Git configuration".into());

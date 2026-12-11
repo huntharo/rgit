@@ -953,6 +953,7 @@ fn am_options_and_three_way_match_git_on_both_backends() -> Result {
     Ok(())
 }
 
+// upstream=t4151
 #[test]
 fn am_three_way_abort_restores_the_original_branch() -> Result {
     for hash in HASHES {

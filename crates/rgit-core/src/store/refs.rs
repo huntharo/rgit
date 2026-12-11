@@ -39,6 +39,18 @@ enum Value {
 
 type RefAndSymref = (Reference, Option<Vec<u8>>);
 
+/// A stored reference fsck reports without letting it hide the others.
+#[derive(Debug)]
+pub(crate) enum RefDefect {
+    /// A loose file whose path is not a valid reference name.
+    BadName,
+    /// A reference whose stored value cannot be read.
+    BadContent(Error),
+}
+
+/// Defective references by name, as fsck reports them.
+pub(crate) type RefDefects = Vec<(Vec<u8>, RefDefect)>;
+
 impl Repository {
     pub fn references(&self) -> Result<Vec<Reference>, Error> {
         let result = self.reference_names_and_ids()?;
@@ -71,6 +83,70 @@ impl Repository {
             .into_iter()
             .map(|(reference, _)| reference)
             .collect())
+    }
+
+    /// Every resolvable reference for fsck, with per-reference defects
+    /// (invalid loose names, unreadable values) reported beside them rather
+    /// than failing the whole enumeration. Dangling symbolic refs are skipped.
+    pub(crate) fn fsck_references(&self) -> Result<(Vec<Reference>, RefDefects), Error> {
+        let refs = RefView::open(self)?;
+        let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
+        let mut invalid = Vec::new();
+        if let Some(table) = &refs.table {
+            names.extend(
+                table
+                    .keys()
+                    .filter(|key| key.starts_with(b"refs/"))
+                    .cloned(),
+            );
+        } else {
+            collect_checked(
+                self.shared(),
+                b"refs",
+                &mut names,
+                false,
+                self.common.is_some(),
+                Some(&mut invalid),
+            )?;
+            if self.common.is_some() {
+                for prefix in [
+                    b"refs/bisect".as_slice(),
+                    b"refs/worktree",
+                    b"refs/rewritten",
+                ] {
+                    collect_checked(
+                        &self.git,
+                        prefix,
+                        &mut names,
+                        true,
+                        false,
+                        Some(&mut invalid),
+                    )?;
+                }
+            }
+            if let Some(latest) = refs.replaced_packed()? {
+                names.extend(latest.keys().cloned());
+            }
+        }
+        let mut defects: Vec<_> = invalid
+            .into_iter()
+            .map(|name| (name, RefDefect::BadName))
+            .collect();
+        let mut result = Vec::new();
+        for name in names {
+            match refs.follow(&name) {
+                Ok(Some(target)) => result.push(Reference {
+                    name,
+                    oid: target.oid,
+                    peeled: target.peeled,
+                }),
+                Ok(None) | Err(Error::MissingRef(_)) => {}
+                Err(error @ Error::Limit(_)) => return Err(error),
+                Err(error) => defects.push((name, RefDefect::BadContent(error))),
+            }
+        }
+        defects.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok((result, defects))
     }
 
     pub(crate) fn query_branch_refs(
@@ -838,6 +914,20 @@ fn collect(
     optional: bool,
     skip_per_worktree: bool,
 ) -> Result<(), Error> {
+    collect_checked(anchor, prefix, names, optional, skip_per_worktree, None)
+}
+
+/// Collect loose reference names below `prefix`. With `invalid`, a path that
+/// is not a valid reference name (including a hidden leaf) is recorded there
+/// instead of being skipped or failing the walk.
+fn collect_checked(
+    anchor: &Anchor,
+    prefix: &[u8],
+    names: &mut BTreeSet<Vec<u8>>,
+    optional: bool,
+    skip_per_worktree: bool,
+    mut invalid: Option<&mut Vec<Vec<u8>>>,
+) -> Result<(), Error> {
     if optional && anchor.lstat(prefix)?.is_none() {
         return Ok(());
     }
@@ -850,10 +940,16 @@ fn collect(
                 return Err(Error::Limit("reference count"));
             }
             // Ref updates publish through *.lock files.
-            if leaf.starts_with(b".") || leaf.ends_with(b".lock") {
+            if leaf.ends_with(b".lock") {
                 continue;
             }
             let name = [parent.as_slice(), b"/", &leaf].concat();
+            if leaf.starts_with(b".") {
+                if let Some(invalid) = invalid.as_deref_mut() {
+                    invalid.push(name);
+                }
+                continue;
+            }
             if skip_per_worktree
                 && (is_per_worktree(&name)
                     || matches!(
@@ -863,7 +959,14 @@ fn collect(
             {
                 continue;
             }
-            validate_name(&name)?;
+            match (validate_name(&name), invalid.as_deref_mut()) {
+                (Ok(()), _) => {}
+                (Err(_), Some(invalid)) => {
+                    invalid.push(name);
+                    continue;
+                }
+                (Err(error), None) => return Err(error),
+            }
             if kind == Kind::Dir {
                 pending.push(name);
             } else {
