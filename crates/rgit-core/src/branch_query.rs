@@ -21,6 +21,8 @@ pub struct BranchSelection<'a> {
 
 pub struct BranchListing {
     pub name: Vec<u8>,
+    /// The full ref name, or `HEAD` for the detached HEAD row.
+    pub refname: Vec<u8>,
     pub current: bool,
     pub id: ObjectId,
     pub symbolic: Option<Vec<u8>>,
@@ -157,6 +159,7 @@ impl Repository {
             };
             result.push(BranchListing {
                 name,
+                refname: full,
                 current,
                 id,
                 symbolic,
