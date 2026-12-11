@@ -139,11 +139,13 @@ pub fn canonical(
             if value.starts_with(b"~") && !value.starts_with(b"~/") && value != b"~" {
                 return Err(ValueError::Path { key: key.to_vec() });
             }
-            if value == b"~" {
-                return context
+            // Like Git, `~/` is replaced textually with the home directory
+            // and a `/` separator on every platform.
+            if let Some(tail) = value.strip_prefix(b"~") {
+                let home = context
                     .home
-                    .map(|home| home.as_os_str().as_encoded_bytes().to_vec())
-                    .ok_or_else(|| ValueError::Path { key: key.to_vec() });
+                    .ok_or_else(|| ValueError::Path { key: key.to_vec() })?;
+                return Ok([home.as_os_str().as_encoded_bytes(), tail].concat());
             }
             interpolate_path(value, context.home)
                 .map(|path| path.into_os_string().into_encoded_bytes())

@@ -192,7 +192,9 @@ impl Printer<'_> {
         } else {
             path
         };
-        Ok([b"file:".as_slice(), os_bytes(path.as_os_str())?.as_ref()].concat())
+        // Report Git's `/` separators, including for include paths that
+        // were joined natively on Windows.
+        Ok([b"file:".as_slice(), &crate::git_path_bytes(path)?].concat())
     }
 
     fn value(&self, key: &[u8], value: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
