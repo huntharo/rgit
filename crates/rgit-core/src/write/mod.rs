@@ -28,6 +28,7 @@ mod commit;
 mod commit_all;
 pub(crate) mod config;
 pub use config::config_file_change;
+mod cow;
 mod failpoint;
 pub mod fast_io;
 mod hooks;
@@ -100,7 +101,9 @@ pub use rerere::{RerereAction, with_rerere_session};
 pub use reset::ResetMode;
 pub use stash::{SavedStash, StashPathspecNoMatch};
 pub use update_ref::{RefAction, RefEdit};
-pub use worktree::{PrunedWorktree, Worktree, WorktreeTarget};
+pub use worktree::{
+    PrunedWorktree, ReshareItem, ReshareReport, ReshareSkip, Worktree, WorktreeTarget,
+};
 
 pub(crate) use failpoint::hit as failpoint;
 pub(crate) use index::{MetadataSnapshot, read_info_metadata};

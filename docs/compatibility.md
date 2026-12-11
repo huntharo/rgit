@@ -2019,6 +2019,42 @@ alternates the color of adjacent blocks. `dimmed-zebra` dims interior lines.
 Git's default moved colors are used. `--color-moved-ws` and custom
 `color.diff.*Moved` colors are not supported.
 
+## Copy-on-write checkout and worktree reshare (PWR-579)
+
+rgit-only behavior; C Git has no equivalent. See
+[decision 0011](decisions/0011-cow-reflink-checkout-reshare.md).
+
+- `checkout`, `switch`, `reset --hard`, `read-tree -u`, `worktree add` and the
+  checkout of a local `clone` can turn a regular file into an APFS
+  `clonefile` or Linux `FICLONE` clone of the same path. The source is
+  another worktree of the repository, or of the local repository named by
+  `remote.origin.url`, on the same volume. A clone is used only if the donor
+  index records the same blob and mode, its attribute files and conversion
+  settings match, and the clone reads back as exactly the bytes ordinary
+  checkout would write, after EOL, `ident`, encoding and smudge or LFS
+  conversion. Otherwise rgit writes the bytes normally. File content, modes
+  and timestamps are the same as an ordinary checkout.
+- `rgit.cowCheckout`: `auto` (default) or `true`; `always`, which refuses
+  before the first write when the destination cannot clone; `never` or
+  `false`. Any other value is an error.
+- `rgit worktree reshare [-n|--dry-run] [-v|--verbose]` replaces clean
+  tracked files that are byte-identical across worktrees on one volume with
+  clones of one canonical copy. Each replacement uses an atomic name exchange
+  and is proven byte for byte. The target keeps its permission bits and
+  modification time, and its inode changes. Dirty, conflicted, untracked,
+  hard-linked, foreign-owned, flagged and extended-attribute files are never
+  touched. `--dry-run` prints `would reshare N files, B bytes` and writes
+  nothing. Files already shared, as recorded in the non-authoritative
+  `rgit-cow-ledger` in the common directory, are not counted again. A live
+  run holds `rgit-cow-ledger.lock`. Interrupted runs leave
+  `.rgit-reshare-<suffix>-<digest>` entries, which the next run deletes only
+  after verifying the digest. Anything unproven is kept and reported.
+- Differences and limits: macOS ACLs are inherited from a donor. Windows
+  has no reflink path, so `always` and `reshare` are refused there. Run
+  `reshare` from the main worktree when linked worktrees use reftable,
+  because rgit cannot open those for commands. `worktree add` still writes
+  blob bytes without conversion, so only unconverted donors match it.
+
 ## Configuration and client extensions
 
 `rgit config` accepts `--system`, `--global`, `--local`, and `--worktree`

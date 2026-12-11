@@ -94,8 +94,10 @@ pub(crate) struct Meta {
     pub(crate) ctime: (i64, u32),
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use unix::purge_extended_attributes;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use unix::current_owner;
+pub(crate) use unix::{cow_details, current_owner};
 
 /// An open directory within one policy root.
 #[derive(Clone)]
@@ -270,9 +272,15 @@ impl Anchor {
         self.inner.symlink(target, rel)
     }
 
+    /// Atomically exchange two existing entries; `Ok(false)` when the
+    /// filesystem has no atomic exchange.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn exchange(&self, a: &[u8], b: &[u8]) -> Result<bool, Error> {
+        self.inner.exchange(a, b)
+    }
+
     /// Try cloning into a new entry on a macOS filesystem.
     #[cfg(target_os = "macos")]
-    #[allow(dead_code)] // Reserved for worktree creation.
     pub(crate) fn try_clone_new_file(&self, source: &File, to: &[u8]) -> Result<bool, Error> {
         self.inner.try_clone_new_file(source, to)
     }
@@ -309,7 +317,6 @@ pub(crate) fn delete_lock(file: &File) -> Result<(), Error> {
     target_os = "linux",
     not(any(target_arch = "sparc", target_arch = "sparc64"))
 ))]
-#[allow(dead_code)] // Reserved for worktree creation.
 pub(crate) fn try_clone_file_data(source: &File, destination: &File) -> Result<bool, Error> {
     unix::try_clone_file_data(source, destination)
 }

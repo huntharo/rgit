@@ -494,11 +494,40 @@ impl Dir {
             source,
             dest.fd(),
             dest.name,
-            rustix::fs::CloneFlags::NOFOLLOW,
+            // The clone takes the caller's ownership; checkout then resets
+            // the permission bits, timestamps and extended attributes.
+            rustix::fs::CloneFlags::NOFOLLOW | rustix::fs::CloneFlags::NOOWNERCOPY,
         ) {
             Ok(()) => Ok(true),
             Err(Errno::EXIST) => Err(Error::AlreadyExists(shown(&self.path, to))),
             Err(error) if clone_unavailable(error) => Ok(false),
+            Err(error) => Err(io(error)),
+        }
+    }
+
+    /// Atomically exchange two existing names in this directory
+    /// (`RENAME_EXCHANGE` on Linux, `RENAME_SWAP` on macOS). Neither entry is
+    /// ever unlinked, so a concurrent replacement is never lost. `Ok(false)`
+    /// reports a filesystem without atomic exchange.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn exchange(&self, a: &[u8], b: &[u8]) -> Result<bool, Error> {
+        use rustix::fs::{RenameFlags, renameat_with};
+        let first = self.parent(a)?;
+        let second = self.parent(b)?;
+        match renameat_with(
+            first.fd(),
+            first.name,
+            second.fd(),
+            second.name,
+            RenameFlags::EXCHANGE,
+        ) {
+            Ok(()) => Ok(true),
+            Err(error)
+                if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP]
+                    .contains(&error) =>
+            {
+                Ok(false)
+            }
             Err(error) => Err(io(error)),
         }
     }
@@ -521,6 +550,112 @@ impl Dir {
 
 pub(crate) fn file_id(file: &File) -> Result<FileId, Error> {
     Ok(meta_of(&rustix::fs::fstat(file).map_err(io)?).id)
+}
+
+/// Copy-on-write relevant metadata of an open regular file (decision 0011).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CowDetails {
+    pub(crate) uid: u32,
+    pub(crate) links: u64,
+    /// `st_mode & 0o7777`.
+    pub(crate) permissions: u32,
+    /// BSD file flags (`st_flags`); always zero on Linux.
+    pub(crate) flags: u32,
+    /// Extended attributes a clone or replacement would copy or drop, other
+    /// than [system-managed](system_attribute) ones.
+    pub(crate) extended_attributes: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(clippy::unnecessary_cast)] // Field widths differ between Unix targets.
+pub(crate) fn cow_details(file: &File) -> Result<CowDetails, Error> {
+    let stat = rustix::fs::fstat(file).map_err(io)?;
+    #[cfg(target_os = "macos")]
+    let flags = stat.st_flags;
+    #[cfg(not(target_os = "macos"))]
+    let flags = 0;
+    let extended_attributes = attribute_names(file)?
+        .iter()
+        .any(|name| !system_attribute(name));
+    Ok(CowDetails {
+        uid: stat.st_uid,
+        links: stat.st_nlink as u64,
+        permissions: (stat.st_mode as u32) & 0o7777,
+        flags,
+        extended_attributes,
+    })
+}
+
+/// Attributes the system assigns to every new file by policy, so an ordinary
+/// write gets them too: Linux security labels (never copied by `FICLONE`)
+/// and the macOS kernel-managed `com.apple.provenance` tag.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn system_attribute(name: &[u8]) -> bool {
+    if cfg!(target_os = "linux") {
+        name.starts_with(b"security.")
+    } else {
+        name == b"com.apple.provenance"
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn attribute_names(file: &File) -> Result<Vec<Vec<u8>>, Error> {
+    for _ in 0..4 {
+        let size = match rustix::fs::flistxattr_query(file) {
+            Ok(0) => return Ok(Vec::new()),
+            Ok(size) => size,
+            Err(error) if [Errno::NOTSUP, Errno::OPNOTSUPP].contains(&error) => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(io(error)),
+        };
+        if size > 1024 * 1024 {
+            return Err(Error::UnsupportedCapability("extended attribute list size"));
+        }
+        let mut buffer = vec![0_u8; size];
+        match rustix::fs::flistxattr(file, &mut buffer[..]) {
+            Ok(len) => {
+                buffer.truncate(len);
+                return Ok(buffer
+                    .split(|&byte| byte == 0)
+                    .filter(|name| !name.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect());
+            }
+            // The list grew between the size query and the read.
+            Err(Errno::RANGE) => {}
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Err(Error::UnsupportedCapability(
+        "changing extended attribute list",
+    ))
+}
+
+/// Remove every extended attribute a macOS clone copied from its donor, so
+/// the private clone carries no metadata an ordinary checkout would not.
+#[cfg(target_os = "macos")]
+pub(crate) fn purge_extended_attributes(file: &File) -> Result<(), Error> {
+    for name in attribute_names(file)? {
+        if system_attribute(&name) {
+            continue;
+        }
+        match rustix::fs::fremovexattr(file, name.as_slice()) {
+            Ok(()) | Err(Errno::NOATTR) => {}
+            Err(error) => return Err(io(error)),
+        }
+    }
+    if attribute_names(file)?
+        .iter()
+        .all(|name| system_attribute(name))
+    {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedCapability(
+            "extended attributes on a clone",
+        ))
+    }
 }
 
 #[cfg(any(

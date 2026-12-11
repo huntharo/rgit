@@ -1,0 +1,176 @@
+# 0011. Verified copy-on-write checkout and worktree reshare
+
+Status: experimental. [PWR-579](https://linear.app/pwrdrvr/issue/PWR-579).
+
+## Context
+
+Linked worktrees and local clones often hold the same file bytes several
+times. APFS (`fclonefileat`) and Linux copy-on-write filesystems such as
+Btrfs and XFS (`FICLONE`) can give a new file the extents of an existing
+one. `worktree add` already tried a clone from the current worktree. A clone
+copies whatever the source holds when the call runs, though. A donor can be
+dirty, converted with other attributes, or edited while it is being cloned.
+A clone that skips proof can therefore publish bytes that differ from the
+blob, which is silent corruption.
+
+This design uses only the public `clonefile(2)`, `ioctl_ficlone(2)`,
+`rename(2)`/`renameatx_np(2)` and `xattr` man pages, through the safe
+`rustix` wrappers. rgit reads no C Git source, and C Git has no equivalent
+feature.
+
+## Decision
+
+### Donors and proof
+
+Checkout, `switch`, `reset --hard`, `read-tree -u`, `worktree add` and the
+checkout of a local `clone` materialize each regular file through
+`write::cow::Donors` before they fall back to an ordinary write. Donors are
+the other worktrees of the repository, plus the worktrees of the repository
+named by `remote.origin.url` when that URL is an absolute local path or a
+`file://` URL with no escapes. A local clone records exactly that URL. Each
+donor is read through its per-worktree Git directory, so linked reftable
+worktrees take part too. A donor path is tried only when all of these hold:
+
+1. The donor's stage-0 index entry has the target's blob ID and mode. The
+   path has no conflict stages and no assume-valid, skip-worktree or
+   intent-to-add flag.
+2. The donor's `.gitattributes` sources match the target's for that path,
+   compared as blob IDs at the root and in each ancestor directory. The
+   target's sources are its tree entries plus untracked files in a live
+   target worktree.
+3. The conversion configuration matches. That covers `core.autocrlf`,
+   `core.eol`, `core.safecrlf`, `core.checkRoundtripEncoding`,
+   `core.attributesFile`, `core.symlinks` and all `filter.*` keys, plus
+   the worktree's `config.worktree` bytes and `info/attributes`.
+4. The donor is a regular file of the current user, on the target's
+   volume, with the same executable bit, the target length, and no BSD
+   file flags.
+
+These checks only choose a candidate. The proof is the clone itself. rgit
+clones into a private temporary entry beside the target. On macOS that is
+`fclonefileat(CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)`. On Linux, `FICLONE`
+fills a fresh `O_EXCL` file. rgit then reads the clone back and compares it
+byte for byte with the exact bytes ordinary materialization would write.
+Those are the bytes after EOL, `ident`, `working-tree-encoding` and smudge or
+LFS conversion. A dirty donor, a donor with other attributes, or a donor
+edited between open and clone fails the comparison, and the entry is removed
+and written normally. After the comparison passes, the clone is an
+independent copy, so later donor edits cannot reach it.
+
+On macOS the clone inherits its donor's metadata. rgit removes inherited
+extended attributes. It keeps the kernel-managed `com.apple.provenance`
+attribute, which every new file gets anyway. It then sets the permission
+bits that an ordinary `0o666`/`0o777` creation gets in that directory,
+found with one private probe file, and sets both timestamps to now. Linux
+`FICLONE` shares data only, so the file keeps the mode from its own creation.
+Publication does not change: the temporary entry goes through the existing
+lock-then-rename checkout lifecycle (decision 0003).
+
+### `rgit.cowCheckout`
+
+- `auto` (default; also `true`): clone verified donors when possible and
+  fall back silently.
+- `always`: as `auto`, but refuse with `UnsupportedCapability` before the
+  first write when a private probe in the destination directory cannot be
+  cloned. Unsupported platforms are refused the same way.
+- `never` (also `false`): no donor lookup and no probe.
+
+Any other value is refused before any write.
+
+### `worktree reshare [--dry-run] [--verbose]`
+
+Reshare scans every present, non-bare worktree of the repository. Each
+candidate is a stage-0 regular tracked file that is not empty, has no
+conflict, and is clean. Clean means status reports no worktree change, or,
+when status is unavailable, the raw bytes hash to the indexed blob.
+Candidates are grouped by volume, blob ID, mode, length and attribute
+fingerprint. Only groups with at least two members are read. Each member is
+re-checked for unchanged identity, size and timestamps, then hashed. Members
+are refused when they are hard-linked, owned by another user, carry file
+flags or carry non-system extended attributes. In each byte-identical group,
+one canonical member is kept and every other member becomes a candidate.
+`--dry-run` reports the candidates and bytes and writes nothing. It takes no
+lock.
+
+A live run holds `rgit-cow-ledger.lock` in the common directory for its
+whole duration. Before the first replacement, it probes every affected
+volume for clone and atomic-exchange support, and refuses if either is
+missing. It then replaces each target as follows:
+
+1. Clone the canonical file into `.rgit-reshare-<suffix>-<digest>` beside
+   the target. Give the clone the target's permission bits and modification
+   time, strip inherited attributes, read it back against the digest, and
+   sync it.
+2. Check again that the target has the observed identity, size, timestamps
+   and digest.
+3. Swap the names atomically with `RENAME_EXCHANGE` (Linux) or
+   `RENAME_SWAP` (macOS). Neither entry is unlinked by the swap.
+4. If the displaced entry is the observed file with the observed bytes,
+   unlink it. Otherwise swap back and unlink only the entry proven to be
+   rgit's clone. If an entry cannot be proven, it is kept and reported.
+5. Keep the old file open across the unlink. If its size or modification
+   time changed during that window (an in-place writer), copy its bytes to
+   `.rgit-reshare-recovered-<suffix>` and report that file.
+
+A crash leaves at most one private entry per directory. The next run deletes
+it only if its bytes still hash to the digest in its name. Otherwise it
+keeps the entry and reports it. A crashed run also leaves its ledger lock,
+which is never removed automatically.
+
+### Sharing ledger
+
+`rgit-cow-ledger` records `(volume, inode)` with the size and timestamps
+observed after publication, plus a lineage, which is the inode of the
+original donor. A record is fresh while the file still matches it. Content
+writes change `ctime`. Fresh records with the same lineage share extents, so
+reshare skips them and a repeated dry run reports nothing. Checkout merges
+its clone records best-effort under the ledger lock. Reshare rewrites the
+ledger with the records it proved. The ledger never justifies a write. It
+only lets reshare skip work: a lost, stale or damaged ledger means verified
+work is repeated, and nothing else.
+
+## Consequences
+
+- Clones are byte-identical to ordinary checkout output, or they are not
+  used. Each cloned file costs one read-back of its bytes, and conversions
+  and filters still run.
+- Reshare replaces an inode. Index stat data for that worktree stops
+  matching, so the next status re-hashes the file and finds it clean.
+- Clone metadata: macOS ACLs are not visible through the extended-attribute
+  list, so a donor ACL is inherited. Donors must belong to the current user.
+- Reshare skips files with extended attributes (other than Linux
+  `security.*` labels and macOS `com.apple.provenance`), hard links and BSD
+  flags, because replacing them would drop or change that metadata.
+- rgit cannot open a linked reftable worktree for commands, so run
+  `worktree reshare` from the main worktree in that layout. The scan itself
+  covers linked reftable worktrees.
+- Windows and other platforms have no reflink path. `always` and `reshare`
+  are refused there.
+
+## Verification
+
+`crates/rgit-cli/tests/cow_reflink_worktree.rs` (REQ-FS-980..989) checks
+extent sharing independently of rgit, through `fcntl(F_LOG2PHYS_EXT)` on
+macOS and `filefrag` on Linux, after an `fsync`. It covers `worktree add`,
+`switch`, `checkout`, `reset --hard`, local `clone` and `reshare`, across
+SHA-1/SHA-256 × files/reftable. C Git provides the oracle bytes for
+conversions and cleanliness. The tests cover:
+
+- isolation in both directions;
+- the never mode, a simulated non-reflink volume (`cow.before-clone:error`)
+  and the `always` refusal before any write;
+- an attribute mismatch, a dirty donor, and a donor edited during a paused
+  clone (`cow.before-clone:pause`);
+- reshare in dry-run and live modes, with dirty, untracked and hard-linked
+  files protected and permissions and mtime preserved;
+- crashes at `worktree.reshare.before-clone`, `before-exchange`,
+  `after-exchange` and `before-ledger`, with recovery and retention of
+  unproven entries.
+
+The fixtures rewrite their starting files, because a Git build may already
+reflink identical blobs. Volumes that cannot clone skip only the sharing
+assertions, and say so.
+
+Outstanding: the native live writable-mmap and final-unmap APFS gates
+(PWR-174) for the reshare write workflow, and a model-based oracle over
+reshare interleavings.

@@ -45,6 +45,9 @@ enum WorktreeCommand {
     Move(Box<WorktreeMoveArgs>),
     /// Recover worktree links after a manual move.
     Repair(Box<WorktreeRepairArgs>),
+    /// Replace duplicate clean tracked files across worktrees with verified
+    /// copy-on-write clones of one canonical copy.
+    Reshare(Box<WorktreeReshareArgs>),
 }
 
 #[derive(Args)]
@@ -117,6 +120,16 @@ struct WorktreeMoveArgs {
 #[derive(Args)]
 struct WorktreeRepairArgs {
     paths: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct WorktreeReshareArgs {
+    /// Report candidate files and bytes without changing anything.
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    /// List each file, skip and recovery.
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write) -> Result<u8> {
@@ -199,6 +212,9 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
                 .collect::<Vec<_>>();
             repo.repair_worktrees(&paths)?;
         }
+        WorktreeCommand::Reshare(args) => {
+            print_reshare(out, &repo.reshare_worktrees(args.dry_run)?, args.verbose)?;
+        }
         WorktreeCommand::Prune(args) => {
             let cutoff = args.expire.as_deref().map(worktree_cutoff).transpose()?;
             // Like C Git, prune reports removals on standard error.
@@ -214,6 +230,57 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
     }
     out.flush()?;
     Ok(0)
+}
+
+fn print_reshare(
+    out: &mut impl Write,
+    report: &rgit_core::write::ReshareReport,
+    verbose: bool,
+) -> Result<()> {
+    let path =
+        |path: &Path| os_bytes(path.as_os_str()).map(|bytes| AsRef::<[u8]>::as_ref(bytes).to_vec());
+    let (shared, recovered) = if report.dry_run {
+        ("would reshare", "would recover")
+    } else {
+        ("reshared", "recovered")
+    };
+    if verbose {
+        for item in &report.shared {
+            out.write_all(shared.as_bytes())?;
+            out.write_all(b" ")?;
+            out.write_all(&path(&item.path)?)?;
+            out.write_all(b" from ")?;
+            out.write_all(&path(&item.donor)?)?;
+            writeln!(out, " ({} bytes)", item.bytes)?;
+        }
+        for skip in &report.skipped {
+            out.write_all(b"skipped ")?;
+            out.write_all(&path(&skip.path)?)?;
+            writeln!(out, ": {}", skip.reason)?;
+        }
+        for item in &report.recovered {
+            out.write_all(recovered.as_bytes())?;
+            out.write_all(b" ")?;
+            out.write_all(&path(item)?)?;
+            writeln!(out)?;
+        }
+    }
+    for item in &report.retained {
+        out.write_all(b"retained ")?;
+        out.write_all(&path(item)?)?;
+        writeln!(
+            out,
+            " (may hold changes made during an interrupted reshare)"
+        )?;
+    }
+    let count = report.shared.len();
+    writeln!(
+        out,
+        "{shared} {count} file{}, {} bytes",
+        if count == 1 { "" } else { "s" },
+        report.bytes()
+    )?;
+    Ok(())
 }
 
 fn worktree_selector(directory: &Path, path: &Path) -> PathBuf {

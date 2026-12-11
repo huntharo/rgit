@@ -186,6 +186,35 @@ pub(super) fn transfer(
     Ok(true)
 }
 
+/// The local repository named by `remote.origin.url`, whose worktrees are
+/// copy-on-write donor candidates for this clone's checkouts (decision
+/// 0011). Only an absolute native path or a `file://` URL without escapes
+/// names a local origin; anything else has no donors. Donor bytes are always
+/// re-verified, so a stale or unrelated origin only costs a failed match.
+pub(crate) fn origin_repository(
+    repo: &crate::store::Repository,
+) -> Option<crate::write::LocalRepository> {
+    let url = repo
+        .config()
+        .get(b"remote", Some(b"origin"), b"url")
+        .and_then(|entry| entry.value.as_deref())?;
+    let raw = url.strip_prefix(b"file://").unwrap_or(url);
+    if raw.contains(&b'%') || raw.contains(&0) {
+        return None;
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::Path::new(std::ffi::OsStr::from_bytes(raw))
+    };
+    #[cfg(not(unix))]
+    let path = std::path::Path::new(std::str::from_utf8(raw).ok()?);
+    if !path.is_absolute() {
+        return None;
+    }
+    crate::write::LocalRepository::discover_tags(path).ok()
+}
+
 fn hex(name: &[u8]) -> bool {
     name.iter()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
