@@ -3090,6 +3090,84 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::native_apfs_live_and_final_unmap_fetch_head_and_set_head"
     },
+    "REQ-OBJ-940": {
+      "statement": "Commit-graph writes with generation data v2 (GDA2/GDO2), single or split with merge, no-merge and replace strategies, are byte-identical to C Git and cross-verify on SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::split_chains_match_c_git_layer_for_layer"
+    },
+    "REQ-OBJ-499": {
+      "statement": "A single commit-graph with GDA2 overflow offsets and octopus EDGE data is byte-identical to C Git's and each implementation verifies the other's.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::gdat_single_graphs_are_byte_identical_and_cross_verify"
+    },
+    "REQ-OBJ-941": {
+      "statement": "A corrupted corrected commit date fails commit-graph verify and fsck in both rgit and C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::corrupt_generation_data_fails_verify_and_fsck"
+    },
+    "REQ-DAG-498": {
+      "statement": "Generation-pruned ancestor checks return the same answer as C Git and the full parent walk.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::generation_pruned_ancestry_agrees_with_c_git"
+    },
+    "REQ-DAG-499": {
+      "statement": "Generation pruning does constant work on single and split graphs as history grows and falls back to the full walk when graph parents disagree with the objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/graph.rs::generation_pruned_ancestry_work_is_constant_and_matches_full_walk"
+    },
+    "REQ-OBJ-942": {
+      "statement": "MIDX bitmaps written by rgit are verified and used by C Git, C Git's are read by rgit, and rev-list --use-bitmap-index counts and listings match C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::midx_bitmaps_round_trip_and_answer_rev_list_like_c_git"
+    },
+    "REQ-OBJ-943": {
+      "statement": "Bitmap rev-list counts and listings decode no commits and read bitmap words that grow sub-linearly with history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/rev_list.rs::midx_bitmap_counts_and_lists_without_walking_at_each_scale"
+    },
+    "REQ-OBJ-944": {
+      "statement": "Fsck reports corrupt MIDX bitmaps and commit-graph chain layers with a failing status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_detects_corrupt_bitmaps_and_chain_layers"
+    },
+    "REQ-OBJ-945": {
+      "statement": "Fsck dangling, unreachable, name-objects, tags, root, no-reflogs, connectivity-only and strict output and status match C Git on both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_flags_match_c_git_on_both_hashes_and_ref_backends"
+    },
+    "REQ-OBJ-946": {
+      "statement": "Fsck broken-link and missing-object reports, including cache-tree and ref names, match C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_names_broken_links_like_c_git"
+    },
+    "REQ-WRITE-950": {
+      "statement": "Fsck --lost-found writes the same lost-found files as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_lost_found_writes_the_same_files_as_c_git"
+    },
+    "REQ-WRITE-951": {
+      "statement": "Interrupted split commit-graph, MIDX bitmap and lost-found publications leave a state C Git verifies and a retry completes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::interrupted_publications_leave_valid_state_and_retry"
+    },
+    "REQ-APFS-498": {
+      "statement": "Split commit-graph, MIDX bitmap and lost-found writes publish correctly with a live or finally unmapped writable APFS mapping.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::native_apfs_live_and_final_unmap_graph_bitmap_and_lost_found"
+    },
     "REQ-MERGE-590": {
       "statement": "merge.conflictStyle merge, diff3 and zdiff3 produce C Git's conflict files, stages and labels for merge, cherry-pick, revert, rebase and merge-tree across both hashes and ref backends.",
       "tier": "os_oracle",

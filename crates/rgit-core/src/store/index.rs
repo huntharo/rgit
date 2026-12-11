@@ -832,6 +832,7 @@ pub(crate) fn view_of(entries: &[IndexEntry], hash: HashKind) -> Result<IndexVie
         modified: SystemTime::UNIX_EPOCH,
         fsmonitor: None,
         resolve_undo: Default::default(),
+        cache_tree: Vec::new(),
     })
 }
 

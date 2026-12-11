@@ -677,14 +677,52 @@ impl Repository {
     }
 
     /// Count complete reachability using a bitmap when every selected root
-    /// is represented. Other queries retain the ordinary revision walk.
+    /// is represented. Without `options.objects` only commits are counted.
+    /// Other queries retain the ordinary revision walk.
     pub fn bitmap_object_count(
         &self,
         revisions: &[&BStr],
         options: &RevListOptions,
     ) -> Result<Option<usize>, Error> {
-        if !options.objects
-            || options.first_parent
+        let query = crate::store::bitmap::Query::Count {
+            commits_only: !options.objects,
+        };
+        Ok(match self.bitmap_query(revisions, options, query)? {
+            Some(crate::store::bitmap::Answer::Count(count)) => Some(count),
+            _ => None,
+        })
+    }
+
+    /// List reachable objects from a bitmap: commits, trees, blobs and tags,
+    /// each in bitmap order. `None` asks for the ordinary walk.
+    pub fn bitmap_objects(
+        &self,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+    ) -> Result<Option<Vec<(crate::ObjectKind, ObjectId)>>, Error> {
+        if !options.objects || options.reverse {
+            return Ok(None);
+        }
+        Ok(
+            match self.bitmap_query(revisions, options, crate::store::bitmap::Query::List)? {
+                Some(crate::store::bitmap::Answer::Objects(objects)) => Some(
+                    objects
+                        .into_iter()
+                        .map(|(kind, id)| (kind.into(), id.into()))
+                        .collect(),
+                ),
+                _ => None,
+            },
+        )
+    }
+
+    fn bitmap_query(
+        &self,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+        query: crate::store::bitmap::Query,
+    ) -> Result<Option<crate::store::bitmap::Answer>, Error> {
+        if options.first_parent
             || options.merges
             || options.no_merges
             || options.skip != 0
@@ -708,6 +746,7 @@ impl Repository {
         if !self
             .history_boundaries(&common, GraphLimits::default())?
             .is_empty()
+            || !crate::replace::for_reads(&self.inner)?.is_empty()
         {
             return Ok(None);
         }
@@ -743,7 +782,7 @@ impl Repository {
                 .map(|(id, _)| id.oid()),
         );
         let database = self.inner.object_database()?;
-        Ok(bitmaps.count(&database, self.object_hash(), &positive, &negative)?)
+        Ok(bitmaps.query(&database, self.object_hash(), &positive, &negative, query)?)
     }
 
     /// Sum the storage bytes of the given objects (`--disk-usage`).
@@ -1084,6 +1123,64 @@ mod tests {
             COMMITS_DECODED.with(|work| work.set(0));
             assert_eq!(repo.bitmap_object_count(&[], &options)?, Some(count));
             assert_eq!(COMMITS_DECODED.with(std::cell::Cell::get), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn midx_bitmap_counts_and_lists_without_walking_at_each_scale()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut work = Vec::new();
+        for commits in [32, 64, 128] {
+            let root = tempfile::tempdir()?;
+            let (repo, _) = merge_chain(root.path(), commits)?;
+            repo.repack(crate::maintenance::RepackOptions {
+                all: true,
+                delete: true,
+                ..Default::default()
+            })?;
+            assert!(repo.write_multi_pack_index_with(
+                &crate::maintenance::pack_plumbing::MidxWriteOptions {
+                    bitmap: true,
+                    preferred_pack: None,
+                }
+            )?);
+            let objects = RevListOptions {
+                all: true,
+                objects: true,
+                ..Default::default()
+            };
+            let walk = repo.rev_list(&[], &objects, GraphLimits::default())?;
+            let total = walk.commits.len() + walk.objects.len();
+            COMMITS_DECODED.with(|work| work.set(0));
+            crate::store::bitmap::BITMAP_WORDS.set(0);
+            assert_eq!(repo.bitmap_object_count(&[], &objects)?, Some(total));
+            let words = crate::store::bitmap::BITMAP_WORDS.get();
+            let commit_only = RevListOptions {
+                all: true,
+                ..Default::default()
+            };
+            assert_eq!(repo.bitmap_object_count(&[], &commit_only)?, Some(commits));
+            let listed = repo
+                .bitmap_objects(&[], &objects)?
+                .ok_or("bitmap listing")?;
+            assert_eq!(COMMITS_DECODED.with(std::cell::Cell::get), 0);
+            let mut expected: Vec<_> = walk
+                .commits
+                .iter()
+                .map(|entry| entry.id)
+                .chain(walk.objects.iter().map(|entry| entry.id))
+                .collect();
+            let mut actual: Vec<_> = listed.iter().map(|&(_, id)| id).collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+            assert!(words < total, "{words} bitmap words for {total} objects");
+            work.push(words);
+        }
+        eprintln!("MIDX bitmap words combined at n, 2n and 4n commits: {work:?}");
+        for pair in work.windows(2) {
+            assert!(pair[1] * 2 <= pair[0] * 5, "{work:?}");
         }
         Ok(())
     }
