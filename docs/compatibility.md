@@ -56,9 +56,9 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
 | `rgit maintenance run [--auto] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
 | `rgit fast-export [--all] [<revision>...]`, `rgit fast-import [--force] [--done]` | Exchange bounded native fast-import streams with C Git. |
-| `rgit commit-graph write --reachable` | Publish a single commit-graph from HEAD and refs, including annotated tags. |
-| `rgit commit-graph verify` | Check the graph's checksum, layout, generation numbers and commit metadata. |
-| `rgit fsck [--strict] [--full] [--connectivity-only]` | Report corrupt, missing and dangling objects and validate repository metadata. Full scans are the default. |
+| `rgit commit-graph write --reachable [--split[=no-merge\|replace]] [--size-multiple=<n>] [--max-commits=<n>]` | Publish a single commit-graph or a split chain from HEAD and refs, including annotated tags. Graphs carry generation data v2 (GDA2/GDO2) unless `commitGraph.generationVersion=1`. |
+| `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
+| `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
 | `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 
@@ -1257,7 +1257,7 @@ redirects, crash visibility, and pack and ref limits.
 | `index-pack [--stdin [--fix-thin]] [-v] [-o <idx>] [--strict] [<pack>]` | Validate and index a self-contained pack. Stdin is spooled to private storage. Without an explicit pack path, stdin publishes a content-addressed pack under `objects/pack`. `--fix-thin` reads missing REF_DELTA bases from the object database and appends them as full objects, so the published pack is self-contained. `-v` is accepted; no progress is printed. Standalone file indexing defaults to SHA-1. An existing read-only pack index can be atomically replaced on supported Windows filesystems. |
 | `unpack-objects [-n] [-q] [-r] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. `-r` writes every object that decodes, skipping damaged records and unresolvable deltas, then still exits 128 for a damaged pack. |
 | `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--thin] [--delta-base-offset] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
-| `multi-pack-index write\|verify` | Write a standalone MIDX v2 from physical pack indexes or check its mappings against the packs and indexes. Git 2.54 or later can verify the v2 result. |
+| `multi-pack-index write [--[no-]bitmap] [--preferred-pack=<pack>]\|verify` | Write a standalone MIDX from physical pack indexes or check its mappings against the packs and indexes. Without a bitmap or preferred pack the MIDX is v2, which Git 2.54 or later can verify. `--bitmap` writes a v1 MIDX with an embedded reverse index (RIDX) and a `multi-pack-index-<checksum>.bitmap` that C Git reads. |
 | `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
 
 Pack plumbing uses the native SHA-1 and SHA-256 codecs, with bounded pack
@@ -1361,11 +1361,21 @@ another worktree's private refs; rgit retains them.
   metadata read limits apply.
 - `repack -b` writes a v1 reachability bitmap for a complete pack. With
   `--write-midx` or an existing MIDX, it writes a bitmap for the new MIDX.
-  Readers check the source and file checksums and support EWAH, XOR entries,
-  name-hash caches and lookup tables. The writer selects up to 32 commit
-  tips. Object counts use the bitmap when it covers the requested roots.
-  Counts for depth-limited history or roots outside the bitmap use the
-  regular walk. `--no-use-bitmap-index` requests the regular walk explicitly.
+  `multi-pack-index write --bitmap` writes the same MIDX bitmap for the
+  existing packs. Its pseudo-pack order puts the preferred pack first; the
+  default is the oldest pack by modification time. The bitmap is skipped,
+  with a warning, when the packs do not hold every object reachable from the
+  refs. Readers check the source and file checksums and support EWAH, XOR
+  entries, name-hash caches and lookup tables. The writer selects up to 32
+  commit tips. `rev-list --use-bitmap-index` answers `--count`, `--count
+  --objects` and `--objects` listings from the bitmap when it covers the
+  requested roots. Work grows with the bitmap words read, not the number of
+  commits walked. Listings print object IDs without path names, in bitmap
+  order (commits, then trees, blobs and tags), as C Git does. Counts and
+  listings for depth-limited or filtered history, roots outside the bitmap
+  and repositories with replacement refs use the regular walk.
+  `--no-use-bitmap-index` requests the regular walk explicitly.
+  `pack-objects` does not yet use bitmaps for reachability.
 - A synced pack is published before its index. The index and replacement MIDX
   are visible before retirement starts. The bitmap is synced before the MIDX
   names its checksum. Pack, index, bitmap, MIDX and commit-graph
@@ -1400,23 +1410,50 @@ another worktree's private refs; rgit retains them.
   native transport policy and writes only under `refs/prefetch/`, without
   updating tracking refs, tags or `FETCH_HEAD`. Task scheduling and
   registration are outside this scope.
-- Commit-graph writes produce generation v1 and encode octopus parents.
-  Verification checks the layout and commit objects, including corrected
-  dates when present and Bloom filter bounds. Split commit-graph and MIDX
-  chains and promisor packs are outside the maintenance write boundary.
-  Maintenance reads borrowed objects through alternates but never writes
-  into an alternate store. Reachability bitmaps are not written while a
-  pack borrows from alternates. Commit-graph operations skip shallow repositories. Writes refuse
-  grafts, replacement refs and timestamps outside the format's unsigned
-  34-bit range.
-  `merge-base` and `rev-list` derive exact ancestry from commit parents and
-  do not consult the commit-graph, even when the file is corrupt.
+- Commit-graph writes produce generation v1 levels and generation data v2
+  corrected commit dates (GDA2, with GDO2 for offsets above 2^31-1) and
+  encode octopus parents. `commitGraph.generationVersion=1` omits GDA2.
+  Legacy GDAT/GDOV chunks are ignored. `--split` writes a new tip layer under
+  `info/commit-graphs/` and merges it with lower layers while a lower layer
+  holds at most `--size-multiple` (default 2) times the new commits, or
+  while the tip exceeds `--max-commits`. `--split=no-merge` always adds a
+  layer and `--split=replace` writes one layer. A split write over a single
+  graph converts it into the base layer. A non-split write replaces a
+  chain with a single file. Layer files are published before the chain file;
+  superseded files are removed afterwards. Results are byte-identical to C
+  Git for the same commits and options. The maintenance commit-graph task
+  writes a split chain; GC writes a single file. Verification checks every
+  layer's layout, chain checksums and commit objects, including corrected
+  dates and Bloom filter bounds. MIDX chains and promisor packs are outside
+  the maintenance write boundary. Maintenance reads borrowed objects through
+  alternates but never writes into an alternate store. Reachability bitmaps
+  are not written while a pack borrows from alternates. Commit-graph
+  operations skip shallow repositories. Writes refuse grafts, replacement
+  refs and timestamps outside the format's unsigned 34-bit range.
+  `merge-base` and `rev-list` derive ancestry from commit parents. Ancestor
+  checks (`merge-base --is-ancestor` and library callers) prune commits
+  whose graph generation is below the ancestor's, preferring corrected dates
+  and falling back to generation v1. Parents are still read from the
+  objects. A missing, unreadable or invalid graph, a graph row whose parents
+  disagree with the object, shallow history or replacement refs fall back to
+  the full parent walk. Merge-base selection and rev-list ordering do not
+  yet use generation numbers.
 - Fsck checks physical loose objects and each indexed pack, including
-  duplicate copies. It checks refs, reflogs, the index, MIDX mappings and the
-  commit-graph. `--connectivity-only` skips blob payload checks for known
-  reachable blobs and skips full auxiliary verification. Diagnostic text
-  differs from C Git. Status bits cover corruption, connectivity, refs and
-  commit-graph failures. Fatal setup or index failures exit 128.
+  duplicate copies. It checks refs, reflogs, the index and its cache-tree,
+  MIDX mappings, the commit-graph (single file and every chain layer,
+  including GDA2/GDO2, OID order and checksums) and the MIDX and pack
+  bitmaps. `--connectivity-only` skips blob payload checks for known
+  reachable blobs and skips full auxiliary verification. Reachability starts
+  from refs, HEAD, reflogs (unless `--no-reflogs`) and the index, including
+  valid cache-tree nodes. Broken links, missing, unreachable and dangling
+  objects, `--tags`, `--root` and `--name-objects` names match C Git's
+  output. `--lost-found` implies `--no-reflogs` and writes dangling commits
+  to `lost-found/commit/` and other dangling objects to `lost-found/other/`
+  through lock-then-rename. `--cache` is accepted; the index is always a
+  root. `--verbose` progress lines on stderr and corruption diagnostics
+  differ from C Git. Status bits cover corruption (1), connectivity (2), refs
+  and the index (8) and commit-graph failures (16). Fatal setup or index
+  failures exit 128.
 - Clean uses the index and anchored worktree entries. It protects tracked
   files, gitlinks, nested repositories and special files. Symlinks are
   eligible as leaves and their targets stay outside traversal. `-d` permits
@@ -1432,8 +1469,9 @@ Graph queries peel annotated tags to commits, load reachable parent edges and
 treat declared shallow commits as roots, even if their parents exist locally.
 Missing or malformed history is an error with no partial stdout. The graph is
 validated iteratively, so cycles fail rather than loop and deep ancestry does
-not consume the call stack. Dates and commit-graph generation metadata do not
-participate in ancestry decisions. Graph data is read from object storage.
+not consume the call stack. Parent edges are read from object storage. Ancestor
+checks may use a valid commit-graph's generation numbers to stop early; the
+answer is the same as the full walk.
 
 The CLI uses per-query limits of 1,000,000 commits and 4,000,000 parent links;
 library callers can supply `GraphLimits`. Shallow-file reads are separately

@@ -1,4 +1,6 @@
-//! Ancestry comes only from parent edges, never dates or generation metadata.
+//! Ancestry comes from parent edges. A verified commit-graph may only prune
+//! an `is_ancestor` walk below the ancestor's generation (decision 0002);
+//! every followed edge is still read from the commit object.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -25,6 +27,12 @@ impl Default for GraphLimits {
             max_parent_links: 4_000_000,
         }
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Commits a generation-pruned ancestry walk expanded (scaling oracle).
+    pub(crate) static GENERATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Graph {
@@ -54,8 +62,86 @@ impl Repository {
         limits: GraphLimits,
     ) -> Result<bool, Error> {
         let roots = [self.commit_id(ancestor)?, self.commit_id(descendant)?];
+        if let Some(answer) = self.generation_is_ancestor(roots[0], roots[1], limits)? {
+            return Ok(answer);
+        }
         let graph = self.commit_graph(&roots, limits)?;
         Ok(graph.dag()?.is_ancestor(graph.roots[0], graph.roots[1])?)
+    }
+
+    /// Answer `is_ancestor` with a walk pruned by commit-graph generations.
+    ///
+    /// Generations strictly increase from parent to child, so a commit whose
+    /// generation is below the ancestor's cannot reach it. The walk reads
+    /// parents from commit objects and stops using the graph (returns `None`)
+    /// when a visited row disagrees with its object. An unreadable or invalid
+    /// graph, shallow history or replacement refs also return `None`.
+    fn generation_is_ancestor(
+        &self,
+        ancestor: ObjectId,
+        descendant: ObjectId,
+        limits: GraphLimits,
+    ) -> Result<Option<bool>, Error> {
+        let common = self.common_anchor()?;
+        if !self.history_boundaries(&common, limits)?.is_empty()
+            || !crate::replace::for_reads(&self.inner)?.is_empty()
+        {
+            return Ok(None);
+        }
+        let Ok(objects_dir) = common.sub(b"objects") else {
+            return Ok(None);
+        };
+        let Ok(Some((generations, _))) =
+            crate::store::commit_graph::load(&objects_dir, self.object_hash())
+        else {
+            return Ok(None);
+        };
+        let Some(target) = generations.position(ancestor.oid()) else {
+            return Ok(None);
+        };
+        let cutoff = generations.generation(target);
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let mut seen = HashSet::new();
+        let mut pending = vec![descendant];
+        while let Some(id) = pending.pop() {
+            if id == ancestor {
+                return Ok(Some(true));
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            if seen.len() > limits.max_commits {
+                return Err(Error::GraphLimit {
+                    resource: "commits",
+                    limit: limits.max_commits,
+                });
+            }
+            let row = generations.position(id.oid());
+            if row.is_some_and(|row| generations.generation(row) < cutoff) {
+                continue;
+            }
+            #[cfg(test)]
+            GENERATION_VISITS.set(GENERATION_VISITS.get() + 1);
+            let (actual, data) = objects.read(id)?;
+            if actual != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual,
+                });
+            }
+            let parents = commit_parents(&data, self.object_hash())?;
+            if let Some(row) = row
+                && !generations.commits[row]
+                    .parents
+                    .iter()
+                    .copied()
+                    .eq(parents.iter().map(|parent| parent.oid()))
+            {
+                return Ok(None);
+            }
+            pending.extend(parents);
+        }
+        Ok(Some(false))
     }
 
     /// Count unique reachable commits, treating shallow commits as roots.
@@ -554,6 +640,125 @@ mod tests {
             }
         })?;
         assert_eq!(graph.nodes.len(), depth as usize + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn generation_pruned_ancestry_work_is_constant_and_matches_full_walk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::maintenance::{CommitGraphOptions, SplitStrategy};
+        use crate::write::{CommitRequest, InitOptions, RefExpectation, RefUpdate, Signature};
+        for split in [None, Some(SplitStrategy::NoMerge)] {
+            let mut work = Vec::new();
+            for n in [16usize, 64, 256] {
+                let root = tempfile::tempdir()?;
+                let repo = crate::write::init(root.path(), &InitOptions::default())?;
+                let blob = repo.write_blob(b"fixture\n")?;
+                let tree = repo.mktree(
+                    format!("100644 blob {blob}\tfile\n").as_bytes(),
+                    false,
+                    false,
+                )?;
+                let request = |seconds| {
+                    let identity = Signature {
+                        name: b"Oracle".to_vec(),
+                        email: b"oracle@example.invalid".to_vec(),
+                        seconds,
+                        offset_minutes: 0,
+                    };
+                    CommitRequest {
+                        message: b"step\n".to_vec(),
+                        author: identity.clone(),
+                        committer: identity,
+                        allow_empty: true,
+                    }
+                };
+                let mut chain = Vec::new();
+                for i in 0..n {
+                    let parents: Vec<_> = chain.last().copied().into_iter().collect();
+                    chain.push(repo.commit_tree(
+                        tree,
+                        &parents,
+                        &request(1_700_000_000 + i as i64),
+                    )?);
+                }
+                let side = repo.commit_tree(tree, &[chain[n - 3]], &request(1_600_000_000))?;
+                for (name, id) in [("refs/heads/main", chain[n - 1]), ("refs/heads/side", side)] {
+                    repo.update_ref(&RefUpdate {
+                        name: name.as_bytes().to_vec(),
+                        new: id,
+                        expected: RefExpectation::MustNotExist,
+                        log: None,
+                    })?;
+                }
+                let full = (
+                    repo.is_ancestor(
+                        BStr::new(b"side"),
+                        BStr::new(b"main"),
+                        GraphLimits::default(),
+                    )?,
+                    repo.is_ancestor(
+                        BStr::new(&chain[0].to_string()),
+                        BStr::new(b"main"),
+                        GraphLimits::default(),
+                    )?,
+                );
+                let outcome = repo.write_commit_graph_with(&CommitGraphOptions {
+                    split,
+                    ..Default::default()
+                })?;
+                assert!(outcome.generation_v2);
+                GENERATION_VISITS.set(0);
+                let pruned = repo.is_ancestor(
+                    BStr::new(b"side"),
+                    BStr::new(b"main"),
+                    GraphLimits::default(),
+                )?;
+                work.push(GENERATION_VISITS.get());
+                let reachable = repo.is_ancestor(
+                    BStr::new(&chain[0].to_string()),
+                    BStr::new(b"main"),
+                    GraphLimits::default(),
+                )?;
+                assert_eq!((pruned, reachable), full);
+                assert_eq!(full, (false, true));
+
+                // A graph whose rows disagree with the objects is not trusted:
+                // claim every commit is a root and expect the parent walk.
+                if split.is_none() && n == 16 {
+                    let mut fake: Vec<_> = chain
+                        .iter()
+                        .chain([&side])
+                        .enumerate()
+                        .map(|(i, id)| rgit_kernel::commit_graph::Commit {
+                            id: id.oid(),
+                            tree: tree.oid(),
+                            parents: Vec::new(),
+                            time: 1_700_000_000 + i as u64,
+                        })
+                        .collect();
+                    fake.sort_by_key(|commit| commit.id);
+                    let bytes = crate::store::commit_graph::Graph::default().encode_layer(
+                        repo.object_hash(),
+                        &fake,
+                        true,
+                    )?;
+                    let path = root.path().join(".git/objects/info/commit-graph");
+                    std::fs::remove_file(&path)?;
+                    std::fs::write(&path, bytes)?;
+                    assert!(repo.is_ancestor(
+                        BStr::new(&chain[0].to_string()),
+                        BStr::new(b"main"),
+                        GraphLimits::default()
+                    )?);
+                }
+            }
+            eprintln!("generation-pruned ancestry visits at n, 4n, 16n: {work:?}");
+            assert!(
+                work.iter().all(|&visits| visits == work[0] && visits <= 3),
+                "{work:?}"
+            );
+        }
         Ok(())
     }
 }

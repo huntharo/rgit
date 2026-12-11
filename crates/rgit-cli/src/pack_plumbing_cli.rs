@@ -7,7 +7,9 @@ use std::{
 use clap::{Args, Subcommand};
 use rgit_core::{
     Error, Repository,
-    maintenance::pack_plumbing::{PackOptions, index_pack_file, verify_pack_file},
+    maintenance::pack_plumbing::{
+        MidxWriteOptions, PackOptions, index_pack_file, verify_pack_file,
+    },
     store::{self, HashKind},
 };
 
@@ -94,8 +96,25 @@ pub(crate) struct PackObjects {
 
 #[derive(Subcommand)]
 pub(crate) enum MultiPackIndex {
-    Write,
+    Write(Box<MidxWrite>),
     Verify,
+}
+
+#[derive(Args)]
+pub(crate) struct MidxWrite {
+    /// Also write a reachability bitmap for the new MIDX.
+    #[arg(long, overrides_with = "no_bitmap")]
+    bitmap: bool,
+    #[arg(long, overrides_with = "bitmap")]
+    no_bitmap: bool,
+    /// Pack whose objects win duplicate selection and lead the bitmap order.
+    #[arg(long, value_name = "pack")]
+    preferred_pack: Option<std::ffi::OsString>,
+    /// Accepted for compatibility; rgit reports no progress.
+    #[arg(long = "progress", overrides_with = "_no_progress")]
+    _progress: bool,
+    #[arg(long = "no-progress")]
+    _no_progress: bool,
 }
 
 pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
@@ -174,7 +193,23 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
             }
         }
         PackPlumbing::MultiPackIndex { action } => match action {
-            MultiPackIndex::Write => repository()?.write_multi_pack_index()?,
+            MultiPackIndex::Write(args) => {
+                let preferred_pack = args
+                    .preferred_pack
+                    .as_ref()
+                    .map(|name| crate::os_bytes(name).map(|name| name.to_vec()))
+                    .transpose()?;
+                let written = repository()?.write_multi_pack_index_with(&MidxWriteOptions {
+                    bitmap: args.bitmap && !args.no_bitmap,
+                    preferred_pack,
+                })?;
+                if args.bitmap && !written {
+                    eprintln!(
+                        "warning: no reachability bitmap written; the packs do not contain \
+                         every object reachable from the refs"
+                    );
+                }
+            }
             MultiPackIndex::Verify => repository()?.verify_multi_pack_index()?,
         },
     }

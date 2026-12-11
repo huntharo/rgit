@@ -328,6 +328,30 @@ through an anchored lock once the refs are visible.
 | `fast-import.before-publication` | The verified pack and index are private. All named refs retain their prior values. |
 | `fast-import.objects-published` | The pack is addressable and destination locks are held. No ref from this batch has advanced. |
 
+## Split commit-graphs, MIDX bitmaps and lost-found (PWR-498)
+
+A split commit-graph write publishes each new layer file under
+`info/commit-graphs/` before the `commit-graph-chain` file names it. The
+chain is replaced under its lock after comparing the observed chain identity.
+Superseded layers and a converted single `commit-graph` are removed only
+after the new chain is durable, while the chain lock is held again. A
+non-split write publishes the single file first, then removes the chain and
+its layers under the chain lock. An interruption can leave unreferenced layer
+files, which a later write expires.
+
+`multi-pack-index write --bitmap` follows the bitmap rule above: the
+`multi-pack-index-<checksum>.bitmap` sidecar is published before the MIDX
+that names the checksum. `fsck --lost-found` writes each dangling object file
+under `lost-found/` through its own lock. Files are independent and a retry
+rewrites identical contents.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `maintenance.graph-before-chain` | New layer files are durable but unreferenced. The previous chain or single graph is visible. |
+| `maintenance.graph-before-expire` | The new chain or single graph is durable. Superseded files may remain until a later write. |
+| `pack-plumbing.before-midx-bitmap` | The bitmap and MIDX locks hold complete files. The previous MIDX and bitmaps are visible. |
+| `fsck.lost-found-before-publish` | A complete lost-found file is in its lock. Earlier files of the run are visible. |
+
 ## Notes merges and replacement refs
 
 [PWR-452](https://linear.app/pwrdrvr/issue/PWR-452) uses existing files and

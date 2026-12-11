@@ -9,6 +9,7 @@
 pub(crate) mod alternates;
 pub mod attributes;
 pub(crate) mod bitmap;
+pub(crate) mod commit_graph;
 pub mod config;
 pub mod config_query;
 pub mod config_stack;

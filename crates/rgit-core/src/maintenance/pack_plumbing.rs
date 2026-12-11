@@ -33,6 +33,15 @@ const MAX_PACK: u64 = 512 * 1024 * 1024;
 const MAX_PACK_OBJECTS: usize = 262_144;
 const MIDX: &[u8] = b"multi-pack-index";
 
+/// Options for `multi-pack-index write`.
+#[derive(Clone, Debug, Default)]
+pub struct MidxWriteOptions {
+    /// Also write `multi-pack-index-<checksum>.bitmap`.
+    pub bitmap: bool,
+    /// The `pack-*.pack` or `pack-*.idx` name to prefer for duplicates.
+    pub preferred_pack: Option<Vec<u8>>,
+}
+
 #[derive(Default)]
 pub struct ObjectCounts {
     pub loose: usize,
@@ -477,19 +486,85 @@ impl Repository {
     }
 
     pub fn write_multi_pack_index(&self) -> Result<(), Error> {
+        self.write_multi_pack_index_with(&MidxWriteOptions::default())
+            .map(|_| ())
+    }
+
+    /// Write a MIDX, optionally with a reachability bitmap over its
+    /// pseudo-pack order. Returns whether a bitmap was published.
+    ///
+    /// The bitmap order puts the preferred pack first, so its objects are
+    /// never assigned to another pack. Without an explicit choice the
+    /// oldest pack (by modification time, then name) is preferred. A bitmap
+    /// requires every object reachable from the refs to be in the packs;
+    /// otherwise only the MIDX is written.
+    pub fn write_multi_pack_index_with(&self, options: &MidxWriteOptions) -> Result<bool, Error> {
         let storage = Storage::open(self)?;
         preflight(&storage)?;
         if storage.objects.lstat(b"pack")?.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let pack = storage.objects.sub(b"pack")?;
         let old = pack.lstat(MIDX)?;
         let files = pack_files(&pack)?;
         let rows = ReadSession::new(&storage.db).physical_pack_inventory(true)?;
         if rows.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let data = midx::encode_v2(storage.hash, &rows)?;
+        let preferred = match &options.preferred_pack {
+            Some(name) => {
+                let stem = name
+                    .strip_suffix(b".pack")
+                    .or_else(|| name.strip_suffix(b".idx"))
+                    .unwrap_or(name);
+                let index = [stem, b".idx"].concat();
+                if !rows.contains_key(&index) {
+                    return Err(Error::UnsupportedCapability(
+                        "preferred pack is not an indexed pack in this repository",
+                    ));
+                }
+                Some(index)
+            }
+            None if options.bitmap => rows
+                .keys()
+                .min_by_key(|name| {
+                    let data = [&name[..name.len() - 4], b".pack"].concat();
+                    (files.get(&data).map(|meta| meta.mtime), (*name).clone())
+                })
+                .cloned(),
+            None => None,
+        };
+        let data = match &preferred {
+            Some(name) => midx::encode_bitmapped(storage.hash, &rows, name)?,
+            None => midx::encode_v2(storage.hash, &rows)?,
+        };
+        let mut bitmap = None;
+        // A bitmap needs a closed object set, which packs that borrow from
+        // alternates cannot provide.
+        if options.bitmap && storage.db.alternate_count() == 0 && storage.graph_policy()?.is_empty()
+        {
+            let width = storage.hash.byte_len();
+            let id = Oid::from_bytes(storage.hash, &data[data.len() - width..])?;
+            let parsed = midx::Midx::parse(storage.hash, data.clone(), 96)?;
+            let roots: Vec<_> = storage.refs()?.into_iter().map(|(id, _)| id).collect();
+            if let Some(layout) = parsed.bitmap_layout(storage.hash, &pack, id)?
+                && let Some(bytes) =
+                    store::bitmap::encode(&storage.db, id, &layout, &roots, true, None)?
+            {
+                let name = format!("multi-pack-index-{}.bitmap", ObjectId::from(id));
+                bitmap = Some((name.into_bytes(), bytes));
+            }
+        }
+        // The bitmap is synced and published before the MIDX naming it.
+        let bitmap_lock = match &bitmap {
+            Some((name, bytes)) => {
+                let mut lock = LockFile::acquire_at(&pack, name)?;
+                lock.write_all(bytes)?;
+                lock.sync_content()?;
+                Some(lock)
+            }
+            None => None,
+        };
         let mut lock = LockFile::acquire_at(&pack, MIDX)?;
         lock.write_all(&data)?;
         lock.sync_content()?;
@@ -497,8 +572,13 @@ impl Repository {
             return Err(changed("pack inventory"));
         }
         check_file(&pack, MIDX, old)?;
+        if let Some(bitmap_lock) = bitmap_lock {
+            failpoint("pack-plumbing.before-midx-bitmap")?;
+            bitmap_lock.publish_replacing_readonly()?;
+        }
         failpoint("pack-plumbing.before-midx")?;
-        lock.publish_synced()
+        lock.publish_synced()?;
+        Ok(bitmap.is_some())
     }
 
     pub fn verify_multi_pack_index(&self) -> Result<(), Error> {

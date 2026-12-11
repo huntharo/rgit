@@ -26,6 +26,12 @@ const MAX_OBJECTS: usize = 1_000_000;
 const MAX_EDGES: usize = 4_000_000;
 const MAX_SELECTED: usize = 32;
 
+#[cfg(test)]
+std::thread_local! {
+    /// 64-bit words combined while expanding bitmap roots (scaling oracle).
+    pub(crate) static BITMAP_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct Layout {
     ids: Vec<Oid>,
     /// Index row in bitmap order.
@@ -204,7 +210,10 @@ struct Bitmap<'a> {
 
 impl<'a> Bitmap<'a> {
     fn parse(checksum: Oid, raw: &'a [u8], layout: &Layout) -> Result<Self, Error> {
-        let body = verify_index(checksum.kind(), raw)?;
+        let body = verify_index(checksum.kind(), raw).map_err(|error| match error {
+            Error::Checksum(_) => Error::Checksum("bitmap"),
+            error => error,
+        })?;
         let mut input = body;
         if take(&mut input, 6)? != b"BITM\0\x01" {
             return Err(Error::Malformed("bitmap header"));
@@ -358,6 +367,8 @@ impl<'a> Bitmap<'a> {
             let mut reach = Bits::new(objects);
             while let Some(i) = pending {
                 work += objects.div_ceil(64);
+                #[cfg(test)]
+                BITMAP_WORDS.set(BITMAP_WORDS.get() + objects.div_ceil(64));
                 if work > 32 * 1024 * 1024 {
                     return Ok(false);
                 }
@@ -373,23 +384,115 @@ impl<'a> Bitmap<'a> {
         Ok(true)
     }
 
-    fn count(
+    fn answer(
         &self,
         db: &ObjectDatabase,
         layout: &Layout,
         positive: &[Oid],
         negative: &[Oid],
-    ) -> Result<Option<usize>, Error> {
+        query: Query,
+    ) -> Result<Option<Answer>, Error> {
         let mut included = Bits::new(layout.ids.len());
         let mut excluded = Bits::new(layout.ids.len());
-        if self.add_roots(db, positive, layout, &mut included)?
-            && self.add_roots(db, negative, layout, &mut excluded)?
+        if !(self.add_roots(db, positive, layout, &mut included)?
+            && self.add_roots(db, negative, layout, &mut excluded)?)
         {
-            included.and_not(&excluded);
-            return Ok(Some(included.count()));
+            return Ok(None);
         }
-        Ok(None)
+        included.and_not(&excluded);
+        Ok(Some(match query {
+            Query::Count { commits_only } => {
+                if commits_only {
+                    included.and(&self.types[0]);
+                }
+                Answer::Count(included.count())
+            }
+            Query::List => {
+                let mut objects = Vec::with_capacity(included.count());
+                // Commits first, then trees, blobs and tags, each in
+                // bitmap order, as C Git prints a bitmap traversal.
+                for (slot, kind) in [
+                    (0, ObjectKind::Commit),
+                    (1, ObjectKind::Tree),
+                    (2, ObjectKind::Blob),
+                    (3, ObjectKind::Tag),
+                ] {
+                    let mut selected = included.clone();
+                    selected.and(&self.types[slot]);
+                    for position in selected.positions() {
+                        objects.push((kind, layout.ids[layout.order[position]]));
+                    }
+                }
+                Answer::Objects(objects)
+            }
+        }))
     }
+}
+
+/// What a bitmap query computes over the included minus excluded closure.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Query {
+    Count { commits_only: bool },
+    List,
+}
+
+#[derive(Debug)]
+pub(crate) enum Answer {
+    Count(usize),
+    Objects(Vec<(ObjectKind, Oid)>),
+}
+
+/// Parse and checksum every bitmap a reader could use: each pack bitmap with
+/// its pack and index, and the MIDX bitmap named by the current MIDX.
+pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Error> {
+    let Some(files) = BitmapFiles::open(objects)? else {
+        return Ok(0);
+    };
+    let BitmapFiles { pack, names } = files;
+    let mut checked = 0;
+    let midx_name = match read_optional(&pack, b"multi-pack-index", MAX_BITMAP)? {
+        Some(midx) => {
+            let trailer = verify_index(kind, &midx)?.len();
+            let id = Oid::from_bytes(kind, &midx[trailer..])?;
+            let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
+            if let Some(bytes) = read_optional(&pack, name.as_bytes(), MAX_BITMAP)? {
+                let midx = Midx::parse(kind, midx, 96)?;
+                let layout = midx
+                    .bitmap_layout(kind, &pack, id)?
+                    .ok_or(Error::Malformed("MIDX bitmap without a reverse index"))?;
+                Bitmap::parse(id, &bytes, &layout)?;
+                checked += 1;
+            }
+            Some(name.into_bytes())
+        }
+        None => None,
+    };
+    for name in names {
+        if Some(&name) == midx_name.as_ref() {
+            continue;
+        }
+        let Some(hex) = name
+            .strip_prefix(b"pack-")
+            .and_then(|s| s.strip_suffix(b".bitmap"))
+        else {
+            continue;
+        };
+        let id = super::oid_from_hex(kind, hex)?;
+        let stem = &name[..name.len() - 7];
+        let Some(index) = read_optional(&pack, &[stem, b".idx"].concat(), MAX_BITMAP)? else {
+            continue;
+        };
+        let bytes = read_optional(&pack, &name, MAX_BITMAP)?
+            .ok_or(Error::Malformed("bitmap changed during verification"))?;
+        let index = Index::parse(kind, index)?;
+        if index.pack_hash() != id {
+            return Err(Error::Checksum("bitmap pack index"));
+        }
+        let layout = Layout::pack(index.rows().collect::<Result<Vec<_>, _>>()?);
+        Bitmap::parse(id, &bytes, &layout)?;
+        checked += 1;
+    }
+    Ok(checked)
 }
 
 fn check_pack_trailer(pack: &Anchor, name: &[u8], oid: Oid) -> Result<(), Error> {
@@ -432,13 +535,14 @@ impl BitmapFiles {
         Ok(Some(Self { pack, names }))
     }
 
-    pub(crate) fn count(
+    pub(crate) fn query(
         self,
         db: &ObjectDatabase,
         kind: HashKind,
         positive: &[Oid],
         negative: &[Oid],
-    ) -> Result<Option<usize>, Error> {
+        query: Query,
+    ) -> Result<Option<Answer>, Error> {
         let Self { pack, names } = self;
         if let Some(midx) = read_optional(&pack, b"multi-pack-index", MAX_BITMAP)? {
             let trailer = verify_index(kind, &midx)?.len();
@@ -457,7 +561,7 @@ impl BitmapFiles {
                         check_pack_trailer(&pack, &name, oid)?;
                     }
                     return Bitmap::parse(id, &bytes, &layout)?
-                        .count(db, &layout, positive, negative);
+                        .answer(db, &layout, positive, negative, query);
                 }
             }
         }
@@ -491,10 +595,10 @@ impl BitmapFiles {
                 return Err(Error::Checksum("bitmap pack index"));
             }
             let layout = Layout::pack(index.rows().collect::<Result<Vec<_>, _>>()?);
-            if let Some(count) =
-                Bitmap::parse(id, &bytes, &layout)?.count(db, &layout, positive, negative)?
+            if let Some(answer) = Bitmap::parse(id, &bytes, &layout)?
+                .answer(db, &layout, positive, negative, query)?
             {
-                return Ok(Some(count));
+                return Ok(Some(answer));
             }
         }
         Ok(None)
