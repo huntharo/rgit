@@ -38,6 +38,9 @@ pub(crate) struct ShowRefArgs {
     names: Vec<OsString>,
 }
 
+// Flattened groups keep each generated clap builder frame small: x86_64
+// debug frames grow by several KiB per argument, and the parser stack tests
+// run on 256 KiB threads.
 #[derive(Args)]
 pub(crate) struct LsFilesArgs {
     #[arg(short, long)]
@@ -56,14 +59,18 @@ pub(crate) struct LsFilesArgs {
     unmerged: bool,
     #[arg(short, long)]
     killed: bool,
-    /// Prefix each path with its status tag.
-    #[arg(short = 't')]
-    tags: bool,
-    /// Like -t, with lowercase tags for assume-unchanged entries.
-    #[arg(short = 'v')]
-    lowercase_tags: bool,
     #[arg(long)]
     sparse: bool,
+    #[command(flatten)]
+    exclusion: LsFilesExclusion,
+    #[command(flatten)]
+    output: LsFilesOutput,
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct LsFilesExclusion {
     #[arg(long)]
     exclude_standard: bool,
     #[arg(short = 'x', long = "exclude", value_name = "PATTERN")]
@@ -74,6 +81,17 @@ pub(crate) struct LsFilesArgs {
     show_directory: bool,
     #[arg(long)]
     no_empty_directory: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct LsFilesOutput {
+    /// Prefix each path with its status tag.
+    #[arg(short = 't')]
+    tags: bool,
+    /// Like -t, with lowercase tags for assume-unchanged entries.
+    #[arg(short = 'v')]
+    lowercase_tags: bool,
     #[arg(long)]
     full_name: bool,
     #[arg(long, value_name = "N", num_args = 0..=1, require_equals = true, default_missing_value = "auto")]
@@ -82,7 +100,6 @@ pub(crate) struct LsFilesArgs {
     eol: bool,
     #[arg(short = 'z')]
     nul: bool,
-    paths: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -182,11 +199,13 @@ fn ls_files(
     let prefix = prefix(repo, directory)?;
     let paths = listing_paths(&prefix, &args.paths)?;
     let exclude_files = args
+        .exclusion
         .exclude_from
         .iter()
         .map(|file| std::fs::read(directory.join(file)))
         .collect::<std::io::Result<Vec<_>>>()?;
     let excludes = args
+        .exclusion
         .excludes
         .iter()
         .map(|pattern| os_bytes(pattern).map(|bytes| bytes.to_vec()))
@@ -201,18 +220,18 @@ fn ls_files(
             stage: args.stage,
             sparse: args.sparse && prefix.is_empty(),
             unmerged: args.unmerged,
-            exclude_standard: args.exclude_standard,
+            exclude_standard: args.exclusion.exclude_standard,
             killed: args.killed,
-            directory: args.show_directory,
-            no_empty_directory: args.no_empty_directory,
+            directory: args.exclusion.show_directory,
+            no_empty_directory: args.exclusion.no_empty_directory,
             excludes,
             exclude_files,
-            eol: args.eol,
+            eol: args.output.eol,
         },
         &paths,
     )?;
-    let shown_prefix: &[u8] = if args.full_name { &[] } else { &prefix };
-    let tagged = args.tags || args.lowercase_tags;
+    let shown_prefix: &[u8] = if args.output.full_name { &[] } else { &prefix };
+    let tagged = args.output.tags || args.output.lowercase_tags;
     let eol = |out: &mut dyn Write, info: Option<&rgit_core::LineEndings>| -> Result<()> {
         if let Some(info) = info {
             write!(out, "i/{:<5} w/{:<5} attr/", info.index, info.worktree)?;
@@ -228,18 +247,18 @@ fn ls_files(
             out.write_all(b"? ")?;
         }
         eol(out, rows.others_eol.get(index))?;
-        write_entry_path(out, &relative(shown_prefix, path), args.nul, false)?;
+        write_entry_path(out, &relative(shown_prefix, path), args.output.nul, false)?;
     }
     for path in &rows.killed {
         if tagged {
             out.write_all(b"K ")?;
         }
-        write_entry_path(out, &relative(shown_prefix, path), args.nul, false)?;
+        write_entry_path(out, &relative(shown_prefix, path), args.output.nul, false)?;
     }
     for (index, row) in rows.index.iter().enumerate() {
         if tagged {
             let tag = rows.tags.get(index).copied().unwrap_or(b'H');
-            let tag = if args.lowercase_tags && row.assume_unchanged {
+            let tag = if args.output.lowercase_tags && row.assume_unchanged {
                 tag.to_ascii_lowercase()
             } else {
                 tag
@@ -247,7 +266,7 @@ fn ls_files(
             out.write_all(&[tag, b' '])?;
         }
         if args.stage || args.unmerged {
-            let id = match args.abbrev.as_deref() {
+            let id = match args.output.abbrev.as_deref() {
                 None => row.id.to_string(),
                 Some("auto") => repo.abbreviate(row.id)?,
                 Some(length) => {
@@ -264,7 +283,12 @@ fn ls_files(
             write!(out, "{:06o} {} {}\t", row.mode, id, row.stage)?;
         }
         eol(out, rows.index_eol.get(index))?;
-        write_entry_path(out, &relative(shown_prefix, &row.path), args.nul, false)?;
+        write_entry_path(
+            out,
+            &relative(shown_prefix, &row.path),
+            args.output.nul,
+            false,
+        )?;
     }
     Ok(0)
 }

@@ -114,6 +114,12 @@ pub struct GraphArgs {
     right_only: bool,
     #[arg(long)]
     boundary: bool,
+    #[arg(long)]
+    left_right: bool,
+    #[arg(long, conflicts_with = "cherry_pick")]
+    cherry_mark: bool,
+    #[arg(long)]
+    cherry_pick: bool,
 }
 
 /// Parent-count bounds shared by `log` and `rev-list`. The last of
@@ -155,6 +161,14 @@ impl ParentArgs {
 impl GraphArgs {
     /// Apply these options after the plain walk flags have been set.
     pub fn apply(&self, options: &mut RevListOptions) -> Result<()> {
+        options.left_right = self.left_right;
+        options.cherry = if self.cherry_mark {
+            PatchEquivalence::Mark
+        } else if self.cherry_pick {
+            PatchEquivalence::Omit
+        } else {
+            PatchEquivalence::Ignore
+        };
         if self.cherry {
             options.right_only = true;
             options.no_merges = true;
@@ -201,26 +215,12 @@ pub struct WalkArgs {
     skip: usize,
     #[arg(long)]
     reverse: bool,
-    #[arg(long)]
-    left_right: bool,
-    #[arg(long, conflicts_with = "cherry_pick")]
-    cherry_mark: bool,
-    #[arg(long)]
-    cherry_pick: bool,
 }
 
 impl WalkArgs {
     /// Combine the plain walk flags with the sibling graph and parent groups.
     pub fn options(&self, graph: &GraphArgs, parents: &ParentArgs) -> Result<RevListOptions> {
         let mut options = self.plain_options();
-        options.left_right = self.left_right;
-        options.cherry = if self.cherry_mark {
-            PatchEquivalence::Mark
-        } else if self.cherry_pick {
-            PatchEquivalence::Omit
-        } else {
-            PatchEquivalence::Ignore
-        };
         parents.apply(&mut options);
         graph.apply(&mut options)?;
         Ok(options)

@@ -37,6 +37,18 @@ pub(crate) enum DailyCommand {
     Config(Box<crate::config_cli::Config>),
 }
 
+/// `log` decoration flags. Kept out of `Log` so clap's generated builder
+/// frame for `log` stays within the 256 KiB parser stack budget on x86_64
+/// debug builds.
+#[derive(Args)]
+#[group(skip)]
+pub struct DecorationArgs {
+    #[arg(long, conflicts_with = "no_decorate", num_args = 0..=1, require_equals = true, default_missing_value = "short", value_parser = ["short", "full", "no"])]
+    decorate: Option<String>,
+    #[arg(long)]
+    no_decorate: bool,
+}
+
 #[derive(Args)]
 pub struct Log {
     #[arg(long)]
@@ -77,10 +89,8 @@ pub struct Log {
     pickaxe_all: bool,
     #[arg(long)]
     follow: bool,
-    #[arg(long, conflicts_with = "no_decorate", num_args = 0..=1, require_equals = true, default_missing_value = "short", value_parser = ["short", "full", "no"])]
-    decorate: Option<String>,
-    #[arg(long)]
-    no_decorate: bool,
+    #[command(flatten)]
+    decoration: DecorationArgs,
     #[arg(long)]
     graph: bool,
     revisions: Vec<OsString>,
@@ -376,7 +386,12 @@ pub fn run(
                 HistoryDiff::None
             };
             let decorate = format.decorations(
-                match args.decorate.as_deref().filter(|_| !args.no_decorate) {
+                match args
+                    .decoration
+                    .decorate
+                    .as_deref()
+                    .filter(|_| !args.decoration.no_decorate)
+                {
                     Some("full") => Decorate::Full,
                     Some("short") => Decorate::Short,
                     _ => Decorate::No,
