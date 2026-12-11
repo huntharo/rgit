@@ -47,7 +47,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. Listing also accepts `-i`, `--format`, `--sort`, `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at`; the filters imply `-l`. See [reference formats](#reference-formats). |
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
-| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
+| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. |
 | `rgit ls-remote [-o <option>] [<remote-or-url>]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row. |
 | `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [--prune] [--tags] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs and import objects. Depth can change even when the remote tip is unchanged. |
@@ -118,6 +118,8 @@ mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
 | `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. |
 | `branch [-a\|-r] [-v\|-vv] [--list] [-i] [--format=<format>] [--sort=<key>...] [--merged [<commit>]] [--no-merged [<commit>]] [--contains [<commit>]] [--no-contains [<commit>]] [--points-at <object>] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--format`, `--sort`, `--points-at`, `--no-contains`, `-i` and combined filters use the [reference format](#reference-formats) engine; a detached HEAD row always comes first. `-v` with those options is refused unless `--format` is given. `--show-current` prints the attached branch name. |
 | `branch -u <upstream> [<branch>]`, `branch --unset-upstream [<branch>]` | Replace or remove the repository-local tracking configuration through one `config.lock` publication. |
+| `branch -c\|-C\|--copy [<old>] <new>`, `branch -m\|-M [<old>] <new>` | Copy or rename a branch with its reflog and `branch.<old>.*` settings. See [branch copies](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508). |
+| `branch --edit-description [<branch>]` | Edit `branch.<name>.description` in the configured editor. |
 
 `@{u}` and `@{upstream}` resolve the configured upstream of the current or
 named branch. Remote upstreams use the configured fetch refspec. `@{-N}`
@@ -196,7 +198,7 @@ signature contract.
 | `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
 | `bundle create [--version=<n>] <file> <revisions>...`, `bundle verify [-q] <file>`, `bundle list-heads\|unbundle <file> [<refname>...]` | Exchange v2 SHA-1 and v3 SHA-1 or SHA-256 bundles. Creation accepts named tips, `--all`, `--branches`, `--tags`, `A..B` and excluded commits spelled `^base`. Verification checks the declared object format, prerequisite commits, pack checksum, delta bases and object links. Unbundle installs objects through quarantine without updating refs. Ref operands filter the printed advertisements by their full names. |
-| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
+| `archive [--format=tar\|tar.gz\|zip] [--prefix=<prefix>] [-o <file>] [--worktree-attributes] <tree-ish> [<path>...]` | Export directories, regular files, executables and symlinks from committed trees, omitting `export-ignore` paths and expanding `export-subst` placeholders. Tar uses commit time or epoch for a raw tree, PAX for long names and link targets, and deterministic gzip framing. |
 | `diff [<revA> [<revB>]] [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [-- <paths>...]` | Compare index to worktree, one revision to worktree or index, or two committed trees. Path filters are literal files or directories relative to `-C`. |
 
 Blame aligns raw byte lines using Myers diff, with deterministic ordering of
@@ -225,7 +227,22 @@ different parent line than C Git. `blame.markIgnoredLines` and
 output lists entries in final-line order. Uncommitted lines use the current
 time with a `+0000` offset.
 Blame and shortlog apply mailmap by default and accept `--mailmap` and
-`--no-mailmap`. Archive selects attributes from the exported tree.
+`--no-mailmap`. Archive selects attributes from the exported tree and
+`info/attributes`. With `--worktree-attributes` it reads only worktree
+`.gitattributes` files and `info/attributes`, without falling back to the
+tree or index, as C Git does. `export-ignore` (set or any value) omits a file
+or a whole directory, including directory-only patterns; an explicit path
+under an ignored entry still counts as matched and contributes no members.
+`export-subst` (set only) expands `$Format:<format>$` in commit and tag
+archives after conversion and smudging; the format runs to the next `$`, even
+across lines, and tree archives are not substituted. Supported placeholders
+are `%H %h %T %t %P %p`, author and committer `n e N E l L d D i I t s`,
+`%d %D %s %f %b %B %e %n %% %m %x<hh>`, the `+`, `-` and space modifiers,
+colors (expanded to nothing) and reflog selectors (empty). Mailmap
+placeholders read the worktree `.mailmap` and `mailmap.*` configuration but
+not command-line `-c` overrides. Relative and human dates, signature,
+layout, `%(describe)`, `%(decorate)` and `%(trailers)` placeholders are
+refused before any output; other spellings stay literal, as in C Git.
 ZIP uses raw DEFLATE or stored data, Unix entry modes, the commit ID as its comment, and UTC DOS and extended timestamps. ZIP stores gitlinks as empty directories.
 Archive and bundle output is buffered and bounded. Bundle creation selects
 v3 for SHA-256, `--version=3`, or a supported filter. Supported filters are
@@ -318,6 +335,8 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 | `read-tree [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. |
 | `update-index [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. |
 | `update-index [-z] --index-info` | Apply a stream of cache records, removals and numbered conflict stages in one index publication. New staged blobs must exist. Newline-delimited input accepts C-quoted paths. NUL-delimited input uses literal path bytes. |
+| `update-index [--[no-]split-index] [--untracked-cache\|--no-untracked-cache\|--force-untracked-cache]` | Write the index as a split index with a fresh shared base, as a complete index, or with an empty or no untracked cache. The last cache option wins. A request against `core.splitIndex` or `core.untrackedCache` prints Git's warning. |
+| `update-index --test-untracked-cache` | Probe that directory modification times change on create, delete and rmdir inside the worktree, print Git's `Testing mtime in '<worktree>' ...... OK` report, and exit 1 when a check fails. The index is not written. |
 | `update-index --refresh` | Recheck tracked bytes before refreshing clean entries' cached stat data. Reports dirty or unmerged paths and exits 1 when those paths remain. The staged object IDs and modes are preserved. |
 | `diff-tree [-r] [--root] [--no-commit-id] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] [-M[<n>]] [--stdin] [<tree-ish> [<tree-ish>]] [-- <paths>...]` | Compare trees or a commit and its single parent. With `--stdin`, accept commit IDs, a commit ID with a replacement parent, or pairs of tree IDs. |
 | `diff-index [--cached] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] <tree-ish> [-- <paths>...]` | Compare a tree with the index or tracked worktree files. |
@@ -366,15 +385,65 @@ files. Reset permits an already materialized target with matching content.
 At process interruption the index is wholly old or new, and some worktree
 leaves may already be updated. Clear only a lock known to belong to the
 interrupted process and repeat `read-tree --reset -u <tree-ish>` against the
-desired tree. Split and sparse indexes and unsupported checkout conversions
-are refused.
+desired tree. Sparse indexes and unsupported checkout conversions are
+refused here. Split indexes are read and written as described in [split
+index and untracked cache](#split-index-and-untracked-cache).
+
+## Split index and untracked cache
+
+Every index reader (status, diff, ls-files, add, commit, checkout, reset,
+restore, rm, mv, stash, merge, write-tree and the plumbing commands) accepts
+a split index. The `link` extension's delete and replace EWAH bitmaps are
+applied to the entries of `sharedindex.<oid>` read through the index's own
+Git directory (the per-worktree directory for a linked worktree). The
+shared file must be a regular file whose trailing checksum equals the
+linked object ID and which carries no nested link. A missing, corrupt,
+symlinked or mismatched base, a bitmap beyond the base, a renaming or
+doubly marked replacement and an unnamed addition all fail the read with
+exit 128 and leave the index unchanged.
+
+`add`, `commit` (including `-a`), `update-index`, `read-tree`, `reset`,
+branch and path `checkout`, `restore`, `rm` and `mv` keep the split mode:
+`core.splitIndex=true` or `false` forces it on or off, and an unset value
+keeps the current mode. They reuse the current base while the replaced,
+added and deleted rows stay within `splitIndex.maxPercentChange` percent
+(default 20; 0 always writes a new base, 100 never does), and otherwise
+write a new base. Replaced rows use Git's empty-name form, bitmaps use
+Git's exact sizes, and both indexes keep the configured index version.
+A new `sharedindex.<oid>` is written to its lock, synced and renamed
+without replacement before the index lock that names it is written, so a
+published or pending index only names a durable base. An identical
+existing base is reused. Other index writers (merge, rebase, cherry-pick,
+apply, am, bisect, submodule and sparse-checkout) publish a complete
+index, which drops the link and the untracked cache; Git reads it normally.
+rgit never deletes old shared indexes; Git's `splitIndex.sharedIndexExpire`
+cleanup removes unreferenced ones.
+
+The `UNTR` untracked cache is decoded and re-encoded byte for byte. A fresh
+cache from `update-index --untracked-cache` matches Git's bytes, including
+the `Location <worktree real path>, system <kernel name>` environment
+string. The same writers that keep the split mode keep the cache: under
+`core.untrackedCache=true` they create it when it is missing, under `false`
+they drop it, and under `keep` or no setting they keep it. When a write
+adds or removes a tracked path, every cached directory from the root to
+that path's parent is marked invalid and its untracked list cleared, so Git
+rescans exactly those directories. A cache rgit cannot decode is replaced
+by a fresh one. By default rgit's status scans the whole worktree. Under
+`rgit.trustStatCache=true` it reuses the cache as described below, and the
+directories these writers invalidated are rescanned.
+
+Differences: `--test-untracked-cache` runs rgit's own six directory-mtime
+checks in a scratch directory named `.rgit-mtime-test-*`; the failure report
+is rgit's. Sparse indexes are never combined with a split index: a sparse
+writer publishes a complete index.
 
 ## Index, status and diffs
 
 Index reads verify present checksums and structural ordering; Git's all-zero
 checksum omission is accepted. Symlink and special index files are refused.
 Missing indexes are
-empty. Split indexes are refused. Sparse v3 and v4 images with an empty
+empty. A split index is combined with its verified `sharedindex.<oid>`
+base. Sparse v3 and v4 images with an empty
 `sdir` extension use stage-zero tree entries with a trailing slash and
 SKIP_WORKTREE. Full-index consumers expand those trees from the object store.
 `ls-files --sparse --stage` lists stored directory entries without opening
@@ -485,7 +554,7 @@ unreferenced loose objects (existing objects, refs, index and worktree are
 unchanged). This follows the objects-before-names rule.
 
 - Repositories: bare repositories for `add` or `commit`, unsupported extensions
-  at discovery, `index.version` outside 2 through 4, and split indexes.
+  at discovery, and `index.version` outside 2 through 4.
   With sparse checkout enabled, add skips paths outside the rules and
   refuses an explicitly named excluded file.
   With `core.symlinks=false` (the C Git default on Windows), a path that is or
@@ -500,9 +569,9 @@ unchanged). This follows the objects-before-names rule.
   repositories and gitlinks, skip-worktree and assume-unchanged entries,
   conflicted entries, and case-fold or Unicode-normalization spelling
   collisions when `core.ignorecase`/`core.precomposeunicode` is set.
-- Content: unsupported or malformed encodings, `ident` when the content
-  contains `$Id`, irreversible line-ending conversion with
-  `core.safecrlf=true`, and executable filters outside the CLI launch policy.
+- Content: unsupported or malformed encodings, irreversible line-ending
+  conversion with `core.safecrlf=true`, and executable filters outside the CLI
+  launch policy.
 - Commit: unmerged or intent-to-add entries, gitlinks, a HEAD outside
   `refs/heads/`, symbolic or symlinked branch refs, identities containing `<`,
   `>`, newline or NUL, a NUL in the message, and an unchanged tree without
@@ -516,7 +585,7 @@ Differences from C Git:
   The default branch is `master` because global `init.defaultBranch` is not read.
 - `add` hashes every file under the pathspec instead of trusting stat data and
   buffers whole files. Racily clean entries are smudged as C Git does.
-  Resolve-undo, untracked-cache and fsmonitor extensions are dropped when the
+  Resolve-undo and fsmonitor extensions are dropped when the
   index is rewritten (after an rgit `add`, `git update-index --unresolve` and
   `git checkout -m` can no longer restore a resolved conflict); `index.skipHash` is ignored and a checksum is always
   written. No `safecrlf` warnings are printed.
@@ -667,7 +736,7 @@ and archive apply line-ending expansion before encoding output. Symlink
 targets stay byte-preserving.
 
 Supported attributes are `text`, `-text`, `text=auto`, `eol=lf`,
-`eol=crlf` and `working-tree-encoding`. Repository-local `core.autocrlf`,
+`eol=crlf`, `working-tree-encoding` and `ident`. Repository-local `core.autocrlf`,
 `core.eol` and `core.safecrlf` are supported. Automatic classification
 preserves binary content and respects pre-existing CRLF blobs in the index.
 `core.safecrlf=true` rejects an irreversible line-ending conversion during
@@ -683,6 +752,22 @@ Some C Git builds lack names for the explicit BOM aliases. Malformed UTF,
 incorrect BOMs, and other encodings are refused. The built-in encoding
 codec runs in Rust. Configured filter drivers use the existing trusted
 launcher and its required-driver policy.
+
+A set `ident` (not `ident=<value>`) applies to text and binary content.
+Check-in replaces each `$Id:<value>$` whose value stays on one line with
+`$Id$`; an unterminated or multi-line candidate is kept. Checkout replaces
+`$Id$` and each single-line `$Id:<value>$` with `$Id: <blob> $`, naming the
+canonical blob with 40 hexadecimal digits for SHA-1 or 64 for SHA-256. The
+keyword step runs after decoding and before line-ending normalization on
+check-in, and after line-ending expansion and before encoding on checkout.
+A file whose blob holds a foreign expansion therefore reads as modified after
+checkout, as in C Git. Sparse checkout still refuses paths with any active
+built-in conversion, including `ident`. rgit status re-cleans content, so a
+worktree file whose expanded keyword changed length but collapses to the
+indexed blob is clean; C Git reports it modified from the size change alone.
+`checkout -- <paths>` from the index rewrites the file but keeps the entry's
+previous stat data, so C Git may report an expanded file as modified until a
+command such as `reset --hard` rewrites the index.
 
 With a configured filter, check-in sends working-tree bytes to the clean
 driver before decoding to UTF-8 and normalizing line endings. Checkout,
@@ -824,17 +909,34 @@ conflict patch exclusion.
   destinations are outside the supported remote workflow. Remote rename
   and remove support the conventional tracking namespace on both backends,
   including packed refs, reflogs and a symbolic remote HEAD.
-- **Stash.** `push` and `save` take an optional message and `-u` or
-  `--include-untracked`. Ignored files are excluded. `list` enumerates the
+- **Stash.** `push` and `save` take an optional message, `-u` or
+  `--include-untracked`, and `-k`/`--keep-index` (the last of it and
+  `--no-keep-index` wins). Keep-index records the same entry and then
+  cleans the worktree back to the index, leaving staged changes in both.
+  Ignored files are excluded. A push whose commit equals the current stash
+  tip (same content and timestamps) adds another entry, where C Git adds
+  none. `list` enumerates the
   reflog newest first. `show` reports a diffstat against the first parent,
   and `show -p` prints its patch. Entry selectors use `stash@{n}` or an
   integer, where zero is newest. The saved commit has the original HEAD,
   a commit of the index, and an optional untracked commit as parents.
   Apply keeps pre-existing staged paths and stages files added by the
   stash. It combines compatible changes by path and refuses overlapping
-  incompatible content or index changes before applying. In-file merges,
-  `--index`, path-limited stashes and stash branches are unsupported. A conflicting or interrupted application keeps the
-  stash. Pop drops the selected entry only after successful application
+  incompatible content or index changes before applying. `apply --index`
+  and `pop --index` also reinstate the recorded staged changes. Each
+  affected index entry must still be the stash base or already the
+  recorded result. Otherwise the command fails with `conflicts in index. Try
+  without --index.` before writing. Unlike C Git, `--index` keeps unrelated
+  staged paths instead of refusing them. `stash branch <name> [<stash>]`
+  checks out a new branch at the entry's first parent, applies it with
+  `--index`, and then drops it. It refuses before creating the branch when
+  the branch exists or any path the entry records has local changes. C Git
+  creates and checks out the branch first, and then fails the application.
+  The post-checkout hook runs after the whole command. Pop, drop and branch
+  name the dropped entry as Git does (`stash@{n}` as given, otherwise
+  `refs/stash@{n}`). Apply, pop and branch print no status summary.
+  In-file merges and path-limited stashes are unsupported. A conflicting or interrupted application keeps the
+  stash. Pop and branch drop the selected entry only after successful application
   and after comparing the observed ref and log again under their locks.
 
 Worktree effects publish before the prepared index. An interrupted restore
@@ -848,7 +950,10 @@ before retry. Stash saves its ref and log before cleaning files. As with
 other files refs, the ref and reflog can disagree after a crash between
 their publication steps. Stash commands refuse this state and preserve
 both files for recovery. The locks acquired by a crashed process may
-remain at each interrupted phase under decision 0003.
+remain at each interrupted phase under decision 0003. An interrupted
+`stash branch` leaves the new branch checked out at the stash base with
+the entry still listed. Before application, finish with `stash pop
+--index`. After application, finish with `stash drop`.
 
 ## Connected commands (experimental)
 
@@ -1597,6 +1702,97 @@ stale lock or private prune directory. Signed object publication uses the
 existing commit and tag locks and failpoints. An interrupted write may leave
 an unreachable signed object.
 
+## Config queries, branch copies, worktree extensions and diff checks (PWR-508)
+
+`config` reads support `--get`, `--get-all`, `--get-regexp <key-regex>
+[<value-regex>]`, `--get-urlmatch <section>[.<key>] <url>` and `--list`.
+The `config <key>` form without a value reads the key. A value pattern
+prefixed with `!` selects non-matching values. Key patterns are POSIX
+extended expressions. The section and name parts of a key pattern are
+case-folded. Subsections stay case-sensitive. An invalid pattern exits with
+status 6. `--name-only`, `-z`/`--null`, `--show-origin` and `--show-scope`
+format reads. `--default <value>` applies only to `--get`.
+
+`--type=bool|int|bool-or-int|path|expiry-date|color` (and `--bool`, `--int`,
+`--bool-or-int`, `--path`, `--expiry-date`) canonicalize read values. Integers
+accept C-style radix prefixes and `k`, `m` and `g` units. Expiry dates accept
+`never`, `now`, `all`, Unix seconds, `<n>.<unit>.ago` and ISO dates. Colors
+render ANSI SGR sequences, including 256-color and `#rrggbb` values. Typed
+writes store canonical booleans and integers, and store other types as given
+after validation. `--file <path>` and `--blob <revision:path>` read one source
+in the command scope. Origins are reported as `file:<path>` and
+`blob:<revision:path>`. `--file` edits use the same lock and compare-and-swap
+protocol as repository config. Blob writes are refused.
+
+`--get-urlmatch` follows the git-config URL rules. Scheme, host and
+port must match, with default ports normalized. A `*` host label matches one
+label. A path matches at a slash boundary. A longer matching path wins, then
+a configured user name. A tie goes to the later entry, and the plain
+`<section>.<key>` has the lowest precedence. Percent-encoded unreserved bytes
+and dot segments are normalized before matching.
+
+Diagnostic wording for typed values can differ from C Git. Exit statuses
+match.
+
+`branch -c`, `--copy` and `-C` copy a branch. The new branch gets the source
+reflog, then one `Branch: copied <old> to <new>` entry. Copied
+`branch.<old>.*` settings are written in a new section after the source's
+last setting. `branch -m` and `-M` move the reflog and rename the
+`branch.<old>` section headers. Their reflog entry is `Branch: renamed <old>
+to <new>`, also written to `HEAD` for the current branch. `-C` and `-M`
+replace an existing branch only if no worktree has it checked out. With the
+files backend, the replaced reflog is overwritten by the source history. With
+reftable, the replaced branch's entries are kept and the source history is
+merged by update index. Both behaviors match C Git.
+
+A files copy holds `worktrees.rgit`, `HEAD`, the new ref, `packed-refs`,
+the source ref and reflog locks. It publishes the new reflog and then the
+reference by lock-then-rename. Reftable copies and renames publish the ref,
+reflogs and `HEAD` in one stack replacement. The configuration then follows
+through one `config.lock` publication. An interruption between the two leaves
+the complete reference without its settings, which is reported as an
+interrupted copy. Copying a branch onto itself is a no-op; C Git
+appends a self-copy reflog entry.
+
+| Failpoint | Observable state |
+| --- | --- |
+| `branch.copy-before-publish` | Files copy: new ref and reflog locks are written but not renamed; refs, reflogs and config are unchanged. |
+| `branch.reftable-before-publish` | Reftable copy or rename: the stack is locked; refs and reflogs are unchanged. |
+| `config.before-publish` (during a copy or rename) | The new ref and reflog are published; branch settings are not yet copied. |
+
+`branch --edit-description` opens the description with C Git's template in
+the editor chosen by the audited launcher (`GIT_EDITOR`, `core.editor`,
+`VISUAL`, `EDITOR`). Comment lines and surrounding blank lines are stripped.
+An empty result removes the description.
+
+`worktree add --orphan [-b <branch>] <path>` registers a worktree on an
+unborn branch with an empty index and no reflog. Without `-b`, the path's
+final component names the branch. `--orphan` refuses a start commit and an
+existing branch. `worktree add --lock [--reason <text>]` writes the `locked`
+marker into the private registration before publication. Its default reason
+is `added with --lock`. `worktree prune [-n] [-v] [--expire <time>]` reports
+removals on standard error and never removes a locked or present worktree.
+That invariant is proven as REQ-WRITE-375.
+
+`diff --check` applies `core.whitespace` (including `-c` overrides) and the
+`whitespace` attribute for each path. Supported classes are `blank-at-eol`,
+`space-before-tab`, `indent-with-non-tab`, `tab-in-indent`, `blank-at-eof`,
+`trailing-space`, `cr-at-eol` and `tabwidth=<n>`. A set attribute enables
+every class except `tab-in-indent` and `cr-at-eol`. An unset attribute
+disables them. A string attribute starts from the defaults. Leftover conflict
+markers are always reported. Combining `tab-in-indent` with
+`indent-with-non-tab` is refused. Attributes come from the worktree and
+index. A bare repository uses `core.whitespace` only.
+
+`diff --color-moved[=no|default|plain|blocks|zebra|dimmed-zebra]` and
+`diff.colorMoved` color moved lines when color is active. Moves are detected
+across all files in the patch. `plain` colors any line whose exact content is
+removed and added elsewhere. The block modes group moved lines greedily and
+ignore blocks with fewer than 20 alphanumeric bytes. `zebra` (the default)
+alternates the color of adjacent blocks. `dimmed-zebra` dims interior lines.
+Git's default moved colors are used. `--color-moved-ws` and custom
+`color.diff.*Moved` colors are not supported.
+
 ## Configuration and client extensions
 
 `rgit config` accepts `--system`, `--global`, `--local`, and `--worktree`
@@ -1655,7 +1851,8 @@ compare working files with the index. `checkout`, `switch`, `reset --hard`,
 `restore`, `merge`, `rebase`, `apply`, `am` and `archive` materialize smudged
 bytes. Existing command, layout and built-in conversion limits apply.
 Reftable reset supports a standalone worktree. Archive uses the exported tree's
-attributes and requests smudging synchronously. Git LFS can use
+attributes, or worktree attributes with `--worktree-attributes`, and requests
+smudging synchronously before `export-subst` expansion. Git LFS can use
 `git-lfs filter-process` or the installed `git-lfs clean -- %f` and
 `git-lfs smudge -- %f` commands. Local filter support leaves connected
 transport execution restrictions in effect.
@@ -1779,7 +1976,9 @@ so ambiguous or low-overlap pairs can differ from C Git.
 `--patience` and `--histogram`, or the repository's `diff.algorithm` setting.
 Explicit options override configuration. Large adversarial inputs may use
 a coarse replacement hunk after the alignment work budget. `--check` reports
-added conflict markers and whitespace errors.
+added conflict markers and whitespace errors under `core.whitespace` and the
+`whitespace` attribute. `--color-moved[=<mode>]` colors moved lines (see
+[PWR-508](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508)).
 It sets exit-status bit 2. `--exit-code` and `--no-index` set bit 1 when
 differences are found.
 

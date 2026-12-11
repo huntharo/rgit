@@ -8,7 +8,10 @@ use clap::Args;
 use rgit_core::{
     BStr, DiffReport, DiffRequest, DiffSource, ObjectId, Repository, SimilarityOptions,
     diff_no_index,
-    diff_options::{ContentDiff, DiffAlgorithm, DiffFilter, Whitespace, WhitespaceError},
+    diff_options::{
+        ContentDiff, DiffAlgorithm, DiffFilter, Whitespace, WhitespaceError, WhitespaceRules,
+        moved::ColorMoved,
+    },
     diff_plumbing::RawDiff,
     log_show::HistoryDiff,
     store::HashKind,
@@ -127,6 +130,11 @@ struct DiffOutput {
     full_index: bool,
     #[arg(long, group = "diff_exclusive")]
     check: bool,
+    /// Color moved lines differently (no, default, plain, blocks, zebra, dimmed-zebra).
+    #[arg(long, num_args = 0..=1, default_missing_value = "default", require_equals = true, overrides_with = "no_color_moved")]
+    color_moved: Option<String>,
+    #[arg(long, overrides_with = "color_moved")]
+    no_color_moved: bool,
 }
 
 #[derive(Args)]
@@ -233,6 +241,7 @@ impl DiffArgs {
                 .as_deref()
                 .map(|value| IgnoreSubmodules::parse(value.as_bytes()))
                 .transpose()?,
+            whitespace: None,
         };
         let repo = if self.no_index {
             crate::external_git::discover(directory)?
@@ -240,6 +249,15 @@ impl DiffArgs {
             Some(Repository::discover_history(directory)?)
         };
         let mut request = request;
+        if request.check {
+            let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+            request.whitespace =
+                crate::external_git::setting(&settings, b"core", None, b"whitespace")
+                    .map(|setting| {
+                        WhitespaceRules::parse(setting.entry.value.as_deref().unwrap_or_default())
+                    })
+                    .transpose()?;
+        }
         request.submodule = match (&self.submodule, &repo) {
             (Some(format), _) => SubmoduleFormat::parse(format.as_bytes())?,
             (None, Some(repo)) => repo.diff_submodule_format()?,
@@ -277,6 +295,13 @@ impl DiffArgs {
                 repo.object_hash(),
             )
         };
+        let moved = match self.color_moved(directory, repo.as_ref(), overrides) {
+            Ok(moved) => moved,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(129);
+            }
+        };
         for (path, reason) in &report.conversion_warnings {
             crate::line_ending_warning(path, reason);
         }
@@ -288,7 +313,8 @@ impl DiffArgs {
                     .color
                     .mode(b"diff", directory, repo.as_ref(), overrides)?
                     .enabled();
-            self.print(&report, hash, out, color)?;
+            let moved = if color { moved } else { ColorMoved::No };
+            self.print(&report, hash, out, color, moved)?;
         }
         out.flush()?;
         Ok(u8::from(
@@ -349,12 +375,36 @@ impl DiffArgs {
         )))
     }
 
+    fn color_moved(
+        &self,
+        directory: &Path,
+        repo: Option<&Repository>,
+        overrides: &[OsString],
+    ) -> Result<ColorMoved> {
+        if self.output.no_color_moved {
+            return Ok(ColorMoved::No);
+        }
+        if let Some(mode) = &self.output.color_moved {
+            return Ok(ColorMoved::parse(mode.as_bytes())?);
+        }
+        let settings = crate::external_git::settings(directory, repo, overrides)?;
+        Ok(
+            match crate::external_git::setting(&settings, b"diff", None, b"colormoved") {
+                Some(setting) => {
+                    ColorMoved::parse(setting.entry.value.as_deref().unwrap_or(b"true"))?
+                }
+                None => ColorMoved::No,
+            },
+        )
+    }
+
     fn print(
         &self,
         report: &DiffReport,
         hash: HashKind,
         out: &mut impl Write,
         color: bool,
+        moved: ColorMoved,
     ) -> Result<()> {
         if self.output.check {
             return print_issues(out, report);
@@ -412,7 +462,19 @@ impl DiffArgs {
             }
         }
         if self.output.stat || (!self.output.shortstat && !self.output.numstat) {
-            pretty::diff_colored(out, &report.diff, color)?;
+            if color && moved != ColorMoved::No {
+                crate::terminal::patch_moved(out, &report.diff.patch, moved)?;
+                pretty::diff_colored(
+                    out,
+                    &rgit_core::log_show::CommitDiff {
+                        patch: Vec::new(),
+                        stats: report.diff.stats.clone(),
+                    },
+                    color,
+                )?;
+            } else {
+                pretty::diff_colored(out, &report.diff, color)?;
+            }
         }
         if self.output.shortstat {
             pretty::shortstat(out, &report.diff.stats)?;
@@ -463,15 +525,20 @@ fn print_issues(out: &mut impl Write, report: &DiffReport) -> Result<()> {
                 issue_prefix(out, &issues.path, line.number)?;
                 out.write_all(b"leftover conflict marker\n")?;
             }
-            let trailing = line.errors.contains(&WhitespaceError::Trailing);
-            let indent = line.errors.contains(&WhitespaceError::Indent);
-            if trailing || indent {
+            let messages = [
+                (WhitespaceError::Trailing, "trailing whitespace"),
+                (WhitespaceError::Indent, "space before tab in indent"),
+                (WhitespaceError::IndentWithSpaces, "indent with spaces"),
+                (WhitespaceError::TabInIndent, "tab in indent"),
+            ]
+            .into_iter()
+            .filter(|(kind, _)| line.errors.contains(kind))
+            .map(|(_, message)| message)
+            .collect::<Vec<_>>();
+            if !messages.is_empty() {
                 issue_prefix(out, &issues.path, line.number)?;
-                out.write_all(match (trailing, indent) {
-                    (true, true) => b"trailing whitespace, space before tab in indent.\n",
-                    (true, false) => b"trailing whitespace.\n",
-                    (false, _) => b"space before tab in indent.\n",
-                })?;
+                out.write_all(messages.join(", ").as_bytes())?;
+                out.write_all(b".\n")?;
                 out.write_all(b"+")?;
                 out.write_all(&line.content)?;
                 out.write_all(b"\n")?;

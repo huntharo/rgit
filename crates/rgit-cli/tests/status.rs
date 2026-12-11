@@ -725,16 +725,28 @@ fn unpopulated_gitlink_status_matches_git() -> Result {
 }
 
 #[test]
-fn split_index_status_is_explicitly_refused() -> Result {
+fn split_index_status_matches_git_and_missing_base_is_refused() -> Result {
     let root = fixture("sha1")?;
     git(root.path(), &["update-index", "--split-index"])?;
-    assert!(
-        fs::read_dir(root.path().join(".git"))?.any(|entry| entry.is_ok_and(|entry| entry
+    let args = ["status", "--porcelain=v1", "--no-renames"];
+    let expected = git(root.path(), &args)?.stdout;
+    let actual = rgit(root.path(), &args)?;
+    assert_eq!(actual.status.code(), Some(0), "{actual:?}");
+    assert_eq!(actual.stdout, expected);
+    let mut removed = 0;
+    for entry in fs::read_dir(root.path().join(".git"))? {
+        let entry = entry?;
+        if entry
             .file_name()
             .to_string_lossy()
-            .starts_with("sharedindex.")))
-    );
-    refused(root.path(), "split")?;
+            .starts_with("sharedindex.")
+        {
+            fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    assert!(removed > 0);
+    refused(root.path(), "shared index")?;
     Ok(())
 }
 

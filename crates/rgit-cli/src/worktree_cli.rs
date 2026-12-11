@@ -53,6 +53,15 @@ struct WorktreeAddArgs {
     branch: Option<OsString>,
     #[arg(long)]
     detach: bool,
+    /// Create the worktree on a new unborn branch with an empty index.
+    #[arg(long, conflicts_with = "detach")]
+    orphan: bool,
+    /// Keep the new worktree locked after creation.
+    #[arg(long)]
+    lock: bool,
+    /// The lock reason (requires --lock).
+    #[arg(long, requires = "lock")]
+    reason: Option<OsString>,
     /// Try copy-on-write when supported (also the default).
     #[arg(long)]
     cow: bool,
@@ -120,14 +129,36 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
     match &args.command {
         WorktreeCommand::Add(args) => {
             let start = bytes(&args.start)?.map(AsRef::as_ref);
-            let request = if let Some(branch) = bytes(&args.branch)? {
+            let leaf;
+            let request = if args.orphan {
+                if start.is_some() {
+                    return Err("option '--orphan' and commit-ish cannot be used together".into());
+                }
+                match bytes(&args.branch)? {
+                    Some(branch) => WorktreeTarget::Orphan(branch.as_ref()),
+                    None => {
+                        leaf = args
+                            .path
+                            .file_name()
+                            .map(|name| os_bytes(name).map(|b| AsRef::<[u8]>::as_ref(b).to_vec()))
+                            .transpose()?
+                            .ok_or("worktree path has no final component")?;
+                        WorktreeTarget::Orphan(&leaf)
+                    }
+                }
+            } else if let Some(branch) = bytes(&args.branch)? {
                 WorktreeTarget::New { branch, start }
             } else if args.detach {
                 WorktreeTarget::Detached(start)
             } else {
                 WorktreeTarget::Auto(start)
             };
-            repo.add_worktree(&directory.join(&args.path), request)?;
+            let reason = bytes(&args.reason)?.map_or(&[][..], AsRef::as_ref);
+            repo.add_worktree_with(
+                &directory.join(&args.path),
+                request,
+                args.lock.then_some(reason),
+            )?;
         }
         WorktreeCommand::List(args) => {
             let null_head = rgit_core::ObjectId::null(repo.hash()).to_string();
@@ -170,11 +201,13 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
         }
         WorktreeCommand::Prune(args) => {
             let cutoff = args.expire.as_deref().map(worktree_cutoff).transpose()?;
+            // Like C Git, prune reports removals on standard error.
+            let mut err = std::io::stderr().lock();
             for item in repo.prune_worktrees(cutoff, args.dry_run)? {
                 if args.verbose || args.dry_run {
-                    out.write_all(b"Removing worktrees/")?;
-                    out.write_all(&item.name)?;
-                    writeln!(out, ": {}", item.reason)?;
+                    err.write_all(b"Removing worktrees/")?;
+                    err.write_all(&item.name)?;
+                    writeln!(err, ": {}", item.reason)?;
                 }
             }
         }

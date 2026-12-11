@@ -856,13 +856,23 @@ fn add_refuses_ignored_symlinked_nested_and_special_paths() -> Result {
 
 #[test]
 fn add_refuses_paths_that_need_unsupported_conversion() -> Result {
-    for attributes in [b"*.txt filter=lfs\n".as_slice(), b"*.txt ident\n"] {
+    {
         let temp = tempdir()?;
         let root = committed_repo(&temp)?;
-        fs::write(root.join(".gitattributes"), attributes)?;
+        fs::write(root.join(".gitattributes"), b"*.txt filter=lfs\n")?;
         fs::write(root.join("new.txt"), b"$Id$\n")?;
         assert_refused(&root, &[b"new.txt"], conversion)?;
     }
+    // `ident` is a supported built-in conversion: keywords collapse on add.
+    let temp = tempdir()?;
+    let root = committed_repo(&temp)?;
+    fs::write(root.join(".gitattributes"), b"*.txt ident\n")?;
+    fs::write(root.join("new.txt"), b"$Id: expanded $\n")?;
+    add(&Repository::discover(&root)?, &[b"new.txt"])?;
+    assert_eq!(
+        git(&root, &["cat-file", "-p", ":new.txt"])?.stdout,
+        b"$Id$\n"
+    );
     let temp = tempdir()?;
     let root = committed_repo(&temp)?;
     git(&root, &["config", "core.autocrlf", "true"])?;
@@ -907,10 +917,27 @@ fn add_refuses_unsupported_index_states() -> Result {
         &["update-index", "--no-assume-unchanged", "tracked.txt"],
     )?;
 
+    // A split index whose shared base is missing fails closed.
     git(&root, &["update-index", "--split-index"])?;
+    let parked = temp.path().join("parked-shared");
+    fs::create_dir_all(&parked)?;
+    for entry in fs::read_dir(root.join(".git"))? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("sharedindex.")
+        {
+            fs::rename(entry.path(), parked.join(entry.file_name()))?;
+        }
+    }
     assert_refused(&root, &[b"new.txt"], |error| {
-        matches!(error, Error::UnsupportedCapability(_))
+        matches!(error, Error::Other(_))
     })?;
+    for entry in fs::read_dir(&parked)? {
+        let entry = entry?;
+        fs::rename(entry.path(), root.join(".git").join(entry.file_name()))?;
+    }
     git(&root, &["update-index", "--no-split-index"])?;
 
     git(&root, &["config", "core.sparseCheckout", "true"])?;

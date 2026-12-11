@@ -33,7 +33,8 @@ Read-only commands read the index through `store::index::IndexView`:
   and `REUC` paths. Generated and mutated indexes of versions 2, 3 and 4
   are compared with the owned reader row for row. Path components already
   checked for the previous row's directory are not checked again. Sparse
-  indexes are still expanded by the owned reader.
+  indexes are still expanded by the owned reader, and split indexes
+  (PWR-489) are combined with their verified `sharedindex.<oid>` there.
 - **Concurrent verification.** For an index of 4 MiB or more, a helper
   thread decodes the index and publishes the view to a slot owned by the
   caller. A second helper hashes the published bytes. Meanwhile:

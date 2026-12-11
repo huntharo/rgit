@@ -60,6 +60,8 @@ pub struct UpdateIndexOptions {
     pub add: bool,
     pub remove: bool,
     pub version: Option<u8>,
+    pub split: crate::SplitRequest,
+    pub untracked: crate::UntrackedRequest,
 }
 
 pub enum RefreshIssue {
@@ -190,6 +192,14 @@ impl Repository {
         }
         // Like Git, rebuilding the index from trees discards resolve-undo data.
         let bytes = index_bytes(self, state.version, &next, &[])?;
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.inner,
+            &anchors.git,
+            snapshot.bytes(),
+            bytes,
+            crate::SplitRequest::Config,
+            crate::UntrackedRequest::Config,
+        )?;
         let checkout = if update_worktree {
             self.inspection_execution_policy()?;
             let wt = local.workdir()?;
@@ -299,6 +309,14 @@ impl Repository {
                 .collect::<Vec<_>>();
             let records = state.resolve_undo.after_entries(&entries);
             let bytes = encode_index_with(self.object_hash(), state.version, &entries, &records)?;
+            let bytes = crate::index_ext::policy::finish_with(
+                &self.inner,
+                &anchors.git,
+                snapshot.bytes(),
+                bytes,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
+            )?;
             publish_update(&anchors.git, &snapshot, &bytes)?;
         }
         Ok(issues)
@@ -340,7 +358,11 @@ impl Repository {
         edits: &[IndexEdit<'_>],
         options: UpdateIndexOptions,
     ) -> Result<(), Error> {
-        if edits.is_empty() && options.version.is_none() {
+        if edits.is_empty()
+            && options.version.is_none()
+            && options.split == crate::SplitRequest::Config
+            && options.untracked == crate::UntrackedRequest::Config
+        {
             return Ok(());
         }
         if options
@@ -512,6 +534,14 @@ impl Repository {
             &rows,
             &records,
         )?;
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.inner,
+            &anchors.git,
+            snapshot.bytes(),
+            bytes,
+            options.split,
+            options.untracked,
+        )?;
         if !blobs.is_empty() {
             check_object_store(&anchors.common)?;
         }
@@ -587,9 +617,9 @@ pub(super) fn snapshot(
     repo: &Repository,
     git: &Anchor,
 ) -> Result<(IndexSnapshot, IndexState), Error> {
-    for key in ["core.splitindex", "core.sparsecheckout", "index.sparse"] {
+    for key in ["core.sparsecheckout", "index.sparse"] {
         if repo.config_bool(key)? == Some(true) {
-            return Err(Error::UnsupportedCapability("split or sparse index"));
+            return Err(Error::UnsupportedCapability("sparse index"));
         }
     }
     let snapshot = IndexSnapshot::read(git)?;

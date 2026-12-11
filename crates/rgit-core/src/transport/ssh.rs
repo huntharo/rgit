@@ -605,6 +605,30 @@ impl Repository {
     ) -> Result<Vec<crate::store::config_stack::Setting>, crate::store::Error> {
         crate::store::config_stack::load(dir, Some(&self.inner), selected, includes, overrides)
     }
+
+    /// Settings from one explicit config file, in the command scope.
+    pub fn config_file_settings(
+        &self,
+        path: &std::path::Path,
+        includes: bool,
+    ) -> Result<Vec<crate::store::config_stack::Setting>, crate::store::Error> {
+        crate::store::config_stack::load_file(path, Some(&self.inner), includes)
+    }
+
+    /// Settings parsed from a blob named by `revision`, in the command scope.
+    pub fn config_blob_settings(
+        &self,
+        revision: &crate::BStr,
+        includes: bool,
+    ) -> Result<Vec<crate::store::config_stack::Setting>, Error> {
+        let data = self.object_data(revision, crate::ObjectKind::Blob)?;
+        let config = crate::store::config::Config::parse(data)?;
+        Ok(crate::store::config_stack::load_entries(
+            config.entries().to_vec(),
+            Some(&self.inner),
+            includes,
+        )?)
+    }
 }
 
 fn trusted_repository(
