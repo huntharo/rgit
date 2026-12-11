@@ -28,6 +28,7 @@ use super::{
 pub(super) const HEAD: &[u8] = b"HEAD";
 pub(super) const HEADS: &[u8] = b"refs/heads/";
 const PACKED: &[u8] = b"packed-refs";
+pub(super) const PACKED_REFS: &[u8] = PACKED;
 const REF_LIMIT: usize = 4096;
 const PACKED_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -35,6 +36,7 @@ const PACKED_LIMIT: usize = 32 * 1024 * 1024;
 pub(super) enum WorkflowError {
     Conflict(Vec<u8>),
     MissingBranch(Vec<u8>),
+    BranchExists(Vec<u8>),
     InUse(Vec<u8>),
     Unmerged(Vec<u8>),
     ChangedPath(Vec<u8>),
@@ -50,6 +52,11 @@ impl std::fmt::Display for WorkflowError {
         match self {
             Self::Conflict(name) => write!(f, "reference or lock changed: {}", show(name)),
             Self::MissingBranch(name) => write!(f, "branch does not exist: {}", show(name)),
+            Self::BranchExists(name) => write!(
+                f,
+                "a branch named '{}' already exists",
+                show(name.strip_prefix(HEADS).unwrap_or(name))
+            ),
             Self::InUse(name) => write!(f, "branch is checked out: {}", show(name)),
             Self::Unmerged(name) => write!(f, "branch is not fully merged: {}", show(name)),
             Self::ChangedPath(path) => write!(
@@ -487,6 +494,17 @@ impl LocalRepository {
     }
 
     pub fn rename_branch(&self, old: Option<&[u8]>, new: &[u8]) -> Result<(), Error> {
+        self.rename_files_branch(old, new, false)
+    }
+
+    /// Rename a files-backend branch, replacing an existing `new` when
+    /// `force` is set. Returns the full old and new names.
+    pub(super) fn rename_files_branch(
+        &self,
+        old: Option<&[u8]>,
+        new: &[u8],
+        force: bool,
+    ) -> Result<(), Error> {
         self.preflight()?;
         let head = self.head()?;
         let head_id = self.head_oid(&head)?;
@@ -504,8 +522,16 @@ impl LocalRepository {
         let id = self
             .direct_ref(&old)?
             .ok_or_else(|| WorkflowError::MissingBranch(old.clone()))?;
+        if old == new {
+            return Ok(());
+        }
+        let replaced = self.direct_ref(&new)?;
+        if replaced.is_some() && !force {
+            return Err(WorkflowError::BranchExists(new).into());
+        }
         self.sync_object(id)?;
         let signature = self.log_identity()?;
+        let message = transfer_message(b"renamed", &old, &new);
         preflight_path(&self.common, &join(b"logs", &old))?;
         if current {
             preflight_path(&self.git, b"logs/HEAD")?;
@@ -514,26 +540,26 @@ impl LocalRepository {
         let mut head_lock = LockFile::acquire_at(&self.git, HEAD)?;
         self.check_head(&head, head_id)?;
         self.require_unused(&old, current)?;
-        self.prepare_branch(&new)?;
+        if replaced.is_some() {
+            self.require_unused(&new, false)?;
+            preflight_path(&self.common, &join(b"logs", &new))?;
+            create_ref_dirs(&self.common, &join(b"logs", &new))?;
+        } else {
+            self.prepare_branch(&new)?;
+        }
         let old_log = join(b"logs", &old);
         let old_log_guard = optional_lock(&self.common, &old_log)?;
         let old_lock = optional_lock(&self.common, &old)?;
-        let mut new_lock = self.lock_branch(&new, None)?;
+        let mut new_lock = self.lock_branch(&new, replaced)?;
         let packed_lock = LockFile::acquire_at(&self.common, PACKED)?;
         self.check_branch(&old, Some(id))?;
-        self.check_branch(&new, None)?;
+        self.check_branch(&new, replaced)?;
         let packed = self.packed()?;
         let mut new_log = LockFile::acquire_at(&self.common, &join(b"logs", &new))?;
         if let Some(history) = read(&self.common, &old_log, PACKED_LIMIT)? {
             new_log.write_all(&history)?;
         }
-        new_log.write_all(&log_line(
-            self.hash(),
-            Some(id),
-            id,
-            &signature,
-            b"branch: renamed",
-        )?)?;
+        new_log.write_all(&log_line(self.hash(), Some(id), id, &signature, &message)?)?;
         new_log.sync_content()?;
         new_lock.write_all(&direct(id)?)?;
         new_lock.sync_content()?;
@@ -553,14 +579,7 @@ impl LocalRepository {
         publish_logged(new_lock)?;
         failpoint("branch.after-new-ref")?;
         if current {
-            self.append_log(
-                &self.git,
-                HEAD,
-                Some(id),
-                id,
-                &signature,
-                b"branch: renamed",
-            )?;
+            self.append_log(&self.git, HEAD, Some(id), id, &signature, &message)?;
             publish_logged(head_lock)?;
         }
         self.remove_branch(&old, packed, packed_lock, old_log_guard.is_some())
@@ -778,6 +797,16 @@ pub(super) fn publish_logged(lock: LockFile<'_>) -> Result<(), Error> {
         }
         .into()
     })
+}
+
+/// The complete files-backend reflog at `path`, if present.
+pub(super) fn read_log_history(root: &Anchor, path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    read(root, path, PACKED_LIMIT)
+}
+
+/// C Git's reflog message for a branch copy or rename.
+pub(super) fn transfer_message(verb: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    [b"Branch: ".as_slice(), verb, b" ", old, b" to ", new].concat()
 }
 
 pub(super) fn log_line(
@@ -1053,41 +1082,146 @@ impl<'a> ReftableBranches<'a> {
         hash: HashKind,
         log: LogUpdate,
     ) -> Result<(), Error> {
+        self.transfer(old, new, hash, log, Transfer::Rename, false)
+    }
+
+    /// Copy or rename a branch in one stack publication. The new name
+    /// receives the old reflog history followed by one transfer entry; a
+    /// rename also drops the old ref and its reflog and moves `HEAD`.
+    pub fn transfer(
+        &self,
+        old: &[u8],
+        new: &[u8],
+        hash: HashKind,
+        log: LogUpdate,
+        kind: Transfer,
+        force: bool,
+    ) -> Result<(), Error> {
+        use rgit_kernel::reftable::{log_key, split_log_key};
         let (old, new) = (branch_name(old)?, branch_name(new)?);
         let refs = self.snapshot()?;
         let (value, id) = table_branch(&refs, &old, hash)?;
         read_commit(self.objects, id)?;
-        let head = refs.get(HEAD).cloned();
-        let renamed_head = if head == Some(RefValue::Symbolic(old.clone())) {
-            RefValue::Symbolic(new.clone())
-        } else {
-            head.clone().unwrap_or(RefValue::Deletion)
-        };
-        let log = table_log(new.clone(), Some(id), Some(id), log);
+        if old == new {
+            return Ok(());
+        }
+        if refs.contains_key(&new) && !force {
+            return Err(WorkflowError::BranchExists(new).into());
+        }
+        if refs.get(HEAD) == Some(&RefValue::Symbolic(new.clone())) {
+            return Err(WorkflowError::InUse(new).into());
+        }
+        // The caller supplies the message (C Git's `Branch: copied/renamed`).
+        let entry = table_log(new.clone(), Some(id), Some(id), log);
+        let mut entry = entry
+            .value
+            .ok_or(WorkflowError::Malformed("reftable log"))?;
+        // Normalize like an ordinary stack update: one subject line, ending
+        // with the newline C Git strips when it reads reftable logs.
+        let subject = entry.message.strip_suffix(b"\n").unwrap_or(&entry.message);
+        if subject.contains(&b'\n') || entry.message.contains(&0) {
+            return Err(WorkflowError::Malformed("reftable log message").into());
+        }
+        if !entry.message.is_empty() && !entry.message.ends_with(b"\n") {
+            entry.message.push(b'\n');
+        }
         self.stack
-            .update(
-                &[
-                    Change {
-                        name: old,
-                        expected: Some(value.clone()),
-                        value: RefValue::Deletion,
+            .edit_snapshot(|table, update| {
+                let live = |table: &crate::reftable::Table, name: &[u8]| {
+                    table.refs.iter().find_map(|row| match &row.record {
+                        Record::Ref { value, .. }
+                            if row.key == name && *value != RefValue::Deletion =>
+                        {
+                            Some(value.clone())
+                        }
+                        _ => None,
+                    })
+                };
+                if live(table, &old).as_ref() != Some(&value) {
+                    return Err(crate::reftable::Error::Conflict(old.clone()));
+                }
+                let replaced = live(table, &new);
+                if replaced.is_some() && !force {
+                    return Err(crate::reftable::Error::Conflict(new.clone()));
+                }
+                let head = live(table, HEAD);
+                if head == Some(RefValue::Symbolic(new.clone())) {
+                    return Err(crate::reftable::Error::Conflict(new.clone()));
+                }
+                let moves_head =
+                    kind == Transfer::Rename && head == Some(RefValue::Symbolic(old.clone()));
+                let mut history = Vec::new();
+                for row in &table.logs {
+                    let (name, index) = split_log_key(&row.key)?;
+                    if name == old.as_slice() {
+                        history.push(crate::reftable::Entry {
+                            key: log_key(&new, index)?,
+                            record: row.record.clone(),
+                        });
+                    }
+                }
+                // Like C Git's reftable backend, a forced transfer keeps the
+                // replaced branch's entries and merges the source history by
+                // update index; a rename retires the source reflog.
+                let mut keep_logs = Vec::with_capacity(table.logs.len() + history.len() + 2);
+                for row in table.logs.drain(..) {
+                    if !(kind == Transfer::Rename && split_log_key(&row.key)?.0 == old.as_slice()) {
+                        keep_logs.push(row);
+                    }
+                }
+                let existing = keep_logs
+                    .iter()
+                    .map(|row| row.key.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                keep_logs.extend(
+                    history
+                        .into_iter()
+                        .filter(|row| !existing.contains(&row.key)),
+                );
+                keep_logs.push(crate::reftable::Entry {
+                    key: log_key(&new, update)?,
+                    record: Record::Log(Some(entry.clone())),
+                });
+                if moves_head {
+                    keep_logs.push(crate::reftable::Entry {
+                        key: log_key(HEAD, update)?,
+                        record: Record::Log(Some(entry.clone())),
+                    });
+                }
+                table.logs = keep_logs;
+                table.refs.retain(|row| {
+                    row.key != new
+                        && (kind == Transfer::Copy || row.key != old)
+                        && !(moves_head && row.key == HEAD)
+                });
+                table.refs.push(crate::reftable::Entry {
+                    key: new.clone(),
+                    record: Record::Ref {
+                        update,
+                        value: value.clone(),
                     },
-                    Change {
-                        name: new,
-                        expected: None,
-                        value,
-                    },
-                    Change {
-                        name: HEAD.to_vec(),
-                        expected: head,
-                        value: renamed_head,
-                    },
-                ],
-                &[log],
-            )
-            .map_err(boxed)?;
-        Ok(())
+                });
+                if moves_head {
+                    table.refs.push(crate::reftable::Entry {
+                        key: HEAD.to_vec(),
+                        record: Record::Ref {
+                            update,
+                            value: RefValue::Symbolic(new.clone()),
+                        },
+                    });
+                }
+                failpoint("branch.reftable-before-publish")?;
+                Ok(true)
+            })
+            .map_err(boxed)
     }
+}
+
+/// Whether a reftable branch transfer keeps the source branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transfer {
+    Copy,
+    Rename,
 }
 
 fn table_branch(

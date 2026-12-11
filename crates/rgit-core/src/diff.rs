@@ -56,6 +56,9 @@ pub struct DiffRequest<'a> {
     pub submodule: crate::submodule::SubmoduleFormat,
     /// Override `submodule.<name>.ignore` and `diff.ignoreSubmodules`.
     pub ignore_submodules: Option<crate::submodule::IgnoreSubmodules>,
+    /// `core.whitespace` from the caller's full config stack; None reads the
+    /// repository configuration.
+    pub whitespace: Option<crate::diff_options::WhitespaceRules>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -74,6 +77,8 @@ pub struct DiffReport {
     pub conversion_warnings: Vec<(Vec<u8>, &'static str)>,
     pub diff: CommitDiff,
     pub different: bool,
+    /// Whitespace classes for the pair being reported by `--check`.
+    pub(crate) check_rules: crate::diff_options::WhitespaceRules,
 }
 
 impl Repository {
@@ -131,6 +136,7 @@ impl Repository {
                 check: false,
                 submodule: crate::submodule::SubmoduleFormat::Short,
                 ignore_submodules: None,
+                whitespace: None,
             },
         )?;
         Ok((report.entries, report.diff))
@@ -174,6 +180,7 @@ impl Repository {
                 check: false,
                 submodule: crate::submodule::SubmoduleFormat::Short,
                 ignore_submodules: None,
+                whitespace: None,
             },
             true,
             b"",
@@ -402,6 +409,7 @@ impl Repository {
             return Ok(report);
         }
         let mut objects = InspectionObjects::new(self, &common)?;
+        let mut whitespace = WhitespaceLookup::new(self, request)?;
         let before: BTreeMap<_, _> = old
             .iter()
             .filter(|entry| entry.stage == 0)
@@ -516,6 +524,9 @@ impl Repository {
                     copy: change.code == b'C',
                     dissimilarity: change.dissimilarity,
                 };
+                if request.check {
+                    report.check_rules = whitespace.rules(path)?;
+                }
                 // Path and raw rows describe the original pair. Content options
                 // affect patches, statistics, checks and the difference bit.
                 stat = report_pair(&mut report, &pair, display, change.code, request)?;
@@ -611,6 +622,54 @@ pub(crate) struct DiffPair<'a> {
     pub(crate) dissimilarity: Option<u8>,
 }
 
+/// Resolves `core.whitespace` and the `whitespace` attribute per path.
+struct WhitespaceLookup<'a> {
+    base: crate::diff_options::WhitespaceRules,
+    query: Option<crate::check_meta::MetadataQuery<'a>>,
+}
+
+impl<'a> WhitespaceLookup<'a> {
+    fn new(repo: &'a Repository, request: &DiffRequest<'_>) -> Result<Self, Error> {
+        use crate::diff_options::WhitespaceRules;
+        if !request.check {
+            return Ok(Self {
+                base: WhitespaceRules::default(),
+                query: None,
+            });
+        }
+        let base = match (request.whitespace, repo.config_value("core.whitespace")) {
+            (Some(rules), _) => rules,
+            (None, Some(spec)) => WhitespaceRules::parse(spec)?,
+            (None, None) => WhitespaceRules::default(),
+        };
+        // Attributes come from the worktree and index; a bare repository
+        // uses `core.whitespace` alone.
+        let query = repo
+            .work_dir()
+            .is_some()
+            .then(|| repo.metadata_query(true))
+            .transpose()?;
+        Ok(Self { base, query })
+    }
+
+    fn rules(&mut self, path: &[u8]) -> Result<crate::diff_options::WhitespaceRules, Error> {
+        use crate::diff_options::WhitespaceRules;
+        let Some(query) = &mut self.query else {
+            return Ok(self.base);
+        };
+        let attribute = query
+            .check_attributes(path, &[b"whitespace".as_slice()], false)?
+            .pop()
+            .map_or(Attribute::Unspecified, |(_, value)| value);
+        Ok(match attribute {
+            Attribute::Set => WhitespaceRules::all(self.base.tab_width),
+            Attribute::Unset => WhitespaceRules::none(),
+            Attribute::Value(spec) => WhitespaceRules::parse(&spec)?,
+            Attribute::Unspecified => self.base,
+        })
+    }
+}
+
 pub(crate) fn report_pair(
     report: &mut DiffReport,
     pair: &DiffPair<'_>,
@@ -683,7 +742,7 @@ pub(crate) fn report_pair(
     if request.check
         && let Some(text) = text
     {
-        let lines = text.check();
+        let lines = text.check(&report.check_rules);
         if !lines.is_empty() {
             report.issues.push(CheckPath {
                 path: pair.to.to_vec(),
@@ -1516,6 +1575,7 @@ pub(crate) fn render_classified(
             check: false,
             submodule: crate::submodule::SubmoduleFormat::Short,
             ignore_submodules: None,
+            whitespace: None,
         },
     )?;
     Ok(())

@@ -104,7 +104,7 @@ fn local_workflows_match_independent_git_state() -> Result {
                 .windows(b"branch: created".len())
                 .any(|part| part == b"branch: created")
         );
-        assert!(history.ends_with(b"branch: renamed\n"));
+        assert!(history.ends_with(b"Branch: renamed refs/heads/topic to refs/heads/renamed\n"));
 
         fs::write(root.join("mapped"), b"worktree edit")?;
         let before = git_snapshot(&root)?;

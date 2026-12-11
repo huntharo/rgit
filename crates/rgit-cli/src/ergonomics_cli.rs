@@ -314,6 +314,18 @@ pub(crate) struct BranchArgs {
     force_delete: bool,
     #[arg(short = 'm', long = "move")]
     move_branch: bool,
+    /// Rename even if the new branch name already exists.
+    #[arg(short = 'M')]
+    force_move: bool,
+    /// Copy a branch with its reflog and configuration.
+    #[arg(short = 'c', long = "copy")]
+    copy: bool,
+    /// Copy even if the new branch name already exists (`-C`).
+    #[arg(long = "force-copy", hide = true)]
+    force_copy: bool,
+    /// Edit the branch description in the configured editor.
+    #[arg(long)]
+    edit_description: bool,
     #[arg(short = 'a', long)]
     all: bool,
     #[arg(short = 'r', long)]
@@ -345,6 +357,10 @@ impl BranchArgs {
             && !self.delete
             && !self.force_delete
             && !self.move_branch
+            && !self.force_move
+            && !self.copy
+            && !self.force_copy
+            && !self.edit_description
             && self.set_upstream_to.is_none()
             && !self.unset_upstream
             && (self.list
@@ -424,13 +440,51 @@ pub(crate) fn branch(
             repo.delete_branch_ergonomic(&name, args.force_delete)?;
         }
         0
-    } else if args.move_branch {
+    } else if args.move_branch || args.force_move || args.copy || args.force_copy {
         let repo = local()?;
-        match names.as_slice() {
-            [old, new] => repo.rename_branch_ergonomic(Some(&repo.prior_branch_name(old)?), new)?,
-            [new] => repo.rename_branch_ergonomic(None, new)?,
+        let force = args.force_move || args.force_copy;
+        let copy = args.copy || args.force_copy;
+        let (old, new) = match names.as_slice() {
+            [old, new] => (Some(repo.prior_branch_name(old)?), *new),
+            [new] => (None, *new),
+            _ if copy => return Err("branch copy requires a new name".into()),
             _ => return Err("branch rename requires a new name".into()),
+        };
+        if copy {
+            repo.copy_branch(old.as_deref(), new, force)?;
+        } else {
+            repo.move_branch(old.as_deref(), new, force)?;
         }
+        0
+    } else if args.edit_description {
+        let name = match names.as_slice() {
+            [name] => local()?.prior_branch_name(name)?,
+            [] => read()?
+                .current_branch()?
+                .ok_or("cannot give description to detached HEAD")?,
+            _ => return Err("cannot edit description of more than one branch".into()),
+        };
+        let repo = local()?;
+        let full = [b"refs/heads/".as_slice(), &name].concat();
+        let history = read()?;
+        if history.resolve(rgit_core::BStr::new(&full)).is_err() {
+            err.write_all(b"error: no branch named '")?;
+            err.write_all(&name)?;
+            err.write_all(b"'\n")?;
+            return Ok(1);
+        }
+        let mut template = repo.branch_description(&name)?.unwrap_or_default();
+        if !template.is_empty() && !template.ends_with(b"\n") {
+            template.push(b'\n');
+        }
+        template.extend_from_slice(b"# Please edit the description for the branch\n#   ");
+        template.extend_from_slice(&name);
+        template.extend_from_slice(b"\n# Lines starting with '#' will be stripped.\n");
+        let settings = crate::external_git::settings(directory, Some(&history), overrides)?;
+        let edited = crate::edited_message(&crate::external_git::edit(
+            &history, &settings, &template, false,
+        )?);
+        repo.set_branch_description(&name, &edited)?;
         0
     } else if args.lists_branches()
         && (args.format.is_some() || args.ignore_case || args.filters.needs_engine())

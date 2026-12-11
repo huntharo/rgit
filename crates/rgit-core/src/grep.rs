@@ -374,6 +374,11 @@ fn invalid() -> Error {
 }
 
 impl Pattern {
+    /// A POSIX extended expression, as used by `config --get-regexp`.
+    pub(crate) fn extended(raw: &[u8]) -> Result<Self, Error> {
+        Ok(Self::Extended(extended::Regex::compile(raw, false)?))
+    }
+
     pub(crate) fn compile(raw: &[u8], fixed: bool, fold: bool) -> Result<Self, Error> {
         let normalize = |b: u8| if fold { b.to_ascii_lowercase() } else { b };
         if fixed || !raw.iter().any(|byte| b".*^$[\\".contains(byte)) {

@@ -19,6 +19,7 @@ mod apply;
 pub use apply::ApplyTarget;
 mod bisect;
 mod branch;
+mod branch_copy;
 pub(crate) use branch::native_bytes;
 mod branch_tracking;
 pub use branch_tracking::BranchUpstreamOutcome;
@@ -71,7 +72,7 @@ mod worktree;
 
 pub use crate::fsx::Hardening as FilesystemHardening;
 pub use bisect::{BisectAction, BisectMark, BisectOutcome, BisectRunner, BisectTerms};
-pub use branch::{LocalBranch, LocalRepository, ReftableBranches};
+pub use branch::{LocalBranch, LocalRepository, ReftableBranches, Transfer as BranchTransfer};
 pub use checkout::{CheckoutStage, SwitchTarget};
 pub use commit::{AmendRequest, CommitHooks, CommitOutcome, CommitRequest, Signature};
 pub use index::{AddOptions, AddOutcome, AddRefusal};

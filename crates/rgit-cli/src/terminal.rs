@@ -87,8 +87,27 @@ pub(crate) fn paint(out: &mut impl Write, style: Option<&[u8]>, bytes: &[u8]) ->
 }
 
 pub(crate) fn patch(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
-        let style: &[u8] = if line.starts_with(b"diff ")
+    patch_moved(out, bytes, rgit_core::diff_options::moved::ColorMoved::No)
+}
+
+/// Paint a patch, coloring moved lines with Git's default moved-line colors.
+pub(crate) fn patch_moved(
+    out: &mut impl Write,
+    bytes: &[u8],
+    mode: rgit_core::diff_options::moved::ColorMoved,
+) -> io::Result<()> {
+    let moved = rgit_core::diff_options::moved::classify(bytes, mode);
+    for (line, moved) in bytes.split_inclusive(|&byte| byte == b'\n').zip(moved) {
+        let style: &[u8] = if let Some(moved) = moved {
+            match (moved.added, moved.alternative, moved.dimmed) {
+                (_, false, true) => b"\x1b[2m",
+                (_, true, true) => b"\x1b[2;3m",
+                (false, false, false) => b"\x1b[1;35m",
+                (false, true, false) => b"\x1b[1;34m",
+                (true, false, false) => b"\x1b[1;36m",
+                (true, true, false) => b"\x1b[1;33m",
+            }
+        } else if line.starts_with(b"diff ")
             || line.starts_with(b"index ")
             || line.starts_with(b"--- ")
             || line.starts_with(b"+++ ")

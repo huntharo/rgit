@@ -2903,6 +2903,72 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/real_world_parity.rs::fixture_sha1_reftable_matches_git",
       "notes": "Known diff --stat differences are recorded in docs/compatibility.md and fail the test once fixed."
+    },
+    "REQ-FS-940": {
+      "statement": "Config pattern, URL-match, typed, default, NUL-terminated, file and blob queries agree with C Git, including key-pattern case folding and URL precedence, across both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::config_queries_types_and_url_matching_match_c_git"
+    },
+    "REQ-FS-941": {
+      "statement": "Typed config writes store canonical booleans and integers, and explicit config files are edited through their own lock, like C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::config_typed_and_file_writes_match_c_git"
+    },
+    "REQ-WRITE-940": {
+      "statement": "Branch copy and rename publish the reference, carry the source reflog with one transfer entry, and copy or move branch configuration like C Git on files and reftable stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::branch_copy_and_rename_carry_reflog_and_config_like_c_git"
+    },
+    "REQ-WRITE-941": {
+      "statement": "An interrupted branch copy leaves the previous references, reflogs and configuration visible or the copied reference without its settings, and recovers after only the owner's locks are cleared.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::branch_copy_failpoints_leave_the_old_state_and_recover"
+    },
+    "REQ-WRITE-942": {
+      "statement": "Branch descriptions are edited through the audited editor launcher with C Git's template and stored or removed through the config lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::branch_edit_description_uses_the_editor_like_c_git"
+    },
+    "REQ-WRITE-943": {
+      "statement": "Worktree add creates orphan worktrees on an unborn branch with an empty index, and publishes locked registrations with C Git's lock reasons.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::worktree_add_orphan_and_lock_match_c_git"
+    },
+    "REQ-WRITE-944": {
+      "statement": "Worktree prune with an expiry removes only stale, unlocked registrations older than the cutoff, with C Git's dry-run and verbose output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::worktree_prune_expire_matches_c_git"
+    },
+    "REQ-WRITE-945": {
+      "statement": "An interrupted expiring worktree prune keeps the registration recoverable by a later prune.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::worktree_prune_expire_failpoints_keep_registrations_recoverable"
+    },
+    "REQ-APFS-940": {
+      "statement": "Branch copy and expiring worktree prune preserve live and final-unmap APFS worktree edits in both hashes and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::native_apfs_branch_copy_and_worktree_prune_live_and_final_unmap"
+    },
+    "REQ-IDX-940": {
+      "statement": "Diff whitespace checks apply core.whitespace and whitespace attributes, report conflict markers regardless of rules, and exit with status 2 like C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::diff_check_honors_core_whitespace_and_attributes"
+    },
+    "REQ-IDX-941": {
+      "statement": "Colored diffs classify moved lines in plain, blocks, zebra and dimmed-zebra modes like C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::diff_color_moved_modes_match_c_git"
     }
   }
 }
