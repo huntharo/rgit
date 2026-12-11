@@ -89,7 +89,7 @@ integration owner:
 back into a path for I/O. `.git/info/{exclude,attributes}` are read from the
 common directory only, as C Git does. Own crates keep `unsafe_code = "forbid"`; dependencies may
 use unsafe internally. Dependencies stay pinned (`--locked`); a new direct
-dependency needs integration approval. MSRV remains 1.88.
+dependency needs integration approval. MSRV remains the workspace `rust-version`.
 
 ## Acceptance
 

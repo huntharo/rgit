@@ -1,8 +1,8 @@
 //! Deterministic interruption and fresh-process recovery scenarios.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{fs, path::Path, process::Command};
 

@@ -1,13 +1,12 @@
 //! Public Git CLI oracle for config ordering and operator-owned extensions.
 #![cfg(unix)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output},
 };
@@ -64,9 +63,7 @@ fn initialize(path: &Path, hash: &str, storage: &str) -> Result {
 }
 
 fn script(path: &Path, body: &str) -> Result {
-    fs::write(path, format!("#!/bin/sh\n{body}\n"))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-    Ok(())
+    support::write_executable(path, format!("#!/bin/sh\n{body}\n"))
 }
 
 #[test]

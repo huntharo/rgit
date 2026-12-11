@@ -2086,7 +2086,7 @@ and edges within their per-query limits.
 
 ## Dependency policy
 
-Rust 1.88.0 is the minimum supported Rust version. In particular, SSH
+Rust 1.94.1 is the minimum supported Rust version and the pinned toolchain. In particular, SSH
 transport and signing stay on `puressh` 0.1 because 0.2 requires Rust 1.95.
 Cargo.lock records the versions tested by CI.
 

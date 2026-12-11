@@ -2,12 +2,12 @@
 #![forbid(unsafe_code)]
 
 #[cfg(debug_assertions)]
-#[allow(dead_code)]
-mod lifecycle_support;
-#[allow(dead_code)]
-mod support;
-#[allow(dead_code)]
-mod wave6_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
+#[allow(unused_imports)]
+use crate::support;
+#[allow(unused_imports)]
+use crate::wave6_support;
 
 use std::{fs, path::Path};
 

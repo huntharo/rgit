@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CRATES = ("rgit-kernel", "rgit-core", "rgit-cli", "rgit-fs-win")
 GIT_EXTENSION_LAUNCHER = Path("crates/rgit-cli/src/external_git.rs")
 SSH_LAUNCHER = Path("crates/rgit-cli/src/external_ssh.rs")
+# Crates whose integration tests compile into one binary (PWR-536).
+TEST_SUITES = {"rgit-cli": "cli_suite", "rgit-core": "core_suite"}
 DEPENDENCIES = {"dependencies", "dev-dependencies", "build-dependencies"}
 TOKEN = re.compile(
     r'(?P<skip>\s+|//[^\n]*|(?:b|c)?"(?:[^"\\]|\\.)*"|'
@@ -179,12 +181,62 @@ def check_source(path, boundary, errors):
         errors.append(f"{path.relative_to(ROOT)}: unable to scan Rust tokens ({error})")
 
 
+SUITE_MOD = re.compile(r"^mod (\w+);$", re.MULTILINE)
+EXACT_FILTER = re.compile(r"""["']--exact["']\s*[,)]?\s*(?:\.arg\(\s*)?["']([^"']+)["']""")
+
+
+def check_test_suites(errors):
+    """Each crate in TEST_SUITES builds one integration-test binary.
+
+    `autotests = false` stops Cargo from finding `tests/*.rs` on its own, so a
+    test file that the suite root does not declare would never compile or
+    run. Tests that re-run the suite binary must filter on the module path, or
+    the child matches no test and passes vacuously.
+    """
+    for crate, suite in TEST_SUITES.items():
+        directory = ROOT / "crates" / crate
+        manifest = load(directory / "Cargo.toml")
+        label = f"crates/{crate}/Cargo.toml"
+        if manifest.get("package", {}).get("autotests") is not False:
+            errors.append(f"{label}: must set autotests = false")
+        expected = [{"name": suite, "path": f"tests/{suite}.rs"}]
+        if manifest.get("test") != expected:
+            errors.append(f"{label}: must declare exactly one [[test]] {suite} at tests/{suite}.rs")
+        tests = directory / "tests"
+        root = tests / f"{suite}.rs"
+        if not root.is_file():
+            errors.append(f"Missing test suite root {root.relative_to(ROOT)}")
+            continue
+        declared = SUITE_MOD.findall(root.read_text(encoding="utf-8"))
+        if len(declared) != len(set(declared)):
+            errors.append(f"{root.relative_to(ROOT)}: duplicate test module declaration")
+        files = sorted(path.stem for path in tests.glob("*.rs") if path != root)
+        for stem in files:
+            if stem not in declared:
+                errors.append(f"crates/{crate}/tests/{stem}.rs: not declared as `mod {stem};` in {suite}.rs")
+        for path in sorted(tests.rglob("*.rs")):
+            if path == root:
+                continue
+            # The top-level module that contains this file, e.g. `wave21_audit`
+            # for tests/wave21_audit.rs or `support` for tests/support/tar.rs.
+            module = Path(path.relative_to(tests).parts[0]).stem
+            source = path.read_text(encoding="utf-8")
+            for match in EXACT_FILTER.finditer(source):
+                if not match[1].startswith(f"{module}::"):
+                    line = source.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{path.relative_to(ROOT)}:{line}: `--exact {match[1]}` must name "
+                        f"`{module}::...` inside the {suite} binary"
+                    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--summary", type=Path, default=os.environ.get("GITHUB_STEP_SUMMARY"))
     args = parser.parse_args()
     errors = []
     packages = check_dependencies(errors)
+    check_test_suites(errors)
     for crate in CRATES:
         src = ROOT / "crates" / crate / "src"
         boundary = crate == "rgit-fs-win"
@@ -209,7 +261,8 @@ def main():
     ]
     if not errors:
         lines.append("Zero gix dependencies, zero kernel dependencies, no unsafe outside the audited Windows boundary, "
-                     "and runtime process creation restricted to the audited CLI launchers.")
+                     "runtime process creation restricted to the audited CLI launchers, and every integration "
+                     "test file declared in its crate's single test suite.")
     else:
         lines.extend(f"- {error}" for error in sorted(set(errors)))
     summary = "\n".join(lines) + "\n"

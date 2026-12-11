@@ -1,7 +1,7 @@
 //! Independent C Git oracles for notes and replacement refs.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{fs, path::Path, process::Output};
 use support::{Result, git, rgit};
@@ -227,8 +227,8 @@ fn manual_notes_merge_exchanges_conflict_state_with_c_git() -> Result {
 }
 
 #[cfg(debug_assertions)]
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
 
 #[cfg(debug_assertions)]
 #[test]

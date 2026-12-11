@@ -1,7 +1,7 @@
 //! Clean-room C Git fixtures and native checkout oracles for history search.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,

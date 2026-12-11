@@ -5,8 +5,8 @@
 //! Every case runs for SHA-1 and SHA-256 and, where references change, for
 //! files and reftable. Failpoint cuts cover the three-way stop publication.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::fs;
 use std::path::Path;

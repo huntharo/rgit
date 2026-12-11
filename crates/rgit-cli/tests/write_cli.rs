@@ -2,8 +2,8 @@
 //! C Git on twin repositories (message cleanup, identity trimming, dates,
 //! pathspec forms).
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::fs;
 use std::path::Path;

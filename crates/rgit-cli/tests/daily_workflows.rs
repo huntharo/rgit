@@ -1,8 +1,8 @@
 //! Black-box daily workflow interoperability with independently initialized C Git fixtures.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,

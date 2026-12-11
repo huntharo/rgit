@@ -3,7 +3,7 @@
 //! the shared objects and branch, exactly where C Git expects them.
 #![cfg(unix)]
 
-mod common;
+use crate::common;
 
 use std::fs;
 

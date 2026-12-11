@@ -1,14 +1,13 @@
 //! Exercise the CLI's SSH process boundary against C Git's remote services.
 #![cfg(unix)]
 
-#[allow(dead_code)]
-mod lifecycle_support;
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -26,7 +25,7 @@ impl Shim {
         let log = root.path().join("argv");
         for name in ["ssh", "riser", "custom", "plink", "tortoiseplink", "putty"] {
             let path = root.path().join(name);
-            fs::write(
+            support::write_executable(
                 &path,
                 r#"#!/bin/sh
 printf '%s\000' "${0##*/}" "${GIT_PROTOCOL-unset}" "$@" >> "$SSH_TEST_LOG"
@@ -43,7 +42,6 @@ case "$remote" in
 esac
 "#,
             )?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
         }
         Ok(Self { root, log })
     }

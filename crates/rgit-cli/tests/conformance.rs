@@ -6,7 +6,7 @@ use std::process::Command;
 
 use tempfile::tempdir;
 
-mod support;
+use crate::support;
 use support::*;
 
 #[test]

@@ -7,8 +7,8 @@ use std::process::{Output, Stdio};
 use rgit_core::{DiffEntry, Repository, StatusEntry, UntrackedMode};
 use tempfile::{TempDir, tempdir};
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 use support::{Result, git, git_command};
 
 #[cfg(windows)]

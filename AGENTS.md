@@ -20,7 +20,7 @@ Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo 
 
 ## Dependency changes
 
-- Preserve Rust 1.88.0 support and use the locked workspace graph in checks.
+- Preserve Rust 1.94.1 support (the pinned toolchain and MSRV) and use the locked workspace graph in checks.
 - Use cargo-deny 0.20.2 and cargo-about 0.9.2, matching CI. After updating
   dependencies, run `cargo deny --locked check` and regenerate the release
   notice with `cargo about generate --locked --fail licenses/about.hbs > THIRD_PARTY_LICENSES`.

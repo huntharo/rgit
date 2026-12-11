@@ -107,12 +107,11 @@ Follow `AGENTS.md`, `docs/compatibility.md`, `docs/formal-verification.md`, and 
 4. **Dependency discipline:** Do not add crates to `Cargo.lock` unless explicitly authorized by the issue; prefer reusing existing locked crates.
 5. **Write lifecycle & recovery (ADR-0003):** Refuse unsupported capabilities before the first write, write objects before names, publish only through lock-then-rename with compare-and-swap under the lock, and never remove another writer's lock. Every mutating workflow requires `--features failpoints` recovery tests and native macOS APFS live/final-unmap gates across `SHA-1`/`SHA-256` × `files`/`reftable`.
 6. **Bug-fix proof rule:** Every bug fix, parity fix, or scaling cliff fix must first be proven failing with a pre-fix test/oracle, then pinned as a permanent regression test.
-7. **Formal verification & MSRV:** Keep Rust MSRV `1.88.0` green. When changing `rgit-kernel`, `formal/anneal/`, or `formal/spec/`, update Lean traceability (`python3 formal/spec/check_spec.py`), keep Anneal v3 receipts untainted, and verify anti-vacuity mutations (`formal/anneal/check_mutations.py`).
+7. **Formal verification & MSRV:** Keep Rust MSRV `1.94.1` green. When changing `rgit-kernel`, `formal/anneal/`, or `formal/spec/`, update Lean traceability (`python3 formal/spec/check_spec.py`), keep Anneal v3 receipts untainted, and verify anti-vacuity mutations (`formal/anneal/check_mutations.py`).
 8. **Build hygiene & CPU checkouts:** Follow `docs/local-cpu-checkout.md` before local Cargo builds, Clippy, or tests: discover the local CPU pool via `resource_checkout_discover`, reserve **4 units** for focused checks or up to **`min(8, capacity - 2)` units** for full-workspace suites (releasing on exit, even on failure), and pass `RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N` without changing `codegen-units` or `RUSTFLAGS`. Reuse existing warm worktrees when available. Run local verification commands synchronously and report exact commands and pass/fail counts in the PR description. Required GitHub CI checks on `main` are:
    - `Workspace policy and LOC`
    - `Format and Clippy`
    - `Test (ubuntu-latest, Rust 1.94.1)`
-   - `Test (ubuntu-latest, Rust 1.88.0)`
    - `Test (macos-latest, Rust 1.94.1)`
    - `Test (windows-latest, Rust 1.94.1)`
    - `Lean build and traceability audit`

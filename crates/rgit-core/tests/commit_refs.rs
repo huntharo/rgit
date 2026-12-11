@@ -5,7 +5,7 @@
 // Several helpers exercise Unix-only behaviour (symlinks, FIFOs, modes).
 #![cfg_attr(not(unix), allow(unused_imports, unused_variables, dead_code))]
 
-mod common;
+use crate::common;
 
 use std::io::Write;
 use std::path::Path;
@@ -1262,7 +1262,11 @@ mod failpoints {
     fn child(dir: &Path, failpoint: &str, sync: Option<&Path>) -> Result<Command> {
         let mut command = Command::new(std::env::current_exe()?);
         command
-            .args(["--exact", "failpoints::failpoint_child", "--test-threads=1"])
+            .args([
+                "--exact",
+                "commit_refs::failpoints::failpoint_child",
+                "--test-threads=1",
+            ])
             .env(CHILD_REPO, dir)
             .env(CHILD_RESULT, dir.join("../child-result"))
             .env("RGIT_FAILPOINT", failpoint)

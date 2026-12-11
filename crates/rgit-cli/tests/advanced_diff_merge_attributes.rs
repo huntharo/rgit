@@ -1,12 +1,11 @@
 //! Black-box interoperability and publication checks for PWR-443.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
-#[path = "support/tar.rs"]
-mod tar;
-#[allow(dead_code)]
-mod wave6_support;
+#[allow(unused_imports)]
+use crate::support;
+use crate::tar;
+#[allow(unused_imports)]
+use crate::wave6_support;
 
 use std::{
     fs,

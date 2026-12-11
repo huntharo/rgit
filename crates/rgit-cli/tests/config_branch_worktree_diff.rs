@@ -549,7 +549,7 @@ fn branch_copy_and_rename_carry_reflog_and_config_like_c_git() -> Result {
 #[cfg(unix)]
 #[test]
 fn branch_edit_description_uses_the_editor_like_c_git() -> Result {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::support::write_executable;
     for (hash, backend) in MATRIX {
         let ours = tempfile::tempdir()?;
         let theirs = tempfile::tempdir()?;
@@ -558,14 +558,12 @@ fn branch_edit_description_uses_the_editor_like_c_git() -> Result {
             continue;
         }
         let editor = tools.path().join("editor");
-        fs::write(
+        write_executable(
             &editor,
             "#!/bin/sh\ncat \"$1\" >> \"$SEEN\"\nprintf '\\n  Line one  \\n\\n\\n# comment\\nline two\\n\\n' > \"$1\"\n",
         )?;
-        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755))?;
         let clear = tools.path().join("clear");
-        fs::write(&clear, "#!/bin/sh\nprintf '# only a comment\\n' > \"$1\"\n")?;
-        fs::set_permissions(&clear, fs::Permissions::from_mode(0o755))?;
+        write_executable(&clear, "#!/bin/sh\nprintf '# only a comment\\n' > \"$1\"\n")?;
         let editor = editor.to_str().ok_or("editor path")?;
         let clear = clear.to_str().ok_or("clear path")?;
         for (tool, args) in [

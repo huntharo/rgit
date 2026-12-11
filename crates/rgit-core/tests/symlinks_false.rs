@@ -3,7 +3,7 @@
 //! symbolic link refuses the whole `add` before an object or the index is
 //! written. Fixtures are built with C Git; the comparison is C Git's own index.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::fs;

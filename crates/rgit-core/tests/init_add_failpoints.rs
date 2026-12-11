@@ -7,7 +7,7 @@
 // Several helpers exercise Unix-only behaviour (symlinks, FIFOs, modes).
 #![cfg_attr(not(unix), allow(unused_imports, unused_variables, dead_code))]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,7 +39,12 @@ fn snapshot(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
 /// child's environment (the parent never mutates its own environment).
 fn spawn_child(spec: &str, scenario: &str, path: &Path) -> Result<std::process::Output> {
     Ok(std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "child_action", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "init_add_failpoints::child_action",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("RGIT_FAILPOINT", spec)
         .env("RGIT_TEST_SCENARIO", scenario)
         .env("RGIT_TEST_PATH", path)
@@ -127,7 +132,12 @@ fn pause_child(point: &str, scenario: &str, path: &Path) -> Result<Paused> {
     let ready = control.path().join("ready");
     let release = control.path().join("release");
     let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "child_action", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "init_add_failpoints::child_action",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("RGIT_FAILPOINT", format!("{point}:pause"))
         .env("RGIT_FAILPOINT_READY", &ready)
         .env("RGIT_FAILPOINT_RELEASE", &release)

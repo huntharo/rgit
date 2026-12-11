@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use rgit_core::{BStr, ObjectId, Repository};
 use tempfile::tempdir;
 
-mod support;
+use crate::support;
 use support::*;
 
 fn git_input(root: &Path, args: &[&str], data: &[u8]) -> Result<Output> {

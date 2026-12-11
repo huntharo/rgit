@@ -1,8 +1,8 @@
 //! Read parity while objects transition through loose, pack and MIDX layouts.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{fs, path::Path, process::Command};
 

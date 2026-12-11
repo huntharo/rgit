@@ -5,7 +5,7 @@
 //! failpoint while the test plays the competing process.
 #![cfg(all(unix, feature = "failpoints", debug_assertions))]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -155,7 +155,12 @@ struct Child {
 fn child_command(scenario: &str, repo: &Path) -> Result<std::process::Command> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command
-        .args(["--exact", "child_action", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "fsx_unix::child_action",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("RGIT_TEST_SCENARIO", scenario)
         .env("RGIT_TEST_PATH", repo)
         .env(

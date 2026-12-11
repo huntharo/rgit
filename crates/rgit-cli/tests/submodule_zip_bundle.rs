@@ -1,7 +1,7 @@
 //! Independent Git and ZIP reader oracles for PWR-402.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,

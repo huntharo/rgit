@@ -2,10 +2,10 @@
 //! MIDX reachability bitmaps with `rev-list --use-bitmap-index`, and deep
 //! `fsck` flags, each compared against black-box C Git on independent
 //! fixtures for SHA-1/SHA-256 with files and reftable refs.
-#[allow(dead_code)]
-mod lifecycle_support;
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     collections::BTreeSet,

@@ -2,8 +2,9 @@
 //! being unlinked, compare-and-swap losers leave refs byte-identical, and a
 //! writer whose lock was replaced never publishes or unlinks it.
 
-#[allow(dead_code)]
-mod lifecycle_support;
+#[allow(unused_imports)]
+use crate::lifecycle_support;
+use crate::{both_drivers, rgit_only};
 
 use std::fs;
 use std::path::{Path, PathBuf};

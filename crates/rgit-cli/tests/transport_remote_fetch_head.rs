@@ -3,8 +3,8 @@
 //! read-only `git://` daemon transport. C Git runs only as an independent
 //! fixture generator and comparison implementation.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,

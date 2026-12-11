@@ -4,8 +4,8 @@
 //! C Git across SHA-1/SHA-256 and files/reftable fixtures.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::fs;
 use std::path::Path;
@@ -140,7 +140,7 @@ fn rgit_bisect_run(root: &Path) -> Result<Output> {
         .arg(root)
         .args(["bisect", "run"])
         .arg(exe)
-        .args(["--exact", "wave21_bisect_probe", "--quiet"])
+        .args(["--exact", "wave21_audit::wave21_bisect_probe", "--quiet"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", root.join("no-global-config"))
         .env_remove("GIT_CONFIG_COUNT")
@@ -154,7 +154,7 @@ fn git_bisect_run(root: &Path) -> Result<Output> {
     Ok(git_command(root)
         .args(["bisect", "run"])
         .arg(exe)
-        .args(["--exact", "wave21_bisect_probe", "--quiet"])
+        .args(["--exact", "wave21_audit::wave21_bisect_probe", "--quiet"])
         .env("RGIT_WAVE21_BISECT_PROBE", "threshold")
         .output()?)
 }

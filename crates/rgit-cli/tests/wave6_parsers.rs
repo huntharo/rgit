@@ -1,9 +1,9 @@
 //! Differential tests for the scripting and patch-mail parsers.
 #![forbid(unsafe_code)]
 
-#[allow(dead_code)]
-mod support;
-mod wave6_support;
+#[allow(unused_imports)]
+use crate::support;
+use crate::wave6_support;
 
 use support::{Result, git};
 use wave6_support::{Driver, init, run, success};

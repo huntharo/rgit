@@ -6,8 +6,8 @@
 //! between steps: both implementations read the same, increasingly stale,
 //! recorded state.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,
@@ -296,11 +296,8 @@ fn untracked_cache_follows_git_as_it_goes_stale() -> Result {
 
 #[cfg(unix)]
 fn install_monitor_hook(root: &Path, reply: &str) -> Result {
-    use std::os::unix::fs::PermissionsExt;
     let hook = root.join(".git/hooks/monitor");
-    fs::write(&hook, format!("#!/bin/sh\nprintf '{reply}'\n"))?;
-    fs::set_permissions(hook, fs::Permissions::from_mode(0o700))?;
-    Ok(())
+    support::write_executable(&hook, format!("#!/bin/sh\nprintf '{reply}'\n"))
 }
 
 /// A monitored repository whose index marks every row monitor-valid, with

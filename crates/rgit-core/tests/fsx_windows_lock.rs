@@ -2,7 +2,7 @@
 //! replacement is observed through the root anchor, and is never rolled back.
 #![cfg(all(windows, feature = "failpoints", debug_assertions))]
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -114,7 +114,11 @@ fn replacement_case(with_log: bool) -> Result {
     let out = temp.path().join("result");
 
     let mut child = Command::new(std::env::current_exe()?)
-        .args(["--exact", "lock_child", "--test-threads=1"])
+        .args([
+            "--exact",
+            "fsx_windows_lock::lock_child",
+            "--test-threads=1",
+        ])
         .env(
             CHILD,
             format!(

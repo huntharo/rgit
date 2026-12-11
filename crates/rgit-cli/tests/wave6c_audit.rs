@@ -1,6 +1,6 @@
 //! Clean-room differential and recovery cases for Wave 6-C commands.
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::fs;
 use std::path::Path;

@@ -4,8 +4,8 @@
 //! C Git builds every fixture and is the comparison oracle. rgit never
 //! invokes C Git; `foreach` commands here run only `echo`, `pwd` and `false`.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,

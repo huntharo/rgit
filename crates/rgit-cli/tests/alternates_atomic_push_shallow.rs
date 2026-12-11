@@ -4,14 +4,13 @@
 //! oracle only; rgit never invokes it at runtime.
 #![cfg(unix)]
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -576,7 +575,7 @@ fn repack_local_flag_and_gc_match_git_with_alternates() -> Result {
 /// A shim standing in for ssh: run the requested service with C Git or rgit.
 fn ssh_shim(root: &Path) -> Result<PathBuf> {
     let path = root.join("ssh");
-    fs::write(
+    support::write_executable(
         &path,
         r#"#!/bin/sh
 for last do :; done
@@ -593,7 +592,6 @@ case "$last" in
 esac
 "#,
     )?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     Ok(path)
 }
 

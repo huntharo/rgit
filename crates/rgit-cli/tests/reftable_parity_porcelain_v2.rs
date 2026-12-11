@@ -1,6 +1,6 @@
 //! Black-box oracles for both hash formats and ref backends.
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{fs, path::Path, process::Command};
 

@@ -12,11 +12,81 @@ import sys
 import tempfile
 
 
+# (kernel source, original, replacement, receipt file name). The DAG mutant
+# writes to --receipt-out itself (receipt None); every other receipt sits beside it.
+MUTATIONS = (
+    ("src/bundle.rs", "byte == b'='", "byte == b':'",
+     "bundle-delimiter-mutant.json"),
+    ("src/bundle.rs", "(byte == b'-')", "(byte == b'_')",
+     "bundle-key-mutant.json"),
+    ("src/bundle.rs", "(byte > 32)", "(byte >= 32)",
+     "bundle-value-mutant.json"),
+    ("src/commit_graph.rs", "first & 128 != 0", "first & 64 != 0",
+     "commit-graph-mutant.json"),
+    ("src/config.rs", "(byte <= b'Z')) | ((byte >= b'a')", "(byte <= b'_')) | ((byte >= b'a')",
+     "config-key-first-mutant.json"),
+    ("src/config.rs", "(byte == b'-')", "(byte == b'_')",
+     "config-key-name-mutant.json"),
+    ("src/config.rs", "(byte <= b'.')", "(byte <= b'/')",
+     "config-section-name-mutant.json"),
+    ("src/object.rs", "(byte <= b'9')", "(byte <= b':')",
+     "object-size-digit-mutant.json"),
+    ("src/object.rs", "(byte == b'>')", "(byte == b'=')",
+     "identity-forbidden-mutant.json"),
+    ("src/object.rs", "(byte != b'\\t')", "(byte != 11)",
+     "reflog-message-mutant.json"),
+    ("src/pack.rs", "(byte >> 4) & 7", "(byte >> 4) & 3",
+     "pack-type-mutant.json"),
+    ("src/pack.rs", "byte & 15", "byte & 7",
+     "pack-size-mutant.json"),
+    ("src/pack.rs", "byte & 128 != 0", "byte & 64 != 0",
+     "pack-continuation-mutant.json"),
+    ("src/pack.rs", "byte & 127", "byte & 63",
+     "pack-offset-digit-mutant.json"),
+    ("src/dag.rs", "mark & 3 == 3", "mark & 3 == 2",
+     None),
+    ("src/reftable.rs", "byte & 0x7f", "byte & 0x3f",
+     "reftable-mutant.json"),
+    ("src/pktline.rs", "(byte & 31) + 9", "(byte & 31) + 8",
+     "pktline-mutant.json"),
+    ("src/sshsig.rs", "byte == 1", "byte == 2",
+     "sshsig-version-mutant.json"),
+    ("src/sshsig.rs", "byte & 3 == 0", "byte & 1 == 0",
+     "sshsig-padding-mutant.json"),
+    ("src/transport.rs", "(byte == b'_')", "(byte == b'@')",
+     "capability-key-mutant.json"),
+    ("src/transport.rs", "(byte != 10)", "(byte != 13)",
+     "server-option-mutant.json"),
+    ("src/transport.rs", "(byte > 32) & (byte != 127)", "(byte >= 32) & (byte != 127)",
+     "shallow-revision-mutant.json"),
+    ("src/transport.rs", "(byte != 92)", "(byte != 93)",
+     "url-byte-mutant.json"),
+    ("src/ssh_argv.rs", "(byte == b'_')", "(byte == b'@')",
+     "ssh-name-byte-mutant.json"),
+    ("src/ssh_argv.rs", "byte != 45", "byte != 46",
+     "ssh-first-byte-allowed-mutant.json"),
+    ("src/ssh_argv.rs", "(byte != 127)", "(byte != 126)",
+     "ssh-path-byte-mutant.json"),
+    ("src/ssh_argv.rs", "byte == 39", "byte == 34",
+     "ssh-quote-byte-mutant.json"),
+    ("src/merge.rs", "relations & 2 != 0", "relations & 2 == 0",
+     "merge-choice-mutant.json"),
+    ("src/merge.rs", "byte == 0", "byte == 1",
+     "merge-binary-mutant.json"),
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--receipt-out", type=Path)
     parser.add_argument("--dry-run", action="store_true", help="check roots and mutation sites without running Anneal")
     parser.add_argument("--jobs", type=int, default=1, help="maximum simultaneous mutation proofs")
+    parser.add_argument(
+        "--only-sources",
+        default="",
+        help="comma-separated kernel sources (for example src/merge.rs); "
+        "run only their mutants. Empty runs every mutant.",
+    )
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -25,75 +95,29 @@ def main():
     dag_receipt = (args.receipt_out or Path("dag-mutant.json")).resolve()
     here = Path(__file__).resolve().parent
     request = json.loads((here / "request.json").read_text())
-    if args.dry_run:
-        check_structure(here, request)
+    check_structure(here, request)
+    try:
+        selected = select_mutations(request, args.only_sources)
+    except ValueError as error:
+        parser.error(str(error))
     mutations = [
-        ("src/bundle.rs", "byte == b'='", "byte == b':'",
-         dag_receipt.with_name("bundle-delimiter-mutant.json")),
-        ("src/bundle.rs", "(byte == b'-')", "(byte == b'_')",
-         dag_receipt.with_name("bundle-key-mutant.json")),
-        ("src/bundle.rs", "(byte > 32)", "(byte >= 32)",
-         dag_receipt.with_name("bundle-value-mutant.json")),
-        ("src/commit_graph.rs", "first & 128 != 0", "first & 64 != 0",
-         dag_receipt.with_name("commit-graph-mutant.json")),
-        ("src/config.rs", "(byte <= b'Z')) | ((byte >= b'a')", "(byte <= b'_')) | ((byte >= b'a')",
-         dag_receipt.with_name("config-key-first-mutant.json")),
-        ("src/config.rs", "(byte == b'-')", "(byte == b'_')",
-         dag_receipt.with_name("config-key-name-mutant.json")),
-        ("src/config.rs", "(byte <= b'.')", "(byte <= b'/')",
-         dag_receipt.with_name("config-section-name-mutant.json")),
-        ("src/object.rs", "(byte <= b'9')", "(byte <= b':')",
-         dag_receipt.with_name("object-size-digit-mutant.json")),
-        ("src/object.rs", "(byte == b'>')", "(byte == b'=')",
-         dag_receipt.with_name("identity-forbidden-mutant.json")),
-        ("src/object.rs", "(byte != b'\\t')", "(byte != 11)",
-         dag_receipt.with_name("reflog-message-mutant.json")),
-        ("src/pack.rs", "(byte >> 4) & 7", "(byte >> 4) & 3",
-         dag_receipt.with_name("pack-type-mutant.json")),
-        ("src/pack.rs", "byte & 15", "byte & 7",
-         dag_receipt.with_name("pack-size-mutant.json")),
-        ("src/pack.rs", "byte & 128 != 0", "byte & 64 != 0",
-         dag_receipt.with_name("pack-continuation-mutant.json")),
-        ("src/pack.rs", "byte & 127", "byte & 63",
-         dag_receipt.with_name("pack-offset-digit-mutant.json")),
-        ("src/dag.rs", "mark & 3 == 3", "mark & 3 == 2", dag_receipt),
-        ("src/reftable.rs", "byte & 0x7f", "byte & 0x3f",
-         dag_receipt.with_name("reftable-mutant.json")),
-        ("src/pktline.rs", "(byte & 31) + 9", "(byte & 31) + 8",
-         dag_receipt.with_name("pktline-mutant.json")),
-        ("src/sshsig.rs", "byte == 1", "byte == 2",
-         dag_receipt.with_name("sshsig-version-mutant.json")),
-        ("src/sshsig.rs", "byte & 3 == 0", "byte & 1 == 0",
-         dag_receipt.with_name("sshsig-padding-mutant.json")),
-        ("src/transport.rs", "(byte == b'_')", "(byte == b'@')",
-         dag_receipt.with_name("capability-key-mutant.json")),
-        ("src/transport.rs", "(byte != 10)", "(byte != 13)",
-         dag_receipt.with_name("server-option-mutant.json")),
-        ("src/transport.rs", "(byte > 32) & (byte != 127)", "(byte >= 32) & (byte != 127)",
-         dag_receipt.with_name("shallow-revision-mutant.json")),
-        ("src/transport.rs", "(byte != 92)", "(byte != 93)",
-         dag_receipt.with_name("url-byte-mutant.json")),
-        ("src/ssh_argv.rs", "(byte == b'_')", "(byte == b'@')",
-         dag_receipt.with_name("ssh-name-byte-mutant.json")),
-        ("src/ssh_argv.rs", "byte != 45", "byte != 46",
-         dag_receipt.with_name("ssh-first-byte-allowed-mutant.json")),
-        ("src/ssh_argv.rs", "(byte != 127)", "(byte != 126)",
-         dag_receipt.with_name("ssh-path-byte-mutant.json")),
-        ("src/ssh_argv.rs", "byte == 39", "byte == 34",
-         dag_receipt.with_name("ssh-quote-byte-mutant.json")),
-        ("src/merge.rs", "relations & 2 != 0", "relations & 2 == 0",
-         dag_receipt.with_name("merge-choice-mutant.json")),
-        ("src/merge.rs", "byte == 0", "byte == 1",
-         dag_receipt.with_name("merge-binary-mutant.json")),
+        (source, original, replacement, dag_receipt.with_name(name) if name else dag_receipt)
+        for source, original, replacement, name in selected
     ]
-    receipts = [receipt for _, _, _, receipt in mutations]
-    if len(set(receipts)) != len(receipts):
+    # Check against every mutant, not just the selection, so a scoped run
+    # accepts exactly the --receipt-out values that a full run accepts.
+    if any(dag_receipt.name == name for _, _, _, name in MUTATIONS):
         parser.error("--receipt-out collides with another mutation receipt")
+    for source, original, _, _ in mutations:
+        path = here / request["compilation"]["source_root"] / source
+        if path.read_text().count(original) != 1:
+            raise SystemExit(f"Expected one mutation site for {source}: {original}")
+    scope = "all sources" if len(selected) == len(MUTATIONS) else ", ".join(
+        sorted({source for source, _, _, _ in selected}))
+    print(f"Selected {len(mutations)} of {len(MUTATIONS)} kernel mutants ({scope}):")
+    for source, _, _, receipt in mutations:
+        print(f"  {source}: {receipt.name}")
     if args.dry_run:
-        for source, original, _, _ in mutations:
-            path = here / request["compilation"]["source_root"] / source
-            if source not in request["compilation"]["source_files"] or path.read_text().count(original) != 1:
-                raise SystemExit(f"Expected one mutation site for {source}: {original}")
         print("Anneal root order, proof structure and mutation sites checked.")
         return
 
@@ -108,6 +132,28 @@ def main():
                 print(f"{receipt.name}: {error}", file=sys.stderr)
     if failed:
         raise SystemExit(1)
+
+
+def select_mutations(request, only_sources):
+    """Return the MUTATIONS rows for a comma-separated source list (empty: all).
+
+    Every mutation source and every requested source must be a verified kernel
+    source listed in request.json.
+    """
+    verified = request["compilation"]["source_files"]
+    for source, _, _, _ in MUTATIONS:
+        if source not in verified:
+            raise ValueError(f"mutation source {source} is not in request.json source_files")
+    wanted = [entry.strip() for entry in only_sources.split(",") if entry.strip()]
+    if not wanted:
+        return list(MUTATIONS)
+    unknown = sorted(set(wanted) - set(verified))
+    if unknown:
+        raise ValueError(f"--only-sources names unverified kernel sources: {', '.join(unknown)}")
+    selected = [row for row in MUTATIONS if row[0] in wanted]
+    if not selected:
+        raise ValueError(f"--only-sources selects no mutants: {', '.join(wanted)}")
+    return selected
 
 
 def check_structure(here, request):

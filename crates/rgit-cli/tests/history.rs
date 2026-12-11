@@ -1,7 +1,7 @@
 //! Independent C Git fixtures for history integration and restart recovery.
 
-#[allow(dead_code)]
-mod support;
+#[allow(unused_imports)]
+use crate::support;
 
 use std::{
     fs,
