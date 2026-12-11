@@ -1033,7 +1033,8 @@ physical pack/index pairs and loose objects into the private destination.
 Same-volume transfers from a locally owned store use anchored hard links
 where supported.
 `--no-hardlinks` and cross-volume transfers copy bytes. Symlinked object
-files are refused. Before publishing refs, rgit verifies checksums, record
+files are refused. Clones that use hard links share changes made in place to
+the source object files. Before publishing refs, rgit verifies checksums, record
 CRCs, reconstructed object identities and connectivity in the destination.
 Plain-path clones with shallow cuts, filters, single-branch selection,
 references, or dissociation use the transport path. `file://` can stream a

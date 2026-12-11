@@ -223,7 +223,18 @@ fn native_apfs_packed_clone_refuses_live_and_final_unmapped_corruption() -> Resu
             let source = root.join("source");
             commit(&source, "before mapping")?;
             git(&source, &["repack", "-ad"])?;
-            run(root, &["clone", "--no-checkout", "./source", "control"])?;
+            // The control must retain an independent pack inode while the
+            // source is deliberately overwritten through a shared mapping.
+            run(
+                root,
+                &[
+                    "clone",
+                    "--no-checkout",
+                    "--no-hardlinks",
+                    "./source",
+                    "control",
+                ],
+            )?;
             let pack = fs::read_dir(source.join(".git/objects/pack"))?
                 .collect::<std::io::Result<Vec<_>>>()?
                 .into_iter()

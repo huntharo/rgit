@@ -276,3 +276,19 @@ python3 scripts/bench_rgit_vs_git.py --synthetic-files 150000 --rgit target/rele
   --samples 5 --require-same-output --status-variants status status-uno \
   --json .local/benchmarks/synthetic-150k.json
 ```
+
+## PWR-552 synthetic slab diff
+
+The CLI oracle generates one clean commit with equally sized files at each
+index size. It times one fresh debug process per command on the Apple M5 Max
+and compares edited output with C Git, including a split-index fixture.
+Fixture creation is outside the timed interval.
+
+| Index rows | `diff --name-only` (ms) | `diff --cached --name-only` (ms) |
+| ---: | ---: | ---: |
+| 2,048 | 86.459 | 21.329 |
+| 4,096 | 155.294 | 37.886 |
+| 8,192 | 315.887 | 68.032 |
+
+The core work probe consumes each slab row once at 4,096, 8,192 and 16,384
+rows and checks that stat prefetch reuses storage for at most 8,192 rows.
