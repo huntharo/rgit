@@ -7,13 +7,13 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/attrs.rs::ident_check_in_and_checkout_match_c_git"
     },
-    "REQ-OBJ-920": {
+    "REQ-OBJ-983": {
       "statement": "Archive omits export-ignore files and directories, expands $Format:...$ placeholders in export-subst files for commit and tag archives only after conversion and smudging, refuses unsupported placeholders before output, and with --worktree-attributes reads only worktree and info attributes, matching C Git tar members under both hashes and ref backends.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/attrs.rs::archive_export_attributes_match_c_git"
     },
-    "REQ-OBJ-921": {
+    "REQ-OBJ-984": {
       "statement": "ZIP archives omit export-ignore members while keeping directories whose children are all ignored, listing the same members as C Git's tar output.",
       "tier": "os_oracle",
       "status": "tested",
