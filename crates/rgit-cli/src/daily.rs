@@ -214,6 +214,9 @@ enum StashCommand {
         options: StashPush,
         #[arg(conflicts_with = "message")]
         description: Option<OsString>,
+        /// Stash only these pathspecs (after `--`).
+        #[arg(last = true)]
+        paths: Vec<OsString>,
     },
     List,
     Show {
@@ -318,6 +321,11 @@ pub fn run(
             .map(|path| repo_relative(&prefix, os_bytes(path)?))
             .collect::<Result<Vec<_>>>()
     };
+    let pathspecs = |paths: &[OsString]| -> Result<_> {
+        let repo = Repository::discover_history(directory)?;
+        let prefix = worktree_prefix(&repo, directory)?;
+        crate::pathspec_arguments(&repo, &prefix, paths)
+    };
     match command {
         Command::History(HistoryCommand::Log(args)) => {
             let repo = Repository::discover_history(directory)?;
@@ -339,8 +347,10 @@ pub fn run(
             };
             let paths = if path_args.is_empty() {
                 Vec::new()
-            } else {
+            } else if args.follow {
                 relative(path_args)?
+            } else {
+                pathspecs(path_args)?
             };
             let line_trace = args
                 .line_trace
@@ -623,27 +633,25 @@ pub fn run(
                 )?;
                 return Ok(Some(0));
             }
-            let paths = relative(&args.paths)?;
+            let paths = pathspecs(&args.paths)?;
             let revision = args
                 .source
                 .as_ref()
                 .map(|source| bytes(source))
                 .transpose()?;
-            LocalRepository::discover_tags(directory)?.restore(
-                &paths,
-                args.staged,
-                args.worktree,
-                revision,
-            )?;
+            LocalRepository::discover_tags(directory)?
+                .restore(&paths, args.staged, args.worktree, revision)
+                .map_err(|error| crate::pathspec_no_match(error, &paths, &args.paths, false))?;
         }
         Command::Daily(DailyCommand::Rm(args)) => {
-            let paths = relative(&args.paths)?;
-            let removed = LocalRepository::discover_tags(directory)?.remove_paths(
-                &paths,
-                args.cached,
-                args.recursive,
-                args.force,
-            )?;
+            let paths = {
+                let repo = Repository::discover_history(directory)?;
+                let prefix = worktree_prefix(&repo, directory)?;
+                crate::cwd_pathspec_arguments(&repo, &prefix, &args.paths)?
+            };
+            let removed = LocalRepository::discover_tags(directory)?
+                .remove_paths(&paths, args.cached, args.recursive, args.force)
+                .map_err(|error| crate::pathspec_no_match(error, &paths, &args.paths, true))?;
             for path in removed {
                 out.write_all(b"rm '")?;
                 let mut escaped = Vec::new();
@@ -758,31 +766,72 @@ fn stash(
     out: &mut impl Write,
 ) -> Result<u8> {
     let local = LocalRepository::discover_tags(directory)?;
-    let push =
-        |options: &StashPush, description: Option<&OsString>, out: &mut dyn Write| -> Result<()> {
-            let repo = Repository::discover_history(directory)?;
-            let message = options
-                .message
-                .as_ref()
-                .or(description)
-                .map(bytes)
-                .transpose()?;
-            let now = current_seconds()?;
-            if let Some(summary) = local.push_stash(
-                message,
-                options.include_untracked,
-                options.keep_index,
-                &identity(&repo, "AUTHOR", now)?,
-                &identity(&repo, "COMMITTER", now)?,
-            )? {
-                out.write_all(b"Saved working directory and index state ")?;
-                out.write_all(&summary)?;
-                out.write_all(b"\n")?;
-            } else {
-                out.write_all(b"No local changes to save\n")?;
-            }
-            Ok(())
+    let push = |options: &StashPush,
+                description: Option<&OsString>,
+                paths: &[OsString],
+                out: &mut dyn Write|
+     -> Result<()> {
+        let repo = Repository::discover_history(directory)?;
+        let prefix = worktree_prefix(&repo, directory)?;
+        let specs = if paths.is_empty() {
+            Vec::new()
+        } else {
+            crate::pathspec_arguments(&repo, &prefix, paths)?
         };
+        let message = options
+            .message
+            .as_ref()
+            .or(description)
+            .map(bytes)
+            .transpose()?;
+        let now = current_seconds()?;
+        let result = local.push_stash_paths(
+            message,
+            options.include_untracked,
+            options.keep_index,
+            &identity(&repo, "AUTHOR", now)?,
+            &identity(&repo, "COMMITTER", now)?,
+            &specs,
+        );
+        if let Err(rgit_core::Error::Other(error)) = &result
+            && let Some(rgit_core::write::StashPathspecNoMatch(items)) = error.downcast_ref()
+        {
+            // C Git names each item in its internal `:(prefix:N)` form.
+            let mut message = String::new();
+            for item in items {
+                let position = specs.iter().position(|spec| spec == item);
+                let shown = if item.starts_with(b":") {
+                    rgit_core::BStr::new(item).to_string()
+                } else {
+                    let prefix_len = position
+                        .and_then(|at| paths.get(at))
+                        .and_then(|raw| {
+                            rgit_core::pathspec::Pathspec::parse(
+                                os_bytes(raw).ok()?,
+                                &prefix,
+                                &rgit_core::pathspec::Defaults::default(),
+                            )
+                            .ok()
+                        })
+                        .map_or(0, |spec| spec.prefix_len);
+                    format!(":(prefix:{prefix_len}){}", rgit_core::BStr::new(item))
+                };
+                message.push_str(&format!(
+                    "error: pathspec '{shown}' did not match any file(s) known to git\n"
+                ));
+            }
+            message.push_str("Did you forget to 'git add'?");
+            return Err(crate::PathspecReport { message, code: 128 }.into());
+        }
+        if let Some(summary) = result? {
+            out.write_all(b"Saved working directory and index state ")?;
+            out.write_all(&summary)?;
+            out.write_all(b"\n")?;
+        } else {
+            out.write_all(b"No local changes to save\n")?;
+        }
+        Ok(())
+    };
     let top = &args.options;
     if args.command.is_some()
         && (top.include_untracked || top.message.is_some() || top.keep_index || top.no_keep_index)
@@ -790,11 +839,12 @@ fn stash(
         return Err("place stash push options after the subcommand".into());
     }
     match &args.command {
-        None => push(&args.options, None, out)?,
+        None => push(&args.options, None, &[], out)?,
         Some(StashCommand::Push {
             options,
             description,
-        }) => push(options, description.as_ref(), out)?,
+            paths,
+        }) => push(options, description.as_ref(), paths, out)?,
         Some(StashCommand::List) => {
             for (position, entry) in local.stashes()?.iter().enumerate() {
                 write!(out, "stash@{{{position}}}: ")?;

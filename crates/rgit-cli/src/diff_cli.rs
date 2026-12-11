@@ -307,7 +307,7 @@ impl DiffArgs {
                 (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
                 _ => return Err("diff --cached accepts at most one revision".into()),
             };
-            let paths = investigation::paths(repo, directory, &self.paths)?;
+            let paths = investigation::pathspecs(repo, directory, &self.paths)?;
             (
                 repo.diff_report(source, &paths, &request)?,
                 repo.object_hash(),

@@ -14,7 +14,7 @@ use crate::{
 use super::{
     branch::{LocalRepository, WorkflowError, is_parent, join, missing, parents, sync_parent},
     failpoint,
-    restore::{prepare_index_bytes, prepare_index_with, select_paths},
+    restore::{prepare_index_bytes, prepare_index_with, select_paths_by_kind},
     switch::{
         Checkout, IndexSnapshot, Leaf, Tree, check_content, encode_index_with, entry, indexed,
         indexed_with_conflicts, require_identity, validate_names,
@@ -41,8 +41,8 @@ impl LocalRepository {
                 oid: entry.id.oid(),
             });
         }
-        let paths = select_paths(specs, &selectable, &Tree::new())?;
-        if !recursive && paths.iter().any(|path| !specs.contains(path)) {
+        let (paths, leading) = select_paths_by_kind(self, specs, &selectable, &Tree::new())?;
+        if !recursive && leading {
             return Err(Error::UnsupportedCapability("recursive rm requires -r"));
         }
         let db = self.store.object_database()?;

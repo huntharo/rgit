@@ -337,7 +337,6 @@ impl Trust {
             &walk,
             self.ignorecase,
             ignored,
-            &crate::pathspec::Pathspec::default(),
             |key| direct.contains(key),
             |below| tracked.contains(below.strip_suffix(b"/").unwrap_or(below)),
             |path, is_dir| worktree.is_ignored(path, is_dir),

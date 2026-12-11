@@ -227,13 +227,9 @@ impl Repository {
             || request.content.ignore_blank_lines
             || request.content.whitespace != crate::diff_options::Whitespace::Exact;
 
-        validate_literal_paths(paths)?;
-        let selected = |path: &[u8]| {
-            paths.is_empty()
-                || paths
-                    .iter()
-                    .any(|spec| crate::log_show::matches_path(spec, path))
-        };
+        let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
+        let selector = specs.selector();
+        let selected = |path: &[u8]| selector.select(path);
         let common = self.common_anchor()?;
         let git = self.git_dir_anchor()?;
         let tree = |rev: &crate::BStr| {
@@ -418,6 +414,7 @@ impl Repository {
                 dissimilarity: None,
             })
             .collect();
+        selector.check()?;
         changes.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         {
             let gitlinks: BTreeSet<&[u8]> = old

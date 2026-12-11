@@ -8,12 +8,11 @@ use std::{ffi::OsString, io::Write, path::Path};
 
 use clap::Args;
 use rgit_core::{
-    BStr, BranchStatus, Repository, StatusReport, TrackedStatus, UntrackedMode,
-    pathspec::{Pathspec, PathspecItem},
+    BranchStatus, Repository, StatusReport, TrackedStatus, UntrackedMode,
     status_long::{LongStatusContext, Operation, RebaseProgress},
 };
 
-use crate::{Result, os_bytes, porcelain_v2, repo_relative, worktree_prefix, write_quoted_path};
+use crate::{Result, porcelain_v2, worktree_prefix, write_quoted_path};
 
 #[derive(Args)]
 pub(crate) struct StatusArgs {
@@ -139,19 +138,21 @@ pub(crate) fn run(
     } else {
         Vec::new()
     };
-    let pathspec = parse_pathspec(&prefix, &args.pathspec)?;
-    let report = repo.status_report(rgit_core::StatusOptions {
-        untracked,
-        ignored: args.ignored,
-        branch: branch || format == Format::Long,
-        rename_threshold,
-        pathspec,
-        ignore_submodules: args
-            .ignore_submodules
-            .as_deref()
-            .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
-            .transpose()?,
-    })?;
+    let paths = crate::pathspec_arguments(repo, &prefix, &args.pathspec)?;
+    let report = repo.status_report_paths(
+        rgit_core::StatusOptions {
+            untracked,
+            ignored: args.ignored,
+            branch: branch || format == Format::Long,
+            rename_threshold,
+            ignore_submodules: args
+                .ignore_submodules
+                .as_deref()
+                .map(|value| rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes()))
+                .transpose()?,
+        },
+        &paths,
+    )?;
     let color = matches!(format, Format::Long | Format::Short)
         && args
             .color
@@ -200,70 +201,6 @@ pub(crate) fn run(
             },
         ),
     }
-}
-
-/// Resolve pathspecs against the current directory. Supported magic:
-/// `:(top)`/`:/`, `:(exclude)`/`:!`/`:^` and `:(literal)`.
-pub(crate) fn parse_pathspec(prefix: &[u8], raw: &[OsString]) -> Result<Pathspec> {
-    let mut items = Vec::with_capacity(raw.len());
-    for argument in raw {
-        let bytes = os_bytes(argument)?;
-        let (mut top, mut exclude, mut literal) = (false, false, false);
-        let mut rest: &[u8] = bytes.as_ref();
-        if let Some(magic) = rest.strip_prefix(b":(") {
-            let end = magic
-                .iter()
-                .position(|&byte| byte == b')')
-                .ok_or("unterminated pathspec magic")?;
-            for word in magic[..end].split(|&byte| byte == b',') {
-                match word {
-                    b"top" => top = true,
-                    b"exclude" => exclude = true,
-                    b"literal" => literal = true,
-                    _ => {
-                        return Err(format!(
-                            "unsupported pathspec magic '{}'",
-                            String::from_utf8_lossy(word)
-                        )
-                        .into());
-                    }
-                }
-            }
-            rest = &magic[end + 1..];
-        } else if let Some(short) = rest.strip_prefix(b":") {
-            let mut tail = short;
-            loop {
-                match tail.first() {
-                    Some(b'/') => top = true,
-                    Some(b'!' | b'^') => exclude = true,
-                    Some(b':') => {
-                        tail = &tail[1..];
-                        break;
-                    }
-                    _ => break,
-                }
-                tail = &tail[1..];
-            }
-            rest = tail;
-        }
-        let path = if rest.is_empty() {
-            if top { Vec::new() } else { prefix.to_vec() }
-        } else {
-            let base: &[u8] = if top { b"" } else { prefix };
-            let resolved = repo_relative(base, BStr::new(rest))?;
-            if resolved == b"." {
-                Vec::new()
-            } else {
-                resolved
-            }
-        };
-        items.push(PathspecItem {
-            path,
-            exclude,
-            literal,
-        });
-    }
-    Ok(Pathspec::new(items))
 }
 
 /// Git's `relative_path`: a path relative to the current directory, with
