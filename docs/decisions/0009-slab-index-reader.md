@@ -47,6 +47,14 @@ Read-only commands read the index through `store::index::IndexView`:
   checksum mismatch is reported before any structural error. Filesystem
   effects, configuration, the monitor and failpoints stay on the calling
   thread. If a helper cannot be spawned, the same work runs inline.
+- **Diff.** Index-to-worktree diff borrows each row's path and builds owned
+  rows for changes, conflicts and explicit copy searches. Tree-to-index diff
+  merges sorted tree paths with borrowed index rows. Large unrestricted
+  worktree diffs prefetch no-follow stats in windows of at most 8,192 rows
+  using up to four workers. The caller opens each file, checks its identity
+  and reads its content. Conversions and failpoints run in path order.
+  Split and sparse images go through owned decoding and expansion before
+  the diff reads their rows.
 - **Integrity unchanged.** The index and the pack keep their full
   collision-detecting checksums. The faster non-collision-detecting SHA-1
   in the dependency graph (ring) was slower than `sha1dc` on Apple silicon,

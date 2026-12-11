@@ -90,6 +90,10 @@ pub(crate) struct PackObjects {
     delta_base_offset: bool,
     #[arg(long, requires_all = ["stdout", "revs"])]
     thin: bool,
+    #[arg(long, overrides_with = "no_use_bitmap_index")]
+    use_bitmap_index: bool,
+    #[arg(long, overrides_with = "use_bitmap_index")]
+    no_use_bitmap_index: bool,
     #[arg(short)]
     quiet: bool,
 }
@@ -176,13 +180,17 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
             )?;
         }
         PackPlumbing::PackObjects(args) => {
-            let pack = repository()?.pack_objects(
+            let repo = repository()?;
+            let pack = repo.pack_objects(
                 io::stdin().lock(),
                 PackOptions {
                     revisions: args.revs,
                     all: args.all,
                     delta_base_offset: args.delta_base_offset,
                     thin: args.thin,
+                    no_bitmap: args.no_use_bitmap_index
+                        || (!args.use_bitmap_index
+                            && repo.config_bool("pack.usebitmaps")? == Some(false)),
                 },
             )?;
             if let Some(base) = &args.base {

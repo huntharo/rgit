@@ -2,10 +2,7 @@
 
 pub(crate) mod ewah;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{Read, Seek, SeekFrom},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fsx::{Anchor, Kind};
 
@@ -13,7 +10,7 @@ use super::{
     Error, HashKind, ObjectKind, Oid, loose,
     midx::Midx,
     odb::{ObjectDatabase, ReadSession},
-    pack::{Index, verify_index, wide, word},
+    pack::{Index, check_pack_trailer, verify_index, wide, word},
     read_optional,
 };
 use ewah::{Bits, Ewah};
@@ -332,6 +329,7 @@ impl<'a> Bitmap<'a> {
         let inverse = layout.inverse();
         let mut work = 0;
         let mut pending_roots = roots.to_vec();
+        let mut deferred = Vec::new();
         let mut read = ReadSession::new(db);
         while let Some(root) = pending_roots.pop() {
             let Ok(row) = layout.ids.binary_search(&root) else {
@@ -361,7 +359,8 @@ impl<'a> Bitmap<'a> {
                 continue;
             }
             let Some(&entry) = self.rows.get(&row) else {
-                return Ok(false);
+                deferred.push(position);
+                continue;
             };
             let mut pending = Some(entry);
             let mut reach = Bits::new(objects);
@@ -381,7 +380,7 @@ impl<'a> Bitmap<'a> {
             }
             set.or(&reach);
         }
-        Ok(true)
+        Ok(deferred.into_iter().all(|position| set.has(position)))
     }
 
     fn answer(
@@ -399,6 +398,11 @@ impl<'a> Bitmap<'a> {
         {
             return Ok(None);
         }
+        if matches!(query, Query::Pack) && !negative.is_empty() {
+            return Ok(Some(Answer::Objects(self.pack_objects(
+                db, layout, positive, negative, included, &excluded,
+            )?)));
+        }
         included.and_not(&excluded);
         Ok(Some(match query {
             Query::Count { commits_only } => {
@@ -407,7 +411,7 @@ impl<'a> Bitmap<'a> {
                 }
                 Answer::Count(included.count())
             }
-            Query::List => {
+            Query::List | Query::Pack | Query::Transfer => {
                 let mut objects = Vec::with_capacity(included.count());
                 // Commits first, then trees, blobs and tags, each in
                 // bitmap order, as C Git prints a bitmap traversal.
@@ -427,6 +431,95 @@ impl<'a> Bitmap<'a> {
             }
         }))
     }
+
+    /// Revision-mode pack-objects excludes the trees of boundary parents,
+    /// plus explicit non-commit exclusions. Subtracting every object on the
+    /// negative side would lose older blobs reintroduced on the positive side.
+    fn pack_objects(
+        &self,
+        db: &ObjectDatabase,
+        layout: &Layout,
+        positive: &[Oid],
+        negative: &[Oid],
+        mut selected: Bits,
+        excluded: &Bits,
+    ) -> Result<Vec<(ObjectKind, Oid)>, Error> {
+        let inverse = layout.inverse();
+        let mut reader = ReadSession::new(db);
+        let mut output = Vec::new();
+        let mut pending = positive.to_vec();
+        let mut reject = negative.to_vec();
+        let mut work = pending.len() + reject.len();
+        let mut boundary = BTreeSet::new();
+        selected.and_not(excluded);
+        selected.and(&self.types[0]);
+        for position in selected.positions() {
+            let commit = layout.ids[layout.order[position]];
+            let object = reader.read(commit)?;
+            if object.kind != ObjectKind::Commit {
+                return Err(Error::Malformed("bitmap commit type"));
+            }
+            for (id, kind) in pack_links(commit, &object)? {
+                add_pack_work(&mut work, 1)?;
+                if kind == ObjectKind::Tree {
+                    pending.push(id);
+                } else if let Ok(row) = layout.ids.binary_search(&id)
+                    && excluded.has(inverse[row])
+                    && boundary.insert(id)
+                {
+                    let parent = reader.read(id)?;
+                    let links = pack_links(id, &parent)?;
+                    add_pack_work(&mut work, links.len())?;
+                    reject.extend(
+                        links
+                            .into_iter()
+                            .filter_map(|(id, kind)| (kind == ObjectKind::Tree).then_some(id)),
+                    );
+                }
+            }
+            output.push((ObjectKind::Commit, commit));
+        }
+        let mut seen = Bits::new(layout.ids.len());
+        for (mut roots, emit) in [(reject, false), (pending, true)] {
+            while let Some(id) = roots.pop() {
+                let row = layout
+                    .ids
+                    .binary_search(&id)
+                    .map_err(|_| Error::Malformed("object absent from full bitmap"))?;
+                let position = inverse[row];
+                if seen.has(position) || self.types[0].has(position) {
+                    continue;
+                }
+                seen.set(position);
+                let kind = if self.types[2].has(position) {
+                    ObjectKind::Blob
+                } else {
+                    let object = reader.read(id)?;
+                    let links = pack_links(id, &object)?;
+                    add_pack_work(&mut work, links.len())?;
+                    roots.extend(links.into_iter().map(|(id, _)| id));
+                    object.kind
+                };
+                if emit {
+                    output.push((kind, id));
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+fn add_pack_work(work: &mut usize, count: usize) -> Result<(), Error> {
+    *work += count;
+    if *work > MAX_EDGES {
+        return Err(Error::Limit("bitmap pack object links"));
+    }
+    Ok(())
+}
+
+fn pack_links(oid: Oid, object: &super::odb::Object) -> Result<Vec<(Oid, ObjectKind)>, Error> {
+    crate::transport::object_links(oid.kind(), object)
+        .map_err(|_| Error::Malformed("bitmap object links"))
 }
 
 /// What a bitmap query computes over the included minus excluded closure.
@@ -434,12 +527,33 @@ impl<'a> Bitmap<'a> {
 pub(crate) enum Query {
     Count { commits_only: bool },
     List,
+    Pack,
+    Transfer,
 }
 
 #[derive(Debug)]
 pub(crate) enum Answer {
     Count(usize),
     Objects(Vec<(ObjectKind, Oid)>),
+}
+
+/// Complete reachability in the primary object directory. Uncovered roots
+/// decline the shortcut. A malformed candidate is an error.
+pub(crate) fn objects(
+    objects: &Anchor,
+    db: &ObjectDatabase,
+    kind: HashKind,
+    positive: &[Oid],
+    negative: &[Oid],
+    query: Query,
+) -> Result<Option<Vec<(ObjectKind, Oid)>>, Error> {
+    Ok(match BitmapFiles::open(objects)? {
+        Some(files) => match files.query(db, kind, positive, negative, query)? {
+            Some(Answer::Objects(objects)) => Some(objects),
+            _ => None,
+        },
+        None => None,
+    })
 }
 
 /// Parse and checksum every bitmap a reader could use: each pack bitmap with
@@ -495,23 +609,6 @@ pub(crate) fn verify_all(objects: &Anchor, kind: HashKind) -> Result<usize, Erro
     Ok(checked)
 }
 
-fn check_pack_trailer(pack: &Anchor, name: &[u8], oid: Oid) -> Result<(), Error> {
-    let (mut file, meta) = pack.open_read(name)?;
-    let width = oid.kind().byte_len();
-    let start = meta
-        .len
-        .checked_sub(width as u64)
-        .filter(|&length| length >= super::pack::PACK_HEADER)
-        .ok_or(Error::Malformed("bitmap pack bounds"))?;
-    let mut trailer = [0; 32];
-    file.seek(SeekFrom::Start(start))?;
-    file.read_exact(&mut trailer[..width])?;
-    if &trailer[..width] != oid.as_bytes() {
-        return Err(Error::Checksum("bitmap backing pack"));
-    }
-    Ok(())
-}
-
 pub(crate) struct BitmapFiles {
     pack: Anchor,
     names: Vec<Vec<u8>>,
@@ -550,7 +647,12 @@ impl BitmapFiles {
             let name = format!("multi-pack-index-{}.bitmap", crate::ObjectId::from(id));
             if let Some(bytes) = read_optional(&pack, name.as_bytes(), MAX_BITMAP)? {
                 let midx = Midx::parse(kind, midx, 96)?;
-                if let Some(layout) = midx.bitmap_layout(kind, &pack, id)? {
+                {
+                    let layout = midx
+                        .bitmap_layout(kind, &pack, id)?
+                        .ok_or(Error::Malformed("MIDX bitmap without a reverse index"))?;
+                    let bitmap = Bitmap::parse(id, &bytes, &layout)?;
+                    let mut indexed = true;
                     for index in &midx.names {
                         let stem = index
                             .strip_prefix(b"pack-")
@@ -559,9 +661,22 @@ impl BitmapFiles {
                         let oid = super::oid_from_hex(kind, stem)?;
                         let name = [b"pack-".as_slice(), stem, b".pack"].concat();
                         check_pack_trailer(&pack, &name, oid)?;
+                        if matches!(query, Query::Pack | Query::Transfer) {
+                            indexed &= pack.lstat(index)?.is_some();
+                        }
                     }
-                    return Bitmap::parse(id, &bytes, &layout)?
-                        .answer(db, &layout, positive, negative, query);
+                    if indexed && matches!(query, Query::Pack | Query::Transfer) {
+                        // Check MIDX positions against the physical indexes before
+                        // using them to select data for a new pack.
+                        let inventory = ReadSession::new(db).physical_pack_inventory(false)?;
+                        midx.validate_inventory(kind, &inventory)?;
+                    }
+                    if indexed
+                        && let Some(answer) =
+                            bitmap.answer(db, &layout, positive, negative, query)?
+                    {
+                        return Ok(Some(answer));
+                    }
                 }
             }
         }

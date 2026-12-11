@@ -1622,6 +1622,7 @@ fn bundle_uri_failpoint_child() -> Result {
         transport::CloneOptions {
             bare: false,
             checkout: false,
+            no_hardlinks: false,
             depth: None,
             cut: transport::ShallowCut::default(),
             single_branch: false,
@@ -1776,6 +1777,7 @@ fn filtered_bundle_seeding_keeps_omitted_objects_promised() -> Result {
     let mut clone = transport::CloneOptions {
         bare: false,
         checkout: false,
+        no_hardlinks: false,
         depth: None,
         cut: transport::ShallowCut::default(),
         single_branch: false,

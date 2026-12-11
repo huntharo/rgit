@@ -24,6 +24,7 @@ pub(crate) struct Midx {
     oids: Range<usize>,
     locations: Vec<(usize, u64)>,
     reverse: Option<Range<usize>>,
+    bitmap_ranges: Option<Range<usize>>,
     pub(super) names: Vec<Vec<u8>>,
 }
 
@@ -137,12 +138,14 @@ impl Midx {
             return Err(Error::Malformed("unused multi-pack-index large offset"));
         }
         let reverse = chunks.get(&u32::from_be_bytes(*b"RIDX")).cloned();
+        let bitmap_ranges = chunks.get(&u32::from_be_bytes(*b"BTMP")).cloned();
         Ok(Self {
             raw,
             fanout,
             oids,
             locations,
             reverse,
+            bitmap_ranges,
             names,
         })
     }
@@ -183,6 +186,8 @@ impl Midx {
         }
         let mut seen = vec![false; self.locations.len()];
         let mut order = Vec::with_capacity(seen.len());
+        let mut ranges = vec![(0, 0); self.names.len()];
+        let mut previous = None;
         for entry in reverse.chunks_exact(4) {
             let row = word(entry, 0)? as usize;
             let slot = seen
@@ -191,7 +196,30 @@ impl Midx {
             if std::mem::replace(slot, true) {
                 return Err(Error::Malformed("duplicate MIDX reverse index position"));
             }
+            let (pack, offset) = self.locations[row];
+            let (start, count) = &mut ranges[pack];
+            if *count == 0 {
+                *start = order.len();
+            } else if !previous
+                .is_some_and(|(prior, prior_offset)| prior == pack && prior_offset < offset)
+            {
+                return Err(Error::Malformed("MIDX reverse index pack order"));
+            }
+            *count += 1;
+            previous = Some((pack, offset));
             order.push(row);
+        }
+        if let Some(range) = &self.bitmap_ranges {
+            let data = &self.raw[range.clone()];
+            if data.len() != ranges.len() * 8 {
+                return Err(Error::Malformed("MIDX bitmap pack ranges"));
+            }
+            for ((start, count), row) in ranges.into_iter().zip(data.chunks_exact(8)) {
+                if word(row, 4)? as usize != count || count != 0 && word(row, 0)? as usize != start
+                {
+                    return Err(Error::Malformed("MIDX bitmap pack ranges"));
+                }
+            }
         }
         let ids = self.raw[self.oids.clone()]
             .chunks_exact(hash.byte_len())
@@ -216,6 +244,31 @@ impl Midx {
             oid,
         )?;
         self.locations.get(row).copied()
+    }
+
+    pub(super) fn validate_inventory(
+        &self,
+        hash: HashKind,
+        packs: &PackInventory,
+    ) -> Result<(), Error> {
+        let mut indexed_ids = BTreeSet::new();
+        let selected = self.raw[self.oids.clone()].chunks_exact(hash.byte_len());
+        for (id, &(slot, offset)) in selected.zip(&self.locations) {
+            let id = Oid::from_bytes(hash, id)?;
+            if packs.get(&self.names[slot]).and_then(|rows| rows.get(&id)) != Some(&offset) {
+                return Err(Error::Malformed("MIDX disagrees with pack index"));
+            }
+            indexed_ids.insert(id);
+        }
+        for name in &self.names {
+            let rows = packs
+                .get(name)
+                .ok_or(Error::Malformed("MIDX pack has no index"))?;
+            if rows.keys().any(|id| !indexed_ids.contains(id)) {
+                return Err(Error::Malformed("object absent from MIDX"));
+            }
+        }
+        Ok(())
     }
 }
 

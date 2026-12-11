@@ -641,6 +641,7 @@ fn push_pack(
             boundaries,
             &[],
             PackSelection {
+                bitmap: false,
                 ofs_delta,
                 filter: None,
                 haves: &BTreeSet::new(),
@@ -654,6 +655,7 @@ fn push_pack(
 }
 
 pub(super) struct PackSelection<'a> {
+    pub bitmap: bool,
     pub ofs_delta: bool,
     pub filter: Option<super::promisor::Filter>,
     pub haves: &'a BTreeSet<Oid>,
@@ -722,9 +724,41 @@ pub(super) fn build_pack(
     let db = repo.inner.local_object_database()?;
     let mut reader = ReadSession::new(&db);
     let mut visited = BTreeSet::new();
-    let excluded = have_closure(&mut reader, hash, selection.haves, cancel)?;
     let roots: BTreeSet<_> = roots.collect();
-    let mut todo: Vec<_> = roots.iter().copied().collect();
+    let preselected = if selection.bitmap
+        && boundaries.is_empty()
+        && selection.filter.is_none()
+        && !super::promisor::configured(&repo.inner)
+        && repo.config_bool("pack.usebitmaps")? != Some(false)
+    {
+        crate::store::bitmap::objects(
+            &repo.inner.shared().sub(b"objects")?,
+            &db,
+            hash,
+            &roots.iter().copied().collect::<Vec<_>>(),
+            &selection.haves.iter().copied().collect::<Vec<_>>(),
+            crate::store::bitmap::Query::Transfer,
+        )?
+        .map(|objects| {
+            objects
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect::<BTreeSet<_>>()
+        })
+    } else {
+        None
+    };
+    let excluded = if preselected.is_none() {
+        have_closure(&mut reader, hash, selection.haves, cancel)?
+    } else {
+        BTreeSet::new()
+    };
+    let mut todo: Vec<_> = preselected
+        .as_ref()
+        .unwrap_or(&roots)
+        .iter()
+        .copied()
+        .collect();
     let mut annotated = BTreeMap::<_, Vec<_>>::new();
     for tag in tags {
         if let (Some(id), Some(target)) = (tag.id, tag.peeled) {
@@ -773,18 +807,20 @@ pub(super) fn build_pack(
         if raw > wire::MAX_PACK {
             return Err(Error::Protocol("transfer pack exceeds inflated size limit"));
         }
-        let links = scoped_links(hash, oid, &object, boundaries)?;
-        edges += links.len();
-        if edges > 4_000_000 {
-            return Err(Error::Protocol("transfer pack exceeds object link limit"));
+        if preselected.as_ref().is_none_or(|set| !set.contains(&oid)) {
+            let links = scoped_links(hash, oid, &object, boundaries)?;
+            edges += links.len();
+            if edges > 4_000_000 {
+                return Err(Error::Protocol("transfer pack exceeds object link limit"));
+            }
+            todo.extend(links.into_iter().filter_map(|(oid, kind)| {
+                (roots.contains(&oid)
+                    || !selection
+                        .filter
+                        .is_some_and(|filter| filter.omits_without_size(kind)))
+                .then_some(oid)
+            }));
         }
-        todo.extend(links.into_iter().filter_map(|(oid, kind)| {
-            (roots.contains(&oid)
-                || !selection
-                    .filter
-                    .is_some_and(|filter| filter.omits_without_size(kind)))
-            .then_some(oid)
-        }));
         if let Some(tags) = annotated.remove(&oid) {
             todo.extend(tags);
         }

@@ -228,7 +228,7 @@ fn same_entry(common: &Anchor, fan: &Anchor, id: &ObjectId) -> Result<(), Error>
 /// Windows `FlushFileBuffers` needs a writable handle (loose objects are
 /// read-only), so, as before this change, durability there relies on the
 /// writer that created it.
-fn sync_read_only(file: &File) -> Result<(), Error> {
+pub(crate) fn sync_read_only(file: &File) -> Result<(), Error> {
     #[cfg(unix)]
     file.sync_all()?;
     #[cfg(not(unix))]

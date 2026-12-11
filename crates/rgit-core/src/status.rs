@@ -624,8 +624,16 @@ impl Repository {
 }
 
 fn staged_against(head: &cache_tree::HeadView, index: &IndexView) -> Vec<(Vec<u8>, u8)> {
-    let mut rows = head.outside_shared(index.len()).peekable();
-    let mut old = head.entries.iter().peekable();
+    staged_against_rows(&head.entries, index, head.outside_shared(index.len()))
+}
+
+pub(crate) fn staged_against_rows(
+    head: &[IndexEntry],
+    index: &IndexView,
+    rows: impl Iterator<Item = usize>,
+) -> Vec<(Vec<u8>, u8)> {
+    let mut rows = rows.peekable();
+    let mut old = head.iter().peekable();
     let mut changes = Vec::new();
     loop {
         let path = match (rows.peek(), old.peek()) {

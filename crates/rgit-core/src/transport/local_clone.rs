@@ -1,0 +1,232 @@
+//! Transfer a complete, physical object store into an unpublished clone.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use crate::{
+    ObjectId, Repository,
+    fsx::{Anchor, Kind},
+    store::{loose, odb::ReadSession, pack::check_pack_trailer},
+    write::failpoint,
+};
+
+use super::{
+    Cancellation, Error,
+    quarantine::{Validation, links, validate_with_links},
+    shallow,
+};
+
+pub(super) fn transfer(
+    source: &Repository,
+    destination: &Repository,
+    root: &Anchor,
+    hardlinks: bool,
+    validation: Validation<'_, '_>,
+    cancel: &Cancellation,
+) -> Result<bool, Error> {
+    let hash = destination.object_hash();
+    if source.object_hash() != hash
+        || super::promisor::configured(&source.inner)
+        || !shallow::read(source, source.inner.shared())?.is_empty()
+        || source.inner.local_object_database()?.alternate_count() != 0
+    {
+        return Ok(false);
+    }
+
+    let objects = source.inner.shared().sub(b"objects")?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let hardlinks = hardlinks && objects.owned_by(crate::fsx::current_owner()?)?;
+    #[cfg(windows)]
+    let hardlinks = hardlinks && objects.owned_by_current_user()?;
+    let mut pairs = BTreeMap::new();
+    let pack = objects
+        .lstat(b"pack")?
+        .map(|_| objects.sub(b"pack"))
+        .transpose()?;
+    if let Some(pack) = &pack {
+        for (name, kind) in pack.read_dir(b"")? {
+            let Some(stem) = name.strip_prefix(b"pack-") else {
+                continue;
+            };
+            let (spelling, index) = if let Some(hex) = stem.strip_suffix(b".idx") {
+                (hex, true)
+            } else if let Some(hex) = stem.strip_suffix(b".pack") {
+                (hex, false)
+            } else {
+                continue;
+            };
+            let id = ObjectId::from_hex(spelling)?;
+            if id.kind() != hash || !hex(spelling) || !matches!(kind, Kind::File { .. }) {
+                return Err(Error::Protocol("invalid local pack or index"));
+            }
+            let pair = pairs.entry(id).or_insert_with(|| [Vec::new(), Vec::new()]);
+            pair[usize::from(index)] = name;
+            if pairs.len() > 96 {
+                return Err(Error::Protocol("local pack count exceeds limit"));
+            }
+        }
+        // The ordinary transport can read MIDX-only packs. An index with a
+        // missing pack is an error even if a different pack has the object.
+        for [pack, index] in pairs.values() {
+            if pack.is_empty() {
+                return Err(Error::Protocol("local pack index lacks a pack"));
+            }
+            if index.is_empty() {
+                return Ok(false);
+            }
+        }
+    }
+
+    let mut loose_ids = Vec::new();
+    for (prefix, kind) in objects.read_dir(b"")? {
+        if prefix.len() != 2 || !hex(&prefix) {
+            continue;
+        }
+        if kind != Kind::Dir {
+            return Err(Error::Protocol("invalid local loose-object directory"));
+        }
+        let fan = objects.sub(&prefix)?;
+        for (leaf, kind) in fan.read_dir(b"")? {
+            if leaf.len() != hash.byte_len() * 2 - 2 || !hex(&leaf) {
+                continue;
+            }
+            if !matches!(kind, Kind::File { .. }) {
+                return Err(Error::Protocol("invalid local loose object"));
+            }
+            let id = ObjectId::from_hex(&[prefix.as_slice(), &leaf].concat())?;
+            loose_ids.push((id, prefix.clone(), leaf));
+            if loose_ids.len() > 1_000_000 {
+                return Err(Error::Protocol("local loose object count exceeds limit"));
+            }
+        }
+    }
+    loose_ids.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    if let Some(pack) = &pack {
+        let target = root.sub(b"pack")?;
+        for (id, [data, index]) in &pairs {
+            cancel.check()?;
+            install(pack, data, &target, hardlinks, super::wire::MAX_PACK as u64)?;
+            check_pack_trailer(&target, data, id.oid())?;
+            failpoint("transport.pack-before-index")?;
+            install(pack, index, &target, hardlinks, 32 * 1024 * 1024)?;
+        }
+        target.sync()?;
+    }
+    for group in loose_ids.chunk_by(|a, b| a.1 == b.1) {
+        let prefix = &group[0].1;
+        let fan = objects.sub(prefix)?;
+        root.mkdir(prefix)?;
+        let target = root.sub(prefix)?;
+        for (_, _, leaf) in group {
+            cancel.check()?;
+            install(&fan, leaf, &target, hardlinks, 65 * 1024 * 1024)?;
+        }
+        target.sync()?;
+    }
+    root.sync()?;
+
+    // Validate the staged inodes, including every record and every loose
+    // object. The destination has no alternates and stays private until all
+    // reachable refs and the complete checkout (if requested) are ready.
+    let db = destination.inner.local_object_database()?;
+    validate_with_links(hash, &validation, &mut Vec::new(), cancel, |visit| {
+        if pairs.len() == 1
+            && loose_ids.is_empty()
+            && let Some((id, [pack, index])) = pairs.first_key_value()
+        {
+            let edge_count = AtomicUsize::new(0);
+            let summaries = ReadSession::<&crate::store::odb::ObjectDatabase>::inspect_local_pack(
+                &root.sub(b"pack")?,
+                hash,
+                pack,
+                index,
+                id.oid(),
+                |id, object| {
+                    cancel.check()?;
+                    let links = links(hash, object)?;
+                    if edge_count.fetch_add(links.len(), Ordering::Relaxed) + links.len()
+                        > 4_000_000
+                    {
+                        return Err(Error::Protocol("pack connectivity exceeds link limit"));
+                    }
+                    Ok((id, object.kind, links))
+                },
+            )?;
+            for (id, kind, links) in summaries.into_iter().flatten() {
+                visit(id, kind, links)?;
+            }
+        } else {
+            let mut error = None;
+            ReadSession::new(&db).pack_inventory_visiting(true, |id, object| {
+                if error.is_none() {
+                    error = (|| {
+                        cancel.check()?;
+                        visit(id, object.kind, links(hash, object)?)
+                    })()
+                    .err();
+                }
+            })?;
+            if let Some(error) = error {
+                return Err(error);
+            }
+        }
+        for (id, _, _) in &loose_ids {
+            cancel.check()?;
+            let object = loose::read(root, id.oid())?
+                .ok_or(Error::Protocol("staged local loose object disappeared"))?;
+            visit(id.oid(), object.kind, links(hash, &object)?)?;
+        }
+        Ok(())
+    })?;
+    failpoint("transport.pack-validated")?;
+    Ok(true)
+}
+
+fn hex(name: &[u8]) -> bool {
+    name.iter()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+fn install(
+    source: &Anchor,
+    name: &[u8],
+    target: &Anchor,
+    hardlinks: bool,
+    limit: u64,
+) -> Result<(), Error> {
+    use io::Read;
+
+    let (input, observed) = source.open_read(name)?;
+    if observed.len > limit {
+        return Err(Error::Protocol(
+            "local clone object file exceeds size limit",
+        ));
+    }
+    #[cfg(any(unix, windows))]
+    if hardlinks && observed.id.volume == target.id()?.volume {
+        match source.hard_link_to(name, target, name) {
+            Ok(()) => {
+                let (linked, meta) = target.open_read(name)?;
+                if meta.id != observed.id || meta.len != observed.len {
+                    return Err(Error::Protocol("local clone object changed while linking"));
+                }
+                crate::write::object::sync_read_only(&linked)?;
+                return Ok(());
+            }
+            Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = hardlinks;
+    let mut output = target.create_new(name, 0o444)?;
+    if io::copy(&mut input.take(limit + 1), &mut output)? != observed.len {
+        return Err(Error::Protocol("local clone object changed while copying"));
+    }
+    output.sync_all()?;
+    Ok(())
+}

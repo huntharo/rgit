@@ -398,23 +398,46 @@ fn validate_with_objects<'r, T>(
     cancel: &Cancellation,
     read_pack: impl FnOnce(&mut dyn FnMut(Oid, &Object) -> Result<(), Error>) -> Result<T, Error>,
 ) -> Result<(T, Connectivity), Error> {
+    validate_with_links(hash, validation, followed, cancel, |visit| {
+        read_pack(&mut |oid, object| {
+            cancel.check()?;
+            visit(
+                oid,
+                object.kind,
+                scoped_links(hash, oid, object, validation.boundaries)?,
+            )
+        })
+    })
+}
+
+pub(super) fn validate_with_links<'r, T>(
+    hash: HashKind,
+    validation: &Validation<'_, 'r>,
+    followed: &mut Vec<&'r RemoteRef>,
+    cancel: &Cancellation,
+    read_pack: impl FnOnce(
+        &mut dyn FnMut(Oid, ObjectKind, Edges) -> Result<(), Error>,
+    ) -> Result<T, Error>,
+) -> Result<(T, Connectivity), Error> {
     let mut graph = Connectivity::new();
     let mut existing = validation.destination.map(ReadSession::new);
     let mut pending = Vec::new();
     let mut edge_count = 0usize;
-    let mut check_edges = |oid, object: &Object, pending: &mut Vec<_>| {
-        let edges = scoped_links(hash, oid, object, validation.boundaries)?;
+    let mut check_edges = |edges: &Edges, pending: &mut Vec<_>| {
         edge_count += edges.len();
         if edge_count > 4_000_000 {
             return Err(Error::Protocol("pack connectivity exceeds link limit"));
         }
         pending.extend(edges.iter().map(|&(target, kind)| (target, Some(kind))));
-        Ok(edges)
+        Ok(())
     };
-    let result = read_pack(&mut |oid, object| {
+    let result = read_pack(&mut |oid, kind, edges| {
         cancel.check()?;
-        let edges = check_edges(oid, object, &mut pending)?;
-        graph.insert(oid, (object.kind, edges));
+        if graph.len() >= 1_000_000 && !graph.contains_key(&oid) {
+            return Err(Error::Protocol("pack connectivity exceeds object limit"));
+        }
+        check_edges(&edges, &mut pending)?;
+        graph.insert(oid, (kind, edges));
         Ok(())
     })?;
     if let Some(ancestry) = validation.ancestry {
@@ -495,7 +518,8 @@ fn validate_with_objects<'r, T>(
                 }
                 result => result?,
             };
-            let edges = check_edges(oid, &object, &mut pending)?;
+            let edges = scoped_links(hash, oid, &object, validation.boundaries)?;
+            check_edges(&edges, &mut pending)?;
             graph.insert(oid, (object.kind, edges));
             object.kind
         } else if expected.is_some_and(|kind| {

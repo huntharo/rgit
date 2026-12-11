@@ -142,6 +142,7 @@ impl<'a> Peer<'a> {
                     &boundaries,
                     tags,
                     super::push::PackSelection {
+                        bitmap: plan.previous.is_empty(),
                         ofs_delta: true,
                         filter: plan.filter,
                         haves: plan.haves,

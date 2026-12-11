@@ -540,6 +540,7 @@ fn prepare(
         &boundaries,
         &tags,
         push::PackSelection {
+            bitmap: request.shallow.is_empty(),
             ofs_delta: request.ofs_delta,
             filter: request.filter,
             haves: &known,

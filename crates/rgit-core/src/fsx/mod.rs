@@ -241,6 +241,12 @@ impl Anchor {
         self.inner.hard_link(from, to)
     }
 
+    /// Link a leaf between two held directories without following it.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn hard_link_to(&self, from: &[u8], target: &Self, to: &[u8]) -> Result<(), Error> {
+        self.inner.hard_link_to(from, &target.inner, to)
+    }
+
     pub(crate) fn unlink(&self, rel: &[u8]) -> Result<(), Error> {
         self.inner.unlink(rel)
     }

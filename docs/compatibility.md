@@ -511,8 +511,13 @@ paths retain byte ordering and conflict stages. Malformed paths fail.
 Read-only commands decode the index into one contiguous byte image with
 fixed-size row offsets ([ADR-0009](decisions/0009-slab-index-reader.md)).
 That reader accepts exactly what the owned reader accepts. For indexes of
-4 MiB or more it verifies the checksum on a helper thread while status
-resolves `HEAD`. Nothing derived from the index is used unless the checksum
+4 MiB or more it verifies the checksum on a helper thread while status and
+diff resolve their comparison trees. Index-to-worktree diff borrows paths
+from the slab and keeps owned rows for changed paths, conflict stages and
+explicit copy searches. On large unrestricted worktree diffs, up to four
+workers prefetch bounded batches of no-follow stat data. File contents are
+still read and verified, including edits made through shared mappings.
+Nothing derived from the index is used unless the checksum
 matches, and a mismatch is reported before structural errors.
 Status, diff and listing never refresh or write an index, store a Git blob, or
 acquire an index lock. Tests snapshot repository and worktree bytes around inspection;
@@ -1029,14 +1034,18 @@ the entry still listed. Before application, finish with `stash pop
 | `git://` daemon | Git v2 `ls-refs`, or the v0/v1 advertisement when the daemon ignores `version=2` | Git v2 `fetch`; v0 complete fetch without shallow, filter or server options | Refused (read-only) |
 | Remote helpers and dumb HTTP | Refused | Refused | Refused |
 
-Complete local clones can stream a single indexed pack into the private
-destination and verify its checksum, record CRCs, object identities and
-connectivity using a bounded delta-base cache. A `file://` clone uses the
-copy only when every packed object belongs to the selected history. Clones
-with additional packs, loose objects, shallow cuts or filters generate a pack
-for the selected objects and verify it from its index with the same bounded
-delta-base cache. Local copies have independent inodes, including when
-`--no-hardlinks` is given. [Git clone options](https://git-scm.com/docs/git-clone)
+Complete plain-path clones of a self-contained object store can transfer
+physical pack/index pairs and loose objects into the private destination.
+Same-volume transfers from a locally owned store use anchored hard links
+where supported.
+`--no-hardlinks` and cross-volume transfers copy bytes. Symlinked object
+files are refused. Clones that use hard links share changes made in place to
+the source object files. Before publishing refs, rgit verifies checksums, record
+CRCs, reconstructed object identities and connectivity in the destination.
+Plain-path clones with shallow cuts, filters, single-branch selection,
+references, or dissociation use the transport path. `file://` can stream a
+single indexed pack when all its objects belong to the selected history.
+[Git clone options](https://git-scm.com/docs/git-clone)
 
 ### Serving Git streams and credentials
 
@@ -1398,7 +1407,14 @@ another worktree's private refs; rgit retains them.
   listings for depth-limited or filtered history, roots outside the bitmap
   and repositories with replacement refs use the regular walk.
   `--no-use-bitmap-index` requests the regular walk explicitly.
-  `pack-objects` does not yet use bitmaps for reachability.
+  Revision-mode `pack-objects` uses a covered pack or MIDX bitmap. For
+  exclusions it selects commits from the bitmap and walks trees at the
+  exclusion boundary to preserve the ordinary pack's object set.
+  `upload-pack` uses bitmap subtraction for covered wants and haves without
+  shallow cuts or filters. `repack -a` can use a bitmap when collecting
+  reachable objects for alternate consolidation. A corrupt candidate is
+  reported as an error. `pack.useBitmaps=false` disables these shortcuts.
+  `pack-objects` also accepts `--[no-]use-bitmap-index`.
 - A synced pack is published before its index. The index and replacement MIDX
   are visible before retirement starts. The bitmap is synced before the MIDX
   names its checksum. Pack, index, bitmap, MIDX and commit-graph
