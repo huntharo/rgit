@@ -573,6 +573,7 @@ fn receive_local(
                 filter: None,
                 follow_seed_tags: false,
                 wants: &BTreeSet::new(),
+                ancestry: None,
             },
             cancel,
         )?;

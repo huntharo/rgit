@@ -127,4 +127,113 @@ def quoteFragment (byte : Nat) : List Nat :=
 
 theorem quote_fragment_for_apostrophe : quoteFragment 39 = [39, 92, 39, 39] := rfl
 
+/-! ### PWR-482: read-only daemon transport, protocol policy and fetch records -/
+
+/-- Approved endpoint classes, including the anonymous `git://` daemon. -/
+inductive Endpoint where
+  | http | https | ssh | daemon | file
+  deriving DecidableEq
+
+/-- `protocol.<name>.allow` and `protocol.allow` values. -/
+inductive ProtocolPolicy where
+  | always | never | user
+  deriving DecidableEq
+
+/-- Git's defaults: network schemes are `always`, local repositories `user`. -/
+def defaultPolicy : Endpoint → ProtocolPolicy
+  | .file => .user
+  | _ => .always
+
+def permits : ProtocolPolicy → Bool → Bool
+  | .always, _ => true
+  | .never, _ => false
+  | .user, fromUser => fromUser
+
+/-- The daemon carries no authentication, so it never publishes remote refs. -/
+def readOnly : Endpoint → Bool
+  | .daemon => true
+  | _ => false
+
+/-- An environment allowlist replaces configuration; otherwise the specific
+policy wins over the general one, which wins over the built-in default. -/
+def mayConnect (endpoint : Endpoint) (push : Bool) (allowList : Option (List Endpoint))
+    (specific general : Option ProtocolPolicy) (fromUser : Bool) : Bool :=
+  !(push && readOnly endpoint) &&
+    match allowList with
+    | some allowed => allowed.contains endpoint
+    | none => permits ((specific.or general).getD (defaultPolicy endpoint)) fromUser
+
+theorem daemon_never_pushes (allowList : Option (List Endpoint))
+    (specific general : Option ProtocolPolicy) (fromUser : Bool) :
+    mayConnect .daemon true allowList specific general fromUser = false := by
+  simp [mayConnect, readOnly]
+
+theorem never_policy_refuses (endpoint : Endpoint) (push : Bool)
+    (general : Option ProtocolPolicy) (fromUser : Bool) :
+    mayConnect endpoint push none (some .never) general fromUser = false := by
+  cases push <;> simp [mayConnect, permits, Option.or]
+
+theorem allow_list_excludes_unlisted (endpoint : Endpoint) (push : Bool)
+    (allowed : List Endpoint) (specific general : Option ProtocolPolicy) (fromUser : Bool)
+    (h : endpoint ∉ allowed) :
+    mayConnect endpoint push (some allowed) specific general fromUser = false := by
+  cases push <;> simp [mayConnect, h]
+
+theorem user_policy_requires_operator (endpoint : Endpoint) (push : Bool)
+    (general : Option ProtocolPolicy)
+    (h : mayConnect endpoint push none (some .user) general false = true) : False := by
+  cases push <;> simp [mayConnect, permits, Option.or] at h
+
+theorem default_daemon_fetch_is_permitted (fromUser : Bool) :
+    mayConnect .daemon false none none none fromUser = true := by
+  simp [mayConnect, readOnly, permits, defaultPolicy, Option.or]
+
+/-- Fetch publication: the verified pack, then tracking refs (each files ref
+after its reflog line), then `FETCH_HEAD`. -/
+inductive FetchPhase where
+  | previous | packed | logged | refs | fetchHead
+  deriving DecidableEq
+
+def phaseRank : FetchPhase → Nat
+  | .previous => 0
+  | .packed => 1
+  | .logged => 2
+  | .refs => 3
+  | .fetchHead => 4
+
+def packVisible (phase : FetchPhase) : Bool := decide (1 ≤ phaseRank phase)
+def reflogLineVisible (phase : FetchPhase) : Bool := decide (2 ≤ phaseRank phase)
+def refVisible (phase : FetchPhase) : Bool := decide (3 ≤ phaseRank phase)
+def fetchHeadVisible (phase : FetchPhase) : Bool := decide (4 ≤ phaseRank phase)
+
+theorem fetch_head_names_published_refs (phase : FetchPhase)
+    (h : fetchHeadVisible phase = true) :
+    refVisible phase = true ∧ packVisible phase = true := by
+  cases phase <;> simp_all [fetchHeadVisible, refVisible, packVisible, phaseRank]
+
+theorem logged_ref_update_names_visible_objects (phase : FetchPhase)
+    (h : reflogLineVisible phase = true) : packVisible phase = true := by
+  cases phase <;> simp_all [reflogLineVisible, packVisible, phaseRank]
+
+theorem published_ref_was_logged_first (phase : FetchPhase)
+    (h : refVisible phase = true) : reflogLineVisible phase = true := by
+  cases phase <;> simp_all [refVisible, reflogLineVisible, phaseRank]
+
+/-- Reflog classification of a tracking update: absent → storing head,
+ancestor → fast-forward, otherwise forced-update. -/
+inductive FetchLog where
+  | storingHead | fastForward | forcedUpdate
+  deriving DecidableEq
+
+def classify_update (old : Option Nat) (descends : Bool) : FetchLog :=
+  match old with
+  | none => .storingHead
+  | some _ => if descends then .fastForward else .forcedUpdate
+
+theorem non_descendant_update_is_forced (old : Nat) :
+    classify_update (some old) false = .forcedUpdate := rfl
+
+theorem new_ref_is_stored (descends : Bool) :
+    classify_update none descends = .storingHead := rfl
+
 end RgitSpec.Transport

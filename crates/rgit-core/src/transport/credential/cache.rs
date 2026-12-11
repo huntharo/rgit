@@ -74,18 +74,79 @@ pub fn request(
         }
         None => return Ok(Vec::new()),
     };
-    stream.set_write_timeout(Some(STREAM_TIMEOUT))?;
-    stream.set_read_timeout(Some(STREAM_TIMEOUT))?;
+    prepare(&stream)?;
+    let deadline = Instant::now() + EXCHANGE_DEADLINE;
     let action = operation.map_or("exit", CredentialOperation::as_str);
-    writeln!(stream, "action={action}\ntimeout={timeout}")?;
-    stream.write_all(input)?;
+    let mut request = format!("action={action}\ntimeout={timeout}\n").into_bytes();
+    request.extend_from_slice(input);
+    write_all_until(&mut stream, &request, deadline)?;
     stream.shutdown(Shutdown::Write)?;
-    let mut result = Vec::new();
-    stream
-        .take(CREDENTIAL_LIMIT as u64 + 1)
-        .read_to_end(&mut result)?;
+    let result = read_until_eof(&mut stream, CREDENTIAL_LIMIT + 1, deadline)?;
     Credential::parse(&result)?;
     Ok(result)
+}
+
+/// Total time one client or daemon exchange may take, including retries.
+const EXCHANGE_DEADLINE: Duration = Duration::from_secs(10);
+const CONNECT_ATTEMPTS: u32 = 8;
+const MAX_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Blocking mode with per-call timeouts. On BSD-derived systems an accepted
+/// socket inherits the listener's `O_NONBLOCK`, so set it explicitly.
+fn prepare(stream: &UnixStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(STREAM_TIMEOUT))?;
+    stream.set_write_timeout(Some(STREAM_TIMEOUT))
+}
+
+/// Transient socket conditions: `EAGAIN`/`EWOULDBLOCK`, `EINTR` and a
+/// per-call timeout. Each retry is bounded by the exchange deadline.
+fn transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+    )
+}
+
+fn backoff(delay: &mut Duration, deadline: Instant, error: io::Error) -> io::Result<()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(error);
+    }
+    std::thread::sleep((*delay).min(deadline - now));
+    *delay = (*delay * 2).min(MAX_BACKOFF);
+    Ok(())
+}
+
+fn write_all_until(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    let mut written = 0;
+    let mut delay = Duration::from_millis(1);
+    while written < bytes.len() {
+        match stream.write(&bytes[written..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => written += count,
+            Err(error) if transient(&error) => backoff(&mut delay, deadline, error)?,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Read to EOF, returning at most `limit` bytes (callers reject the excess).
+fn read_until_eof(stream: &mut UnixStream, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    let mut delay = Duration::from_millis(1);
+    while bytes.len() < limit {
+        let room = (limit - bytes.len()).min(buffer.len());
+        match stream.read(&mut buffer[..room]) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            Err(error) if transient(&error) => backoff(&mut delay, deadline, error)?,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(bytes)
 }
 
 fn connect(socket: &Path) -> Result<Option<UnixStream>, Error> {
@@ -102,18 +163,29 @@ fn connect(socket: &Path) -> Result<Option<UnixStream>, Error> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    match UnixStream::connect(socket) {
-        Ok(stream) => Ok(Some(stream)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
-            Ok(None)
+    // A full listen backlog reports `EAGAIN`; retry with bounded backoff.
+    let deadline = Instant::now() + EXCHANGE_DEADLINE;
+    let mut delay = Duration::from_millis(2);
+    for attempt in 1..=CONNECT_ATTEMPTS {
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) if transient(&error) && attempt < CONNECT_ATTEMPTS => {
+                backoff(&mut delay, deadline, error)?;
+            }
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => Err(error.into()),
     }
+    Err(Error::Protocol(
+        "credential-cache daemon is not accepting connections",
+    ))
 }
 
 fn check_parent(socket: &Path, create: bool) -> Result<&Path, Error> {
@@ -217,12 +289,9 @@ fn handle(
     cache: &mut VecDeque<(Instant, Credential)>,
     now: Instant,
 ) -> Result<bool, Error> {
-    stream.set_read_timeout(Some(STREAM_TIMEOUT))?;
-    stream.set_write_timeout(Some(STREAM_TIMEOUT))?;
-    let mut input = Vec::new();
-    (&mut stream)
-        .take(CREDENTIAL_LIMIT as u64 + 64)
-        .read_to_end(&mut input)?;
+    prepare(&stream)?;
+    let deadline = Instant::now() + EXCHANGE_DEADLINE;
+    let input = read_until_eof(&mut stream, CREDENTIAL_LIMIT + 64, deadline)?;
     let mut lines = input.splitn(3, |&byte| byte == b'\n');
     let action = lines
         .next()
@@ -239,7 +308,7 @@ fn handle(
     match action {
         b"get" if record.has_selector() => {
             if let Some((_, matched)) = cache.iter().find(|(_, entry)| record.matches(entry)) {
-                stream.write_all(&matched.reply())?;
+                write_all_until(&mut stream, &matched.reply(), deadline)?;
             }
         }
         b"erase" if record.has_selector() => cache.retain(|(_, entry)| !record.matches(entry)),

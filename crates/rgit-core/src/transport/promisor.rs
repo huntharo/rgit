@@ -454,6 +454,7 @@ fn retrieve(
                 filter,
                 follow_seed_tags: false,
                 wants: &wants,
+                ancestry: None,
             },
             cancel,
         )?;

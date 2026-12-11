@@ -364,7 +364,13 @@ pub(super) struct Validation<'a, 'r> {
     pub filter: Option<Filter>,
     pub follow_seed_tags: bool,
     pub wants: &'a BTreeSet<Oid>,
+    /// Receives each validated commit's in-pack parent edges, which reflog
+    /// classification uses before the pack becomes visible.
+    pub ancestry: Option<&'a std::cell::RefCell<Ancestry>>,
 }
+
+/// Commit parent edges recorded from a validated pack.
+pub(super) type Ancestry = BTreeMap<Oid, Vec<Oid>>;
 
 pub(super) fn validate_objects<'r>(
     hash: HashKind,
@@ -411,6 +417,21 @@ fn validate_with_objects<'r, T>(
         graph.insert(oid, (object.kind, edges));
         Ok(())
     })?;
+    if let Some(ancestry) = validation.ancestry {
+        let mut ancestry = ancestry.borrow_mut();
+        for (&oid, (kind, edges)) in &graph {
+            if *kind == ObjectKind::Commit {
+                ancestry.insert(
+                    oid,
+                    edges
+                        .iter()
+                        .filter(|(_, kind)| *kind == ObjectKind::Commit)
+                        .map(|&(target, _)| target)
+                        .collect(),
+                );
+            }
+        }
+    }
     followed.extend(
         validation
             .optional

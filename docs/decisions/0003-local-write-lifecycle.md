@@ -404,3 +404,21 @@ index. Neither changes the published index, and Git's shared-index expiry
 removes the orphan. Readers verify the base checksum and fail closed when it
 is missing or corrupt. The untracked cache travels inside the main index and
 needs no separate publication.
+
+## Fetch records, fetch reflogs and remote HEAD (PWR-482)
+
+Fetch publishes the verified pack, then the tracking refs, then
+`FETCH_HEAD`. Reflog messages are classified before publication from the
+validated pack's commit edges and the local object store. Files refs
+append each reflog line under the reference lock after the pack index is
+visible and before the reference rename, in the order described above.
+Reftable records the logs in the table that changes the refs. `FETCH_HEAD`
+is per worktree and replaced whole through `FETCH_HEAD.lock`.
+`remote set-head` uses the symbolic-ref transaction on either backend and
+`remote set-branches` replaces the config through `config.lock`.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `transport.refs-locked` | Ref locks (or `tables.list.lock`) are held and the pack is private. Refs, logs and `FETCH_HEAD` are old. |
+| `transport.ref-logged` | Files refs: the pack is visible and this reference's reflog has its new line, but the reference is old and its lock remains. |
+| `transport.fetch-head-before-rename` | Refs and reflogs are new. `FETCH_HEAD.lock` holds the complete new records; `FETCH_HEAD` is old. |
