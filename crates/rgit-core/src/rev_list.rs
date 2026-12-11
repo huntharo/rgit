@@ -60,7 +60,7 @@ pub enum Order {
 }
 
 /// An object filter for `--objects` walks (`--filter=<spec>`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ObjectFilter {
     /// Omit every blob.
     BlobNone,
@@ -68,31 +68,183 @@ pub enum ObjectFilter {
     BlobLimit(u64),
     /// Omit trees and blobs at this depth from the root tree or deeper.
     TreeDepth(u64),
+    /// Omit blobs outside the non-cone sparse-checkout patterns stored in
+    /// the named repository blob (`sparse:oid=<blob-ish>`).
+    SparseOid(Vec<u8>),
+    /// Omit an object when any sub-filter omits it (`combine:<f1>+<f2>`).
+    Combine(Vec<ObjectFilter>),
 }
 
+/// Characters a `combine:` sub-filter must percent-encode.
+const RESERVED: &[u8] = b"~`!@#$^&*()[]{}\\;'\",<>?";
+
 impl ObjectFilter {
-    /// Parse `blob:none`, `blob:limit=<n>[kmg]` or `tree:<depth>`.
+    /// Parse `blob:none`, `blob:limit=<n>[kmg]`, `tree:<depth>`,
+    /// `sparse:oid=<blob-ish>` or `combine:<f1>+<f2>[+...]`.
     pub fn parse(spec: &str) -> Option<Self> {
-        if spec == "blob:none" {
-            return Some(Self::BlobNone);
+        Self::parse_spec(spec).ok()
+    }
+
+    /// Parse a filter specification, returning Git's diagnostic on failure.
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        Self::parse_nested(spec.as_bytes(), 0)
+    }
+
+    fn parse_nested(spec: &[u8], depth: usize) -> Result<Self, String> {
+        let invalid = || format!("invalid filter-spec '{}'", String::from_utf8_lossy(spec));
+        if depth > 16 {
+            return Err(invalid());
         }
-        if let Some(limit) = spec.strip_prefix("blob:limit=") {
-            let (digits, scale) = match limit.as_bytes().last()?.to_ascii_lowercase() {
+        if spec == b"blob:none" {
+            return Ok(Self::BlobNone);
+        }
+        if let Some(limit) = spec.strip_prefix(b"blob:limit=") {
+            let (digits, scale) = match limit.last().ok_or_else(invalid)?.to_ascii_lowercase() {
                 b'k' => (&limit[..limit.len() - 1], 1024),
                 b'm' => (&limit[..limit.len() - 1], 1024 * 1024),
                 b'g' => (&limit[..limit.len() - 1], 1024 * 1024 * 1024),
                 _ => (limit, 1),
             };
-            return digits
-                .parse::<u64>()
-                .ok()?
-                .checked_mul(scale)
-                .map(Self::BlobLimit);
+            return std::str::from_utf8(digits)
+                .ok()
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .and_then(|value| value.checked_mul(scale))
+                .map(Self::BlobLimit)
+                .ok_or_else(invalid);
         }
-        spec.strip_prefix("tree:")?
-            .parse::<u64>()
-            .ok()
-            .map(Self::TreeDepth)
+        if let Some(depth) = spec.strip_prefix(b"tree:") {
+            return std::str::from_utf8(depth)
+                .ok()
+                .and_then(|depth| depth.parse::<u64>().ok())
+                .map(Self::TreeDepth)
+                .ok_or_else(invalid);
+        }
+        if let Some(oid) = spec.strip_prefix(b"sparse:oid=") {
+            return Ok(Self::SparseOid(oid.to_vec()));
+        }
+        if spec.starts_with(b"sparse:path=") {
+            return Err("sparse:path filters support has been dropped".to_owned());
+        }
+        if let Some(list) = spec.strip_prefix(b"combine:") {
+            if list.is_empty() {
+                return Err("expected something after combine:".to_owned());
+            }
+            let mut filters = Vec::new();
+            for part in list.split(|&byte| byte == b'+') {
+                if part.is_empty() {
+                    continue;
+                }
+                if let Some(&byte) = part.iter().find(|byte| RESERVED.contains(byte)) {
+                    return Err(format!(
+                        "must escape char in sub-filter-spec: '{}'",
+                        char::from(byte)
+                    ));
+                }
+                let decoded = percent_decode(part).ok_or_else(|| {
+                    format!("invalid filter-spec '{}'", String::from_utf8_lossy(part))
+                })?;
+                filters.push(Self::parse_nested(&decoded, depth + 1)?);
+            }
+            if filters.is_empty() {
+                return Err("expected something after combine:".to_owned());
+            }
+            return Ok(Self::Combine(filters));
+        }
+        Err(invalid())
+    }
+}
+
+fn percent_decode(part: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(part.len());
+    let mut bytes = part.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte != b'%' {
+            out.push(byte);
+            continue;
+        }
+        let digit = |byte: Option<&u8>| char::from(*byte?).to_digit(16);
+        let high = digit(bytes.next())?;
+        let low = digit(bytes.next())?;
+        out.push(u8::try_from(high * 16 + low).ok()?);
+    }
+    Some(out)
+}
+
+/// A filter flattened for the object walk. Combination is an intersection,
+/// so the strictest blob size and tree depth win and every sparse rule set
+/// must select a blob.
+struct CompiledFilter {
+    /// Omit blobs of at least this many bytes (`blob:none` is zero).
+    blob_limit: Option<u64>,
+    max_depth: Option<u64>,
+    sparse: Vec<crate::write::SparseFilterRules>,
+}
+
+/// The largest sparse pattern blob a `sparse:oid` filter reads.
+const SPARSE_FILTER_LIMIT: usize = 8 * 1024 * 1024;
+
+impl CompiledFilter {
+    fn compile(
+        repo: &Repository,
+        objects: &mut InspectionObjects,
+        filter: &ObjectFilter,
+    ) -> Result<Self, Error> {
+        let mut compiled = Self {
+            blob_limit: None,
+            max_depth: None,
+            sparse: Vec::new(),
+        };
+        compiled.add(repo, objects, filter)?;
+        Ok(compiled)
+    }
+
+    fn add(
+        &mut self,
+        repo: &Repository,
+        objects: &mut InspectionObjects,
+        filter: &ObjectFilter,
+    ) -> Result<(), Error> {
+        let min = |slot: &mut Option<u64>, value: u64| {
+            *slot = Some(slot.map_or(value, |old| old.min(value)));
+        };
+        match filter {
+            ObjectFilter::BlobNone => min(&mut self.blob_limit, 0),
+            ObjectFilter::BlobLimit(limit) => min(&mut self.blob_limit, *limit),
+            ObjectFilter::TreeDepth(depth) => min(&mut self.max_depth, *depth),
+            ObjectFilter::Combine(filters) => {
+                for filter in filters {
+                    self.add(repo, objects, filter)?;
+                }
+            }
+            ObjectFilter::SparseOid(spec) => {
+                // Git shows no trees when two sparse filters are combined;
+                // refuse that combination instead of guessing its output.
+                if !self.sparse.is_empty() {
+                    return Err(Error::UnsupportedCapability(
+                        "combining more than one sparse:oid filter",
+                    ));
+                }
+                let failure = |message: String| Error::Other(Box::new(RevisionError(message)));
+                let access = || {
+                    failure(format!(
+                        "unable to access sparse blob in '{}'",
+                        String::from_utf8_lossy(spec)
+                    ))
+                };
+                let id = repo.resolve(BStr::new(spec)).map_err(|_| access())?;
+                if !objects.contains_local(id).map_err(|_| access())? {
+                    return Err(access());
+                }
+                let (kind, data) = objects.read(id).map_err(|_| access())?;
+                if kind != ObjectKind::Blob || data.len() > SPARSE_FILTER_LIMIT {
+                    return Err(failure(format!(
+                        "unable to parse sparse filter data in {id}"
+                    )));
+                }
+                self.sparse.push(crate::write::SparseFilterRules::new(data));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -610,7 +762,7 @@ impl QueryWalk {
         &mut self,
         pending: Vec<(ListedObject, bool)>,
         seen: &mut HashSet<ObjectId>,
-        filter: Option<ObjectFilter>,
+        filter: Option<&CompiledFilter>,
         missing: MissingAction,
         absent: &mut Vec<ObjectId>,
     ) -> Result<Vec<ListedObject>, Error> {
@@ -621,10 +773,18 @@ impl QueryWalk {
             .rev()
             .map(|(item, explicit)| (item, 0, explicit))
             .collect();
-        let max_depth = match filter {
-            Some(ObjectFilter::TreeDepth(depth)) => Some(depth),
-            _ => None,
-        };
+        let max_depth = filter.and_then(|filter| filter.max_depth);
+        let blob_limit = filter.and_then(|filter| filter.blob_limit);
+        let sparse = filter
+            .map(|filter| {
+                filter
+                    .sparse
+                    .iter()
+                    .map(|rules| rules.matcher())
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
         while let Some((mut item, depth, explicit)) = stack.pop() {
             let revisit = seen.contains(&item.id);
             if revisit {
@@ -689,8 +849,7 @@ impl QueryWalk {
                         }
                         let child_depth = depth + 1;
                         if max_depth.is_some_and(|limit| child_depth >= limit)
-                            || filter == Some(ObjectFilter::BlobNone)
-                                && entry.mode != TreeMode::Tree
+                            || blob_limit == Some(0) && entry.mode != TreeMode::Tree
                         {
                             continue;
                         }
@@ -711,12 +870,18 @@ impl QueryWalk {
                 }
                 ObjectKind::Blob => {
                     omit = !explicit
-                        && match filter {
-                            Some(ObjectFilter::BlobNone) => true,
-                            Some(ObjectFilter::BlobLimit(limit)) => data.len() as u64 >= limit,
-                            Some(ObjectFilter::TreeDepth(limit)) => depth >= limit,
-                            None => false,
-                        };
+                        && (blob_limit.is_some_and(|limit| data.len() as u64 >= limit)
+                            || max_depth.is_some_and(|limit| depth >= limit)
+                            || !sparse.is_empty() && {
+                                let mut selected = true;
+                                for rules in &sparse {
+                                    if !rules.includes(&item.name)? {
+                                        selected = false;
+                                        break;
+                                    }
+                                }
+                                !selected
+                            });
                 }
             }
             if !omit && seen.insert(item.id) {
@@ -1120,10 +1285,15 @@ impl Repository {
                     false,
                 ));
             }
+            let compiled = options
+                .filter
+                .as_ref()
+                .map(|filter| CompiledFilter::compile(self, &mut walk.objects, filter))
+                .transpose()?;
             walk.list_objects(
                 positive,
                 &mut seen,
-                options.filter,
+                compiled.as_ref(),
                 options.missing,
                 &mut missing,
             )?

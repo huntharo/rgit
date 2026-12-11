@@ -219,6 +219,43 @@ impl SparseMatcher<'_> {
     }
 }
 
+/// Non-cone sparse-checkout rules read from a repository blob for
+/// `--filter=sparse:oid=<blob-ish>` object walks.
+pub(crate) struct SparseFilterRules {
+    projection: Projection,
+}
+
+impl SparseFilterRules {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            projection: Projection {
+                enabled: true,
+                cone: false,
+                sparse: false,
+                bytes,
+            },
+        }
+    }
+
+    pub(crate) fn matcher(&self) -> Result<SparseFilterMatcher<'_>, Error> {
+        Ok(SparseFilterMatcher {
+            matcher: self.projection.matcher(false)?,
+        })
+    }
+}
+
+pub(crate) struct SparseFilterMatcher<'a> {
+    matcher: Matcher<'a>,
+}
+
+impl SparseFilterMatcher<'_> {
+    /// Whether a blob at `path` (relative to the root tree) is selected.
+    pub(crate) fn includes(&self, path: &[u8]) -> Result<bool, Error> {
+        let mut budget = glob::budget();
+        self.matcher.includes(path, false, &mut budget)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SparsePaths {
     pub(super) outside: BTreeSet<Vec<u8>>,

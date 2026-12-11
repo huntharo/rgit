@@ -3552,6 +3552,72 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::split_index_untr_and_pathspec_magic_round_trip_with_c_git"
+    },
+    "REQ-PARITY-950": {
+      "statement": "Bisect start --no-checkout keeps HEAD, index and worktree untouched, records the candidate in BISECT_HEAD (a file or a reftable pseudo-ref), marks it when no revision is given, tests it under bisect run and removes it on reset.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::bisect_no_checkout_tolerates_dirty_worktrees_and_marks_bisect_head"
+    },
+    "REQ-PARITY-951": {
+      "statement": "Bisect --no-checkout, --first-parent and -- <pathspec> sessions write BISECT_HEAD, BISECT_FIRST_PARENT, BISECT_NAMES and BISECT_LOG, test the same candidates and report the same first bad commit or no testable commit as C Git across SHA-1/SHA-256 and files/reftable, including sessions mixed between rgit and C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::bisect_modes_and_pathspecs_match_c_git_across_formats"
+    },
+    "REQ-PARITY-952": {
+      "statement": "Bisect replay reproduces C Git's state from a saved log and refuses malformed, unsupported, unresolvable or session-replacing scripts before the first write.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::bisect_replay_matches_c_git_and_refuses_malformed_scripts_before_writing"
+    },
+    "REQ-PARITY-953": {
+      "statement": "Interrupted no-checkout and path-limited bisect transitions recover in a fresh process at every persisted failpoint to the state C Git writes, on both reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::bisect_no_checkout_and_path_sessions_recover_each_persisted_transition"
+    },
+    "REQ-PARITY-954": {
+      "statement": "Native APFS live and final-unmap gates: a no-checkout bisect leaves a dirty shared mapping untouched while recording BISECT_HEAD, and a checkout bisect refuses it before writing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::native_apfs_live_and_final_unmap_bisect_no_checkout_and_paths"
+    },
+    "REQ-PARITY-955": {
+      "statement": "Bisect chooses the same candidate sequence as C Git on seeded random merge DAGs with distinct commit dates across SHA-1/SHA-256 and files/reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::bisect_candidates_match_c_git_on_seeded_merge_dags"
+    },
+    "REQ-PARITY-957": {
+      "statement": "rev-list --objects with sparse:oid and combine: filters, including percent-encoded and nested sub-filters, matches C Git output, diagnostics and exit codes across SHA-1/SHA-256 and files/reftable; absent, non-blob and oversized pattern objects fail closed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::combine_and_sparse_oid_filters_match_c_git"
+    },
+    "REQ-PARITY-958": {
+      "statement": "A combined object filter selects exactly the intersection of its sub-filters regardless of grouping, order or encoding, and matches C Git byte for byte.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::combined_filters_are_associative_commutative_intersections"
+    },
+    "REQ-PARITY-959": {
+      "statement": "branch -v and -vv combined with --merged, --no-merged, --contains, --no-contains, --points-at, --sort and -i match C Git alignment, upstream decoration, subjects, detached HEAD ordering and color across SHA-1/SHA-256 and files/reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::branch_verbose_with_ancestry_and_sort_filters_matches_c_git"
+    },
+    "REQ-PARITY-960": {
+      "statement": "format-patch --base=auto and format.useAutoBase derive the base from the current branch's upstream and emit C Git's base-commit and prerequisite-patch-id trailers or its exact failure.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/bisect_filters_branch_base.rs::format_patch_auto_base_matches_c_git"
+    },
+    "REQ-PARITY-956": {
+      "statement": "The bisect midpoint picks C Git's candidate on every five-node DAG with skip and pathspec-relevance masks: a halving merge first, then the oldest halving non-root commit, else the largest min(w, n - w).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/bisect.rs::midpoint_matches_transitive_closure_for_every_five_node_dag"
     }
   }
 }

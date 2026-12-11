@@ -58,6 +58,7 @@ mod rm_mv;
 mod sparse_checkout;
 mod stash;
 mod submodule;
+pub(crate) use sparse_checkout::SparseFilterRules;
 pub use sparse_checkout::{SparseAction, SparseOptions};
 pub(crate) use submodule::checkout_clone as checkout_gitlink_clone;
 pub use submodule::{

@@ -85,18 +85,34 @@ fn bisect_session(root: &Path, base: &str, tree: &str, branching: bool, seed: u6
             .difference(&excluded)
             .copied()
             .collect();
-        let candidate = range
-            .iter()
-            .copied()
-            .filter(|node| !skipped.contains(node))
-            .min_by_key(|&node| {
-                let count = closure(&parents, node).intersection(&range).count();
+        // C Git's choice (PWR-553): a merge whose weight halves the range
+        // wins, then the oldest halving non-root commit; else the largest
+        // min(w, n - w), preferring the older commit on ties.
+        let weight = |node: usize| closure(&parents, node).intersection(&range).count();
+        let eligible = || range.iter().copied().filter(|node| !skipped.contains(node));
+        let halfway = |merges: bool| {
+            eligible()
+                .filter(|&node| {
+                    let inside = parents[node]
+                        .iter()
+                        .filter(|parent| range.contains(parent))
+                        .count();
+                    inside > 0
+                        && (inside > 1) == merges
+                        && (2 * weight(node)).abs_diff(range.len()) <= 1
+                })
+                .min_by_key(|&node| (weight(node), &commits[node]))
+        };
+        let candidate = halfway(true).or_else(|| halfway(false)).or_else(|| {
+            eligible().min_by_key(|&node| {
+                let count = weight(node);
                 (
                     std::cmp::Reverse(count.min(range.len() - count)),
                     count,
                     &commits[node],
                 )
-            });
+            })
+        });
         let context =
             format!("branching={branching}, seed={seed:#x}, step={step}, output={output:?}");
         let stdout = String::from_utf8(output.stdout.clone())?;

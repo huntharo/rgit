@@ -604,13 +604,58 @@ pub(crate) fn branch(
     } else if args.lists_branches()
         && (args.format.is_some() || args.ignore_case || args.filters.needs_engine())
     {
-        if args.format.is_none() && args.verbose > 0 {
-            return Err(
-                "branch -v with --sort, --points-at, --no-contains or -i is unsupported".into(),
-            );
-        }
         let locals = args.all || !args.remotes;
         let remotes = args.all || args.remotes;
+        if args.format.is_none() && args.verbose > 0 {
+            // The engine selects and orders the rows; the verbose renderer
+            // decorates them exactly as an unfiltered listing does.
+            let repo = read()?;
+            let mut order = Vec::new();
+            crate::ref_format::run(
+                &repo,
+                &crate::ref_format::Listing {
+                    source: rgit_core::ref_format::RefSource::Branches { locals, remotes },
+                    format: "%(refname)",
+                    filters: &args.filters,
+                    ignore_case: args.ignore_case,
+                    count: None,
+                    patterns: &names.iter().map(|name| name.to_vec()).collect::<Vec<_>>(),
+                    directory,
+                    overrides,
+                },
+                &mut order,
+            )?;
+            let rows = repo.list_branches(&BranchSelection {
+                locals,
+                remotes,
+                patterns: &[],
+                merged: None,
+                contains: None,
+                verbose: true,
+            })?;
+            let mut keyed: std::collections::HashMap<Vec<u8>, _> = rows
+                .into_iter()
+                .map(|row| {
+                    let key = if row.refname == b"HEAD" {
+                        row.name.clone()
+                    } else {
+                        row.refname.clone()
+                    };
+                    (key, row)
+                })
+                .collect();
+            let selected = order
+                .split(|&byte| byte == b'\n')
+                .filter_map(|line| keyed.remove(line))
+                .collect::<Vec<_>>();
+            let color = args
+                .color
+                .mode(b"branch", directory, Some(&repo), overrides)?
+                .enabled();
+            print_branches(&repo, args, color, selected, out)?;
+            out.flush()?;
+            return Ok(0);
+        }
         let default = if args.all {
             "%(if)%(HEAD)%(then)* %(else)  %(end)%(if:equals=refs/remotes)%(refname:rstrip=-2)%(then)%(refname:lstrip=1)%(else)%(refname:lstrip=2)%(end)%(if)%(symref)%(then) -> %(symref:short)%(end)"
         } else {
@@ -659,57 +704,7 @@ pub(crate) fn branch(
             verbose: args.verbose > 0,
         };
         let items = repo.list_branches(&options)?;
-        let width = items
-            .iter()
-            .map(|row| display_width(&row.name))
-            .max()
-            .unwrap_or(0);
-        for row in items {
-            out.write_all(if row.current { b"* " } else { b"  " })?;
-            let style: Option<&[u8]> = if !color {
-                None
-            } else if row.current {
-                Some(b"\x1b[32m")
-            } else if args.remotes || row.name.starts_with(b"remotes/") {
-                Some(b"\x1b[31m")
-            } else {
-                None
-            };
-            crate::terminal::paint(out, style, &row.name)?;
-            if args.verbose > 0 {
-                for _ in display_width(&row.name)..width {
-                    out.write_all(b" ")?;
-                }
-            }
-            if let Some(target) = row.symbolic {
-                out.write_all(b" -> ")?;
-                out.write_all(&target)?;
-            } else if args.verbose > 0 {
-                write!(out, " {} ", repo.abbreviate(row.id)?)?;
-                if let Some(tracking) = row.tracking {
-                    let detail = match tracking.counts {
-                        Some((0, 0)) => String::new(),
-                        Some((ahead, 0)) => format!("ahead {ahead}"),
-                        Some((0, behind)) => format!("behind {behind}"),
-                        Some((ahead, behind)) => format!("ahead {ahead}, behind {behind}"),
-                        None if args.verbose > 1 => "gone".to_string(),
-                        None => String::new(),
-                    };
-                    if args.verbose > 1 || !detail.is_empty() {
-                        out.write_all(b"[")?;
-                        if args.verbose > 1 {
-                            out.write_all(&tracking.name)?;
-                            if !detail.is_empty() {
-                                out.write_all(b": ")?;
-                            }
-                        }
-                        write!(out, "{detail}] ")?;
-                    }
-                }
-                out.write_all(&row.subject)?;
-            }
-            writeln!(out)?;
-        }
+        print_branches(&repo, args, color, items, out)?;
         0
     } else {
         let (name, start) = match names.as_slice() {
@@ -722,6 +717,77 @@ pub(crate) fn branch(
     };
     out.flush()?;
     Ok(output)
+}
+
+fn print_branches(
+    repo: &Repository,
+    args: &BranchArgs,
+    color: bool,
+    items: Vec<rgit_core::BranchListing>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let width = items
+        .iter()
+        .map(|row| display_width(&row.name))
+        .max()
+        .unwrap_or(0);
+    for row in items {
+        out.write_all(if row.current { b"* " } else { b"  " })?;
+        let style: Option<&[u8]> = if !color {
+            None
+        } else if row.current {
+            Some(b"\x1b[32m")
+        } else if args.remotes || row.name.starts_with(b"remotes/") {
+            Some(b"\x1b[31m")
+        } else {
+            None
+        };
+        // Git pads the name inside the color span and always resets it.
+        if let Some(style) = style {
+            out.write_all(style)?;
+        }
+        out.write_all(&row.name)?;
+        if args.verbose > 0 {
+            for _ in display_width(&row.name)..width {
+                out.write_all(b" ")?;
+            }
+        }
+        if color {
+            out.write_all(b"\x1b[m")?;
+        }
+        if let Some(target) = row.symbolic {
+            out.write_all(b" -> ")?;
+            out.write_all(&target)?;
+        } else if args.verbose > 0 {
+            write!(out, " {} ", repo.abbreviate(row.id)?)?;
+            if let Some(tracking) = row.tracking {
+                let detail = match tracking.counts {
+                    Some((0, 0)) => String::new(),
+                    Some((ahead, 0)) => format!("ahead {ahead}"),
+                    Some((0, behind)) => format!("behind {behind}"),
+                    Some((ahead, behind)) => format!("ahead {ahead}, behind {behind}"),
+                    None => "gone".to_string(),
+                };
+                if args.verbose > 1 || !detail.is_empty() {
+                    out.write_all(b"[")?;
+                    if args.verbose > 1 {
+                        crate::terminal::paint(
+                            out,
+                            color.then_some(b"\x1b[34m".as_slice()),
+                            &tracking.name,
+                        )?;
+                        if !detail.is_empty() {
+                            out.write_all(b": ")?;
+                        }
+                    }
+                    write!(out, "{detail}] ")?;
+                }
+            }
+            out.write_all(&row.subject)?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn display_width(bytes: &[u8]) -> usize {
