@@ -332,9 +332,9 @@ fn refuses_external_filters_and_combined_conflicts() -> Result {
             }]
         );
         // Worktree patches render the conflict as a combined diff; staged
-        // conflicts have no patch form.
+        // conflicts are named without a patch, as C Git does.
         if cached {
-            assert!(repo.diff_patch(cached).is_err());
+            assert_eq!(repo.diff_patch(cached)?, b"* Unmerged path text\n");
         } else {
             assert!(repo.diff_patch(cached)?.starts_with(b"diff --cc text\n"));
         }

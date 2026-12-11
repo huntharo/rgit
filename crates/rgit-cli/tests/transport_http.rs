@@ -521,6 +521,7 @@ fn smart_http_c_git_oracle() -> Result {
             &[PushRef {
                 source: b"main",
                 destination: b"refs/heads/main",
+                force: false,
             }],
             &options,
         )?;
@@ -542,10 +543,12 @@ fn smart_http_c_git_oracle() -> Result {
                 PushRef {
                     source: b"main",
                     destination: b"refs/heads/main",
+                    force: false,
                 },
                 PushRef {
                     source: b"main",
                     destination: b"refs/heads/reject",
+                    force: false,
                 },
             ],
             &options,
@@ -727,6 +730,7 @@ fn smart_https_requires_trusted_certificate_and_matching_hostname() -> Result {
             &[PushRef {
                 source: b"main",
                 destination: b"refs/heads/main",
+                force: false,
             }],
             &verified,
         )?;

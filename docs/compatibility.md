@@ -60,7 +60,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
 | `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
-| `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
+| `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. A leading `+` on a refspec forces that destination alone. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 
 `-C` accepts one directory. A rev-parse invocation can combine queries. Other
 commands/options fail explicitly. JSON output and full Git
@@ -1735,7 +1735,7 @@ boundaries are `update-index.before-publish`,
 | Invocation | Contract |
 | --- | --- |
 | `ls-files [-c] [-o] [-i] [-m] [-d] [-u] [-k] [-s] [-t\|-v] [--exclude-standard] [-x <pattern>]... [-X <file>]... [--directory [--no-empty-directory]] [--full-name] [--abbrev[=<n>]] [-z] [--eol] [<pathspec>...]` | Others, then killed paths, then index rows (cached, deleted, modified). `-t` tags rows `?`, `K`, `H`, `M` (unmerged), `S` (skip-worktree), `R` (deleted) and `C` (modified); `-v` lowercases tags of assume-unchanged entries. Paths display relative to the `-C` directory unless `--full-name`. `-i` needs `-o` or `-c` and an exclude source, with C Git's diagnostics. |
-| `cherry-pick\|revert [-n\|--no-commit] [-m\|--mainline <n>] <commit>...` | A merge needs `-m`; `-m <n>` diffs against parent `n`. A non-merge or root commit accepts only `-m 1`. A missing `-m` or parent reports C Git's `error:`/`fatal: <command> failed` lines and exits 128. `revert -m` of a merge adds C Git's "reversing changes made to <parent>" text. |
+| `cherry-pick\|revert [-n\|--no-commit] [-m\|--mainline <n>] <commit>...` | A merge needs `-m`; `-m <n>` diffs against parent `n`. A non-merge or root commit accepts only `-m 1`. A missing `-m` or parent reports C Git's `error:`/`fatal: <command> failed` lines and exits 128. `revert -m` of a merge adds C Git's "reversing changes made to <parent>" text. A pick whose result equals `HEAD` is dropped without a commit and exits 0, as rebase does; C Git stops with "The previous cherry-pick is now empty" and exits 1. |
 | `merge-base [-a] <commit> <commit>...` | Best common ancestors of the first commit and a hypothetical merge of the others. |
 | `merge-base [-a] --octopus <commit>...`, `--independent <commit>...` | Folded n-way bases; the given commits not reachable from another, in first-seen order. |
 | `merge-base --fork-point <ref> [<commit>]` | Uses the reference's current value and its reflog values on files and reftable backends. Prints a best common ancestor only when it is one of those values, otherwise exits 1. A missing reference prints `No such ref: '<ref>'` and exits 128. |
@@ -2156,7 +2156,10 @@ are outside this contract. Line alignment can differ on ambiguous edits.
 It supports two-dot and symmetric ranges, octopus merges, decoration, custom
 formats and count limits. After the history walk, lane work is proportional
 to the active width for each row. Complex crossings can use a different
-layout from C Git. Shallow boundaries end the displayed parent edges.
+layout from C Git: after a collapsing row, C Git keeps a merging lane
+diagonal (`* / <commit>`) where rgit draws it straight (`* | <commit>`), and
+C Git compresses an octopus merge whose first parent joins a lane to its
+left. Shallow boundaries end the displayed parent edges.
 
 `log` and `show` accept `--pretty=` and `--format=` with the `oneline`,
 `short`, `medium`, `full`, `fuller`, `raw` and `reference` presets and
@@ -2392,7 +2395,11 @@ directory.
 for `merge`, `cherry-pick`, `revert`, `rebase`, `merge-tree` and `am -3`; an
 unknown value is refused before any write. `merge` and `zdiff3` move lines
 both sides share at the start or end of a conflict outside the markers;
-`diff3` keeps both sides whole. `diff3` and `zdiff3` add the base range after
+`diff3` keeps both sides whole. Like C Git, the `merge` style also splits a
+conflict at every run of lines both sides share, then joins conflicts that
+at most three shared lines, and no clean change from either side, separate;
+the joined markers carry those lines on both sides. Rerere conflict IDs are
+computed from this text, so `rr-cache` entries interchange with C Git. `diff3` and `zdiff3` add the base range after
 `|||||||` with Git's labels: the abbreviated merge base for merges and
 `merge-tree`, `parent of <commit> (<subject>)` for cherry-pick and rebase,
 `<commit> (<subject>)` for revert and `constructed fake ancestor` for `am -3`.
@@ -2410,8 +2417,17 @@ deleted worktree file prints its `deleted file mode` header. `diff <merge>
 <parent>...` and `diff <merge>^!` compare a result commit with two to 32
 parents and show only paths that differ from every parent. `--cc` omits each
 run of changes (separated by fewer than the context length of unchanged
-lines) in which the result matches one parent; `-c` shows them. Combined
-diffs of added, deleted, special or binary files are refused. Line alignment
+lines) in which the result matches one parent; `-c` shows them. A binary
+unmerged path prints its header, index line and `Binary files differ`.
+Combined hunks end an unterminated line without Git's two-way
+`\ No newline at end of file` marker, as C Git does. `diff --check` checks
+an unmerged path's "ours" stage against its worktree file and exits 2 on
+leftover conflict markers. Against a tree (`diff HEAD`), an unmerged path's
+worktree file is compared like any other; against the index (`diff
+--cached`), a patch names it as `* Unmerged path <path>`. Statistics and raw
+listings of unmerged paths against the index or worktree are refused.
+Combined merge-commit diffs of added, deleted, special or binary files are
+refused. Line alignment
 uses rgit's diff engine, so inputs with repeated lines may align differently
 from C Git; inputs with unique lines match.
 

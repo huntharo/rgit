@@ -365,8 +365,25 @@ impl Repository {
                             }
                         }
                     };
-                    if entry.stage != 0 {
-                        if style == HistoryDiff::Patch
+                    if entry.stage != 0 && matches!(source, TreeToWorktree(_)) {
+                        // Against a tree, Git compares an unmerged path's
+                        // worktree file like any other; a missing file is a
+                        // deletion.
+                        if unmerged_worktree.contains_key(entry.path) {
+                            continue;
+                        }
+                        if let Some((version, _)) = worktree.version_row(entry, false, None)? {
+                            let mut current = entry.to_index_entry();
+                            current.stage = 0;
+                            current.mode = version.mode;
+                            current.id = version.id;
+                            current.intent_to_add = false;
+                            working.push(current);
+                            versions.insert(entry.path.to_vec(), version);
+                        }
+                        unmerged_worktree.insert(entry.path.to_vec(), None);
+                    } else if entry.stage != 0 {
+                        if (style == HistoryDiff::Patch || request.check)
                             && matches!(source, IndexToWorktree)
                             && !unmerged_worktree.contains_key(entry.path)
                         {
@@ -434,11 +451,20 @@ impl Repository {
             .map(|entry| entry.path.clone())
             .collect();
         let combined_worktree = style == HistoryDiff::Patch && matches!(source, IndexToWorktree);
-        if style != HistoryDiff::None && !conflicts.is_empty() && !combined_worktree {
+        // `--check` compares an unmerged path's "ours" stage with its file.
+        let check_worktree = request.check && matches!(source, IndexToWorktree);
+        // Against the index, Git names each unmerged path without a patch.
+        let unmerged_index =
+            style == HistoryDiff::Patch && matches!(source, HeadToIndex | TreeToIndex(_));
+        if style != HistoryDiff::None
+            && !conflicts.is_empty()
+            && !combined_worktree
+            && !unmerged_index
+        {
             return Err(Error::UnsupportedCapability("combined conflict patches"));
         }
         let mut stages = BTreeMap::<Vec<u8>, [Option<IndexEntry>; 3]>::new();
-        if combined_worktree {
+        if combined_worktree || check_worktree {
             for entry in new.iter().filter(|entry| conflicts.contains(&entry.path)) {
                 if let Some(slot) = stages
                     .entry(entry.path.clone())
@@ -645,18 +671,47 @@ impl Repository {
                 }
             } else {
                 report.different = true;
+                if change.code == b'U' && unmerged_index {
+                    report.diff.patch.extend_from_slice(b"* Unmerged path ");
+                    report.diff.patch.extend_from_slice(prefix);
+                    report.diff.patch.extend_from_slice(path);
+                    report.diff.patch.push(b'\n');
+                }
                 if change.code == b'U'
-                    && combined_worktree
+                    && (combined_worktree || check_worktree)
                     && let Some(stages) = stages.get(path)
                 {
-                    render_unmerged(
-                        &mut report.diff.patch,
-                        path,
-                        stages,
-                        unmerged_worktree.remove(path).flatten(),
-                        &mut objects,
-                        &options,
-                    )?;
+                    let current = unmerged_worktree.remove(path).flatten();
+                    if check_worktree && let Some(ours) = &stages[1] {
+                        let old = diff_blob(&mut objects, ours)?;
+                        let shown = [prefix, path].concat();
+                        report.check_rules = whitespace.rules(path)?;
+                        report_pair(
+                            &mut report,
+                            &DiffPair {
+                                from: &shown,
+                                to: &shown,
+                                old: Some(&old),
+                                new: current.as_ref(),
+                                rename: None,
+                                copy: false,
+                                dissimilarity: None,
+                            },
+                            shown.clone(),
+                            b'M',
+                            request,
+                        )?;
+                    }
+                    if combined_worktree {
+                        render_unmerged(
+                            &mut report.diff.patch,
+                            path,
+                            stages,
+                            current,
+                            &mut objects,
+                            &options,
+                        )?;
+                    }
                 }
             }
             if request.raw || style == HistoryDiff::Stat {
@@ -1966,26 +2021,28 @@ fn render_unmerged(
     let result_data = worktree
         .as_ref()
         .map_or(&[][..], |version| version.data.as_slice());
-    if parents
+    // Git reports a binary conflict without hunks, after its index line.
+    let binary = parents
         .iter()
-        .any(|parent| is_binary(&parent.data, result_data))
-    {
-        return Err(Error::UnsupportedCapability("binary combined diff"));
-    }
-    let hunks = crate::combined_diff::combined_hunks(
-        &[
-            crate::combined_diff::CombinedSide {
-                data: &parents[0].data,
-            },
-            crate::combined_diff::CombinedSide {
-                data: &parents[1].data,
-            },
-        ],
-        result_data,
-        dense,
-        request.content.context,
-        request.content.algorithm.unwrap_or_default(),
-    );
+        .any(|parent| is_binary(&parent.data, result_data));
+    let hunks = if binary {
+        Vec::new()
+    } else {
+        crate::combined_diff::combined_hunks(
+            &[
+                crate::combined_diff::CombinedSide {
+                    data: &parents[0].data,
+                },
+                crate::combined_diff::CombinedSide {
+                    data: &parents[1].data,
+                },
+            ],
+            result_data,
+            dense,
+            request.content.context,
+            request.content.algorithm.unwrap_or_default(),
+        )
+    };
     output.extend_from_slice(if dense {
         b"diff --cc ".as_slice()
     } else {
@@ -2030,6 +2087,10 @@ fn render_unmerged(
             )?;
         }
         Some(_) => {}
+    }
+    if binary {
+        output.extend_from_slice(b"Binary files differ\n");
+        return Ok(());
     }
     output.extend_from_slice(b"--- a/");
     output.extend_from_slice(&label);
