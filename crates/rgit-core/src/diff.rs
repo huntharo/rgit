@@ -90,6 +90,38 @@ pub struct DiffReport {
     pub different: bool,
     /// Whitespace classes for the pair being reported by `--check`.
     pub(crate) check_rules: crate::diff_options::WhitespaceRules,
+    /// Per destination path, bytes removed from the source plus bytes added
+    /// to the destination, ignoring moved chunks (`--dirstat=changes`).
+    /// Filled for statistics requests.
+    pub damage: Vec<(Vec<u8>, usize)>,
+}
+
+/// Bytes not carried from `old` to `new`, counted in newline- or 64-byte-
+/// delimited chunks so reordered lines cost nothing.
+pub fn change_damage(old: &[u8], new: &[u8]) -> usize {
+    fn chunks(data: &[u8]) -> BTreeMap<&[u8], usize> {
+        let mut counts = BTreeMap::new();
+        let mut start = 0;
+        for (index, &byte) in data.iter().enumerate() {
+            if byte == b'\n' || index + 1 - start == 64 {
+                *counts.entry(&data[start..=index]).or_default() += 1;
+                start = index + 1;
+            }
+        }
+        if start < data.len() {
+            *counts.entry(&data[start..]).or_default() += 1;
+        }
+        counts
+    }
+    let source = chunks(old);
+    let destination = chunks(new);
+    let copied: usize = source
+        .iter()
+        .map(|(chunk, &count)| {
+            destination.get(chunk).map_or(0, |&other| count.min(other)) * chunk.len()
+        })
+        .sum();
+    (old.len() - copied) + (new.len() - copied)
 }
 
 impl Repository {
@@ -751,6 +783,9 @@ pub(crate) fn report_pair(
             if let Some(text) = &text {
                 text.count(&mut row);
             }
+            report
+                .damage
+                .push((pair.to.to_vec(), change_damage(old, new)));
             report.diff.stats.push(row.clone());
             stat = Some(row);
         }

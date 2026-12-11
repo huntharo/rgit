@@ -305,7 +305,11 @@ impl Format<'_> {
         Ok(short)
     }
 
-    fn separates(&self) -> bool {
+    pub(crate) fn is_oneline(&self) -> bool {
+        matches!(self.layout, Layout::Oneline)
+    }
+
+    pub(crate) fn separates(&self) -> bool {
         matches!(
             self.layout,
             Layout::Short | Layout::Medium | Layout::Full | Layout::Fuller | Layout::Raw

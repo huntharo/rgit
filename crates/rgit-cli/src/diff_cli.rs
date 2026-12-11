@@ -21,6 +21,7 @@ use rgit_core::{
 use crate::{
     Result, investigation, os_bytes, pretty, rename_threshold, write_entry_path, write_quoted_path,
 };
+use rgit_core::diff_options::{WordSegment, word_segments};
 
 #[derive(Args)]
 #[group(skip)]
@@ -65,26 +66,38 @@ impl SimilarityArgs {
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct DiffArgs {
+    // Only flattened groups live here: clap builds each group in its own
+    // frame, so a parse never holds this builder and a large child at once.
     #[command(flatten)]
     output: DiffOutput,
     #[command(flatten)]
+    summaries: DiffSummaries,
+    #[command(flatten)]
     content: DiffContent,
+    #[command(flatten)]
+    similarity: SimilarityArgs,
+    #[command(flatten)]
+    selection: DiffSelection,
+    #[command(flatten)]
+    drivers: DiffDrivers,
+    #[command(flatten)]
+    merges: CombinedArgs,
+}
+
+/// What to compare and which renames, filters and submodules apply.
+#[derive(Args)]
+#[group(skip)]
+struct DiffSelection {
     #[arg(long, alias = "staged", conflicts_with = "no_index")]
     cached: bool,
     #[arg(long, overrides_with = "find_renames")]
     no_renames: bool,
     #[arg(short = 'M', long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "no_renames")]
     find_renames: Option<String>,
-    #[command(flatten)]
-    similarity: SimilarityArgs,
     #[arg(long)]
     diff_filter: Option<String>,
     #[arg(long)]
     no_index: bool,
-    #[command(flatten)]
-    drivers: DiffDrivers,
-    #[command(flatten)]
-    merges: CombinedArgs,
     #[arg(num_args = 0..=33)]
     revisions: Vec<OsString>,
     #[arg(last = true)]
@@ -118,6 +131,29 @@ struct CombinedArgs {
     combined: bool,
 }
 
+/// Statistics and summaries, which replace the patch unless `-p` is given.
+#[derive(Args)]
+#[group(skip)]
+struct DiffSummaries {
+    #[arg(long, conflicts_with = "diff_exclusive")]
+    stat: bool,
+    #[arg(long, conflicts_with = "diff_exclusive")]
+    numstat: bool,
+    #[arg(long, conflicts_with = "diff_exclusive")]
+    shortstat: bool,
+    #[arg(long, conflicts_with = "diff_exclusive")]
+    summary: bool,
+    #[arg(long, conflicts_with = "diff_exclusive", num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "PARAMS")]
+    dirstat: Option<String>,
+    #[arg(
+        short = 'p',
+        short_alias = 'u',
+        long = "patch",
+        conflicts_with = "diff_exclusive"
+    )]
+    patch: bool,
+}
+
 #[derive(Args)]
 #[group(skip)]
 struct DiffOutput {
@@ -133,12 +169,6 @@ struct DiffOutput {
     exit_code: bool,
     #[arg(short = 'z')]
     nul: bool,
-    #[arg(long, conflicts_with = "diff_exclusive")]
-    stat: bool,
-    #[arg(long, conflicts_with = "diff_exclusive")]
-    numstat: bool,
-    #[arg(long, conflicts_with = "diff_exclusive")]
-    shortstat: bool,
     #[arg(long, conflicts_with = "diff_exclusive")]
     raw: bool,
     #[arg(long)]
@@ -175,6 +205,16 @@ struct DiffContent {
     ignore_space_change: bool,
     #[arg(long)]
     ignore_blank_lines: bool,
+    #[arg(long)]
+    ignore_space_at_eol: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "plain", value_parser = ["plain", "porcelain", "none", "color"])]
+    word_diff: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordDiff {
+    Plain,
+    Porcelain,
 }
 
 impl DiffArgs {
@@ -184,10 +224,30 @@ impl DiffArgs {
         overrides: &[OsString],
         out: &mut impl Write,
     ) -> Result<u8> {
-        let filter = DiffFilter::parse(self.diff_filter.as_deref().unwrap_or_default())?;
+        let filter = DiffFilter::parse(self.selection.diff_filter.as_deref().unwrap_or_default())?;
+        let word_diff = match self.content.word_diff.as_deref() {
+            None | Some("none") => None,
+            Some("plain") => Some(WordDiff::Plain),
+            Some("porcelain") => Some(WordDiff::Porcelain),
+            Some(_) => return Err("unsupported capability: --word-diff=color".into()),
+        };
+        let dirstat = self
+            .summaries
+            .dirstat
+            .as_deref()
+            .map(Dirstat::parse)
+            .transpose()?;
+        let summaries = self.summaries.stat
+            || self.summaries.numstat
+            || self.summaries.shortstat
+            || self.summaries.summary
+            || dirstat.is_some();
+        // Statistics replace the patch unless -p asks for both.
+        let also_patch =
+            summaries && self.summaries.patch && !self.output.quiet && !self.output.check;
         let style = if self.output.quiet || self.output.check {
             HistoryDiff::None
-        } else if self.output.stat || self.output.numstat || self.output.shortstat {
+        } else if summaries {
             HistoryDiff::Stat
         } else if self.output.name_only || self.output.name_status || self.output.raw {
             HistoryDiff::None
@@ -198,6 +258,8 @@ impl DiffArgs {
             Whitespace::All
         } else if self.content.ignore_space_change {
             Whitespace::Change
+        } else if self.content.ignore_space_at_eol {
+            Whitespace::AtEol
         } else {
             Whitespace::Exact
         };
@@ -208,16 +270,17 @@ impl DiffArgs {
                 rgit_core::Combined::Dense
             },
             style,
-            renames: if self.no_renames {
+            renames: if self.selection.no_renames {
                 None
             } else {
-                self.find_renames
+                self.selection
+                    .find_renames
                     .as_deref()
                     .map(rename_threshold)
                     .transpose()?
-                    .or(self.no_index.then_some(50))
+                    .or(self.selection.no_index.then_some(50))
             },
-            similarity: if self.no_renames {
+            similarity: if self.selection.no_renames {
                 SimilarityOptions {
                     rewrites: self.similarity.options()?.rewrites,
                     ..SimilarityOptions::default()
@@ -250,7 +313,7 @@ impl DiffArgs {
                 },
             },
             filter: &filter,
-            raw: self.output.raw || self.no_index && self.output.name_status,
+            raw: self.output.raw || self.selection.no_index && self.output.name_status,
             check: self.output.check && !self.output.quiet,
             submodule: SubmoduleFormat::Short,
             ignore_submodules: self
@@ -261,7 +324,7 @@ impl DiffArgs {
                 .transpose()?,
             whitespace: None,
         };
-        let repo = if self.no_index {
+        let repo = if self.selection.no_index {
             crate::external_git::discover(directory)?
         } else {
             Some(Repository::discover_history(directory)?)
@@ -281,8 +344,13 @@ impl DiffArgs {
             (None, Some(repo)) => repo.diff_submodule_format()?,
             (None, None) => SubmoduleFormat::Short,
         };
-        let (report, hash) = if self.no_index {
-            let inputs = self.revisions.iter().chain(&self.paths).collect::<Vec<_>>();
+        let (report, hash) = if self.selection.no_index {
+            let inputs = self
+                .selection
+                .revisions
+                .iter()
+                .chain(&self.selection.paths)
+                .collect::<Vec<_>>();
             let [left, right] = inputs.as_slice() else {
                 return Err("diff --no-index requires two paths".into());
             };
@@ -299,7 +367,7 @@ impl DiffArgs {
             if let Some(code) = self.combined_revisions(repo, directory, &request, out)? {
                 return Ok(code);
             }
-            let source = match (self.cached, self.revisions.as_slice()) {
+            let source = match (self.selection.cached, self.selection.revisions.as_slice()) {
                 (false, []) => DiffSource::IndexToWorktree,
                 (true, []) => DiffSource::HeadToIndex,
                 (true, [rev]) => DiffSource::TreeToIndex(os_bytes(rev)?),
@@ -307,7 +375,7 @@ impl DiffArgs {
                 (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
                 _ => return Err("diff --cached accepts at most one revision".into()),
             };
-            let paths = investigation::pathspecs(repo, directory, &self.paths)?;
+            let paths = investigation::pathspecs(repo, directory, &self.selection.paths)?;
             (
                 repo.diff_report(source, &paths, &request)?,
                 repo.object_hash(),
@@ -320,6 +388,26 @@ impl DiffArgs {
                 return Ok(129);
             }
         };
+        let patch_report = if also_patch && !self.selection.no_index {
+            let repo = repo.as_ref().ok_or("diff requires a repository")?;
+            let source = match (self.selection.cached, self.selection.revisions.as_slice()) {
+                (false, []) => DiffSource::IndexToWorktree,
+                (true, []) => DiffSource::HeadToIndex,
+                (true, [rev]) => DiffSource::TreeToIndex(os_bytes(rev)?),
+                (false, [rev]) => DiffSource::TreeToWorktree(os_bytes(rev)?),
+                (false, [left, right]) => DiffSource::Trees(os_bytes(left)?, os_bytes(right)?),
+                _ => return Err("diff --cached accepts at most one revision".into()),
+            };
+            let paths = investigation::pathspecs(repo, directory, &self.selection.paths)?;
+            let patch_request = DiffRequest {
+                style: HistoryDiff::Patch,
+                filter: &filter,
+                ..request
+            };
+            Some(repo.diff_report(source, &paths, &patch_request)?)
+        } else {
+            None
+        };
         for (path, reason) in &report.conversion_warnings {
             crate::line_ending_warning(path, reason);
         }
@@ -331,12 +419,45 @@ impl DiffArgs {
                     .color
                     .mode(b"diff", directory, repo.as_ref(), overrides)?
                     .enabled();
+            let color = color && word_diff.is_none();
             let moved = if color { moved } else { ColorMoved::No };
             self.print(&report, hash, out, color, moved)?;
+            let patch = match &patch_report {
+                Some(patch) => Some(patch.diff.patch.as_slice()),
+                None if !summaries && report.diff.stats.is_empty() => {
+                    Some(report.diff.patch.as_slice()).filter(|_| word_diff.is_some())
+                }
+                None => None,
+            };
+            if summaries && let Some(dirstat) = &dirstat {
+                dirstat.write(out, &report)?;
+            }
+            if self.summaries.summary {
+                write_summary(out, &report.raw)?;
+            }
+            if let Some(patch) = patch.filter(|patch| !patch.is_empty()) {
+                if summaries {
+                    out.write_all(b"\n")?;
+                }
+                match word_diff {
+                    Some(mode) => {
+                        out.write_all(&render_word_diff(patch, mode, request.content.algorithm))?
+                    }
+                    None => pretty::diff_colored(
+                        out,
+                        &rgit_core::log_show::CommitDiff {
+                            patch: patch.to_vec(),
+                            stats: Vec::new(),
+                        },
+                        color,
+                    )?,
+                }
+            }
         }
         out.flush()?;
         Ok(u8::from(
-            (self.output.quiet || self.output.exit_code || self.no_index) && report.different,
+            (self.output.quiet || self.output.exit_code || self.selection.no_index)
+                && report.different,
         ) | if self.output.check && !report.issues.is_empty() {
             2
         } else {
@@ -353,6 +474,7 @@ impl DiffArgs {
         out: &mut impl Write,
     ) -> Result<Option<u8>> {
         let mut revisions: Vec<Vec<u8>> = self
+            .selection
             .revisions
             .iter()
             .map(|revision| os_bytes(revision).map(|bytes| bytes.to_vec()))
@@ -368,13 +490,13 @@ impl DiffArgs {
                 .chain(parents.iter().map(|id| id.to_string().into_bytes()))
                 .collect();
         }
-        if revisions.len() < 3 || self.cached {
+        if revisions.len() < 3 || self.selection.cached {
             return Ok(None);
         }
         if request.style != HistoryDiff::Patch {
             return Err("combined diffs support patch output only".into());
         }
-        let paths = investigation::paths(repo, directory, &self.paths)?;
+        let paths = investigation::paths(repo, directory, &self.selection.paths)?;
         let parents = revisions[1..]
             .iter()
             .map(|revision| BStr::new(revision.as_slice()))
@@ -427,7 +549,7 @@ impl DiffArgs {
         if self.output.check {
             return print_issues(out, report);
         }
-        if self.output.name_only || self.output.name_status && !self.no_index {
+        if self.output.name_only || self.output.name_status && !self.selection.no_index {
             for entry in &report.entries {
                 if self.output.name_status {
                     status(
@@ -464,9 +586,9 @@ impl DiffArgs {
                     &new[..width]
                 )?;
             }
-            if self.output.raw || self.output.name_status && self.no_index {
+            if self.output.raw || self.output.name_status && self.selection.no_index {
                 status(out, row.status, row.similarity, self.output.nul)?;
-                if (!self.no_index || matches!(row.status, b'R' | b'C'))
+                if (!self.selection.no_index || matches!(row.status, b'R' | b'C'))
                     && let Some(from) = &row.from
                 {
                     path_field(out, from, self.output.nul)?;
@@ -474,12 +596,23 @@ impl DiffArgs {
                 write_entry_path(out, &row.path, self.output.nul, false)?;
             }
         }
-        if self.output.numstat {
+        if self.summaries.numstat {
             for row in &report.raw {
                 self.print_numstat(row, out)?;
             }
         }
-        if self.output.stat || (!self.output.shortstat && !self.output.numstat) {
+        let word_diff = self
+            .content
+            .word_diff
+            .as_deref()
+            .is_some_and(|mode| mode != "none");
+        if self.summaries.stat
+            || (!self.summaries.shortstat
+                && !self.summaries.numstat
+                && !self.summaries.summary
+                && self.summaries.dirstat.is_none()
+                && !word_diff)
+        {
             if color && moved != ColorMoved::No {
                 crate::terminal::patch_moved(out, &report.diff.patch, moved)?;
                 pretty::diff_colored(
@@ -494,7 +627,7 @@ impl DiffArgs {
                 pretty::diff_colored(out, &report.diff, color)?;
             }
         }
-        if self.output.shortstat {
+        if self.summaries.shortstat {
             pretty::shortstat(out, &report.diff.stats)?;
         }
         Ok(())
@@ -507,7 +640,8 @@ impl DiffArgs {
             && let Some(other) = &row.from
         {
             out.write_all(b"\0")?;
-            let (old, new) = if self.no_index && matches!(row.status, b'M' | b'D' | b'T') {
+            let (old, new) = if self.selection.no_index && matches!(row.status, b'M' | b'D' | b'T')
+            {
                 (&row.path, other)
             } else {
                 (other, &row.path)
@@ -574,4 +708,315 @@ fn issue_prefix(out: &mut impl Write, path: &[u8], number: usize) -> Result<()> 
     write_quoted_path(out, path, false, false)?;
     write!(out, ":{number}: ")?;
     Ok(())
+}
+
+/// `--summary`: creations, deletions, mode changes, renames and copies.
+pub(crate) fn write_summary(out: &mut impl Write, rows: &[RawDiff]) -> Result<()> {
+    for row in rows {
+        let old_mode = row.old.map(|side| side.mode);
+        let new_mode = row.new.map(|side| side.mode);
+        match (row.status, &row.from) {
+            (b'A', _) => {
+                write!(out, " create mode {:06o} ", new_mode.unwrap_or_default())?;
+                write_quoted_path(out, &row.path, false, false)?;
+                out.write_all(b"\n")?;
+            }
+            (b'D', _) => {
+                write!(out, " delete mode {:06o} ", old_mode.unwrap_or_default())?;
+                write_quoted_path(out, &row.path, false, false)?;
+                out.write_all(b"\n")?;
+            }
+            (status @ (b'R' | b'C'), Some(from)) => {
+                out.write_all(if status == b'R' {
+                    b" rename "
+                } else {
+                    b" copy "
+                })?;
+                out.write_all(&rgit_core::rename_stat_path(from, &row.path))?;
+                writeln!(out, " ({}%)", row.similarity.unwrap_or(100))?;
+                if let (Some(old), Some(new)) = (old_mode, new_mode)
+                    && old != new
+                {
+                    writeln!(out, " mode change {old:06o} => {new:06o}")?;
+                }
+            }
+            _ => {
+                if let (Some(old), Some(new)) = (old_mode, new_mode)
+                    && old != new
+                {
+                    write!(out, " mode change {old:06o} => {new:06o} ")?;
+                    write_quoted_path(out, &row.path, false, false)?;
+                    out.write_all(b"\n")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `--dirstat[=changes|lines|files|cumulative|noncumulative|<limit>]`.
+struct Dirstat {
+    mode: DirstatMode,
+    cumulative: bool,
+    /// Minimum share in permille.
+    limit: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirstatMode {
+    Changes,
+    Lines,
+    Files,
+}
+
+impl Dirstat {
+    fn parse(spec: &str) -> Result<Self> {
+        let mut dirstat = Self {
+            mode: DirstatMode::Changes,
+            cumulative: false,
+            limit: 30,
+        };
+        for param in spec.split(',').filter(|param| !param.is_empty()) {
+            match param {
+                "changes" => dirstat.mode = DirstatMode::Changes,
+                "lines" => dirstat.mode = DirstatMode::Lines,
+                "files" => dirstat.mode = DirstatMode::Files,
+                "cumulative" => dirstat.cumulative = true,
+                "noncumulative" => dirstat.cumulative = false,
+                number => {
+                    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+                    let whole: usize = whole
+                        .parse()
+                        .map_err(|_| format!("invalid --dirstat parameter '{param}'"))?;
+                    let tenth = fraction
+                        .bytes()
+                        .next()
+                        .filter(u8::is_ascii_digit)
+                        .map_or(0, |digit| usize::from(digit - b'0'));
+                    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(format!("invalid --dirstat parameter '{param}'").into());
+                    }
+                    dirstat.limit = whole.saturating_mul(10).saturating_add(tenth);
+                }
+            }
+        }
+        Ok(dirstat)
+    }
+
+    fn write(&self, out: &mut impl Write, report: &DiffReport) -> Result<()> {
+        use std::collections::BTreeMap;
+        let entries: Vec<(&[u8], usize)> = match self.mode {
+            DirstatMode::Changes => report
+                .damage
+                .iter()
+                // A changed path never counts as undamaged (mode-only or
+                // reordered content still counts once).
+                .map(|(path, damage)| (path.as_slice(), (*damage).max(1)))
+                .collect(),
+            DirstatMode::Lines => report
+                .raw
+                .iter()
+                .filter_map(|row| {
+                    let stat = row.stat.as_ref()?;
+                    Some((row.path.as_slice(), stat.insertions + stat.deletions))
+                })
+                .collect(),
+            DirstatMode::Files => report
+                .raw
+                .iter()
+                .map(|row| (row.path.as_slice(), 1))
+                .collect(),
+        };
+        let total: usize = entries.iter().map(|(_, damage)| damage).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        // Directory (with trailing slash, root empty) -> own damage; children.
+        let mut own = BTreeMap::<Vec<u8>, usize>::new();
+        let mut children = BTreeMap::<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>::new();
+        for (path, damage) in entries {
+            let dir = path
+                .iter()
+                .rposition(|&byte| byte == b'/')
+                .map_or(Vec::new(), |at| path[..=at].to_vec());
+            *own.entry(dir.clone()).or_default() += damage;
+            let mut current = dir;
+            while !current.is_empty() {
+                let parent = current[..current.len() - 1]
+                    .iter()
+                    .rposition(|&byte| byte == b'/')
+                    .map_or(Vec::new(), |at| current[..=at].to_vec());
+                if !children
+                    .entry(parent.clone())
+                    .or_default()
+                    .insert(current.clone())
+                {
+                    break;
+                }
+                current = parent;
+            }
+        }
+        let mut lines = Vec::new();
+        self.visit(b"", &own, &children, total, &mut lines);
+        out.write_all(&lines)?;
+        Ok(())
+    }
+
+    fn visit(
+        &self,
+        dir: &[u8],
+        own: &std::collections::BTreeMap<Vec<u8>, usize>,
+        children: &std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>,
+        total: usize,
+        out: &mut Vec<u8>,
+    ) -> usize {
+        let mut sum = own.get(dir).copied().unwrap_or(0);
+        for child in children.get(dir).into_iter().flatten() {
+            sum += self.visit(child, own, children, total, out);
+        }
+        if dir.is_empty() {
+            return sum;
+        }
+        let permille = sum * 1000 / total;
+        let shown = permille >= self.limit && sum > 0;
+        if shown {
+            out.extend_from_slice(format!("{:4}.{}% ", permille / 10, permille % 10).as_bytes());
+            out.extend_from_slice(dir);
+            out.push(b'\n');
+        }
+        if shown && !self.cumulative { 0 } else { sum }
+    }
+}
+
+/// Re-render a unified patch with word-level changes inside each run of
+/// removed and added lines. File and hunk headers pass through unchanged.
+fn render_word_diff(
+    patch: &[u8],
+    mode: WordDiff,
+    algorithm: Option<rgit_core::diff_options::DiffAlgorithm>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut minus, mut plus) = (Vec::new(), Vec::new());
+    let mut in_hunk = false;
+    let mut last_plus = false;
+    let flush = |out: &mut Vec<u8>, minus: &mut Vec<u8>, plus: &mut Vec<u8>| {
+        if minus.is_empty() && plus.is_empty() {
+            return;
+        }
+        let segments = word_segments(minus, plus, algorithm);
+        match mode {
+            WordDiff::Plain => {
+                for segment in &segments {
+                    match segment {
+                        WordSegment::Common(text) => out.extend_from_slice(text),
+                        // Markers close at each line break.
+                        WordSegment::Removed(text) | WordSegment::Added(text) => {
+                            let (open, close) = if matches!(segment, WordSegment::Removed(_)) {
+                                (b"[-", b"-]")
+                            } else {
+                                (b"{+", b"+}")
+                            };
+                            for (index, piece) in text.split(|&byte| byte == b'\n').enumerate() {
+                                if index > 0 {
+                                    out.push(b'\n');
+                                }
+                                if !piece.is_empty() {
+                                    out.extend_from_slice(open);
+                                    out.extend_from_slice(piece);
+                                    out.extend_from_slice(close);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !out.ends_with(b"\n") {
+                    out.push(b'\n');
+                }
+            }
+            WordDiff::Porcelain => {
+                let mut open = false;
+                for segment in &segments {
+                    let (prefix, text) = match segment {
+                        WordSegment::Common(text) => (b' ', text),
+                        WordSegment::Removed(text) => (b'-', text),
+                        WordSegment::Added(text) => (b'+', text),
+                    };
+                    for (index, piece) in text.split(|&byte| byte == b'\n').enumerate() {
+                        if index > 0 {
+                            if open {
+                                out.push(b'\n');
+                            }
+                            out.extend_from_slice(b"~\n");
+                            open = false;
+                        }
+                        if !piece.is_empty() {
+                            if open {
+                                out.push(b'\n');
+                            }
+                            out.push(prefix);
+                            out.extend_from_slice(piece);
+                            open = true;
+                        }
+                    }
+                }
+                if open {
+                    out.extend_from_slice(b"\n~\n");
+                }
+            }
+        }
+        minus.clear();
+        plus.clear();
+    };
+    for line in patch.split_inclusive(|&byte| byte == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            flush(&mut out, &mut minus, &mut plus);
+            in_hunk = false;
+            out.extend_from_slice(line);
+            continue;
+        }
+        if !in_hunk {
+            out.extend_from_slice(line);
+            in_hunk = line.starts_with(b"@@");
+            continue;
+        }
+        match line.first() {
+            Some(b'@') => {
+                flush(&mut out, &mut minus, &mut plus);
+                out.extend_from_slice(line);
+            }
+            Some(b'-') => {
+                minus.extend_from_slice(&line[1..]);
+                last_plus = false;
+            }
+            Some(b'+') => {
+                plus.extend_from_slice(&line[1..]);
+                last_plus = true;
+            }
+            Some(b'\\') => {
+                let buffer = if last_plus { &mut plus } else { &mut minus };
+                if buffer.ends_with(b"\n") {
+                    buffer.pop();
+                }
+            }
+            Some(b' ') => {
+                flush(&mut out, &mut minus, &mut plus);
+                match mode {
+                    WordDiff::Plain => out.extend_from_slice(&line[1..]),
+                    WordDiff::Porcelain => {
+                        out.extend_from_slice(line);
+                        if !line.ends_with(b"\n") {
+                            out.push(b'\n');
+                        }
+                        out.extend_from_slice(b"~\n");
+                    }
+                }
+            }
+            _ => {
+                flush(&mut out, &mut minus, &mut plus);
+                out.extend_from_slice(line);
+            }
+        }
+    }
+    flush(&mut out, &mut minus, &mut plus);
+    out
 }

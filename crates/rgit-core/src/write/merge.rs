@@ -33,6 +33,7 @@ type Blobs = BTreeMap<Oid, Vec<u8>>;
 mod directory;
 const ORIG: &[u8] = b"ORIG_HEAD";
 const MESSAGE: &[u8] = b"MERGE_MSG";
+pub(super) const SQUASH_MSG: &[u8] = b"SQUASH_MSG";
 const MODE: &[u8] = b"MERGE_MODE";
 const REBASE: &[u8] = b"rebase-merge";
 pub(super) const MAX_MERGE_HEADS: usize = 32;
@@ -106,6 +107,121 @@ pub enum HistoryOutcome {
     Paused,
 }
 
+/// Strategy options shared by merge, rebase, cherry-pick and revert (`-X`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrategyOptions {
+    favor: merge::Favor,
+    space: merge::LineSpace,
+    renormalize: bool,
+}
+
+impl StrategyOptions {
+    /// Apply `-X` values in order; a later value overrides an earlier one.
+    pub fn parse<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, Error> {
+        let mut options = Self::default();
+        for value in values {
+            match value {
+                b"ours" => options.favor = merge::Favor::Ours,
+                b"theirs" => options.favor = merge::Favor::Theirs,
+                b"ignore-space-change" => options.space = merge::LineSpace::Change,
+                b"ignore-all-space" => options.space = merge::LineSpace::All,
+                b"ignore-space-at-eol" | b"ignore-cr-at-eol" => {
+                    options.space = merge::LineSpace::AtEol
+                }
+                b"renormalize" => options.renormalize = true,
+                b"no-renormalize" => options.renormalize = false,
+                _ => {
+                    return Err(Error::UnsupportedCapability(
+                        "merge strategy option (supported: ours, theirs, ignore-space-change, \
+                         ignore-all-space, ignore-space-at-eol, renormalize, no-renormalize)",
+                    ));
+                }
+            }
+        }
+        Ok(options)
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(super) fn tokens(&self) -> Vec<&'static [u8]> {
+        let mut tokens = Vec::new();
+        match self.favor {
+            merge::Favor::None | merge::Favor::Union => {}
+            merge::Favor::Ours => tokens.push(b"favor-ours".as_slice()),
+            merge::Favor::Theirs => tokens.push(b"favor-theirs"),
+        }
+        match self.space {
+            merge::LineSpace::Exact => {}
+            merge::LineSpace::AtEol => tokens.push(b"space-eol"),
+            merge::LineSpace::Change => tokens.push(b"space-change"),
+            merge::LineSpace::All => tokens.push(b"space-all"),
+        }
+        if self.renormalize {
+            tokens.push(b"renormalize");
+        }
+        tokens
+    }
+
+    /// Restore one journal token; repeated or conflicting tokens are refused.
+    pub(super) fn decode_token(&mut self, token: &[u8]) -> Option<()> {
+        let (favor, space) = (
+            self.favor == merge::Favor::None,
+            self.space == merge::LineSpace::Exact,
+        );
+        match token {
+            b"favor-ours" if favor => self.favor = merge::Favor::Ours,
+            b"favor-theirs" if favor => self.favor = merge::Favor::Theirs,
+            b"space-eol" if space => self.space = merge::LineSpace::AtEol,
+            b"space-change" if space => self.space = merge::LineSpace::Change,
+            b"space-all" if space => self.space = merge::LineSpace::All,
+            b"renormalize" if !self.renormalize => self.renormalize = true,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn blob_options(&self) -> merge::BlobOptions {
+        merge::BlobOptions {
+            favor: self.favor,
+            space: self.space,
+            ..merge::BlobOptions::default()
+        }
+    }
+}
+
+/// `merge -s <strategy>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeStrategy {
+    /// The built-in three-way (and octopus) merge.
+    #[default]
+    Default,
+    /// Keep our tree and record the other heads as parents.
+    Ours,
+}
+
+impl MergeStrategy {
+    pub fn parse(name: &[u8]) -> Result<Self, Error> {
+        match name {
+            b"ort" | b"recursive" | b"octopus" => Ok(Self::Default),
+            b"ours" => Ok(Self::Ours),
+            _ => Err(Error::UnsupportedCapability(
+                "merge strategy (supported: ort, recursive, octopus, ours)",
+            )),
+        }
+    }
+}
+
+/// Options for `merge` beyond the fast-forward policy.
+#[derive(Clone, Debug, Default)]
+pub struct MergeSettings {
+    pub strategy: MergeStrategy,
+    pub options: StrategyOptions,
+    /// `--squash`: the `SQUASH_MSG` body. HEAD and `MERGE_HEAD` stay untouched.
+    pub squash: Option<Vec<u8>>,
+}
+
 /// Cherry-pick and revert options that persist across a stopped sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReplayOptions {
@@ -113,6 +229,8 @@ pub struct ReplayOptions {
     pub mainline: Option<u32>,
     /// Update the index and worktree without committing (`-n`).
     pub no_commit: bool,
+    /// `-X` options for every content merge of the sequence.
+    pub strategy: StrategyOptions,
 }
 
 /// A replayed commit is incompatible with the requested mainline.
@@ -148,6 +266,7 @@ pub struct RebaseOptions<'a> {
     pub autosquash: bool,
     pub keep_empty: bool,
     pub update_refs: bool,
+    pub strategy: StrategyOptions,
 }
 
 use super::hooks::{self, Hook, HookCall};
@@ -205,7 +324,14 @@ impl Repository {
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<HistoryOutcome, Error> {
-        self.merge_heads(targets, policy, request, hooks, None)
+        self.merge_heads(
+            targets,
+            policy,
+            request,
+            hooks,
+            None,
+            &MergeSettings::default(),
+        )
     }
 
     pub fn merge_heads_with_verified_targets(
@@ -216,7 +342,27 @@ impl Repository {
         hooks: Option<CommitHooks<'_>>,
         verifier: &mut crate::signing::Verifier<'_>,
     ) -> Result<HistoryOutcome, Error> {
-        self.merge_heads(targets, policy, request, hooks, Some(verifier))
+        self.merge_heads(
+            targets,
+            policy,
+            request,
+            hooks,
+            Some(verifier),
+            &MergeSettings::default(),
+        )
+    }
+
+    /// Merge with an explicit strategy, `-X` options, or `--squash`.
+    pub fn merge_heads_with_settings(
+        &self,
+        targets: &[&[u8]],
+        policy: MergePolicy,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+        verifier: Option<&mut crate::signing::Verifier<'_>>,
+        settings: &MergeSettings,
+    ) -> Result<HistoryOutcome, Error> {
+        self.merge_heads(targets, policy, request, hooks, verifier, settings)
     }
 
     fn merge_heads(
@@ -226,7 +372,18 @@ impl Repository {
         request: &CommitRequest,
         hooks: Option<CommitHooks<'_>>,
         mut verifier: Option<&mut crate::signing::Verifier<'_>>,
+        settings: &MergeSettings,
     ) -> Result<HistoryOutcome, Error> {
+        if settings.squash.is_some() && policy == MergePolicy::NoFastForward {
+            return Err(Error::UnsupportedCapability("merge --squash with --no-ff"));
+        }
+        if settings
+            .squash
+            .as_ref()
+            .is_some_and(|message| message.len() > LIMIT || message.contains(&0))
+        {
+            return Err(WorkflowError::Malformed("squash message").into());
+        }
         if targets.is_empty() || targets.len() > MAX_MERGE_HEADS {
             return Err(WorkflowError::Limit("merge heads").into());
         }
@@ -271,8 +428,10 @@ impl Repository {
         let Some(&(first, label)) = remaining.first() else {
             return Ok(HistoryOutcome::UpToDate);
         };
+        let ours_strategy = settings.strategy == MergeStrategy::Ours;
         let fast_forward = remaining.len() == 1
             && policy != MergePolicy::NoFastForward
+            && !ours_strategy
             && history.is_ancestor(old, first)?;
         if !fast_forward && policy == MergePolicy::FastForwardOnly {
             return Err(Error::UnsupportedHistory("merge is not a fast-forward"));
@@ -284,9 +443,14 @@ impl Repository {
             remaining.iter().map(|&(id, _)| id).collect(),
         );
         state.fast_forward = fast_forward;
-        state.no_fast_forward = policy == MergePolicy::NoFastForward;
+        state.no_fast_forward = policy == MergePolicy::NoFastForward || ours_strategy;
         state.label = label.to_vec();
-        state.message = if request.message.is_empty() {
+        state.strategy = settings.options;
+        state.ours_strategy = ours_strategy;
+        state.squash = settings.squash.is_some();
+        state.message = if let Some(message) = &settings.squash {
+            message.clone()
+        } else if request.message.is_empty() {
             let mut message = if remaining.len() == 1 {
                 b"Merge branch ".to_vec()
             } else {
@@ -352,6 +516,7 @@ impl Repository {
         let mut state = State::new(kind, head, old, todo);
         state.mainline = options.mainline;
         state.no_commit = options.no_commit;
+        state.strategy = options.strategy;
         history.begin(&mut state)
     }
 
@@ -506,6 +671,7 @@ impl Repository {
         state.root_replay = root_replay;
         state.keep_empty = options.keep_empty;
         state.actions = actions;
+        state.strategy = options.strategy;
         if options.update_refs && (!up_to_date || sequence.is_some()) {
             history.plan_update_refs(&mut state)?;
         }
@@ -599,6 +765,19 @@ impl Repository {
                 history.run(&mut state)?
             }
             HistoryAction::Skip => return Err(Error::UnsupportedCapability("merge --skip")),
+            HistoryAction::Continue if state.squash => {
+                if !matches!(state.phase, Phase::Stopped(_)) {
+                    return Err(Error::UnsupportedCapability(
+                        "interrupted squash checkout; use --abort",
+                    ));
+                }
+                history
+                    .local
+                    .check_head(&state.head(), Some(state.current))?;
+                history.finish_squash(&state)?;
+                drop(guard);
+                return history.squash_outcome();
+            }
             HistoryAction::Continue => {
                 if matches!(state.phase, Phase::Paused(_)) {
                     history.resume_pause(&mut state)?;
@@ -653,6 +832,21 @@ impl Repository {
         history.rebase_todo(&state, &dir)
     }
 
+    /// The editor template left by `merge --squash`: `SQUASH_MSG`, then any
+    /// conflict list in `MERGE_MSG`.
+    pub fn squash_message(&self) -> Result<Option<Vec<u8>>, Error> {
+        let git = self.git_dir_anchor()?;
+        let Some(mut message) = read(&git, SQUASH_MSG, LIMIT)? else {
+            return Ok(None);
+        };
+        if git.lstat(b"MERGE_HEAD")?.is_none()
+            && let Some(conflicts) = read(&git, MESSAGE, LIMIT)?
+        {
+            message.extend_from_slice(&conflicts);
+        }
+        Ok(Some(message))
+    }
+
     /// The default message for committing a stopped merge without an editor.
     pub fn integration_merge_message(&self) -> Result<Option<Vec<u8>>, Error> {
         let git = self.git_dir_anchor()?;
@@ -685,7 +879,10 @@ impl Repository {
             history.clean_external_merge(&state)?;
             return Ok(None);
         }
-        if state.kind != HistoryKind::Merge || !matches!(state.phase, Phase::Stopped(_)) {
+        if state.kind != HistoryKind::Merge
+            || state.squash
+            || !matches!(state.phase, Phase::Stopped(_))
+        {
             return Err(Error::UnsupportedCapability(
                 "commit during integration; use --continue or --abort",
             ));
@@ -739,6 +936,9 @@ impl State {
             interactive: None,
             label: Vec::new(),
             message: Vec::new(),
+            strategy: StrategyOptions::default(),
+            ours_strategy: false,
+            squash: false,
             mainline: None,
             no_commit: false,
             staged: None,
@@ -1226,6 +1426,7 @@ impl<'a> History<'a> {
                 &self.local.tree(Some(tip))?,
                 (&abbrev(base)?, &state.label),
                 Some(&merged.blobs),
+                state.strategy,
             )?;
             if !next.stages.is_empty() {
                 return Err(Error::OctopusConflict);
@@ -1264,7 +1465,11 @@ impl<'a> History<'a> {
             self.clean_external_merge(&previous)?;
         }
         self.install(state, plan, true)?;
-        let outcome = self.run(state)?;
+        let outcome = if state.squash {
+            self.squash_outcome()?
+        } else {
+            self.run(state)?
+        };
         drop(guard);
         if matches!(outcome, HistoryOutcome::Complete) {
             self.notify_completion(state)?;
@@ -1381,7 +1586,15 @@ impl<'a> History<'a> {
         let moving = state.fast_forward
             || (state.kind == HistoryKind::Rebase && state.position == 0)
             || matches!(state.control(), Some(Control::Reset(_)));
-        let (plan, request, second) = if state.kind == HistoryKind::Merge && state.todo.len() > 1 {
+        let (plan, request, second) = if state.kind == HistoryKind::Merge && state.ours_strategy {
+            let mut request = self.request.clone();
+            request.message = state.message.clone();
+            (
+                IntegrationPlan::clean(ours.clone()),
+                Some(request),
+                Some(target),
+            )
+        } else if state.kind == HistoryKind::Merge && state.todo.len() > 1 {
             let mut request = self.request.clone();
             request.message = state.message.clone();
             (
@@ -1468,6 +1681,7 @@ impl<'a> History<'a> {
                     &theirs,
                     (&base_label, &theirs_label),
                     None,
+                    state.strategy,
                 )?,
                 Some(request),
                 second,
@@ -1614,7 +1828,8 @@ impl<'a> History<'a> {
             second,
         } = prepared;
         let conflict = !plan.stages.is_empty();
-        let merge_hooks = if !conflict && second.is_some() {
+        let squash = state.squash;
+        let merge_hooks = if !conflict && !squash && second.is_some() {
             self.hooks.as_ref().filter(|options| {
                 options.runner.enabled(Hook::PrepareCommitMsg)
                     || (!options.no_verify
@@ -1662,7 +1877,7 @@ impl<'a> History<'a> {
             }
         }
         let worktree = self.write_tree(&plan.worktree)?;
-        let result = if conflict || merge_hooks.is_some() || state.no_commit {
+        let result = if squash || conflict || merge_hooks.is_some() || state.no_commit {
             None
         } else if let Some(request) = &request {
             Some(
@@ -1693,7 +1908,7 @@ impl<'a> History<'a> {
         index_lock.sync_content()?;
         state.phase = Phase::Applying(worktree);
         self.write_state(state)?;
-        if conflict || merge_hooks.is_some() {
+        if !squash && (conflict || merge_hooks.is_some()) {
             self.stop_markers(
                 state,
                 &request
@@ -1728,6 +1943,9 @@ impl<'a> History<'a> {
         if !conflict && state.action(state.position).folds() {
             failpoint("integration.autosquash-after-index")?;
         }
+        if squash {
+            return self.finish_squash(state);
+        }
         failpoint(if conflict {
             "integration.stopped"
         } else {
@@ -1738,6 +1956,48 @@ impl<'a> History<'a> {
             self.commit_resolution(state, None, Some(&message))?;
         }
         Ok(())
+    }
+
+    /// Publish `SQUASH_MSG` (and the conflict list in `MERGE_MSG`) after the
+    /// squashed index, then retire the journal. HEAD never moves.
+    fn finish_squash(&self, state: &State) -> Result<(), Error> {
+        let git = &self.local.git;
+        failpoint("merge.squash-before-message")?;
+        let conflicts = self.unmerged_paths()?;
+        write_file(git, SQUASH_MSG, &state.message)?;
+        if !conflicts.is_empty() {
+            let mut message = b"\n# Conflicts:\n".to_vec();
+            for path in &conflicts {
+                message.extend_from_slice(b"#\t");
+                message.extend_from_slice(path);
+                message.push(b'\n');
+            }
+            write_file(git, MESSAGE, &message)?;
+        }
+        failpoint("merge.squash-before-journal")?;
+        remove_file(git, JOURNAL)
+    }
+
+    fn squash_outcome(&self) -> Result<HistoryOutcome, Error> {
+        let conflicts = self.conflicts()?;
+        Ok(if conflicts.is_empty() {
+            HistoryOutcome::Complete
+        } else {
+            HistoryOutcome::Conflicted(conflicts)
+        })
+    }
+
+    fn unmerged_paths(&self) -> Result<Vec<Vec<u8>>, Error> {
+        let snap = IndexSnapshot::read(&self.local.git)?;
+        Ok(self
+            .decode(&snap)?
+            .entries
+            .into_iter()
+            .filter(|entry| entry.stage != 0)
+            .map(|entry| entry.path.to_vec())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
     }
 
     fn keeps_empty(&self, state: &State, target: Oid) -> Result<bool, Error> {
@@ -2130,7 +2390,9 @@ impl<'a> History<'a> {
         let commit = state.todo[state.position];
         write_file(git, MESSAGE, message)?;
         if state.kind == HistoryKind::Merge {
-            write_file(git, MODE, if state.fast_forward { b"" } else { b"no-ff" })?;
+            // Like C Git, only an explicit --no-ff is recorded.
+            let no_ff = state.no_fast_forward && !state.ours_strategy;
+            write_file(git, MODE, if no_ff { b"no-ff" } else { b"" })?;
         }
         if state.kind == HistoryKind::Rebase {
             let dir = git.sub(REBASE)?;
@@ -2425,7 +2687,8 @@ impl<'a> History<'a> {
         match state.kind {
             HistoryKind::Merge if state.manual_merge_commit => post_commit(Some(options)),
             HistoryKind::Merge => {
-                let _ = hooks::gate(options.runner, Hook::PostMerge, HookCall::new(&[b"0"]));
+                let squash: &[u8] = if state.squash { b"1" } else { b"0" };
+                let _ = hooks::gate(options.runner, Hook::PostMerge, HookCall::new(&[squash]));
             }
             HistoryKind::Rebase if options.runner.enabled(Hook::PostRewrite) => {
                 let input = state.rewrite_input()?;
@@ -2443,6 +2706,9 @@ impl<'a> History<'a> {
     fn clear_state(&self, state: &State) -> Result<(), Error> {
         self.clear_stop(state.kind)?;
         let git = &self.local.git;
+        if state.squash {
+            remove_file(git, SQUASH_MSG)?;
+        }
         if state.kind == HistoryKind::Rebase && git.lstat(REBASE)?.is_some() {
             let dir = git.sub(REBASE)?;
             for &name in REBASE_FILES {
@@ -2605,6 +2871,7 @@ impl IntegrationPlan {
         theirs: &Tree,
         (base_label, label): (&[u8], &[u8]),
         pending: Option<&Blobs>,
+        strategy: StrategyOptions,
     ) -> Result<Self, Error> {
         let style = history.repo.conflict_style()?;
         let mut plan = Self::clean(Tree::new());
@@ -2613,6 +2880,20 @@ impl IntegrationPlan {
             .chain(ours.keys())
             .chain(theirs.keys())
             .collect();
+        let normalizer = if strategy.renormalize {
+            let wanted = paths.iter().map(|path| (*path).clone()).collect();
+            Some(super::switch::Projection::read(
+                &history.local,
+                history.local.workdir()?,
+                ours,
+                ours,
+                &wanted,
+                (&history.db, pending),
+                true,
+            )?)
+        } else {
+            None
+        };
         for path in &paths {
             let stages = Stages {
                 base: base.get(*path).copied(),
@@ -2636,30 +2917,51 @@ impl IntegrationPlan {
                             )
                             .transpose()
                         });
-                    let (base, ours, theirs) = (
+                    let (mut base, mut ours, mut theirs) = (
                         base?.unwrap_or_default(),
                         ours?.unwrap_or_default(),
                         theirs?.unwrap_or_default(),
                     );
+                    if let Some(projection) = &normalizer {
+                        let rule = projection.for_path(path)?;
+                        if rule.filter.as_ref().is_some_and(|filter| {
+                            *filter != crate::store::attributes::Attribute::Unspecified
+                        }) {
+                            return Err(Error::UnsupportedCapability(
+                                "renormalize through a filter driver",
+                            ));
+                        }
+                        for bytes in [&mut base, &mut ours, &mut theirs] {
+                            let checked_out = rule.builtin.checkout(std::mem::take(bytes))?;
+                            let decoded = rule.builtin.encoding.decode(checked_out)?;
+                            *bytes = rule.builtin.clean(decoded, false, false)?.0;
+                        }
+                    }
                     let labels = merge::MergeLabels {
                         ours: b"HEAD",
                         base: base_label,
                         theirs: label,
                     };
-                    let bytes =
-                        match merge::merge_blob_styled(&base, &ours, &theirs, labels, style, 7)
-                            .map_err(|_| WorkflowError::Limit("three-way line matrix"))?
-                        {
-                            BlobPlan::Clean(data) => Some(data),
-                            BlobPlan::Conflict(data) => {
-                                plan.stages.insert((*path).clone(), stages);
-                                Some(data)
-                            }
-                            BlobPlan::BinaryConflict => {
-                                plan.stages.insert((*path).clone(), stages);
-                                None
-                            }
-                        };
+                    let bytes = match merge::merge_blob_styled_with_options(
+                        &base,
+                        &ours,
+                        &theirs,
+                        labels,
+                        style,
+                        strategy.blob_options(),
+                    )
+                    .map_err(|_| WorkflowError::Limit("three-way line matrix"))?
+                    {
+                        BlobPlan::Clean(data) => Some(data),
+                        BlobPlan::Conflict(data) => {
+                            plan.stages.insert((*path).clone(), stages);
+                            Some(data)
+                        }
+                        BlobPlan::BinaryConflict => {
+                            plan.stages.insert((*path).clone(), stages);
+                            None
+                        }
+                    };
                     if let Some(data) = bytes {
                         let oid = hash_object(history.local.hash(), ObjectKind::Blob, &data)?.oid();
                         plan.blobs.insert(oid, data);
@@ -3068,6 +3370,20 @@ fn remove_file(root: &Anchor, name: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Retire the messages of a finished `merge --squash` after a commit or
+/// reset publishes. `MERGE_MSG` belongs to the squash only when no merge or
+/// rgit integration owns it.
+pub(super) fn clear_squash_messages(git: &Anchor) -> Result<(), Error> {
+    if git.lstat(SQUASH_MSG)?.is_none() {
+        return Ok(());
+    }
+    remove_file(git, SQUASH_MSG)?;
+    if git.lstat(b"MERGE_HEAD")?.is_none() && git.lstat(JOURNAL)?.is_none() {
+        remove_file(git, MESSAGE)?;
+    }
+    Ok(())
+}
+
 pub(super) fn integration_in_progress(
     git: &Anchor,
     hash: rgit_kernel::oid::HashKind,
@@ -3080,6 +3396,7 @@ pub(super) fn integration_in_progress(
 
 fn externally_finished(git: &Anchor, state: &State) -> Result<bool, Error> {
     Ok(state.kind == HistoryKind::Merge
+        && !state.squash
         && matches!(state.phase, Phase::Stopped(_))
         && git.lstat(state.kind.marker())?.is_none()
         && git.lstat(MODE)?.is_none()

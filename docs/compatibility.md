@@ -33,7 +33,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit add [-u\|-A] [-f] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. |
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
-| `rgit -C <directory> merge [--no-ff\|--ff-only] [-m <message>] <revision>` | Integrate one commit. The default fast-forwards when possible and otherwise creates a two-parent merge. |
+| `rgit -C <directory> merge [--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [-m <message>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
 | `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--update-refs] <upstream> [<branch>]` | Replay the selected branch's linear commits. `--root [<branch>]` includes the root commit. Accepts `--continue`, `--skip`, and `--abort`. |
@@ -842,9 +842,10 @@ the checkout path policy. Rebase detaches HEAD for replay, then publishes the
 new branch tip and reattaches HEAD after the last step.
 
 A conflict exits 1 and leaves stage 1 (base), 2 (ours), and 3 (theirs) for
-the sides present. Non-overlapping text edits are combined. Overlapping text
-edits can leave `<<<<<<<`, `=======`, and `>>>>>>>` markers, laid out by
-`merge.conflictStyle` (see [conflict styles](#conflict-styles)). The first
+the sides present. Text edits separated by unchanged lines are combined.
+Overlapping or adjacent text edits can leave `<<<<<<<`, `=======`, and
+`>>>>>>>` markers, laid out by `merge.conflictStyle` (see
+[conflict styles](#conflict-styles)). The first
 8,000 bytes of each input are checked for NUL. A binary conflict preserves
 the current side on disk. Modify/delete, add/add, conflicting file modes and
 file/directory conflicts retain their unmerged index entries. A file that
@@ -854,7 +855,9 @@ with `add`, which removes the conflict stages for the selected path.
 
 Both ref backends keep `ORIG_HEAD`, with a reftable record in a reftable
 repository. A stopped merge records `MERGE_HEAD`, `MERGE_MSG`, and
-`MERGE_MODE`. Pick and revert record `CHERRY_PICK_HEAD` or `REVERT_HEAD`
+`MERGE_MODE` (`no-ff` only for an explicit `--no-ff`). C Git also appends a
+commented `# Conflicts:` list to `MERGE_MSG` for a stopped merge, pick,
+revert or rebase; rgit writes that list only after `merge --squash`. Pick and revert record `CHERRY_PICK_HEAD` or `REVERT_HEAD`
 and `MERGE_MSG`. Rebase records `rebase-merge/{head-name,orig-head,onto,msgnum,end}`,
 its todo and completed picks, and, on conflict, `REBASE_HEAD`,
 `rebase-merge/stopped-sha`, and the message. C Git can finish or abort a
@@ -2154,7 +2157,10 @@ prints blob bytes or immediate tree entries. Commit output can select
 or `--name-status`. Combined merge diffs remain outside this surface.
 
 `diff` supports those statistics and name outputs plus `--raw`, `-U<n>`
-(`--unified=<n>`), `-w`, `-b`, `--ignore-blank-lines` and `--diff-filter`.
+(`--unified=<n>`), `-w`, `-b`, `--ignore-space-at-eol`,
+`--ignore-blank-lines`, `--diff-filter`, `--summary`, `--dirstat`,
+`--word-diff` and `-p` (see
+[PWR-483](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483)).
 Rename detection uses the existing explicit `-M` or `--find-renames`
 options. `diff`, `log`, and `show` also accept `-C`,
 `--find-copies[=<n>]`, `--find-copies-harder` and
@@ -2178,6 +2184,84 @@ compares regular files, symlink targets and directory trees. Traversal never
 follows symlink entries. Files larger than 64 MiB and special files are
 refused. Empty directories have no diff entries. Unix path and content bytes
 are preserved, and standalone patch IDs use SHA-1.
+
+## Merge strategies, diff presentation and maintainer commands (PWR-483)
+
+`merge`, `rebase`, `cherry-pick` and `revert` accept `-X`
+(`--strategy-option`) with `ours`, `theirs`, `ignore-space-change`,
+`ignore-all-space`, `ignore-space-at-eol` (`ignore-cr-at-eol`),
+`renormalize` and `no-renormalize`. A later value overrides an earlier one.
+`ours` and `theirs` resolve each conflicting hunk, and a binary conflict,
+to that side. Modify/delete and other entry conflicts still stop. The
+whitespace options compare lines with the chosen whitespace ignored. When
+one side has no remaining edits, the result is the other side's file. Hunks
+that become equal keep our bytes. `renormalize` passes all three versions of
+a content merge through the built-in checkout and check-in conversion before
+merging. Filter drivers are refused. The options are recorded in the
+integration journal so `--continue` applies them to later steps. Other
+options, such as `patience` or `subtree`, are refused before any write.
+
+`merge -s ours` records every named head as a parent and keeps the current
+tree. It never fast-forwards. `-s ort`, `recursive` and `octopus` select the
+built-in merge; other strategies are refused.
+
+`merge --squash` merges into the worktree and index without moving HEAD
+or writing `MERGE_HEAD`. It writes `ORIG_HEAD` and `SQUASH_MSG`, which holds
+`Squashed commit of the following:` and the medium log of the merged
+commits. A conflicted squash exits 1, keeps the conflict stages, and writes
+the conflict list to `MERGE_MSG`. `--squash` conflicts with `--no-ff` and
+`-m`. A squash with nothing new prints `Already up to date. (nothing to
+squash)`. Without `-m`, `commit` uses `SQUASH_MSG` followed by any
+conflict list as the editor template. The commit has a single parent. A
+successful `commit` or `reset` removes `SQUASH_MSG`, and also `MERGE_MSG`
+unless a merge or rgit integration still owns it. The checkout and index
+use the integration journal; see
+[ADR-0003](decisions/0003-local-write-lifecycle.md#squash-merges-pwr-483).
+
+`diff --word-diff[=plain|porcelain|none]` re-renders each run of removed
+and added lines as whitespace-separated words, with `[-…-]` and `{+…+}`
+markers that close at line breaks, or porcelain `-`/`+`/` `/`~` lines.
+`--word-diff=color` is refused. `--summary` lists creations, deletions,
+mode changes, renames and copies. `--dirstat[=changes|lines|files,
+cumulative|noncumulative,<limit>]` reports per-directory shares truncated to
+permille. A directory below the limit (3% by default) is folded into its
+parent unless `cumulative` is given, and files in the root directory count
+toward the total but are never listed. `lines` and `files` follow C Git.
+The default `changes` estimate counts bytes of newline-delimited chunks that
+are not carried across, with at least one per changed path. It matches C Git
+for ordinary line edits, but can differ for lines longer than 64 bytes,
+CRLF text and binary files. Statistics replace the patch unless `-p` is
+also given. As for line patches, word alignment can differ on ambiguous
+reorderings.
+
+`fmt-merge-msg [--log[=<n>]|--no-log] [-m <message>] [-F <file>]
+[--into-name <branch>]` reads `FETCH_HEAD` records from stdin or the file.
+It skips `not-for-merge` records, heads contained in another listed head,
+and heads already merged into HEAD. It groups branches, remote-tracking
+branches, tags and other refs per source and adds `into <branch>` unless
+`merge.suppressDest` (default `main` and `master`) matches. Annotated tag
+messages follow the title; signatures in them are not verified. `--log` and
+`merge.log` list non-merge subjects per head with `# By` author counts and
+`# Via` committers, omitted when the only person is the current identity.
+
+`whatchanged` prints non-merge commits that change files, each followed by
+its raw diff against the first parent (root commits against the empty tree).
+It accepts the log pretty options, `-n` and paths. rgit does not require
+C Git's `--i-still-use-this` acknowledgement, but accepts it.
+
+`show-branch [--all|--remotes|--list|--current|--more=<n>|--no-name|
+--sha1-name|--sparse] [<ref>...]` compares up to 25 tips. Commits appear in
+graph order and output stops after the first commit common to every tip,
+or `<n>` more. Merges reachable from one tip are hidden unless `--sparse`.
+Names follow first-parent chains (`name~<n>`) and then other parents
+(`name^<n>`).
+
+`request-pull [-p] <start> <url> [<end>[:<remote-end>]]` uses the merge base
+of start and end, finds the end commit among the refs advertised by the
+connected `ls-remote` transport, and prints the summary, shortlog, diffstat
+with `--summary` and, with `-p`, the patch. A missing ref prints C Git's
+warnings and exits 1 after the summary. Tag-specific message sections are
+not added.
 
 ## Protocol options, notes display, replacement reads, and fsmonitor
 

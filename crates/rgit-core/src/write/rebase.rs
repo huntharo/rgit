@@ -8,7 +8,7 @@ use crate::{Error, fsx::Anchor, store::odb::ObjectDatabase};
 
 use super::{
     branch::{Head, WorkflowError, headers, parse_oid, read, read_commit},
-    merge::HistoryKind,
+    merge::{HistoryKind, StrategyOptions},
 };
 
 pub mod interactive;
@@ -117,6 +117,12 @@ pub(super) struct State {
     pub interactive: Option<Interactive>,
     pub label: Vec<u8>,
     pub message: Vec<u8>,
+    /// `-X` options for every content merge of this integration.
+    pub strategy: StrategyOptions,
+    /// `merge -s ours`: record the merge without changing our tree.
+    pub ours_strategy: bool,
+    /// `merge --squash`: stage the result and write `SQUASH_MSG` only.
+    pub squash: bool,
     /// 1-based parent of each replayed merge (`-m`/`--mainline`).
     pub mainline: Option<u32>,
     /// Apply changes to the index and worktree without committing.
@@ -177,6 +183,19 @@ impl State {
         } else {
             b"rgit integration 2\n".to_vec()
         };
+        let mut tokens = self.strategy.tokens();
+        if self.ours_strategy {
+            tokens.push(b"strategy-ours");
+        }
+        if self.squash {
+            tokens.push(b"squash");
+        }
+        if !tokens.is_empty() {
+            raw.pop();
+            raw.extend_from_slice(b" options=");
+            raw.extend_from_slice(&tokens.join(&b',')[..]);
+            raw.push(b'\n');
+        }
         raw.extend_from_slice(self.kind.name());
         raw.push(b'\n');
         raw.extend_from_slice(&self.original_head.encode()?);
@@ -305,15 +324,35 @@ impl State {
     fn decode(raw: &[u8], hash: HashKind) -> Result<Self, Error> {
         let invalid = || WorkflowError::Malformed("integration journal");
         let mut chunks = raw.split(|&byte| byte == b'\n');
-        let (version, options) = match chunks.next() {
-            Some(b"rgit integration 1") => (1, false),
-            Some(b"rgit integration 2") => (2, false),
-            Some(b"rgit integration 3") => (3, false),
-            Some(b"rgit integration 4") => (4, false),
-            Some(b"rgit integration 5") => (5, false),
-            Some(b"rgit integration 6") => (6, false),
+        let header = chunks.next().ok_or_else(invalid)?;
+        let (header, suffix) = match header.windows(9).position(|window| window == b" options=") {
+            Some(at) => (&header[..at], Some(&header[at + 9..])),
+            None => (header, None),
+        };
+        let (mut strategy, mut ours_strategy, mut squash) =
+            (StrategyOptions::default(), false, false);
+        for token in suffix
+            .into_iter()
+            .flat_map(|list| list.split(|&byte| byte == b','))
+        {
+            match token {
+                b"strategy-ours" if !ours_strategy => ours_strategy = true,
+                b"squash" if !squash => squash = true,
+                token => strategy.decode_token(token).ok_or_else(invalid)?,
+            }
+        }
+        if suffix.is_some_and(|list| list.is_empty()) {
+            return Err(invalid().into());
+        }
+        let (version, options) = match header {
+            b"rgit integration 1" => (1, false),
+            b"rgit integration 2" => (2, false),
+            b"rgit integration 3" => (3, false),
+            b"rgit integration 4" => (4, false),
+            b"rgit integration 5" => (5, false),
+            b"rgit integration 6" => (6, false),
             // Version 1 plus one replay options record after the todo list.
-            Some(b"rgit integration 7") => (1, true),
+            b"rgit integration 7" => (1, true),
             _ => return Err(invalid().into()),
         };
         let kind = HistoryKind::parse(chunks.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
@@ -526,7 +565,8 @@ impl State {
         };
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
-        if (kind == HistoryKind::Rebase) != onto.is_some()
+        if ((ours_strategy || squash) && kind != HistoryKind::Merge)
+            || (kind == HistoryKind::Rebase) != onto.is_some()
             || (kind == HistoryKind::Rebase && (count == 0 || Some(todo[0]) != onto))
             || (kind == HistoryKind::Merge
                 && (count == 0
@@ -560,6 +600,9 @@ impl State {
             interactive,
             label,
             message,
+            strategy,
+            ours_strategy,
+            squash,
             mainline,
             no_commit,
             staged,
@@ -624,6 +667,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strategy_options_round_trip_and_refuse_ambiguous_journals() -> Result<(), Error> {
+        let id = Oid::Sha1([7; 20]);
+        let strategy = StrategyOptions::parse([
+            b"ours".as_slice(),
+            b"ignore-space-change",
+            b"theirs",
+            b"renormalize",
+        ])?;
+        let mut state = State {
+            kind: HistoryKind::Merge,
+            original_head: Head::Detached(id),
+            original: id,
+            current: id,
+            onto: None,
+            todo: vec![id],
+            actions: Vec::new(),
+            root_replay: false,
+            keep_empty: false,
+            updates: BTreeMap::new(),
+            rewrites: None,
+            position: 0,
+            phase: Phase::Stopped(id),
+            fast_forward: false,
+            no_fast_forward: false,
+            manual_merge_commit: false,
+            interactive: None,
+            label: b"side".to_vec(),
+            message: b"Squashed commit of the following:\n".to_vec(),
+            strategy,
+            ours_strategy: false,
+            squash: true,
+            mainline: None,
+            no_commit: false,
+            staged: None,
+        };
+        let encoded = state.encode()?;
+        assert!(encoded.starts_with(
+            b"rgit integration 1 options=favor-theirs,space-change,renormalize,squash\n"
+        ));
+        let decoded = State::decode(&encoded, HashKind::Sha1)?;
+        assert_eq!(decoded.strategy, strategy);
+        assert!(decoded.squash && !decoded.ours_strategy);
+        assert_eq!(decoded.message, state.message);
+        state.squash = false;
+        state.strategy = StrategyOptions::default();
+        assert!(state.encode()?.starts_with(b"rgit integration 1\n"));
+        let header = |options: &[u8]| {
+            let mut raw = encoded.clone();
+            let end = raw.iter().position(|&b| b == b'\n').unwrap_or(0);
+            raw.splice(..end, [b"rgit integration 1".as_slice(), options].concat());
+            raw
+        };
+        for bad in [
+            b" options=".as_slice(),
+            b" options=squash,squash",
+            b" options=favor-ours,favor-theirs",
+            b" options=space-all,space-eol",
+            b" options=patience",
+        ] {
+            assert!(
+                State::decode(&header(bad), HashKind::Sha1).is_err(),
+                "{bad:?}"
+            );
+        }
+        state.kind = HistoryKind::CherryPick;
+        state.squash = true;
+        assert!(State::decode(&state.encode()?, HashKind::Sha1).is_err());
+        state.squash = false;
+        state.ours_strategy = true;
+        assert!(State::decode(&state.encode()?, HashKind::Sha1).is_err());
+        state.ours_strategy = false;
+        state.strategy = strategy;
+        assert_eq!(
+            State::decode(&state.encode()?, HashKind::Sha1)?.strategy,
+            strategy
+        );
+        assert!(StrategyOptions::parse([b"subtree=x".as_slice()]).is_err());
+        assert!(
+            StrategyOptions::parse([b"renormalize".as_slice(), b"no-renormalize"])?.is_default()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn autosquash_journal_validates_version_actions_and_replay_bounds() -> Result<(), Error> {
         for hash in [HashKind::Sha1, HashKind::Sha256] {
             let old = match hash {
@@ -657,6 +784,9 @@ mod tests {
                 rewrites: None,
                 label: Vec::new(),
                 message: Vec::new(),
+                strategy: StrategyOptions::default(),
+                ours_strategy: false,
+                squash: false,
                 mainline: None,
                 no_commit: false,
                 staged: None,
@@ -731,6 +861,9 @@ mod tests {
                         mainline,
                         no_commit,
                         staged,
+                        strategy: StrategyOptions::default(),
+                        ours_strategy: false,
+                        squash: false,
                     };
                     let encoded = state.encode()?;
                     assert!(encoded.starts_with(b"rgit integration 7\n"));
@@ -783,6 +916,9 @@ mod tests {
                 mainline: Some(1),
                 no_commit: false,
                 staged: None,
+                strategy: StrategyOptions::default(),
+                ours_strategy: false,
+                squash: false,
             };
             assert!(rebase.encode().is_err());
             rebase.kind = HistoryKind::CherryPick;

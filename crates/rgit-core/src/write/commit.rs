@@ -367,7 +367,7 @@ impl Repository {
             post_commit(hooks.as_ref());
             return Ok(outcome);
         }
-        self.commit_index(
+        let outcome = self.commit_index(
             Some(&request.message),
             Some(&request.author),
             &request.committer,
@@ -378,7 +378,9 @@ impl Repository {
             },
             signer.as_ref(),
             hooks,
-        )
+        )?;
+        super::merge::clear_squash_messages(&self.git_dir_anchor()?)?;
+        Ok(outcome)
     }
 
     /// Read the commit message for an amend editor.
