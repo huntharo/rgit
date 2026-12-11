@@ -9,6 +9,7 @@ use crate::inspection::{InspectionObjects, Stat, Time};
 use crate::log_show::{CommitDiff, HistoryDiff};
 use crate::rename::{self, Rename};
 use crate::store::attributes::Attribute;
+use crate::store::index::{EntryRef, IndexView};
 use crate::write::{MetadataSnapshot, hash_object, read_info_metadata};
 use crate::{Error, IndexEntry, ObjectId, ObjectKind, Repository};
 
@@ -272,8 +273,7 @@ impl Repository {
             let id = self.resolve(rev)?;
             self.tree_entries_at(&common, id)
         };
-        let old;
-        let index;
+        let mut old;
         let new;
         let mut versions = BTreeMap::new();
         let mut unmerged_worktree = BTreeMap::<Vec<u8>, Option<Version>>::new();
@@ -287,59 +287,64 @@ impl Repository {
             new = tree(right)?;
         } else {
             self.inspection_execution_policy()?;
-            let view = self.read_index_view(&git)?;
-            let monitor_token = view.fsmonitor().cloned();
-            index = view
-                .iter()
-                .map(|entry| entry.to_index_entry())
-                .collect::<Vec<_>>();
-            drop(view);
-            old = match source {
-                IndexToWorktree => index.clone(),
-                HeadToIndex if self.inner.format().reftable => self
+            let (view, baseline) = self.read_index_view_with(&git, || match source {
+                IndexToWorktree => Ok(Vec::new()),
+                HeadToIndex if self.inner.format().reftable => Ok(self
                     .inner
                     .head_id()?
                     .map(|oid| self.tree_entries_at(&common, oid.into()))
                     .transpose()?
-                    .unwrap_or_default(),
-                HeadToIndex => self.head_entries(&git, &common)?,
-                TreeToIndex(rev) | TreeToWorktree(rev) => tree(rev)?,
+                    .unwrap_or_default()),
+                HeadToIndex => self.head_entries(&git, &common),
+                TreeToIndex(rev) | TreeToWorktree(rev) => tree(rev),
                 Trees(_, _) => unreachable!("handled before reading the index"),
-            };
+            })?;
+            old = baseline?;
             if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
                 let anchor = self.worktree_anchor()?;
-                let mut worktree =
-                    WorktreeRead::new(self, &anchor, &common, &index, std::iter::empty())?;
-                worktree.enable_diff_warnings();
-                worktree.set_monitor(crate::fsmonitor::refresh(
+                let mut worktree = WorktreeRead::new_rows(
                     self,
-                    &git,
-                    monitor_token.as_ref(),
-                ));
+                    &anchor,
+                    &common,
+                    view.iter(),
+                    std::iter::empty(),
+                )?;
+                worktree.enable_diff_warnings();
+                worktree.set_monitor(crate::fsmonitor::refresh(self, &git, view.fsmonitor()));
+                let from_index = matches!(source, IndexToWorktree);
                 let mut working = Vec::new();
                 let mut unstaged = Vec::new();
-                for entry in index.iter().filter(|entry| selected(&entry.path)) {
+                let mut stats = WorktreeStats::new(&anchor, &view, paths.is_empty());
+                for (pos, entry) in view
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| selected(entry.path))
+                {
                     let observed =
                         if entry.stage == 0 && entry.mode == GITLINK && !entry.intent_to_add {
                             let ignore = gitlink_ignore(
                                 self,
                                 &mut probe,
-                                &entry.path,
+                                entry.path,
                                 request.ignore_submodules,
                             )?;
                             if ignore == IgnoreSubmodules::All {
-                                working.push(entry.clone());
+                                if !from_index {
+                                    working.push(entry.to_index_entry());
+                                }
                                 continue;
                             }
                             let probe = probe
                                 .as_mut()
                                 .ok_or(Error::UnsupportedCapability("worktree required"))?;
-                            Some(probe.observe(&entry.path, ignore)?)
+                            Some(probe.observe(entry.path, ignore)?)
                         } else {
                             None
                         };
                     let change = match observed {
-                        None | Some(GitlinkObservation::Replaced) => worktree.change(entry)?,
+                        None | Some(GitlinkObservation::Replaced) => {
+                            worktree.change_row(entry, stats.get(pos))?
+                        }
                         Some(GitlinkObservation::Missing) => Some((b'D', None)),
                         Some(GitlinkObservation::Unpopulated) => None,
                         Some(GitlinkObservation::Populated(state)) => {
@@ -347,7 +352,8 @@ impl Repository {
                             if state.head == entry.id && !unclean {
                                 None
                             } else {
-                                dirty.insert(entry.path.clone(), (state.modified, state.untracked));
+                                dirty
+                                    .insert(entry.path.to_vec(), (state.modified, state.untracked));
                                 Some((
                                     b'M',
                                     Some(Version {
@@ -362,15 +368,20 @@ impl Repository {
                     if entry.stage != 0 {
                         if style == HistoryDiff::Patch
                             && matches!(source, IndexToWorktree)
-                            && !unmerged_worktree.contains_key(&entry.path)
+                            && !unmerged_worktree.contains_key(entry.path)
                         {
-                            let version = worktree.version(entry)?;
-                            unmerged_worktree.insert(entry.path.clone(), version);
+                            let version = worktree
+                                .version_row(entry, false, None)?
+                                .map(|(version, _)| version);
+                            unmerged_worktree.insert(entry.path.to_vec(), version);
                         }
-                        working.push(entry.clone());
+                        working.push(entry.to_index_entry());
                     } else if let Some((code, version)) = change {
+                        if from_index {
+                            old.push(entry.to_index_entry());
+                        }
                         if let Some(version) = version {
-                            let mut current = entry.clone();
+                            let mut current = entry.to_index_entry();
                             current.mode = version.mode;
                             current.id = version.id;
                             current.intent_to_add = false;
@@ -382,21 +393,39 @@ impl Repository {
                                 || request.similarity.copies.is_some()
                                 || request.similarity.copies_harder
                             {
-                                versions.insert(entry.path.clone(), version);
+                                versions.insert(entry.path.to_vec(), version);
                             }
                         }
-                        unstaged.push((entry.path.clone(), code));
-                    } else if !entry.intent_to_add {
-                        working.push(entry.clone());
+                        if from_index {
+                            unstaged.push((entry.path.to_vec(), code));
+                        }
+                    } else if !from_index && !entry.intent_to_add {
+                        working.push(entry.to_index_entry());
                     }
                 }
-                if matches!(source, IndexToWorktree) {
+                if from_index {
+                    if request.similarity.copies_harder
+                        && unstaged.iter().any(|(_, code)| *code == b'A')
+                    {
+                        old = view.iter().map(EntryRef::to_index_entry).collect();
+                    }
                     legacy = Some(unstaged);
                 }
                 conversion_warnings = worktree.warnings.unwrap_or_default();
                 new = working;
             } else {
-                new = index;
+                let staged = crate::status::staged_against_rows(&old, &view, 0..view.len());
+                new = staged
+                    .iter()
+                    .filter(|(path, _)| selected(path))
+                    .filter_map(|(path, _)| view.stage_zero(path))
+                    .chain(
+                        view.iter()
+                            .filter(|entry| entry.stage != 0 && selected(entry.path)),
+                    )
+                    .map(EntryRef::to_index_entry)
+                    .collect();
+                legacy = Some(staged);
             }
         }
         let conflicts: BTreeSet<_> = new
@@ -476,9 +505,17 @@ impl Repository {
         }
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut whitespace = WhitespaceLookup::new(self, request)?;
+        let changed: BTreeSet<_> = changes
+            .iter()
+            .map(|change| change.path.as_slice())
+            .collect();
+        let all_copy_sources =
+            request.similarity.copies_harder && changes.iter().any(|change| change.code == b'A');
         let before: BTreeMap<_, _> = old
             .iter()
-            .filter(|entry| entry.stage == 0)
+            .filter(|entry| {
+                entry.stage == 0 && (all_copy_sources || changed.contains(entry.path.as_slice()))
+            })
             .map(|entry| (entry.path.as_slice(), entry))
             .collect();
         let after: BTreeMap<_, _> = new
@@ -1023,6 +1060,10 @@ pub(crate) fn diff_blob(
     objects: &mut InspectionObjects,
     entry: &IndexEntry,
 ) -> Result<Version, Error> {
+    diff_blob_row(objects, entry.into())
+}
+
+fn diff_blob_row(objects: &mut InspectionObjects, entry: EntryRef<'_>) -> Result<Version, Error> {
     if entry.mode == crate::submodule::GITLINK {
         return Ok(Version {
             mode: entry.mode,
@@ -1047,6 +1088,126 @@ pub(crate) fn diff_blob(
         id: entry.id,
         data,
     })
+}
+
+/// Prefetch no-follow leaf stats in bounded windows. Missing and special
+/// entries go through the ordinary serial classifier. Regular files still
+/// open relative to the worktree and are checked against the observed inode
+/// before reading their bytes, including live shared-map edits.
+struct WorktreeStats<'a> {
+    anchor: &'a Anchor,
+    index: &'a IndexView,
+    workers: usize,
+    start: usize,
+    rows: Vec<Option<Meta>>,
+}
+
+impl<'a> WorktreeStats<'a> {
+    const WINDOW: usize = 8192;
+
+    fn new(anchor: &'a Anchor, index: &'a IndexView, all_paths: bool) -> Self {
+        let workers = if all_paths && index.len() >= 4096 {
+            std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
+        } else {
+            1
+        };
+        Self {
+            anchor,
+            index,
+            workers,
+            start: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, position: usize) -> Option<Meta> {
+        if self.workers == 1 {
+            return None;
+        }
+        if self.rows.is_empty() || position >= self.start + self.rows.len() {
+            self.start = position;
+            self.rows
+                .resize(Self::WINDOW.min(self.index.len() - position), None);
+            self.rows.fill(None);
+            let (anchor, index) = (self.anchor, self.index);
+            let len = self.rows.len().div_ceil(self.workers);
+            std::thread::scope(|scope| {
+                for (chunk, rows) in self.rows.chunks_mut(len).enumerate() {
+                    // An unstarted worker leaves its rows on the serial path.
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        #[cfg(unix)]
+                        let mut dirs = crate::status::DirCache::new(anchor);
+                        for (offset, meta) in rows.iter_mut().enumerate() {
+                            let row = position + chunk * len + offset;
+                            *meta = if index.plain(row)
+                                && index.mode(row) != crate::submodule::GITLINK
+                            {
+                                #[cfg(unix)]
+                                let observed = dirs.lstat(index.path(row));
+                                #[cfg(not(unix))]
+                                let observed = anchor.lstat(index.path(row));
+                                observed.ok().flatten().filter(|meta| {
+                                    matches!(meta.kind, Kind::File { .. } | Kind::Symlink)
+                                })
+                            } else {
+                                None
+                            };
+                        }
+                    });
+                }
+            });
+        }
+        self.rows.get(position - self.start).copied().flatten()
+    }
+}
+
+#[cfg(test)]
+mod slab_diff_tests {
+    use super::*;
+    use crate::store::{HashKind, index::view_of};
+
+    #[test]
+    fn clean_index_scan_and_stat_windows_have_bounded_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = Anchor::open(fixture.path(), crate::fsx::Root::Worktree)?;
+        for count in [4096, 8192, 16384] {
+            let entries = (0..count)
+                .map(|row| IndexEntry {
+                    path: format!("row-{row:05}").into_bytes(),
+                    id: ObjectId::null(HashKind::Sha1),
+                    mode: 0o100644,
+                    stage: 0,
+                    assume_unchanged: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                })
+                .collect::<Vec<_>>();
+            let view = view_of(&entries, HashKind::Sha1)?;
+            let mut visited = 0;
+            assert!(
+                crate::status::staged_against_rows(
+                    &entries,
+                    &view,
+                    (0..count).inspect(|_| visited += 1)
+                )
+                .is_empty()
+            );
+            assert_eq!(visited, count);
+            let mut stats = WorktreeStats::new(&root, &view, true);
+            stats.workers = 2;
+            let mut prefetched = 0;
+            for row in 0..count {
+                assert!(stats.get(row).is_none());
+                if stats.start == row {
+                    prefetched += stats.rows.len();
+                }
+                assert!(stats.rows.capacity() <= WorktreeStats::WINDOW);
+            }
+            assert_eq!(prefetched, count);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct WorktreeRead<'a> {
@@ -1233,6 +1394,22 @@ impl<'a> WorktreeRead<'a> {
         entries: &[IndexEntry],
         directories: impl IntoIterator<Item = &'a [u8]>,
     ) -> Result<Self, Error> {
+        Self::new_rows(
+            repo,
+            anchor,
+            common,
+            entries.iter().map(EntryRef::from),
+            directories,
+        )
+    }
+
+    fn new_rows<'entry>(
+        repo: &'a Repository,
+        anchor: &'a Anchor,
+        common: &'a Anchor,
+        entries: impl Iterator<Item = EntryRef<'entry>> + Clone,
+        directories: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self, Error> {
         let mut objects = InspectionObjects::new(repo, common)?;
         crate::write::failpoint("inspect.before-info-read")?;
         let (exclude, attributes) = read_info_metadata(common)?;
@@ -1240,11 +1417,11 @@ impl<'a> WorktreeRead<'a> {
         let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
         snapshot.read_directory(anchor, b"")?;
         let mut scanned = BTreeSet::new();
-        for entry in entries {
+        for entry in entries.clone() {
             if let Some(end) = entry.path.iter().rposition(|&byte| byte == b'/')
                 && scanned.insert(&entry.path[..end])
             {
-                crate::status::tracked_parents(anchor, &entry.path, |directory| {
+                crate::status::tracked_parents(anchor, entry.path, |directory| {
                     snapshot.read_directory(anchor, directory).map(drop)
                 })?;
             }
@@ -1253,17 +1430,17 @@ impl<'a> WorktreeRead<'a> {
             snapshot.read_directory(anchor, directory)?;
         }
         // A missing worktree .gitattributes can be supplied by the index.
-        for entry in entries.iter().filter(|entry| {
+        for entry in entries.filter(|entry| {
             entry.stage == 0
                 && !entry.intent_to_add
                 && entry.mode & 0o170000 == 0o100000
                 && entry.path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
         }) {
-            if snapshot.bytes(&entry.path).is_none()
-                && crate::status::tracked_parents(anchor, &entry.path, |_| Ok(()))?
+            if snapshot.bytes(entry.path).is_none()
+                && crate::status::tracked_parents(anchor, entry.path, |_| Ok(()))?
             {
-                let blob = diff_blob(&mut objects, entry)?;
-                snapshot.insert(entry.path.clone(), blob.data);
+                let blob = diff_blob_row(&mut objects, entry)?;
+                snapshot.insert(entry.path.to_vec(), blob.data);
             }
         }
         Ok(Self {
@@ -1308,11 +1485,19 @@ impl<'a> WorktreeRead<'a> {
         &mut self,
         entry: &IndexEntry,
     ) -> Result<Option<(u8, Option<Version>)>, Error> {
-        if entry.assume_unchanged || (entry.skip_worktree && !self.sparse) {
+        self.change_row(entry.into(), None)
+    }
+
+    fn change_row(
+        &mut self,
+        entry: EntryRef<'_>,
+        stat: Option<Meta>,
+    ) -> Result<Option<(u8, Option<Version>)>, Error> {
+        if entry.assume_valid || (entry.skip_worktree && !self.sparse) {
             return Ok(None);
         }
         let version = self
-            .version_with_stat(entry, self.monitor.contains(&entry.path))?
+            .version_row(entry, self.monitor.contains(entry.path), stat)?
             .map(|(version, _)| version);
         if entry.skip_worktree && version.is_none() {
             return Ok(None);
@@ -1370,7 +1555,16 @@ impl<'a> WorktreeRead<'a> {
         entry: &IndexEntry,
         refresh: bool,
     ) -> Result<Option<(Version, Stat)>, Error> {
-        let path = &entry.path;
+        self.version_row(entry.into(), refresh, None)
+    }
+
+    fn version_row(
+        &mut self,
+        entry: EntryRef<'_>,
+        refresh: bool,
+        prefetched: Option<Meta>,
+    ) -> Result<Option<(Version, Stat)>, Error> {
+        let path = entry.path;
         self.ensure_metadata(path)?;
         #[cfg(not(windows))]
         let (directory, leaf) = {
@@ -1381,7 +1575,7 @@ impl<'a> WorktreeRead<'a> {
                 };
                 (directory, &path[end + 1..])
             } else {
-                (self.anchor.clone(), path.as_slice())
+                (self.anchor.clone(), path)
             }
         };
         #[cfg(windows)]
@@ -1392,9 +1586,13 @@ impl<'a> WorktreeRead<'a> {
             if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
                 return Ok(None);
             }
-            (self.anchor.clone(), path.as_slice())
+            (self.anchor.clone(), path)
         };
-        let Some(meta) = directory.lstat(leaf)? else {
+        let meta = match prefetched {
+            Some(meta) => Some(meta),
+            None => directory.lstat(leaf)?,
+        };
+        let Some(meta) = meta else {
             return Ok(None);
         };
         crate::write::failpoint("inspect.before-leaf-open")?;
@@ -1458,7 +1656,7 @@ impl<'a> WorktreeRead<'a> {
         if id != entry.id
             && let (Some(reason), Some(warnings)) = (warning, &mut self.warnings)
         {
-            warnings.push((path.clone(), reason));
+            warnings.push((path.to_vec(), reason));
         }
         Ok(Some((Version { mode, data, id }, stat)))
     }
@@ -1491,23 +1689,23 @@ impl<'a> WorktreeRead<'a> {
     fn convert(
         &mut self,
         mut file: impl Read,
-        entry: &IndexEntry,
+        entry: EntryRef<'_>,
     ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
-        let attrs = self.snapshot.attributes(&entry.path)?;
+        let attrs = self.snapshot.attributes(entry.path)?;
         let conversion = crate::conversion::Conversion::new(self.conversion, &attrs)?;
         let mut data = std::mem::take(&mut self.read_buffer);
         file.read_to_end(&mut data)?;
         let filtered = crate::filter::clean(
             &self.repo.inner,
             attrs.get(b"filter".as_slice()),
-            &entry.path,
+            entry.path,
             &data,
         )?;
         let data = conversion.encoding.decode(filtered.unwrap_or(data))?;
         let keep = conversion.automatic_crlf(&data)
             && !entry.intent_to_add
             && entry.mode != 0o120000
-            && crate::conversion::has_crlf(&diff_blob(&mut self.objects, entry)?.data);
+            && crate::conversion::has_crlf(&diff_blob_row(&mut self.objects, entry)?.data);
         conversion.clean(data, keep, self.warnings.is_some())
     }
 }

@@ -92,6 +92,21 @@ impl EntryRef<'_> {
     }
 }
 
+impl<'a> From<&'a IndexEntry> for EntryRef<'a> {
+    fn from(entry: &'a IndexEntry) -> Self {
+        Self {
+            path: &entry.path,
+            mode: entry.mode,
+            id: entry.id,
+            stage: entry.stage as u8,
+            assume_valid: entry.assume_unchanged,
+            skip_worktree: entry.skip_worktree,
+            intent_to_add: entry.intent_to_add,
+            stat: Stat::default(),
+        }
+    }
+}
+
 /// The result of decoding file bytes.
 pub(crate) enum Decoded {
     View(IndexView),
@@ -595,7 +610,7 @@ impl IndexView {
         })
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = EntryRef<'_>> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = EntryRef<'_>> + Clone + '_ {
         (0..self.rows.len()).filter_map(|position| self.get(position))
     }
 

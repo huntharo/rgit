@@ -836,6 +836,7 @@ pub fn pull_with_hooks(
 pub struct CloneOptions<'a> {
     pub bare: bool,
     pub checkout: bool,
+    pub no_hardlinks: bool,
     pub depth: Option<NonZeroU32>,
     pub cut: shallow::ShallowCut<'a>,
     pub single_branch: bool,
@@ -958,6 +959,7 @@ pub fn clone(
         CloneOptions {
             bare,
             checkout,
+            no_hardlinks: false,
             depth: None,
             cut: shallow::ShallowCut::default(),
             single_branch: false,
@@ -983,13 +985,15 @@ pub fn clone_with(
     let (url, _) = approve(None, remote, false, options)?;
     let depth = depth_request(clone.depth, None, clone.cut, false)?;
     let single = clone.single_branch || depth != Depth::Keep;
-    let copy_local_pack = (!single && clone.branch.is_none() && filter.is_none()).then_some(
-        if url.starts_with(b"file:") {
-            CopyPack::Wanted
-        } else {
-            CopyPack::All
-        },
-    );
+    let copy_local_pack =
+        (!single && filter.is_none() && clone.references.is_empty() && !clone.dissociate)
+            .then_some(if url.starts_with(b"file:") {
+                CopyPack::Wanted
+            } else {
+                CopyPack::Local {
+                    hardlinks: !clone.no_hardlinks,
+                }
+            });
     let destination = std::path::absolute(destination)?;
     let parent = destination
         .parent()
@@ -1314,7 +1318,7 @@ struct Receive<'a> {
 
 #[derive(Clone, Copy)]
 enum CopyPack {
-    All,
+    Local { hardlinks: bool },
     Wanted,
 }
 
@@ -1355,7 +1359,33 @@ fn receive(
     if plan.depth == Depth::Complete {
         wants.extend(available.iter().copied());
     }
-    if wants.is_empty() {
+    let complete = shallow::Boundaries::new();
+    let copied = if let (Some(CopyPack::Local { hardlinks }), Peer::Local(source, _)) =
+        (plan.copy_local_pack, &*peer)
+        && plan.haves.is_empty()
+    {
+        super::local_clone::transfer(
+            source,
+            repo,
+            root,
+            hardlinks,
+            Validation {
+                required: &plan.refs,
+                optional: &[],
+                boundaries: &complete,
+                previous: &complete,
+                destination: None,
+                filter: None,
+                follow_seed_tags: false,
+                wants: &wants,
+                ancestry: None,
+            },
+            cancel,
+        )?
+    } else {
+        false
+    };
+    if copied || wants.is_empty() {
         let log = plan
             .log
             .as_ref()
@@ -1377,14 +1407,16 @@ fn receive(
             if let Some((filter, remote)) = plan.filter {
                 promisor::install_config(repo, remote, filter)?;
             }
+            if copied {
+                write::failpoint("transport.fetch-before-refs")?;
+            }
             Ok(())
         })?;
         return Ok(updates.into_iter().map(|edit| edit.name).collect());
     }
     let hash = repo.object_hash();
-    let complete = shallow::Boundaries::new();
     let ancestry = std::cell::RefCell::new(super::quarantine::Ancestry::new());
-    let copied = if let Some(mode) = plan.copy_local_pack
+    let copied = if matches!(plan.copy_local_pack, Some(CopyPack::Wanted))
         && plan.haves.is_empty()
         && let Some(input) = peer.complete_pack()?
     {
@@ -1404,7 +1436,6 @@ fn receive(
                 ancestry: None,
             },
             cancel,
-            mode,
         )?
     } else {
         None
@@ -1513,7 +1544,6 @@ fn copy_pack<'a>(
     hash: HashKind,
     validation: Validation<'_, '_>,
     cancel: &super::Cancellation,
-    mode: CopyPack,
 ) -> Result<Option<(Quarantine<'a>, rgit_kernel::oid::Oid)>, Error> {
     let quarantine = Quarantine::new(root)?;
     let mut file = quarantine.create_pack()?;
@@ -1532,13 +1562,8 @@ fn copy_pack<'a>(
     }
     file.sync_all()?;
     drop(file);
-    let copied = cancel.finish(quarantine.validate_indexed(
-        hash,
-        index,
-        validation,
-        cancel,
-        matches!(mode, CopyPack::Wanted),
-    ))?;
+    let copied =
+        cancel.finish(quarantine.validate_indexed(hash, index, validation, cancel, true))?;
     Ok(copied.map(|(id, _)| (quarantine, id)))
 }
 

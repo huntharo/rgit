@@ -64,6 +64,7 @@ mod partial_clone_bundle_uri;
 mod patch_conflict_status;
 mod patch_grep_notes_plumbing;
 mod pathspec_magic;
+mod perf_bitmap_clone_diff;
 mod plumbing_and_reuc;
 mod queries_sparse;
 mod real_world_parity;

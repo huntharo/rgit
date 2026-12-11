@@ -71,6 +71,8 @@ pub struct PackOptions {
     pub delta_base_offset: bool,
     /// Delta against objects of excluded (`^`) revisions without sending them.
     pub thin: bool,
+    /// Force revision enumeration through the ordinary walk.
+    pub no_bitmap: bool,
 }
 
 /// Bounds the objects a thin pack may use as unsent delta bases.
@@ -404,21 +406,7 @@ impl Repository {
             .collect();
         let ids: BTreeSet<_> = if options.revisions || options.all {
             let revisions = lines.map(BStr::new).collect::<Vec<_>>();
-            let result = self.rev_list(
-                &revisions,
-                &RevListOptions {
-                    all: options.all,
-                    objects: true,
-                    ..RevListOptions::default()
-                },
-                GraphLimits::default(),
-            )?;
-            result
-                .commits
-                .into_iter()
-                .map(|row| row.id.oid())
-                .chain(result.objects.into_iter().map(|row| row.id.oid()))
-                .collect()
+            self.pack_revision_ids(&revisions, &options)?
         } else {
             lines
                 .map(|line| {
@@ -482,6 +470,102 @@ impl Repository {
             id: id.into(),
             data,
             index: encode_index(id, &entries)?,
+        })
+    }
+
+    fn pack_revision_ids(
+        &self,
+        revisions: &[&BStr],
+        options: &PackOptions,
+    ) -> Result<BTreeSet<Oid>, Error> {
+        if !options.no_bitmap
+            && let Some(objects) = self.pack_bitmap_ids(revisions, options.all)?
+        {
+            return Ok(objects.into_iter().map(|(_, id)| id).collect());
+        }
+        let result = self.rev_list(
+            revisions,
+            &RevListOptions {
+                all: options.all,
+                objects: true,
+                ..RevListOptions::default()
+            },
+            GraphLimits::default(),
+        )?;
+        Ok(result
+            .commits
+            .into_iter()
+            .map(|row| row.id.oid())
+            .chain(result.objects.into_iter().map(|row| row.id.oid()))
+            .collect())
+    }
+
+    fn pack_bitmap_ids(
+        &self,
+        revisions: &[&BStr],
+        all: bool,
+    ) -> Result<Option<Vec<(ObjectKind, Oid)>>, Error> {
+        let common = self.common_anchor()?;
+        let Some(files) = store::bitmap::BitmapFiles::open(&common.sub(b"objects")?)? else {
+            return Ok(None);
+        };
+        if !self
+            .history_boundaries(&common, GraphLimits::default())?
+            .is_empty()
+            || !crate::replace::for_reads(&self.inner)?.is_empty()
+            || crate::transport::promisor::configured(&self.inner)
+        {
+            return Ok(None);
+        }
+        let mut positive = Vec::new();
+        let mut negative = Vec::new();
+        let resolve = |name: &[u8]| {
+            self.resolve(BStr::new(if name.is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                name
+            }))
+            .map(ObjectId::oid)
+        };
+        for revision in revisions {
+            let raw: &[u8] = revision.as_ref();
+            if raw.contains(&b':') {
+                return Ok(None);
+            }
+            if let Some(split) = raw.windows(2).position(|part| part == b"..") {
+                if raw.get(split + 2) == Some(&b'.') {
+                    return Ok(None);
+                }
+                negative.push(resolve(&raw[..split])?);
+                positive.push(resolve(&raw[split + 2..])?);
+            } else if let Some(name) = raw.strip_prefix(b"^") {
+                if name.is_empty() {
+                    return Ok(None);
+                }
+                negative.push(resolve(name)?);
+            } else {
+                positive.push(resolve(raw)?);
+            }
+        }
+        if all {
+            positive.extend(
+                self.inner
+                    .query_refs(|_| true, true)?
+                    .into_iter()
+                    .map(|r| r.oid),
+            );
+            positive.extend(self.inner.head_id()?);
+        }
+        let answer = files.query(
+            &self.inner.object_database()?,
+            self.object_hash(),
+            &positive,
+            &negative,
+            store::bitmap::Query::Pack,
+        )?;
+        Ok(match answer {
+            Some(store::bitmap::Answer::Objects(objects)) => Some(objects),
+            _ => None,
         })
     }
 

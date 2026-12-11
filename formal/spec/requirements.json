@@ -3401,6 +3401,42 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::maintainer_commands_match_c_git"
+    },
+    "REQ-PERF-950": {
+      "statement": "Covered revision packs, upload-pack responses and repacks preserve the exact object selection of the ordinary walk, and a corrupt active bitmap is refused.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::bitmap_reachability_matches_walks_and_rejects_corruption"
+    },
+    "REQ-PERF-951": {
+      "statement": "Complete local clone publishes validated physical packs and loose objects, honors no-hardlinks and refuses symlinked loose objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::plain_clone_transfers_all_physical_objects_before_publishing"
+    },
+    "REQ-PERF-952": {
+      "statement": "At each local clone interruption cut, the destination is absent, the source remains readable, and a fresh clone succeeds without consuming stale private directories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::interrupted_local_clone_retries_without_consuming_a_private_directory"
+    },
+    "REQ-PERF-953": {
+      "statement": "Plain-path clone refuses pack corruption made through a live or final-unmapped APFS shared mapping before the destination becomes visible.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::native_apfs_clone_refuses_live_and_final_unmapped_pack_changes"
+    },
+    "REQ-PERF-954": {
+      "statement": "Slab diff matches C Git on clean and edited large indexes in worktree and cached mode. Split indexes preserve diff output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::slab_diff_scales_from_a_clean_index_and_preserves_split_index_output"
+    },
+    "REQ-PERF-955": {
+      "statement": "A clean staged diff consumes each index row once, and worktree stat prefetch schedules one slot per row with bounded reusable storage.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/diff.rs::clean_index_scan_and_stat_windows_have_bounded_work"
     }
   }
 }

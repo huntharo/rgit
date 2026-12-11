@@ -575,7 +575,7 @@ struct CloneArgs {
     no_checkout: bool,
     /// Copy local objects without sharing source inodes.
     #[arg(long = "no-hardlinks")]
-    _no_hardlinks: bool,
+    no_hardlinks: bool,
     #[arg(long)]
     depth: Option<NonZeroU32>,
     #[arg(long)]
@@ -2555,7 +2555,7 @@ fn run_transport(
                 target,
                 bare,
                 no_checkout,
-                _no_hardlinks: _,
+                no_hardlinks,
                 depth,
                 server,
                 cut,
@@ -2593,6 +2593,7 @@ fn run_transport(
                 CloneOptions {
                     bare: *bare,
                     checkout: !*no_checkout,
+                    no_hardlinks: *no_hardlinks,
                     depth: *depth,
                     cut: transport::ShallowCut {
                         since: cut.since()?,

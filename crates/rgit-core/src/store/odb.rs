@@ -603,20 +603,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             result.insert(name, rows);
         }
         if let Some(midx) = &catalog.midx {
-            let mut indexed_ids = BTreeSet::new();
-            for oid in midx.with_prefix(db.kind, b"", 0) {
-                let oid = oid?;
-                let (slot, offset) = midx.find(oid).ok_or(Error::Malformed("MIDX lookup"))?;
-                if result[&catalog.slots[slot].idx_name].get(&oid) != Some(&offset) {
-                    return Err(Error::Malformed("MIDX disagrees with pack index").into());
-                }
-                indexed_ids.insert(oid);
-            }
-            for name in &midx.names {
-                if result[name].keys().any(|oid| !indexed_ids.contains(oid)) {
-                    return Err(Error::Malformed("object absent from MIDX").into());
-                }
-            }
+            midx.validate_inventory(db.kind, &result)?;
         }
         catalog.verified = verify;
         Ok(result)
@@ -697,39 +684,107 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         anchor: &Anchor,
         hash: HashKind,
         index: Vec<u8>,
-        mut visit: impl FnMut(Oid, &Object) -> Result<(), E>,
+        visit: impl FnMut(Oid, &Object) -> Result<(), E>,
     ) -> Result<(Oid, Vec<u8>), E> {
-        let index = Index::parse(hash, index)?;
+        let index = Arc::new(Index::parse(hash, index)?);
         let pack_hash = index.pack_hash();
-        let pack = Pack::open(anchor, b"pack", hash, Some(&index))?;
-        let mut catalog = Catalog {
-            pack_dir: anchor.clone(),
-            hash,
-            midx: None,
-            slots: vec![Slot {
-                idx_name: Vec::new(),
-                has_index: true,
-                index: Some(index),
-                pack: Some(pack),
-            }],
-            index_budget: 0,
-            verified: false,
-            decode: None,
-        };
+        let mut catalog = Catalog::indexed_transfer(anchor, b"pack", hash, index)?;
         let entries = catalog.pack_order(0).map_err(Error::from)?;
         if entries.len() > pack::transfer::MAX_OBJECTS {
             return Err(Error::Limit("indexed transfer pack object count").into());
         }
-        let mut inflated = 0usize;
-        let mut bases = catalog.delta_cache(0, &entries).map_err(Error::from)?;
-        for entry in entries {
+        Self::inspect_pack_range(&mut catalog, &entries, visit)?;
+        let index = catalog.slots[0]
+            .index
+            .take()
+            .ok_or(Error::Malformed("missing local pack index"))?;
+        let index =
+            Arc::try_unwrap(index).map_err(|_| Error::Malformed("shared transfer index"))?;
+        Ok((pack_hash, index.into_bytes()))
+    }
+
+    /// Validate a cloned single pack by physical record ranges. Each worker
+    /// has a bounded inflater and delta cache. The index is shared, and only
+    /// summaries produced by the caller cross the worker boundary.
+    pub(crate) fn inspect_local_pack<T: Send, E: From<Error> + Send>(
+        anchor: &Anchor,
+        hash: HashKind,
+        name: &[u8],
+        index_name: &[u8],
+        expected: Oid,
+        inspect: impl Fn(Oid, &Object) -> Result<T, E> + Sync,
+    ) -> Result<Vec<Vec<T>>, E> {
+        let raw = read_optional(anchor, index_name, PACK_INDEX_LIMIT)?
+            .ok_or(Error::Malformed("missing cloned index"))?;
+        let index = Arc::new(Index::parse(hash, raw)?);
+        if index.pack_hash() != expected {
+            return Err(Error::Checksum("cloned pack index name").into());
+        }
+        let entries = index
+            .entries_in_pack_order()
+            .collect::<Result<Vec<_>, _>>()?;
+        if entries.len() > pack::transfer::MAX_OBJECTS {
+            return Err(Error::Limit("indexed transfer pack object count").into());
+        }
+        let scan = |entries: &[Entry]| -> Result<(Vec<T>, usize), E> {
+            let mut catalog = Catalog::indexed_transfer(anchor, name, hash, index.clone())?;
+            let mut summaries = Vec::with_capacity(entries.len());
+            let bytes = Self::inspect_pack_range(&mut catalog, entries, |id, object| {
+                summaries.push(inspect(id, object)?);
+                Ok::<_, E>(())
+            })?;
+            Ok((summaries, bytes))
+        };
+        let workers = if entries.len() >= 512 {
+            std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
+        } else {
+            1
+        };
+        let results = if workers == 1 {
+            vec![scan(&entries)?]
+        } else {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut results = Vec::new();
+                for chunk in entries.chunks(entries.len().div_ceil(workers)) {
+                    match std::thread::Builder::new().spawn_scoped(scope, || scan(chunk)) {
+                        Ok(worker) => handles.push(worker),
+                        Err(_) => results.push(scan(chunk)?),
+                    }
+                }
+                for worker in handles {
+                    results.push(
+                        worker
+                            .join()
+                            .map_err(|_| Error::Malformed("cloned pack worker failed"))??,
+                    );
+                }
+                Ok::<_, E>(results)
+            })?
+        };
+        if results.iter().map(|(_, bytes)| bytes).sum::<usize>() > pack::transfer::MAX_INFLATED {
+            return Err(Error::Limit("indexed transfer pack inflated size").into());
+        }
+        Ok(results
+            .into_iter()
+            .map(|(summaries, _)| summaries)
+            .collect())
+    }
+
+    fn inspect_pack_range<E: From<Error>>(
+        catalog: &mut Catalog,
+        entries: &[Entry],
+        mut visit: impl FnMut(Oid, &Object) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut bytes = 0usize;
+        let mut bases = catalog.delta_cache(0, entries).map_err(Error::from)?;
+        for &entry in entries {
             let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
-            let verified =
-                Self::resolve_entry(None, &mut catalog, 0, entry, Some(&mut bases), None)
-                    .map_err(Error::from)?;
-            inflated = inflated.saturating_add(verified.object.data.len());
+            let verified = Self::resolve_entry(None, catalog, 0, entry, Some(&mut bases), None)
+                .map_err(Error::from)?;
+            bytes = bytes.saturating_add(verified.object.data.len());
             if verified.depth > usize::from(pack::transfer::MAX_DEPTH)
-                || inflated > pack::transfer::MAX_INFLATED
+                || bytes > pack::transfer::MAX_INFLATED
             {
                 return Err(
                     Error::Limit("indexed transfer pack delta depth or inflated size").into(),
@@ -737,11 +792,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             }
             visit(id, &verified.object)?;
         }
-        let index = catalog.slots[0]
-            .index
-            .take()
-            .ok_or(Error::Malformed("missing local pack index"))?;
-        Ok((pack_hash, index.into_bytes()))
+        Ok(bytes)
     }
 
     pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
@@ -944,7 +995,7 @@ impl From<CatalogError> for Error {
 struct Slot {
     idx_name: Vec<u8>,
     has_index: bool,
-    index: Option<Index>,
+    index: Option<Arc<Index>>,
     pack: Option<Pack>,
 }
 
@@ -959,6 +1010,29 @@ struct Catalog {
 }
 
 impl Catalog {
+    fn indexed_transfer(
+        anchor: &Anchor,
+        name: &[u8],
+        hash: HashKind,
+        index: Arc<Index>,
+    ) -> Result<Self, Error> {
+        let pack = Pack::open(anchor, name, hash, Some(&index))?;
+        Ok(Self {
+            pack_dir: anchor.clone(),
+            hash,
+            midx: None,
+            slots: vec![Slot {
+                idx_name: Vec::new(),
+                has_index: true,
+                index: Some(index),
+                pack: Some(pack),
+            }],
+            index_budget: 0,
+            verified: false,
+            decode: None,
+        })
+    }
+
     fn open(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
         Self::open_with_midx(objects, hash, true)
     }
@@ -1046,9 +1120,14 @@ impl Catalog {
             )?
             .ok_or(CatalogError::Unavailable("disappearing pack index"))?;
             self.index_budget -= raw.len();
-            slot.index = Some(Index::parse(self.hash, raw)?);
+            let index = Index::parse(self.hash, raw)?;
+            let spelling = &slot.idx_name[b"pack-".len()..slot.idx_name.len() - b".idx".len()];
+            if index.pack_hash() != super::oid_from_hex(self.hash, spelling)? {
+                return Err(Error::Checksum("pack index name").into());
+            }
+            slot.index = Some(Arc::new(index));
         }
-        Ok(slot.index.as_ref())
+        Ok(slot.index.as_deref())
     }
 
     fn at(&mut self, slot: usize, offset: u64, oid: Option<Oid>) -> Result<Entry, CatalogError> {
@@ -1120,7 +1199,7 @@ impl Catalog {
             .ok_or(Error::Malformed("pack slot"))?;
         if slot.pack.is_none() {
             let name = pack_name(&slot.idx_name)?;
-            let pack = Pack::open(&self.pack_dir, &name, self.hash, slot.index.as_ref());
+            let pack = Pack::open(&self.pack_dir, &name, self.hash, slot.index.as_deref());
             slot.pack = Some(match pack {
                 Ok(pack) => pack,
                 Err(Error::Filesystem(crate::Error::Io(error)))

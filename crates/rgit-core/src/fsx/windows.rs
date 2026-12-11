@@ -311,8 +311,12 @@ impl Dir {
     }
 
     pub(crate) fn hard_link(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        self.hard_link_to(from, self, to)
+    }
+
+    pub(crate) fn hard_link_to(&self, from: &[u8], target: &Self, to: &[u8]) -> Result<(), Error> {
         let source = self.parent(from)?;
-        let dest = self.parent(to)?;
+        let dest = target.parent(to)?;
         dest.dir()
             .link(source.dir(), &source.leaf, &dest.leaf)
             .map_err(|error| dest.mutation_error(error, "handle-relative hard link"))

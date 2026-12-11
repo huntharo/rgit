@@ -459,8 +459,12 @@ impl Dir {
     }
 
     pub(crate) fn hard_link(&self, from: &[u8], to: &[u8]) -> Result<(), Error> {
+        self.hard_link_to(from, self, to)
+    }
+
+    pub(crate) fn hard_link_to(&self, from: &[u8], target: &Self, to: &[u8]) -> Result<(), Error> {
         let source = self.parent(from)?;
-        let destination = self.parent(to)?;
+        let destination = target.parent(to)?;
         // Without AT_SYMLINK_FOLLOW a symlink at `from` is linked, not followed.
         match rustix::fs::linkat(
             source.fd(),
@@ -470,7 +474,7 @@ impl Dir {
             AtFlags::empty(),
         ) {
             Ok(()) => Ok(()),
-            Err(Errno::EXIST) => Err(Error::AlreadyExists(shown(&self.path, to))),
+            Err(Errno::EXIST) => Err(Error::AlreadyExists(shown(&target.path, to))),
             Err(error) => Err(io(error)),
         }
     }

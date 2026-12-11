@@ -379,6 +379,14 @@ only then unlinks the alternates file. The clone directory rename remains the
 first public effect. Write workflows validate the whole alternates chain
 before their first write and never write into an alternate store.
 
+Complete plain-path clone (PWR-552) stages anchored pack/index pairs and
+loose object files inside the same private clone directory. It checks linked
+inodes against their opened source identities and verifies object data and
+connectivity from the staged store. It syncs the objects and their containing
+directories before publishing refs under their locks. The final no-replace
+directory rename remains the only public clone publication. A fresh clone
+ignores another process's private directory after any interrupted cut.
+
 `push --atomic` to a local path validates the pack in quarantine, then
 compares every destination under its lock. Reftable publishes one list
 rename. Files refs first republish packed-refs with the logical values of any
@@ -389,6 +397,10 @@ state has the old logical values.
 | Failpoint | Observable boundary |
 | --- | --- |
 | `transport.clone-dissociate-before-unlink` | The private clone holds a complete local pack and still lists its alternates. No destination exists. |
+| `transport.pack-before-index` (local clone) | Only the private directory contains the current pack. No destination exists. |
+| `transport.pack-validated` (local clone) | The private object store is synced and validated. No destination exists. |
+| `transport.fetch-before-refs` (local clone) | Private ref locks hold the expected values. No destination exists. |
+| `transport.clone-before-publish` | The private clone holds the complete repository. No destination exists. |
 | `transport.refs-locked` | All destination locks are held and expectations verified. Refs and objects are unchanged. |
 | `transport.atomic-packed-prepared` | Packed-refs holds the old logical values and shadowing loose refs are gone. Every ref still has its old value. |
 

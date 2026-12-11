@@ -58,13 +58,38 @@ impl Repository {
         }
         if storage.db.alternate_count() > 0 {
             if options.all && !options.local {
-                let reachable = storage.closure(
-                    storage.roots()?,
-                    &storage.graph_policy()?,
-                    false,
-                    Default::default(),
-                )?;
-                selected.extend(reachable.links.keys().copied());
+                let roots = storage.roots()?;
+                let shallow = storage.graph_policy()?;
+                let covered =
+                    if shallow.is_empty() && self.config_bool("pack.usebitmaps")? != Some(false) {
+                        let ids = roots.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+                        bitmap::objects(
+                            &storage.objects,
+                            &storage.db,
+                            storage.hash,
+                            &ids,
+                            &[],
+                            bitmap::Query::Transfer,
+                        )?
+                    } else {
+                        None
+                    };
+                if let Some(covered) = covered {
+                    let types = covered
+                        .iter()
+                        .map(|&(kind, id)| (id, kind))
+                        .collect::<BTreeMap<_, _>>();
+                    for (id, expected) in roots {
+                        let actual = types
+                            .get(&id)
+                            .ok_or(crate::store::Error::MissingObject(id))?;
+                        super::expect_kind(expected, *actual)?;
+                    }
+                    selected.extend(types.into_keys());
+                } else {
+                    let reachable = storage.closure(roots, &shallow, false, Default::default())?;
+                    selected.extend(reachable.links.keys().copied());
+                }
             } else {
                 // A bitmap needs a closed object set, which a pack that
                 // borrows from alternates cannot provide.

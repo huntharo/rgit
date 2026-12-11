@@ -1805,6 +1805,9 @@ impl MetadataSnapshot {
 
     pub(crate) fn attributes(&self, path: &[u8]) -> Result<BTreeMap<Vec<u8>, Attribute>, Error> {
         self.check(path, false)?;
+        if self.attributes.is_empty() && self.info_attributes.is_none() {
+            return Ok(BTreeMap::new());
+        }
         Ok(crate::store::attributes::from_compiled_snapshot(
             path,
             self.fold,
@@ -1826,18 +1829,15 @@ impl MetadataSnapshot {
 
     /// Every directory a lookup of `path` consults must have been pre-read.
     pub(crate) fn check(&self, path: &[u8], is_dir: bool) -> Result<(), Error> {
-        let mut directories = vec![&path[..0]];
-        for (offset, byte) in path.iter().enumerate() {
-            if *byte == b'/' {
-                directories.push(&path[..offset]);
-            }
-        }
-        if is_dir && !path.is_empty() {
-            directories.push(path);
-        }
-        if directories
+        let parents = path
             .iter()
-            .all(|directory| self.scanned.contains(*directory))
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'/')
+            .map(|(offset, _)| &path[..offset]);
+        if std::iter::once(&path[..0])
+            .chain(parents)
+            .chain((is_dir && !path.is_empty()).then_some(path))
+            .all(|directory| self.scanned.contains(directory))
         {
             Ok(())
         } else {

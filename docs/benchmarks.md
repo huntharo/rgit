@@ -15,6 +15,8 @@ The harness requires Python 3.11 or later on Unix. Use
 sample per phase. The default takes three samples. `--operations` selects
 a subset. Save JSON to retain individual observations, source HEAD,
 platform, paths and transport settings.
+Pass `--revision <commit>` to fetch only that commit and its history into
+the packed fixture even after the benchmark checkout advances.
 
 The harness clones the selected repository’s committed default branch
 into a temporary checkout with isolated Git configuration. It measures

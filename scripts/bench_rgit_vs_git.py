@@ -258,8 +258,18 @@ def local_url(pair, path):
 
 def make_source(args, env, root):
     source = root / "fixture"
-    git([args.git, "clone", "--quiet", "--single-branch", "--no-local",
-         args.repo.as_uri(), source], env)
+    if args.revision is None:
+        git([args.git, "clone", "--quiet", "--single-branch", "--no-local",
+             args.repo.as_uri(), source], env)
+    else:
+        revision = git([args.git, "-C", args.repo, "rev-parse", "--verify", "--end-of-options",
+                        f"{args.revision}^{{commit}}"], env).decode().strip()
+        object_format = git([args.git, "-C", args.repo, "rev-parse", "--show-object-format"],
+                            env).decode().strip()
+        git([args.git, "init", "--quiet", f"--object-format={object_format}", source], env)
+        git([args.git, "-C", source, "-c", "fetch.unpackLimit=1", "fetch", "--quiet", "--no-tags",
+             args.repo.as_uri(), revision], env)
+        git([args.git, "-C", source, "checkout", "--quiet", "-b", "fixture", "FETCH_HEAD"], env)
     target = args.blame_path
     if target is None:
         tracked = git([args.git, "-C", source, "ls-files", "-z"], env).split(b"\0")
@@ -311,7 +321,7 @@ def operation_args(tool, op, work, path, destination, local, http, https):
              "gc": ["gc", "--quiet"]}
     if op in reads:
         return prefix + reads[op]
-    if op == "clone":
+    if op in ("clone", "local-clone"):
         return prefix + ["clone", "--no-checkout", str(local), str(destination)]
     if op == "partial-clone":
         return prefix + ["clone", "--filter=blob:none", "--no-checkout", http, str(destination)]
@@ -524,9 +534,11 @@ def synthetic_status(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=ROOT)
+    parser.add_argument("--revision", help="pin the fixture to this commit in --repo")
     parser.add_argument("--rgit", type=executable, default=str(ROOT / "target/release/rgit"))
     parser.add_argument("--git", type=executable, default="git")
-    parser.add_argument("--operations", nargs="+", choices=OPERATIONS, default=OPERATIONS)
+    parser.add_argument("--operations", nargs="+", choices=(*OPERATIONS, "local-clone"),
+                        default=OPERATIONS)
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--quick", action="store_true", help="one trial per phase")
     parser.add_argument("--blame-path")
