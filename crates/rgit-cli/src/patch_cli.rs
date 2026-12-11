@@ -103,7 +103,7 @@ pub struct FormatPatch {
     signoff: bool,
     #[arg(long, overrides_with = "signoff")]
     no_signoff: bool,
-    #[arg(long, value_name = "commit", overrides_with = "no_base")]
+    #[arg(long, value_name = "commit", overrides_with_all = ["no_base", "base"])]
     base: Option<OsString>,
     #[arg(long, overrides_with = "base")]
     no_base: bool,
@@ -316,6 +316,61 @@ fn message_id(value: &str) -> String {
     }
 }
 
+/// Git's Boolean config spellings; `None` for anything else.
+fn config_boolean(value: &[u8]) -> Option<bool> {
+    match value.to_ascii_lowercase().as_slice() {
+        b"true" | b"yes" | b"on" => Some(true),
+        b"" | b"false" | b"no" | b"off" => Some(false),
+        digits => std::str::from_utf8(digits)
+            .ok()
+            .and_then(|digits| digits.parse::<i64>().ok())
+            .map(|number| number != 0),
+    }
+}
+
+/// The `--base=auto` base: the merge base of the current branch's upstream
+/// and the series tip, which must precede every patch.
+fn auto_base(
+    repo: &Repository,
+    patches: &[MailPatch],
+    first_parent: Option<rgit_core::ObjectId>,
+) -> Result<(rgit_core::ObjectId, Vec<rgit_core::ObjectId>)> {
+    const NO_UPSTREAM: &str = "failed to get upstream, if you want to record base commit automatically,\nplease use git branch --set-upstream-to to track a remote branch.\nOr you could specify base commit by --base=<base-commit-id> manually";
+    if repo.current_branch()?.is_none() {
+        return Err(NO_UPSTREAM.into());
+    }
+    let upstream = repo
+        .resolve(BStr::new(b"@{upstream}"))
+        .map_err(|_| NO_UPSTREAM)?
+        .to_string();
+    let (Some(first), Some(tip)) = (patches.first(), patches.last()) else {
+        return Err(NO_UPSTREAM.into());
+    };
+    let tip = tip.id.to_string();
+    let bases = repo.merge_bases(
+        BStr::new(upstream.as_bytes()),
+        BStr::new(tip.as_bytes()),
+        rgit_core::GraphLimits::default(),
+    )?;
+    let [base] = bases.as_slice() else {
+        return Err("could not find exact merge base".into());
+    };
+    let base = *base;
+    let (hex, first_hex) = (base.to_string(), first.id.to_string());
+    if !repo.is_ancestor(
+        BStr::new(hex.as_bytes()),
+        BStr::new(first_hex.as_bytes()),
+        rgit_core::GraphLimits::default(),
+    )? {
+        return Err("base commit should be the ancestor of revision list".into());
+    }
+    if patches.iter().any(|patch| patch.id == base) {
+        return Err("base commit shouldn't be in revision list".into());
+    }
+    let hex = base.to_string();
+    Ok(repo.series_base(BStr::new(hex.as_bytes()), first_parent)?)
+}
+
 fn format_patch(
     directory: &Path,
     args: &FormatPatch,
@@ -410,21 +465,51 @@ fn format_patch(
     });
     let first = Commit::parse(&patches[0].commit, patches[0].id.kind())?;
     let first_parent = first.parents.first().copied();
-    let base = match (&args.base, args.no_base) {
-        (Some(base), false) => {
-            let base = os_bytes(base)?;
-            if base == b"auto" {
-                return Err("--base=auto is not supported; name the base commit".into());
-            }
-            let (base, prerequisites) = repo.series_base(BStr::new(base), first_parent)?;
-            let mut text = format!("base-commit: {base}\n").into_bytes();
-            for id in prerequisites {
-                text.extend_from_slice(format!("prerequisite-patch-id: {id}\n").as_bytes());
-            }
-            Some(text)
-        }
+    // `--base=auto` and `format.useAutoBase` infer the base from the
+    // upstream of the current branch; `whenAble` drops the trailers instead
+    // of failing when no base can be inferred.
+    let explicit = match (&args.base, args.no_base) {
+        (Some(base), false) => Some(os_bytes(base)?),
         _ => None,
     };
+    // The setting is validated even when the command line overrides it.
+    let configured = match config(b"useautobase") {
+        None => None,
+        Some(value) if value.eq_ignore_ascii_case(b"whenable") => Some(false),
+        Some(value) => match config_boolean(&value) {
+            Some(true) => Some(true),
+            Some(false) => None,
+            None => {
+                return Err(format!(
+                    "bad boolean config value '{}' for 'format.useautobase'",
+                    String::from_utf8_lossy(&value)
+                )
+                .into());
+            }
+        },
+    };
+    let auto = match explicit {
+        Some(base) if base == b"auto" => Some(true),
+        Some(_) => None,
+        None if args.no_base => None,
+        None => configured,
+    };
+    let base = match (explicit, auto) {
+        (_, Some(strict)) => match auto_base(&repo, &patches, first_parent) {
+            Ok(found) => Some(found),
+            Err(_) if !strict => None,
+            Err(error) => return Err(error),
+        },
+        (Some(base), None) => Some(repo.series_base(BStr::new(base), first_parent)?),
+        (None, None) => None,
+    };
+    let base = base.map(|(base, prerequisites)| {
+        let mut text = format!("base-commit: {base}\n").into_bytes();
+        for id in prerequisites {
+            text.extend_from_slice(format!("prerequisite-patch-id: {id}\n").as_bytes());
+        }
+        text
+    });
     let series = Series {
         prefix,
         numbered,

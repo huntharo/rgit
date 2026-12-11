@@ -117,7 +117,7 @@ mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
 | --- | --- |
 | `checkout <branch>`, `checkout -b <name> [<start>]`, `checkout -B <name> [<start>]`, `checkout --detach [<revision>]` | Switch between branches and detached commits. A unique remote fetch mapping can create a local tracking branch. Refuse conflicting edits unless forced. Untracked obstructions are preserved even with force. |
 | `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. |
-| `branch [-a\|-r] [-v\|-vv] [--list] [-i] [--format=<format>] [--sort=<key>...] [--merged [<commit>]] [--no-merged [<commit>]] [--contains [<commit>]] [--no-contains [<commit>]] [--points-at <object>] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--format`, `--sort`, `--points-at`, `--no-contains`, `-i` and combined filters use the [reference format](#reference-formats) engine; a detached HEAD row always comes first. `-v` with those options is refused unless `--format` is given. `--show-current` prints the attached branch name. |
+| `branch [-a\|-r] [-v\|-vv] [--list] [-i] [--format=<format>] [--sort=<key>...] [--merged [<commit>]] [--no-merged [<commit>]] [--contains [<commit>]] [--no-contains [<commit>]] [--points-at <object>] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--format`, `--sort`, `--points-at`, `--no-contains`, `-i` and combined filters use the [reference format](#reference-formats) engine; a detached HEAD row always comes first. `-v` and `-vv` combine with every filter and sort: the engine selects and orders the rows and the verbose renderer aligns them, adds `[ahead N, behind M]` or `[gone]` (with the upstream name under `-vv`) and the subject, as C Git does. Colored verbose names are padded inside the color span; the upstream name is blue. `color.branch.<slot>` overrides are not read. `--show-current` prints the attached branch name. |
 | `branch -u <upstream> [<branch>]`, `branch --unset-upstream [<branch>]` | Replace or remove the repository-local tracking configuration through one `config.lock` publication. |
 | `branch -c\|-C\|--copy [<old>] <new>`, `branch -m\|-M [<old>] <new>` | Copy or rename a branch with its reflog and `branch.<old>.*` settings. See [branch copies](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508). |
 | `branch --edit-description [<branch>]` | Edit `branch.<name>.description` in the configured editor. |
@@ -194,7 +194,7 @@ signature contract.
 | Invocation | Contract |
 | --- | --- |
 | `blame [-L <first>,<last>] [-p\|--porcelain\|--line-porcelain\|--incremental] [-s] [-w] [-M[<num>]] [-C[<num>]]... [--ignore-rev <rev>]... [--ignore-revs-file <file>]... [--contents <file>] [-b] [--root] [-e] [-f] [-n] [-l] [-t] [-c] [--abbrev=<n>] [--date=<format>] [<revision>] [--] <path>` | Attribute regular text lines to reachable commits across all parents. With no revision, attribute tracked worktree changes to a synthetic uncommitted revision. `--contents` replaces the final contents with a file or standard input. Bounds are positive, inclusive line numbers. Refuse missing files, NUL-containing content, symlinks and external text conversion. |
-| `bisect start [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Dirty worktrees and indexes, concurrent locks, path-limited sessions and no-checkout sessions are refused. |
+| `bisect start [--no-checkout] [--first-parent] [--term-old=<old>] [--term-new=<new>] [<new-rev> [<old-rev>...]] [-- <pathspec>...]`, `bisect <term>\|skip [<revision>]`, `bisect terms`, `bisect run <command> [<args>...]`, `bisect reset [<commit>]`, `bisect log`, `bisect replay <file>` | Maintain a session with files or reftable refs under SHA-1 or SHA-256. The terms file has the new term on its first line and the old term on its second. `--term-good` and `--term-bad` are aliases for the old and new options. Start options are logged in the order given. `--no-checkout` records each candidate in `BISECT_HEAD` (a reftable pseudo-ref under reftable) and leaves HEAD, the index and the worktree alone; marks without a revision then name `BISECT_HEAD`. `--first-parent` (`BISECT_FIRST_PARENT`) follows only first parents. Pathspecs are stored shell-quoted in `BISECT_NAMES` and must be given from the top of the worktree. Checkout sessions refuse dirty worktrees and indexes; every session refuses concurrent locks. See [bisect modes and replay](#bisect-modes-and-replay-pwr-553). |
 | `reflog [show] [-n <count>] [--oneline] [<ref>]` | Read files or reftable logs newest first using the abbreviated ID and ordinal selector. Defaults to HEAD. |
 | `shortlog [-s\|--summary] [-n\|--numbered] [-e\|--email] [-c\|--committer] [--group=author\|committer\|trailer:<key>] [<revision>...]` | Group selected commits by canonical author, committer or trailer values. Multiple groups count each value once per commit. Revisions accept history ranges and default to HEAD. |
 | `reflog expire [--expire=<time>] [--expire-unreachable=<time>] [--all] [--stale-fix] [--dry-run] [--rewrite] [--updateref] [<ref>...]` | Apply age, reachability and connectivity policies to native reflogs. Files publish under the ref and log locks. Standalone reftable publishes the log and any changed direct ref in one stack-list replacement. |
@@ -251,11 +251,17 @@ v3 for SHA-256, `--version=3`, or a supported filter. Supported filters are
 promisor pack. A later operation that needs an omitted object still requires
 a source for that object. Shallow bundle creation is unsupported.
 
-Bisect scores each candidate by the smaller half of the remaining range,
-counting each reachable commit once. Skipped commits remain in the range but
-are ineligible for checkout. Ties prefer the smaller reachable count, then
-the lower object ID. An ambiguous result exits 2 and lists the remaining
-possibilities. The bisect journal records the previous and desired states
+Bisect weighs each candidate by the tested commits it reaches in the
+remaining range, itself included. A candidate halves the range when twice
+its weight is within one of the range size. A halving merge is chosen first,
+then the oldest halving commit that has a parent in the range; otherwise the
+commit with the largest smaller half wins, preferring the lighter and then
+the earlier committed commit. These rules were inferred from black-box C Git
+sessions and match its candidates on seeded merge DAGs with distinct commit
+dates. When commits share a timestamp, C Git breaks equal-weight ties by its
+internal walk order and rgit by object ID, so the order can differ. Skipped
+commits remain in the range but are ineligible for checkout. An ambiguous
+result exits 2 and lists the remaining possibilities. The bisect journal records the previous and desired states
 before checkout. After an interruption, a fresh mutating bisect command
 replays the journal and returns without marking a new commit. After a process
 crash, confirm the previous writer is gone before removing its stale locks.
@@ -1301,9 +1307,20 @@ them after the objects as `?<id>`; both check presence without asking a
 promisor remote. Explicit `--missing=error` and the default fail the walk.
 `--disk-usage[=human]` reports the storage bytes of the selected commits and
 objects: the loose file length or the packed record length, header included.
-Other filter specifications such as `sparse:oid` and `combine:` are refused,
-as are `--filter-print-omitted`, `--filter-provided-objects` and
-`--objects-edge-aggressive`.
+`--filter=sparse:oid=<blob-ish>` reads non-cone sparse-checkout patterns from
+a blob in the object database, never from a filesystem path, and omits blobs
+whose root-relative path the patterns do not select; trees are kept. A
+missing object reports `unable to access sparse blob in '<spec>'`, and a
+non-blob or a blob over 8 MiB reports `unable to parse sparse filter data in
+<id>`. `--filter=combine:<f1>+<f2>[+...]` omits an object when any sub-filter
+omits it. Sub-filters may nest and are percent-decoded (`%2b` for `+`, `%25`
+for `%`); the characters ``~`!@#$^&*()[]{}\;'",<>?`` must be encoded, as in
+Git. Empty sub-filters are ignored. C Git shows no trees when two
+`sparse:oid` sub-filters combine; rgit refuses that combination. Clone, fetch,
+bundle and `upload-pack` still accept only `blob:none`, `blob:limit=<n>` and
+`tree:0`, and refuse `combine:` and `sparse:oid` before any transfer.
+`--filter-print-omitted`, `--filter-provided-objects` and
+`--objects-edge-aggressive` are refused.
 
 With `rebase --update-refs` or `rebase.updateRefs=true`, eligible local branches
 follow rewritten commits. Branches checked out in another worktree are
@@ -2399,6 +2416,33 @@ diffs of added, deleted, special or binary files are refused. Line alignment
 uses rgit's diff engine, so inputs with repeated lines may align differently
 from C Git; inputs with unique lines match.
 
+## Bisect modes and replay (PWR-553)
+
+A no-checkout session writes `BISECT_HEAD` with the start HEAD and then each
+candidate; reset removes it and leaves HEAD where it was. `bisect run` in a
+no-checkout session runs the program in the current worktree; the program
+reads the candidate from `BISECT_HEAD`. With a pathspec, a commit is tested
+only if it changes a selected path relative to a parent; a merge that keeps
+the selected paths as one parent had them follows only that parent, as
+Git's default history simplification does. A `start` whose pathspec leaves
+no commit to test prints `No testable commit found.` and exits 4 without
+recording a session; a later mark that empties the range keeps the session
+and also exits 4.
+
+`bisect replay <file>` accepts the lines `bisect log` writes: comments, one
+`git bisect start` line and marks of the form `git bisect <term> <revision>`.
+Words may be single-quoted with Git's `'\''` escape or bare. rgit parses the
+whole file and resolves every revision before writing, refusing unknown
+directives, shell syntax, a missing or repeated `start`, marks without
+exactly one revision and unknown terms. C Git resets an active session
+first and stops partway through a bad script; rgit refuses to replay over an
+active session. Like Git, replay chooses a candidate after the start and
+after the last mark only.
+
+Each transition, including no-checkout and path-limited ones, uses the
+bisect journal described above, so failpoint and native APFS gates cover the
+same publication order.
+
 ## Patch mail series
 
 `format-patch` numbers a series automatically (`-n`/`-N` and
@@ -2413,7 +2457,13 @@ columns), combined diffstat and summary. Threading follows Git:
 letter, the `--in-reply-to` message or the first patch, and deep threads to
 the previous message with accumulated `References`. `--base` appends
 `base-commit` and stable `prerequisite-patch-id` lines to the cover letter or
-first patch; `--base=auto` is refused. Diffstats include Git's create,
+first patch. `--base=auto`, `format.useAutoBase=true` and
+`format.useAutoBase=whenAble` take the merge base of the current branch's
+upstream and the series tip; it must precede the first patch and must not be
+one of the patches. Without an upstream, `--base=auto` fails with Git's
+`failed to get upstream` message; `whenAble` omits the lines instead. The
+last `--base` or `--no-base` wins, and an invalid `format.useAutoBase` is an
+error even when the command line overrides it. Diffstats include Git's create,
 delete, mode and rename summary lines, and index lines use unique
 abbreviations. Bodies are not `>From`-quoted. rgit's default signature is
 `rgit <version>`; `--signature`, `--no-signature` and `format.signature`

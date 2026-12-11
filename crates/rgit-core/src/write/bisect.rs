@@ -1,7 +1,7 @@
 //! Bisect sessions and an idempotent checkout/publication journal.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{self, Write},
 };
 
@@ -39,6 +39,9 @@ const EXPECTED: &[u8] = b"BISECT_EXPECTED_REV";
 // stored the expected revision in a regular state file.
 const TABLE_EXPECTED: &[u8] = b"@reftable:BISECT_EXPECTED_REV";
 const BISECT_HEAD: &[u8] = b"BISECT_HEAD";
+// Reftable stores the no-checkout candidate as a pseudo-ref in the table.
+const TABLE_BISECT_HEAD: &[u8] = b"@reftable:BISECT_HEAD";
+const FIRST_PARENT: &[u8] = b"BISECT_FIRST_PARENT";
 const ANCESTORS: &[u8] = b"BISECT_ANCESTORS_OK";
 const JOURNAL: &[u8] = b"rgit-bisect";
 const HEAD_LOG: &[u8] = b"logs/HEAD";
@@ -56,6 +59,10 @@ pub enum BisectMark {
 pub enum BisectAction<'a> {
     Start(&'a [Vec<u8>]),
     StartWithTerms(&'a [Vec<u8>], &'a BisectTerms),
+    /// `bisect start` with its raw arguments: `--term-old=`/`--term-new=`
+    /// (or the good/bad aliases), `--no-checkout`, `--first-parent`,
+    /// revisions and `-- <pathspec>...`, logged in the order given.
+    StartArgs(&'a [Vec<u8>]),
     Mark(BisectMark, Option<&'a [u8]>),
     MarkTerm(&'a [u8], Option<&'a [u8]>),
     Reset(Option<&'a [u8]>),
@@ -180,12 +187,215 @@ struct CandidateSnapshot<'a> {
 
 pub enum BisectOutcome {
     Waiting,
-    Testing { id: ObjectId, subject: Vec<u8> },
-    Found { id: ObjectId, subject: Vec<u8> },
+    Testing {
+        id: ObjectId,
+        subject: Vec<u8>,
+    },
+    Found {
+        id: ObjectId,
+        subject: Vec<u8>,
+    },
     Ambiguous(Vec<ObjectId>),
     Stopped(i32),
     Reset,
     Recovered,
+    /// The pathspec left no commit to test between the old and new marks.
+    NoTestable,
+}
+
+/// A parsed `bisect start` command line.
+struct StartSpec {
+    revisions: Vec<Vec<u8>>,
+    terms: Option<BisectTerms>,
+    no_checkout: bool,
+    first_parent: bool,
+    /// The `-- <pathspec>...` words; `None` without a `--`.
+    paths: Option<Vec<Vec<u8>>>,
+    words: Vec<Vec<u8>>,
+}
+
+impl StartSpec {
+    fn parse(words: &[Vec<u8>]) -> Result<Self, Error> {
+        let mut spec = Self {
+            revisions: Vec::new(),
+            terms: None,
+            no_checkout: false,
+            first_parent: false,
+            paths: None,
+            words: words.to_vec(),
+        };
+        let (mut old, mut new) = (None, None);
+        let mut iter = words.iter();
+        while let Some(word) = iter.next() {
+            if let Some(paths) = &mut spec.paths {
+                paths.push(word.clone());
+                continue;
+            }
+            let mut term = |slot: &mut Option<Vec<u8>>, inline: Option<&[u8]>| {
+                let value = match inline {
+                    Some(value) => value.to_vec(),
+                    None => iter
+                        .next()
+                        .ok_or(Error::UnsupportedCapability(
+                            "bisect term option needs a value",
+                        ))?
+                        .clone(),
+                };
+                *slot = Some(value);
+                Ok::<_, Error>(())
+            };
+            match word.as_slice() {
+                b"--" => spec.paths = Some(Vec::new()),
+                b"--no-checkout" => spec.no_checkout = true,
+                b"--first-parent" => spec.first_parent = true,
+                b"--term-old" | b"--term-good" => term(&mut old, None)?,
+                b"--term-new" | b"--term-bad" => term(&mut new, None)?,
+                other => {
+                    if let Some(value) = other
+                        .strip_prefix(b"--term-old=")
+                        .or_else(|| other.strip_prefix(b"--term-good="))
+                    {
+                        term(&mut old, Some(value))?;
+                    } else if let Some(value) = other
+                        .strip_prefix(b"--term-new=")
+                        .or_else(|| other.strip_prefix(b"--term-bad="))
+                    {
+                        term(&mut new, Some(value))?;
+                    } else if other.starts_with(b"-") {
+                        return Err(Error::UnsupportedCapability(
+                            "unrecognized bisect start option",
+                        ));
+                    } else {
+                        spec.revisions.push(other.to_vec());
+                    }
+                }
+            }
+        }
+        if old.is_some() || new.is_some() {
+            spec.terms = Some(BisectTerms::new(
+                old.as_deref().unwrap_or(b"good"),
+                new.as_deref().unwrap_or(b"bad"),
+            )?);
+        }
+        if spec.paths.as_ref().is_some_and(|paths| paths.len() > 4096) {
+            return Err(WorkflowError::Limit("bisect pathspecs").into());
+        }
+        Ok(spec)
+    }
+
+    /// The legacy actions, as the words C Git would log for them.
+    fn from_action(action: &BisectAction<'_>) -> Result<Option<Self>, Error> {
+        let words = match action {
+            BisectAction::Start(revisions) => revisions.to_vec(),
+            BisectAction::StartWithTerms(revisions, terms) => {
+                let mut words = vec![
+                    [b"--term-old=".as_slice(), terms.old()].concat(),
+                    [b"--term-new=".as_slice(), terms.new_term()].concat(),
+                ];
+                words.extend(revisions.iter().cloned());
+                words
+            }
+            BisectAction::StartArgs(words) => words.to_vec(),
+            _ => return Ok(None),
+        };
+        let mut spec = Self::parse(&words)?;
+        if let BisectAction::StartWithTerms(_, terms) = action {
+            spec.terms = Some((*terms).clone());
+        }
+        Ok(Some(spec))
+    }
+
+    /// `BISECT_NAMES`: the shell-quoted words from `--` on, or a bare newline.
+    fn names(&self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        if let Some(paths) = &self.paths {
+            for word in std::iter::once(b"--".as_slice()).chain(paths.iter().map(Vec::as_slice)) {
+                out.push(b' ');
+                shell_quote(&mut out, word)?;
+            }
+        }
+        out.push(b'\n');
+        Ok(out)
+    }
+}
+
+/// Session-wide bisection modes read back from the state files.
+#[derive(Default)]
+struct Mode {
+    no_checkout: bool,
+    first_parent: bool,
+    paths: Vec<Vec<u8>>,
+}
+
+impl Mode {
+    fn pathspecs(&self) -> Result<Option<crate::pathspec::Pathspecs<'static>>, Error> {
+        if self.paths.is_empty() {
+            return Ok(None);
+        }
+        crate::pathspec::Pathspecs::new(&self.paths).map(Some)
+    }
+}
+
+/// Decode `BISECT_NAMES` written by C Git or rgit: shell-quoted words, the
+/// first of which is `--` when paths are present.
+fn decode_names(names: Option<&[u8]>) -> Result<Vec<Vec<u8>>, Error> {
+    let Some(names) = names else {
+        return Ok(Vec::new());
+    };
+    let words = shell_words(names.strip_suffix(b"\n").unwrap_or(names))?;
+    match words.split_first() {
+        None => Ok(Vec::new()),
+        Some((first, rest)) if first == b"--" => {
+            for path in rest {
+                rgit_kernel::path::validate_path(path).map_err(|_| malformed())?;
+            }
+            Ok(rest.to_vec())
+        }
+        Some(_) => Err(malformed()),
+    }
+}
+
+/// Split shell words made of single-quoted segments and bare safe bytes, as
+/// Git writes them to `BISECT_NAMES` and `BISECT_LOG`.
+fn shell_words(line: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut words = Vec::new();
+    let mut current: Option<Vec<u8>> = None;
+    let mut bytes = line.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b' ' | b'\t' => {
+                if let Some(word) = current.take() {
+                    words.push(word);
+                }
+            }
+            b'\'' => {
+                let word = current.get_or_insert_with(Vec::new);
+                loop {
+                    match bytes.next() {
+                        Some(b'\'') => break,
+                        Some(byte) => word.push(byte),
+                        None => return Err(replay_error("unterminated quote")),
+                    }
+                }
+            }
+            b'\\' if bytes.peek() == Some(&b'\'') => {
+                bytes.next();
+                current.get_or_insert_with(Vec::new).push(b'\'');
+            }
+            byte if byte.is_ascii_alphanumeric() || b"-_.,/:=+~^@{}%".contains(&byte) => {
+                current.get_or_insert_with(Vec::new).push(byte);
+            }
+            _ => return Err(replay_error("unsupported shell syntax")),
+        }
+    }
+    if let Some(word) = current {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+fn replay_error(reason: &'static str) -> Error {
+    Error::UnsupportedCapability(reason)
 }
 
 impl Repository {
@@ -212,7 +422,7 @@ impl Repository {
     }
 
     pub fn bisect(&self, action: BisectAction<'_>) -> Result<BisectOutcome, Error> {
-        self.bisect_checked(action, None)
+        self.bisect_checked(action, None, false)
     }
 
     pub fn bisect_run(&self, runner: &mut impl BisectRunner) -> Result<BisectOutcome, Error> {
@@ -221,6 +431,7 @@ impl Repository {
         let bisect = Bisect {
             local: &local,
             db: &db,
+            defer_next: false,
         };
         loop {
             let guard = local.worktrees_lock()?;
@@ -233,7 +444,8 @@ impl Repository {
             bisect.validate_session(start.as_deref(), names.as_deref())?;
             let terms = self.bisect_terms()?;
             let marks = bisect.read_marks(&terms)?;
-            let outcome = bisect.select(&marks, &terms)?;
+            let mode = bisect.mode(names.as_deref())?;
+            let outcome = bisect.select(&marks, &terms, &mode)?;
             let BisectOutcome::Testing { .. } = outcome else {
                 return match outcome {
                     BisectOutcome::Waiting => Err(Error::UnsupportedCapability(
@@ -244,9 +456,10 @@ impl Repository {
             };
             let expected = read_expected(&local)?.ok_or_else(malformed)?;
             let id = parse_oid(local.hash(), expected.trim_ascii_end())?;
-            verify_candidate(&local, id)?;
+            let no_checkout = bisect.no_checkout()?;
+            verify_candidate(&local, id, no_checkout)?;
             // A test that leaves build output behind keeps bisecting.
-            if !self.status(UntrackedMode::None)?.is_empty() {
+            if !no_checkout && !self.status(UntrackedMode::None)?.is_empty() {
                 return Err(Error::UnsupportedCapability(
                     "bisect requires a clean worktree and index",
                 ));
@@ -266,6 +479,7 @@ impl Repository {
                     terms: &terms,
                     marks: &marks,
                 }),
+                false,
             )?;
             if !matches!(outcome, BisectOutcome::Testing { .. }) {
                 return Ok(outcome);
@@ -273,16 +487,102 @@ impl Repository {
         }
     }
 
+    /// Replay a saved `bisect log`: one `start` line followed by marks, each
+    /// with an explicit revision. The whole script is parsed and every
+    /// revision resolved before the first write, so a malformed or
+    /// unsupported directive leaves the repository untouched.
+    pub fn bisect_replay(&self, script: &[u8]) -> Result<Vec<BisectOutcome>, Error> {
+        if script.len() > LIMIT {
+            return Err(WorkflowError::Limit("bisect replay script").into());
+        }
+        let mut start = None;
+        let mut marks = Vec::new();
+        for line in script.split(|&byte| byte == b'\n') {
+            let line = line.trim_ascii();
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
+            }
+            let rest = line
+                .strip_prefix(b"git bisect ")
+                .or_else(|| line.strip_prefix(b"git-bisect "))
+                .ok_or_else(|| replay_error("unrecognized bisect replay line"))?;
+            let words = shell_words(rest)?;
+            let (command, args) = words
+                .split_first()
+                .ok_or_else(|| replay_error("empty bisect replay directive"))?;
+            if command == b"start" {
+                if start.is_some() || !marks.is_empty() {
+                    return Err(replay_error("bisect replay start must come first, once"));
+                }
+                start = Some(args.to_vec());
+            } else {
+                if start.is_none() {
+                    return Err(replay_error("bisect replay must begin with start"));
+                }
+                let [revision] = args else {
+                    return Err(replay_error(
+                        "bisect replay marks need exactly one revision",
+                    ));
+                };
+                marks.push((command.clone(), revision.clone()));
+            }
+            if marks.len() > 100_000 {
+                return Err(WorkflowError::Limit("bisect replay directives").into());
+            }
+        }
+        let start = start.ok_or_else(|| replay_error("bisect replay must begin with start"))?;
+        let spec = StartSpec::parse(&start)?;
+        let local = self.bisect_repository()?;
+        if read(&local.git, START, LIMIT)?.is_some()
+            || read(&local.git, JOURNAL, JOURNAL_LIMIT)?.is_some()
+        {
+            return Err(Error::UnsupportedCapability(
+                "bisect session already active; reset it first",
+            ));
+        }
+        let terms = spec.terms.clone().unwrap_or_else(BisectTerms::standard);
+        for revision in &spec.revisions {
+            local.resolve_commit(revision)?;
+        }
+        let mut resolved = Vec::with_capacity(marks.len());
+        for (word, revision) in &marks {
+            let known = terms.mark(word).is_ok()
+                || spec.terms.is_none() && matches!(word.as_slice(), b"old" | b"new");
+            if !known {
+                return Err(replay_error("unknown term in bisect replay"));
+            }
+            resolved.push((word, direct(local.resolve_commit(revision)?)?));
+        }
+        // Like Git, replay chooses a candidate after the start and after the
+        // last mark only; the marks between are recorded as they stand.
+        let mut outcomes = vec![self.bisect(BisectAction::StartArgs(&start))?];
+        let last = resolved.len();
+        for (index, (word, id)) in resolved.into_iter().enumerate() {
+            let defer = index + 1 < last;
+            let outcome = self.bisect_checked(
+                BisectAction::MarkTerm(word, Some(id.trim_ascii_end())),
+                None,
+                defer,
+            )?;
+            if !defer {
+                outcomes.push(outcome);
+            }
+        }
+        Ok(outcomes)
+    }
+
     fn bisect_checked(
         &self,
         action: BisectAction<'_>,
         candidate: Option<CandidateSnapshot<'_>>,
+        defer_next: bool,
     ) -> Result<BisectOutcome, Error> {
         let local = self.bisect_repository()?;
         let db = local.store.object_database().map_err(boxed)?;
         let bisect = Bisect {
             local: &local,
             db: &db,
+            defer_next,
         };
         let guard = local.worktrees_lock()?;
         if let Some(journal) = read(&local.git, JOURNAL, JOURNAL_LIMIT)? {
@@ -293,16 +593,21 @@ impl Repository {
             bisect.apply(&plan, true, &guard)?;
             return Ok(BisectOutcome::Recovered);
         }
+        let no_checkout = bisect.no_checkout()?;
         if let Some(CandidateSnapshot { id, terms, marks }) = candidate {
-            verify_candidate(&local, id)?;
+            verify_candidate(&local, id, no_checkout)?;
             if &self.bisect_terms()? != terms || &bisect.read_marks(terms)? != marks {
                 return Err(conflict(TERMS));
             }
         }
 
         // Untracked files never block bisect (PWR-504): the checkout below
-        // refuses only untracked files it would overwrite, as Git does.
-        if !self.status(UntrackedMode::None)?.is_empty() {
+        // refuses only untracked files it would overwrite, as Git does. A
+        // no-checkout session never touches the worktree or index.
+        let starts_without_checkout =
+            StartSpec::from_action(&action)?.is_some_and(|spec| spec.no_checkout);
+        if !no_checkout && !starts_without_checkout && !self.status(UntrackedMode::None)?.is_empty()
+        {
             return Err(Error::UnsupportedCapability(
                 "bisect requires a clean worktree and index",
             ));
@@ -311,7 +616,16 @@ impl Repository {
         let old_id = local
             .head_oid(&old)?
             .ok_or(Error::UnsupportedHistory("bisect from unborn HEAD"))?;
+        let starting = matches!(
+            action,
+            BisectAction::Start(_) | BisectAction::StartWithTerms(..) | BisectAction::StartArgs(_)
+        );
         let (plan, outcome) = bisect.plan(action, old, old_id)?;
+        // Like Git, a start whose pathspec leaves nothing to test records no
+        // session at all.
+        if starting && matches!(outcome, BisectOutcome::NoTestable) {
+            return Ok(outcome);
+        }
         bisect.apply(&plan, false, &guard)?;
         Ok(outcome)
     }
@@ -346,30 +660,47 @@ impl Repository {
             b"rebase-apply",
             b"rebase-merge",
             b"sequencer",
-            BISECT_HEAD,
         ] {
             if local.git.lstat(name)?.is_some() {
-                return Err(Error::UnsupportedCapability(
-                    "in-progress operation or no-checkout bisect",
-                ));
+                return Err(Error::UnsupportedCapability("in-progress operation"));
             }
-        }
-        if let Some(stack) = local.store.transport_reftable()?
-            && stack.reference(BISECT_HEAD).map_err(boxed)?.is_some()
-        {
-            return Err(Error::UnsupportedCapability("no-checkout bisect"));
         }
         Ok(local)
     }
 }
 
-fn verify_candidate(local: &LocalRepository, id: Oid) -> Result<(), Error> {
-    if local.head()? != Head::Detached(id)
-        || read_expected(local)?.as_deref() != Some(direct(id)?.as_slice())
-    {
+fn verify_candidate(local: &LocalRepository, id: Oid, no_checkout: bool) -> Result<(), Error> {
+    let checked_out = if no_checkout {
+        read_bisect_head(local)? == Some(id)
+    } else {
+        local.head()? == Head::Detached(id)
+    };
+    if !checked_out || read_expected(local)?.as_deref() != Some(direct(id)?.as_slice()) {
         return Err(conflict(EXPECTED));
     }
     Ok(())
+}
+
+/// The no-checkout candidate, from the reftable pseudo-ref or the file.
+fn read_bisect_head(local: &LocalRepository) -> Result<Option<Oid>, Error> {
+    if let Some(stack) = local.store.transport_reftable()? {
+        return match stack.reference(BISECT_HEAD).map_err(boxed)? {
+            Some(RefValue::Direct(bytes)) => Ok(Some(Oid::from_bytes(local.hash(), &bytes)?)),
+            None => Ok(None),
+            _ => Err(malformed()),
+        };
+    }
+    read(&local.git, BISECT_HEAD, LIMIT)?
+        .map(|bytes| parse_oid(local.hash(), bytes.trim_ascii_end()))
+        .transpose()
+}
+
+fn table_bisect_head(stack: &reftable::Stack, hash: HashKind) -> Result<Option<Vec<u8>>, Error> {
+    match stack.reference(BISECT_HEAD).map_err(boxed)? {
+        Some(RefValue::Direct(bytes)) => Ok(Some(direct(Oid::from_bytes(hash, &bytes)?)?)),
+        None => Ok(None),
+        _ => Err(malformed()),
+    }
 }
 
 fn table_expected(stack: &reftable::Stack, hash: HashKind) -> Result<Option<Vec<u8>>, Error> {
@@ -381,16 +712,10 @@ fn table_expected(stack: &reftable::Stack, hash: HashKind) -> Result<Option<Vec<
 }
 
 fn read_expected(local: &LocalRepository) -> Result<Option<Vec<u8>>, Error> {
-    if let Some(stack) = local.store.transport_reftable()? {
-        if stack.reference(BISECT_HEAD).map_err(boxed)?.is_some() {
-            return Err(Error::UnsupportedCapability("no-checkout bisect"));
-        }
-        if let Some(expected) = table_expected(&stack, local.hash())? {
-            return Ok(Some(expected));
-        }
-    }
-    if local.git.lstat(BISECT_HEAD)?.is_some() {
-        return Err(Error::UnsupportedCapability("no-checkout bisect"));
+    if let Some(stack) = local.store.transport_reftable()?
+        && let Some(expected) = table_expected(&stack, local.hash())?
+    {
+        return Ok(Some(expected));
     }
     read(&local.git, EXPECTED, LIMIT)
 }
@@ -398,6 +723,9 @@ fn read_expected(local: &LocalRepository) -> Result<Option<Vec<u8>>, Error> {
 struct Bisect<'a> {
     local: &'a LocalRepository,
     db: &'a ObjectDatabase,
+    /// Record a mark without choosing the next candidate, as replay does for
+    /// every mark but the last.
+    defer_next: bool,
 }
 
 impl Bisect<'_> {
@@ -408,18 +736,29 @@ impl Bisect<'_> {
         old_id: Oid,
     ) -> Result<(Plan, BisectOutcome), Error> {
         let git = &self.local.git;
+        let start_spec = StartSpec::from_action(&action)?;
         let mut observed = BTreeMap::new();
-        for name in [START, NAMES, LOG, TERMS, EXPECTED, ANCESTORS] {
+        for name in [START, NAMES, LOG, TERMS, EXPECTED, ANCESTORS, FIRST_PARENT] {
             observed.insert(name.to_vec(), read(git, name, LIMIT)?);
         }
-        let expected = if let Some(stack) = self.local.store.transport_reftable()? {
+        let (expected, head_key) = if let Some(stack) = self.local.store.transport_reftable()? {
             observed.insert(
                 TABLE_EXPECTED.to_vec(),
                 table_expected(&stack, self.local.hash())?,
             );
-            TABLE_EXPECTED
+            observed.insert(
+                TABLE_BISECT_HEAD.to_vec(),
+                table_bisect_head(&stack, self.local.hash())?,
+            );
+            (TABLE_EXPECTED, TABLE_BISECT_HEAD)
         } else {
-            EXPECTED
+            observed.insert(BISECT_HEAD.to_vec(), read(git, BISECT_HEAD, LIMIT)?);
+            (EXPECTED, BISECT_HEAD)
+        };
+        let mut mode = Mode {
+            no_checkout: observed[head_key].is_some(),
+            first_parent: observed[FIRST_PARENT].is_some(),
+            paths: decode_names(observed[NAMES].as_deref())?,
         };
         let configured = observed[TERMS]
             .as_deref()
@@ -448,6 +787,11 @@ impl Bisect<'_> {
             } else if revision.is_some() {
                 return Err(Error::UnsupportedCapability("no bisect session"));
             }
+            // A no-checkout session never moved HEAD, so reset leaves it.
+            if mode.no_checkout {
+                target = old.clone();
+                target_id = old_id;
+            }
             for value in next.values_mut() {
                 *value = None;
             }
@@ -455,7 +799,10 @@ impl Bisect<'_> {
             BisectOutcome::Reset
         } else {
             match action {
-                BisectAction::Start(revisions) | BisectAction::StartWithTerms(revisions, _) => {
+                BisectAction::Start(_)
+                | BisectAction::StartWithTerms(..)
+                | BisectAction::StartArgs(_) => {
+                    let spec = start_spec.as_ref().ok_or_else(malformed)?;
                     if start.is_some() || !marks.is_empty() {
                         return Err(Error::UnsupportedCapability(
                             "bisect session already active; reset it first",
@@ -469,16 +816,32 @@ impl Bisect<'_> {
                             .to_vec(),
                         Head::Detached(id) => id.to_hex()?,
                     };
+                    mode = Mode {
+                        no_checkout: spec.no_checkout,
+                        first_parent: spec.first_parent,
+                        paths: spec.paths.clone().unwrap_or_default(),
+                    };
+                    for path in &mode.paths {
+                        rgit_kernel::path::validate_path(path)
+                            .map_err(|_| Error::UnsupportedCapability("bisect pathspec"))?;
+                    }
+                    mode.pathspecs()?;
                     next.insert(START.to_vec(), Some([name.as_slice(), b"\n"].concat()));
-                    next.insert(NAMES.to_vec(), Some(b"\n".to_vec()));
-                    if let BisectAction::StartWithTerms(_, custom) = action {
+                    next.insert(NAMES.to_vec(), Some(spec.names()?));
+                    if let Some(custom) = &spec.terms {
                         terms = custom.clone();
                     }
-                    if !revisions.is_empty() || matches!(action, BisectAction::StartWithTerms(..)) {
+                    if !spec.revisions.is_empty() || spec.terms.is_some() {
                         next.insert(TERMS.to_vec(), Some(terms.encode()));
                     }
+                    if spec.first_parent {
+                        next.insert(FIRST_PARENT.to_vec(), Some(b"\n".to_vec()));
+                    }
+                    if spec.no_checkout {
+                        next.insert(head_key.to_vec(), Some(direct(old_id)?));
+                    }
                     log.clear();
-                    for (i, revision) in revisions.iter().enumerate() {
+                    for (i, revision) in spec.revisions.iter().enumerate() {
                         let mark = if i == 0 {
                             BisectMark::Bad
                         } else {
@@ -488,18 +851,9 @@ impl Bisect<'_> {
                         self.record(&terms, mark, id, &mut log, &mut edits)?;
                     }
                     log.extend_from_slice(b"git bisect start");
-                    if matches!(action, BisectAction::StartWithTerms(..)) {
-                        for (flag, term) in [
-                            (b"--term-old=".as_slice(), terms.old()),
-                            (b"--term-new=", terms.new_term()),
-                        ] {
-                            log.push(b' ');
-                            shell_quote(&mut log, &[flag, term].concat())?;
-                        }
-                    }
-                    for revision in revisions {
+                    for word in &spec.words {
                         log.push(b' ');
-                        shell_quote(&mut log, revision)?;
+                        shell_quote(&mut log, word)?;
                     }
                     log.push(b'\n');
                 }
@@ -518,10 +872,16 @@ impl Bisect<'_> {
                     if configured.is_none() && !matches!(mark, BisectMark::Skip) {
                         next.insert(TERMS.to_vec(), Some(terms.encode()));
                     }
+                    let current = if mode.no_checkout {
+                        let head = observed[head_key].as_deref().ok_or_else(malformed)?;
+                        parse_oid(self.local.hash(), head.trim_ascii_end())?
+                    } else {
+                        old_id
+                    };
                     let id = revision
                         .map(|rev| self.local.resolve_commit(rev))
                         .transpose()?
-                        .unwrap_or(old_id);
+                        .unwrap_or(current);
                     self.record(&terms, mark, id, &mut log, &mut edits)?;
                     log.extend_from_slice(b"git bisect ");
                     log.extend_from_slice(terms.word(mark));
@@ -540,11 +900,19 @@ impl Bisect<'_> {
                     current.insert(name.clone(), *id);
                 }
             }
-            let result = self.select(&current, &terms)?;
+            let result = if self.defer_next {
+                BisectOutcome::Waiting
+            } else {
+                self.select(&current, &terms, &mode)?
+            };
             match &result {
                 BisectOutcome::Testing { id, .. } => {
-                    target = Head::Detached(id.oid());
-                    target_id = id.oid();
+                    if mode.no_checkout {
+                        next.insert(head_key.to_vec(), Some(direct(id.oid())?));
+                    } else {
+                        target = Head::Detached(id.oid());
+                        target_id = id.oid();
+                    }
                     next.insert(expected.to_vec(), Some(direct(id.oid())?));
                     if expected == TABLE_EXPECTED {
                         next.insert(EXPECTED.to_vec(), None);
@@ -558,7 +926,9 @@ impl Bisect<'_> {
                     log.extend_from_slice(subject);
                     log.push(b'\n');
                 }
-                BisectOutcome::Ambiguous(_) | BisectOutcome::Waiting => {}
+                BisectOutcome::Ambiguous(_)
+                | BisectOutcome::Waiting
+                | BisectOutcome::NoTestable => {}
                 BisectOutcome::Reset | BisectOutcome::Recovered | BisectOutcome::Stopped(_) => {
                     unreachable!("selection returns bisect progress")
                 }
@@ -722,10 +1092,29 @@ impl Bisect<'_> {
 
     fn validate_session(&self, start: Option<&[u8]>, names: Option<&[u8]>) -> Result<(), Error> {
         self.start_head(start.ok_or(Error::UnsupportedCapability("no bisect session"))?)?;
-        if names.is_some_and(|names| !names.trim_ascii().is_empty()) {
-            return Err(Error::UnsupportedCapability("bisect path limits"));
+        Mode {
+            paths: decode_names(names)?,
+            ..Mode::default()
         }
+        .pathspecs()?;
         Ok(())
+    }
+
+    fn no_checkout(&self) -> Result<bool, Error> {
+        if let Some(stack) = self.local.store.transport_reftable()?
+            && stack.reference(BISECT_HEAD).map_err(boxed)?.is_some()
+        {
+            return Ok(true);
+        }
+        Ok(self.local.git.lstat(BISECT_HEAD)?.is_some())
+    }
+
+    fn mode(&self, names: Option<&[u8]>) -> Result<Mode, Error> {
+        Ok(Mode {
+            no_checkout: self.no_checkout()?,
+            first_parent: self.local.git.lstat(FIRST_PARENT)?.is_some(),
+            paths: decode_names(names)?,
+        })
     }
 
     fn start_head(&self, start: &[u8]) -> Result<Head, Error> {
@@ -750,6 +1139,7 @@ impl Bisect<'_> {
         &self,
         marks: &BTreeMap<Vec<u8>, Oid>,
         terms: &BisectTerms,
+        mode: &Mode,
     ) -> Result<BisectOutcome, Error> {
         let old = terms.prefix(BisectMark::Good);
         let new = terms.prefix(BisectMark::Bad);
@@ -769,27 +1159,46 @@ impl Bisect<'_> {
         };
         let mut reader = ReadSession::new(self.db);
         let bad = ObjectId::from(bad);
-        let excluded = graph(&mut reader, good, &HashMap::new())?;
+        let hash = self.local.hash();
+        let mut dates = HashMap::new();
+        let excluded = graph(&mut reader, good, &HashMap::new(), false, None, &mut dates)?.0;
         if excluded.contains_key(&bad) {
             return Err(Error::UnsupportedHistory(
                 "bad commit is an ancestor of a good commit",
             ));
         }
-        let range = graph(&mut reader, vec![bad], &excluded)?;
-        let (best, _) = midpoint(&range, &skips)?;
+        let specs = mode.pathspecs()?;
+        let mut paths = specs.as_ref().map(|specs| PathFilter::new(specs, hash));
+        let (range, interesting) = graph(
+            &mut reader,
+            vec![bad],
+            &excluded,
+            mode.first_parent,
+            paths.as_mut(),
+            &mut dates,
+        )?;
+        // Commits that leave the selected paths alone stay in the graph to
+        // carry ancestry, but are never weighed or tested.
+        let interesting = paths.is_some().then_some(&interesting);
+        let counted = |id: &ObjectId| interesting.is_none_or(|set| set.contains(id));
+        let candidates = range.keys().filter(|id| counted(id)).count();
+        if candidates == 0 {
+            return Ok(BisectOutcome::NoTestable);
+        }
+        let (best, _) = midpoint(&range, &skips, interesting, &dates)?;
         if let Some(best) = best.filter(|&id| id != bad) {
             return Ok(BisectOutcome::Testing {
                 id: best,
                 subject: self.subject(best.oid())?,
             });
         }
-        if range.len() == 1 && !skips.contains(&bad) {
+        if candidates == 1 && counted(&bad) && !skips.contains(&bad) {
             return Ok(BisectOutcome::Found {
                 id: bad,
                 subject: self.subject(bad.oid())?,
             });
         }
-        let mut possible: Vec<_> = range.keys().copied().collect();
+        let mut possible: Vec<_> = range.keys().copied().filter(|id| counted(id)).collect();
         possible.sort_unstable();
         Ok(BisectOutcome::Ambiguous(possible))
     }
@@ -882,6 +1291,7 @@ impl Bisect<'_> {
                         let after = to_value(&edit.after)?;
                         let name = match edit.name.as_slice() {
                             TABLE_EXPECTED => EXPECTED,
+                            TABLE_BISECT_HEAD => BISECT_HEAD,
                             name => name,
                         };
                         let actual = find(name);
@@ -928,82 +1338,89 @@ impl Bisect<'_> {
         }
         let checkout_needed = plan.old != plan.target || plan.old_id != plan.target_id;
         let snapshot = IndexSnapshot::read(git)?;
-        let old = local.tree(Some(plan.old_id))?;
-        let target = local.tree(Some(plan.target_id))?;
-        let staged = indexed(&snapshot.decode(local)?.entries)?;
-        if !(staged == old || recovery && staged == target) {
-            return Err(conflict(b"index"));
-        }
-        let changed: BTreeSet<_> = old
-            .keys()
-            .chain(target.keys())
-            .filter(|path| old.get(*path) != target.get(*path))
-            .cloned()
-            .collect();
-        validate_names(local, target.keys().map(Vec::as_slice))?;
-        let checkout = if recovery {
-            let mut observed = Tree::new();
-            let trust_mode = local
-                .store
-                .config()
-                .boolean(b"core", b"filemode")?
-                .unwrap_or(!cfg!(windows));
-            for path in &changed {
-                // A file replacing a directory can hide a prior leaf below it.
-                let mut visible = true;
-                for parent in super::branch::parents(path) {
-                    match wt.lstat(parent)? {
-                        Some(meta) if meta.kind == Kind::Dir => {}
-                        None => {
-                            visible = false;
-                            break;
+        // A no-checkout transition never reads or writes the worktree or
+        // index; only the state files and refs change.
+        let checkout = if checkout_needed {
+            let old = local.tree(Some(plan.old_id))?;
+            let target = local.tree(Some(plan.target_id))?;
+            let staged = indexed(&snapshot.decode(local)?.entries)?;
+            if !(staged == old || recovery && staged == target) {
+                return Err(conflict(b"index"));
+            }
+            let changed: BTreeSet<_> = old
+                .keys()
+                .chain(target.keys())
+                .filter(|path| old.get(*path) != target.get(*path))
+                .cloned()
+                .collect();
+            validate_names(local, target.keys().map(Vec::as_slice))?;
+            let checkout = if recovery {
+                let mut observed = Tree::new();
+                let trust_mode = local
+                    .store
+                    .config()
+                    .boolean(b"core", b"filemode")?
+                    .unwrap_or(!cfg!(windows));
+                for path in &changed {
+                    // A file replacing a directory can hide a prior leaf below it.
+                    let mut visible = true;
+                    for parent in super::branch::parents(path) {
+                        match wt.lstat(parent)? {
+                            Some(meta) if meta.kind == Kind::Dir => {}
+                            None => {
+                                visible = false;
+                                break;
+                            }
+                            Some(_) if old.contains_key(parent) || target.contains_key(parent) => {
+                                visible = false;
+                                break;
+                            }
+                            Some(_) => return Err(conflict(path)),
                         }
-                        Some(_) if old.contains_key(parent) || target.contains_key(parent) => {
-                            visible = false;
-                            break;
-                        }
-                        Some(_) => return Err(conflict(path)),
                     }
-                }
-                if !visible {
-                    continue;
-                }
-                let Some(meta) = wt.lstat(path)? else {
-                    continue;
-                };
-                if meta.kind == Kind::Dir {
-                    if old.contains_key(path) && target.contains_key(path) {
+                    if !visible {
+                        continue;
+                    }
+                    let Some(meta) = wt.lstat(path)? else {
+                        continue;
+                    };
+                    if meta.kind == Kind::Dir {
+                        if old.contains_key(path) && target.contains_key(path) {
+                            return Err(conflict(path));
+                        }
+                        continue;
+                    }
+                    let mut matched = false;
+                    for leaf in [old.get(path), target.get(path)].into_iter().flatten() {
+                        if check_content(wt, path, *leaf, self.db, trust_mode)? {
+                            observed.insert(path.clone(), *leaf);
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
                         return Err(conflict(path));
                     }
-                    continue;
                 }
-                let mut matched = false;
-                for leaf in [old.get(path), target.get(path)].into_iter().flatten() {
-                    if check_content(wt, path, *leaf, self.db, trust_mode)? {
-                        observed.insert(path.clone(), *leaf);
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    return Err(conflict(path));
-                }
-            }
-            Checkout::new(
-                local,
-                Some(wt),
-                &observed,
-                &target,
-                &changed,
-                false,
-                self.db,
-            )?
+                Checkout::new(
+                    local,
+                    Some(wt),
+                    &observed,
+                    &target,
+                    &changed,
+                    false,
+                    self.db,
+                )?
+            } else {
+                let mut checkout =
+                    Checkout::new(local, Some(wt), &old, &target, &changed, true, self.db)?;
+                checkout.require_clean_tree(self.local, wt, &old, self.db)?;
+                checkout.refuse_untracked_overwrites(&old)?;
+                checkout
+            };
+            Some((checkout, target))
         } else {
-            let mut checkout =
-                Checkout::new(local, Some(wt), &old, &target, &changed, true, self.db)?;
-            checkout.require_clean_tree(self.local, wt, &old, self.db)?;
-            checkout.refuse_untracked_overwrites(&old)?;
-            checkout
+            None
         };
         let mut journal = LockFile::acquire_at(git, JOURNAL)?;
         let already = read(git, JOURNAL, JOURNAL_LIMIT)?;
@@ -1013,7 +1430,12 @@ impl Bisect<'_> {
             return Err(conflict(JOURNAL));
         }
         let stack = local.store.transport_reftable()?;
-        if stack.is_none() && plan.changes.iter().any(|edit| edit.name == TABLE_EXPECTED) {
+        if stack.is_none()
+            && plan
+                .changes
+                .iter()
+                .any(|edit| matches!(edit.name.as_slice(), TABLE_EXPECTED | TABLE_BISECT_HEAD))
+        {
             return Err(malformed());
         }
         let mut head_lock = LockFile::acquire_at(git, HEAD)?;
@@ -1033,7 +1455,16 @@ impl Bisect<'_> {
             }
         }
         let mut busy = BTreeMap::new();
-        for name in [START, NAMES, LOG, TERMS, EXPECTED, ANCESTORS] {
+        for name in [
+            START,
+            NAMES,
+            LOG,
+            TERMS,
+            EXPECTED,
+            ANCESTORS,
+            FIRST_PARENT,
+            BISECT_HEAD,
+        ] {
             busy.insert(name.to_vec(), LockFile::acquire_at(git, name)?);
         }
         let (before_terms, after_terms) =
@@ -1092,7 +1523,12 @@ impl Bisect<'_> {
                 }
             }
             if let Some(after) = edit.after.as_ref().filter(|_| edit.before != edit.after) {
-                if edit.name.starts_with(b"refs/bisect/") || edit.name == TABLE_EXPECTED {
+                if edit.name.starts_with(b"refs/bisect/")
+                    || matches!(
+                        edit.name.as_slice(),
+                        TABLE_EXPECTED | TABLE_BISECT_HEAD | BISECT_HEAD
+                    )
+                {
                     let object = parse_oid(local.hash(), after.trim_ascii_end())?;
                     if object.as_bytes().iter().all(|&byte| byte == 0)
                         || self.db.read(object)?.kind != ObjectKind::Commit
@@ -1118,15 +1554,17 @@ impl Bisect<'_> {
             local.require_unused(branch, current == plan.target)?;
         }
         snapshot.confirm(git)?;
-        checkout.confirm(wt)?;
+        if let Some((checkout, _)) = &checkout {
+            checkout.confirm(wt)?;
+        }
         guard.confirm_ownership()?;
-        if checkout_needed {
+        if let Some((_, target)) = &checkout {
             local.sync_object(plan.target_id)?;
             if stack.is_none() {
                 head_lock.write_all(&plan.target.encode()?)?;
                 head_lock.sync_content()?;
             }
-            index_lock.write_all(&tree_index(local, snapshot.bytes(), &target)?)?;
+            index_lock.write_all(&tree_index(local, snapshot.bytes(), target)?)?;
             index_lock.sync_content()?;
         }
         for lock in busy
@@ -1152,7 +1590,7 @@ impl Bisect<'_> {
             publish(git, &mut busy, edit, recovery)?;
         }
         let apply_checkout = || -> Result<(), Error> {
-            if checkout_needed {
+            if let Some((checkout, _)) = &checkout {
                 checkout.apply(wt, None)?;
                 failpoint("bisect.after-worktree")?;
                 index_lock.publish_synced()?;
@@ -1187,7 +1625,8 @@ impl Bisect<'_> {
 }
 
 fn is_table_edit(name: &[u8]) -> bool {
-    matches!(name, HEAD_LOG | TABLE_EXPECTED) || name.starts_with(b"refs/bisect/")
+    matches!(name, HEAD_LOG | TABLE_EXPECTED | TABLE_BISECT_HEAD)
+        || name.starts_with(b"refs/bisect/")
 }
 
 fn publish(
@@ -1224,12 +1663,121 @@ fn publish(
 
 type Graph = HashMap<ObjectId, Vec<ObjectId>>;
 
+/// Path limiting for a bisect walk: whether a commit changes paths selected
+/// by the session pathspec, with commit trees cached by ID.
+struct PathFilter<'s> {
+    specs: &'s crate::pathspec::Pathspecs<'static>,
+    hash: HashKind,
+    trees: HashMap<ObjectId, Oid>,
+    work: usize,
+}
+
+impl<'s> PathFilter<'s> {
+    fn new(specs: &'s crate::pathspec::Pathspecs<'static>, hash: HashKind) -> Self {
+        Self {
+            specs,
+            hash,
+            trees: HashMap::new(),
+            work: 0,
+        }
+    }
+
+    fn tree(
+        &mut self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        id: ObjectId,
+    ) -> Result<Oid, Error> {
+        if let Some(&tree) = self.trees.get(&id) {
+            return Ok(tree);
+        }
+        let object = reader.read(id.oid())?;
+        if object.kind != ObjectKind::Commit {
+            return Err(malformed());
+        }
+        let hex = object
+            .data
+            .strip_prefix(b"tree ")
+            .and_then(|rest| rest.split(|&byte| byte == b'\n').next())
+            .ok_or_else(malformed)?;
+        let tree = parse_oid(self.hash, hex)?;
+        self.trees.insert(id, tree);
+        Ok(tree)
+    }
+
+    /// Whether the selected paths differ between two trees.
+    fn differs(
+        &mut self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        prefix: &[u8],
+        old: Option<Oid>,
+        new: Option<Oid>,
+    ) -> Result<bool, Error> {
+        if old == new {
+            return Ok(false);
+        }
+        type Side = Option<(rgit_kernel::tree::TreeMode, Oid)>;
+        let mut entries = BTreeMap::<Vec<u8>, [Side; 2]>::new();
+        for (side, tree) in [old, new].into_iter().enumerate() {
+            let Some(tree) = tree else {
+                continue;
+            };
+            self.work += 1;
+            if self.work > 4_000_000 {
+                return Err(Error::UnsupportedHistory(
+                    "bisect path filtering exceeds limits",
+                ));
+            }
+            let object = reader.read(tree)?;
+            if object.kind != ObjectKind::Tree {
+                return Err(malformed());
+            }
+            for entry in crate::inspection::decode_tree(&object.data, self.hash)? {
+                entries.entry(entry.name.to_vec()).or_default()[side] =
+                    Some((entry.mode, entry.oid));
+            }
+        }
+        let is_tree =
+            |side: &Side| side.is_some_and(|(mode, _)| mode == rgit_kernel::tree::TreeMode::Tree);
+        for (name, [left, right]) in entries {
+            if left == right {
+                continue;
+            }
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                [prefix, b"/", &name].concat()
+            };
+            let leaf = |side: Side| side.filter(|_| !is_tree(&side));
+            let tree = |side: Side| side.filter(|_| is_tree(&side)).map(|(_, id)| id);
+            if leaf(left) != leaf(right) && self.specs.is_match(&path)? {
+                return Ok(true);
+            }
+            if tree(left) != tree(right)
+                && self.specs.may_select_within(&path)
+                && self.differs(reader, &path, tree(left), tree(right))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Walk commits from `pending`, stopping at `exclude`. With `first_parent`
+/// only first parents are followed. With a path filter, a merge that leaves
+/// the selected paths as one parent had them follows only that parent, as
+/// Git's default history simplification does, and the second result holds
+/// the commits that change the selected paths.
 fn graph(
     reader: &mut ReadSession<&ObjectDatabase>,
     mut pending: Vec<ObjectId>,
     exclude: &Graph,
-) -> Result<Graph, Error> {
+    first_parent: bool,
+    mut paths: Option<&mut PathFilter<'_>>,
+    dates: &mut HashMap<ObjectId, i64>,
+) -> Result<(Graph, HashSet<ObjectId>), Error> {
     let mut graph = HashMap::new();
+    let mut interesting = HashSet::new();
     let mut links = 0;
     while let Some(id) = pending.pop() {
         if exclude.contains_key(&id) || graph.contains_key(&id) {
@@ -1239,7 +1787,34 @@ fn graph(
         if object.kind != ObjectKind::Commit {
             return Err(malformed());
         }
-        let parents = commit_parents(&object.data, id.kind())?
+        let mut parents = commit_parents(&object.data, id.kind())?;
+        dates.insert(id, committer_time(&object.data));
+        if first_parent {
+            parents.truncate(1);
+        }
+        if let Some(paths) = paths.as_deref_mut() {
+            let tree = paths.tree(reader, id)?;
+            let mut same = None;
+            for &parent in &parents {
+                let parent_tree = paths.tree(reader, parent)?;
+                if !paths.differs(reader, b"", Some(parent_tree), Some(tree))? {
+                    same = Some(parent);
+                    break;
+                }
+            }
+            match same {
+                Some(parent) => parents = vec![parent],
+                None if parents.is_empty() => {
+                    if paths.differs(reader, b"", None, Some(tree))? {
+                        interesting.insert(id);
+                    }
+                }
+                None => {
+                    interesting.insert(id);
+                }
+            }
+        }
+        let parents = parents
             .into_iter()
             .filter(|parent| !exclude.contains_key(parent))
             .collect::<Vec<_>>();
@@ -1250,15 +1825,46 @@ fn graph(
         pending.extend(&parents);
         graph.insert(id, parents);
     }
-    Ok(graph)
+    Ok((graph, interesting))
 }
 
-/// Count unique ancestors including the commit itself. Linear chains and
-/// single-parent branches reuse the parent's count. Merge nodes walk the union.
-fn midpoint(graph: &Graph, skip: &HashSet<ObjectId>) -> Result<(Option<ObjectId>, usize), Error> {
+/// Choose the next candidate the way Git does. A commit's weight counts the
+/// tested commits among its ancestors in the range, itself included; with a
+/// pathspec only commits that change the selected paths count and can be
+/// chosen. A candidate halves the range when `|2w - n| <= 1`. A halving
+/// merge (two or more parents in the range) wins first, then the oldest
+/// halving non-root commit; otherwise the one with the largest
+/// `min(w, n - w)`. Ties prefer the lighter, then the earlier committed
+/// commit. These rules were
+/// inferred from black-box C Git sessions. Linear chains reuse the parent's
+/// weight; merges walk the union.
+/// The committer timestamp of a commit object; zero when unreadable.
+fn committer_time(data: &[u8]) -> i64 {
+    data.split(|&byte| byte == b'\n')
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix(b"committer "))
+        .and_then(|line| {
+            let close = line.iter().rposition(|&byte| byte == b'>')?;
+            let stamp = line[close + 1..]
+                .trim_ascii()
+                .split(|&byte| byte == b' ')
+                .next()?;
+            std::str::from_utf8(stamp).ok()?.parse().ok()
+        })
+        .unwrap_or_default()
+}
+
+fn midpoint(
+    graph: &Graph,
+    skip: &HashSet<ObjectId>,
+    interesting: Option<&HashSet<ObjectId>>,
+    dates: &HashMap<ObjectId, i64>,
+) -> Result<(Option<ObjectId>, usize), Error> {
+    let counted = |id: &ObjectId| interesting.is_none_or(|set| set.contains(id));
+    let total = graph.keys().filter(|id| counted(id)).count();
     let mut children = HashMap::<ObjectId, Vec<ObjectId>>::new();
     let mut indegree = HashMap::new();
-    let mut ready = VecDeque::new();
+    let mut ready = BTreeSet::new();
     let mut edge_count = 0usize;
     for (&id, parents) in graph {
         edge_count += parents.len();
@@ -1267,18 +1873,22 @@ fn midpoint(graph: &Graph, skip: &HashSet<ObjectId>) -> Result<(Option<ObjectId>
         }
         indegree.insert(id, parents.len());
         if parents.is_empty() {
-            ready.push_back(id);
+            ready.insert(id);
         }
     }
     let mut counts = HashMap::new();
+    let mut halfway: [Option<(usize, i64, ObjectId)>; 2] = [None, None];
     let mut best = None;
     let mut visited = HashSet::new();
     let mut pending = Vec::new();
     let mut work = 0usize;
-    while let Some(id) = ready.pop_front() {
+    let mut processed = 0usize;
+    while let Some(id) = ready.pop_first() {
+        processed += 1;
+        let own = usize::from(counted(&id));
         let count = match graph[&id].as_slice() {
-            [] => 1,
-            [parent] => 1 + counts[parent],
+            [] => own,
+            [parent] => own + counts[parent],
             _ => {
                 visited.clear();
                 pending.push(id);
@@ -1293,14 +1903,23 @@ fn midpoint(graph: &Graph, skip: &HashSet<ObjectId>) -> Result<(Option<ObjectId>
                         pending.extend(&graph[&node]);
                     }
                 }
-                visited.len()
+                visited.iter().filter(|node| counted(node)).count()
             }
         };
         counts.insert(id, count);
-        if !skip.contains(&id) {
+        if own == 1 && !skip.contains(&id) {
+            let slot = usize::from(graph[&id].len() < 2);
+            let date = dates.get(&id).copied().unwrap_or_default();
+            if !graph[&id].is_empty()
+                && (2 * count).abs_diff(total) <= 1
+                && halfway[slot].is_none_or(|previous| (count, date, id) < previous)
+            {
+                halfway[slot] = Some((count, date, id));
+            }
             let key = (
-                count.min(graph.len() - count),
+                count.min(total - count),
                 std::cmp::Reverse(count),
+                std::cmp::Reverse(date),
                 std::cmp::Reverse(id),
             );
             if best.is_none_or(|previous| key > previous) {
@@ -1312,16 +1931,19 @@ fn midpoint(graph: &Graph, skip: &HashSet<ObjectId>) -> Result<(Option<ObjectId>
                 let degree = indegree.get_mut(child).ok_or_else(malformed)?;
                 *degree -= 1;
                 if *degree == 0 {
-                    ready.push_back(*child);
+                    ready.insert(*child);
                 }
             }
         }
     }
-    if counts.len() != graph.len() {
+    if processed != graph.len() {
         return Err(Error::GraphCycle);
     }
     Ok((
-        best.map(|(_, _, id)| id.0),
+        halfway[0]
+            .or(halfway[1])
+            .map(|(_, _, id)| id)
+            .or(best.map(|(_, _, _, id)| id.0)),
         graph.len() + 2 * edge_count + work,
     ))
 }
@@ -1390,7 +2012,17 @@ impl Plan {
             let name = field_read(&mut fields)?.ok_or_else(malformed)?;
             if !(matches!(
                 name,
-                START | LOG | NAMES | TERMS | EXPECTED | TABLE_EXPECTED | ANCESTORS | HEAD_LOG
+                START
+                    | LOG
+                    | NAMES
+                    | TERMS
+                    | EXPECTED
+                    | TABLE_EXPECTED
+                    | ANCESTORS
+                    | HEAD_LOG
+                    | FIRST_PARENT
+                    | BISECT_HEAD
+                    | TABLE_BISECT_HEAD
             ) || (name.starts_with(b"refs/bisect/")
                 && rgit_kernel::refname::validate_refname(name).is_ok()
                 && rgit_kernel::path::validate_path(name).is_ok()))
@@ -1540,25 +2172,60 @@ mod tests {
                     }
                 }
             }
-            for excluded in [0, 1, 0b10101, 0b11111] {
+            for (excluded, counted) in [
+                (0, 0b11111),
+                (1, 0b11111),
+                (0b10101, 0b11111),
+                (0b11111, 0b11111),
+                (0, 0b01011),
+                (0b00010, 0b11010),
+            ] {
                 let skip: HashSet<_> = (0..N)
                     .filter(|&node| excluded & (1 << node) != 0)
                     .map(id)
                     .collect();
-                let mut options: Vec<_> = reachable
-                    .iter()
-                    .enumerate()
-                    .filter(|(node, _)| excluded & (1 << node) == 0)
-                    .map(|(node, row)| {
-                        let ancestors = row.iter().filter(|&&connected| connected).count();
-                        (N - ancestors.min(N - ancestors), ancestors, node)
-                    })
+                let interesting: HashSet<_> = (0..N)
+                    .filter(|&node| counted & (1 << node) != 0)
+                    .map(id)
                     .collect();
-                options.sort_unstable();
+                let total = interesting.len();
+                let weight = |row: &[bool; N]| {
+                    (0..N)
+                        .filter(|&other| row[other] && counted & (1 << other) != 0)
+                        .count()
+                };
+                let eligible: Vec<_> = (0..N)
+                    .filter(|&node| excluded & (1 << node) == 0 && counted & (1 << node) != 0)
+                    .map(|node| (node, weight(&reachable[node])))
+                    .collect();
+                let halfway = |merges: bool| {
+                    eligible
+                        .iter()
+                        .filter(|&&(node, w)| {
+                            let parents = graph[&id(node)].len();
+                            parents > 0 && (parents > 1) == merges && (2 * w).abs_diff(total) <= 1
+                        })
+                        .min_by_key(|&&(node, w)| (w, node))
+                };
+                let best = eligible.iter().max_by_key(|&&(node, w)| {
+                    (
+                        w.min(total - w),
+                        std::cmp::Reverse(w),
+                        std::cmp::Reverse(node),
+                    )
+                });
+                let expected = halfway(true)
+                    .or(halfway(false))
+                    .or(best)
+                    .map(|&(node, _)| id(node));
+                let chosen = if counted == 0b11111 {
+                    midpoint(&graph, &skip, None, &HashMap::new())?.0
+                } else {
+                    midpoint(&graph, &skip, Some(&interesting), &HashMap::new())?.0
+                };
                 assert_eq!(
-                    midpoint(&graph, &skip)?.0,
-                    options.first().map(|(_, _, node)| id(*node)),
-                    "DAG edge mask {bits:010b}, skipped {excluded:05b}"
+                    chosen, expected,
+                    "DAG edge mask {bits:010b}, skipped {excluded:05b}, counted {counted:05b}"
                 );
             }
         }
@@ -1572,7 +2239,7 @@ mod tests {
                 .map(|i| (id(i), if i == 0 { vec![] } else { vec![id(i - 1)] }))
                 .collect();
             assert_eq!(
-                midpoint(&graph, &HashSet::new())?,
+                midpoint(&graph, &HashSet::new(), None, &HashMap::new())?,
                 (Some(id(len / 2 - 1)), 3 * len - 2)
             );
         }

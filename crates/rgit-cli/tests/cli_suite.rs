@@ -28,6 +28,7 @@ mod audit_parity;
 mod audit_parity_layout;
 mod audit_parity_local;
 mod audit_policy_matrix;
+mod bisect_filters_branch_base;
 mod config_branch_worktree_diff;
 mod config_execution;
 mod conformance;
