@@ -14,7 +14,7 @@
 //!   never rewritten in place. A held lock refuses the operation.
 
 mod am;
-pub use am::AmAction;
+pub use am::{AmAction, AmEmpty, AmOptions};
 mod apply;
 pub use apply::ApplyTarget;
 mod bisect;

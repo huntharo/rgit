@@ -19,7 +19,7 @@ use rgit_core::write::{
     LocalRepository, MergePolicy, ObjectFormat, RebaseOptions, RefFormat, ResetMode, Signature,
     SwitchTarget,
 };
-use rgit_core::{BStr, GraphLimits, Repository, UntrackedMode};
+use rgit_core::{BStr, GraphLimits, Repository};
 
 mod blame_cli;
 mod config_cli;
@@ -45,6 +45,7 @@ mod ref_format;
 mod server_cli;
 mod signing_cli;
 mod sparse_cli;
+mod status_cli;
 mod submodule_cli;
 mod terminal;
 mod tree_plumbing_cli;
@@ -136,7 +137,7 @@ enum Command {
     #[command(flatten)]
     Listing(ergonomics_cli::ListingCommand),
     /// Inspect staged and unstaged changes without refreshing the index.
-    Status(Box<StatusArgs>),
+    Status(Box<status_cli::StatusArgs>),
     #[command(flatten)]
     Investigation(investigation::InvestigationCommand),
     /// Show staged or unstaged changes, without invoking external diff drivers.
@@ -385,30 +386,6 @@ struct ResetArgs {
 }
 
 #[derive(Args)]
-struct StatusArgs {
-    #[command(flatten)]
-    color: terminal::ColorArgs,
-    #[arg(long, num_args = 0..=1, default_missing_value = "v1", require_equals = true)]
-    porcelain: Option<String>,
-    #[arg(short = 's', long)]
-    short: bool,
-    #[arg(short = 'b', long)]
-    branch: bool,
-    #[arg(long)]
-    ignored: bool,
-    #[arg(short = 'z')]
-    nul: bool,
-    #[arg(long)]
-    no_renames: bool,
-    #[arg(short = 'u', long, default_value = "normal", num_args = 0..=1, default_missing_value = "all")]
-    untracked_files: String,
-    #[arg(long, num_args = 0..=1, default_missing_value = "all", require_equals = true)]
-    ignore_submodules: Option<String>,
-    /// Limit the report to these pathspecs.
-    paths: Vec<OsString>,
-}
-
-#[derive(Args)]
 struct CommitArgs {
     #[arg(short = 'n', long)]
     no_verify: bool,
@@ -640,6 +617,10 @@ struct PushArgs {
 struct ReplayArgs {
     #[command(flatten)]
     recovery: RecoveryArgs,
+    /// rgit never opens an editor for a replayed message; accepted for Git
+    /// scripts that pass it to `revert`.
+    #[arg(long)]
+    no_edit: bool,
     /// Replay a merge relative to this 1-based parent.
     #[arg(
         short = 'm',
@@ -833,6 +814,61 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     args
 }
 
+/// Git's `format-patch -<n>` limits the series to `n` commits. rgit's
+/// earlier `-n <n>` count spelling is kept; a bare `-n` means `--numbered`.
+fn normalize_format_patch(args: Vec<OsString>) -> Vec<OsString> {
+    let mut start = None;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-C" || arg == "-c" {
+            index += 2;
+            continue;
+        }
+        if arg.to_str().is_some_and(|text| text.starts_with('-')) {
+            index += 1;
+            continue;
+        }
+        if arg == "format-patch" {
+            start = Some(index);
+        }
+        break;
+    }
+    let Some(start) = start else {
+        return args;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let mut output = args[..=start].to_vec();
+    let mut rest = args[start + 1..].iter().peekable();
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            output.push(arg.clone());
+            output.extend(rest.cloned());
+            break;
+        }
+        match arg.to_str() {
+            Some(text) if text.strip_prefix('-').is_some_and(digits) => {
+                output.push(format!("--max-count={}", &text[1..]).into());
+            }
+            Some(text) if text.strip_prefix("-n").is_some_and(digits) => {
+                output.push(format!("--max-count={}", &text[2..]).into());
+            }
+            Some("-n")
+                if rest
+                    .peek()
+                    .and_then(|next| next.to_str())
+                    .is_some_and(digits) =>
+            {
+                if let Some(count) = rest.next().and_then(|next| next.to_str()) {
+                    output.push(format!("--max-count={count}").into());
+                }
+            }
+            _ => output.push(arg.clone()),
+        }
+    }
+    output
+}
+
 fn main() -> ExitCode {
     const { assert!(std::mem::size_of::<Cli>() <= CLI_SIZE_BUDGET) }
     let result = dispatch();
@@ -912,7 +948,7 @@ pub(crate) fn pathspec_no_match(
 }
 
 fn dispatch() -> Result<u8> {
-    let mut argv = normalize_args(std::env::args_os());
+    let mut argv = normalize_format_patch(normalize_args(std::env::args_os()));
     let mut visited = std::collections::HashSet::new();
     loop {
         let mut matches = Cli::command().get_matches_from(&argv);
@@ -1678,56 +1714,7 @@ fn run_in_directory(
             repo.migrate_refs(ref_format.into(), dry_run)?;
         }
         Command::Status(args) => {
-            let StatusArgs {
-                color,
-                porcelain,
-                short: _,
-                nul,
-                no_renames,
-                untracked_files,
-                branch,
-                ignored,
-                ignore_submodules,
-                paths,
-            } = *args;
-            let paths = pathspec_arguments(&repo, &worktree_prefix(&repo, &directory)?, &paths)?;
-            let version_two = match porcelain.as_deref() {
-                Some("v2" | "2") => true,
-                Some("v1" | "1") | None => false,
-                Some(_) => return Err("unsupported status porcelain version".into()),
-            };
-            let untracked = match untracked_files.as_str() {
-                "no" => UntrackedMode::None,
-                "normal" => UntrackedMode::Normal,
-                "all" => UntrackedMode::All,
-                _ => return Err("untracked-files must be no, normal or all".into()),
-            };
-            let rename_threshold = if no_renames {
-                None
-            } else {
-                repo.status_rename_threshold()?
-            };
-            let report = repo.status_report_paths(
-                rgit_core::StatusOptions {
-                    untracked,
-                    ignored,
-                    branch,
-                    rename_threshold,
-                    ignore_submodules: ignore_submodules
-                        .as_deref()
-                        .map(|value| {
-                            rgit_core::submodule::IgnoreSubmodules::parse(value.as_bytes())
-                        })
-                        .transpose()?,
-                },
-                &paths,
-            )?;
-            let color = porcelain.is_none()
-                && !nul
-                && color
-                    .mode(b"status", &directory, Some(&repo), overrides)?
-                    .enabled();
-            porcelain_v2::write_status(out, report, version_two, nul, color, porcelain.is_none())?;
+            status_cli::run(*args, &repo, &directory, overrides, out)?;
         }
         Command::Diff(_) => unreachable!("diff handles its own discovery"),
         Command::MergeBase(args) => {

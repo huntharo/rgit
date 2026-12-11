@@ -331,7 +331,13 @@ fn refuses_external_filters_and_combined_conflicts() -> Result {
                 code: b'U'
             }]
         );
-        assert!(repo.diff_patch(cached).is_err());
+        // Worktree patches render the conflict as a combined diff; staged
+        // conflicts have no patch form.
+        if cached {
+            assert!(repo.diff_patch(cached).is_err());
+        } else {
+            assert!(repo.diff_patch(cached)?.starts_with(b"diff --cc text\n"));
+        }
     }
     git(root, &["config", "filter.evil.clean", "touch EXECUTED"])?;
     let repo = Repository::discover(root)?;

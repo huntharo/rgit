@@ -6,7 +6,8 @@ use std::{
 
 use clap::Args;
 use rgit_core::{
-    DiffReport, DiffRequest, DiffSource, ObjectId, Repository, SimilarityOptions, diff_no_index,
+    BStr, DiffReport, DiffRequest, DiffSource, ObjectId, Repository, SimilarityOptions,
+    diff_no_index,
     diff_options::{
         ContentDiff, DiffAlgorithm, DiffFilter, Whitespace, WhitespaceError, WhitespaceRules,
         moved::ColorMoved,
@@ -80,6 +81,22 @@ pub(crate) struct DiffArgs {
     diff_filter: Option<String>,
     #[arg(long)]
     no_index: bool,
+    #[command(flatten)]
+    drivers: DiffDrivers,
+    #[command(flatten)]
+    merges: CombinedArgs,
+    #[arg(num_args = 0..=33)]
+    revisions: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
+}
+
+// Flattened groups keep each generated clap builder frame small: x86_64
+// debug frames grow by several KiB per argument, and the parser stack tests
+// run on 256 KiB threads.
+#[derive(Args)]
+#[group(skip)]
+struct DiffDrivers {
     #[arg(long)]
     no_ext_diff: bool,
     #[arg(long)]
@@ -88,10 +105,17 @@ pub(crate) struct DiffArgs {
     submodule: Option<String>,
     #[arg(long, num_args = 0..=1, default_missing_value = "all", require_equals = true)]
     ignore_submodules: Option<String>,
-    #[arg(num_args = 0..=2)]
-    revisions: Vec<OsString>,
-    #[arg(last = true)]
-    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CombinedArgs {
+    /// Dense combined diff (`--cc`), the default for unmerged paths.
+    #[arg(long = "cc")]
+    cc: bool,
+    /// Full combined diff, keeping hunks taken from one parent.
+    #[arg(short = 'c', long = "combined")]
+    combined: bool,
 }
 
 #[derive(Args)]
@@ -178,6 +202,11 @@ impl DiffArgs {
             Whitespace::Exact
         };
         let request = DiffRequest {
+            combined: if self.merges.combined && !self.merges.cc {
+                rgit_core::Combined::Full
+            } else {
+                rgit_core::Combined::Dense
+            },
             style,
             renames: if self.no_renames {
                 None
@@ -225,6 +254,7 @@ impl DiffArgs {
             check: self.output.check && !self.output.quiet,
             submodule: SubmoduleFormat::Short,
             ignore_submodules: self
+                .drivers
                 .ignore_submodules
                 .as_deref()
                 .map(|value| IgnoreSubmodules::parse(value.as_bytes()))
@@ -246,7 +276,7 @@ impl DiffArgs {
                     })
                     .transpose()?;
         }
-        request.submodule = match (&self.submodule, &repo) {
+        request.submodule = match (&self.drivers.submodule, &repo) {
             (Some(format), _) => SubmoduleFormat::parse(format.as_bytes())?,
             (None, Some(repo)) => repo.diff_submodule_format()?,
             (None, None) => SubmoduleFormat::Short,
@@ -266,6 +296,9 @@ impl DiffArgs {
             }
         } else {
             let repo = repo.as_ref().ok_or("diff requires a repository")?;
+            if let Some(code) = self.combined_revisions(repo, directory, &request, out)? {
+                return Ok(code);
+            }
             let source = match (self.cached, self.revisions.as_slice()) {
                 (false, []) => DiffSource::IndexToWorktree,
                 (true, []) => DiffSource::HeadToIndex,
@@ -309,6 +342,55 @@ impl DiffArgs {
         } else {
             0
         })
+    }
+
+    /// `diff <merge> <parent>...` and `diff <merge>^!` print a combined diff.
+    fn combined_revisions(
+        &self,
+        repo: &Repository,
+        directory: &Path,
+        request: &DiffRequest<'_>,
+        out: &mut impl Write,
+    ) -> Result<Option<u8>> {
+        let mut revisions: Vec<Vec<u8>> = self
+            .revisions
+            .iter()
+            .map(|revision| os_bytes(revision).map(|bytes| bytes.to_vec()))
+            .collect::<Result<Vec<_>>>()?;
+        if let [single] = revisions.as_slice()
+            && let Some(merge) = single.strip_suffix(b"^!")
+        {
+            let parents = repo.commit_parents(BStr::new(merge))?;
+            if parents.len() < 2 {
+                return Ok(None);
+            }
+            revisions = std::iter::once(merge.to_vec())
+                .chain(parents.iter().map(|id| id.to_string().into_bytes()))
+                .collect();
+        }
+        if revisions.len() < 3 || self.cached {
+            return Ok(None);
+        }
+        if request.style != HistoryDiff::Patch {
+            return Err("combined diffs support patch output only".into());
+        }
+        let paths = investigation::paths(repo, directory, &self.paths)?;
+        let parents = revisions[1..]
+            .iter()
+            .map(|revision| BStr::new(revision.as_slice()))
+            .collect::<Vec<_>>();
+        let patch = repo.combined_tree_diff(
+            BStr::new(revisions[0].as_slice()),
+            &parents,
+            &paths,
+            !self.merges.combined || self.merges.cc,
+            &request.content,
+        )?;
+        out.write_all(&patch)?;
+        out.flush()?;
+        Ok(Some(u8::from(
+            (self.output.quiet || self.output.exit_code) && !patch.is_empty(),
+        )))
     }
 
     fn color_moved(

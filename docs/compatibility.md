@@ -25,8 +25,8 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit show-ref [--heads] [--tags] [--verify] [--hash[=<n>]] [--abbrev[=<n>]] [-d] [-q] [<pattern>...]` | List sorted refs matched by complete trailing components. With `--verify`, match full ref names. `--exists <ref>` tests the stored reference and exits 0 when found, 2 when absent, or 1 on lookup failure. |
 | `rgit ls-files [-c] [-o] [-i] [-m] [-d] [--exclude-standard] [-s] [-u] [-z] [<pathspec>...]` | Select cached, untracked, ignored, modified or deleted paths. Unmerged output includes all conflict stages. Standard excludes use the repository ignore cache. |
 | `rgit ls-tree [-r] [-d] [-t] [-l] [--name-only] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
-| `rgit -C <directory> status [--porcelain[=v1\|v2]] [--branch] [-s] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames]` | Porcelain v1 and v2 changes, with tracked, untracked and ignored groups separately sorted. Default output is short, not Git's long human format. |
-| `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
+| `rgit -C <directory> status [--long\|-s\|--porcelain[=v1\|v2]] [--branch] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames] [--[no-]ahead-behind] [--[no-]show-stash] [-- <pathspec>...]` | Git's long human format by default (see [status formats](#status-formats-and-pathspecs)), or short and porcelain v1/v2 output with tracked, untracked and ignored groups separately sorted. |
+| `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [--cc\|-c]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Unmerged paths print Git's combined conflict patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
 | `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases are sorted by object ID; plain mode returns one of them. |
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
@@ -273,8 +273,8 @@ from C Git. Each marking invocation accepts one revision.
 | Invocation | Contract |
 | --- | --- |
 | `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path bytes and apply the working-tree conversion rules. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. |
-| `format-patch [-o <dir>\|--stdout] [-n <count>] [<base>..<tip>\|<revision>]` | Emit deterministic UTF-8 patch mail for linear history, with per-commit diffstats. By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
-| `am [--continue\|--skip\|--abort] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages. Files refs, SHA-1 and SHA-256, and a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. |
+| `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
+| `am [-3] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
 | `grep [-n] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-E] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, and 128 on a search error. |
 | `notes [--ref <ref>] [list\|show\|add\|append\|copy\|edit\|remove\|prune\|merge]` | Read flat and hexadecimal fanout notes trees and write standard notes commits on both ref backends. Notes accept `-m` and `-F`, default to HEAD, and select the ref from `--ref`, `GIT_NOTES_REF`, `core.notesRef`, then `refs/notes/commits`. |
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
@@ -348,7 +348,8 @@ Both hashes and reference backends are supported. Raw diffs use full-width IDs
 and NUL-delimited paths under `-z`. Path filters are literal files or directories.
 Summary output includes binary sizes in `--stat` and dash counts in `--numstat`.
 Diff statistics for unmerged entries and gitlinks are outside this slice.
-Combined merge-commit diffs are outside this slice. Contextual worktree
+`diff <merge> <parent>...` and `diff <merge>^!` print combined merge diffs
+(see [combined diffs](#combined-diffs)). Contextual worktree
 conversion uses the existing inspection policy. Refresh is a standalone mode
 and refuses gitlinks.
 
@@ -551,13 +552,14 @@ Builtin text/EOL/ident conversions and clean filters participate in worktree
 comparisons. Custom attributes/excludes paths are refused. Status inspects
 populated gitlinks: see [submodule inspection](#submodule-status-and-diff). Status includes untracked directory collapsing,
 intent-to-add, mode/type changes and all seven conflict stage combinations.
-Status detects renames by default and accepts `--no-renames`. Status accepts [pathspecs](#pathspecs); long human output is outside this slice.
+Status detects renames by default and accepts `--no-renames`. Status accepts
+[pathspecs](#pathspecs) in every output format.
 
 Diffs support text patches, binary change notices, modes and symlink targets.
 `diff --binary` emits reversible Git binary patches with literal hunks and full
 object IDs. Apply accepts Git literal and pack-delta hunks and verifies the
 full preimage and postimage IDs before worktree or index publication.
-Combined conflict patches remain unsupported. Gitlinks render as in
+Unmerged paths print combined conflict patches. Gitlinks render as in
 [submodule inspection](#submodule-status-and-diff). See
 [revision diff and literal path filtering](#investigation-and-interchange-experimental). Name output can report conflicts
 as U; requesting an unsupported patch is an error before any stdout is written.
@@ -841,7 +843,8 @@ new branch tip and reattaches HEAD after the last step.
 
 A conflict exits 1 and leaves stage 1 (base), 2 (ours), and 3 (theirs) for
 the sides present. Non-overlapping text edits are combined. Overlapping text
-edits can leave `<<<<<<<`, `=======`, and `>>>>>>>` markers. The first
+edits can leave `<<<<<<<`, `=======`, and `>>>>>>>` markers, laid out by
+`merge.conflictStyle` (see [conflict styles](#conflict-styles)). The first
 8,000 bytes of each input are checked for NUL. A binary conflict preserves
 the current side on disk. Modify/delete, add/add, conflicting file modes and
 file/directory conflicts retain their unmerged index entries. A file that
@@ -2260,3 +2263,94 @@ Shallow `--deepen`, `--shallow-since` and `--shallow-exclude` fetches and
 `--shallow-since`/`--shallow-exclude` clones use Git v2 `deepen`,
 `deepen-since` and `deepen-not` over HTTP(S) and SSH, and the same cut
 computation for local sources and `rgit upload-pack`.
+
+## Status formats and pathspecs
+
+`status` prints Git's long human format unless `-s`/`--short`,
+`--porcelain[=v1|v2]` or `status.short` selects another format; `-z` alone
+selects porcelain v1. The long format reports the branch, a detached HEAD
+"at" or "from" the last checkout in the HEAD reflog (a tag or
+remote-tracking name when it still names that commit), upstream
+up-to-date/ahead/behind/diverged/gone states, `--no-ahead-behind` and
+`status.aheadBehind=false`, the in-progress merge, `am`, rebase (including the
+done and remaining todo lines and edit/split stops), cherry-pick, revert and
+bisect states, "No commits yet", and the staged, unmerged, unstaged, untracked
+and ignored sections with Git's hints, label widths and footers.
+`advice.statusHints=false` drops the hints and `--show-stash` or
+`status.showStash` reports the stash entry count. It reads states created by
+C Git or rgit, including reftable pseudo-refs. Long and short output show
+paths relative to the current directory unless `status.relativePaths=false`;
+porcelain output is repository-relative. Porcelain v2 lists unmerged entries
+after the other tracked entries, as Git does.
+
+Every format accepts [pathspecs](#pathspecs), resolved against the current
+directory.
+
+## Conflict styles
+
+`merge.conflictStyle` accepts `merge` (the default), `diff3` and `zdiff3`
+for `merge`, `cherry-pick`, `revert`, `rebase`, `merge-tree` and `am -3`; an
+unknown value is refused before any write. `merge` and `zdiff3` move lines
+both sides share at the start or end of a conflict outside the markers;
+`diff3` keeps both sides whole. `diff3` and `zdiff3` add the base range after
+`|||||||` with Git's labels: the abbreviated merge base for merges and
+`merge-tree`, `parent of <commit> (<subject>)` for cherry-pick and rebase,
+`<commit> (<subject>)` for revert and `constructed fake ancestor` for `am -3`.
+Markers end with CRLF when the line before them does, or, at the start of a
+file, when the first line of every side does. Conflict hunk selection inside
+a region still uses rgit's line aligner and may differ from C Git where
+repeated lines make alignments ambiguous.
+
+## Combined diffs
+
+Unmerged worktree paths print Git's dense combined patch (`diff --cc`,
+the default, or `diff -c`) of the worktree against the "ours" and "theirs"
+stages. A path missing either stage prints `* Unmerged path <path>`, and a
+deleted worktree file prints its `deleted file mode` header. `diff <merge>
+<parent>...` and `diff <merge>^!` compare a result commit with two to 32
+parents and show only paths that differ from every parent. `--cc` omits each
+run of changes (separated by fewer than the context length of unchanged
+lines) in which the result matches one parent; `-c` shows them. Combined
+diffs of added, deleted, special or binary files are refused. Line alignment
+uses rgit's diff engine, so inputs with repeated lines may align differently
+from C Git; inputs with unique lines match.
+
+## Patch mail series
+
+`format-patch` numbers a series automatically (`-n`/`-N` and
+`format.numbered` override), writes `v<n>-` file names and `[PATCH v<n>]`
+subjects for `-v`, honors `--subject-prefix`, `--rfc` and
+`format.subjectPrefix`, and folds long ASCII subjects and RFC 2047 `Q`
+encoded headers as Git does. File names keep Git's sanitized slugs under 64
+bytes. `--cover-letter` writes Git's template with a shortlog (wrapped at 72
+columns), combined diffstat and summary. Threading follows Git:
+`--thread`/`format.thread` emits `Message-ID` headers of the form
+`<commit.timestamp.git.committer-email>`, shallow threads reply to the cover
+letter, the `--in-reply-to` message or the first patch, and deep threads to
+the previous message with accumulated `References`. `--base` appends
+`base-commit` and stable `prerequisite-patch-id` lines to the cover letter or
+first patch; `--base=auto` is refused. Diffstats include Git's create,
+delete, mode and rename summary lines, and index lines use unique
+abbreviations. Bodies are not `>From`-quoted. rgit's default signature is
+`rgit <version>`; `--signature`, `--no-signature` and `format.signature`
+replace it. The legacy `-n <count>` spelling remains a count.
+
+`am` drops each CR before LF while splitting the mailbox unless `--keep-cr`
+or `am.keepcr` is set, cleans messages like Git's `stripspace`, and applies
+in-body `From:`, `Subject:` and `Date:` lines. `--scissors` drops the body up
+to the last scissors line (a dash run of at least eight columns with a `>8`,
+`8<`, `>%` or `%<` mark). `-m`/`am.messageid` appends the `Message-ID`
+header, and `-s` the committer's `Signed-off-by` trailer. A mail without a
+diff stops by default; `--empty=drop` skips it, `--empty=keep` records an
+empty commit and `--allow-empty` records a stopped empty patch. As in Git,
+`--empty` applies to the invocation that meets the patch. `-3`/`am.threeway`
+rebuilds the preimage from the abbreviated blob IDs on each `index` line when
+a patch does not apply, applies it there and merges the result into HEAD.
+A conflict records the stopped session before it publishes stages 1-3 and
+the marked worktree through the apply journal, then exits 128; resolve with
+`add` and `--continue`, or leave with `--skip`/`--abort`, which restore the
+conflicted paths. Recorded options (`-3`, `--keep-cr`, `--scissors`, `-s`,
+`-m`) carry over to resumed sessions. On reftable, HEAD is pinned to the
+replayed branch and checked under the stack lock, like the files backend.
+The session directory includes Git's `applying` marker so C Git reports an am
+session.
