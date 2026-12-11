@@ -124,6 +124,18 @@ pub struct UpdateIndexArgs {
     assume_unchanged: bool,
     #[arg(long)]
     no_assume_unchanged: bool,
+    #[arg(long, overrides_with = "no_split_index")]
+    split_index: bool,
+    #[arg(long, overrides_with = "split_index")]
+    no_split_index: bool,
+    #[arg(long, overrides_with_all = ["no_untracked_cache", "force_untracked_cache", "test_untracked_cache"])]
+    untracked_cache: bool,
+    #[arg(long, overrides_with_all = ["untracked_cache", "force_untracked_cache", "test_untracked_cache"])]
+    no_untracked_cache: bool,
+    #[arg(long, overrides_with_all = ["untracked_cache", "no_untracked_cache", "test_untracked_cache"])]
+    force_untracked_cache: bool,
+    #[arg(long, overrides_with_all = ["untracked_cache", "no_untracked_cache", "force_untracked_cache"])]
+    test_untracked_cache: bool,
     paths: Vec<OsString>,
 }
 
@@ -295,7 +307,19 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
         }
         TreePlumbingCommand::UpdateIndex(args) => {
             let repo = repo()?;
-            if args.refresh {
+            if args.test_untracked_cache {
+                let probe = repo.test_untracked_cache()?;
+                let mut message = b"Testing mtime in '".to_vec();
+                message.extend_from_slice(&probe.worktree);
+                message.extend_from_slice(b"' ...");
+                message.extend(std::iter::repeat_n(
+                    b'.',
+                    if probe.ok { 3 } else { probe.passed },
+                ));
+                message.extend_from_slice(if probe.ok { b" OK\n" } else { b" FAILED\n" });
+                io::stderr().write_all(&message)?;
+                u8::from(!probe.ok)
+            } else if args.refresh {
                 let issues = repo.refresh_index()?;
                 for issue in &issues {
                     let (path, message) = match issue {
@@ -451,12 +475,50 @@ fn update_index(repo: &Repository, directory: &Path, args: &UpdateIndexArgs) -> 
             }
         }
     }
+    let split = match (args.split_index, args.no_split_index) {
+        (true, _) => rgit_core::SplitRequest::Enable,
+        (_, true) => rgit_core::SplitRequest::Disable,
+        _ => rgit_core::SplitRequest::Config,
+    };
+    let untracked = if args.untracked_cache || args.force_untracked_cache {
+        rgit_core::UntrackedRequest::Enable
+    } else if args.no_untracked_cache {
+        rgit_core::UntrackedRequest::Disable
+    } else {
+        rgit_core::UntrackedRequest::Config
+    };
+    let (split_config, untracked_config) = repo.index_extension_config()?;
+    let mut stderr = io::stderr();
+    match (split, split_config) {
+        (rgit_core::SplitRequest::Enable, Some(false)) => writeln!(
+            stderr,
+            "warning: core.splitIndex is set to false; remove or change it, if you really want to enable split index"
+        )?,
+        (rgit_core::SplitRequest::Disable, Some(true)) => writeln!(
+            stderr,
+            "warning: core.splitIndex is set to true; remove or change it, if you really want to disable split index"
+        )?,
+        _ => {}
+    }
+    match (untracked, untracked_config) {
+        (rgit_core::UntrackedRequest::Enable, Some(false)) => writeln!(
+            stderr,
+            "warning: core.untrackedCache is set to false; remove or change it, if you really want to enable the untracked cache"
+        )?,
+        (rgit_core::UntrackedRequest::Disable, Some(true)) => writeln!(
+            stderr,
+            "warning: core.untrackedCache is set to true; remove or change it, if you really want to disable the untracked cache"
+        )?,
+        _ => {}
+    }
     repo.update_index(
         &edits,
         UpdateIndexOptions {
             add: args.add,
             remove: args.remove,
             version: args.index_version,
+            split,
+            untracked,
         },
     )?;
     Ok(())

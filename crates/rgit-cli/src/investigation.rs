@@ -9,7 +9,7 @@ use std::{
 use clap::{Args, Subcommand, ValueEnum};
 use rgit_core::{
     BStr, Repository,
-    archive::ArchiveFormat,
+    archive::{ArchiveFormat, ArchiveOptions},
     bundle::BundleHeader,
     mailmap::Mailmap,
     shortlog::{Group, ShortlogOptions},
@@ -130,6 +130,8 @@ pub struct ArchiveArgs {
     prefix: Option<OsString>,
     #[arg(short = 'o', long)]
     output: Option<PathBuf>,
+    #[arg(long)]
+    worktree_attributes: bool,
     revision: OsString,
     paths: Vec<OsString>,
 }
@@ -461,7 +463,11 @@ fn archive(
             ArchiveFormat::Zip => b"--format=zip",
         };
         let prefix = [b"--prefix=".as_slice(), prefix.as_ref()].concat();
-        let mut request = vec![format, prefix.as_slice(), b"--", revision.as_ref()];
+        let mut request = vec![format, prefix.as_slice()];
+        if args.worktree_attributes {
+            request.push(b"--worktree-attributes".as_slice());
+        }
+        request.extend([b"--".as_slice(), revision.as_ref()]);
         for path in &args.paths {
             request.push(os_bytes(path)?.as_ref());
         }
@@ -478,11 +484,14 @@ fn archive(
         )?
     } else {
         let repo = Repository::discover_history(directory)?;
-        repo.archive(
+        repo.archive_with(
             revision,
             prefix,
             &paths(&repo, directory, &args.paths)?,
             format,
+            ArchiveOptions {
+                worktree_attributes: args.worktree_attributes,
+            },
         )?
     };
     if let Some(path) = &args.output {

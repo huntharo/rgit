@@ -95,8 +95,9 @@ impl EntryRef<'_> {
 /// The result of decoding file bytes.
 pub(crate) enum Decoded {
     View(IndexView),
-    /// A valid sparse index, returned with its bytes: its tree rows must be
-    /// expanded first.
+    /// An index the owned reader must finish, returned with its bytes: a
+    /// sparse index whose tree rows must be expanded, or a split index whose
+    /// `link` must be combined with its verified shared base.
     Sparse(Vec<u8>),
 }
 
@@ -418,12 +419,16 @@ impl IndexView {
         let extensions = (cursor, end);
         let mut rest = &body[cursor..];
         let mut sparse = false;
+        let mut split = false;
         while !rest.is_empty() {
             let (head, tail) = rest.split_at_checked(8).ok_or(KernelError::Truncated)?;
             let size = word(head, 4) as usize;
             rest = tail.get(size..).ok_or(KernelError::Truncated)?;
             match &head[..4] {
-                b"link" => return Err(Error::UnsupportedCapability("split index")),
+                // Replacement rows carry empty names; the owned reader
+                // resolves them against `sharedindex.<oid>`.
+                b"link" if !split => split = true,
+                b"link" => return Err(KernelError::InvalidIndexEntry.into()),
                 b"sdir" if size == 0 && !sparse => sparse = true,
                 b"sdir" => return Err(KernelError::InvalidIndexEntry.into()),
                 signature if signature[0].is_ascii_uppercase() => {}
@@ -438,9 +443,11 @@ impl IndexView {
             rows,
             v4_paths,
             extensions,
-            sparse: sparse_rows,
+            sparse: sparse_rows || split,
         };
-        parts.validate(data, hash)?;
+        if !split {
+            parts.validate(data, hash)?;
+        }
         Ok(parts)
     }
 

@@ -181,6 +181,8 @@ pub use replace::without_objects as without_replace_objects;
 
 mod graph;
 pub use graph::GraphLimits;
+mod index_ext;
+pub use index_ext::policy::{SplitRequest, UntrackedCacheProbe, UntrackedRequest};
 mod inspection;
 mod query_list;
 pub use query_list::{FileListing, FileSelection, TreeListing, TreeSelection};

@@ -89,7 +89,14 @@ impl LocalRepository {
             } else {
                 input.resolve_undo.after_entries(&rows)
             };
-            let bytes = encode_index_with(self.hash(), input.version, &rows, &records)?;
+            let bytes = crate::index_ext::policy::finish_with(
+                &self.store,
+                &self.git,
+                snapshot.bytes(),
+                encode_index_with(self.hash(), input.version, &rows, &records)?,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
+            )?;
             let plan = if mode == ResetMode::Hard {
                 let paths = paths.difference(&visibility.outside).cloned().collect();
                 Some(Checkout::new(

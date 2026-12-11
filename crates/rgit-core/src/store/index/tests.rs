@@ -235,7 +235,8 @@ fn extensions(rng: &mut Rng, hash: HashKind, paths: &[Vec<u8>]) -> Result<Extens
 type Outcome = Result<(Vec<String>, bool), String>;
 
 fn owned(data: &[u8], hash: HashKind) -> Outcome {
-    let state = decode_index(data, hash, SystemTime::UNIX_EPOCH).map_err(|e| format!("{e:?}"))?;
+    let state =
+        decode_index(data, hash, SystemTime::UNIX_EPOCH, None).map_err(|e| format!("{e:?}"))?;
     let rows = state
         .entries
         .iter()
@@ -421,7 +422,8 @@ fn framing_edge_cases_match_owned_reader() -> TestResult {
     let mut v2 = encode_native_index_with_sparse(&entries, 2, hash, false, &[])?;
     v2[12 + 40 + 20] |= 0x40;
     assert!(!agree(&seal(v2)?, hash, "v2 extended"));
-    // A split index is an unsupported capability for both.
+    // A split index is handed to the owned reader. With a null base it needs
+    // no shared file, so both readers yield the same rows.
     let link = seal(encode_native_index_with_sparse(
         &entries,
         2,
@@ -431,9 +433,9 @@ fn framing_edge_cases_match_owned_reader() -> TestResult {
     )?)?;
     assert!(matches!(
         IndexView::read(link.clone(), hash, SystemTime::UNIX_EPOCH),
-        Err(Error::UnsupportedCapability("split index"))
+        Ok(Decoded::Sparse(_))
     ));
-    assert!(!agree(&link, hash, "split index"));
+    assert!(agree(&link, hash, "split index"));
     // A lowercase optional extension is refused, an uppercase one kept.
     for (signature, ok) in [(b"abcd", false), (b"ABCD", true)] {
         let data = seal(encode_native_index_with_sparse(
@@ -478,7 +480,7 @@ fn framing_edge_cases_match_owned_reader() -> TestResult {
             false,
             &[],
         )?)?;
-        let mut state = decode_index(&data, hash, SystemTime::UNIX_EPOCH)?;
+        let mut state = decode_index(&data, hash, SystemTime::UNIX_EPOCH, None)?;
         state.version = version;
         let view = IndexView::from_state(state)?;
         let paths: Vec<&[u8]> = view.iter().map(|entry| entry.path).collect();
