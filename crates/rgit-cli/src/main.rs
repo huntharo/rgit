@@ -153,13 +153,19 @@ enum Command {
 
 #[derive(Args)]
 #[group(skip)]
+#[command(group(ArgGroup::new("merge_base_mode").args(["is_ancestor", "octopus", "independent", "fork_point"])))]
 struct MergeBaseArgs {
-    #[arg(short = 'a', long, conflicts_with = "is_ancestor")]
+    #[arg(short = 'a', long, conflicts_with_all = ["is_ancestor", "independent", "fork_point"])]
     all: bool,
     #[arg(long)]
     is_ancestor: bool,
-    left: OsString,
-    right: OsString,
+    #[arg(long)]
+    octopus: bool,
+    #[arg(long)]
+    independent: bool,
+    #[arg(long)]
+    fork_point: bool,
+    commits: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -630,9 +636,22 @@ struct PushArgs {
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("replay_action").required(true).args(["revisions", "resume", "skip", "abort"])))]
+#[command(args_override_self = true)]
 struct ReplayArgs {
     #[command(flatten)]
     recovery: RecoveryArgs,
+    /// Replay a merge relative to this 1-based parent.
+    #[arg(
+        short = 'm',
+        long = "mainline",
+        value_name = "PARENT-NUMBER",
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with_all = ["resume", "skip", "abort"]
+    )]
+    mainline: Option<u32>,
+    /// Update the index and worktree without committing.
+    #[arg(short = 'n', long, conflicts_with_all = ["resume", "skip", "abort"])]
+    no_commit: bool,
     revisions: Vec<OsString>,
 }
 
@@ -1712,22 +1731,44 @@ fn run_in_directory(
         }
         Command::Diff(_) => unreachable!("diff handles its own discovery"),
         Command::MergeBase(args) => {
-            let (left, right) = (os_bytes(&args.left)?, os_bytes(&args.right)?);
-            if args.is_ancestor {
-                return Ok(u8::from(!repo.is_ancestor(
-                    left,
-                    right,
-                    GraphLimits::default(),
-                )?));
-            }
-            let bases = repo.merge_bases(left, right, GraphLimits::default())?;
+            let commits = args
+                .commits
+                .iter()
+                .map(|commit| os_bytes(commit))
+                .collect::<Result<Vec<_>>>()?;
+            let limits = GraphLimits::default();
+            let bases = if args.is_ancestor {
+                let [ancestor, descendant] = commits.as_slice() else {
+                    return Err("merge-base --is-ancestor takes exactly two commits".into());
+                };
+                return Ok(u8::from(!repo.is_ancestor(ancestor, descendant, limits)?));
+            } else if args.octopus {
+                repo.octopus_merge_bases(&commits, limits)?
+            } else if args.independent {
+                repo.independent_commits(&commits, limits)?
+            } else if args.fork_point {
+                let (reference, commit) = match commits.as_slice() {
+                    [reference] => (*reference, BStr::new(b"HEAD")),
+                    [reference, commit] => (*reference, *commit),
+                    _ => return Err("merge-base --fork-point takes <ref> [<commit>]".into()),
+                };
+                repo.fork_point(reference, commit, limits)?
+                    .into_iter()
+                    .collect()
+            } else {
+                let [first, others @ ..] = commits.as_slice() else {
+                    return Err("merge-base needs at least two commits".into());
+                };
+                if others.is_empty() {
+                    return Err("merge-base needs at least two commits".into());
+                }
+                repo.merge_bases_many(first, others, limits)?
+            };
             if bases.is_empty() {
                 return Ok(1);
             }
-            for id in bases
-                .into_iter()
-                .take(if args.all { usize::MAX } else { 1 })
-            {
+            let every = args.all || args.independent;
+            for id in bases.into_iter().take(if every { usize::MAX } else { 1 }) {
                 writeln!(out, "{id}")?;
             }
         }
@@ -1768,7 +1809,29 @@ fn run_replay(
             .iter()
             .map(|name| os_bytes(name).map(AsRef::as_ref))
             .collect::<Result<Vec<&[u8]>>>()?;
-        repo.replay(kind, &revisions, &request)?
+        let options = rgit_core::write::ReplayOptions {
+            mainline: args.mainline,
+            no_commit: args.no_commit,
+        };
+        match repo.replay_with_options(kind, &revisions, &request, options) {
+            Err(rgit_core::Error::Other(error))
+                if error
+                    .downcast_ref::<rgit_core::write::MainlineError>()
+                    .is_some() =>
+            {
+                eprintln!("error: {error}");
+                eprintln!(
+                    "fatal: {} failed",
+                    if kind == HistoryKind::Revert {
+                        "revert"
+                    } else {
+                        "cherry-pick"
+                    }
+                );
+                return Ok(128);
+            }
+            result => result?,
+        }
     };
     print_history(out, result)
 }
