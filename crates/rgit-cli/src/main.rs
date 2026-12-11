@@ -712,6 +712,15 @@ impl RecoveryArgs {
 
 #[derive(Subcommand)]
 enum RefsCommand {
+    /// Verify the reference database.
+    Verify {
+        #[arg(long = "strict")]
+        _strict: bool,
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Update references with compare-and-swap semantics.
+    Update(Box<plumbing_cli::UpdateRef>),
     /// Convert refs and reflogs to a different backend.
     Migrate {
         #[arg(long, value_enum)]
@@ -1275,7 +1284,7 @@ fn run_in_directory(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = plumbing_cli::run(&cli.command, &directory, overrides, out)? {
+    if let Some(code) = plumbing_cli::run(&cli.command, &directory, overrides, out, err)? {
         out.flush()?;
         return Ok(code);
     }
@@ -1299,6 +1308,38 @@ fn run_in_directory(
     }
     if let Command::Diff(args) = &cli.command {
         return args.run(&directory, overrides, out);
+    }
+    if let Command::Workflow(WorkflowCommand::Refs { action }) = &cli.command {
+        match action {
+            RefsCommand::Verify { verbose, .. } => {
+                let result = Repository::discover_scripting(&directory)
+                    .and_then(|repo| repo.verify_refs(*verbose));
+                return match result {
+                    Ok((valid, messages)) => {
+                        for message in messages {
+                            writeln!(err, "{message}")?;
+                        }
+                        Ok(if valid { 0 } else { 255 })
+                    }
+                    Err(rgit_core::Error::Store(error))
+                        if matches!(*error, rgit_core::store::Error::NotRepository(_)) =>
+                    {
+                        Err(rgit_core::Error::Store(error).into())
+                    }
+                    Err(error) => {
+                        writeln!(err, "error: reference database: {error}")?;
+                        Ok(255)
+                    }
+                };
+            }
+            RefsCommand::Update(args) => {
+                let repo = Repository::discover_scripting(&directory)?;
+                plumbing_cli::update_ref(&repo, args, out)?;
+                out.flush()?;
+                return Ok(0);
+            }
+            RefsCommand::Migrate { .. } => {}
+        }
     }
     let repo = match cli.command {
         Command::Status(_) | Command::Workflow(WorkflowCommand::Refs { .. }) => {
@@ -1863,6 +1904,9 @@ fn run_in_directory(
                 },
         }) => {
             repo.migrate_refs(ref_format.into(), dry_run)?;
+        }
+        Command::Workflow(WorkflowCommand::Refs { .. }) => {
+            unreachable!("reference scripting command was handled above")
         }
         Command::Status(args) => {
             status_cli::run(*args, &repo, &directory, overrides, out)?;

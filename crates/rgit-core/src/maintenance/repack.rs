@@ -38,6 +38,49 @@ pub struct RepackOptions {
 }
 
 impl Repository {
+    pub fn repack_geometric(&self, mut options: RepackOptions, factor: u64) -> Result<(), Error> {
+        if factor < 2 || options.all {
+            return Err(Error::UnsupportedCapability(
+                "geometric repack requires a factor of at least 2 and excludes -a/-A",
+            ));
+        }
+        options.write_bitmap |= self.config_bool("repack.writebitmaps")? == Some(true);
+        if options.write_bitmap && !options.write_midx {
+            return Err(Error::UnsupportedCapability(
+                "geometric bitmaps require --write-midx",
+            ));
+        }
+        let storage = Storage::open(self)?;
+        storage.mutation_policy()?;
+        storage.deletion_policy(options.delete)?;
+        let input = Inputs::read(&storage)?;
+        let (retire, mut selected) = input.geometric_batch(factor);
+        selected.extend(
+            input
+                .loose
+                .keys()
+                .filter(|id| !input.packed_ids.contains(id)),
+        );
+        if selected.is_empty() && !(options.write_midx || options.delete && !input.loose.is_empty())
+        {
+            return Ok(());
+        }
+        if storage.db.alternate_count() > 0 {
+            options.write_bitmap = false;
+        }
+        input.run(
+            &storage,
+            options,
+            &selected,
+            PackStrategy {
+                retire_only: Some(&retire),
+                prefer_largest: true,
+                ..Default::default()
+            },
+            |_| options.delete,
+        )
+    }
+
     pub fn repack(&self, mut options: RepackOptions) -> Result<(), Error> {
         let storage = Storage::open(self)?;
         storage.mutation_policy()?;
@@ -111,6 +154,7 @@ pub(super) struct PackStrategy<'a> {
     pub aggressive: bool,
     pub keep: Option<&'a [u8]>,
     pub retire_only: Option<&'a BTreeSet<Vec<u8>>>,
+    pub prefer_largest: bool,
     pub known_links: Option<&'a bitmap::ObjectLinks>,
 }
 
@@ -279,7 +323,7 @@ impl<'a> Inputs<'a> {
                     .map(|(&id, &(offset, _))| (id, offset))
                     .collect(),
             );
-            if options.all && options.delete {
+            if (options.all || strategy.retire_only.is_some()) && options.delete {
                 for name in self.packs.keys() {
                     if *name != index_name
                         && Some(name.as_slice()) != strategy.keep
@@ -300,7 +344,15 @@ impl<'a> Inputs<'a> {
         let mut bitmap = None;
         let midx = if options.write_midx || self.midx.is_some() {
             let mut bytes = midx::encode(storage.hash, &final_packs)?;
-            if let Some((name, _)) = output.as_ref().filter(|_| !roots.is_empty()) {
+            let preferred = if strategy.prefer_largest {
+                final_packs
+                    .iter()
+                    .max_by_key(|(_, rows)| rows.len())
+                    .map(|(name, _)| name)
+            } else {
+                output.as_ref().map(|(name, _)| name)
+            };
+            if let Some(name) = preferred.filter(|_| !roots.is_empty()) {
                 bytes = midx::encode_bitmapped(storage.hash, &final_packs, name)?;
                 let id = Oid::from_bytes(
                     storage.hash,
@@ -459,6 +511,45 @@ impl<'a> Inputs<'a> {
                     .map(|meta| meta.len)
             })
             .map(|(name, rows)| (name.clone(), rows))
+    }
+
+    fn geometric_batch(&self, factor: u64) -> (BTreeSet<Vec<u8>>, BTreeSet<Oid>) {
+        let mut candidates: Vec<_> = self
+            .packs
+            .iter()
+            .filter(|(name, _)| {
+                !self.pack_files.contains_key(&sibling(name, b".keep"))
+                    && !self.pack_files.contains_key(&sibling(name, b".mtimes"))
+            })
+            .collect();
+        candidates.sort_by_key(|(_, rows)| rows.len());
+        let multiplier = u128::from(factor);
+        let mut split = candidates
+            .windows(2)
+            .rposition(|pair| (pair[1].1.len() as u128) < (pair[0].1.len() as u128) * multiplier)
+            .map_or(0, |index| index + 2);
+        let mut combined = candidates[..split]
+            .iter()
+            .map(|(_, rows)| rows.len() as u128)
+            .sum::<u128>();
+        // Rolling up a prefix changes its count. Grow it until the next
+        // pack is large enough relative to the combined prefix.
+        for (_, rows) in &candidates[split..] {
+            let count = rows.len() as u128;
+            if count >= combined.saturating_mul(multiplier) {
+                break;
+            }
+            combined += count;
+            split += 1;
+        }
+        let batch = &candidates[..split];
+        (
+            batch.iter().map(|(name, _)| (*name).clone()).collect(),
+            batch
+                .iter()
+                .flat_map(|(_, rows)| rows.keys().copied())
+                .collect(),
+        )
     }
 
     pub(super) fn incremental_batch(&self) -> (BTreeSet<Vec<u8>>, BTreeSet<Oid>) {
