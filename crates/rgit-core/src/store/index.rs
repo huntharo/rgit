@@ -1,0 +1,832 @@
+//! Slab-backed, zero-copy reader for the Git index (versions 2, 3 and 4).
+//!
+//! The owned reader in `inspection` copies every row into a `StoredEntry`
+//! with its own heap path, and read-only callers then clone each row again
+//! into an `IndexEntry`. On an index with 800,000 rows that is 1.6 million
+//! small allocations and several hundred MiB that inspection never needs.
+//!
+//! [`IndexView`] keeps the file bytes it was given as one contiguous buffer
+//! and records, per row, only where that row starts and where its path lies
+//! (a 12-byte [`Copy`] record). Fixed fields are decoded on access. Version 4
+//! prefix-compresses paths, so its paths are expanded once into a second
+//! contiguous slab. Optional extensions (`TREE`, `UNTR`, `FSMN`, `REUC`, …)
+//! stay as borrowed slices of the same buffer.
+//!
+//! Decoding accepts exactly the indexes `inspection::decode_index` accepts:
+//! the same framing, flag, order, path and file/directory rules and the same
+//! resolve-undo validation. Sparse indexes (`sdir` with tree rows) are
+//! reported as [`Decoded::Sparse`] so the caller expands them with the owned
+//! reader. Every bound is checked; nothing here panics on malformed input.
+
+use std::sync::OnceLock;
+use std::time::SystemTime;
+
+use rgit_kernel::KernelError;
+use rgit_kernel::oid::HashKind;
+use rgit_kernel::resolve_undo;
+
+use crate::inspection::{IndexEntry, Stat, StoredEntry, Time, native_component_ok, store_corrupt};
+use crate::{Error, ObjectId};
+
+const HEADER: usize = 12;
+const STAT_LEN: usize = 40;
+const NAME_LEN: u16 = 0x0fff;
+const EXTENDED: u16 = 0x4000;
+const ASSUME_VALID: u16 = 0x8000;
+const SKIP_WORKTREE: u16 = 0x4000;
+const INTENT_TO_ADD: u16 = 0x2000;
+const SPARSE_DIRECTORY: u32 = 0o040000;
+/// Bytes hashed on a helper thread only above this size; smaller indexes
+/// finish faster inline than a thread can start.
+const PARALLEL_CHECKSUM: usize = 4 * 1024 * 1024;
+
+/// Where one row lies. `record` is the offset of the row's fixed fields in
+/// the file bytes; `path` indexes the file bytes (v2/v3) or the expanded
+/// path slab (v4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Row {
+    record: u32,
+    path: u32,
+    path_len: u32,
+}
+
+/// One decoded row, borrowing its path from the view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EntryRef<'a> {
+    pub(crate) path: &'a [u8],
+    pub(crate) mode: u32,
+    pub(crate) id: ObjectId,
+    pub(crate) stage: u8,
+    pub(crate) assume_valid: bool,
+    pub(crate) skip_worktree: bool,
+    pub(crate) intent_to_add: bool,
+    pub(crate) stat: Stat,
+}
+
+impl EntryRef<'_> {
+    /// The public owned row, for the few rows a caller reports or reads.
+    pub(crate) fn to_index_entry(self) -> IndexEntry {
+        IndexEntry {
+            path: self.path.to_vec(),
+            mode: self.mode,
+            id: self.id,
+            stage: self.stage.into(),
+            assume_unchanged: self.assume_valid,
+            skip_worktree: self.skip_worktree,
+            intent_to_add: self.intent_to_add,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_stored(self) -> StoredEntry {
+        StoredEntry {
+            path: self.path.to_vec(),
+            id: self.id,
+            mode: self.mode,
+            stage: self.stage,
+            assume_valid: self.assume_valid,
+            skip_worktree: self.skip_worktree,
+            intent_to_add: self.intent_to_add,
+            stat: self.stat,
+        }
+    }
+}
+
+/// The result of decoding file bytes.
+pub(crate) enum Decoded {
+    View(IndexView),
+    /// A valid sparse index, returned with its bytes: its tree rows must be
+    /// expanded first.
+    Sparse(Vec<u8>),
+}
+
+/// A read-only index over one contiguous byte slab.
+pub(crate) struct IndexView {
+    hash: HashKind,
+    /// The layout of `data`: version 4 rows keep their paths in `v4_paths`.
+    version: u8,
+    modified: SystemTime,
+    /// The index file, including its trailing checksum.
+    data: Vec<u8>,
+    /// Expanded version 4 paths; empty otherwise.
+    v4_paths: Vec<u8>,
+    rows: Vec<Row>,
+    /// Range of `data` holding the framed optional extensions.
+    extensions: (usize, usize),
+    fsmonitor: Option<crate::fsmonitor::Token>,
+}
+
+fn word(data: &[u8], at: usize) -> u32 {
+    data.get(at..at.saturating_add(4))
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u32::from_be_bytes)
+}
+
+fn halfword(data: &[u8], at: usize) -> u16 {
+    data.get(at..at.saturating_add(2))
+        .and_then(|bytes| bytes.try_into().ok())
+        .map_or(0, u16::from_be_bytes)
+}
+
+fn object_id(hash: HashKind, bytes: &[u8]) -> ObjectId {
+    match hash {
+        HashKind::Sha1 => ObjectId::Sha1(bytes.try_into().unwrap_or([0; 20])),
+        HashKind::Sha256 => ObjectId::Sha256(bytes.try_into().unwrap_or([0; 32])),
+    }
+}
+
+fn read_varint(data: &[u8], cursor: &mut usize) -> Result<usize, KernelError> {
+    let mut next = || -> Result<u8, KernelError> {
+        let byte = *data.get(*cursor).ok_or(KernelError::Truncated)?;
+        *cursor += 1;
+        Ok(byte)
+    };
+    let mut byte = next()?;
+    let mut value = usize::from(byte & 127);
+    while byte & 128 != 0 {
+        byte = next()?;
+        value = value
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(128))
+            .and_then(|v| v.checked_add(usize::from(byte & 127)))
+            .ok_or(KernelError::Overflow)?;
+    }
+    Ok(value)
+}
+
+fn offset(value: usize) -> Result<u32, Error> {
+    u32::try_from(value).map_err(|_| crate::store::Error::Limit("index larger than 4 GiB").into())
+}
+
+/// The result of `IndexView::read_with`: a view published to the slot
+/// with its analysis, or a sparse index for the owned reader to expand,
+/// returned with the analysis still to run.
+pub(crate) enum Loaded<A, F> {
+    View(A),
+    Sparse(Vec<u8>, F),
+}
+
+/// Store `view` in `slot`, which must be empty, and borrow it from there.
+pub(crate) fn publish(slot: &OnceLock<IndexView>, view: IndexView) -> Result<&IndexView, Error> {
+    slot.set(view)
+        .map_err(|_| store_corrupt("index view published twice"))?;
+    slot.get()
+        .ok_or_else(|| store_corrupt("index view was not published"))
+}
+
+/// Verify the trailing checksum unless it is the all-zero omission marker,
+/// exactly as `inspection::decode_index` does.
+pub(crate) fn verify_checksum(data: &[u8], hash: HashKind) -> Result<(), Error> {
+    let (body, stored) = rgit_kernel::index::split_checksum(data, hash)?;
+    if stored.as_bytes().iter().any(|&byte| byte != 0) {
+        rgit_kernel::index::verify_checksum(
+            stored,
+            crate::inspection::hash_bytes(hash, body)?.oid(),
+        )?;
+    }
+    Ok(())
+}
+
+impl IndexView {
+    /// A view of the absent index.
+    pub(crate) fn empty(hash: HashKind) -> Self {
+        Self {
+            hash,
+            version: 2,
+            modified: SystemTime::UNIX_EPOCH,
+            data: Vec::new(),
+            v4_paths: Vec::new(),
+            rows: Vec::new(),
+            extensions: (0, 0),
+            fsmonitor: None,
+        }
+    }
+
+    /// Verify the checksum and decode while `overlap` runs on this thread.
+    /// `overlap` must not depend on the index; its result is returned even
+    /// when the index is invalid. A decoded view is published to `slot`
+    /// and passed to `analyze`, which for a large index runs on the helper
+    /// thread while the checksum is computed on another; its result is
+    /// returned only when the checksum matches.
+    pub(crate) fn read_with<'v, R, A: Send, F: FnOnce(&'v IndexView) -> A + Send>(
+        slot: &'v OnceLock<IndexView>,
+        data: Vec<u8>,
+        hash: HashKind,
+        modified: SystemTime,
+        overlap: impl FnOnce() -> R,
+        analyze: F,
+    ) -> (Result<Loaded<A, F>, Error>, R) {
+        if data.len() < PARALLEL_CHECKSUM {
+            let loaded = Self::load(slot, data, hash, modified, None, analyze);
+            return (loaded, overlap());
+        }
+        let mut input = Some((data, analyze));
+        let (spawned, overlapped) = std::thread::scope(|scope| {
+            let input = &mut input;
+            let decode = std::thread::Builder::new()
+                .name("rgit-index-decode".into())
+                .spawn_scoped(scope, move || {
+                    let (data, analyze) = input.take()?;
+                    Some(Self::load(slot, data, hash, modified, Some(scope), analyze))
+                });
+            let overlapped = overlap();
+            let loaded = decode.ok().map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Some(Err(store_corrupt("index reader thread failed"))))
+            });
+            (loaded.flatten(), overlapped)
+        });
+        // Without a helper thread the input is still here: decode inline.
+        let loaded = match (spawned, input) {
+            (Some(loaded), _) => loaded,
+            (None, Some((data, analyze))) => Self::load(slot, data, hash, modified, None, analyze),
+            (None, None) => Err(store_corrupt("index reader thread failed")),
+        };
+        (loaded, overlapped)
+    }
+
+    /// Decode `data`, publish the view, then verify the checksum (on a
+    /// helper thread when `scope` allows) while `analyze` runs. A checksum
+    /// mismatch is reported before any structural error.
+    fn load<'scope, 'env, 'v: 'scope, A, F: FnOnce(&'v IndexView) -> A>(
+        slot: &'v OnceLock<IndexView>,
+        data: Vec<u8>,
+        hash: HashKind,
+        modified: SystemTime,
+        scope: Option<&'scope std::thread::Scope<'scope, 'env>>,
+        analyze: F,
+    ) -> Result<Loaded<A, F>, Error> {
+        let parts = match Self::decode_parts(&data, hash) {
+            Ok(parts) => parts,
+            Err(error) => {
+                verify_checksum(&data, hash)?;
+                return Err(error);
+            }
+        };
+        let view = match parts.finish(data, hash, modified) {
+            Decoded::View(view) => publish(slot, view)?,
+            Decoded::Sparse(bytes) => {
+                verify_checksum(&bytes, hash)?;
+                return Ok(Loaded::Sparse(bytes, analyze));
+            }
+        };
+        let checksum = scope.and_then(|scope| {
+            std::thread::Builder::new()
+                .name("rgit-index-checksum".into())
+                .spawn_scoped(scope, move || verify_checksum(&view.data, hash))
+                .ok()
+        });
+        let analysis = analyze(view);
+        match checksum {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(store_corrupt("index checksum thread failed")))?,
+            None => verify_checksum(&view.data, hash)?,
+        }
+        Ok(Loaded::View(analysis))
+    }
+
+    /// Verify the checksum, then decode.
+    #[cfg(test)]
+    pub(crate) fn read(
+        data: Vec<u8>,
+        hash: HashKind,
+        modified: SystemTime,
+    ) -> Result<Decoded, Error> {
+        let slot = OnceLock::new();
+        let loaded = Self::read_with(&slot, data, hash, modified, || (), |_| ()).0?;
+        Ok(match loaded {
+            Loaded::View(()) => Decoded::View(
+                slot.into_inner()
+                    .ok_or_else(|| store_corrupt("index view was not published"))?,
+            ),
+            Loaded::Sparse(bytes, _) => Decoded::Sparse(bytes),
+        })
+    }
+
+    /// Decode without checking the trailing checksum.
+    pub(crate) fn decode_unchecked(
+        data: Vec<u8>,
+        hash: HashKind,
+        modified: SystemTime,
+    ) -> Result<Decoded, Error> {
+        let parts = Self::decode_parts(&data, hash)?;
+        Ok(parts.finish(data, hash, modified))
+    }
+
+    fn decode_parts(data: &[u8], hash: HashKind) -> Result<Parts, Error> {
+        let width = hash.byte_len();
+        let end = data
+            .len()
+            .checked_sub(width)
+            .ok_or(KernelError::Truncated)?;
+        offset(data.len())?;
+        let body = &data[..end];
+        if body.get(..4) != Some(b"DIRC".as_slice()) {
+            return Err(KernelError::InvalidIndexHeader.into());
+        }
+        if body.len() < HEADER {
+            return Err(KernelError::Truncated.into());
+        }
+        let version = match word(body, 4) {
+            2 => 2u8,
+            3 => 3,
+            4 => 4,
+            _ => return Err(KernelError::InvalidIndexHeader.into()),
+        };
+        let count = word(body, 8) as usize;
+        if count > (body.len() - HEADER) / (STAT_LEN + width + 3) {
+            return Err(KernelError::Truncated.into());
+        }
+        let mut rows = Vec::with_capacity(count);
+        let mut v4_paths = Vec::new();
+        let mut cursor = HEADER;
+        let mut sparse_rows = false;
+        for _ in 0..count {
+            let record = cursor;
+            let fixed = record
+                .checked_add(STAT_LEN + width + 2)
+                .filter(|&fixed| fixed <= body.len())
+                .ok_or(KernelError::Truncated)?;
+            let flags = halfword(body, fixed - 2);
+            cursor = fixed;
+            if flags & EXTENDED != 0 {
+                if body.len() < cursor + 2 {
+                    return Err(KernelError::Truncated.into());
+                }
+                let extra = halfword(body, cursor);
+                cursor += 2;
+                if version == 2 || extra & !(SKIP_WORKTREE | INTENT_TO_ADD) != 0 {
+                    return Err(KernelError::InvalidIndexEntry.into());
+                }
+            }
+            let keep = if version == 4 {
+                let remove = read_varint(body, &mut cursor)?;
+                let previous = rows.last().map_or(0, |row: &Row| row.path_len as usize);
+                previous
+                    .checked_sub(remove)
+                    .ok_or(KernelError::InvalidIndexEntry)?
+            } else {
+                0
+            };
+            let short = flags & NAME_LEN;
+            let rest = body.get(cursor..).ok_or(KernelError::Truncated)?;
+            let suffix_len = if version != 4 && short != NAME_LEN {
+                usize::from(short)
+            } else {
+                rest.iter()
+                    .position(|&byte| byte == 0)
+                    .ok_or(KernelError::Truncated)?
+            };
+            let suffix = rest.get(..suffix_len).ok_or(KernelError::Truncated)?;
+            let path_len = keep + suffix_len;
+            if usize::from(short) != path_len.min(usize::from(NAME_LEN)) {
+                return Err(KernelError::InvalidIndexEntry.into());
+            }
+            let path = if version == 4 {
+                let start = v4_paths.len();
+                if let Some(previous) = rows.last() {
+                    let from = previous.path as usize;
+                    v4_paths.extend_from_within(from..from + keep);
+                }
+                v4_paths.extend_from_slice(suffix);
+                start
+            } else {
+                cursor
+            };
+            cursor += suffix_len;
+            let padding = if version == 4 {
+                1
+            } else {
+                8 - (cursor - record) % 8
+            };
+            let pad = body
+                .get(cursor..cursor + padding)
+                .ok_or(KernelError::Truncated)?;
+            if pad.iter().any(|&byte| byte != 0) {
+                return Err(KernelError::InvalidIndexEntry.into());
+            }
+            cursor += padding;
+            sparse_rows |= word(body, record + 24) == SPARSE_DIRECTORY;
+            rows.push(Row {
+                record: offset(record)?,
+                path: offset(path)?,
+                path_len: offset(path_len)?,
+            });
+        }
+        let extensions = (cursor, end);
+        let mut rest = &body[cursor..];
+        let mut sparse = false;
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_at_checked(8).ok_or(KernelError::Truncated)?;
+            let size = word(head, 4) as usize;
+            rest = tail.get(size..).ok_or(KernelError::Truncated)?;
+            match &head[..4] {
+                b"link" => return Err(Error::UnsupportedCapability("split index")),
+                b"sdir" if size == 0 && !sparse => sparse = true,
+                b"sdir" => return Err(KernelError::InvalidIndexEntry.into()),
+                signature if signature[0].is_ascii_uppercase() => {}
+                _ => return Err(KernelError::UnsupportedIndexExtension.into()),
+            }
+        }
+        if sparse_rows && !sparse {
+            return Err(KernelError::InvalidIndexEntry.into());
+        }
+        let parts = Parts {
+            version,
+            rows,
+            v4_paths,
+            extensions,
+            sparse: sparse_rows,
+        };
+        parts.validate(data, hash)?;
+        Ok(parts)
+    }
+
+    /// Re-encode rows read by the owned reader (an expanded sparse index).
+    /// Their extensions describe the stored rows, so none are kept, and the
+    /// monitor token forgets its per-row flags.
+    pub(crate) fn from_state(state: crate::inspection::IndexState) -> Result<Self, Error> {
+        let kernel: Vec<_> = state
+            .entries
+            .iter()
+            .map(StoredEntry::kernel_entry)
+            .collect();
+        let mut data = crate::inspection::encode_native_index(&kernel, 3, state.hash)?;
+        data.resize(data.len() + state.hash.byte_len(), 0);
+        let mut view = match Self::decode_unchecked(data, state.hash, state.modified)? {
+            Decoded::View(view) => view,
+            Decoded::Sparse(_) => return Err(KernelError::InvalidIndexEntry.into()),
+        };
+        view.extensions = (0, 0);
+        view.fsmonitor = state.fsmonitor.map(|mut token| {
+            token.forget_entry_flags();
+            token
+        });
+        Ok(view)
+    }
+
+    pub(crate) fn modified(&self) -> SystemTime {
+        self.modified
+    }
+
+    pub(crate) fn fsmonitor(&self) -> Option<&crate::fsmonitor::Token> {
+        self.fsmonitor.as_ref()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Heap bytes held by the view (file bytes, path slab and rows).
+    #[cfg(test)]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.data.capacity()
+            + self.v4_paths.capacity()
+            + self.rows.capacity() * std::mem::size_of::<Row>()
+    }
+
+    fn path_of(&self, row: Row) -> &[u8] {
+        let slab = if self.version == 4 {
+            &self.v4_paths
+        } else {
+            &self.data
+        };
+        let start = row.path as usize;
+        slab.get(start..start + row.path_len as usize)
+            .unwrap_or_default()
+    }
+
+    /// The path of row `position` (empty when out of range).
+    pub(crate) fn path(&self, position: usize) -> &[u8] {
+        self.rows
+            .get(position)
+            .map_or(&[][..], |&row| self.path_of(row))
+    }
+
+    fn flags(&self, row: Row) -> (u16, u16) {
+        let at = row.record as usize + STAT_LEN + self.hash.byte_len();
+        let flags = halfword(&self.data, at);
+        let extra = if flags & EXTENDED != 0 {
+            halfword(&self.data, at + 2)
+        } else {
+            0
+        };
+        (flags, extra)
+    }
+
+    /// The conflict stage of row `position`.
+    pub(crate) fn stage(&self, position: usize) -> u8 {
+        self.rows
+            .get(position)
+            .map_or(0, |&row| ((self.flags(row).0 >> 12) & 3) as u8)
+    }
+
+    /// Whether row `position` is a stage-zero row without the assume-valid,
+    /// skip-worktree or intent-to-add bits.
+    pub(crate) fn plain(&self, position: usize) -> bool {
+        self.rows.get(position).is_some_and(|&row| {
+            let (flags, extra) = self.flags(row);
+            flags & (ASSUME_VALID | 0x3000) == 0 && extra & (SKIP_WORKTREE | INTENT_TO_ADD) == 0
+        })
+    }
+
+    /// Whether row `position` has the skip-worktree bit.
+    pub(crate) fn skip_worktree(&self, position: usize) -> bool {
+        self.rows
+            .get(position)
+            .is_some_and(|&row| self.flags(row).1 & SKIP_WORKTREE != 0)
+    }
+
+    /// Whether row `position` is an intent-to-add row.
+    pub(crate) fn intent_to_add(&self, position: usize) -> bool {
+        self.rows
+            .get(position)
+            .is_some_and(|&row| self.flags(row).1 & INTENT_TO_ADD != 0)
+    }
+
+    /// The mode of row `position`.
+    pub(crate) fn mode(&self, position: usize) -> u32 {
+        self.rows
+            .get(position)
+            .map_or(0, |&row| word(&self.data, row.record as usize + 24))
+    }
+
+    pub(crate) fn get(&self, position: usize) -> Option<EntryRef<'_>> {
+        let row = *self.rows.get(position)?;
+        let record = row.record as usize;
+        let data = &self.data;
+        let time = |at: usize| Time {
+            secs: word(data, record + at),
+            nsecs: word(data, record + at + 4),
+        };
+        let width = self.hash.byte_len();
+        let id = object_id(
+            self.hash,
+            data.get(record + STAT_LEN..record + STAT_LEN + width)
+                .unwrap_or_default(),
+        );
+        let (flags, extra) = self.flags(row);
+        Some(EntryRef {
+            path: self.path_of(row),
+            mode: word(data, record + 24),
+            id,
+            stage: ((flags >> 12) & 3) as u8,
+            assume_valid: flags & ASSUME_VALID != 0,
+            skip_worktree: extra & SKIP_WORKTREE != 0,
+            intent_to_add: extra & INTENT_TO_ADD != 0,
+            stat: Stat {
+                ctime: time(0),
+                mtime: time(8),
+                dev: word(data, record + 16),
+                ino: word(data, record + 20),
+                uid: word(data, record + 28),
+                gid: word(data, record + 32),
+                size: word(data, record + 36),
+            },
+        })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = EntryRef<'_>> + '_ {
+        (0..self.rows.len()).filter_map(|position| self.get(position))
+    }
+
+    /// The first row whose path is not less than `path`.
+    pub(crate) fn lower_bound(&self, path: &[u8]) -> usize {
+        self.rows.partition_point(|&row| self.path_of(row) < path)
+    }
+
+    /// Rows whose paths lie below `directory` ("" is every row).
+    pub(crate) fn directory_range(&self, directory: &[u8]) -> (usize, usize) {
+        if directory.is_empty() {
+            return (0, self.rows.len());
+        }
+        let prefix = [directory, b"/"].concat();
+        let start = self.lower_bound(&prefix);
+        let len = self
+            .rows
+            .get(start..)
+            .unwrap_or_default()
+            .partition_point(|&row| self.path_of(row).starts_with(&prefix));
+        (start, start + len)
+    }
+
+    /// The stage-zero row for `path`.
+    pub(crate) fn stage_zero(&self, path: &[u8]) -> Option<EntryRef<'_>> {
+        let position = self.lower_bound(path);
+        self.get(position)
+            .filter(|entry| entry.path == path && entry.stage == 0)
+    }
+
+    /// Raw framed extensions.
+    pub(crate) fn extension_bytes(&self) -> &[u8] {
+        self.data
+            .get(self.extensions.0..self.extensions.1)
+            .unwrap_or_default()
+    }
+
+    /// The payload of the extension `signature` when it occurs exactly once.
+    /// A repeated signature is ambiguous and yields `None`.
+    pub(crate) fn extension(&self, signature: &[u8; 4]) -> Option<&[u8]> {
+        let mut found = None;
+        let mut rest = self.extension_bytes();
+        while let Some((head, tail)) = rest.split_at_checked(8) {
+            let (data, tail) = tail.split_at_checked(word(head, 4) as usize)?;
+            rest = tail;
+            if &head[..4] == signature {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(data);
+            }
+        }
+        found
+    }
+}
+
+/// Decoded rows awaiting their buffer.
+struct Parts {
+    version: u8,
+    rows: Vec<Row>,
+    v4_paths: Vec<u8>,
+    extensions: (usize, usize),
+    sparse: bool,
+}
+
+impl Parts {
+    fn finish(self, data: Vec<u8>, hash: HashKind, modified: SystemTime) -> Decoded {
+        if self.sparse {
+            return Decoded::Sparse(data);
+        }
+        let fsmonitor = crate::fsmonitor::index_token(
+            data.get(self.extensions.0..self.extensions.1)
+                .unwrap_or_default(),
+        );
+        Decoded::View(IndexView {
+            hash,
+            version: self.version,
+            modified,
+            data,
+            v4_paths: self.v4_paths,
+            rows: self.rows,
+            extensions: self.extensions,
+            fsmonitor,
+        })
+    }
+
+    fn path<'a>(&'a self, data: &'a [u8], row: Row) -> &'a [u8] {
+        let slab = if self.version == 4 {
+            &self.v4_paths
+        } else {
+            data
+        };
+        let start = row.path as usize;
+        slab.get(start..start + row.path_len as usize)
+            .unwrap_or_default()
+    }
+
+    /// The checks `inspection::decode_index` applies after framing, in its
+    /// order: entry order, then each row's mode and path, then conflicts
+    /// between a file and a directory, then resolve-undo records.
+    fn validate(&self, data: &[u8], hash: HashKind) -> Result<(), Error> {
+        let width = hash.byte_len();
+        let stage =
+            |row: Row| ((halfword(data, row.record as usize + STAT_LEN + width) >> 12) & 3) as u8;
+        let mut previous: Option<(&[u8], u8)> = None;
+        for &row in &self.rows {
+            let next = (self.path(data, row), stage(row));
+            if let Some((path, stage)) = previous
+                && (path > next.0 || (path == next.0 && (stage == 0 || stage >= next.1)))
+            {
+                return Err(KernelError::InvalidIndexOrder.into());
+            }
+            previous = Some(next);
+        }
+        if self.sparse {
+            // Tree rows are validated, and expanded, by the owned reader.
+            return Ok(());
+        }
+        let mut components = ComponentCache::default();
+        for &row in &self.rows {
+            if !matches!(
+                word(data, row.record as usize + 24),
+                0o100644 | 0o100755 | 0o120000 | 0o160000
+            ) {
+                return Err(KernelError::InvalidIndexEntry.into());
+            }
+            let path = self.path(data, row);
+            if !components.valid(path) {
+                return Err(Error::InvalidPath(path.to_vec()));
+            }
+        }
+        crate::inspection::validate_sorted_rows(
+            self.rows
+                .iter()
+                .map(|&row| (self.path(data, row), stage(row))),
+        )?;
+        let mut rest = data
+            .get(self.extensions.0..self.extensions.1)
+            .unwrap_or_default();
+        while let Some((head, tail)) = rest.split_at_checked(8) {
+            let Some((payload, tail)) = tail.split_at_checked(word(head, 4) as usize) else {
+                break;
+            };
+            rest = tail;
+            if head[..4] == resolve_undo::SIGNATURE {
+                for record in resolve_undo::decode(payload, hash)? {
+                    crate::inspection::validate_path(&record.path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates sorted paths component by component, skipping the leading
+/// directory components already accepted for the previous path. Path rules
+/// are per component, so a component accepted once stays accepted.
+#[derive(Default)]
+struct ComponentCache<'a> {
+    directory: Option<&'a [u8]>,
+}
+
+impl<'a> ComponentCache<'a> {
+    fn valid(&mut self, path: &'a [u8]) -> bool {
+        let (directory, name) = match path.iter().rposition(|&byte| byte == b'/') {
+            Some(slash) => (Some(&path[..slash]), &path[slash + 1..]),
+            None => (None, path),
+        };
+        if !native_component_ok(name) {
+            return false;
+        }
+        let Some(directory) = directory else {
+            return true;
+        };
+        let unchecked = match self.directory {
+            Some(previous) => {
+                let common = previous
+                    .iter()
+                    .zip(directory)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common == previous.len() && common == directory.len() {
+                    None
+                } else if common == previous.len() && directory.get(common) == Some(&b'/') {
+                    Some(&directory[common + 1..])
+                } else {
+                    match directory[..common].iter().rposition(|&byte| byte == b'/') {
+                        // Both paths hold a separator here, so the components
+                        // before it were accepted with `previous`.
+                        Some(slash) => Some(&directory[slash + 1..]),
+                        None => Some(directory),
+                    }
+                }
+            }
+            None => Some(directory),
+        };
+        if let Some(unchecked) = unchecked
+            && !unchecked
+                .split(|&byte| byte == b'/')
+                .all(native_component_ok)
+        {
+            return false;
+        }
+        self.directory = Some(directory);
+        true
+    }
+}
+
+/// A view of owned rows, for tests of view consumers.
+#[cfg(test)]
+pub(crate) fn view_of(entries: &[IndexEntry], hash: HashKind) -> Result<IndexView, Error> {
+    let stored: Vec<StoredEntry> = entries
+        .iter()
+        .map(|entry| {
+            let mut stat = [0; 10];
+            stat[6] = entry.mode;
+            let mut stored = StoredEntry::from(rgit_kernel::index::Entry {
+                stat,
+                oid: entry.id.oid(),
+                path: &[],
+                stage: entry.stage as u8,
+                assume_valid: entry.assume_unchanged,
+                skip_worktree: entry.skip_worktree,
+                intent_to_add: entry.intent_to_add,
+            });
+            stored.path = entry.path.clone();
+            stored
+        })
+        .collect();
+    IndexView::from_state(crate::inspection::IndexState {
+        entries: stored,
+        hash,
+        version: 3,
+        modified: SystemTime::UNIX_EPOCH,
+        fsmonitor: None,
+        resolve_undo: Default::default(),
+    })
+}
+
+#[cfg(test)]
+mod tests;

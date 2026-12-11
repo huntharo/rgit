@@ -202,3 +202,75 @@ python3 scripts/bench_rgit_vs_git.py --existing-repo ~/github/winget-pkgs --stat
   --rgit target/release/rgit --samples 5 --require-same-output \
   --json .local/benchmarks/winget-status.json
 ```
+
+## Slab index reader (PWR-497)
+
+[PWR-497](https://linear.app/pwrdrvr/issue/PWR-497) reads the index through a
+zero-copy slab view and hashes it on a helper thread
+([ADR-0009](decisions/0009-slab-index-reader.md)). The runs used the same
+host, `winget-pkgs` checkout and C Git as PWR-471 above: Apple M2 Max (12
+cores), 32 GB, macOS 27.2.1 APFS and C Git `2.56.1-dev-pwrgit.2`.
+
+"Before" is PR #67 (PWR-471) at `18fedd0`. "After" is this change, built
+with `--release`. Each value is the median of five fresh-process samples
+with `GIT_OPTIONAL_LOCKS=0`. Wall time and CPU time (user plus system) are in
+seconds, and peak RSS is in MiB from `wait4`. Status output was identical to
+C Git in every row (`--require-same-output`).
+
+### `winget-pkgs`, trust + `core.fsmonitor` + `core.untrackedCache`
+
+824,191 tracked files, a 134.6 MB v2 index and a 282 MB pack.
+
+| Command | C Git | rgit before | rgit after | Change |
+| --- | ---: | ---: | ---: | --- |
+| `status --porcelain=v1` | 0.176 / 0.172 / 353 | 0.967 / 0.952 / 624 | 0.286 / 0.522 / 244 | 3.4× faster, −61% RSS |
+| `status --porcelain=v1 -uno` | 0.111 / 0.107 / 353 | 0.754 / 0.738 / 568 | 0.274 / 0.426 / 211 | 2.7× faster, −63% RSS |
+| `status --porcelain=v2 --branch` | 0.178 / 0.173 / 353 | 0.958 / 0.944 / 624 | 0.279 / 0.513 / 242 | 3.4× faster, −61% RSS |
+| `ls-files --stage` | 0.30 / – / 353 | 2.52 / 2.49 / 469 | 0.46 / 0.41 / 269 | 5.5× faster, −43% RSS |
+
+`ls-files` was timed with `/usr/bin/time -l` over three runs, and its output
+was compared with `cmp`. It also gains from writing listings in 64 KiB
+blocks instead of one system call per line.
+
+rgit now uses less memory than C Git. Its wall time is 1.6 times C Git's.
+The critical path is opening the pack to resolve `HEAD`: about 150 ms of
+collision-detecting checksum of the whole pack, run on the main thread
+alongside the index checksum. The cache-tree and the untracked cache are
+prepared on the decode thread meanwhile. CPU time exceeds wall time because
+the checksums overlap.
+
+### Synthetic 150,000-file worktree
+
+`--synthetic-files` builds a reproducible worktree with C Git: eight small
+files per leaf directory under a three-level fanout, one packed commit,
+and a modified, a staged and two untracked paths. It is measured in place
+like `winget-pkgs`. The repository lives under `/tmp`, because rgit
+declines a monitor socket path over the platform limit (see
+[compatibility](compatibility.md#index-status-and-diffs)). "Stock" verifies
+content and is dominated by reading every file. Its before and after runs
+used a longer temporary path, which does not affect that configuration.
+
+| Configuration | Command | C Git | rgit before | rgit after |
+| --- | --- | ---: | ---: | ---: |
+| Stock | `status --porcelain=v1` | 0.756 / 2.10 / 43 | 9.14 / 9.09 / 112 | 9.08 / 9.07 / 67.5 |
+| Stock | `status --porcelain=v1 -uno` | 0.162 / 1.43 / 43 | 8.28 / 8.28 / 84.0 | 8.33 / 8.30 / 44.9 |
+| `rgit.trustStatCache` | `status --porcelain=v1` | 0.637 / 2.75 / 47 | 1.33 / 1.33 / 114 | 1.25 / 1.26 / 70.0 |
+| `rgit.trustStatCache` | `status --porcelain=v1 -uno` | 0.173 / 1.63 / 47 | 0.571 / 0.568 / 82.3 | 0.523 / 0.535 / 43.6 |
+| Trust + monitor + untracked cache | `status --porcelain=v1` | 0.464 / 0.473 / 47 | 0.767 / 0.752 / 113 | 0.808 / 0.813 / 70.0 |
+| Trust + monitor + untracked cache | `status --porcelain=v1 -uno` | 0.030 / 0.018 / 47 | 0.081 / 0.067 / 82.3 | 0.039 / 0.041 / 42.5 |
+
+Peak RSS fell by 38% to 48% in every configuration. With the monitor, `-uno`
+is 2.1 times faster and within 9 ms of C Git. Elsewhere, wall time at this
+size is dominated by per-file `lstat` (trust) or content reads (stock),
+which this change does not alter. The full monitor row walks untracked
+directories because the generated untracked paths invalidate the cache.
+
+```sh
+python3 scripts/bench_rgit_vs_git.py --existing-repo ~/github/winget-pkgs --status-only \
+  --rgit target/release/rgit --samples 5 --require-same-output \
+  --status-variants status status-uno status-v2-branch \
+  --json .local/benchmarks/winget-status.json
+python3 scripts/bench_rgit_vs_git.py --synthetic-files 150000 --rgit target/release/rgit \
+  --samples 5 --require-same-output --status-variants status status-uno \
+  --json .local/benchmarks/synthetic-150k.json
+```

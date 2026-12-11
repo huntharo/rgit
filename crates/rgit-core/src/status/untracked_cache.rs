@@ -7,12 +7,13 @@
 //! may have changed are listed again. Anything this reader does not model
 //! exactly returns `None`, and status performs its ordinary full walk.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use rgit_kernel::oid::{HashKind, Oid};
 
+use crate::ObjectId;
 use crate::fsx::Meta;
-use crate::{IndexEntry, ObjectId};
 
 /// `DIR_SHOW_OTHER_DIRECTORIES | DIR_HIDE_EMPTY_DIRECTORIES`: the flags of
 /// normal-mode status (`-unormal`), observed in C Git-written caches.
@@ -60,27 +61,44 @@ impl DirStat {
     }
 }
 
-pub(crate) struct CachedDir {
-    /// Worktree-relative directory path; the root is empty.
-    pub(crate) path: Vec<u8>,
-    /// Untracked names directly below `path`; directories end with `/`.
-    pub(crate) untracked: Vec<Vec<u8>>,
+/// One directory of the cache, borrowing its bytes from the extension.
+pub(crate) struct CachedDir<'a> {
+    /// The last path component; the root's is empty.
+    name: &'a [u8],
+    /// Position of the enclosing directory; `None` for the root.
+    pub(crate) parent: Option<u32>,
+    /// Untracked names directly below this directory, each followed by NUL;
+    /// directories end with `/`.
+    untracked: &'a [u8],
     pub(crate) valid: bool,
     pub(crate) check_only: bool,
-    /// Recorded for valid directories.
-    pub(crate) stat: Option<DirStat>,
-    /// Blob ID of the directory's `.gitignore` when it had one.
-    pub(crate) ignore_id: Option<ObjectId>,
+    /// Offsets in the extension of the recorded stat data (valid
+    /// directories) and of the `.gitignore` blob ID, when present.
+    stat_at: Option<u32>,
+    ignore_at: Option<u32>,
 }
 
-pub(crate) struct UntrackedCache {
-    ident: Vec<u8>,
+impl<'a> CachedDir<'a> {
+    pub(crate) fn untracked(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let names = self.untracked;
+        names
+            .strip_suffix(b"\0")
+            .map(|names| names.split(|&byte| byte == 0))
+            .into_iter()
+            .flatten()
+    }
+}
+
+pub(crate) struct UntrackedCache<'a> {
+    data: &'a [u8],
+    hash: HashKind,
+    ident: &'a [u8],
     pub(crate) flags: u32,
     pub(crate) info_exclude: Option<ObjectId>,
     excludes_file: Option<ObjectId>,
-    exclude_name: Vec<u8>,
+    exclude_name: &'a [u8],
     /// Depth-first order; the root is first.
-    pub(crate) dirs: Vec<CachedDir>,
+    pub(crate) dirs: Vec<CachedDir<'a>>,
 }
 
 fn take<'a>(input: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
@@ -117,73 +135,80 @@ fn object_id(input: &mut &[u8], hash: HashKind) -> Option<Option<ObjectId>> {
     Some(Some(Oid::from_bytes(hash, bytes).ok()?.into()))
 }
 
-impl UntrackedCache {
+impl<'a> UntrackedCache<'a> {
     /// Parse the extension; malformed data yields `None` (full walk).
-    pub(crate) fn parse(mut data: &[u8], hash: HashKind) -> Option<Self> {
+    pub(crate) fn parse(input: &'a [u8], hash: HashKind) -> Option<Self> {
+        let mut data = input;
+        let at = |rest: &[u8]| u32::try_from(input.len() - rest.len()).ok();
         let ident_len = varint(&mut data)?;
-        let ident = take(&mut data, ident_len)?.to_vec();
+        let ident = take(&mut data, ident_len)?;
         take(&mut data, STAT_LEN * 2)?;
         let flags = u32::from_be_bytes(take(&mut data, 4)?.try_into().ok()?);
         let info_exclude = object_id(&mut data, hash)?;
         let excludes_file = object_id(&mut data, hash)?;
-        let exclude_name = string(&mut data)?.to_vec();
+        let exclude_name = string(&mut data)?;
         let count = varint(&mut data)?;
+        let mut cache = Self {
+            data: input,
+            hash,
+            ident,
+            flags,
+            info_exclude,
+            excludes_file,
+            exclude_name,
+            dirs: Vec::new(),
+        };
         if count == 0 {
             take(&mut data, 1).filter(|byte| byte == &[0])?;
-            return data.is_empty().then_some(Self {
-                ident,
-                flags,
-                info_exclude,
-                excludes_file,
-                exclude_name,
-                dirs: Vec::new(),
-            });
+            return data.is_empty().then_some(cache);
         }
         if count > MAX_DIRECTORIES || count > data.len() {
             return None;
         }
-        let mut dirs = Vec::with_capacity(count);
-        // (path, children still to read) for each open ancestor.
-        let mut open: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut dirs: Vec<CachedDir<'a>> = Vec::with_capacity(count);
+        // (position, children still to read) for each open ancestor.
+        let mut open: Vec<(usize, usize)> = Vec::new();
         for position in 0..count {
             let untracked_count = varint(&mut data)?;
             let children = varint(&mut data)?;
             let name = string(&mut data)?;
-            let path = match open.last_mut() {
-                None if position == 0 && name.is_empty() => Vec::new(),
+            let parent = match open.last_mut() {
+                None if position == 0 && name.is_empty() => None,
                 Some((parent, remaining)) if !name.is_empty() && !name.contains(&b'/') => {
                     *remaining -= 1;
-                    crate::status::join(parent, name)
+                    Some(u32::try_from(*parent).ok()?)
                 }
                 _ => return None,
             };
-            if !path.is_empty() {
-                crate::inspection::validate_path(&path).ok()?;
+            // The parent's components were accepted when it was read, and
+            // path rules apply per component.
+            if parent.is_some() && !crate::inspection::native_component_ok(name) {
+                return None;
             }
             if untracked_count > data.len() {
                 return None;
             }
-            let mut untracked = Vec::with_capacity(untracked_count);
+            let names = data;
             for _ in 0..untracked_count {
                 let entry = string(&mut data)?;
                 let name = entry.strip_suffix(b"/").unwrap_or(entry);
                 if name.is_empty() || name.contains(&b'/') {
                     return None;
                 }
-                untracked.push(entry.to_vec());
             }
             if children > count {
                 return None;
             }
             dirs.push(CachedDir {
-                path: path.clone(),
-                untracked,
+                name,
+                parent,
+                untracked: &names[..names.len() - data.len()],
                 valid: false,
                 check_only: false,
-                stat: None,
-                ignore_id: None,
+                stat_at: None,
+                ignore_at: None,
             });
-            open.push((path, children));
+            open.push((position, children));
             while open.last().is_some_and(|(_, remaining)| *remaining == 0) {
                 open.pop();
             }
@@ -203,22 +228,100 @@ impl UntrackedCache {
             dir.check_only = check_only.has(index);
         }
         for dir in dirs.iter_mut().filter(|dir| dir.valid) {
-            dir.stat = Some(DirStat::parse(take(&mut data, STAT_LEN)?)?);
+            dir.stat_at = Some(at(data)?);
+            DirStat::parse(take(&mut data, STAT_LEN)?)?;
         }
         for (index, dir) in dirs.iter_mut().enumerate() {
             if hashed.has(index) {
-                dir.ignore_id = Some(object_id(&mut data, hash)??);
+                dir.ignore_at = Some(at(data)?);
+                object_id(&mut data, hash)??;
             }
         }
         take(&mut data, 1).filter(|byte| byte == &[0])?;
-        data.is_empty().then_some(Self {
-            ident,
-            flags,
-            info_exclude,
-            excludes_file,
-            exclude_name,
-            dirs,
-        })
+        cache.dirs = dirs;
+        data.is_empty().then_some(cache)
+    }
+
+    /// The recorded stat data of directory `index`.
+    pub(crate) fn stat(&self, index: usize) -> Option<DirStat> {
+        let at = self.dirs.get(index)?.stat_at? as usize;
+        DirStat::parse(self.data.get(at..at + STAT_LEN)?)
+    }
+
+    /// The `.gitignore` blob ID recorded for directory `index`.
+    pub(crate) fn ignore_id(&self, index: usize) -> Option<ObjectId> {
+        let at = self.dirs.get(index)?.ignore_at? as usize;
+        let mut bytes = self.data.get(at..)?;
+        object_id(&mut bytes, self.hash)?
+    }
+
+    /// Write the worktree-relative path of directory `index` into `path`.
+    pub(crate) fn path_into(&self, index: usize, path: &mut Vec<u8>) {
+        path.clear();
+        let mut names: Vec<&[u8]> = Vec::new();
+        let mut next = Some(index);
+        // Parents precede their children, so the walk ends at the root.
+        while let Some(at) = next {
+            let Some(dir) = self.dirs.get(at) else {
+                break;
+            };
+            if dir.parent.is_some() {
+                names.push(dir.name);
+            }
+            next = dir
+                .parent
+                .map(|parent| parent as usize)
+                .filter(|&parent| parent < at);
+        }
+        for (offset, name) in names.iter().rev().enumerate() {
+            if offset != 0 {
+                path.push(b'/');
+            }
+            path.extend_from_slice(name);
+        }
+    }
+
+    /// Visit every directory in order with its worktree-relative path,
+    /// building each path from its parent's without allocating per entry.
+    pub(crate) fn try_each_path<E>(
+        &self,
+        mut visit: impl FnMut(usize, &CachedDir<'a>, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut path = Vec::new();
+        // (position, path length) of each open ancestor.
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        for (position, dir) in self.dirs.iter().enumerate() {
+            if let Some(parent) = dir.parent {
+                while open.last().is_some_and(|&(at, _)| at != parent as usize) {
+                    open.pop();
+                }
+                match open.last() {
+                    Some(&(_, length)) => {
+                        path.truncate(length);
+                        if length != 0 {
+                            path.push(b'/');
+                        }
+                        path.extend_from_slice(dir.name);
+                    }
+                    // Parsing admits only preorder parents; stay correct
+                    // regardless.
+                    None => self.path_into(position, &mut path),
+                }
+            } else {
+                open.clear();
+                path.clear();
+            }
+            open.push((position, path.len()));
+            visit(position, dir, &path)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self, index: usize) -> Vec<u8> {
+        let mut path = Vec::new();
+        self.path_into(index, &mut path);
+        path
     }
 
     /// Whether the cache was written for this worktree, operating system,
@@ -234,38 +337,199 @@ impl UntrackedCache {
             return false;
         };
         let ident = [b"Location ", work_dir, b", system ", system, b"\0"].concat();
-        self.ident == ident
+        self.ident == ident.as_slice()
             && self.flags == NORMAL_FLAGS
             && self.excludes_file.is_none()
             && self.exclude_name == b".gitignore"
-            && self.dirs.first().is_some_and(|root| root.path.is_empty())
+            && self
+                .dirs
+                .first()
+                .is_some_and(|root| root.parent.is_none() && root.name.is_empty())
     }
 }
 
-/// The set of directories holding index entries (ancestors of every path),
-/// including the root, folded for a case-insensitive worktree.
-pub(crate) fn tracked_directories(entries: &[IndexEntry], ignorecase: bool) -> HashSet<Vec<u8>> {
-    let mut directories = HashSet::new();
-    directories.insert(Vec::new());
-    let mut previous: &[u8] = b"";
-    for entry in entries {
-        let Some(end) = entry.path.iter().rposition(|&byte| byte == b'/') else {
-            continue;
-        };
-        let parent = &entry.path[..end];
-        if parent == previous {
-            continue;
-        }
-        previous = parent;
-        let mut directory = crate::status::untracked_key(parent, ignorecase).into_owned();
-        while !directory.is_empty() && directories.insert(directory.clone()) {
-            match directory.iter().rposition(|&byte| byte == b'/') {
-                Some(end) => directory.truncate(end),
-                None => directory.clear(),
-            }
+/// A path folded for a case-insensitive worktree, borrowed when folding
+/// changes nothing. Equal in value to `status::untracked_key`.
+pub(crate) fn fold_key(path: &[u8], ignorecase: bool) -> Cow<'_, [u8]> {
+    if ignorecase
+        && path
+            .iter()
+            .any(|&byte| rgit_kernel::path::fold_ascii(byte) != byte)
+    {
+        crate::status::untracked_key(path, true)
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+/// A path that hashes and compares as `fold_key` would spell it, without
+/// allocating the folded copy. `fold_ascii` is ASCII lowercasing.
+#[derive(Clone, Copy)]
+struct Folded<'a> {
+    path: &'a [u8],
+    ignorecase: bool,
+}
+
+impl PartialEq for Folded<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.ignorecase {
+            self.path.eq_ignore_ascii_case(other.path)
+        } else {
+            self.path == other.path
         }
     }
-    directories
+}
+
+impl Eq for Folded<'_> {}
+
+impl std::hash::Hash for Folded<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.path.len());
+        if !self.ignorecase {
+            state.write(self.path);
+            return;
+        }
+        let mut chunk = [0u8; 64];
+        for part in self.path.chunks(chunk.len()) {
+            for (slot, &byte) in chunk.iter_mut().zip(part) {
+                *slot = rgit_kernel::path::fold_ascii(byte);
+            }
+            state.write(&chunk[..part.len()]);
+        }
+    }
+}
+
+/// Directories holding index entries (ancestors of every path), including
+/// the root, compared as a case-insensitive worktree folds them. Each key
+/// borrows an index path and maps to a dense position.
+pub(crate) struct TrackedDirs<'a> {
+    keys: std::collections::HashMap<Folded<'a>, usize>,
+    ignorecase: bool,
+}
+
+impl TrackedDirs<'_> {
+    /// Whether `key` names a tracked directory.
+    pub(crate) fn contains(&self, key: &[u8]) -> bool {
+        self.keys.contains_key(&Folded {
+            path: key,
+            ignorecase: self.ignorecase,
+        })
+    }
+
+    /// A check that listed paths name every directory exactly once.
+    pub(crate) fn matcher(&self) -> Matcher<'_> {
+        Matcher {
+            tracked: self,
+            seen: vec![false; self.keys.len()],
+            matched: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn sorted(&self) -> Vec<Vec<u8>> {
+        let mut keys: Vec<_> = self
+            .keys
+            .keys()
+            .map(|key| fold_key(key.path, self.ignorecase).into_owned())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[cfg(test)]
+    fn equals<'b>(&self, listed: impl IntoIterator<Item = &'b [u8]>) -> bool {
+        let mut matcher = self.matcher();
+        listed.into_iter().all(|path| matcher.visit(path)) && matcher.complete()
+    }
+}
+
+pub(crate) struct Matcher<'t> {
+    tracked: &'t TrackedDirs<'t>,
+    seen: Vec<bool>,
+    matched: usize,
+}
+
+impl Matcher<'_> {
+    /// Accept a listed path: false when untracked or already listed.
+    pub(crate) fn visit(&mut self, path: &[u8]) -> bool {
+        let key = Folded {
+            path,
+            ignorecase: self.tracked.ignorecase,
+        };
+        let Some(slot) = self
+            .tracked
+            .keys
+            .get(&key)
+            .and_then(|&position| self.seen.get_mut(position))
+        else {
+            return false;
+        };
+        if std::mem::replace(slot, true) {
+            return false;
+        }
+        self.matched += 1;
+        true
+    }
+
+    /// Whether every tracked directory was listed.
+    pub(crate) fn complete(&self) -> bool {
+        self.matched == self.seen.len()
+    }
+}
+
+/// The directories of sorted index `paths`. Each directory's ancestors that
+/// the previous path's directory already contributed are not repeated.
+pub(crate) fn tracked_directories<'a>(
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    ignorecase: bool,
+    expected: usize,
+) -> TrackedDirs<'a> {
+    // `expected` (the cached directory count) avoids rehashing; it is only
+    // a hint, bounded by the parser's directory limit.
+    let mut keys = std::collections::HashMap::with_capacity(expected.min(MAX_DIRECTORIES));
+    let mut insert = |path: &'a [u8]| {
+        let next = keys.len();
+        keys.entry(Folded { path, ignorecase }).or_insert(next);
+    };
+    insert(b"");
+    let mut previous: Option<&'a [u8]> = None;
+    for path in paths {
+        let Some(end) = path.iter().rposition(|&byte| byte == b'/') else {
+            continue;
+        };
+        let parent = &path[..end];
+        if previous == Some(parent) {
+            continue;
+        }
+        let shared = previous.map_or(0, |previous| {
+            let common = previous
+                .iter()
+                .zip(parent)
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common == previous.len()
+                && (common == parent.len() || parent.get(common) == Some(&b'/'))
+            {
+                common
+            } else {
+                parent[..common]
+                    .iter()
+                    .rposition(|&byte| byte == b'/')
+                    .unwrap_or(0)
+            }
+        });
+        previous = Some(parent);
+        let boundaries = parent
+            .iter()
+            .enumerate()
+            .filter(|&(_, &byte)| byte == b'/')
+            .map(|(offset, _)| offset)
+            .chain([parent.len()]);
+        for boundary in boundaries.filter(|&boundary| boundary > shared) {
+            insert(&parent[..boundary]);
+        }
+    }
+    TrackedDirs { keys, ignorecase }
 }
 
 /// Directories that must be listed again: every ancestor of each changed
@@ -296,22 +560,62 @@ pub(crate) fn monitor_dirty<'a>(
 
 /// The nearest listed (not check-only) ancestor-or-self of each check-only
 /// directory, by position.
-pub(crate) fn listed_owner(dirs: &[CachedDir]) -> Vec<usize> {
-    let mut owner = Vec::with_capacity(dirs.len());
-    let mut by_path: BTreeMap<&[u8], usize> = BTreeMap::new();
-    for (index, dir) in dirs.iter().enumerate() {
-        let parent = dir
-            .path
-            .iter()
-            .rposition(|&byte| byte == b'/')
-            .map_or(&dir.path[..0], |end| &dir.path[..end]);
-        let value = if dir.check_only && !dir.path.is_empty() {
-            by_path.get(parent).map_or(0, |&parent| owner[parent])
+/// The index-only part of trusting the cache: parsed, and listing exactly
+/// the index's directories. Computed off the main thread while HEAD is
+/// resolved; worktree and configuration checks follow later.
+pub(crate) struct Prepared<'a> {
+    pub(crate) cache: UntrackedCache<'a>,
+    pub(crate) tracked: TrackedDirs<'a>,
+    /// For each directory, the listed directory whose listing covers it.
+    pub(crate) owner: Vec<usize>,
+}
+
+/// Parse `index`'s cache and check it against the index's directories;
+/// `None` defers to the full walk.
+pub(crate) fn prepare(
+    index: &crate::store::index::IndexView,
+    hash: HashKind,
+    ignorecase: bool,
+) -> Option<Prepared<'_>> {
+    let cache = UntrackedCache::parse(index.extension(b"UNTR")?, hash)?;
+    // Sparse rows may name absent directories; the walk handles them.
+    if (0..index.len()).any(|position| index.skip_worktree(position)) {
+        return None;
+    }
+    let tracked = tracked_directories(
+        (0..index.len()).map(|position| index.path(position)),
+        ignorecase,
+        cache.dirs.len(),
+    );
+    // A directory listed twice, or a set that differs from the index's
+    // directories, cannot be trusted.
+    let mut matcher = tracked.matcher();
+    let listed = cache.try_each_path(|_, dir, path| {
+        if dir.check_only || matcher.visit(path) {
+            Ok(())
         } else {
-            index
+            Err(())
+        }
+    });
+    if listed.is_err() || !matcher.complete() {
+        return None;
+    }
+    let owner = listed_owner(&cache.dirs);
+    Some(Prepared {
+        cache,
+        tracked,
+        owner,
+    })
+}
+
+pub(crate) fn listed_owner(dirs: &[CachedDir]) -> Vec<usize> {
+    let mut owner: Vec<usize> = Vec::with_capacity(dirs.len());
+    for (index, dir) in dirs.iter().enumerate() {
+        let value = match dir.parent {
+            Some(parent) if dir.check_only => owner.get(parent as usize).copied().unwrap_or(0),
+            _ => index,
         };
         owner.push(value);
-        by_path.insert(&dir.path, index);
     }
     owner
 }
@@ -367,14 +671,16 @@ mod tests {
         let cache = UntrackedCache::parse(&data, HashKind::Sha1).ok_or("valid cache")?;
         assert!(cache.applies(b"/w") == cfg!(target_os = "macos"));
         assert_eq!(cache.info_exclude, None);
-        let paths: Vec<_> = cache.dirs.iter().map(|dir| dir.path.clone()).collect();
+        let paths: Vec<_> = (0..3).map(|index| cache.path(index)).collect();
         assert_eq!(paths, [b"".to_vec(), b"a".to_vec(), b"new".to_vec()]);
-        assert_eq!(cache.dirs[0].untracked, [b"new/".to_vec()]);
-        assert_eq!(cache.dirs[1].untracked, [b"u".to_vec()]);
+        assert_eq!(cache.dirs[0].untracked().collect::<Vec<_>>(), [b"new/"]);
+        assert_eq!(cache.dirs[1].untracked().collect::<Vec<_>>(), [b"u"]);
+        assert_eq!(cache.dirs[2].untracked().count(), 0);
         assert!(cache.dirs.iter().all(|dir| dir.valid));
         assert!(cache.dirs[2].check_only && !cache.dirs[1].check_only);
-        assert_eq!(cache.dirs[1].stat.map(|stat| stat.ino), Some(11));
-        assert!(cache.dirs[0].ignore_id.is_some() && cache.dirs[1].ignore_id.is_none());
+        assert_eq!(cache.stat(1).map(|stat| stat.ino), Some(11));
+        assert_eq!(cache.ignore_id(0), Some(ObjectId::Sha1([7; 20])));
+        assert!(cache.ignore_id(1).is_none());
         assert_eq!(listed_owner(&cache.dirs), [0, 1, 0]);
         for end in 0..data.len() {
             assert!(
@@ -404,21 +710,28 @@ mod tests {
             ]
         );
         assert!(monitor_dirty([&b"x/.GitIgnore"[..]], true).is_none());
-        let tracked = tracked_directories(
-            &[IndexEntry {
-                path: b"A/b/f".to_vec(),
-                mode: 0o100644,
-                id: ObjectId::null(HashKind::Sha1),
-                stage: 0,
-                assume_unchanged: false,
-                skip_worktree: false,
-                intent_to_add: false,
-            }],
-            true,
+        let tracked = tracked_directories([&b"A/b/f"[..]], true, 0);
+        assert_eq!(
+            tracked.sorted(),
+            [b"".to_vec(), b"a".to_vec(), b"a/b".to_vec()]
         );
-        let mut tracked: Vec<_> = tracked.into_iter().collect();
-        tracked.sort();
-        assert_eq!(tracked, [b"".to_vec(), b"a".to_vec(), b"a/b".to_vec()]);
+        assert!(tracked.contains(b"a/b") && tracked.equals([&b"a"[..], b"", b"A/B"]));
+        assert!(!tracked.equals([&b"a"[..], b"", b"a/b", b"A"]));
+        assert!(!tracked.equals([&b"a"[..], b""]));
+        // Sibling and nested directories after a shared prefix.
+        let paths: [&[u8]; 7] = [
+            b"a/b/c/f", b"a/b/d/f", b"a/bc/f", b"a/f", b"b", b"c/D/e/f", b"c/d/f",
+        ];
+        let tracked = tracked_directories(paths, true, 1);
+        let expected: [&[u8]; 9] = [
+            b"", b"a", b"a/b", b"a/b/c", b"a/b/d", b"a/bc", b"c", b"c/d", b"c/d/e",
+        ];
+        assert_eq!(tracked.sorted(), expected.map(<[u8]>::to_vec));
+        assert!(
+            tracked.contains(b"c/d/e") && tracked.contains(b"C/D") && !tracked.contains(b"c/e")
+        );
+        let exact = tracked_directories(paths, false, 2);
+        assert!(exact.contains(b"c/D") && exact.contains(b"c/D/e") && exact.contains(b"c/d"));
         Ok(())
     }
 }

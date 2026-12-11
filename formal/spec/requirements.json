@@ -2728,6 +2728,25 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::native_apfs_atomic_push_replaces_mapped_packed_refs"
+    },
+    "REQ-IDX-979": {
+      "statement": "The slab index view accepts exactly the version 2, 3 and 4 indexes the owned reader accepts and yields the same rows, flags and extension payloads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/index/tests.rs::slab_and_owned_readers_agree_on_mutated_indexes"
+    },
+    "REQ-IDX-980": {
+      "statement": "A large index decoded and analysed beside its checksum yields nothing unless the checksum matches, and a mismatch is reported before structural errors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/index/tests.rs::threaded_reader_matches_owned_reader_and_reports_checksum_first"
+    },
+    "REQ-IDX-981": {
+      "statement": "Read-only status, listing, ref, history and connectivity commands print the same bytes as C Git on a packed repository with branches, tags, nested paths and a submodule, for files and reftable refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_parity.rs::fixture_sha1_reftable_matches_git",
+      "notes": "Known diff --stat differences are recorded in docs/compatibility.md and fail the test once fixed."
     }
   }
 }

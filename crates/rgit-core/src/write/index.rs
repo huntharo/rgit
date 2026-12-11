@@ -1786,7 +1786,7 @@ fn read_metadata_leaf(anchor: &Anchor, rel: &[u8]) -> Result<Option<Vec<u8>>, Er
 /// Raw index bytes and modification time, read through the Git directory
 /// anchor (no-follow, non-blocking, regular files only); `None` if there is
 /// no index.
-pub(super) fn read_index_bytes(
+pub(crate) fn read_index_bytes(
     git: &Anchor,
 ) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, Error> {
     match git.lstat(b"index")? {
@@ -1823,6 +1823,67 @@ impl Repository {
         self.decode_read_index(read.as_ref())
     }
 
+    /// The index as a slab view for read-only inspection (an absent index
+    /// is empty). A sparse index is expanded through the owned reader.
+    pub(crate) fn read_index_view(
+        &self,
+        git: &Anchor,
+    ) -> Result<crate::store::index::IndexView, Error> {
+        Ok(self.read_index_view_with(git, || ())?.0)
+    }
+
+    /// `read_index_view`, running `overlap` on this thread while a large
+    /// index is hashed and decoded. `overlap` runs only once the index bytes
+    /// were read, and its result is returned only when the index is valid.
+    pub(crate) fn read_index_view_with<R>(
+        &self,
+        git: &Anchor,
+        overlap: impl FnOnce() -> R,
+    ) -> Result<(crate::store::index::IndexView, R), Error> {
+        let slot = std::sync::OnceLock::new();
+        let overlapped = self.read_index_view_into(git, &slot, overlap, |_| ())?.1;
+        let view = slot
+            .into_inner()
+            .ok_or_else(|| crate::inspection::store_corrupt("index view was not published"))?;
+        Ok((view, overlapped))
+    }
+
+    /// `read_index_view_with`, publishing the view to `slot` and also
+    /// running `analyze` on it, off this thread for a large index.
+    pub(crate) fn read_index_view_into<'v, R, A: Send>(
+        &self,
+        git: &Anchor,
+        slot: &'v std::sync::OnceLock<crate::store::index::IndexView>,
+        overlap: impl FnOnce() -> R,
+        analyze: impl FnOnce(&'v crate::store::index::IndexView) -> A + Send,
+    ) -> Result<(&'v crate::store::index::IndexView, R, A), Error> {
+        use crate::store::index::{IndexView, Loaded, publish};
+        super::failpoint("inspect.before-index-read")?;
+        let hash = self.object_hash();
+        let Some((bytes, modified)) = read_index_bytes(git)? else {
+            let overlapped = overlap();
+            let view = publish(slot, IndexView::empty(hash))?;
+            return Ok((view, overlapped, analyze(view)));
+        };
+        let (loaded, overlapped) =
+            IndexView::read_with(slot, bytes, hash, modified, overlap, analyze);
+        match loaded? {
+            Loaded::View(analysis) => {
+                let view = slot.get().ok_or_else(|| {
+                    crate::inspection::store_corrupt("index view was not published")
+                })?;
+                Ok((view, overlapped, analysis))
+            }
+            Loaded::Sparse(bytes, analyze) => {
+                let view = publish(
+                    slot,
+                    IndexView::from_state(self.decode_index(&bytes, modified)?)?,
+                )?;
+                Ok((view, overlapped, analyze(view)))
+            }
+        }
+    }
+
     /// Read the stored rows without expanding sparse directories.
     pub(crate) fn read_index_raw_anchored(&self, git: &Anchor) -> Result<IndexState, Error> {
         super::failpoint("inspect.before-index-read")?;
@@ -1843,7 +1904,6 @@ impl Repository {
             None => Ok(IndexState {
                 fsmonitor: None,
                 resolve_undo: Default::default(),
-                extensions: Default::default(),
                 entries: Vec::new(),
                 hash: self.object_hash(),
                 version: 2,
