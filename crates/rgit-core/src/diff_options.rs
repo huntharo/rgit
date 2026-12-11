@@ -8,6 +8,7 @@ use similar::{DiffOp, DiffTag, group_diff_ops};
 use crate::{Error, log_show::FileStat};
 
 pub(crate) mod alignment;
+pub mod moved;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiffAlgorithm {
@@ -121,8 +122,105 @@ fn status_bit(status: u8) -> Option<u16> {
 pub enum WhitespaceError {
     Trailing,
     Indent,
+    /// `indent-with-non-tab`: a run of `tabwidth` spaces in the indent.
+    IndentWithSpaces,
+    /// `tab-in-indent`: a tab in the indent.
+    TabInIndent,
     Conflict,
     BlankEof,
+}
+
+/// The `core.whitespace` / `whitespace` attribute error classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WhitespaceRules {
+    pub blank_at_eol: bool,
+    pub space_before_tab: bool,
+    pub indent_with_non_tab: bool,
+    pub tab_in_indent: bool,
+    pub blank_at_eof: bool,
+    pub cr_at_eol: bool,
+    pub tab_width: usize,
+}
+
+impl Default for WhitespaceRules {
+    fn default() -> Self {
+        Self {
+            blank_at_eol: true,
+            space_before_tab: true,
+            indent_with_non_tab: false,
+            tab_in_indent: false,
+            blank_at_eof: true,
+            cr_at_eol: false,
+            tab_width: 8,
+        }
+    }
+}
+
+impl WhitespaceRules {
+    /// Every class a set `whitespace` attribute enables.
+    pub fn all(tab_width: usize) -> Self {
+        Self {
+            indent_with_non_tab: true,
+            tab_width,
+            ..Self::default()
+        }
+    }
+
+    /// No whitespace classes (an unset `whitespace` attribute).
+    pub fn none() -> Self {
+        Self {
+            blank_at_eol: false,
+            space_before_tab: false,
+            blank_at_eof: false,
+            ..Self::default()
+        }
+    }
+
+    /// Parse a comma-separated rule list starting from Git's defaults.
+    /// Unknown names are ignored, like C Git.
+    pub fn parse(spec: &[u8]) -> Result<Self, Error> {
+        let mut rules = Self::default();
+        for word in spec.split(|&b| b == b',') {
+            let word = word.trim_ascii();
+            if word.is_empty() {
+                continue;
+            }
+            if let Some(width) = word.strip_prefix(b"tabwidth=") {
+                let width = std::str::from_utf8(width)
+                    .ok()
+                    .and_then(|text| text.parse::<usize>().ok())
+                    .filter(|width| (1..=63).contains(width))
+                    .ok_or(Error::UnsupportedCapability(
+                        "invalid core.whitespace tabwidth",
+                    ))?;
+                rules.tab_width = width;
+                continue;
+            }
+            let (enable, name) = match word.strip_prefix(b"-") {
+                Some(name) => (false, name),
+                None => (true, word),
+            };
+            match name {
+                b"blank-at-eol" => rules.blank_at_eol = enable,
+                b"space-before-tab" => rules.space_before_tab = enable,
+                b"indent-with-non-tab" => rules.indent_with_non_tab = enable,
+                b"tab-in-indent" => rules.tab_in_indent = enable,
+                b"blank-at-eof" => rules.blank_at_eof = enable,
+                b"cr-at-eol" => rules.cr_at_eol = enable,
+                b"trailing-space" => {
+                    rules.blank_at_eol = enable;
+                    rules.blank_at_eof = enable;
+                }
+                _ => {}
+            }
+        }
+        if rules.tab_in_indent && rules.indent_with_non_tab {
+            return Err(Error::UnsupportedCapability(
+                "cannot enforce both tab-in-indent and indent-with-non-tab",
+            ));
+        }
+        Ok(rules)
+    }
 }
 
 pub struct CheckLine {
@@ -262,13 +360,14 @@ impl<'a> TextChanges<'a> {
         Ok(())
     }
 
-    pub(crate) fn check(&self) -> Vec<CheckLine> {
+    pub(crate) fn check(&self, rules: &WhitespaceRules) -> Vec<CheckLine> {
         let mut result = Vec::new();
         let first_old_blank = trailing_blank_start(&self.old);
         let first_new_blank = trailing_blank_start(&self.new);
         // Existing blank lines at EOF are allowed. Report the first extra
         // blank line attributed to an insertion.
-        let mut blank = (self.new.len() - first_new_blank) > (self.old.len() - first_old_blank);
+        let mut blank = rules.blank_at_eof
+            && (self.new.len() - first_new_blank) > (self.old.len() - first_old_blank);
         for op in edits(self.hunks.iter().flatten()) {
             for index in op.new_range() {
                 let content = self.new[index]
@@ -278,9 +377,12 @@ impl<'a> TextChanges<'a> {
                 if conflict_marker(content) {
                     errors.push(WhitespaceError::Conflict);
                 }
-                if content
-                    .last()
-                    .is_some_and(|byte| byte.is_ascii_whitespace())
+                let body = if rules.cr_at_eol {
+                    content.strip_suffix(b"\r").unwrap_or(content)
+                } else {
+                    content
+                };
+                if rules.blank_at_eol && body.last().is_some_and(|byte| byte.is_ascii_whitespace())
                 {
                     errors.push(WhitespaceError::Trailing);
                 }
@@ -288,9 +390,25 @@ impl<'a> TextChanges<'a> {
                     .iter()
                     .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
                     .count()];
-                if !content.trim_ascii().is_empty() && indent.windows(2).any(|pair| pair == b" \t")
-                {
+                let text = !content.trim_ascii().is_empty();
+                let space_tab = text && indent.windows(2).any(|pair| pair == b" \t");
+                if rules.space_before_tab && space_tab {
                     errors.push(WhitespaceError::Indent);
+                }
+                if rules.indent_with_non_tab
+                    && text
+                    && indent
+                        .split(|&byte| byte == b'\t')
+                        .any(|run| run.len() >= rules.tab_width)
+                {
+                    errors.push(WhitespaceError::IndentWithSpaces);
+                }
+                if rules.tab_in_indent
+                    && text
+                    && indent.contains(&b'\t')
+                    && !(rules.space_before_tab && space_tab)
+                {
+                    errors.push(WhitespaceError::TabInIndent);
                 }
                 if blank && index >= first_new_blank {
                     blank = false;
@@ -358,6 +476,6 @@ fn trailing_blank_start(lines: &[&[u8]]) -> usize {
 fn conflict_marker(line: &[u8]) -> bool {
     [b'<', b'=', b'>'].into_iter().any(|marker| {
         line.get(..7).is_some_and(|prefix| prefix == [marker; 7])
-            && line.get(7).is_some_and(|byte| byte.is_ascii_whitespace())
+            && line.get(7).is_none_or(|byte| byte.is_ascii_whitespace())
     })
 }

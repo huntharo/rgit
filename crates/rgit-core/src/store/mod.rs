@@ -10,6 +10,7 @@ pub(crate) mod alternates;
 pub mod attributes;
 pub(crate) mod bitmap;
 pub mod config;
+pub mod config_query;
 pub mod config_stack;
 
 pub mod discover;
