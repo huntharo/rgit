@@ -1161,55 +1161,6 @@ impl<'a> WorktreeStats<'a> {
     }
 }
 
-#[cfg(test)]
-mod slab_diff_tests {
-    use super::*;
-    use crate::store::{HashKind, index::view_of};
-
-    #[test]
-    fn clean_index_scan_and_stat_windows_have_bounded_work()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = tempfile::tempdir()?;
-        let root = Anchor::open(fixture.path(), crate::fsx::Root::Worktree)?;
-        for count in [4096, 8192, 16384] {
-            let entries = (0..count)
-                .map(|row| IndexEntry {
-                    path: format!("row-{row:05}").into_bytes(),
-                    id: ObjectId::null(HashKind::Sha1),
-                    mode: 0o100644,
-                    stage: 0,
-                    assume_unchanged: false,
-                    skip_worktree: false,
-                    intent_to_add: false,
-                })
-                .collect::<Vec<_>>();
-            let view = view_of(&entries, HashKind::Sha1)?;
-            let mut visited = 0;
-            assert!(
-                crate::status::staged_against_rows(
-                    &entries,
-                    &view,
-                    (0..count).inspect(|_| visited += 1)
-                )
-                .is_empty()
-            );
-            assert_eq!(visited, count);
-            let mut stats = WorktreeStats::new(&root, &view, true);
-            stats.workers = 2;
-            let mut prefetched = 0;
-            for row in 0..count {
-                assert!(stats.get(row).is_none());
-                if stats.start == row {
-                    prefetched += stats.rows.len();
-                }
-                assert!(stats.rows.capacity() <= WorktreeStats::WINDOW);
-            }
-            assert_eq!(prefetched, count);
-        }
-        Ok(())
-    }
-}
-
 pub(crate) struct WorktreeRead<'a> {
     anchor: &'a Anchor,
     repo: &'a Repository,
@@ -2102,4 +2053,53 @@ fn writeln_index(
     }
     output.push(b'\n');
     Ok(())
+}
+
+#[cfg(test)]
+mod slab_diff_tests {
+    use super::*;
+    use crate::store::{HashKind, index::view_of};
+
+    #[test]
+    fn clean_index_scan_and_stat_windows_have_bounded_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = tempfile::tempdir()?;
+        let root = Anchor::open(fixture.path(), crate::fsx::Root::Worktree)?;
+        for count in [4096, 8192, 16384] {
+            let entries = (0..count)
+                .map(|row| IndexEntry {
+                    path: format!("row-{row:05}").into_bytes(),
+                    id: ObjectId::null(HashKind::Sha1),
+                    mode: 0o100644,
+                    stage: 0,
+                    assume_unchanged: false,
+                    skip_worktree: false,
+                    intent_to_add: false,
+                })
+                .collect::<Vec<_>>();
+            let view = view_of(&entries, HashKind::Sha1)?;
+            let mut visited = 0;
+            assert!(
+                crate::status::staged_against_rows(
+                    &entries,
+                    &view,
+                    (0..count).inspect(|_| visited += 1)
+                )
+                .is_empty()
+            );
+            assert_eq!(visited, count);
+            let mut stats = WorktreeStats::new(&root, &view, true);
+            stats.workers = 2;
+            let mut prefetched = 0;
+            for row in 0..count {
+                assert!(stats.get(row).is_none());
+                if stats.start == row {
+                    prefetched += stats.rows.len();
+                }
+                assert!(stats.rows.capacity() <= WorktreeStats::WINDOW);
+            }
+            assert_eq!(prefetched, count);
+        }
+        Ok(())
+    }
 }

@@ -3437,6 +3437,12 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/diff.rs::clean_index_scan_and_stat_windows_have_bounded_work"
+    },
+    "REQ-PERF-956": {
+      "statement": "The parallel single-pack clone verifier covers the full index and retains every physical object.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::parallel_indexed_clone_preserves_all_pack_records"
     }
   }
 }

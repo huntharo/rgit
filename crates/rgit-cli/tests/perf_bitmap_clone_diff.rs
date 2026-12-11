@@ -383,6 +383,33 @@ fn interrupted_local_clone_retries_without_consuming_a_private_directory() -> Re
     Ok(())
 }
 
+#[test]
+fn parallel_indexed_clone_preserves_all_pack_records() -> Result {
+    let fixture = tempfile::tempdir()?;
+    let parent = fixture.path();
+    let source = parent.join("source");
+    fs::create_dir(&source)?;
+    git(&source, &["init", "-qb", "main"])?;
+    let prefix = "repeated content to encourage pack deltas\n".repeat(50);
+    for row in 0..600 {
+        fs::write(
+            source.join(format!("row-{row:04}")),
+            format!("{prefix}{row}\n"),
+        )?;
+    }
+    git(&source, &["add", "."])?;
+    git(&source, &["commit", "-qm", "parallel pack fixture"])?;
+    git(&source, &["repack", "-ad"])?;
+    success(rgit(
+        parent,
+        &["clone", "--no-checkout", "./source", "destination"],
+    )?)?;
+    let destination = parent.join("destination");
+    assert_eq!(stored_ids(&source)?, stored_ids(&destination)?);
+    git(&destination, &["fsck", "--full", "--strict"])?;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_apfs_clone_refuses_live_and_final_unmapped_pack_changes() -> Result {
