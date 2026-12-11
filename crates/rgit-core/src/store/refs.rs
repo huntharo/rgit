@@ -510,12 +510,19 @@ impl Repository {
 
     /// Resolve object IDs and refs, with bounded ancestry and peeling suffixes.
     pub fn resolve(&self, revision: &[u8]) -> Result<Oid, Error> {
+        let db = self.object_database()?;
+        self.resolve_with(revision, &mut ReadSession::new(&db))
+    }
+
+    pub(crate) fn resolve_with(
+        &self,
+        revision: &[u8],
+        reader: &mut ReadSession<&super::odb::ObjectDatabase>,
+    ) -> Result<Oid, Error> {
         if revision.len() > REF_LIMIT {
             return Err(Error::Limit("revision name"));
         }
         let refs = RefView::open(self)?;
-        let db = self.object_database()?;
-        let mut reader = ReadSession::new(&db);
         let end = revision
             .iter()
             .position(|&b| matches!(b, b'^' | b'~'))

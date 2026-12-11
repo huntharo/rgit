@@ -30,5 +30,8 @@ puressh = { workspace = true, features = ["server"] }
 base64.workspace = true
 rustls.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rgit-fs-macos = { path = "../rgit-fs-macos" }
+
 [lints]
 workspace = true

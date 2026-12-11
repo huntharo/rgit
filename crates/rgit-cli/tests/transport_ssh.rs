@@ -134,8 +134,17 @@ impl ExecStreamHandler for GitService {
 fn ssh_strict_host_verification_and_c_git_transport() -> Result {
     for hash in ["sha1", "sha256"] {
         let source = fixture(hash)?;
+        fs::write(source.path().join("patterns"), "/keep\n")?;
+        fs::write(source.path().join("keep"), "kept\n")?;
+        git(source.path(), &["add", "patterns", "keep"])?;
+        git(source.path(), &["commit", "-m", "sparse patterns"])?;
         git(source.path(), &["clone", "--bare", ".", "server.git"])?;
         let server_git = source.path().join("server.git");
+        git(&server_git, &["config", "uploadpack.allowfilter", "true"])?;
+        git(
+            &server_git,
+            &["config", "uploadpack.allowanysha1inwant", "true"],
+        )?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
         let url = format!("ssh://git@{address}/server.git");
@@ -200,7 +209,7 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
             let target = source.path().join("ssh-clone");
             let options = Options {
                 ssh_credential: Some(SshCredential {
-                    identity_file: private_key,
+                    identity_file: private_key.clone(),
                     known_hosts: known_hosts.clone(),
                 }),
                 ..Options::default()
@@ -238,6 +247,58 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
             );
             transport::clone(url.as_bytes(), &target, false, true, &options)?;
             git(&target, &["fsck", "--strict"])?;
+            let partial = source.path().join("ssh-partial");
+            let filter = b"combine:sparse:oid=HEAD:patterns+blob:limit=1024";
+            let partial_repo = transport::clone_with(
+                url.as_bytes(),
+                &partial,
+                transport::CloneOptions {
+                    bare: false,
+                    checkout: false,
+                    no_hardlinks: false,
+                    depth: None,
+                    cut: Default::default(),
+                    single_branch: false,
+                    branch: None,
+                    filter: Some(filter),
+                    bundle_uri: None,
+                    ref_format: rgit_core::write::RefFormat::Files,
+                    references: &[],
+                    dissociate: false,
+                },
+                &options,
+            )?;
+            assert_eq!(
+                git(&partial, &["config", "remote.origin.partialclonefilter"])?.stdout,
+                [filter.as_slice(), b"\n"].concat()
+            );
+            let missing = git(
+                &partial,
+                &["rev-list", "--objects", "--missing=print", "HEAD"],
+            )?;
+            let omitted = git(source.path(), &["rev-parse", "HEAD:file.txt"])?;
+            assert!(
+                missing
+                    .stdout
+                    .ends_with(&[b"?".as_slice(), &omitted.stdout].concat())
+            );
+            transport::with_promisor_options(
+                move || {
+                    Ok(Options {
+                        ssh_credential: Some(SshCredential {
+                            identity_file: private_key.clone(),
+                            known_hosts: known_hosts.clone(),
+                        }),
+                        ..Options::default()
+                    })
+                },
+                || {
+                    partial_repo.object_data(
+                        rgit_core::BStr::new(b"HEAD:file.txt"),
+                        rgit_core::ObjectKind::Blob,
+                    )
+                },
+            )?;
             git(source.path(), &["commit", "--allow-empty", "-m", "via SSH"])?;
             git(source.path(), &["push", "server.git", "main"])?;
             let local = transport::TransportRepository::discover(&target)?;

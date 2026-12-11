@@ -660,16 +660,50 @@ fn working_tree_encoding_bom_acceptance_matches_c_git() -> Result {
     Ok(())
 }
 
+/// Names that exercise C-quoting and NUL framing. NTFS forbids `"` and
+/// control bytes in file names, so Windows covers quoting with spaces and
+/// octal-escaped UTF-8 only.
+#[cfg(not(windows))]
+const SPECIAL_NAMES: [&str; 3] = ["q\"x", "n\nl", "\"lit\""];
+#[cfg(windows)]
+const SPECIAL_NAMES: [&str; 0] = [];
+
+/// Line-framed specs: plain, a quoted space, quoted octal UTF-8 and, where
+/// the filesystem allows them, a quoted `"` and a quoted line break.
+#[cfg(not(windows))]
+const LINES: &[u8] = b"a\n\"c d\"\n\"caf\\303\\251\"\n\"q\\\"x\"\n\"n\\nl\"\n";
+#[cfg(windows)]
+const LINES: &[u8] = b"a\n\"c d\"\n\"caf\\303\\251\"\n";
+
+/// NUL-framed names are taken verbatim, including quotes and line breaks.
+#[cfg(not(windows))]
+const NUL_FRAMED: &[u8] = b"a\0n\nl\0\"lit\"\0caf\xc3\xa9\0";
+#[cfg(windows)]
+const NUL_FRAMED: &[u8] = b"a\0c d\0caf\xc3\xa9\0";
+
+#[cfg(not(windows))]
+const NUL_STDIN: &[u8] = b"n\nl\0b\0";
+#[cfg(windows)]
+const NUL_STDIN: &[u8] = b"c d\0b\0";
+
 fn pathspec_file_fixture(root: &Path) -> Result {
     init(root, "sha1", "files")?;
     fs::create_dir(root.join("sub"))?;
-    for name in ["a", "b", "c d", "q\"x", "n\nl", "sub/s", "\"lit\"", "g.x"] {
+    for name in ["a", "b", "c d", "caf\u{e9}", "sub/s", "g.x"]
+        .into_iter()
+        .chain(SPECIAL_NAMES)
+    {
         fs::write(root.join(name), "x\n")?;
     }
+    if cfg!(windows) {
+        eprintln!(
+            "SKIP pathspec files named with '\"' or a line break: Windows NTFS forbids those bytes in file names"
+        );
+    }
     for (name, bytes) in [
-        ("lines", &b"a\n\"c d\"\n\"q\\\"x\"\n\"n\\nl\"\n"[..]),
+        ("lines", LINES),
         ("crlf", b"a\r\nb\r\n"),
-        ("nul", b"a\0n\nl\0\"lit\"\0"),
+        ("nul-framed", NUL_FRAMED),
         ("lit", b"\"lit\"\n"),
         ("empty", b""),
         ("blank", b"a\n\nb\n"),
@@ -717,8 +751,9 @@ fn compare_pathspec_file_add(
 
 // upstream=t0067
 /// `--pathspec-from-file` frames records by line, decoding C-quoted lines
-/// and dropping CR before LF; `--pathspec-file-nul` frames by NUL and takes
-/// names (including line breaks and quotes) verbatim. Misuse is refused as
+/// (spaces, octal UTF-8 and, off Windows, quotes and line breaks) and
+/// dropping CR before LF; `--pathspec-file-nul` frames by NUL and takes
+/// names verbatim. Misuse is refused as
 /// in C Git.
 #[test]
 fn pathspec_from_file_line_and_nul_framing_match_c_git() -> Result {
@@ -726,7 +761,10 @@ fn pathspec_from_file_line_and_nul_framing_match_c_git() -> Result {
     for args in [
         &["--pathspec-from-file=.git/lines"][..],
         &["--pathspec-from-file=.git/crlf"],
-        &["--pathspec-from-file=.git/nul", "--pathspec-file-nul"],
+        &[
+            "--pathspec-from-file=.git/nul-framed",
+            "--pathspec-file-nul",
+        ],
         &["--pathspec-from-file=.git/lit"],
         &["--pathspec-from-file=.git/empty"],
         &["--pathspec-from-file=.git/blank"],
@@ -751,7 +789,7 @@ fn pathspec_from_file_line_and_nul_framing_match_c_git() -> Result {
         actual.path(),
         "",
         &["--pathspec-from-file=-", "--pathspec-file-nul"],
-        b"n\nl\0b\0",
+        NUL_STDIN,
     )?;
     Ok(())
 }

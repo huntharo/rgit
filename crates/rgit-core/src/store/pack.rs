@@ -488,9 +488,23 @@ impl Pack {
         &mut self,
         entry: Entry,
         decode: &mut DecodeBuffers,
+        limit: usize,
     ) -> Result<(Kind, Vec<u8>), Error> {
         if entry.crc.is_some() {
+            if limit < OBJECT_LIMIT {
+                // Check a bounded reader's base-object limit before loading
+                // the record into the CRC buffer.
+                self.seek_record(entry.offset)?;
+                self.position = None;
+                let (kind, size) = read_header(&mut self.file, entry.offset, self.hash)?;
+                if matches!(kind, Kind::Object(_)) && size > limit {
+                    return Err(Error::Limit("object size"));
+                }
+            }
             let (kind, size, start) = self.read_record(entry, &mut decode.compressed)?;
+            if matches!(kind, Kind::Object(_)) && size > limit {
+                return Err(Error::Limit("object size"));
+            }
             let data = decode.inflate(start, size)?;
             if decode.compressed.capacity() > 1024 * 1024 {
                 decode.compressed = Vec::new();
@@ -503,6 +517,9 @@ impl Pack {
         // zlib stream even when the next record has no MIDX entry.
         let mut reader = BufReader::new((&mut self.file).take(len.min(COMPRESSED_LIMIT as u64)));
         let (kind, size) = read_header(&mut reader, entry.offset, self.hash)?;
+        if matches!(kind, Kind::Object(_)) && size > limit {
+            return Err(Error::Limit("object size"));
+        }
         let data = inflate_stream(&mut reader, size)?;
         if data.len() != size {
             return Err(Error::Malformed("pack entry size"));

@@ -579,9 +579,14 @@ executed. Diff output need not choose the same hunks as C Git; patch tests apply
 the result with C Git and compare resulting tree IDs. Output and file contents
 are buffered; there is no total-memory bound for large files or patches yet.
 
+Revision diffs accept `A..B` to compare both endpoints and `A...B` to
+compare the merge base with `B`. Omitted endpoints denote `HEAD`. A
+three-dot range with multiple bases warns and uses the first base in the
+same traversal order as C Git, including commit-graph priority. Unrelated
+histories fail. Pathspecs after `--` and diff output options apply to the
+selected comparison. `--cached` refuses ranges.
+
 Known diff differences, recorded by `crates/rgit-cli/tests/real_world_parity.rs`:
-- `diff A..B` and `diff A...B` operands are refused as unsupported revision
-  syntax. C Git treats them as two-revision diffs. `diff A B` is supported.
 - Revision diffs detect renames only with `-M`. C Git detects them by default.
 - `--stat` neither shortens long names with `.../` to fit 80 columns nor
   scales the graph bars as C Git does.
@@ -1169,16 +1174,19 @@ history using Git v2. Pack checksums, IDs, deltas and connectivity are verified
 before a transfer publishes refs. See [decision 0006](decisions/0006-transport-execution-trust.md)
 for publication order and interruption behavior.
 
-Clone and fetch accept `--filter=blob:none`, `--filter=tree:0`, and
-`--filter=blob:limit=<decimal-bytes>`. Network peers must advertise the Git v2
-`fetch` filter feature. Filtered fetch requires a configured remote and
+Clone, fetch, and upload-pack accept `blob:none`, `tree:0`,
+`blob:limit=<decimal-bytes>`, `sparse:oid=<blob-ish>`, and
+`combine:<filter>+<filter>[+...]`. The server resolves sparse rules through
+its local object database with an 8 MiB cap. Combined filters can include
+`tree:<depth>` and one sparse expression. Network peers must advertise the
+Git v2 `fetch` filter feature. Filtered fetch requires a configured remote and
 subsequent fetches reuse that remote's saved filter. Filtered clones set
 repository format version 1, `extensions.partialClone`, and the remote's
 `promisor` and `partialclonefilter` settings. A partial pack's matching
 `.promisor` marker is durable before either the pack or its index is published.
 
 Reads can retrieve missing full object IDs from a configured promisor over
-the same local, HTTP(S), or SSH transport policy as fetch. A tree request can
+the same local, git://, HTTP(S), or SSH transport policy as fetch. A tree request can
 materialize its tree closure while leaving blobs promised. Lazy reads verify
 the response in quarantine and materialize verified loose objects without
 growing the pack catalog. Checkout and history
@@ -1325,9 +1333,8 @@ non-blob or a blob over 8 MiB reports `unable to parse sparse filter data in
 omits it. Sub-filters may nest and are percent-decoded (`%2b` for `+`, `%25`
 for `%`); the characters ``~`!@#$^&*()[]{}\;'",<>?`` must be encoded, as in
 Git. Empty sub-filters are ignored. C Git shows no trees when two
-`sparse:oid` sub-filters combine; rgit refuses that combination. Clone, fetch,
-bundle and `upload-pack` still accept only `blob:none`, `blob:limit=<n>` and
-`tree:0`, and refuse `combine:` and `sparse:oid` before any transfer.
+`sparse:oid` sub-filters combine; rgit refuses that combination. Bundles accept
+`blob:none`, `blob:limit=<n>`, and `tree:0`.
 `--filter-print-omitted`, `--filter-provided-objects` and
 `--objects-edge-aggressive` are refused.
 

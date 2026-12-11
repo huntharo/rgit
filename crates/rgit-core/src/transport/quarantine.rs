@@ -361,7 +361,7 @@ pub(super) struct Validation<'a, 'r> {
     pub boundaries: &'a Boundaries,
     pub previous: &'a Boundaries,
     pub destination: Option<&'a ObjectDatabase>,
-    pub filter: Option<Filter>,
+    pub filter: Option<&'a Filter>,
     pub follow_seed_tags: bool,
     pub wants: &'a BTreeSet<Oid>,
     /// Receives each validated commit's in-pack parent edges, which reflog

@@ -3193,6 +3193,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::set_head_and_set_branches_failpoints_leave_whole_old_state"
     },
+    "REQ-APFS-970": {
+      "statement": "The native APFS oracle observes a valid write generation for an unmapped tracked file.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_mmap_detection.rs::default_status_and_diff_see_native_shared_mapping_edits"
+    },
+    "REQ-APFS-971": {
+      "statement": "A shared mapping created from a read-only descriptor preserves the tracked file's write generation on the native APFS fixture.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_mmap_detection.rs::default_status_and_diff_see_native_shared_mapping_edits"
+    },
+    "REQ-APFS-972": {
+      "statement": "The APFS write generation becomes unavailable with a live writable shared mapping whose mapper descriptor is closed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_mmap_detection.rs::default_status_and_diff_see_native_shared_mapping_edits"
+    },
+    "REQ-APFS-973": {
+      "statement": "The native APFS oracle observes a same-size live write that leaves the tracked file's lstat times unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_mmap_detection.rs::default_status_and_diff_see_native_shared_mapping_edits"
+    },
+    "REQ-APFS-974": {
+      "statement": "The APFS oracle leaves the write generation unavailable after writable unmap while a read-only mapping of the same changed file remains.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_mmap_detection.rs::default_status_and_diff_see_native_shared_mapping_edits"
+    },
+    "REQ-APFS-975": {
+      "statement": "After final unmap, the native APFS oracle observes the edited bytes and a generation distinct from the clean baseline in fresh processes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_mmap_detection.rs::default_status_and_diff_see_native_shared_mapping_edits"
+    },
+    "REQ-APFS-976": {
+      "statement": "Default status and both index-to-worktree and HEAD-to-worktree diff detect live and finally unmapped edits while leaving the index bytes unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_mmap_detection.rs::default_status_and_diff_see_native_shared_mapping_edits"
+    },
+    "REQ-APFS-977": {
+      "statement": "The Darwin generation decoder rejects absent, zero and malformed write generation attributes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-fs-macos/src/lib.rs::missing_invalid_and_malformed_generations_are_unavailable"
+    },
+    "REQ-APFS-978": {
+      "statement": "Inspection in a fresh process after the writable mapper exits still observes the final-unmapped APFS edit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/status.rs::native_shared_mmap_final_unmap_with_closed_mapper_fd"
+    },
+    "REQ-APFS-979": {
+      "statement": "Default status and diff may skip tracked APFS content only when the evidence binds the current filesystem object and write generation to previously verified bytes.",
+      "tier": "os_oracle",
+      "status": "specified",
+      "notes": "The Git index has no generation captured with verified bytes. A trusted baseline and native publication and recovery oracles are required before enabling the shortcut. Default inspection currently hashes content."
+    },
     "REQ-APFS-980": {
       "statement": "Fetch, FETCH_HEAD, set-head and set-branches publish correctly while a worktree file is changed through live and finally unmapped APFS mappings, without staging it.",
       "tier": "os_oracle",
@@ -3678,6 +3738,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/bisect.rs::midpoint_matches_transitive_closure_for_every_five_node_dag"
+    },
+    "REQ-PARITY-970": {
+      "statement": "Diff two-dot ranges compare the selected endpoints, defaulting either omitted endpoint to HEAD.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::diff_range_endpoints_output_and_errors_match_c_git"
+    },
+    "REQ-PARITY-971": {
+      "statement": "Diff three-dot ranges compare the first best merge base with the right endpoint, with C Git warnings for multiple bases and errors for no base.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::diff_range_endpoints_output_and_errors_match_c_git"
+    },
+    "REQ-PARITY-972": {
+      "statement": "Diff range operands accept pathspecs and the patch, stat, numstat, name-only, name-status, word-diff, and whitespace-check output modes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::diff_range_endpoints_output_and_errors_match_c_git"
+    },
+    "REQ-PARITY-973": {
+      "statement": "Diff rejects cached range comparisons and reports a missing or unborn range endpoint.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::diff_range_endpoints_output_and_errors_match_c_git"
+    },
+    "REQ-PARITY-974": {
+      "statement": "Filtered local clones select the same object sets as C Git for sparse object filters and nested combined filters.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filtered_local_clones_round_trip_between_implementations"
+    },
+    "REQ-PARITY-975": {
+      "statement": "C Git receives the same filtered object sets from rgit upload-pack as from C Git upload-pack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filtered_local_clones_round_trip_between_implementations"
+    },
+    "REQ-PARITY-976": {
+      "statement": "Protocol v2 sends extended filter specs over Git and Smart HTTP transports, interoperating with C Git servers and clients.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filter_protocol_v2_interoperates_over_git_and_http"
+    },
+    "REQ-PARITY-977": {
+      "statement": "Filtered fetch reuses the saved promisor spec and traverses new paths to objects absent under previous sparse paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filtered_local_clones_round_trip_between_implementations"
+    },
+    "REQ-PARITY-978": {
+      "statement": "Promisor registration persists the combined or sparse spec and both implementations can lazily fill objects omitted by it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::filtered_local_clones_round_trip_between_implementations"
+    },
+    "REQ-PARITY-979": {
+      "statement": "Malformed, unsupported, non-ODB and over-limit sparse filters fail before clone publication, with the sparse pattern cap enforced for loose and packed objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_ranges_and_filter_transport.rs::invalid_filters_and_oversize_sparse_blobs_fail_before_publication"
     },
     "REQ-PERF-950": {
       "statement": "Covered revision packs, upload-pack responses and repacks preserve the exact object selection of the ordinary walk, and a corrupt active bitmap is refused.",

@@ -1007,6 +1007,9 @@ fn dispatch() -> Result<u8> {
         {
             external_git::admit_bare_repository(&directory, &cli.options.config_overrides)?;
         }
+        if let Command::Diff(args) = &mut cli.command {
+            args.path_separator = argv.iter().any(|arg| arg == "--");
+        }
         let Command::External(args) = &cli.command else {
             return run_with_pager(cli, &subcommand);
         };

@@ -272,7 +272,12 @@ fn fetch_with_heads(
         Some(enabled) => enabled,
         None => repo.config_bool("transfer.bundleuri")?.unwrap_or(false),
     };
-    let bundles = bundle_uri::plan(&mut peer, None, !prefetch && bundle_enabled, filter)?;
+    let bundles = bundle_uri::plan(
+        &mut peer,
+        None,
+        !prefetch && bundle_enabled,
+        filter.as_ref(),
+    )?;
     if !bundles.is_empty()
         && (depth != Depth::Keep || !shallow::read(repo, repo.inner.shared())?.is_empty())
     {
@@ -298,7 +303,7 @@ fn fetch_with_heads(
             updates,
             depth,
             update_shallow: fetch.update_shallow,
-            filter: filter.zip(remote_name.as_deref()),
+            filter: filter.as_ref().zip(remote_name.as_deref()),
             haves,
             copy_local_pack: None,
             log,
@@ -1022,7 +1027,7 @@ pub fn clone_with(
         &mut peer,
         explicit_bundle,
         options.bundle_uri.unwrap_or(false),
-        filter,
+        filter.as_ref(),
     )?;
     if !bundles.is_empty() && depth != Depth::Keep {
         return Err(Error::Protocol("bundle seeding requires complete history"));
@@ -1217,7 +1222,7 @@ pub fn clone_with(
             updates,
             depth,
             update_shallow: true,
-            filter: filter.map(|filter| (filter, b"origin".as_slice())),
+            filter: filter.as_ref().map(|filter| (filter, b"origin".as_slice())),
             haves,
             copy_local_pack,
             log: None,
@@ -1310,7 +1315,7 @@ struct Receive<'a> {
     updates: BTreeMap<Vec<u8>, RefEdit>,
     depth: Depth<'a>,
     update_shallow: bool,
-    filter: Option<(Filter, &'a [u8])>,
+    filter: Option<(&'a Filter, &'a [u8])>,
     haves: BTreeSet<rgit_kernel::oid::Oid>,
     copy_local_pack: Option<CopyPack>,
     log: Option<LogPlan<'a>>,
@@ -1386,6 +1391,9 @@ fn receive(
         false
     };
     if copied || wants.is_empty() {
+        if let Some((filter, _)) = plan.filter {
+            peer.validate_filter(filter)?;
+        }
         let log = plan
             .log
             .as_ref()

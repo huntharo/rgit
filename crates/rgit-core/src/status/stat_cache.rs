@@ -1,9 +1,11 @@
 //! Opt-in stat-cache trust for status (`rgit.trustStatCache`).
 //!
 //! By default status reads every tracked file because a writable shared
-//! mapping can change bytes without changing any stat field. With the opt-in
-//! set, a stage-zero entry whose recorded stat data still matches the file,
-//! and that is not racily clean, is reported unchanged without reading it.
+//! mapping can change bytes without changing any stat field. Darwin offers a
+//! write generation, but the index has no verified generation to compare
+//! against (ADR-0010). With the opt-in set, a stage-zero entry whose recorded
+//! stat data still matches the file, and that is not racily clean, is reported
+//! unchanged without reading it.
 
 use std::time::SystemTime;
 

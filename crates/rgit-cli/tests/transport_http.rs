@@ -44,8 +44,8 @@ struct BundleFixture {
     rotate: bool,
 }
 
-struct Server {
-    url: String,
+pub(super) struct Server {
+    pub(super) url: String,
     stop: Arc<AtomicBool>,
     fault: Arc<Mutex<Fault>>,
     bundles: Arc<Mutex<Option<BundleFixture>>>,
@@ -61,7 +61,11 @@ impl Server {
         Self::start(root, tls, false)
     }
 
-    fn start(root: &Path, tls: Option<Arc<rustls::ServerConfig>>, native: bool) -> Result<Self> {
+    pub(super) fn start(
+        root: &Path,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        native: bool,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let scheme = if tls.is_some() { "https" } else { "http" };
@@ -122,7 +126,7 @@ impl Server {
         *self.fault.lock().unwrap() = fault;
     }
 
-    fn finish(mut self) {
+    pub(super) fn finish(mut self) {
         self.stop.store(true, Ordering::Release);
         self.thread.take().unwrap().join().unwrap().unwrap();
     }

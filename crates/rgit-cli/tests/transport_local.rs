@@ -25,7 +25,7 @@ fn ref_id(root: &Path, name: &str) -> Result<String> {
     )
 }
 
-fn file_url(path: &Path) -> Result<String> {
+pub(super) fn file_url(path: &Path) -> Result<String> {
     let path = path
         .to_str()
         .ok_or("fixture path encoding")?
