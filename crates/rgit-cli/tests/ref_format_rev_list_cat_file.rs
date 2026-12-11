@@ -560,10 +560,34 @@ fn rev_list_orders_and_markings_match_git() -> Result {
         for case in cases {
             let mut args = vec!["rev-list"];
             args.extend_from_slice(case);
-            same(root, &args)?;
+            if case.contains(&"--boundary") {
+                same_boundary(root, &args)?;
+            } else {
+                same(root, &args)?;
+            }
         }
         Ok(())
     })
+}
+
+/// C Git's order among several boundary commits depends on its object
+/// table, not on the graph (PWR-503), so `-` rows compare as a set while
+/// every listed commit keeps its exact position.
+fn same_boundary(root: &Path, args: &[&str]) -> Result {
+    let expected = git_command(root).args(args).output()?;
+    let actual = rgit_command(root).args(args).output()?;
+    assert_eq!(actual.status.code(), expected.status.code(), "{args:?}");
+    let split = |output: &Output| {
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        let (mut boundary, listed): (Vec<String>, Vec<String>) = text
+            .lines()
+            .map(str::to_owned)
+            .partition(|line| line.starts_with('-'));
+        boundary.sort();
+        (listed, boundary)
+    };
+    assert_eq!(split(&actual), split(&expected), "{args:?}");
+    Ok(())
 }
 
 #[test]

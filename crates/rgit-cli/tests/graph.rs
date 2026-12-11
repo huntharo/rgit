@@ -274,10 +274,12 @@ fn tag_inputs_identical_commits_and_cli_errors() -> Result {
     same(root.path(), &["rev-list", "--count", "v1"])?;
     same(root.path(), &["rev-list", "HEAD"])?;
     same(root.path(), &["rev-list", "--count", "HEAD", "HEAD"])?;
+    // PWR-503: octopus bases are supported and match C Git.
+    same(root.path(), &["merge-base", "--octopus", "HEAD", "HEAD"])?;
+    same(root.path(), &["merge-base", "--octopus", "HEAD", "v1"])?;
     for args in [
         vec!["merge-base", "HEAD", "HEAD:file.txt"],
         vec!["merge-base", "--all", "--is-ancestor", "HEAD", "HEAD"],
-        vec!["merge-base", "--octopus", "HEAD", "HEAD"],
     ] {
         let output = rgit(root.path(), &args)?;
         assert!(!output.status.success());

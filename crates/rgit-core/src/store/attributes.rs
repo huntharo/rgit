@@ -130,10 +130,12 @@ impl AttributeCache {
                     &name,
                     &mut byte_budget,
                     |budget| match repo.worktree.as_ref().filter(|_| !index_only) {
-                        Some(worktree) => match read_optional(worktree, &name, budget)? {
-                            Some(bytes) => Ok(Some(bytes)),
-                            None => fallback(&name),
-                        },
+                        Some(worktree) => {
+                            match super::read_directory_file(worktree, &name, budget)? {
+                                Some(bytes) => Ok(Some(bytes)),
+                                None => fallback(&name),
+                            }
+                        }
                         None => fallback(&name),
                     },
                     |bytes| AttributeRules::new(bytes, fold, parent == 0),

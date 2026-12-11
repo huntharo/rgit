@@ -81,9 +81,9 @@ pub struct RevList {
     remotes: bool,
     #[arg(long)]
     first_parent: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["min_parents", "no_min_parents"])]
     merges: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["max_parents", "no_max_parents"])]
     no_merges: bool,
     #[arg(short = 'n', long)]
     max_count: Option<usize>,
@@ -122,8 +122,16 @@ pub struct RevListOrder {
     cherry: bool,
     #[arg(long)]
     boundary: bool,
-    #[arg(long)]
-    ancestry_path: bool,
+    /// Limit to commits on an ancestry path; repeatable with a commit.
+    #[arg(
+        long,
+        value_name = "COMMIT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        action = clap::ArgAction::Append
+    )]
+    ancestry_path: Vec<OsString>,
     #[arg(long, overrides_with_all = ["date_order", "author_date_order"])]
     topo_order: bool,
     #[arg(long, overrides_with_all = ["topo_order", "author_date_order"])]
@@ -315,7 +323,7 @@ pub(crate) fn rev_list(
             .into());
         }
     };
-    let options = RevListOptions {
+    let mut options = RevListOptions {
         all: args.all,
         branches: args.branches,
         tags: args.tags,
@@ -345,12 +353,20 @@ pub(crate) fn rev_list(
         },
         left_only: order.left_only,
         right_only: order.right_only || order.cherry,
-        ancestry_path: order.ancestry_path,
+        ancestry_path: !order.ancestry_path.is_empty(),
+        ancestry_path_commits: order
+            .ancestry_path
+            .iter()
+            .filter(|value| !value.is_empty())
+            .map(|value| os_bytes(value).map(|bytes| bytes.to_vec()))
+            .collect::<Result<_>>()?,
         boundary: order.boundary,
         objects_edge: walk.objects_edge,
         filter,
         missing,
+        ..RevListOptions::default()
     };
+    args.parents.apply(&mut options);
     let revisions = operands(&args.revisions)?;
     let limits = GraphLimits::default();
     if args.count
@@ -404,7 +420,8 @@ pub(crate) fn rev_list(
             .iter()
             .filter(|entry| entry.equivalent)
             .count();
-        let total = result.commits.len() + result.objects.len() - equivalent;
+        let total =
+            result.commits.len() + result.objects.len() + result.boundary.len() - equivalent;
         if args.left_right {
             let left = result
                 .commits
@@ -424,6 +441,11 @@ pub(crate) fn rev_list(
     for edge in &result.edges {
         writeln!(out, "-{edge}")?;
     }
+    if args.reverse {
+        for id in result.boundary.iter().rev() {
+            writeln!(out, "-{id}")?;
+        }
+    }
     for entry in result.commits {
         if entry.equivalent {
             out.write_all(b"=")?;
@@ -434,8 +456,10 @@ pub(crate) fn rev_list(
         }
         writeln!(out, "{}", entry.id)?;
     }
-    for id in &result.boundary {
-        writeln!(out, "-{id}")?;
+    if !args.reverse {
+        for id in &result.boundary {
+            writeln!(out, "-{id}")?;
+        }
     }
     for entry in result.objects {
         write!(out, "{} ", entry.id)?;

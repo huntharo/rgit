@@ -162,6 +162,43 @@ pub(crate) fn read_optional(
     Ok(Some(bytes))
 }
 
+/// Read a per-directory metadata file such as `.gitignore`. A missing parent,
+/// or one replaced by a file, holds no rules, as for C Git. A symbolic-link
+/// parent is still refused.
+pub(crate) fn read_directory_file(
+    worktree: &Anchor,
+    name: &[u8],
+    budget: usize,
+) -> Result<Option<Vec<u8>>, Error> {
+    let parent = name
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(&[][..], |end| &name[..end]);
+    if !parent.is_empty() {
+        match worktree.lstat(parent) {
+            // Only a missing parent or one replaced by a regular file holds
+            // no rules. Directories are read, and links or reparse points
+            // (Windows junctions report `Other`) stay refused by the
+            // anchored open below.
+            Ok(None) => return Ok(None),
+            Ok(Some(meta)) if matches!(meta.kind, crate::fsx::Kind::File { .. }) => {
+                return Ok(None);
+            }
+            Ok(Some(_)) => {}
+            Err(crate::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    read_optional(worktree, name, budget)
+}
+
 fn oid_from_hex(kind: HashKind, hex: &[u8]) -> Result<Oid, Error> {
     let oid = Oid::from_hex(hex)?;
     if oid.kind() != kind {
