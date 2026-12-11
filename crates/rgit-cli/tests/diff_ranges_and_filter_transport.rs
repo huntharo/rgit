@@ -117,12 +117,22 @@ fn diff_range_endpoints_output_and_errors_match_c_git() -> Result {
         if !init(repo, hash, refs)? {
             continue;
         }
-        for args in [
-            &["..."][..],
-            &["..missing"],
-            &["missing...", "--"],
-            &["...", "--"],
-        ] {
+        #[cfg(not(windows))]
+        diff(repo, &["..."])?;
+        #[cfg(windows)]
+        {
+            // Win32 lstat("...") strips trailing dots, so C Git treats this
+            // as a worktree path. rgit refuses the unresolved range.
+            let output = rgit(repo, &["diff", "..."])?;
+            assert_eq!(output.status.code(), Some(128), "{output:?}");
+            assert!(output.stdout.is_empty());
+            assert!(
+                output
+                    .stderr
+                    .starts_with(b"fatal: ambiguous argument '...'")
+            );
+        }
+        for args in [&["..missing"][..], &["missing...", "--"], &["...", "--"]] {
             diff(repo, args)?;
         }
         git(repo, &["config", "core.whitespace", "blank-at-eol"])?;
