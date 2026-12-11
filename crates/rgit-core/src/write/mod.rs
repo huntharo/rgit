@@ -91,7 +91,7 @@ pub use refs::{
     RefPublishedUnsyncedError, RefUpdate, ReflogAppendError,
 };
 pub use remote::RemoteUrls;
-pub use rerere::RerereAction;
+pub use rerere::{RerereAction, with_rerere_session};
 pub use reset::ResetMode;
 pub use stash::{SavedStash, StashPathspecNoMatch};
 pub use update_ref::{RefAction, RefEdit};

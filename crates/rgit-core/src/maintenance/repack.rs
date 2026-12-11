@@ -31,6 +31,10 @@ pub struct RepackOptions {
     pub delete: bool,
     pub write_midx: bool,
     pub write_bitmap: bool,
+    /// Leave objects borrowed from alternate object directories outside the
+    /// new pack (`-l`). Without it, `-a` copies every reachable object that
+    /// only an alternate holds, so the repository no longer depends on it.
+    pub local: bool,
 }
 
 impl Repository {
@@ -51,6 +55,21 @@ impl Repository {
             .collect();
         if options.all {
             selected.extend(&input.packed_ids);
+        }
+        if storage.db.alternate_count() > 0 {
+            if options.all && !options.local {
+                let reachable = storage.closure(
+                    storage.roots()?,
+                    &storage.graph_policy()?,
+                    false,
+                    Default::default(),
+                )?;
+                selected.extend(reachable.links.keys().copied());
+            } else {
+                // A bitmap needs a closed object set, which a pack that
+                // borrows from alternates cannot provide.
+                options.write_bitmap = false;
+            }
         }
         input.run(
             &storage,
@@ -381,7 +400,9 @@ impl<'a> Inputs<'a> {
                     {
                         // Validate the replacement and object identity even
                         // when this is a duplicate of an older pack.
-                        read.read_packed(id)?;
+                        // Never accept an alternate copy as proof that the
+                        // local loose object is redundant.
+                        read.read_packed_local(id)?;
                         let (dir, leaf) = path.split_at(2);
                         let fan = storage.objects.sub(dir)?;
                         let leaf = &leaf[1..];

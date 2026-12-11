@@ -5,14 +5,14 @@
 use std::collections::{BTreeSet, HashSet};
 
 use super::stat_cache::{DirCache, StatPolicy};
-use super::untracked_cache::{self, UntrackedCache};
+use super::untracked_cache::{self, TrackedDirs, fold_key};
 use super::{UntrackedMode, WalkEntry, classify_untracked, join, untracked_key, walk_into};
 use crate::diff::WorktreeRead;
 use crate::fsmonitor::Dirty;
 use crate::fsx::{Anchor, Kind};
-use crate::inspection::{IndexState, Stat};
 use crate::store::bitmap::ewah::Bits;
-use crate::{Error, IndexEntry, ObjectId, ObjectKind, Repository};
+use crate::store::index::{EntryRef, IndexView};
+use crate::{Error, ObjectId, ObjectKind, Repository};
 
 /// Monitor-valid index rows and the paths the monitor reports as changed.
 struct MonitorTrust {
@@ -31,7 +31,7 @@ pub(crate) struct Trust {
 impl Trust {
     pub(crate) fn new(
         repo: &Repository,
-        state: &IndexState,
+        index: &IndexView,
         monitor: Option<&Dirty>,
         ignorecase: bool,
     ) -> Result<Self, Error> {
@@ -42,11 +42,11 @@ impl Trust {
                 .collect()
         });
         let monitor = monitor
-            .and(state.fsmonitor.as_ref())
-            .and_then(|token| token.dirty_entries(state.entries.len()))
+            .and(index.fsmonitor())
+            .and_then(|token| token.dirty_entries(index.len()))
             .map(|dirty_entries| MonitorTrust { dirty_entries });
         Ok(Self {
-            policy: StatPolicy::read(repo, state.modified)?,
+            policy: StatPolicy::read(repo, index.modified())?,
             monitor,
             reported,
             ignorecase,
@@ -59,7 +59,10 @@ impl Trust {
         let Some(reported) = &self.reported else {
             return true;
         };
-        let key = untracked_key(path, self.ignorecase);
+        if reported.is_empty() {
+            return false;
+        }
+        let key = fold_key(path, self.ignorecase);
         reported.contains(key.as_ref())
             || key
                 .iter()
@@ -67,26 +70,35 @@ impl Trust {
                 .any(|(offset, &byte)| byte == b'/' && reported.contains(&key[..offset]))
     }
 
+    /// Whether the monitor proves row `position` unchanged: its index flag
+    /// is valid and no reported path covers it. The caller has checked that
+    /// the row is a plain stage-zero row without opt-out flags.
+    pub(crate) fn monitor_clean(&self, position: usize, path: &[u8]) -> bool {
+        self.monitor
+            .as_ref()
+            .is_some_and(|monitor| !monitor.dirty_entries.has(position))
+            && !self.reported(path)
+    }
+
     /// Whether row `position` is unchanged without reading its content:
     /// monitor-valid and unreported, or its stat data still matches.
     pub(crate) fn unchanged(
         &self,
         position: usize,
-        entry: &IndexEntry,
-        stat: &Stat,
+        entry: &EntryRef<'_>,
         dirs: &mut DirCache,
     ) -> bool {
         // These rows never read the worktree; the ordinary path reports them.
-        if entry.assume_unchanged || entry.skip_worktree || entry.intent_to_add {
+        if entry.assume_valid || entry.skip_worktree || entry.intent_to_add {
             return false;
         }
         if let Some(monitor) = &self.monitor
             && !monitor.dirty_entries.has(position)
-            && !self.reported(&entry.path)
+            && !self.reported(entry.path)
         {
             return true;
         }
-        matches!(dirs.lstat(&entry.path), Ok(Some(meta)) if self.policy.unchanged(entry, stat, &meta))
+        matches!(dirs.lstat(entry.path), Ok(Some(meta)) if self.policy.unchanged(entry, &meta))
     }
 
     /// Normal-mode untracked paths reconstructed from the untracked cache,
@@ -96,8 +108,8 @@ impl Trust {
         repo: &Repository,
         wt: &Anchor,
         common: &Anchor,
-        state: &IndexState,
-        entries: &[IndexEntry],
+        index: &IndexView,
+        prepared: Option<(bool, Option<&untracked_cache::Prepared<'_>>)>,
         worktree: &mut WorktreeRead,
     ) -> Result<Option<BTreeSet<Vec<u8>>>, Error> {
         // C Git discards the cache when it is explicitly disabled. The
@@ -112,19 +124,20 @@ impl Trust {
         {
             return Ok(None);
         }
-        let hash = repo.object_hash();
-        let Some(cache) = state
-            .extensions
-            .untracked
-            .as_deref()
-            .and_then(|data| UntrackedCache::parse(data, hash))
-        else {
+        // Reuse the preparation made while the index was read when it
+        // folded paths the same way.
+        let fresh;
+        let prepared = match prepared {
+            Some((ignorecase, prepared)) if ignorecase == self.ignorecase => prepared,
+            _ => {
+                fresh = untracked_cache::prepare(index, repo.object_hash(), self.ignorecase);
+                fresh.as_ref()
+            }
+        };
+        let Some(prepared) = prepared else {
             return Ok(None);
         };
-        // Sparse rows may name absent directories; the walk handles them.
-        if entries.iter().any(|entry| entry.skip_worktree) {
-            return Ok(None);
-        }
+        let (cache, tracked, owner) = (&prepared.cache, &prepared.tracked, &prepared.owner);
         let Some(work_dir) = work_dir_bytes(repo) else {
             return Ok(None);
         };
@@ -132,18 +145,6 @@ impl Trust {
         if !cache.applies(&work_dir) || !recorded(repo, cache.info_exclude, info.as_deref())? {
             return Ok(None);
         }
-        let fold = |path: &[u8]| untracked_key(path, self.ignorecase).into_owned();
-        let tracked = untracked_cache::tracked_directories(entries, self.ignorecase);
-        let mut listed = HashSet::new();
-        for dir in cache.dirs.iter().filter(|dir| !dir.check_only) {
-            if !listed.insert(fold(&dir.path)) {
-                return Ok(None);
-            }
-        }
-        if listed != tracked {
-            return Ok(None);
-        }
-        let owner = untracked_cache::listed_owner(&cache.dirs);
         let mut dirty = match &self.reported {
             Some(reported) => {
                 match untracked_cache::monitor_dirty(reported.iter().map(Vec::as_slice), false) {
@@ -153,51 +154,101 @@ impl Trust {
             }
             None => BTreeSet::new(),
         };
-        let mut dirs = DirCache::new(wt);
-        for (index, dir) in cache.dirs.iter().enumerate() {
-            let current = if !dir.valid {
-                false
-            } else if self.reported.is_some() {
-                true
-            } else {
-                let meta = if dir.path.is_empty() {
-                    wt.meta().map(Some)
-                } else {
-                    dirs.lstat(&dir.path)
-                };
-                matches!(
-                    (meta, dir.stat),
-                    (Ok(Some(meta)), Some(stat))
-                        if meta.kind == Kind::Dir && stat.matches(&meta, self.trust_ctime)
-                )
-            };
-            if !current {
-                dirty.insert(fold(&cache.dirs[owner[index]].path));
-                dirty.insert(fold(&dir.path));
-            }
-        }
-        drop(dirs);
-        // Ignore rules inherit downward, so a changed `.gitignore` anywhere
-        // invalidates more than its own directory's list.
-        for dir in &cache.dirs {
-            let needs_check = dir.ignore_id.is_some() && self.reported.is_none()
-                || !dir.check_only && dirty.contains(&fold(&dir.path));
-            if needs_check && !self.ignore_recorded(repo, worktree, &dir.path, dir.ignore_id)? {
-                return Ok(None);
-            }
-        }
-        let mut untracked = BTreeSet::new();
-        for dir in cache.dirs.iter().filter(|dir| !dir.check_only) {
-            if dirty.contains(&fold(&dir.path)) {
-                match self.rescan(wt, entries, &tracked, worktree, &dir.path)? {
-                    Some(found) => untracked.extend(found),
-                    None => return Ok(None),
+        // Directories whose recorded listing is stale, and their owners.
+        let mut stale = Vec::new();
+        if self.reported.is_some() {
+            for (position, dir) in cache.dirs.iter().enumerate() {
+                if !dir.valid {
+                    stale.extend([owner.get(position).copied().unwrap_or(0), position]);
                 }
-            } else {
-                untracked.extend(dir.untracked.iter().map(|name| join(&dir.path, name)));
             }
+        } else {
+            let mut dirs = DirCache::new(wt);
+            cache.try_each_path(|position, dir, path| {
+                let current = dir.valid && {
+                    let meta = if path.is_empty() {
+                        wt.meta().map(Some)
+                    } else {
+                        dirs.lstat(path)
+                    };
+                    matches!(
+                        (meta, cache.stat(position)),
+                        (Ok(Some(meta)), Some(stat))
+                            if meta.kind == Kind::Dir && stat.matches(&meta, self.trust_ctime)
+                    )
+                };
+                if !current {
+                    stale.extend([owner.get(position).copied().unwrap_or(0), position]);
+                }
+                Ok::<(), Error>(())
+            })?;
         }
-        Ok(Some(untracked))
+        let mut path = Vec::new();
+        for position in stale {
+            cache.path_into(position, &mut path);
+            dirty.insert(fold_key(&path, self.ignorecase).into_owned());
+        }
+        // Folded paths are needed only when something is dirty.
+        let mut is_dirty = vec![
+            false;
+            if dirty.is_empty() {
+                0
+            } else {
+                cache.dirs.len()
+            }
+        ];
+        if !is_dirty.is_empty() {
+            cache
+                .try_each_path(|position, _, path| {
+                    if let Some(flag) = is_dirty.get_mut(position) {
+                        *flag = dirty.contains(fold_key(path, self.ignorecase).as_ref());
+                    }
+                    Ok::<(), ()>(())
+                })
+                .ok();
+        }
+        let dirty_at = |position: usize| is_dirty.get(position).copied().unwrap_or(false);
+        // Ignore rules inherit downward, so a changed `.gitignore` anywhere
+        // invalidates more than its own directory's list. `Err(None)` means
+        // the cache cannot be trusted.
+        let checked = cache.try_each_path(|position, dir, path| {
+            let ignore_id = cache.ignore_id(position);
+            let needs_check = ignore_id.is_some() && self.reported.is_none()
+                || !dir.check_only && dirty_at(position);
+            if needs_check
+                && !self
+                    .ignore_recorded(repo, worktree, path, ignore_id)
+                    .map_err(Some)?
+            {
+                return Err(None);
+            }
+            Ok(())
+        });
+        let mut untracked = BTreeSet::new();
+        let collected = checked.and_then(|()| {
+            cache.try_each_path(|position, dir, path| {
+                if dir.check_only {
+                    return Ok(());
+                }
+                if dirty_at(position) {
+                    match self
+                        .rescan(wt, index, tracked, worktree, path)
+                        .map_err(Some)?
+                    {
+                        Some(found) => untracked.extend(found),
+                        None => return Err(None),
+                    }
+                } else {
+                    untracked.extend(dir.untracked().map(|name| join(path, name)));
+                }
+                Ok(())
+            })
+        });
+        match collected {
+            Ok(()) => Ok(Some(untracked)),
+            Err(None) => Ok(None),
+            Err(Some(error)) => Err(error),
+        }
     }
 
     /// Whether `directory/.gitignore` still holds the rules recorded as
@@ -220,8 +271,8 @@ impl Trust {
     fn rescan(
         &self,
         wt: &Anchor,
-        entries: &[IndexEntry],
-        tracked: &HashSet<Vec<u8>>,
+        index: &IndexView,
+        tracked: &TrackedDirs<'_>,
         worktree: &mut WorktreeRead,
         directory: &[u8],
     ) -> Result<Option<BTreeSet<Vec<u8>>>, Error> {
@@ -261,18 +312,24 @@ impl Trust {
         // Entries directly in `directory`; nothing below an untracked
         // subdirectory is indexed (it would make that directory tracked).
         let prefix = fold(directory);
-        let direct: HashSet<Vec<u8>> = entries
-            .iter()
-            .map(|entry| fold(&entry.path))
-            .filter(|key| {
+        let direct: HashSet<Vec<u8>> = (0..index.len())
+            .map(|position| index.path(position))
+            .filter(|path| {
+                // Compare folded bytes without folding every index path.
                 let rest = if prefix.is_empty() {
-                    Some(key.as_slice())
+                    Some(*path)
                 } else {
-                    key.strip_prefix(prefix.as_slice())
-                        .and_then(|rest| rest.strip_prefix(b"/"))
+                    path.get(..prefix.len())
+                        .filter(|head| {
+                            head.iter()
+                                .zip(&prefix)
+                                .all(|(&a, &b)| fold_byte(a, self.ignorecase) == b)
+                        })
+                        .and_then(|_| path[prefix.len()..].strip_prefix(b"/"))
                 };
                 rest.is_some_and(|rest| !rest.contains(&b'/'))
             })
+            .map(fold)
             .collect();
         let (found, _) = classify_untracked(
             UntrackedMode::Normal,
@@ -285,6 +342,14 @@ impl Trust {
             |path, is_dir| worktree.is_ignored(path, is_dir),
         )?;
         Ok(Some(found))
+    }
+}
+
+fn fold_byte(byte: u8, ignorecase: bool) -> u8 {
+    if ignorecase {
+        rgit_kernel::path::fold_ascii(byte)
+    } else {
+        byte
     }
 }
 

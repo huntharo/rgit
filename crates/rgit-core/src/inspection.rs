@@ -23,8 +23,8 @@ pub struct IndexEntry {
 
 impl Repository {
     pub fn index_entries(&self) -> Result<Vec<IndexEntry>, Error> {
-        let index = self.read_index_anchored(&self.git_dir_anchor()?)?;
-        Ok(entries(&index))
+        let index = self.read_index_view(&self.git_dir_anchor()?)?;
+        Ok(index.iter().map(|entry| entry.to_index_entry()).collect())
     }
 
     /// Flatten a tree, retaining gitlinks and symlinks without visiting worktrees.
@@ -175,7 +175,6 @@ pub(crate) fn decode_index(
         modified,
         fsmonitor: crate::fsmonitor::index_token(extensions),
         resolve_undo,
-        extensions: IndexExtensions::retain(extensions),
     })
 }
 
@@ -296,43 +295,6 @@ pub(crate) struct IndexState {
     pub modified: SystemTime,
     pub fsmonitor: Option<crate::fsmonitor::Token>,
     pub resolve_undo: ResolveUndo,
-    /// Optional caches that read-only inspection may consult. Writers drop them.
-    pub extensions: IndexExtensions,
-}
-
-/// Raw payloads of the optional cache-tree (`TREE`) and untracked-cache
-/// (`UNTR`) extensions. A repeated signature makes that cache unusable.
-#[derive(Default)]
-pub(crate) struct IndexExtensions {
-    pub cache_tree: Option<Vec<u8>>,
-    pub untracked: Option<Vec<u8>>,
-}
-
-impl IndexExtensions {
-    fn retain(mut extensions: &[u8]) -> Self {
-        let mut tree: Option<Option<&[u8]>> = None;
-        let mut untracked: Option<Option<&[u8]>> = None;
-        while let Some((head, rest)) = extensions.split_at_checked(8) {
-            let Ok(len) = head[4..].try_into().map(u32::from_be_bytes) else {
-                break;
-            };
-            let Some((data, rest)) = rest.split_at_checked(len as usize) else {
-                break;
-            };
-            extensions = rest;
-            let slot = match &head[..4] {
-                b"TREE" => &mut tree,
-                b"UNTR" => &mut untracked,
-                _ => continue,
-            };
-            // A second copy is ambiguous: use neither.
-            *slot = Some(if slot.is_some() { None } else { Some(data) });
-        }
-        Self {
-            cache_tree: tree.flatten().map(<[u8]>::to_vec),
-            untracked: untracked.flatten().map(<[u8]>::to_vec),
-        }
-    }
 }
 
 pub(crate) struct StoredEntry {
@@ -346,13 +308,13 @@ pub(crate) struct StoredEntry {
     pub stat: Stat,
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Time {
     pub secs: u32,
     pub nsecs: u32,
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Stat {
     pub ctime: Time,
     pub mtime: Time,
@@ -842,29 +804,25 @@ fn validate_unsorted_index_paths(rows: &[(&[u8], u8)]) -> Result<(), Error> {
 /// path forms a contiguous run before it, so a stack of the prefix chain holds
 /// every parent directory present in the index.
 fn validate_sorted_index_paths(rows: &[(&[u8], u8)]) -> Result<(), Error> {
-    let mut groups: Vec<(&[u8], u8)> = Vec::with_capacity(rows.len());
-    for &(path, stage) in rows {
-        let stage = 1 << stage;
-        match groups.last_mut() {
-            Some((last, stages)) if *last == path => {
-                // Ascending stages cannot repeat; stage zero must stand alone.
-                if (*stages | stage) & 1 != 0 {
-                    return Err(KernelError::InvalidIndexOrder.into());
-                }
-                *stages |= stage;
-            }
-            _ => groups.push((path, stage)),
-        }
-    }
-    let mut chain: Vec<(&[u8], u8)> = Vec::new();
-    for &(path, stages) in &groups {
+    validate_sorted_rows(rows.iter().copied())
+}
+
+/// The streaming form of `validate_sorted_index_paths`: `rows` must be
+/// strictly ascending by (path, stage). Holds only the current prefix chain.
+pub(crate) fn validate_sorted_rows<'a>(
+    rows: impl IntoIterator<Item = (&'a [u8], u8)>,
+) -> Result<(), Error> {
+    fn close<'a>(
+        chain: &mut Vec<(&'a [u8], u8)>,
+        (path, stages): (&'a [u8], u8),
+    ) -> Result<(), Error> {
         while chain
             .last()
             .is_some_and(|(prefix, _)| !path.starts_with(prefix))
         {
             chain.pop();
         }
-        for &(parent, parent_stages) in &chain {
+        for &(parent, parent_stages) in chain.iter() {
             if path.get(parent.len()) == Some(&b'/')
                 && (stages & parent_stages != 0 || (stages | parent_stages) & 1 != 0)
             {
@@ -874,8 +832,39 @@ fn validate_sorted_index_paths(rows: &[(&[u8], u8)]) -> Result<(), Error> {
             }
         }
         chain.push((path, stages));
+        Ok(())
     }
-    Ok(())
+    // Every group is checked for stage reuse before any file/directory
+    // conflict is reported, as the general validation does.
+    let mut chain: Vec<(&[u8], u8)> = Vec::new();
+    let mut deferred: Option<Error> = None;
+    let mut current: Option<(&[u8], u8)> = None;
+    for (path, stage) in rows {
+        let stage = 1 << stage;
+        match &mut current {
+            Some((last, stages)) if *last == path => {
+                // Ascending stages cannot repeat; stage zero must stand alone.
+                if (*stages | stage) & 1 != 0 {
+                    return Err(KernelError::InvalidIndexOrder.into());
+                }
+                *stages |= stage;
+            }
+            _ => {
+                if let Some(group) = current.replace((path, stage))
+                    && deferred.is_none()
+                    && let Err(error) = close(&mut chain, group)
+                {
+                    deferred = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(group) = current
+        && deferred.is_none()
+    {
+        close(&mut chain, group)?;
+    }
+    deferred.map_or(Ok(()), Err)
 }
 
 fn index_entry_path<'a>(entry: &index::Entry<'a>) -> Result<&'a [u8], Error> {
@@ -952,8 +941,7 @@ pub(crate) fn expand_sparse_index(
     expanded.sort_unstable_by(|a, b| (&a.path, a.stage).cmp(&(&b.path, b.stage)));
     validate_index_paths(expanded.iter())?;
     index.entries = expanded;
-    // Entry positions and directory caches describe the stored sparse rows.
-    index.extensions = IndexExtensions::default();
+    // Entry positions describe the stored sparse rows.
     if let Some(token) = index.fsmonitor.as_mut() {
         token.forget_entry_flags();
     }
@@ -1023,37 +1011,51 @@ pub(crate) fn validate_path(path: &[u8]) -> Result<(), Error> {
     // Windows device names and pathname characters are a platform
     // capability check beyond the kernel's portable .git-alias policy.
     #[cfg(windows)]
-    for component in path.split(|&byte| byte == b'/') {
-        let stem = component
-            .split(|&byte| byte == b'.')
-            .next()
-            .unwrap_or_default()
-            .trim_ascii_end();
-        let device = [
-            b"CON".as_slice(),
-            b"PRN",
-            b"AUX",
-            b"NUL",
-            b"CONIN$",
-            b"CONOUT$",
-        ]
-        .iter()
-        .any(|name| stem.eq_ignore_ascii_case(name))
-            || stem.get(..3).is_some_and(|prefix| {
-                prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT")
-            }) && matches!(
-                &stem[3..],
-                [b'1'..=b'9'] | b"\xc2\xb9" | b"\xc2\xb2" | b"\xc2\xb3"
-            );
-        if device
-            || component
-                .iter()
-                .any(|&byte| byte < 32 || b"<>\"|?*".contains(&byte))
-        {
-            return Err(Error::InvalidPath(path.to_vec()));
-        }
+    if !path.split(|&byte| byte == b'/').all(windows_component_ok) {
+        return Err(Error::InvalidPath(path.to_vec()));
     }
     Ok(())
+}
+
+/// Whether one path component passes `validate_path`. That check applies
+/// its rules per component, so a path is valid exactly when every component
+/// separated by `/` passes this.
+pub(crate) fn native_component_ok(component: &[u8]) -> bool {
+    let valid = rgit_kernel::path::validate_component(component).is_ok();
+    #[cfg(unix)]
+    let valid = valid || valid_unix_component(component);
+    #[cfg(windows)]
+    let valid = valid && windows_component_ok(component);
+    valid
+}
+
+#[cfg(windows)]
+fn windows_component_ok(component: &[u8]) -> bool {
+    let stem = component
+        .split(|&byte| byte == b'.')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii_end();
+    let device = [
+        b"CON".as_slice(),
+        b"PRN",
+        b"AUX",
+        b"NUL",
+        b"CONIN$",
+        b"CONOUT$",
+    ]
+    .iter()
+    .any(|name| stem.eq_ignore_ascii_case(name))
+        || stem.get(..3).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT")
+        }) && matches!(
+            &stem[3..],
+            [b'1'..=b'9'] | b"\xc2\xb9" | b"\xc2\xb2" | b"\xc2\xb3"
+        );
+    !device
+        && !component
+            .iter()
+            .any(|&byte| byte < 32 || b"<>\"|?*".contains(&byte))
 }
 
 /// Backslash, colon and trailing dots/spaces are literal bytes for descriptor

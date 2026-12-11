@@ -93,7 +93,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::diff_algorithms_copy_and_rewrite_outputs_match_git"
     },
     "REQ-FS-444": {
-      "statement": "Git and rgit apply each other’s forward and reverse binary patches across both hash and reference formats.",
+      "statement": "Git and rgit apply each other\u2019s forward and reverse binary patches across both hash and reference formats.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::binary_patches_apply_in_both_directions_across_formats"
@@ -105,7 +105,7 @@
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::octopus_parent_order_and_conflict_refusal_match_git"
     },
     "REQ-MERGE-443": {
-      "statement": "A directory move resolves or records the adding side’s conflict stage according to merge.directoryRenames.",
+      "statement": "A directory move resolves or records the adding side\u2019s conflict stage according to merge.directoryRenames.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/advanced_diff_merge_attributes.rs::directory_rename_modes_match_git_index_and_worktree"
@@ -1688,7 +1688,7 @@
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_matches_c_git_index_and_worktree_projection"
     },
     "REQ-WRITE-362": {
-      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer’s lock.",
+      "statement": "A fresh process recovers sparse projection publication and preserves an interrupted writer\u2019s lock.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_recovers_each_publication_boundary_from_fresh_process"
@@ -2206,6 +2206,108 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::rev_parse_quotes_without_discovery_and_detects_the_immediate_superproject"
     },
+    "REQ-OBJ-490": {
+      "statement": "A config section header name admits exactly ASCII alphanumerics, hyphen and the legacy subsection dot.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::section_name_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.section_name_byte_excludes_delimiters",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit slash."
+    },
+    "REQ-OBJ-491": {
+      "statement": "A config variable name starts with exactly an ASCII letter.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::key_first_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.key_first_byte_continues_name",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit the punctuation between Z and underscore."
+    },
+    "REQ-OBJ-492": {
+      "statement": "Config variable names and dotless section names admit exactly ASCII alphanumerics and hyphen.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/config.rs::key_name_byte",
+      "lean_theorem": "RgitSpec.ConfigSyntax.key_name_byte_excludes_syntax",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore."
+    },
+    "REQ-OBJ-493": {
+      "statement": "A loose object header declares its payload size with exactly the ASCII decimal digits.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::header_size_digit",
+      "lean_theorem": "RgitSpec.ObjectRecords.size_digit_excludes_header_delimiters",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit colon."
+    },
+    "REQ-OBJ-494": {
+      "statement": "Identity names and emails refuse exactly NUL, line feed and the angle brackets.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::identity_forbidden_byte",
+      "lean_theorem": "RgitSpec.ObjectRecords.identity_admitted_bytes_keep_one_field",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace the closing angle bracket with equals."
+    },
+    "REQ-OBJ-495": {
+      "statement": "Reflog messages copy every byte verbatim except NUL, which ends the message, and space, tab, line feed and carriage return, which collapse.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "rust_symbol": "crates/rgit-kernel/src/object.rs::reflog_message_byte",
+      "lean_theorem": "RgitSpec.ObjectRecords.reflog_message_byte_is_single_line",
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Preserve tab and collapse vertical tab."
+    },
+    "REQ-OBJ-496": {
+      "statement": "Config parsing accepts or rejects every byte at a section-header, first-key and later-key position exactly as C Git does, including form feed and comments after a bare key.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/store_conformance.rs::config_name_bytes_match_c_git_for_every_byte"
+    },
+    "REQ-OBJ-497": {
+      "statement": "A reflog message containing every non-NUL byte beside whitespace runs, line feeds and carriage returns is recorded in the same one-line form as C Git in both reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/write_cli.rs::reflog_message_bytes_match_c_git_for_every_byte"
+    },
+    "REQ-WRITE-900": {
+      "statement": "Rebase with update-refs matches C Git refs, HEAD and status through conflict continue, skip and abort, and its todo and todo edits match C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::update_refs_conflict_then_continue_skip_or_abort_matches_git"
+    },
+    "REQ-WRITE-898": {
+      "statement": "An interrupted update-refs rebase leaves stacked refs all at their old or all at their rewritten values, and abort refuses once publication has begun.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::update_refs_crash_recovery_keeps_refs_all_old_or_all_new"
+    },
+    "REQ-WRITE-899": {
+      "statement": "Sparse-index stash with staged, unstaged and out-of-cone untracked paths matches C Git trees, index and files through push, apply and pop, and survives crash cuts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::sparse_stash_with_out_of_cone_untracked_and_staged_paths_matches_git"
+    },
+    "REQ-REFTABLE-483": {
+      "statement": "Pruning from a linked worktree keeps every object C Git keeps, including objects reachable from either worktree's HEAD, index and private refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::gc_from_a_linked_worktree_keeps_every_root_c_git_keeps"
+    },
+    "REQ-FS-896": {
+      "statement": "Grep context, heading, break, revision and tree-glob output matches C Git, platform-dependent regex escapes are refused, and word-retry work stays linear.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::grep_context_heading_and_tree_globs_match_git"
+    },
+    "REQ-FS-895": {
+      "statement": "rev-parse --git-path classifies shared and per-worktree paths, core.hooksPath and output formats as C Git does from main and linked worktrees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::rev_parse_git_path_classifies_common_and_private_paths_like_git"
+    },
+    "REQ-OBJ-498": {
+      "statement": "Bundle headers, including prerequisite subject comments and filters, match C Git, and each implementation verifies and unbundles the other's bundles.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::bundle_headers_prerequisites_and_cross_unbundle_match_git"
+    },
     "REQ-TRANSPORT-580": {
       "statement": "A transport started by a submodule operation follows Git's protocol allow policy: GIT_ALLOW_PROTOCOL is exact, a protected scheme rule overrides protocol.allow, user denies, and file needs an explicit allow.",
       "tier": "lean_spec",
@@ -2476,6 +2578,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::cat_file_batch_modes_match_git"
     },
+    "REQ-DAG-490": {
+      "statement": "Blame whitespace-insensitive attribution, boundary, root, email, name, number, long, raw-time, abbreviation, date, compatibility, porcelain and incremental output match C Git across both object hashes and reference backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::blame_formatting_and_whitespace_match_c_git"
+    },
+    "REQ-DAG-491": {
+      "statement": "Blame ignored revisions from options, files and blame.ignoreRevsFile attribute rewritten lines to parent commits, mark ignored and unblamable lines, honor empty-name resets and refuse abbreviated or non-commit names like C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::blame_ignored_revisions_match_c_git"
+    },
+    "REQ-DAG-492": {
+      "statement": "Blame move and copy detection with default and explicit scores, including copies from files changed in the same commit or present when a file is created, matches C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::blame_moves_and_copies_match_c_git"
+    },
+    "REQ-DAG-493": {
+      "statement": "Blame with replacement contents from a file or standard input, with or without a starting revision, matches C Git attribution and synthetic metadata.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::blame_contents_matches_c_git"
+    },
+    "REQ-MERGE-490": {
+      "statement": "Rerere preimage, resolution, reuse, staging and forget notices and rerere.autoUpdate with command-line overrides interoperate with C Git in both directions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::rerere_notices_and_autoupdate_match_c_git"
+    },
+    "REQ-MERGE-491": {
+      "statement": "Rerere auto-staging applies during rebase and cherry-pick, and committing a stopped merge records its resolution for C Git to reuse.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::rerere_autoupdate_stages_in_rebase_cherry_pick_and_revert"
+    },
+    "REQ-WRITE-490": {
+      "statement": "Interrupted rerere auto-staging leaves the index and tracking record unchanged and succeeds when retried.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::rerere_autoupdate_recovers_after_interruption"
+    },
+    "REQ-APFS-490": {
+      "statement": "Rerere records and auto-stages a resolution written through a live or finally unmapped APFS mapping without relying on file timestamps.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rerere_and_blame.rs::native_apfs_rerere_autoupdate_stages_live_and_final_unmapped_resolution"
+    },
     "REQ-IDX-971": {
       "statement": "With rgit.trustStatCache, status trusts matching non-racy stat data as C Git does, honoring core.trustctime and core.checkStat; by default it reads tracked content.",
       "tier": "os_oracle",
@@ -2524,6 +2674,127 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/inspection.rs::sorted_fast_path_matches_general_validation"
+    },
+    "REQ-OBJ-919": {
+      "statement": "An alternates file is read only for stores nested at most five levels below the repository, so deeper stores contribute objects but list no further stores.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.stores_beyond_the_bound_list_nothing"
+    },
+    "REQ-OBJ-920": {
+      "statement": "Every store that contributes objects through alternates sits at most one level below the deepest alternates file that is read.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.contributing_stores_are_bounded"
+    },
+    "REQ-OBJ-921": {
+      "statement": "Object lookup through objects/info/alternates matches C Git for nested chains, cycles, comments, blank lines, missing stores, relative, C-quoted and whitespace-bearing paths, abbreviated IDs, history and fsck, for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_chain_nesting_cycles_and_syntax_match_git"
+    },
+    "REQ-OBJ-922": {
+      "statement": "The number of reachable alternate object stores is bounded; exceeding the bound is refused explicitly instead of opening every listed directory.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_fanout_is_bounded"
+    },
+    "REQ-OBJ-923": {
+      "statement": "repack -a -d -l and gc keep borrowed objects in their alternates, while repack -a -d without -l copies every reachable borrowed object so the repository no longer needs its alternates, matching C Git object counts on both ref backends and hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::repack_local_flag_and_gc_match_git_with_alternates"
+    },
+    "REQ-TRANSPORT-924": {
+      "statement": "An atomic ref batch leaves the receiver's refs either unchanged or with every update applied.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.atomic_is_all_or_nothing"
+    },
+    "REQ-TRANSPORT-925": {
+      "statement": "An atomic ref batch with any failed expectation changes no ref.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.rejected_batch_changes_nothing"
+    },
+    "REQ-TRANSPORT-926": {
+      "statement": "A client atomic push that rejects any ref locally sends no ref commands.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.atomic_local_rejection_sends_nothing"
+    },
+    "REQ-TRANSPORT-927": {
+      "statement": "push --atomic against local, C Git and rgit receivers on files and reftable updates every requested ref or none, reports withheld refs as atomic push failed, and accepts out-of-order and new names together.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::push_atomic_is_all_or_nothing_against_every_receiver"
+    },
+    "REQ-TRANSPORT-928": {
+      "statement": "push --atomic refuses a receiver that does not advertise the atomic capability before sending any command.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::push_atomic_requires_the_receiver_capability"
+    },
+    "REQ-TRANSPORT-929": {
+      "statement": "Seeded multi-ref atomic local pushes with injected handled errors and crashes across quarantine, lock and packed-refs failpoints never expose a partially applied batch.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::seeded_atomic_push_simulation_never_publishes_a_partial_batch"
+    },
+    "REQ-TRANSPORT-930": {
+      "statement": "Clone with --depth, --shallow-since and --shallow-exclude, then fetch with --deepen, --shallow-since, --shallow-exclude and --unshallow over the wire, produce the same shallow file and history as C Git against C Git and rgit upload-pack servers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::extended_shallow_fetch_matches_git_over_the_wire"
+    },
+    "REQ-TRANSPORT-931": {
+      "statement": "upload-pack and receive-pack refuse truncated, invalid and oversized framing, oversized capabilities, duplicate destinations, stale or colliding atomic batches and truncated packs without panics, ref changes, leftover locks or quarantines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::adversarial_service_input_is_refused_without_side_effects"
+    },
+    "REQ-TRANSPORT-932": {
+      "statement": "clone --reference records the reference object directory, transfers only objects the reference lacks, and refuses unusable or mismatched references; --reference-if-able skips them; --dissociate yields a self-contained clone without alternates.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::clone_reference_borrows_objects_and_dissociate_copies_them"
+    },
+    "REQ-WRITE-933": {
+      "statement": "A dissociating clone is visible only after its alternates file is gone.",
+      "tier": "lean_spec",
+      "status": "proven",
+      "lean_theorem": "RgitSpec.AlternatesAtomic.visible_dissociated_clone_has_no_alternates"
+    },
+    "REQ-WRITE-934": {
+      "statement": "Handled errors and crashes during clone --dissociate leave no destination directory, and a retry produces a self-contained clone.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::dissociate_failpoints_keep_the_destination_private"
+    },
+    "REQ-APFS-935": {
+      "statement": "On APFS, an atomic files-backend push replaces packed-refs by rename, so a live read-only mapping keeps the old bytes and a reader after unmapping sees the new refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::native_apfs_atomic_push_replaces_mapped_packed_refs"
+    },
+    "REQ-IDX-979": {
+      "statement": "The slab index view accepts exactly the version 2, 3 and 4 indexes the owned reader accepts and yields the same rows, flags and extension payloads.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/index/tests.rs::slab_and_owned_readers_agree_on_mutated_indexes"
+    },
+    "REQ-IDX-980": {
+      "statement": "A large index decoded and analysed beside its checksum yields nothing unless the checksum matches, and a mismatch is reported before structural errors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/index/tests.rs::threaded_reader_matches_owned_reader_and_reports_checksum_first"
+    },
+    "REQ-IDX-981": {
+      "statement": "Read-only status, listing, ref, history and connectivity commands print the same bytes as C Git on a packed repository with branches, tags, nested paths and a submodule, for files and reftable refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_parity.rs::fixture_sha1_reftable_matches_git",
+      "notes": "Known diff --stat differences are recorded in docs/compatibility.md and fail the test once fixed."
     }
   }
 }

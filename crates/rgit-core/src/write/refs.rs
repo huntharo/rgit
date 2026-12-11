@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
+use rgit_kernel::object::reflog_message_byte;
 use rgit_kernel::write_plan::{self, Effect, ObjectAction, Publication};
 
 use crate::store::HashKind;
@@ -880,15 +881,14 @@ pub(super) fn format_signature(signature: &Signature) -> Vec<u8> {
     out
 }
 
-/// C Git's reflog line: the message is cut at NUL, whitespace runs collapse
-/// to one space, and leading/trailing whitespace is dropped (`copy_reflog_msg`).
-pub(super) fn reflog_line(old: ObjectId, new: ObjectId, log: &RefLog) -> Vec<u8> {
-    let mut line = format!("{} {} ", old.to_hex(), new.to_hex()).into_bytes();
-    line.extend_from_slice(&format_signature(&log.committer));
+/// C Git's one-line reflog message: the message is cut at NUL, runs of
+/// space, tab, line feed and carriage return collapse to one space, and
+/// leading and trailing runs are dropped. Every other byte is kept verbatim.
+pub(super) fn normalize_reflog_message(raw: &[u8]) -> Vec<u8> {
     let mut message = Vec::new();
     let mut was_space = true;
-    for &byte in log.message.iter().take_while(|&&byte| byte != 0) {
-        let space = matches!(byte, b' ' | b'\t' | b'\n' | b'\r');
+    for &byte in raw.iter().take_while(|&&byte| byte != 0) {
+        let space = !reflog_message_byte(byte);
         if was_space && space {
             continue;
         }
@@ -898,6 +898,14 @@ pub(super) fn reflog_line(old: ObjectId, new: ObjectId, log: &RefLog) -> Vec<u8>
     while message.last() == Some(&b' ') {
         message.pop();
     }
+    message
+}
+
+/// C Git's files-backend reflog line with a normalized message.
+pub(super) fn reflog_line(old: ObjectId, new: ObjectId, log: &RefLog) -> Vec<u8> {
+    let mut line = format!("{} {} ", old.to_hex(), new.to_hex()).into_bytes();
+    line.extend_from_slice(&format_signature(&log.committer));
+    let message = normalize_reflog_message(&log.message);
     if !message.is_empty() {
         line.push(b'\t');
         line.extend_from_slice(&message);
@@ -990,8 +998,8 @@ impl std::error::Error for RefPublishedUnsyncedError {
 
 /// The reference's lock WAS renamed over it inside the directory held since
 /// the lock was taken, but afterwards the reference's name no longer reaches
-/// the published file (the directory was moved or replaced, or another writer
-/// replaced the reference). The state is uncertain, never "not updated", and
+/// the published file (the directory was moved or replaced). A reference
+/// replaced by a later writer is not this error. The state is uncertain, never "not updated", and
 /// nothing is rolled back. If `logged()`, its reflogs record the update.
 /// Returned inside [`Error::Other`].
 #[derive(Debug)]

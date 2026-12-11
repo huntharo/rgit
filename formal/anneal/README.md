@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It proves these twenty-seven properties for all 256 inputs to each byte function.
+It proves these thirty-three properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -10,9 +10,15 @@ Each call returns the specified value with caller memory unchanged.
 | `bundle::capability_key_byte` | Capability keys admit lowercase ASCII letters and hyphen. |
 | `bundle::capability_value_byte` | Capability values admit visible ASCII bytes. |
 | `commit_graph::last_edge` | Bytes at or above 128 terminate a commit's extra-parent list. |
+| `config::key_first_byte` | Config variable names start with an ASCII letter. |
+| `config::key_name_byte` | Config variable names admit ASCII alphanumerics and hyphen. |
+| `config::section_name_byte` | Section header names admit ASCII alphanumerics, hyphen and the legacy subsection dot. |
 | `dag::reached_from_both` | Exactly the bytes with residue three modulo four mark reachability from both tips. |
 | `merge::binary_byte` | NUL is the only byte that marks a blob prefix as binary. |
 | `merge::select_entry` | The three equality bits select ours, theirs, or divergent-entry processing. |
+| `object::header_size_digit` | Loose object headers declare their size with ASCII decimal digits. |
+| `object::identity_forbidden_byte` | NUL, line feed and angle brackets cannot appear in an identity name or email. |
+| `object::reflog_message_byte` | Reflog messages keep every byte except NUL and the four collapsed whitespace bytes. |
 | `oid::hex_byte` | The byte's base-16 digits select its two lowercase ASCII characters. |
 | `pack::entry_type` | Bits 4–6 give the packed object type. |
 | `pack::size_nibble` | The low four bits give the first packed size digit. |

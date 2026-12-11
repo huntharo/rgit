@@ -1,6 +1,7 @@
 //! Attribute lines by carrying matching spans back through their commit parents.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     ops::{Range, RangeInclusive},
     sync::Arc,
@@ -27,6 +28,9 @@ pub struct Origin {
     pub commit: Option<Vec<u8>>,
     pub boundary: bool,
     pub previous: Option<(ObjectId, Vec<u8>)>,
+    /// For the synthetic uncommitted origin, the `--contents` source label.
+    /// `None` means the tracked worktree file.
+    pub contents: Option<Vec<u8>>,
 }
 
 pub struct Line {
@@ -34,7 +38,43 @@ pub struct Line {
     pub original: usize,
     pub final_number: usize,
     pub text: Vec<u8>,
+    /// The line passed through an ignored revision to an older commit.
+    pub ignored: bool,
+    /// An ignored revision changed the line and no older line resembled it.
+    pub unblamable: bool,
 }
+
+/// Replacement final contents, as `blame --contents <file>`.
+pub struct Contents {
+    pub data: Vec<u8>,
+    /// Shown in the synthetic summary, normally the user-supplied file name.
+    pub label: Vec<u8>,
+}
+
+/// Attribution controls beyond the plain line-diff walk.
+#[derive(Default)]
+pub struct BlameOptions {
+    pub range: Option<RangeInclusive<usize>>,
+    /// Commits whose changes are attributed to their first parent instead.
+    pub ignore_revs: HashSet<ObjectId>,
+    /// `-w`: compare lines with all whitespace removed.
+    pub ignore_whitespace: bool,
+    /// `-M[<num>]`: minimum alphanumeric bytes in a block moved within a file.
+    pub moves: Option<usize>,
+    /// `-C[<num>]` given 1-3 times, with the minimum alphanumeric bytes.
+    pub copies: Option<(u8, usize)>,
+    pub contents: Option<Contents>,
+}
+
+/// Default `-M` threshold, in alphanumeric bytes.
+pub const DEFAULT_MOVE_SCORE: usize = 20;
+/// Default `-C` threshold, in alphanumeric bytes.
+pub const DEFAULT_COPY_SCORE: usize = 40;
+
+const IGNORED: u8 = 1;
+const UNBLAMABLE: u8 = 2;
+const MAX_COPY_SOURCES: usize = 4096;
+const BLOCK_WORK_LIMIT: usize = 64_000_000;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Source {
@@ -75,6 +115,277 @@ impl File {
     fn line(&self, i: usize) -> &[u8] {
         &self.data[self.lines[i].clone()]
     }
+
+    fn keys(&self, whitespace: bool) -> Vec<Cow<'_, [u8]>> {
+        (0..self.lines.len())
+            .map(|i| line_key(self.line(i), whitespace))
+            .collect()
+    }
+}
+
+fn line_key(line: &[u8], whitespace: bool) -> Cow<'_, [u8]> {
+    if whitespace {
+        Cow::Owned(
+            line.iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(line)
+    }
+}
+
+/// A claim follows one final line back through history: `(line, destination)`
+/// where `line` indexes the file currently held responsible.
+type Claim = (usize, usize);
+
+struct Walk<'a> {
+    options: &'a BlameOptions,
+    marks: Vec<u8>,
+    first: usize,
+    block_work: usize,
+}
+
+impl Walk<'_> {
+    fn mark(&mut self, destination: usize, flag: u8) {
+        self.marks[destination - self.first] |= flag;
+    }
+
+    /// Pass claims that a line diff or an in-file move can explain.
+    fn pass(
+        &mut self,
+        previous: &File,
+        file: &File,
+        claims: &mut Vec<Claim>,
+    ) -> Result<Vec<Claim>, Error> {
+        let mapping = line_matches(previous, file, self.options.ignore_whitespace)?;
+        let mut passed = Vec::new();
+        claims.retain(|&(line, destination)| {
+            if let Some(parent_line) = mapping[line] {
+                passed.push((parent_line, destination));
+                false
+            } else {
+                true
+            }
+        });
+        let moves = self
+            .options
+            .moves
+            .or(self.options.copies.map(|_| DEFAULT_MOVE_SCORE));
+        if let Some(threshold) = moves
+            && !claims.is_empty()
+        {
+            passed.extend(self.blocks(previous, file, claims, threshold)?);
+        }
+        Ok(passed)
+    }
+
+    /// Move claims onto the best-scoring identical blocks of `source`.
+    fn blocks(
+        &mut self,
+        source: &File,
+        file: &File,
+        claims: &mut Vec<Claim>,
+        threshold: usize,
+    ) -> Result<Vec<Claim>, Error> {
+        let whitespace = self.options.ignore_whitespace;
+        let source_keys = source.keys(whitespace);
+        let mut index: HashMap<&[u8], Vec<usize>> = HashMap::new();
+        for (i, key) in source_keys.iter().enumerate() {
+            index.entry(key.as_ref()).or_default().push(i);
+        }
+        claims.sort_unstable();
+        let lines: Vec<usize> = claims.iter().map(|&(line, _)| line).collect();
+        let keys: Vec<Cow<'_, [u8]>> = lines
+            .iter()
+            .map(|&line| line_key(file.line(line), whitespace))
+            .collect();
+        let score: Vec<usize> = lines
+            .iter()
+            .map(|&line| {
+                file.line(line)
+                    .iter()
+                    .filter(|b| b.is_ascii_alphanumeric())
+                    .count()
+            })
+            .collect();
+        let mut assigned: Vec<Option<usize>> = vec![None; lines.len()];
+        // Each run is a maximal stretch of consecutive unexplained lines.
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for i in 1..=lines.len() {
+            if i == lines.len() || lines[i] != lines[i - 1] + 1 {
+                runs.push(start..i);
+                start = i;
+            }
+        }
+        while let Some(run) = runs.pop() {
+            if run.is_empty() {
+                continue;
+            }
+            let mut best: Option<(usize, usize, usize, usize)> = None;
+            for i in run.clone() {
+                let Some(positions) = index.get(keys[i].as_ref()) else {
+                    continue;
+                };
+                for &position in positions {
+                    let mut length = 0;
+                    let mut total = 0;
+                    while i + length < run.end
+                        && position + length < source_keys.len()
+                        && keys[i + length] == source_keys[position + length]
+                    {
+                        total += score[i + length];
+                        length += 1;
+                    }
+                    self.block_work = self.block_work.saturating_add(length.max(1));
+                    if self.block_work > BLOCK_WORK_LIMIT {
+                        return Err(Error::UnsupportedHistory("blame copy detection limit"));
+                    }
+                    if best.is_none_or(|(_, _, _, score)| total > score) {
+                        best = Some((i, position, length, total));
+                    }
+                }
+            }
+            let Some((i, position, length, total)) = best else {
+                continue;
+            };
+            if total < threshold || length == 0 {
+                continue;
+            }
+            for offset in 0..length {
+                assigned[i + offset] = Some(position + offset);
+            }
+            runs.push(run.start..i);
+            runs.push(i + length..run.end);
+        }
+        let mut passed = Vec::new();
+        let mut kept = Vec::new();
+        for (claim, target) in claims.iter().zip(assigned) {
+            match target {
+                Some(line) => passed.push((line, claim.1)),
+                None => kept.push(*claim),
+            }
+        }
+        *claims = kept;
+        Ok(passed)
+    }
+
+    /// Attribute an ignored revision's remaining lines to similar parent lines.
+    fn guess(
+        &mut self,
+        previous: &File,
+        file: &File,
+        claims: &mut Vec<Claim>,
+    ) -> Result<Vec<Claim>, Error> {
+        let mapping = line_matches(previous, file, self.options.ignore_whitespace)?;
+        let guesses = guess_lines(previous, file, &mapping);
+        let mut passed = Vec::new();
+        let mut kept = Vec::new();
+        for &(line, destination) in claims.iter() {
+            match guesses[line] {
+                Some(parent_line) => {
+                    self.mark(destination, IGNORED);
+                    passed.push((parent_line, destination));
+                }
+                None => kept.push((line, destination)),
+            }
+        }
+        *claims = kept;
+        Ok(passed)
+    }
+}
+
+/// Map each line inside a changed hunk to the most similar parent line of
+/// the same hunk. Lines of a pure insertion may borrow an adjacent parent
+/// line that shares character pairs with them.
+fn guess_lines(previous: &File, file: &File, mapping: &[Option<usize>]) -> Vec<Option<usize>> {
+    let mut guesses = vec![None; mapping.len()];
+    let mut n0 = 0;
+    while n0 < mapping.len() {
+        if mapping[n0].is_some() {
+            n0 += 1;
+            continue;
+        }
+        let mut n1 = n0;
+        while n1 < mapping.len() && mapping[n1].is_none() {
+            n1 += 1;
+        }
+        let o0 = if n0 == 0 {
+            0
+        } else {
+            mapping[n0 - 1].map_or(0, |line| line + 1)
+        };
+        let o1 = mapping
+            .get(n1)
+            .copied()
+            .flatten()
+            .unwrap_or(previous.lines.len())
+            .max(o0);
+        if o0 == o1 {
+            for (i, slot) in guesses.iter_mut().enumerate().take(n1).skip(n0) {
+                let line = file.line(i);
+                let mut best = None;
+                let mut best_score = 0;
+                for parent in [o0.checked_sub(1), (o0 < previous.lines.len()).then_some(o0)]
+                    .into_iter()
+                    .flatten()
+                {
+                    let score = similarity(line, previous.line(parent));
+                    if score > best_score {
+                        best = Some(parent);
+                        best_score = score;
+                    }
+                }
+                *slot = best;
+            }
+        } else {
+            let (old, new) = (o1 - o0, n1 - n0);
+            let mut lower = o0;
+            for (i, slot) in guesses.iter_mut().enumerate().take(n1).skip(n0) {
+                let line = file.line(i);
+                let mut best = None;
+                let mut best_score = 0;
+                for parent in lower..o1 {
+                    let score = similarity(line, previous.line(parent));
+                    if score > best_score {
+                        best = Some(parent);
+                        best_score = score;
+                    }
+                }
+                let parent =
+                    best.unwrap_or_else(|| (o0 + (i - n0) * old / new).clamp(lower, o1 - 1));
+                lower = parent;
+                *slot = Some(parent);
+            }
+        }
+        n0 = n1;
+    }
+    guesses
+}
+
+/// Shared byte pairs, counted as a multiset, ignoring the line terminator.
+fn similarity(a: &[u8], b: &[u8]) -> usize {
+    let trim = |line: &[u8]| line.strip_suffix(b"\n").unwrap_or(line).to_vec();
+    let (a, b) = (trim(a), trim(b));
+    if a.len() < 2 || b.len() < 2 {
+        return 0;
+    }
+    let mut pairs: HashMap<[u8; 2], usize> = HashMap::new();
+    for pair in a.windows(2) {
+        *pairs.entry([pair[0], pair[1]]).or_default() += 1;
+    }
+    let mut shared = 0;
+    for pair in b.windows(2) {
+        if let Some(count) = pairs.get_mut(&[pair[0], pair[1]])
+            && *count > 0
+        {
+            *count -= 1;
+            shared += 1;
+        }
+    }
+    shared
 }
 
 impl Repository {
@@ -85,14 +396,73 @@ impl Repository {
         path: &[u8],
         range: Option<RangeInclusive<usize>>,
     ) -> Result<Blame, Error> {
-        Ok(self.blame_with_work(revision, path, range)?.0)
+        let options = BlameOptions {
+            range,
+            ..BlameOptions::default()
+        };
+        Ok(self.blame_with_work(revision, path, &options)?.0)
+    }
+
+    /// Blame with ignored revisions, whitespace, move, copy and contents controls.
+    pub fn blame_with_options(
+        &self,
+        revision: Option<&BStr>,
+        path: &[u8],
+        options: &BlameOptions,
+    ) -> Result<Blame, Error> {
+        Ok(self.blame_with_work(revision, path, options)?.0)
+    }
+
+    /// Resolve `--ignore-rev <rev>` to the commit it names.
+    pub fn blame_ignore_rev(&self, revision: &BStr) -> Result<ObjectId, Error> {
+        let missing = || {
+            Error::Other(
+                format!(
+                    "cannot find revision {} to ignore",
+                    String::from_utf8_lossy(revision.as_ref())
+                )
+                .into(),
+            )
+        };
+        let id = self.resolve(revision).map_err(|_| missing())?;
+        let object = self.inner.object_database()?.read(id.oid())?;
+        if ObjectKind::from(object.kind) != ObjectKind::Commit {
+            return Err(Error::Other(
+                format!("cannot find revision {id} to ignore").into(),
+            ));
+        }
+        Ok(id)
+    }
+
+    /// Parse an ignore-revs file: one full object name per line. Text after
+    /// `#` and surrounding whitespace are ignored.
+    pub fn blame_ignore_revs_file(&self, data: &[u8]) -> Result<Vec<ObjectId>, Error> {
+        let width = 2 * self.object_hash().byte_len();
+        let mut ids = Vec::new();
+        for line in data.split(|&b| b == b'\n') {
+            let line = line
+                .iter()
+                .position(|&b| b == b'#')
+                .map_or(line, |comment| &line[..comment])
+                .trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+            if line.len() != width || !line.iter().all(u8::is_ascii_hexdigit) {
+                return Err(Error::Other(
+                    format!("invalid object name: {}", String::from_utf8_lossy(line)).into(),
+                ));
+            }
+            ids.push(ObjectId::from_hex(line)?);
+        }
+        Ok(ids)
     }
 
     fn blame_with_work(
         &self,
         revision: Option<&BStr>,
         path: &[u8],
-        range: Option<RangeInclusive<usize>>,
+        options: &BlameOptions,
     ) -> Result<(Blame, usize), Error> {
         use std::collections::hash_map::Entry;
 
@@ -130,7 +500,11 @@ impl Repository {
             committed_id,
             &mut byte_count,
         )?;
-        let tip_file = if revision.is_none() && self.work_dir().is_some() {
+        let tip_file = if let Some(contents) = &options.contents {
+            let id =
+                crate::write::hash_object(self.object_hash(), ObjectKind::Blob, &contents.data)?;
+            Arc::new(File::new(id, contents.data.clone())?)
+        } else if revision.is_none() && self.work_dir().is_some() {
             let entries = self.index_entries()?;
             let entry = entries
                 .iter()
@@ -146,7 +520,7 @@ impl Repository {
         } else {
             Arc::clone(&committed)
         };
-        let slice = if let Some(range) = range {
+        let slice = if let Some(range) = options.range.clone() {
             let (first, last) = range.into_inner();
             if first < 1 || first > last || last > tip_file.lines.len() {
                 return Err(Error::UnsupportedCapability("blame range outside file"));
@@ -155,10 +529,16 @@ impl Repository {
         } else {
             0..tip_file.lines.len()
         };
+        let mut walk = Walk {
+            options,
+            marks: vec![0; slice.len()],
+            first: slice.start,
+            block_work: 0,
+        };
         let mut owners = vec![None; slice.len()];
         let mut claims: Vec<_> = slice.clone().map(|i| (i, i)).collect();
-        if tip_file.id != committed.id {
-            let mapping = line_matches(&committed, &tip_file)?;
+        if options.contents.is_some() || tip_file.id != committed.id {
+            let passed = walk.pass(&committed, &tip_file, &mut claims)?;
             let origin = blame.origins.len();
             blame.origins.push(Origin {
                 id: ObjectId::null(self.object_hash()),
@@ -166,16 +546,15 @@ impl Repository {
                 commit: None,
                 boundary: false,
                 previous: Some((tip, path.to_vec())),
+                contents: options
+                    .contents
+                    .as_ref()
+                    .map(|contents| contents.label.clone()),
             });
-            claims.retain_mut(|(source, destination)| {
-                if let Some(parent) = mapping[*source] {
-                    *source = parent;
-                    true
-                } else {
-                    owners[*destination - slice.start] = Some((origin, *source));
-                    false
-                }
-            });
+            for (source, destination) in claims {
+                owners[destination - slice.start] = Some((origin, source));
+            }
+            claims = passed;
         }
 
         let mut pending = vec![(
@@ -201,6 +580,7 @@ impl Repository {
             let tree = revision.tree;
             let parents = revision.parents.clone();
             let mut candidates = Vec::new();
+            let mut parent_trees = Vec::new();
             for parent in &parents {
                 let current_count = revisions.len();
                 let previous = match revisions.entry(*parent) {
@@ -214,6 +594,7 @@ impl Repository {
                         entry.insert(revision)
                     }
                 };
+                parent_trees.push((*parent, previous.tree));
                 link_count += 1;
                 if link_count > limits.max_parent_links {
                     return Err(store_corrupt("Blame parent link limit exceeded"));
@@ -248,22 +629,62 @@ impl Repository {
                 pending.push((parent.clone(), file, claims));
                 continue;
             }
+            let mut loaded = Vec::new();
             for (parent, id) in &candidates {
                 if claims.is_empty() {
                     break;
                 }
                 let previous = read_file(&mut objects, &mut cached_files, *id, &mut byte_count)?;
-                let mapping = line_matches(&previous, &file)?;
-                let mut passed = Vec::new();
-                claims.retain(|&(line, destination)| {
-                    if let Some(parent_line) = mapping[line] {
-                        passed.push((parent_line, destination));
-                        false
-                    } else {
-                        true
-                    }
-                });
+                let passed = walk.pass(&previous, &file, &mut claims)?;
+                loaded.push(Arc::clone(&previous));
                 pending.push((parent.clone(), previous, passed));
+            }
+            if let Some((level, threshold)) = options.copies
+                && !claims.is_empty()
+            {
+                let created = candidates
+                    .iter()
+                    .all(|(candidate, _)| candidate.path != source.path);
+                for (parent, parent_tree) in &parent_trees {
+                    if claims.is_empty() {
+                        break;
+                    }
+                    let sources = copy_sources(
+                        self,
+                        &common,
+                        tree,
+                        *parent_tree,
+                        &source.path,
+                        level >= 3 || (level >= 2 && created),
+                    )?;
+                    for (other, id) in sources {
+                        if claims.is_empty() {
+                            break;
+                        }
+                        let previous =
+                            read_file(&mut objects, &mut cached_files, id, &mut byte_count)?;
+                        let passed = walk.blocks(&previous, &file, &mut claims, threshold)?;
+                        if !passed.is_empty() {
+                            pending.push((
+                                Source {
+                                    commit: *parent,
+                                    path: other,
+                                },
+                                previous,
+                                passed,
+                            ));
+                        }
+                    }
+                }
+            }
+            if options.ignore_revs.contains(&source.commit) && !claims.is_empty() {
+                if let (Some((parent, _)), Some(previous)) = (candidates.first(), loaded.first()) {
+                    let passed = walk.guess(previous, &file, &mut claims)?;
+                    pending.push((parent.clone(), Arc::clone(previous), passed));
+                }
+                for &(_, destination) in &claims {
+                    walk.mark(destination, UNBLAMABLE);
+                }
             }
             if !claims.is_empty() {
                 let origin = *origins.entry(source.clone()).or_insert_with(|| {
@@ -276,6 +697,7 @@ impl Repository {
                         previous: candidates
                             .first()
                             .map(|(source, _)| (source.commit, source.path.clone())),
+                        contents: None,
                     });
                     index
                 });
@@ -284,17 +706,53 @@ impl Repository {
                 }
             }
         }
-        for (i, owner) in slice.zip(owners) {
+        for ((i, owner), mark) in slice.zip(owners).zip(walk.marks) {
             let (origin, original) = owner.ok_or_else(|| store_corrupt("Unassigned blame line"))?;
             blame.lines.push(Line {
                 origin,
                 original: original + 1,
                 final_number: i + 1,
                 text: tip_file.line(i).to_vec(),
+                ignored: mark & IGNORED != 0,
+                unblamable: mark & UNBLAMABLE != 0,
             });
         }
         Ok((blame, steps))
     }
+}
+
+/// Regular files of `parent` that `-C` may copy from, in path order.
+fn copy_sources(
+    repo: &Repository,
+    common: &crate::fsx::Anchor,
+    child: ObjectId,
+    parent: ObjectId,
+    path: &[u8],
+    every_file: bool,
+) -> Result<Vec<(Vec<u8>, ObjectId)>, Error> {
+    let changed: HashMap<Vec<u8>, ObjectId> = if every_file {
+        HashMap::new()
+    } else {
+        repo.tree_entries_at(common, child)?
+            .into_iter()
+            .map(|entry| (entry.path, entry.id))
+            .collect()
+    };
+    let mut sources: Vec<_> = repo
+        .tree_entries_at(common, parent)?
+        .into_iter()
+        .filter(|entry| {
+            matches!(entry.mode, 0o100644 | 0o100755)
+                && entry.path != path
+                && (every_file || changed.get(&entry.path) != Some(&entry.id))
+        })
+        .map(|entry| (entry.path, entry.id))
+        .collect();
+    if sources.len() > MAX_COPY_SOURCES {
+        return Err(Error::UnsupportedHistory("blame copy source limit"));
+    }
+    sources.sort();
+    Ok(sources)
 }
 
 fn read_commit(
@@ -384,7 +842,7 @@ fn renamed_file(
             continue;
         }
         let old = File::new(entry.id, data)?;
-        let retained = line_matches(&old, file)?
+        let retained = line_matches(&old, file, false)?
             .into_iter()
             .flatten()
             .map(|i| old.lines[i].len())
@@ -424,15 +882,68 @@ fn read_file(
     })
 }
 
-fn line_matches(old: &File, new: &File) -> Result<Vec<Option<usize>>, Error> {
-    let (a, b) = (old.lines.len(), new.lines.len());
+/// Move each unmatched group as far down as equal lines allow, so a block of
+/// changes ends where Git's compacted diff ends it. Insertions slide on the
+/// new side and deletions on the old side; both keep the alignment minimal.
+fn slide_down(mapping: &mut [Option<usize>], old: &[Cow<'_, [u8]>], new: &[Cow<'_, [u8]>]) {
+    // A new line `start` is unmatched and the next matched line repeats it.
+    let mut start = 0;
+    while start < mapping.len() {
+        if mapping[start].is_some() {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < mapping.len() && mapping[end].is_none() {
+            end += 1;
+        }
+        if end < mapping.len() && new[start] == new[end] {
+            mapping[start] = mapping[end].take();
+            start += 1;
+        } else {
+            start = end;
+        }
+    }
+    // An old line is unmatched before a matched old line with equal content.
+    let mut owner = vec![None; old.len()];
+    for (line, parent) in mapping.iter().enumerate() {
+        if let Some(parent) = parent {
+            owner[*parent] = Some(line);
+        }
+    }
+    let mut start = 0;
+    while start < owner.len() {
+        if owner[start].is_some() {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < owner.len() && owner[end].is_none() {
+            end += 1;
+        }
+        if end < owner.len() && old[start] == old[end] {
+            if let Some(line) = owner[end].take() {
+                mapping[line] = Some(start);
+                owner[start] = Some(line);
+            }
+            start += 1;
+        } else {
+            start = end;
+        }
+    }
+}
+
+fn line_matches(old: &File, new: &File, whitespace: bool) -> Result<Vec<Option<usize>>, Error> {
+    let old_keys = old.keys(whitespace);
+    let new_keys = new.keys(whitespace);
+    let (a, b) = (old_keys.len(), new_keys.len());
     let mut mapping = vec![None; b];
     let common = a.min(b);
     let front = (0..common)
-        .take_while(|&i| old.line(i) == new.line(i))
+        .take_while(|&i| old_keys[i] == new_keys[i])
         .count();
     let back = (0..common - front)
-        .take_while(|&i| old.line(a - i - 1) == new.line(b - i - 1))
+        .take_while(|&i| old_keys[a - i - 1] == new_keys[b - i - 1])
         .count();
     for (i, slot) in mapping[..front].iter_mut().enumerate() {
         *slot = Some(i);
@@ -443,8 +954,19 @@ fn line_matches(old: &File, new: &File) -> Result<Vec<Option<usize>>, Error> {
     if (a - front - back).saturating_mul(b - front - back) > 16_000_000 {
         return Err(store_corrupt("Blame line alignment limit exceeded"));
     }
-    let old: Vec<_> = (front..a - back).map(|i| old.line(i)).collect();
-    let new: Vec<_> = (front..b - back).map(|i| new.line(i)).collect();
+    // Align the reversed middle so equal-cost choices keep later old lines,
+    // deleting before inserting as Git's line diff does.
+    let old: Vec<&[u8]> = old_keys[front..a - back]
+        .iter()
+        .rev()
+        .map(AsRef::as_ref)
+        .collect();
+    let new: Vec<&[u8]> = new_keys[front..b - back]
+        .iter()
+        .rev()
+        .map(AsRef::as_ref)
+        .collect();
+    let (old_len, new_len) = (old.len(), new.len());
     for op in capture_diff_slices(Algorithm::Myers, &old, &new) {
         if let DiffOp::Equal {
             old_index,
@@ -453,10 +975,12 @@ fn line_matches(old: &File, new: &File) -> Result<Vec<Option<usize>>, Error> {
         } = op
         {
             for offset in 0..len {
-                mapping[front + new_index + offset] = Some(front + old_index + offset);
+                mapping[front + new_len - 1 - (new_index + offset)] =
+                    Some(front + old_len - 1 - (old_index + offset));
             }
         }
     }
+    slide_down(&mut mapping, &old_keys, &new_keys);
     Ok(mapping)
 }
 
@@ -500,7 +1024,8 @@ mod tests {
             fs::write(root.join("file"), edited)?;
             git(root, &["commit", "-qam", "insert"])?;
             let repo = Repository::discover(root)?;
-            let (blame, visits) = repo.blame_with_work(Some(BStr::new(b"HEAD")), b"file", None)?;
+            let (blame, visits) =
+                repo.blame_with_work(Some(BStr::new(b"HEAD")), b"file", &BlameOptions::default())?;
             assert_eq!(blame.lines.len(), count + 1);
             let inserted = &blame.lines[count / 2];
             assert_eq!(inserted.text, b"new line\n");

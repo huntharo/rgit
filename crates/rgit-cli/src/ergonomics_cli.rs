@@ -104,6 +104,9 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
         return Ok(None);
     };
     let repo = Repository::discover_history(directory)?;
+    // Listings can run to millions of lines; write them in large blocks
+    // rather than one system call per line.
+    let out = &mut std::io::BufWriter::with_capacity(64 * 1024, out);
     let code = match command {
         ListingCommand::ShowRef(args) => show_ref(&repo, args, out)?,
         ListingCommand::LsFiles(args) => {
@@ -179,6 +182,7 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
             0
         }
     };
+    out.flush()?;
     Ok(Some(code))
 }
 

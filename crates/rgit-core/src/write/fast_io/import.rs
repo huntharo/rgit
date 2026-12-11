@@ -4,6 +4,7 @@ use std::{
     path::Path,
 };
 
+use rgit_kernel::object::identity_forbidden_byte;
 use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
 use rgit_kernel::refname::validate_refname;
 
@@ -757,7 +758,7 @@ fn signature(value: &[u8]) -> Result<(), Error> {
         .ok_or_else(|| invalid("missing fast-import email opener"))?;
     let bad_identity = |part: &[u8]| {
         part.iter()
-            .any(|byte| matches!(byte, 0 | b'<' | b'>' | b'\r'))
+            .any(|&byte| identity_forbidden_byte(byte) || byte == b'\r')
     };
     let date = value[end + 1..]
         .strip_prefix(b" ")

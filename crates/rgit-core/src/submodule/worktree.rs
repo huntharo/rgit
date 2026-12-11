@@ -131,7 +131,10 @@ impl<'a> GitlinkProbe<'a> {
             let report = child.status_report_at(
                 StatusOptions {
                     untracked,
-                    ignore_submodules: Some(ignore),
+                    // Nested modules keep their own `ignore` settings: the
+                    // parent's mode only decides how deeply this module is
+                    // scanned (PWR-504, matching Git).
+                    ignore_submodules: None,
                     ..StatusOptions::default()
                 },
                 self.depth + 1,

@@ -322,6 +322,14 @@ fn charge(budget: &mut usize, work: usize) -> Result<(), Error> {
     Ok(())
 }
 
+/// Escapes whose meaning depends on the platform regex library: GNU word and
+/// space classes (`\w`, `\s`), anchors (`\b`, `\<`, `` \` ``), macOS enhanced
+/// classes (`\d`) and back-references. A literal reading would silently select
+/// different lines than Git, so callers refuse them.
+fn platform_escape(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'<' | b'>' | b'`' | b'\'')
+}
+
 fn word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
@@ -388,10 +396,9 @@ impl Pattern {
                 }
                 b'\\' => {
                     let (&escaped, tail) = rest.split_first().ok_or_else(invalid)?;
-                    if matches!(
-                        escaped,
-                        b'(' | b')' | b'{' | b'}' | b'+' | b'?' | b'|' | b'0'..=b'9'
-                    ) {
+                    if matches!(escaped, b'(' | b')' | b'{' | b'}' | b'+' | b'?' | b'|')
+                        || platform_escape(escaped)
+                    {
                         return Err(invalid());
                     }
                     rest = tail;

@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diff::{DiffChange, WorktreeRead, detect_renames, diff_blob};
 use crate::fsx::{Anchor, Kind};
-use crate::inspection::{entries, validate_path};
+use crate::inspection::validate_path;
+use crate::store::index::IndexView;
 use crate::{Error, IndexEntry, ObjectId, Rename, Repository};
 
 mod cache_tree;
@@ -165,27 +166,47 @@ impl Repository {
         let wt = self.worktree_anchor()?;
         let git = self.git_dir_anchor()?;
         let common = self.common_anchor()?;
-        let state = self.read_index_anchored(&git)?;
-        let verification = Verification::read(self)?;
         let hash = self.object_hash();
-        let entries = entries(&state);
-        let (head_name, head_id) = self.inner.head_reference()?;
-        let id = head_id.map(ObjectId::from);
-        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
-        let head = match id {
-            Some(id) => {
+        // Resolve HEAD's tree on this thread while a large index is hashed
+        // and decoded on another; neither depends on the other.
+        let verification = Verification::read(self)?;
+        // Index-only work runs beside the checksum; the untracked cache is
+        // prepared only when it can answer this query.
+        let ignorecase = self.config_bool("core.ignorecase")?.unwrap_or(false);
+        let untracked_cache = matches!(verification, Verification::StatCache)
+            && matches!(options.untracked, UntrackedMode::Normal)
+            && !options.ignored;
+        let slot = std::sync::OnceLock::new();
+        let (index, head_tree, analysis) = self.read_index_view_into(
+            &git,
+            &slot,
+            || -> Result<_, Error> {
+                let (head_name, head_id) = self.inner.head_reference()?;
+                let id = head_id.map(ObjectId::from);
+                let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+                let root = id.map(|id| objects.tree_id(id, hash)).transpose()?;
+                Ok((head_name, id, objects, root))
+            },
+            |index| {
                 // Without a usable `TREE` extension, hashing the index's
                 // trees is far cheaper than reading all of HEAD's.
-                let cache_tree = match state
-                    .extensions
-                    .cache_tree
-                    .as_deref()
+                let cache_tree = match index
+                    .extension(b"TREE")
                     .and_then(|data| cache_tree::CacheTree::parse(data, hash))
                 {
-                    Some(cache_tree) => cache_tree,
-                    None => cache_tree::CacheTree::from_index(&entries, hash)?,
+                    Some(cache_tree) => Ok(cache_tree),
+                    None => cache_tree::CacheTree::from_index(index, hash),
                 };
-                cache_tree::head_view(&mut objects, id, hash, &entries, Some(&cache_tree))?
+                let prepared = untracked_cache
+                    .then(|| crate::status::untracked_cache::prepare(index, hash, ignorecase));
+                (cache_tree, prepared)
+            },
+        )?;
+        let (head_name, id, mut objects, root) = head_tree?;
+        let (cache_tree, prepared) = analysis;
+        let head = match root {
+            Some(root) => {
+                cache_tree::head_view(&mut objects, root, hash, index, Some(&cache_tree?))?
             }
             None => cache_tree::HeadView::empty(),
         };
@@ -197,35 +218,51 @@ impl Repository {
         let mut ignore_modes = BTreeMap::new();
         // Gitlinks inside directories the cache-tree shares with HEAD are
         // also index rows, so HEAD's remaining rows and the index cover all.
-        for entry in head.entries.iter().chain(&entries) {
-            if entry.mode == GITLINK && entry.stage == 0 && !ignore_modes.contains_key(&entry.path)
-            {
+        let gitlinks = head
+            .entries
+            .iter()
+            .filter(|entry| entry.mode == GITLINK && entry.stage == 0)
+            .map(|entry| entry.path.as_slice())
+            .chain(
+                (0..index.len())
+                    .filter(|&position| {
+                        index.mode(position) == GITLINK && index.stage(position) == 0
+                    })
+                    .map(|position| index.path(position)),
+            );
+        for path in gitlinks {
+            if !ignore_modes.contains_key(path) {
                 let probe = match &mut probe {
                     Some(probe) => probe,
                     None => probe.insert(GitlinkProbe::new(self, depth)?),
                 };
-                let mode = probe.ignore_for(
-                    &entry.path,
-                    options.ignore_submodules,
-                    IgnoreSubmodules::None,
-                )?;
-                ignore_modes.insert(entry.path.clone(), mode);
+                let mode =
+                    probe.ignore_for(path, options.ignore_submodules, IgnoreSubmodules::None)?;
+                ignore_modes.insert(path.to_vec(), mode);
             }
         }
         let hidden = |path: &[u8]| ignore_modes.get(path) == Some(&IgnoreSubmodules::All);
-        let mut staged = staged_against(&head, &entries)
+        let mut staged = staged_against(&head, index)
             .into_iter()
             .filter(|(path, _)| !hidden(path))
             .map(diff_entry)
             .collect::<Vec<_>>();
-        let mut worktree = WorktreeRead::new_lazy(self, &wt, &common, &entries)?;
-        let monitor = crate::fsmonitor::precise(self, &git, state.fsmonitor.as_ref());
+        let mut worktree = WorktreeRead::new_lazy(
+            self,
+            &wt,
+            &common,
+            index
+                .iter()
+                .filter(|entry| entry.path.ends_with(b".gitattributes"))
+                .map(|entry| entry.to_index_entry()),
+        )?;
+        let monitor = crate::fsmonitor::precise(self, &git, index.fsmonitor());
         // Reported paths always recheck metadata while reading content.
         worktree.set_monitor(monitor.clone().unwrap_or_default());
         let trust = match verification {
             Verification::StatCache => Some(Trust::new(
                 self,
-                &state,
+                index,
                 monitor.as_ref(),
                 worktree.ignorecase,
             )?),
@@ -249,8 +286,10 @@ impl Repository {
                         self,
                         &wt,
                         &common,
-                        &state,
-                        &entries,
+                        index,
+                        prepared
+                            .as_ref()
+                            .map(|prepared| (ignorecase, prepared.as_ref())),
                         &mut worktree,
                     )?
                 }
@@ -262,8 +301,8 @@ impl Repository {
                     let walk = walk_worktree_with(&wt, |directory, handle, listing| {
                         worktree.read_listed(handle, directory, listing)
                     })?;
-                    untracked_paths_filtered(
-                        &entries,
+                    untracked_paths_of(
+                        (0..index.len()).map(|position| index.path(position)),
                         options.untracked,
                         options.ignored,
                         &walk,
@@ -284,14 +323,27 @@ impl Repository {
             mode: 0,
             id: ObjectId::null(hash),
         };
-        for (position, entry) in entries.iter().enumerate() {
-            if entry.stage != 0 {
-                let slots = conflicts.entry(entry.path.as_slice()).or_insert([None; 3]);
-                slots[(entry.stage - 1) as usize] = Some(entry);
+        for position in 0..index.len() {
+            // Most rows of a monitored worktree need no more than this.
+            if let Some(trust) = &trust
+                && index.mode(position) != GITLINK
+                && index.plain(position)
+                && trust.monitor_clean(position, index.path(position))
+            {
                 continue;
             }
-            if entry.mode == GITLINK && !entry.intent_to_add {
-                let ignore = ignore_modes.get(&entry.path).copied().unwrap_or_default();
+            let Some(row) = index.get(position) else {
+                continue;
+            };
+            if row.stage != 0 {
+                let slots = conflicts.entry(row.path).or_insert([None, None, None]);
+                if let Some(slot) = slots.get_mut(usize::from(row.stage - 1)) {
+                    *slot = Some(row.to_index_entry());
+                }
+                continue;
+            }
+            if row.mode == GITLINK && !row.intent_to_add {
+                let ignore = ignore_modes.get(row.path).copied().unwrap_or_default();
                 if ignore == IgnoreSubmodules::All {
                     continue;
                 }
@@ -299,23 +351,30 @@ impl Repository {
                     Some(probe) => probe,
                     None => probe.insert(GitlinkProbe::new(self, depth)?),
                 };
-                match probe.observe(&entry.path, ignore)? {
+                // Without untracked files (`-uno`), untracked content inside a
+                // submodule is not reported either, as in Git (PWR-504).
+                let scan = if matches!(options.untracked, UntrackedMode::None) {
+                    ignore.max(IgnoreSubmodules::Untracked)
+                } else {
+                    ignore
+                };
+                match probe.observe(row.path, scan)? {
                     GitlinkObservation::Missing => {
-                        working_modes.insert(entry.path.as_slice(), 0);
-                        unstaged.push(diff_entry((entry.path.clone(), b'D')));
+                        working_modes.insert(row.path, 0);
+                        unstaged.push(diff_entry((row.path.to_vec(), b'D')));
                         continue;
                     }
                     GitlinkObservation::Unpopulated => continue,
                     GitlinkObservation::Populated(observed) => {
                         let flags = SubmoduleFlags {
-                            commit_changed: observed.head != entry.id,
+                            commit_changed: observed.head != row.id,
                             modified: observed.modified,
                             untracked: observed.untracked,
                         };
                         if flags != SubmoduleFlags::default() {
-                            working_modes.insert(entry.path.as_slice(), GITLINK);
-                            submodules.insert(entry.path.as_slice(), flags);
-                            unstaged.push(diff_entry((entry.path.clone(), b'M')));
+                            working_modes.insert(row.path, GITLINK);
+                            submodules.insert(row.path, flags);
+                            unstaged.push(diff_entry((row.path.to_vec(), b'M')));
                         }
                         continue;
                     }
@@ -323,38 +382,43 @@ impl Repository {
                 }
             }
             // Gitlinks are never trusted from stat data.
-            if entry.mode != GITLINK
+            if row.mode != GITLINK
                 && let Some(trust) = &trust
-                && trust.unchanged(position, entry, &state.entries[position].stat, &mut dirs)
+                && trust.unchanged(position, &row, &mut dirs)
             {
                 continue;
             }
-            if let Some((code, version)) = worktree.change(entry)? {
-                working_modes.insert(
-                    entry.path.as_slice(),
-                    version.as_ref().map_or(0, |version| version.mode),
-                );
+            let entry = row.to_index_entry();
+            if let Some((code, version)) = worktree.change(&entry)? {
+                working_modes.insert(row.path, version.as_ref().map_or(0, |version| version.mode));
                 if options.rename_threshold.is_some()
                     && code == b'A'
                     && let Some(version) = version
                 {
-                    added_versions.insert(entry.path.as_slice(), version);
+                    added_versions.insert(row.path, version);
                 }
-                unstaged.push(diff_entry((entry.path.clone(), code)));
+                unstaged.push(diff_entry((entry.path, code)));
             }
         }
         drop(dirs);
         let mut pairs = BTreeMap::new();
         if let Some(threshold) = options.rename_threshold {
-            let old: BTreeMap<&[u8], &IndexEntry> = staged
+            let old_rows: Vec<IndexEntry> = staged
                 .iter()
-                .filter_map(|change| head.get(&change.path, &entries))
+                .filter_map(|change| head.get(&change.path, index))
+                .collect();
+            let old: BTreeMap<&[u8], &IndexEntry> = old_rows
+                .iter()
                 .map(|entry| (entry.path.as_slice(), entry))
                 .collect();
-            let index: BTreeMap<&[u8], &IndexEntry> = staged
+            let index_rows: Vec<IndexEntry> = staged
                 .iter()
                 .chain(&unstaged)
-                .filter_map(|change| stage_zero_entry(&entries, &change.path))
+                .filter_map(|change| index.stage_zero(&change.path))
+                .map(|entry| entry.to_index_entry())
+                .collect();
+            let index: BTreeMap<&[u8], &IndexEntry> = index_rows
+                .iter()
                 .map(|entry| (entry.path.as_slice(), entry))
                 .collect();
             let renames = detect_renames(&staged, &old, &index, threshold, |entry| {
@@ -408,17 +472,21 @@ impl Repository {
                 .as_ref()
                 .map_or(path.as_slice(), |rename| &rename.from);
             let index_path = if y == b'R' { source } else { path.as_slice() };
-            let index_entry = stage_zero_entry(&entries, index_path);
+            let index_entry = index.stage_zero(index_path);
             let index_mode = index_entry.map_or(0, |entry| entry.mode);
             tracked.insert(
                 path.clone(),
                 TrackedStatus {
                     head: head
-                        .get(source, &entries)
-                        .map_or(absent, |entry| entry.into()),
-                    index: index_entry
-                        .filter(|entry| !entry.intent_to_add)
-                        .map_or(absent, |entry| entry.into()),
+                        .get(source, index)
+                        .map_or(absent, |entry| (&entry).into()),
+                    index: index_entry.filter(|entry| !entry.intent_to_add).map_or(
+                        absent,
+                        |entry| StatusVersion {
+                            mode: entry.mode,
+                            id: entry.id,
+                        },
+                    ),
                     worktree_mode: working_modes
                         .get(path.as_slice())
                         .copied()
@@ -451,6 +519,7 @@ impl Repository {
             if let Some(entry) = stages.iter().flatten().next() {
                 mode = worktree.version(entry)?.map_or(0, |version| version.mode);
             }
+            let stages = stages.map(|entry| entry.as_ref().map_or(absent, StatusVersion::from));
             tracked.insert(
                 path.to_vec(),
                 TrackedStatus {
@@ -462,7 +531,7 @@ impl Repository {
                     head: absent,
                     index: absent,
                     worktree_mode: mode,
-                    stages: Some(stages.map(|entry| entry.map_or(absent, StatusVersion::from))),
+                    stages: Some(stages),
                     rename: None,
                     submodule: None,
                 },
@@ -554,42 +623,30 @@ impl Repository {
     }
 }
 
-/// The stage-zero row for `path` in sorted index rows.
-fn stage_zero_entry<'a>(entries: &'a [IndexEntry], path: &[u8]) -> Option<&'a IndexEntry> {
-    let position = entries.partition_point(|entry| entry.path.as_slice() < path);
-    entries
-        .get(position)
-        .filter(|entry| entry.path == path && entry.stage == 0)
-}
-
-/// `staged_changes` as a merge of sorted HEAD rows with the index rows
-/// outside ranges the cache-tree proved identical to HEAD.
-fn staged_against(head: &cache_tree::HeadView, index: &[IndexEntry]) -> Vec<(Vec<u8>, u8)> {
-    let rows = head.outside_shared(index);
-    let old = &head.entries;
-    let (mut a, mut b) = (0, 0);
+fn staged_against(head: &cache_tree::HeadView, index: &IndexView) -> Vec<(Vec<u8>, u8)> {
+    let mut rows = head.outside_shared(index.len()).peekable();
+    let mut old = head.entries.iter().peekable();
     let mut changes = Vec::new();
-    while a < rows.len() || b < old.len() {
-        let path = match (rows.get(a), old.get(b)) {
-            (Some(row), Some(head)) => row.path.as_slice().min(head.path.as_slice()),
-            (Some(row), None) => row.path.as_slice(),
+    loop {
+        let path = match (rows.peek(), old.peek()) {
+            (Some(&row), Some(head)) => index.path(row).min(head.path.as_slice()),
+            (Some(&row), None) => index.path(row),
             (None, Some(head)) => head.path.as_slice(),
             (None, None) => break,
         };
         let mut staged = None;
         let mut conflicted = false;
-        while let Some(row) = rows.get(a).filter(|row| row.path == path) {
-            if row.stage != 0 {
+        while let Some(&row) = rows.peek()
+            && index.path(row) == path
+        {
+            if index.stage(row) != 0 {
                 conflicted = true;
-            } else if !row.intent_to_add {
-                staged = Some(*row);
+            } else if !index.intent_to_add(row) {
+                staged = index.get(row);
             }
-            a += 1;
+            rows.next();
         }
-        let before = old.get(b).filter(|head| head.path == path);
-        if before.is_some() {
-            b += 1;
-        }
+        let before = old.next_if(|head| head.path == path);
         if conflicted {
             continue;
         }
@@ -786,8 +843,8 @@ pub(crate) fn untracked_paths(
     ignorecase: bool,
     is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
 ) -> Result<OtherPaths, Error> {
-    untracked_paths_filtered(
-        entries,
+    untracked_paths_of(
+        entries.iter().map(|entry| entry.path.as_slice()),
         mode,
         include_ignored,
         walk,
@@ -809,27 +866,54 @@ pub(crate) fn untracked_paths_filtered(
     is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
     filter: Option<&crate::pathspec::Pathspecs<'_>>,
 ) -> Result<OtherPaths, Error> {
+    untracked_paths_of(
+        entries.iter().map(|entry| entry.path.as_slice()),
+        mode,
+        include_ignored,
+        walk,
+        ignorecase,
+        is_ignored,
+        filter,
+    )
+}
+
+/// `untracked_paths` for any tracked paths. Keys borrow the paths unless
+/// case folding changes them. With a pathspec filter, a wholly untracked
+/// directory collapses only where the filter selects the whole directory;
+/// below it, selected files are listed individually.
+pub(crate) fn untracked_paths_of<'a>(
+    paths: impl IntoIterator<Item = &'a [u8]>,
+    mode: UntrackedMode,
+    include_ignored: bool,
+    walk: &[WalkEntry],
+    ignorecase: bool,
+    is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
+    filter: Option<&crate::pathspec::Pathspecs<'_>>,
+) -> Result<OtherPaths, Error> {
     if matches!(mode, UntrackedMode::None) {
         return Ok((BTreeSet::new(), BTreeSet::new()));
     }
-    let indexed: BTreeSet<_> = entries
-        .iter()
-        .map(|entry| untracked_key(&entry.path, ignorecase))
+    let mut indexed: Vec<Cow<'a, [u8]>> = paths
+        .into_iter()
+        .map(|path| untracked_cache::fold_key(path, ignorecase))
         .collect();
+    indexed.sort_unstable();
+    indexed.dedup();
     classify_untracked_filtered(
         mode,
         include_ignored,
         walk,
         ignorecase,
         false,
-        |key| indexed.contains(key),
-        |prefix| {
+        |key| {
             indexed
-                .range::<[u8], _>((
-                    std::ops::Bound::Included(prefix),
-                    std::ops::Bound::Unbounded,
-                ))
-                .next()
+                .binary_search_by(|probe| probe.as_ref().cmp(key))
+                .is_ok()
+        },
+        |prefix| {
+            let start = indexed.partition_point(|probe| probe.as_ref() < prefix);
+            indexed
+                .get(start)
                 .is_some_and(|candidate| candidate.starts_with(prefix))
         },
         is_ignored,
@@ -837,9 +921,6 @@ pub(crate) fn untracked_paths_filtered(
     )
 }
 
-/// Classify walk rows below a directory that is ignored when
-/// `root_ignored`. `is_tracked` receives a folded path; `has_tracked_below`
-/// a folded directory path with a trailing slash.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_untracked(
     mode: UntrackedMode,

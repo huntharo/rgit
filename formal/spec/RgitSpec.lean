@@ -22,6 +22,9 @@ import RgitSpec.Filter
 import RgitSpec.Interactive
 import RgitSpec.RepositoryLifecycle
 import RgitSpec.Bundle
+import RgitSpec.ConfigSyntax
+import RgitSpec.ObjectRecords
 import RgitSpec.RefFormat
 import RgitSpec.Submodule
 import RgitSpec.ResolveUndo
+import RgitSpec.AlternatesAtomic

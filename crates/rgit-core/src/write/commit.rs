@@ -10,6 +10,8 @@
 
 use std::collections::HashSet;
 
+use rgit_kernel::object::identity_forbidden_byte;
+
 use super::branch::{boxed, is_parent};
 use crate::inspection::{StoredEntry, object_link};
 use crate::reftable::{
@@ -1031,7 +1033,7 @@ struct TreeItem {
 /// does not fit `±HHMM`. Values are written verbatim, without C Git's
 /// trimming of surrounding punctuation and whitespace.
 pub(super) fn validate_signature(signature: &Signature) -> Result<(), Error> {
-    let bad = |bytes: &[u8]| bytes.iter().any(|b| matches!(b, b'<' | b'>' | b'\n' | 0));
+    let bad = |bytes: &[u8]| bytes.iter().copied().any(identity_forbidden_byte);
     if bad(&signature.name) || bad(&signature.email) {
         return Err(invalid_input(
             "identity name or email contains '<', '>', newline or NUL",

@@ -23,8 +23,8 @@ pub(crate) fn approve_submodule_remote(repo: &Repository, url: &[u8]) -> Result<
 }
 pub(crate) use local::path as submodule_remote_path;
 pub use transfer::{
-    CloneOptions, FetchOptions, FetchOutcome, PullPolicy, TagDifference, clone, clone_with, fetch,
-    fetch_with, prune, pull, pull_with_hooks, remote_names,
+    CloneOptions, CloneReference, FetchOptions, FetchOutcome, PullPolicy, TagDifference, clone,
+    clone_with, fetch, fetch_with, prune, pull, pull_with_hooks, remote_names,
 };
 pub(crate) use transfer::{ModuleSelection, clone_submodule, fetch_submodule, prefetch};
 mod ssh;

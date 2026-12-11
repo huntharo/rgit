@@ -249,7 +249,7 @@ pub fn run(
                 write_local_env_vars(out)?;
                 0
             }
-            _ => rev_parse(&discover()?, directory, out, &args.args)?,
+            _ => rev_parse(&discover()?, directory, overrides, out, &args.args)?,
         },
         Command::Metadata(MetadataCommand::SymbolicRef(args)) => {
             symbolic_ref(&discover()?, out, args)?
@@ -496,6 +496,7 @@ fn write_local_env_vars(out: &mut impl Write) -> Result<()> {
 fn rev_parse(
     repo: &Repository,
     directory: &Path,
+    overrides: &[OsString],
     out: &mut impl Write,
     args: &[OsString],
 ) -> Result<u8> {
@@ -615,7 +616,9 @@ fn rev_parse(
             }
             (true, b"--git-path") => {
                 let path = args.next().ok_or("--git-path requires an argument")?;
-                write_git_path(repo, directory, worktree, path_format, os_bytes(path)?, out)?;
+                let path = os_bytes(path)?;
+                let hooks = configured_hooks(repo, directory, overrides, path)?;
+                write_git_path(repo, directory, worktree, path_format, path, hooks, out)?;
                 false
             }
             (true, b"--show-superproject-working-tree") => {
@@ -719,14 +722,80 @@ fn rev_parse(
     Ok(0)
 }
 
+/// Git resolves `hooks` beneath `core.hooksPath` when it is configured.
+/// Returns the interpolated directory and the rest of the path after `hooks`.
+fn configured_hooks<'a>(
+    repo: &Repository,
+    directory: &Path,
+    overrides: &[OsString],
+    path: &'a [u8],
+) -> Result<Option<(Vec<u8>, &'a [u8])>> {
+    let Some(rest) = path
+        .strip_prefix(b"hooks")
+        .filter(|rest| rest.is_empty() || rest.starts_with(b"/"))
+    else {
+        return Ok(None);
+    };
+    let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
+    let Some(value) = settings
+        .iter()
+        .rev()
+        .find(|setting| {
+            let entry = &setting.entry;
+            entry.section.as_ref() == b"core"
+                && entry.subsection.is_none()
+                && entry.name == b"hookspath"
+        })
+        .and_then(|setting| setting.entry.value.as_deref())
+    else {
+        return Ok(None);
+    };
+    let value = if value.starts_with(b"~/") {
+        git_path_bytes(&rgit_core::store::config_stack::interpolate_path(
+            value,
+            rgit_core::store::config_stack::home().as_deref(),
+        )?)?
+        .into_owned()
+    } else {
+        value.to_vec()
+    };
+    Ok(Some((value, rest)))
+}
+
 fn write_git_path(
     repo: &Repository,
     directory: &Path,
     worktree: Option<&Path>,
     format: Option<PathFormat>,
     path: &[u8],
+    hooks: Option<(Vec<u8>, &[u8])>,
     out: &mut impl Write,
 ) -> Result<()> {
+    if let Some((hooks, rest)) = &hooks
+        && format.is_none()
+    {
+        // Git appends the rest of the path to the configured spelling.
+        let relative = git_relative(&crate::native_path(hooks)?);
+        if relative && let Some(root) = worktree.filter(|&root| root != directory) {
+            let up = relative_path(directory, root);
+            let up = git_path_bytes(&up)?;
+            out.write_all(&up)?;
+            if !up.ends_with(b"/") {
+                out.write_all(b"/")?;
+            }
+        }
+        out.write_all(hooks)?;
+        out.write_all(rest)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    let hooks_path = hooks
+        .as_ref()
+        .map(|(hooks, rest)| -> Result<_> {
+            let suffix = rest.strip_prefix(b"/").unwrap_or(rest);
+            Ok((crate::native_path(hooks)?, suffix))
+        })
+        .transpose()?;
     let override_key = match path {
         b"index" => Some(("GIT_INDEX_FILE", &b""[..])),
         b"info/grafts" => Some(("GIT_GRAFT_FILE", &b""[..])),
@@ -735,16 +804,18 @@ fn write_git_path(
             .strip_prefix(b"objects/")
             .map(|suffix| ("GIT_OBJECT_DIRECTORY", suffix)),
     };
-    let override_path = override_key.and_then(|(var, suffix)| {
-        std::env::var_os(var)
-            .filter(|value| !value.is_empty())
-            .map(|value| (PathBuf::from(value), suffix))
+    let override_path = hooks_path.or_else(|| {
+        override_key.and_then(|(var, suffix)| {
+            std::env::var_os(var)
+                .filter(|value| !value.is_empty())
+                .map(|value| (PathBuf::from(value), suffix))
+        })
     });
     // Default output retains the spelling supplied by the environment.
     if format.is_none()
         && let Some((value, suffix)) = &override_path
     {
-        if value.is_relative()
+        if git_relative(value)
             && let Some(root) = worktree.filter(|&root| root != directory)
         {
             out.write_all(&git_path_bytes(&relative_path(directory, root))?)?;
@@ -761,8 +832,13 @@ fn write_git_path(
         writeln!(out)?;
         return Ok(());
     }
+    let relative_override = override_path.as_ref().map(|(value, _)| git_relative(value));
     let (base, suffix) = if let Some((value, suffix)) = override_path {
-        let base = worktree.unwrap_or(directory).join(value);
+        let base = if git_relative(&value) {
+            worktree.unwrap_or(directory).join(value)
+        } else {
+            value
+        };
         (base, (!suffix.is_empty()).then_some(suffix))
     } else {
         let root = dunce::canonicalize(repo.git_path_root(path))?;
@@ -787,11 +863,22 @@ fn write_git_path(
     }
     if let Some(format) = format {
         let path = crate::native_path(&bytes)?;
-        let path = if matches!(format, PathFormat::Absolute)
-            || worktree.is_some()
-            || directory == repo.git_dir()
-        {
-            normalize_git_path(&path)
+        // Git resolves (and so normalizes) a relative result only when the
+        // path was spelled relatively: a relative override or hooks path, a
+        // git directory found inside its worktree, or the git directory
+        // itself. A linked worktree's git directory and absolute overrides
+        // are already absolute, so their relative spelling stays verbatim.
+        let git = dunce::canonicalize(repo.git_dir())?;
+        let relative_spelling = match relative_override {
+            Some(relative) => relative && worktree.is_some(),
+            None => {
+                worktree.is_some_and(|root| git.starts_with(root)) || directory == repo.git_dir()
+            }
+        };
+        let path = if matches!(format, PathFormat::Absolute) || relative_spelling {
+            let path = normalize_git_path(&path);
+            reject_file_ancestors(&path)?;
+            path
         } else {
             path
         };
@@ -806,6 +893,34 @@ fn write_git_path(
     out.write_all(&bytes)?;
     writeln!(out)?;
     Ok(())
+}
+
+/// Git resolves these paths forgivingly: a missing tail is fine, but an
+/// existing non-directory before the last component makes the path invalid.
+fn reject_file_ancestors(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors().skip(1) {
+        match std::fs::metadata(ancestor) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!("Invalid path '{}': Not a directory", path.display()).into());
+            }
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Git treats a path as absolute when it starts with a directory separator or,
+/// on Windows, a drive prefix. Rust's `is_relative` also requires a drive on
+/// Windows, so `/dev/null` would otherwise be joined onto the current drive.
+fn git_relative(path: &Path) -> bool {
+    !path.has_root()
+        && !matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
 }
 
 fn normalize_git_path(path: &Path) -> PathBuf {
@@ -928,19 +1043,50 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
     }
 }
 
+/// The committer of an implicit reflog entry: the configured identity, with
+/// `rgit <rgit@localhost>` for a missing name or email.
+fn implicit_identity(repo: &Repository, now: i64) -> Result<rgit_core::write::Signature> {
+    let value = |variable: &str, key: &str, default: &[u8]| -> Result<Vec<u8>> {
+        Ok(match std::env::var_os(variable) {
+            Some(value) => os_bytes(&value)?.to_vec(),
+            None => repo.config_bytes(key).unwrap_or_else(|| default.to_vec()),
+        })
+    };
+    crate::identity_from_values(
+        "COMMITTER",
+        now,
+        Some(value("GIT_COMMITTER_NAME", "user.name", b"rgit")?),
+        Some(value(
+            "GIT_COMMITTER_EMAIL",
+            "user.email",
+            b"rgit@localhost",
+        )?),
+    )
+}
+
 fn symbolic_ref(repo: &Repository, out: &mut impl Write, args: &SymbolicRef) -> Result<u8> {
     let name = os_bytes(&args.name)?;
     if let Some(target) = args.target.as_deref().map(os_bytes).transpose()? {
         if args.delete {
             return Err("symbolic-ref -d accepts one name".into());
         }
-        // Like Git, a HEAD switch is logged without `-m` in a worktree
-        // repository unless core.logAllRefUpdates is false.
-        let implicit = (args.reason.is_none()
-            && name == b"HEAD"
-            && repo.work_dir().is_some()
-            && repo.config_bool("core.logallrefupdates")? != Some(false))
-        .then(OsString::new);
+        // Like Git, a HEAD switch is logged without `-m` when
+        // core.logAllRefUpdates is `always` or true, or unset in a worktree
+        // repository, or when HEAD already has a log (PWR-504).
+        let log_all = if repo
+            .config_bytes("core.logallrefupdates")
+            .is_some_and(|value| value.eq_ignore_ascii_case(b"always"))
+        {
+            true
+        } else {
+            repo.config_bool("core.logallrefupdates")?
+                .unwrap_or(!repo.is_bare())
+        };
+        // An existing HEAD log is always appended to, even when
+        // core.logAllRefUpdates is false, as in Git.
+        let logged =
+            name == b"HEAD" && (log_all || !repo.reflog(BStr::new(b"HEAD"), 1)?.1.is_empty());
+        let implicit = (args.reason.is_none() && logged).then(OsString::new);
         let log = args
             .reason
             .as_ref()
@@ -950,8 +1096,15 @@ fn symbolic_ref(repo: &Repository, out: &mut impl Write, args: &SymbolicRef) -> 
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_secs()
                     .try_into()?;
+                // An implicit entry never requires a configured identity:
+                // like `switch`, it falls back to rgit's reflog identity.
+                let committer = if args.reason.is_none() {
+                    implicit_identity(repo, now)?
+                } else {
+                    identity(repo, "COMMITTER", now)?
+                };
                 Ok::<_, Box<dyn std::error::Error>>(RefLog {
-                    committer: identity(repo, "COMMITTER", now)?,
+                    committer,
                     message: os_bytes(reason)?.to_vec(),
                 })
             })
