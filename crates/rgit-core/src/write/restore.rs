@@ -133,7 +133,16 @@ pub(super) fn prepare_index_with<'a>(
     records: &[rgit_kernel::resolve_undo::Record],
 ) -> Result<LockFile<'a>, Error> {
     let bytes = tree
-        .map(|tree| tree_index_with(repo, snapshot.bytes(), tree, records))
+        .map(|tree| {
+            crate::index_ext::policy::finish_with(
+                &repo.store,
+                &repo.git,
+                snapshot.bytes(),
+                tree_index_with(repo, snapshot.bytes(), tree, records)?,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
+            )
+        })
         .transpose()?;
     prepare_index_bytes(repo, snapshot, bytes.as_deref())
 }

@@ -455,11 +455,13 @@ fn unsafe_index_paths_and_inconsistent_entries_are_refused() -> Result {
 }
 
 #[test]
-fn split_indexes_fail_explicitly_and_sparse_indexes_expand() -> Result {
+fn split_indexes_resolve_or_fail_closed_and_sparse_indexes_expand() -> Result {
     let root = fixture("sha1")?;
     git(root.path(), &["update-index", "--split-index"])?;
-    refused(root.path(), &["ls-files"], Some("split index"))?;
-    // Refuse the link marker before attempting to load any shared index.
+    let listed = rgit(root.path(), &["ls-files", "-s"])?;
+    assert_eq!(listed.status.code(), Some(0), "{listed:?}");
+    assert_eq!(listed.stdout, git(root.path(), &["ls-files", "-s"])?.stdout);
+    // Without its verified shared base the link cannot be resolved.
     for entry in fs::read_dir(root.path().join(".git"))? {
         let entry = entry?;
         if entry
@@ -470,7 +472,7 @@ fn split_indexes_fail_explicitly_and_sparse_indexes_expand() -> Result {
             fs::remove_file(entry.path())?;
         }
     }
-    refused(root.path(), &["ls-files"], Some("split index"))?;
+    refused(root.path(), &["ls-files"], Some("shared index"))?;
     let sparse = fixture("sha1")?;
     for name in ["included/file", "excluded/file"] {
         let path = sparse.path().join(name);

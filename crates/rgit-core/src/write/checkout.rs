@@ -112,6 +112,18 @@ impl LocalRepository {
         self.switch_checkout(request, force, true, None)
     }
 
+    /// Journaled `checkout -b <name> <start>` for `stash branch`. Returns
+    /// false when it recovered an interrupted checkout instead, so the caller
+    /// must not continue against the state it planned for.
+    pub(super) fn checkout_new_branch(&self, name: &[u8], start: &[u8]) -> Result<bool, Error> {
+        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
+        if journal::recover(self)? {
+            return Ok(false);
+        }
+        self.switch_checkout(SwitchTarget::New { name, start }, false, true, None)?;
+        Ok(true)
+    }
+
     fn destination(
         &self,
         request: SwitchTarget<'_>,
@@ -290,7 +302,14 @@ impl LocalRepository {
         }));
         next.sort_unstable_by_key(|entry| entry.path);
         validate_names(self, next.iter().map(|entry| entry.path))?;
-        let bytes = encode_index(self.hash(), input.version, &next)?;
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.store,
+            &self.git,
+            snapshot.bytes(),
+            encode_index(self.hash(), input.version, &next)?,
+            crate::SplitRequest::Config,
+            crate::UntrackedRequest::Config,
+        )?;
         let db = self.store.object_database()?;
         let paths = updates.difference(&visibility.outside).cloned().collect();
         let mut checkout = Checkout::new(self, Some(wt), &source, &target, &paths, !force, &db)?;
@@ -676,11 +695,13 @@ impl LocalRepository {
             });
             validate_names(self, next.iter().map(|entry| entry.path))?;
             let records = input.resolve_undo.after_entries(&next);
-            Some(encode_index_with(
-                self.hash(),
-                input.version,
-                &next,
-                &records,
+            Some(crate::index_ext::policy::finish_with(
+                &self.store,
+                &self.git,
+                snapshot.bytes(),
+                encode_index_with(self.hash(), input.version, &next, &records)?,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
             )?)
         } else if recreated.values().any(|(_, restored)| *restored) {
             let mut next = input
@@ -709,11 +730,13 @@ impl LocalRepository {
                 (left.path, left.stage).cmp(&(right.path, right.stage))
             });
             let records = resolve_undo.after_entries(&next);
-            Some(encode_index_with(
-                self.hash(),
-                input.version,
-                &next,
-                &records,
+            Some(crate::index_ext::policy::finish_with(
+                &self.store,
+                &self.git,
+                snapshot.bytes(),
+                encode_index_with(self.hash(), input.version, &next, &records)?,
+                crate::SplitRequest::Config,
+                crate::UntrackedRequest::Config,
             )?)
         } else {
             None

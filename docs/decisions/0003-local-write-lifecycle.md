@@ -120,11 +120,29 @@ Pause uses `RGIT_FAILPOINT_READY` / `RGIT_FAILPOINT_RELEASE` file paths.
 | `read-tree.after-worktree` | worktree checkout completed, old index still visible |
 | `update-index.before-lock` | named blobs installed, index lock not yet taken |
 | `update-index.before-publish` | complete index lock content synced, before index rename |
+| `split-index.before-shared` | a new `sharedindex.<oid>` is complete and synced in its lock; the index and its lock are untouched |
+| `split-index.shared-published` | the new shared index is renamed into place and its directory synced; no index or index lock names it yet |
 | `integration.autosquash-before-resolved-ref` | resolved tree and replacement commit synced, journal ready to publish the resolved fold |
 | `commit.objects-written` | tree/commit synced, ref not yet locked |
 | `commit.ref-locked` | commit: `HEAD.lock` and ref lock held, expected value verified, nothing logged |
 | `ref.locked` | `update_ref`: locks held, expected value verified, nothing logged |
 | `ref.logged` | reflog lines appended under the locks, reference not yet renamed |
+| `stash.before-save` | stash objects synced; stash ref, log and index locks hold the new content, nothing renamed |
+| `stash.after-save` | stash ref and log published, worktree and index not yet cleaned |
+| `stash.after-worktree` | worktree cleaned (to HEAD, or to the index with `--keep-index`), index lock not yet renamed |
+| `stash.before-apply` | apply planned and index lock held, worktree and index unchanged |
+| `stash.after-apply` | worktree changes written, index lock not yet renamed, entry still listed |
+| `stash.before-drop` | stash ref/log locks (or the reftable list lock) hold the edited stack, nothing renamed |
+| `stash.branch-before-apply` | `stash branch`: new branch published and checked out at the stash base, entry unapplied and still listed, no locks held |
+| `stash.branch-before-drop` | `stash branch`: entry applied with its index, entry still listed, no locks held |
+
+`stash branch` refuses before its first write when the branch exists, the
+entry is missing, or any path the entry records differs from HEAD in the
+index or worktree. It then runs the journaled branch checkout, applies the
+entry with `--index` (which re-confirms the stash stack under the index
+lock), and drops the entry last under the stash ref/log compare-and-swap.
+An interruption never loses the entry: before application a fresh process
+finishes with `stash pop --index`; after it, with `stash drop`.
 
 ## CLI contract (integration owner)
 
@@ -349,3 +367,16 @@ state has the old logical values.
 | `transport.refs-locked` | All destination locks are held and expectations verified. Refs and objects are unchanged. |
 | `transport.atomic-packed-prepared` | Packed-refs holds the old logical values and shadowing loose refs are gone. Every ref still has its old value. |
 
+## Split index publication (PWR-489)
+
+A writer that keeps a split index first encodes the complete next index.
+When a new base is needed, the shared image is written to
+`sharedindex.<oid>.lock`, synced, renamed without replacement to
+`sharedindex.<oid>` and its directory synced. Only then is the main index,
+whose `link` names that object ID, written to `index.lock` and published by
+the writer's ordinary compare-and-swap rename. A crash before the shared
+rename leaves only its lock. A crash after it leaves an unreferenced shared
+index. Neither changes the published index, and Git's shared-index expiry
+removes the orphan. Readers verify the base checksum and fail closed when it
+is missing or corrupt. The untracked cache travels inside the main index and
+needs no separate publication.

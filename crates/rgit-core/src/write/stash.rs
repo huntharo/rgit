@@ -1,5 +1,6 @@
 //! Stash stacks for files refs and reftable. Save the recovery commit before cleaning the
-//! worktree. Pop publishes a reflog edit only after checkout and index sync.
+//! worktree. Pop publishes a reflog edit only after checkout and index sync. `stash branch`
+//! checks out the stash base, applies with the index, and drops the entry last.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,8 +17,8 @@ use crate::{
 use super::{
     LockFile, Signature,
     branch::{
-        Head, LocalRepository, WorkflowError, boxed, direct, log_line, parse_oid, preflight_path,
-        read, read_commit,
+        Head, LocalRepository, WorkflowError, boxed, branch_name, direct, log_line, parse_oid,
+        preflight_path, read, read_commit,
     },
     commit::{TreePlan, validate_signature},
     failpoint,
@@ -40,6 +41,39 @@ const CONTENT_LIMIT: usize = 512 * 1024 * 1024;
 pub struct SavedStash {
     pub id: ObjectId,
     pub message: Vec<u8>,
+}
+
+/// Stash refusals whose wording follows Git's diagnostics.
+#[derive(Debug)]
+enum StashError {
+    BranchExists(Vec<u8>),
+    IndexConflict,
+    RecoveredCheckout,
+}
+
+impl std::fmt::Display for StashError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BranchExists(name) => write!(
+                f,
+                "a branch named '{}' already exists",
+                String::from_utf8_lossy(name)
+            ),
+            Self::IndexConflict => write!(f, "conflicts in index. Try without --index."),
+            Self::RecoveredCheckout => write!(
+                f,
+                "an interrupted checkout was recovered instead; review the worktree and retry"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StashError {}
+
+impl From<StashError> for Error {
+    fn from(error: StashError) -> Self {
+        boxed(error)
+    }
 }
 
 struct Stack {
@@ -257,6 +291,7 @@ impl LocalRepository {
         &self,
         message: Option<&[u8]>,
         include_untracked: bool,
+        keep_index: bool,
         author: &Signature,
         committer: &Signature,
     ) -> Result<Option<Vec<u8>>, Error> {
@@ -317,9 +352,12 @@ impl LocalRepository {
 
         let mut source = working.tree.clone();
         source.extend(extra.tree.clone());
-        let mut paths = changed_paths(&source, &baseline);
+        // `--keep-index` cleans the worktree back to the index instead of HEAD
+        // and leaves the staged entries in place.
+        let cleanup = if keep_index { &index } else { &baseline };
+        let mut paths = changed_paths(&source, cleanup);
         paths.retain(|path| !visibility.skipped.contains(path));
-        let plan = Checkout::new(self, Some(wt), &source, &baseline, &paths, false, &db)?;
+        let plan = Checkout::new(self, Some(wt), &source, cleanup, &paths, false, &db)?;
         plan.refuse_untracked_overwrites(&source)?;
         // Also check attributes when the index differs but cleanup needs no
         // worktree change (e.g. an unstaged edit back to HEAD).
@@ -418,7 +456,7 @@ impl LocalRepository {
             self,
             &snapshot,
             sparse.as_ref(),
-            Some(&baseline),
+            Some(cleanup),
             &visibility.skipped,
         )?;
         let mut files_guards = None;
@@ -500,10 +538,7 @@ impl LocalRepository {
             failpoint("stash.after-save")?;
             validate_capture(wt, &db, &index, &source, &visibility.skipped, trust_mode)?;
             plan.apply(wt, None)?;
-            prune_empty(
-                wt,
-                paths.iter().filter(|path| !baseline.contains_key(*path)),
-            )?;
+            prune_empty(wt, paths.iter().filter(|path| !cleanup.contains_key(*path)))?;
             failpoint("stash.after-worktree")?;
             index_lock.publish_synced()
         };
@@ -515,10 +550,117 @@ impl LocalRepository {
         Ok(Some(summary))
     }
 
-    pub fn apply_stash(&self, position: usize, pop: bool) -> Result<Option<SavedStash>, Error> {
+    /// Apply a stash entry. With `restore_index`, the staged changes it
+    /// recorded are also applied to the index, or the call refuses before
+    /// any write when they conflict with the current index.
+    pub fn apply_stash(
+        &self,
+        position: usize,
+        pop: bool,
+        restore_index: bool,
+    ) -> Result<Option<SavedStash>, Error> {
         self.preflight()?;
         let stack = Stack::read(self)?;
         let (selected, entry) = stack.at(position)?;
+        self.apply_entry(&stack, entry, restore_index)?;
+        // A concurrent push/drop changes the reflog snapshot. Refuse to drop
+        // in that case, even if the chosen stash ID happens to be duplicated.
+        if pop {
+            self.drop_from_stack(&stack, Some(selected))?;
+            return Ok(Some(SavedStash {
+                id: entry.id.into(),
+                message: entry.message.clone(),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// `stash branch`: check out a new branch at the stash's first parent,
+    /// apply the entry with its index, and drop it only after that succeeds.
+    /// Refuses before the first write when the branch exists or local
+    /// changes touch any path the entry records.
+    pub fn stash_branch(&self, name: &[u8], position: usize) -> Result<SavedStash, Error> {
+        self.preflight()?;
+        let full = branch_name(name)?;
+        if self.direct_ref(&full)?.is_some() {
+            return Err(StashError::BranchExists(name.to_vec()).into());
+        }
+        let stack = Stack::read(self)?;
+        let (selected, entry) = stack.at(position)?;
+        let wt = self.workdir()?;
+        let db = self.store.object_database()?;
+        let object = read_commit(&db, entry.id)?;
+        let (start, index_parent, extra) = stash_parents(&object.data, self.hash())?;
+        let base = self.tree(Some(start))?;
+        let staged = self.tree(Some(index_parent))?;
+        let saved = self.tree(Some(entry.id))?;
+        let extra = self.tree(extra)?;
+        let head = self.head()?;
+        let head_tree = self.tree(self.head_oid(&head)?)?;
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        let sparse = SparseWorking::for_local(self)?;
+        let entries = snapshot.decode_for_projection(self, sparse.is_some())?;
+        let current = indexed_projection(&entries.entries, sparse.is_some())?;
+        let hidden = entries
+            .entries
+            .iter()
+            .filter(|entry| entry.skip_worktree)
+            .map(|entry| entry.path.as_slice())
+            .collect::<BTreeSet<_>>();
+        let trust_mode = self
+            .store
+            .config()
+            .boolean(b"core", b"filemode")?
+            .unwrap_or(!cfg!(windows));
+        // Every path the entry records must be clean against HEAD, so the
+        // checkout leaves it at the stash base and the indexed application
+        // cannot conflict after the branch has been created.
+        let touched = changed_paths(&base, &saved)
+            .into_iter()
+            .chain(changed_paths(&base, &staged))
+            .chain(extra.keys().cloned())
+            .collect::<BTreeSet<_>>();
+        for path in &touched {
+            let indexed = current.get(path);
+            let clean = indexed == head_tree.get(path)
+                && !(extra.contains_key(path) && base.contains_key(path))
+                && match indexed {
+                    Some(&leaf) => {
+                        hidden.contains(path.as_slice())
+                            || check_content(wt, path, leaf, &db, trust_mode)?
+                    }
+                    None => wt.lstat(path)?.is_none(),
+                };
+            if !clean {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+        }
+        let start = start.to_hex()?;
+        if !self.checkout_new_branch(name, &start)? {
+            return Err(StashError::RecoveredCheckout.into());
+        }
+        let finish = || {
+            failpoint("stash.branch-before-apply")?;
+            self.apply_entry(&stack, entry, true)?;
+            failpoint("stash.branch-before-drop")?;
+            self.drop_from_stack(&stack, Some(selected))
+        };
+        finish().map_err(|source| WorkflowError::Interrupted {
+            stage: "stash branch checked out; the entry is kept until it is applied and dropped",
+            source,
+        })?;
+        Ok(SavedStash {
+            id: entry.id.into(),
+            message: entry.message.clone(),
+        })
+    }
+
+    fn apply_entry(
+        &self,
+        stack: &Stack,
+        entry: &LogEntry,
+        restore_index: bool,
+    ) -> Result<(), Error> {
         let wt = self.workdir()?;
         let snapshot = IndexSnapshot::read(&self.git)?;
         let sparse = SparseWorking::for_local(self)?;
@@ -528,7 +670,7 @@ impl LocalRepository {
         let object = read_commit(&db, entry.id)?;
         let (base, index_parent, extra) = stash_parents(&object.data, self.hash())?;
         let base = self.tree(Some(base))?;
-        self.tree(Some(index_parent))?;
+        let stashed_index = self.tree(Some(index_parent))?;
         let saved = self.tree(Some(entry.id))?;
         let extra = self.tree(extra)?;
         let modified = changed_paths(&base, &saved);
@@ -539,6 +681,21 @@ impl LocalRepository {
             .unwrap_or(!cfg!(windows));
         let mut target = current.clone();
         let mut next_index = current.clone();
+        if restore_index {
+            // Apply the recorded staged changes path by path; each current
+            // entry must still be the stash base (or already the result).
+            for path in changed_paths(&base, &stashed_index) {
+                let staged = current.get(&path);
+                let wanted = stashed_index.get(&path);
+                if staged != base.get(&path) && staged != wanted {
+                    return Err(StashError::IndexConflict.into());
+                }
+                match wanted {
+                    Some(&leaf) => next_index.insert(path, leaf),
+                    None => next_index.remove(&path),
+                };
+            }
+        }
         for path in &modified {
             let old = base.get(path);
             let new = saved.get(path);
@@ -548,7 +705,7 @@ impl LocalRepository {
             }
             if let Some(&leaf) = new {
                 target.insert(path.clone(), leaf);
-                if staged.is_none() && old.is_none() {
+                if !restore_index && staged.is_none() && old.is_none() {
                     next_index.insert(path.clone(), leaf);
                 }
             } else {
@@ -620,16 +777,7 @@ impl LocalRepository {
             stage: "stash application began; saved entry retained",
             source,
         })?;
-        // A concurrent push/drop changes the reflog snapshot. Refuse to drop
-        // in that case, even if the chosen stash ID happens to be duplicated.
-        if pop {
-            self.drop_from_stack(&stack, Some(selected))?;
-            return Ok(Some(SavedStash {
-                id: entry.id.into(),
-                message: entry.message.clone(),
-            }));
-        }
-        Ok(None)
+        Ok(())
     }
 
     pub fn drop_stash(&self, position: usize) -> Result<ObjectId, Error> {
