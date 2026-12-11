@@ -14,7 +14,7 @@ use rgit_core::{
     mailmap::Mailmap,
     shortlog::{Group, ShortlogOptions},
     trailers,
-    write::{BisectAction, BisectOutcome, BisectTerms, publish_interchange_file},
+    write::{BisectAction, BisectOutcome, publish_interchange_file},
 };
 
 use crate::{Command, Result, external_git, os_bytes, repo_relative, worktree_prefix};
@@ -152,19 +152,22 @@ pub enum BisectCommand {
         revision: Option<OsString>,
     },
     Log,
+    Replay {
+        file: PathBuf,
+    },
     Terms(Box<BisectTermsArgs>),
     Run(Box<BisectRun>),
     #[command(external_subcommand)]
     Mark(Vec<OsString>),
 }
 
+/// `bisect start` keeps its raw words: the core parses `--term-old=`,
+/// `--term-new=`, `--no-checkout`, `--first-parent`, revisions and
+/// `-- <pathspec>...`, and logs them in the order given.
 #[derive(Args)]
 pub struct BisectStart {
-    #[arg(long, alias = "term-good")]
-    term_old: Option<OsString>,
-    #[arg(long, alias = "term-bad")]
-    term_new: Option<OsString>,
-    revisions: Vec<OsString>,
+    #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+    args: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -595,20 +598,17 @@ fn bisect(
     command: &BisectCommand,
 ) -> Result<u8> {
     let repo = Repository::discover_history(directory)?;
-    let revisions;
-    let terms;
+    let words;
     let action = match command {
         BisectCommand::Start(args) => {
-            revisions = bytes(&args.revisions)?;
-            if args.term_old.is_some() || args.term_new.is_some() {
-                terms = BisectTerms::new(
-                    optional_bytes(&args.term_old)?.unwrap_or(b"good"),
-                    optional_bytes(&args.term_new)?.unwrap_or(b"bad"),
-                )?;
-                BisectAction::StartWithTerms(&revisions, &terms)
-            } else {
-                BisectAction::Start(&revisions)
+            words = bytes(&args.args)?;
+            // Pathspecs are stored verbatim and read from the top level.
+            if words.iter().any(|word| word == b"--")
+                && !crate::worktree_prefix(&repo, directory)?.is_empty()
+            {
+                return Err("bisect pathspecs must be given from the top of the worktree".into());
             }
+            BisectAction::StartArgs(&words)
         }
         BisectCommand::Good { revision } => {
             BisectAction::MarkTerm(b"good", optional_bytes(revision)?)
@@ -628,6 +628,15 @@ fn bisect(
         BisectCommand::Log => {
             out.write_all(&repo.bisect_log()?)?;
             return Ok(0);
+        }
+        BisectCommand::Replay { file } => {
+            let script = std::fs::read(directory.join(file))
+                .map_err(|error| format!("cannot read file '{}': {error}", file.display()))?;
+            let mut status = 0;
+            for outcome in repo.bisect_replay(&script)? {
+                status = print_bisect(&repo, out, outcome)?;
+            }
+            return Ok(status);
         }
         BisectCommand::Terms(args) => {
             let terms = match repo.bisect_terms() {
@@ -697,6 +706,12 @@ fn print_bisect(repo: &Repository, out: &mut impl Write, outcome: BisectOutcome)
             } else {
                 128
             });
+        }
+        BisectOutcome::NoTestable => {
+            out.write_all(
+                b"No testable commit found.\nMaybe you started with bad path arguments?\n",
+            )?;
+            return Ok(4);
         }
         BisectOutcome::Reset => {}
         BisectOutcome::Recovered => writeln!(out, "Recovered the interrupted bisect transition.")?,

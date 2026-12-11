@@ -146,7 +146,8 @@ pub struct RevListObjects {
     /// List objects and mark excluded parents of selected commits with `-`.
     #[arg(long)]
     objects_edge: bool,
-    /// Omit objects: blob:none, blob:limit=<n>[kmg] or tree:<depth>.
+    /// Omit objects: blob:none, blob:limit=<n>[kmg], tree:<depth>,
+    /// sparse:oid=<blob-ish> or combine:<spec>+<spec>.
     #[arg(long, value_name = "SPEC")]
     filter: Option<String>,
     /// Print the storage size of the selected objects.
@@ -304,7 +305,7 @@ pub(crate) fn rev_list(
             if !objects {
                 return Err("object filtering requires --objects".into());
             }
-            Some(ObjectFilter::parse(spec).ok_or_else(|| format!("invalid filter-spec '{spec}'"))?)
+            Some(ObjectFilter::parse_spec(spec)?)
         }
     };
     let missing = match walk.missing.as_deref() {
