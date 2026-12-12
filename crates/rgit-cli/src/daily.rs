@@ -50,6 +50,17 @@ pub struct DecorationArgs {
 }
 
 #[derive(Args)]
+#[group(skip)]
+struct LogOrder {
+    #[arg(long, overrides_with_all = ["date_order", "author_date_order"])]
+    topo_order: bool,
+    #[arg(long, overrides_with_all = ["topo_order", "author_date_order"])]
+    date_order: bool,
+    #[arg(long, overrides_with_all = ["topo_order", "date_order"])]
+    author_date_order: bool,
+}
+
+#[derive(Args)]
 pub struct Log {
     #[arg(short = 'g', long)]
     walk_reflogs: bool,
@@ -67,6 +78,8 @@ pub struct Log {
     pretty: pretty::PrettyArgs,
     #[command(flatten)]
     notes: pretty::NotesArgs,
+    #[command(flatten)]
+    order: LogOrder,
     #[arg(long, group = "log_diff")]
     stat: bool,
     #[arg(short = 'p', long, group = "log_diff")]
@@ -462,10 +475,21 @@ pub fn run(
                 .iter()
                 .map(|name| os_bytes(name))
                 .collect::<Result<Vec<_>>>()?;
+            let mut walk = args.walk.options(&args.selection, &args.parents)?;
+            use rgit_core::rev_list::Order;
+            walk.order = if args.order.date_order {
+                Order::Date
+            } else if args.order.author_date_order {
+                Order::AuthorDate
+            } else if args.order.topo_order {
+                Order::Topo
+            } else {
+                Order::Default
+            };
             let history = repo.history_filtered_with_mailmap(
                 &revisions,
                 &HistoryOptions {
-                    walk: args.walk.options(&args.selection, &args.parents)?,
+                    walk,
                     filters: args.filters.options()?,
                     paths: &paths,
                     diff,

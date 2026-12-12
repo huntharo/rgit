@@ -11,8 +11,8 @@ use rgit_core::{
     ObjectId, ObjectKind, Repository,
     date_format::Date,
     log_show::{
-        Abbreviations, Commit, CommitDiff, Decorate, FileStat, HistoryEntry, Person, ShowObject,
-        split_message,
+        Abbreviations, Commit, CommitDiff, Decorate, Encoding, FileStat, HistoryEntry, Person,
+        ShowObject, split_message,
     },
     mailmap::Mailmap,
     plumbing::ObjectReader,
@@ -36,6 +36,12 @@ pub(crate) struct PrettyArgs {
     format: Option<String>,
     #[arg(long)]
     date: Option<String>,
+    #[arg(long)]
+    encoding: Option<String>,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "8", overrides_with = "no_expand_tabs")]
+    expand_tabs: Option<u16>,
+    #[arg(long, overrides_with = "expand_tabs")]
+    no_expand_tabs: bool,
     #[arg(long)]
     pub(crate) abbrev: Option<usize>,
     #[arg(long)]
@@ -64,6 +70,8 @@ pub(crate) struct Format<'a> {
     layout: Layout<'a>,
     date: Date<'a>,
     date_selected: bool,
+    encoding: Encoding,
+    tab_width: usize,
     abbreviate_header: bool,
     abbreviation: Option<usize>,
     color: Color,
@@ -134,7 +142,7 @@ impl PrettyArgs {
         } else {
             Mailmap::default()
         };
-        let canonical = if matches!(layout, Layout::Template { text, .. } if text.windows(3).any(|bytes| matches!(bytes, b"%aN" | b"%aE" | b"%cN" | b"%cE")))
+        let canonical = if matches!(layout, Layout::Template { text, .. } if text.windows(3).any(|bytes| matches!(bytes, b"%aN" | b"%aE" | b"%cN" | b"%cE" | b"%aL" | b"%cL")))
         {
             Some(Mailmap::from_config(
                 repo,
@@ -146,8 +154,34 @@ impl PrettyArgs {
         } else {
             None
         };
+        let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
+        let configured = |name| {
+            crate::external_git::setting(&settings, b"i18n", None, name)
+                .and_then(|s| s.entry.value.as_deref())
+        };
+        let encoding = Encoding::parse(
+            self.encoding
+                .as_deref()
+                .map(str::as_bytes)
+                .or_else(|| configured(b"logoutputencoding"))
+                .or_else(|| configured(b"commitencoding"))
+                .unwrap_or(b"UTF-8"),
+        )?;
+        let tab_width = if self.no_expand_tabs {
+            0
+        } else {
+            self.expand_tabs.unwrap_or(
+                if matches!(layout, Layout::Medium | Layout::Full | Layout::Fuller) {
+                    8
+                } else {
+                    0
+                },
+            ) as usize
+        };
         Ok(Format {
             layout,
+            encoding,
+            tab_width,
             mailmap,
             canonical,
             date: Date::parse(self.date.as_deref())?,
@@ -478,7 +512,17 @@ fn metadata(
     verifier: &mut Option<Verifier<'_>>,
     selector: Option<&Selector<'_>>,
 ) -> Result<()> {
-    let commit = Commit::parse(&entry.data, entry.id.kind())?;
+    let mut commit = Commit::parse(&entry.data, entry.id.kind())?;
+    let output =
+        if format.encoding == Encoding::None && matches!(format.layout, Layout::Template { .. }) {
+            Encoding::Utf8
+        } else {
+            format.encoding
+        };
+    let data = output.convert(commit.encoding, &entry.data);
+    if let std::borrow::Cow::Owned(bytes) = &data {
+        commit = Commit::parse(bytes, entry.id.kind())?;
+    }
     let subject = subject(commit.message);
     match format.layout {
         Layout::Oneline => {
@@ -546,7 +590,15 @@ fn metadata(
                 writeln!(out)?;
             }
             if matches!(other, Layout::Raw) {
-                out.write_all(split_message(&entry.data)?.0)?;
+                for line in split_message(&data)?.0.split_inclusive(|b| *b == b'\n') {
+                    if output == Encoding::Utf8
+                        && line.starts_with(b"encoding ")
+                        && commit.encoding.is_some_and(|e| Encoding::parse(e).is_ok())
+                    {
+                        continue;
+                    }
+                    out.write_all(line)?;
+                }
             } else {
                 let parents = if entry.shallow || !entry.display_parents.is_empty() {
                     &entry.display_parents
@@ -602,10 +654,26 @@ fn metadata(
                 out.write_all(b"\n")?;
                 for line in lines {
                     out.write_all(b"    ")?;
-                    out.write_all(line)?;
+                    write_message_line(out, line, format.tab_width)?;
                     out.write_all(b"\n")?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn write_message_line(out: &mut impl Write, line: &[u8], width: usize) -> Result<()> {
+    if width == 0 || !line.contains(&b'\t') {
+        out.write_all(line)?;
+        return Ok(());
+    }
+    let mut parts = line.split(|b| *b == b'\t').peekable();
+    while let Some(part) = parts.next() {
+        out.write_all(part)?;
+        if parts.peek().is_some() {
+            let columns = std::str::from_utf8(part).map_or(part.len(), |s| s.chars().count());
+            write!(out, "{:spaces$}", "", spaces = width - columns % width)?;
         }
     }
     Ok(())
@@ -691,6 +759,10 @@ fn template(
                 out.write_all(&entry.source)?;
                 1
             }
+            [b'e', ..] => {
+                out.write_all(commit.encoding.unwrap_or_default())?;
+                1
+            }
             [b's', ..] => {
                 out.write_all(subject)?;
                 1
@@ -709,7 +781,8 @@ fn template(
             }
             [
                 identity @ (b'a' | b'c'),
-                field @ (b'n' | b'e' | b'N' | b'E' | b't' | b'd' | b'i' | b'I' | b'D' | b'r'),
+                field @ (b'n' | b'e' | b'N' | b'E' | b'l' | b'L' | b't' | b'd' | b'i' | b'I' | b'D'
+                | b'r'),
                 ..,
             ] => {
                 let person = if *identity == b'a' {
@@ -718,6 +791,14 @@ fn template(
                     &commit.committer
                 };
                 match field {
+                    b'l' | b'L' => {
+                        let email = if *field == b'L' {
+                            format.canonical().map_person(person).email
+                        } else {
+                            person.email
+                        };
+                        out.write_all(email.split(|b| *b == b'@').next().unwrap_or_default())?;
+                    }
                     b'n' => out.write_all(person.name)?,
                     b'e' => out.write_all(person.email)?,
                     b'N' => out.write_all(format.canonical().map_person(person).name)?,

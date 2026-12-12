@@ -205,6 +205,37 @@ and linked worktrees. The checkout CLI uses silent success output and
 [pathspecs](#pathspecs). Explicit ignored add operands refuse the
 whole command.
 
+## Log, tag verification and status boundaries (PWR-664)
+
+`log` accepts `--topo-order`, `--date-order` and `--author-date-order`.
+The date orders select the newest ready commit after its children.
+A single literal path may use a changed-path Bloom miss to skip the
+first-parent tree comparison. The graph must pass the normal structural
+and checksum checks, and the tree and first parent must match the commit.
+This trusts the filter contents. Wildcards, replacements, shallow history,
+`--follow`, missing or invalid graphs and `core.commitGraph=false` use
+ordinary tree comparisons. Version 1 filters are used only for ASCII paths.
+
+`log` and `show` expand message tabs every eight columns in medium, full
+and fuller output. Use `--expand-tabs[=<width>]` or `--no-expand-tabs` to
+override indented message output. Column counts use Unicode scalar values
+and can differ for wide or combining characters. `--encoding` accepts
+UTF-8, ISO-8859-1 and none. The default follows `i18n.logOutputEncoding`,
+then `i18n.commitEncoding`, then UTF-8. Unconvertible input retains its
+original bytes. `%e` reports the stored encoding. `%al` and `%cl` display
+stored email local parts and `%aL` and `%cL` use canonical addresses.
+Strict ISO dates use `Z` for UTC.
+
+`verify-tag --format=<format>` renders ref-format fields from each verified
+tag. Failed and unsigned objects produce no formatted row. The CLI refuses
+`filter-branch` before alias or plugin dispatch, including index and tree
+filters. It does not execute shell filters or rewrite history.
+
+`status --ignored` and `--ignored=traditional` collapse wholly ignored
+untracked directories in normal mode. `--ignored=matching` shows the
+matching files or explicitly ignored directory even with `-uall` and
+rejects `-uno`. `--ignored=no` suppresses ignored rows.
+
 ## History search and patch equivalence
 
 Log's human-readable author and committer fields and identity filters use
@@ -2139,8 +2170,8 @@ object's committer or tagger timestamp. For timestamps in allowed signers
 files, use UTC with the `Z` suffix or run with an explicit UTC `TZ`.
 Display reports verification results without changing the command's exit
 status. Explicit verification reports a nonzero status for any failed object.
-SSH diagnostics are the same in raw mode, with no extra message for unsigned
-objects in that mode.
+SSH diagnostics are the same in raw mode. Unsigned tags report a missing
+signature. Unsigned commits omit the extra message in raw mode.
 
 Worktree lock and unlock use an administrative marker. A locked worktree
 is protected from pruning and requires two `--force` flags to move or remove.

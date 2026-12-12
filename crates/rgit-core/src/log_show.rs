@@ -18,6 +18,7 @@ pub struct Commit<'a> {
     pub parents: Vec<ObjectId>,
     pub author: Person<'a>,
     pub committer: Person<'a>,
+    pub encoding: Option<&'a [u8]>,
     pub message: &'a [u8],
 }
 
@@ -74,14 +75,62 @@ impl<'a> Commit<'a> {
         };
         let author = person(b"author ")?;
         let committer = person(b"committer ")?;
-        let (_, message) = split_message(data)?;
+        let (headers, message) = split_message(data)?;
+        let encoding = headers
+            .split(|b| *b == b'\n')
+            .find_map(|line| line.strip_prefix(b"encoding "));
         Ok(Self {
             tree,
             parents,
             author,
             committer,
+            encoding,
             message,
         })
+    }
+}
+
+/// Git commit encoding headers describe the input bytes. Keep the original
+/// buffer for signatures and fall back to it when conversion is not lossless.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    Utf8,
+    Latin1,
+    None,
+}
+
+impl Encoding {
+    pub fn parse(name: &[u8]) -> Result<Self, Error> {
+        match name.to_ascii_lowercase().as_slice() {
+            b"utf-8" | b"utf8" => Ok(Self::Utf8),
+            b"iso-8859-1" | b"iso8859-1" | b"latin1" | b"latin-1" => Ok(Self::Latin1),
+            b"none" => Ok(Self::None),
+            _ => Err(Error::UnsupportedCapability("log encoding")),
+        }
+    }
+
+    pub fn convert<'a>(self, input: Option<&[u8]>, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        use std::borrow::Cow;
+        let source = Self::parse(input.unwrap_or(b"UTF-8"));
+        match (source, self) {
+            (Ok(Self::Latin1), Self::Utf8) => Cow::Owned(
+                bytes
+                    .iter()
+                    .copied()
+                    .map(char::from)
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+            (Ok(Self::Utf8), Self::Latin1) => std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| {
+                    text.chars()
+                        .map(|ch| u8::try_from(ch).ok())
+                        .collect::<Option<Vec<_>>>()
+                })
+                .map_or(Cow::Borrowed(bytes), Cow::Owned),
+            _ => Cow::Borrowed(bytes),
+        }
     }
 }
 

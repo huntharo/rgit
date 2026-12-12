@@ -4723,6 +4723,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::prepared_git_transaction_blocks_rgit"
     },
+    "REQ-AUDIT-910": {
+      "statement": "Canonical and stored mailmap local parts remain distinct under both log mailmap overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/log_status_p1_matrix.rs::mailmap_preserves_original_and_canonical_fields"
+    },
+    "REQ-AUDIT-911": {
+      "statement": "Log converts declared Latin-1 messages for UTF-8 output and grep and retains the original encoding name.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/log_status_p1_matrix.rs::commit_encoding_and_output_encoding_are_independent"
+    },
+    "REQ-AUDIT-912": {
+      "statement": "Octopus log output continues collapsing shared parent lanes across adjacent commit rows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/log_status_p1_matrix.rs::octopus_shared_base_collapses_lanes"
+    },
+    "REQ-AUDIT-913": {
+      "statement": "Single-path log skips tree comparisons on verified graph Bloom misses and falls back for wildcards or disabled graphs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/log_status_p1_matrix.rs::bloom_misses_preserve_path_history"
+    },
+    "REQ-AUDIT-914": {
+      "statement": "Filter-branch refuses shell filters before plugin execution and preserves refs, index and worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/log_status_p1_matrix.rs::refuse_shell_filter_without_rewriting_refs"
+    },
+    "REQ-AUDIT-915": {
+      "statement": "Only successfully verified SSH tags produce formatted tag rows under the Git signing namespace.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/log_status_p1_matrix.rs::ssh_signature_requires_allowed_git_signer"
+    },
+    "REQ-AUDIT-916": {
+      "statement": "Status distinguishes traditional ignored directory collapse from explicit matching and disabled ignored output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/log_status_p1_matrix.rs::ignored_directories_and_matching_files"
+    },
+    "REQ-AUDIT-917": {
+      "statement": "Long status distinguishes merge and rebase conflicts and their resolved states.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/log_status_p1_matrix.rs::conflict_and_operation_hints"
+    },
     "REQ-PARITY-950": {
       "statement": "Bisect start --no-checkout keeps HEAD, index and worktree untouched, records the candidate in BISECT_HEAD (a file or a reftable pseudo-ref), marks it when no revision is given, tests it under bisect run and removes it on reset.",
       "tier": "os_oracle",
