@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It states these 41 properties for all 256 inputs to each byte function.
+It states these 54 properties for all 256 inputs to each byte function.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -10,50 +10,65 @@ Each call returns the specified value with caller memory unchanged.
 | `bundle::capability_key_byte` | Capability keys admit lowercase ASCII letters and hyphen. |
 | `bundle::capability_value_byte` | Capability values admit visible ASCII bytes. |
 | `commit_graph::last_edge` | Bytes at or above 128 terminate a commit's extra-parent list. |
+| `commit_graph::time_high` | The low two bits of the generation word supply the high bits of the timestamp. |
 | `config::key_first_byte` | Config variable names start with an ASCII letter. |
 | `config::key_name_byte` | Config variable names admit ASCII alphanumerics and hyphen. |
 | `config::section_name_byte` | Section header names admit ASCII alphanumerics, hyphen and the legacy subsection dot. |
+| `dag::covered` | Bit 2 marks ancestors covered by a nearer common ancestor. |
 | `dag::reached_from_both` | Exactly the bytes with residue three modulo four mark reachability from both tips. |
 | `index::assume_valid_flag` | Bit 7 of the high entry flags byte marks assume-valid. |
 | `index::extended_flag` | Bit 6 of the high flags byte announces extended flags. |
+| `index::optional_extension` | An optional extension signature starts with an ASCII uppercase letter. |
 | `index::stage_from_flags` | Bits 5 and 4 of the high flags byte encode the stage. |
 | `merge::binary_byte` | NUL is the only byte that marks a blob prefix as binary. |
 | `merge::select_entry` | The three equality bits select ours, theirs, or divergent-entry processing. |
+| `merge::space_byte` | Whitespace is space or a byte from tab through carriage return, including vertical tab. |
 | `object::header_size_digit` | Loose object headers declare their size with ASCII decimal digits. |
 | `object::identity_forbidden_byte` | NUL, line feed and angle brackets cannot appear in an identity name or email. |
 | `object::reflog_message_byte` | Reflog messages keep every byte except NUL and the four collapsed whitespace bytes. |
 | `oid::hex_byte` | The byte's base-16 digits select its two lowercase ASCII characters. |
+| `oid::hex_digit` | Decimal digits and lowercase a–f decode to 0–15. Other bytes return 255. |
 | `pack::entry_type` | Bits 4–6 give the packed object type. |
 | `pack::size_nibble` | The low four bits give the first packed size digit. |
+| `pack::valid_size_shift` | Only shifts below 64 can place a digit in a 64-bit size. |
 | `pack::varint_continues` | The high bit marks another size or offset byte. |
 | `pack::varint_digit` | Each size or OFS_DELTA offset byte contributes its low seven bits. |
 | `pktline::hex_digit` | ASCII hexadecimal digits decode to their numerical value. All other bytes return the invalid sentinel. |
-| `sshsig::version_byte` | Only one is accepted as the last byte of the version field. |
+| `sshsig::double_padding_bits` | A sextet before two base64 padding characters has four zero low bits. |
 | `sshsig::padding_bits` | A sextet before one base64 padding character has its two low bits clear. |
+| `sshsig::version_byte` | Only one is accepted as the last byte of the version field. |
 | `ssh_argv::name_byte` | Host and user atoms admit only ASCII alphanumerics, hyphen, dot and underscore. |
 | `ssh_argv::first_byte_allowed` | Only hyphen is forbidden at the start. |
 | `ssh_argv::path_byte` | Repository paths exclude ASCII control bytes and DEL. |
 | `ssh_argv::quote_byte` | Only apostrophes need escaping in a single-quoted POSIX shell word. |
 | `transport::capability_key_byte` | Capability names admit ASCII letters, digits, hyphen and underscore. |
+| `transport::push_scheme` | Only HTTP, HTTPS and SSH scheme tags permit pushes. |
 | `transport::server_option_byte` | NUL and line feed are excluded from opaque option values. |
 | `transport::shallow_revision_byte` | ASCII space, controls and DEL are excluded from exclusion tokens. |
 | `transport::url_byte_allowed` | Visible ASCII other than backslash is allowed. |
 | `path::fold_ascii` | ASCII capitals become lowercase. All other bytes are preserved. |
+| `path::forbidden_component_byte` | NUL, slash, colon and backslash are forbidden anywhere in a component. |
 | `refname::forbidden_byte` | The result identifies exactly ASCII controls, space, and the punctuation forbidden anywhere in a Git ref. |
+| `refname::leading_dot` | A dot at the start of a ref component is forbidden. |
+| `reftable::value_tag` | The low three bits of the encoded key suffix carry the record value tag. |
 | `reftable::varint_continues` | The upper half of the byte alphabet carries the continuation flag. |
 | `reftable::varint_digit` | Each byte contributes its residue modulo 128 to the decoded digit. |
 | `resolve_undo::field_terminator` | NUL terminates each path or mode field. |
 | `resolve_undo::mode_digit` | Only ASCII octal digits occur in a mode. |
 | `tree::mode_separator` | ASCII space separates the mode from the name. |
 | `tree::name_terminator` | NUL separates the name from the binary object ID. |
+| `tree::sort_suffix` | Directory names sort with a trailing slash, all other names with NUL. |
 | `write_plan::needs_head_lock` | Either the reflog or required HEAD-target match option requires the HEAD lock for a named ref. |
+| `write_plan::requires_head_match` | Bit 1 requires a HEAD target match independently of reflog bit 0. |
 
 The specification admits every valid input without additional caller
 preconditions. The proof runs Anneal's symbolic executor over the captured
 bodies. Lean kernel reduction checks its return and value obligations at each
 byte, and the bundled soundness theorem establishes the corresponding MIR
 behavior. The full validators, codecs, DAG traversal, write planner and I/O
-lifecycle are outside this selected unit. Merge's entry-mode reconciliation,
+lifecycle are outside this selected unit. The scheme and tree mode inputs
+are Rust discriminants. Kernel tests also exercise the typed callers to
+check the mapping to those bytes. Merge's entry-mode reconciliation,
 line alignment, conflict rendering, and filesystem recovery are exercised
 by model theorems, kernel tests and native C Git oracles. Cargo tests cover the kernel modules
 and compare the format and ref behavior with C Git's public commands.
@@ -72,9 +87,10 @@ python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 40 mutations across all 19 non-root kernel modules.
+The mutation gate includes 54 mutations, one per root across all 19 kernel modules.
 Each mutant changes one selected predicate in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 proof failure unrelated to resource
 limits. The command `python3 formal/anneal/check_mutations.py
 --dry-run` checks root order, proof structure and mutation sites locally.
+Use `--shard 1/4` through `--shard 4/4` to select the same partitions as CI.

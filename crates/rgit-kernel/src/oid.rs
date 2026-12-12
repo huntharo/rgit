@@ -93,10 +93,18 @@ pub const fn hex_byte(byte: u8) -> [u8; 2] {
 }
 
 fn decode_digit(byte: u8) -> Result<u8, KernelError> {
+    match hex_digit(byte) {
+        u8::MAX => Err(KernelError::InvalidHex),
+        digit => Ok(digit),
+    }
+}
+
+/// Object IDs require lowercase hexadecimal. Return 255 for an invalid digit.
+fn hex_digit(byte: u8) -> u8 {
     match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(KernelError::InvalidHex),
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        _ => u8::MAX,
     }
 }
 
@@ -192,4 +200,15 @@ pub fn parse_loose(bytes: &[u8]) -> Result<(ObjectHeader, &[u8]), KernelError> {
         return Err(KernelError::ObjectLengthMismatch);
     }
     Ok((header, payload))
+}
+
+#[test]
+fn oid_digits_use_only_lowercase_hex() {
+    for byte in 0..=255 {
+        let expected = b"0123456789abcdef".iter().position(|&b| b == byte);
+        assert_eq!(
+            decode_digit(byte).map(usize::from),
+            expected.ok_or(KernelError::InvalidHex)
+        );
+    }
 }

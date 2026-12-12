@@ -11,6 +11,11 @@ pub const fn fold_ascii(byte: u8) -> u8 {
     }
 }
 
+/// Reject NUL, path separators, and drive or NTFS stream delimiters.
+fn forbidden_component_byte(byte: u8) -> bool {
+    (byte == 0) | (byte == b'/') | (byte == b'\\') | (byte == b':')
+}
+
 /// Validate one component, including alternate platform spellings of `.git`.
 pub fn validate_component(component: &[u8]) -> Result<(), KernelError> {
     match component.last() {
@@ -23,8 +28,7 @@ pub fn validate_component(component: &[u8]) -> Result<(), KernelError> {
     let mut offset = 0;
     while offset < component.len() {
         let byte = component[offset];
-        // A colon can designate a drive or an NTFS alternate data stream.
-        if matches!(byte, 0 | b'/' | b'\\' | b':') {
+        if forbidden_component_byte(byte) {
             return Err(KernelError::InvalidPath);
         }
         if hfs_ignorable(component, offset) {
@@ -75,4 +79,14 @@ pub fn validate_path(path: &[u8]) -> Result<(), KernelError> {
         end += 1;
     }
     validate_component(&path[start..])
+}
+
+#[test]
+fn interior_path_bytes_exclude_separators_streams_and_nul() {
+    for byte in 0..=255 {
+        assert_eq!(
+            validate_component(&[b'a', byte, b'b']).is_ok(),
+            !b"\0/\\:".contains(&byte)
+        );
+    }
 }
