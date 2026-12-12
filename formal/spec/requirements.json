@@ -5491,6 +5491,48 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::linked_branch_is_reserved_during_bisect_and_rebase"
     },
+    "REQ-WRITE-910": {
+      "statement": "Revision queries distinguish a literal dash from previous checkouts, resolve tracking and reflog selectors, and retain symbolic branch names across both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::checkout_and_tracking_selectors"
+    },
+    "REQ-WRITE-911": {
+      "statement": "Worktree, nested and bare location queries and prefixed path operands match Git directory spelling and exit status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::directory_queries_and_path_prefixes"
+    },
+    "REQ-WRITE-912": {
+      "statement": "Option specifications from stdin produce shell-quoted output with long, short, attached and separated arguments outside a repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::parseopt_normalizes_arguments_without_a_repository"
+    },
+    "REQ-WRITE-914": {
+      "statement": "Caret expressions peel tags and search messages from one tip while colon-slash searches select the newest matching commit across refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::peeling_and_message_search"
+    },
+    "REQ-WRITE-915": {
+      "statement": "A colliding commit and blob extend a short name and resolve by the configured object kind.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::prefix_collision_uses_object_kind"
+    },
+    "REQ-WRITE-916": {
+      "statement": "Revision listing uses declared graft parents and stops at shallow boundaries for parent records and counts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::grafted_and_shallow_parents"
+    },
+    "REQ-WRITE-917": {
+      "statement": "Revision listing displays commit headers, oneline layouts and user templates with Git record boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::list_format_records"
+    },
     "REQ-PARITY-980": {
       "statement": "checkout --orphan keeps or projects the start point's index and worktree and switch --orphan removes tracked files while keeping untracked ones; both leave HEAD on an unborn branch without reflog entries, matching C Git on files and reftable.",
       "tier": "os_oracle",

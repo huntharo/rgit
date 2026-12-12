@@ -261,6 +261,8 @@ pub struct RevList {
     #[command(flatten)]
     existing: query_cli::RevList,
     #[command(flatten)]
+    pub(crate) output: query_cli::ListOutput,
+    #[command(flatten)]
     pub(crate) order: query_cli::RevListOrder,
     #[command(flatten)]
     pub(crate) object_walk: query_cli::RevListObjects,

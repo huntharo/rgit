@@ -4,7 +4,7 @@ By default, rev-list may read parents, trees and committer times from a
 single commit-graph or split chain. Require ordinary missing-object errors,
 no shallow boundaries or active replacements, no path or merge simplification,
 no patch comparison, no author-date order and no author, committer or message
-predicate. Date bounds are eligible. Nonempty graft files remain an error.
+predicate. Date bounds are eligible. A nonempty graft map disables graph acceleration.
 `core.commitGraph=false` selects the object walk.
 
 Validate checksums, chain links, ordering, bounds, edges and generations once.
@@ -22,3 +22,16 @@ not authenticate every interior commit against its contents. Use
 pack framing and trailer, record CRCs and reconstructed object IDs. Full
 verification remains required for physical verification, compressed reuse,
 clone and transfer validation, MIDX-only packs and the public one-shot read.
+
+## Amendment for explicit rev-list queries (PWR-660)
+
+Only the read-only listing command opts into grafts. Read `info/grafts`
+through the shared repository anchor before walking and bound the number
+of entries and parent links by the graph limits. For a grafted commit,
+substitute the listed parents when decoding its node. An empty parent
+list creates a root. A shallow boundary always cuts the walk.
+
+The on-disk commit graph and reachability bitmaps describe the original
+edges. Bypass both when a graft changes the graph. Reject malformed
+records before displaying results. Other callers retain the refusal in
+ADR 0002.
