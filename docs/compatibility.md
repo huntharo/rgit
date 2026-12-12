@@ -33,8 +33,8 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit add [-u\|-A] [-f] [--renormalize] [--pathspec-from-file=<file> [--pathspec-file-nul]] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. `--renormalize` restages tracked paths through the current clean conversion, including CRLF text that `-u` would keep; like C Git it needs a pathspec unless `-u` is given. `--pathspec-from-file` reads one pathspec per line (C-quoted lines are decoded, a CR before LF is dropped; `-` is standard input) or NUL-separated names with `--pathspec-file-nul`, and refuses pathspec arguments, `-p` and empty entries as C Git does. |
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
-| `rgit -C <directory> merge [--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [-m <message>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
-| `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
+| `rgit -C <directory> merge [--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [--no-commit] [--allow-unrelated-histories] [-m <message>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
+| `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` / `merge --quit` | Commit the resolved index, restore the original checkout, or forget a stopped rgit merge while preserving the index and worktree. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
 | `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--empty=(drop\|keep\|stop)] [--update-refs] <upstream> [<branch>]` | Replay the selected branch's linear commits. `--root [<branch>]` includes the root commit. Accepts `--continue`, `--skip`, and `--abort`. See [empty replays](#empty-replays-pwr-599). |
 | `rgit -C <directory> pull --ff-only\|--no-rebase\|--rebase [<remote-or-url> [<branch>]]` | Fetch the advertised remote branch using the connected transport and integrate its exact fetched commit under the requested policy. |
@@ -380,7 +380,7 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 
 | Invocation | Contract |
 | --- | --- |
-| `merge-tree --write-tree [--merge-base=<commit>] [--name-only] [--no-messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
+| `merge-tree --write-tree [--merge-base=<commit>] [--allow-unrelated-histories] [--name-only] [--[no-]messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
 | `range-diff (<base> <rev1> <rev2>\|<range1> <range2>\|<rev1>...<rev2>)` | Compare non-merge commits as two patch series. Print corresponding, changed, removed and added commits and byte-preserving inner diffs. |
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
 | `read-tree [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. |
@@ -406,8 +406,11 @@ and refuses gitlinks.
 Merge-tree uses the kernel entry selection and text merge engine, and uses the
 shared rename detector. Automatic selection folds multiple best common
 ancestors as described under [history integration](#history-integration-experimental).
-Supply `--merge-base` to select a base explicitly. Rename/add and
-overlapping rename destinations are refused. Similarity, conflict marker
+Supply `--merge-base` to select a base explicitly. Both commands accept
+`--allow-unrelated-histories` to use an empty base for unrelated tips.
+Both preserve the original stage for a split rename and merge competing
+additions at a shared destination. A split rename into an occupied path
+and concurrent edits on both versions of a rename/add source are refused. Similarity, conflict marker
 placement, and messaging can differ for ambiguous changes. Custom merge drivers and conflict marker settings are refused when a
 content merge would use them.
 
@@ -1866,7 +1869,7 @@ boundaries are `sparse-checkout.prepared`, `sparse-checkout.journaled`,
 
 | Invocation | Contract |
 | --- | --- |
-| `merge-file [-p] [-q] [-L <label>...] [--diff3\|--zdiff3] [--ours\|--theirs\|--union] [--marker-size=<n>] <current> <base> <other>` | Three-way merge of three files, inside or outside a repository. Inside a repository the default style is `merge.conflictStyle`; an invalid value exits 128. Without `-p`, replace `<current>` through `<current>.lock` and an atomic rename that keeps its permissions and refuses if the file changed after it was read. Exit with the conflict count, at most 127. A missing or binary input exits 255 and more than three labels exit 129. |
+| `merge-file [--object-id] [-p] [-q] [-L <label>...] [--diff3\|--zdiff3] [--ours\|--theirs\|--union] [--marker-size=<n>] <current> <base> <other>` | Three-way merge of three files, inside or outside a repository. With `--object-id` the inputs name blobs. Print the result with `-p`, otherwise store it and print its ID. Inside a repository the default style is `merge.conflictStyle`; an invalid value exits 128. Without `-p`, replace `<current>` through `<current>.lock` and an atomic rename that keeps its permissions and refuses if the file changed after it was read. Exit with the conflict count, at most 127. A missing or binary input exits 255 and more than three labels exit 129. |
 | `stripspace [-s\|--strip-comments] [-c\|--comment-lines]` | Clean up stdin as Git's message cleanup does, or comment every line. The comment string comes from `core.commentChar` (or `core.commentString`), with `#` for `auto` or outside a repository. |
 | `update-index --unresolve <path>...` | Restore the conflict stages recorded for each resolved path and drop its record. Paths without a record are left unchanged. |
 | `checkout -m\|--merge -- <path>...` | Re-create conflicted merges from the index stages. A resolved path with a resolve-undo record is first unmerged. Conflict text uses `ours`, `base` and `theirs` labels and `merge.conflictStyle`. Other paths are checked out from the index. |
@@ -2047,7 +2050,7 @@ applicable SSH signing or verification boundary.
 key, otherwise GnuPG selects its default. Verification dispatches by the
 signature armor and requires a successful process and matching signature
 and key records. `verify-commit --raw` and `verify-tag --raw` print status
-records. `merge --verify-signatures` verifies each distinct requested
+records. `merge --verify-signatures` verifies each non-redundant incoming
 commit before writing, and uses marginal trust by default. `gpg.minTrustLevel`
 overrides the configured threshold.
 
@@ -2449,7 +2452,15 @@ that become equal keep our bytes. `renormalize` passes all three versions of
 a content merge through the built-in checkout and check-in conversion before
 merging. Filter drivers are refused. The options are recorded in the
 integration journal so `--continue` applies them to later steps. Other
-options, such as `patience` or `subtree`, are refused before any write.
+options such as `subtree` are refused before any write. `-X patience` uses
+the patience diff alignments to separate independent edits. Overlapping
+regions still use the kernel text merger, so conflict boundaries may differ.
+
+`merge --no-commit` leaves a non-fast-forward merge ready to commit.
+Fast-forwards still advance HEAD. `merge --quit` forgets a stopped rgit
+merge without restoring the checkout or discarding index stages.
+`mergetool`, including `--tool-help`, explicitly refuses external tools
+without probing or launching configured commands.
 
 `merge -s ours` records every named head as a parent and keeps the current
 tree. It never fast-forwards. `-s ort`, `recursive` and `octopus` select the
