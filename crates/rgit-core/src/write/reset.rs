@@ -254,11 +254,6 @@ impl LocalRepository {
         new: rgit_kernel::oid::Oid,
         before_publish: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        if self.git.id()? != self.common.id()? {
-            return Err(Error::UnsupportedCapability(
-                "reset in a linked reftable worktree",
-            ));
-        }
         let direct = |id: rgit_kernel::oid::Oid| RefValue::Direct(id.as_bytes().to_vec());
         let (name, checks) = match head {
             Head::Branch(name) => (

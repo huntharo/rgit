@@ -273,11 +273,6 @@ impl LocalRepository {
         let wt = self.workdir()?;
         let sparse = SparseWorking::for_local(self)?;
         let stack = self.store.transport_reftable()?;
-        if stack.is_some() && self.git.id()? != self.common.id()? {
-            return Err(Error::UnsupportedCapability(
-                "checkout in a linked reftable worktree",
-            ));
-        }
         let old = self.head()?;
         let old_id = self.head_oid(&old)?;
         if let Some(receive) = &receive

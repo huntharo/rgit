@@ -171,8 +171,8 @@ checkout before performing another request. `commit -a` publishes the saved
 index if the commit was published, or retries staging when HEAD still holds
 the expected old value. Recovery compares the observed images to the journal
 and refuses unrelated edits. After a process interruption, remove stale locks
-only after confirming their owner has exited. Reftable checkout currently
-covers standalone worktrees. The checkout CLI uses silent success output and
+only after confirming their owner has exited. Reftable checkout covers main
+and linked worktrees. The checkout CLI uses silent success output and
 [pathspecs](#pathspecs). Explicit ignored add operands refuse the
 whole command.
 
@@ -1602,12 +1602,37 @@ atomic snapshot against concurrent repository mutation or object pruning.
 
 `init --ref-format=files|reftable` selects a reference backend with either
 object format. Reftable uses the format-v1 extension, a physical HEAD
-marker and a native table for the initial symbolic HEAD. Standalone
-reftable supports add, commit and amend, restore, rm, mv, stash, bisect,
-remote tracking changes and the worktree lifecycle. Worktree operations
-are entered from the main repository. C Git can open the linked checkouts
-that rgit creates. rgit discovery from a linked reftable checkout remains
-unsupported.
+marker and a native table for the initial symbolic HEAD. Reftable
+supports add, commit and amend, restore, rm, mv, stash, bisect,
+remote tracking changes and the worktree lifecycle.
+
+### Linked worktrees and qualified refs (PWR-608)
+
+With files or reftable, use `main-worktree/HEAD` or `worktrees/<id>/HEAD`
+to name another checkout's tip. The ID is the single directory name below
+`$GIT_COMMON_DIR/worktrees`. The same selectors work with private root refs
+and `refs/bisect/`, `refs/worktree/` and `refs/rewritten/`. Use shared names
+such as `refs/heads/topic` directly. As in Git, `show-ref --exists` accepts
+a selector and `show-ref --verify` requires a stored ref name.
+
+A linked reftable checkout reads private refs and their logs from
+`$GIT_DIR/reftable` and shared refs and their logs from
+`$GIT_COMMON_DIR/reftable`. The common stack's private records belong to
+the main checkout. Git's multi-record `MERGE_HEAD` and `FETCH_HEAD` files
+remain in the individual Git directory. Revision lookup reads the first
+object from each. Git 2.56 accepts worktree selectors for those two files
+only with the files backend. rgit accepts them with either backend.
+
+Writers lock the common list before the linked list, compare both sets of
+expected values under lock and stage complete tables before publication.
+Each list rename is atomic. A crash between renames can leave a shared
+branch advanced with the previous private HEAD log, or a branch rename
+published with HEAD still naming the old branch. Inspect both lists and
+the affected refs before retrying. Remove stale locks only after confirming
+that the writer has exited. The failpoints `reftable.table-written`,
+`reftable.after-common` and `reftable.after-local` cover these boundaries.
+
+### Migration
 
 `refs migrate --ref-format=files|reftable [--dry-run]` copies live refs,
 symbolic targets and ordered reflogs. Dry runs validate without changing
@@ -2046,8 +2071,8 @@ merged by update index. Both behaviors match C Git.
 A files copy holds `worktrees.rgit`, `HEAD`, the new ref, `packed-refs`,
 the source ref and reflog locks. It publishes the new reflog and then the
 reference by lock-then-rename. Reftable copies and renames publish the ref,
-reflogs and `HEAD` in one stack replacement. The configuration then follows
-through one `config.lock` publication. An interruption between the two leaves
+reflogs and `HEAD` in one replacement per affected stack. Configuration
+follows through one `config.lock` publication. An interruption between the two leaves
 the complete reference without its settings, which is reported as an
 interrupted copy. Copying a branch onto itself is a no-op; C Git
 appends a self-copy reflog entry.
@@ -2125,10 +2150,10 @@ rgit-only behavior; C Git has no equivalent. See
   `MAP_SHARED` edit is skipped even when `lstat` is unchanged. Native APFS
   live and final-unmap gates cover this.
 - Differences and limits: macOS ACLs are inherited from a donor. Windows
-  has no reflink path, so `always` and `reshare` are refused there. Run
-  `reshare` from the main worktree when linked worktrees use reftable,
-  because rgit cannot open those for commands. `worktree add` still writes
-  blob bytes without conversion, so only unconverted donors match it.
+  has no reflink path, so `always` and `reshare` are refused there. On macOS
+  and Linux, `reshare` can start in a linked reftable checkout.
+  `worktree add` still writes blob bytes without conversion, so only
+  unconverted donors match it.
 
 ## Configuration and client extensions
 
@@ -2187,7 +2212,7 @@ built-in conversions. `status` and worktree `diff` use the same pipeline to
 compare working files with the index. `checkout`, `switch`, `reset --hard`,
 `restore`, `merge`, `rebase`, `apply`, `am` and `archive` materialize smudged
 bytes. Existing command, layout and built-in conversion limits apply.
-Reftable reset supports a standalone worktree. Archive uses the exported tree's
+Reftable reset supports main and linked worktrees. Archive uses the exported tree's
 attributes, or worktree attributes with `--worktree-attributes`, and requests
 smudging synchronously before `export-subst` expansion. Git LFS can use
 `git-lfs filter-process` or the installed `git-lfs clean -- %f` and

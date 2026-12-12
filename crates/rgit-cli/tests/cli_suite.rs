@@ -77,6 +77,7 @@ mod plumbing_and_reuc;
 mod queries_sparse;
 mod real_world_parity;
 mod ref_format_rev_list_cat_file;
+mod reftable_linked_worktrees;
 mod reftable_parity_porcelain_v2;
 mod rerere_and_blame;
 mod server_services;
