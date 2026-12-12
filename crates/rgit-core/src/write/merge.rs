@@ -264,6 +264,8 @@ impl MergeStrategy {
 pub struct MergeSettings {
     pub strategy: MergeStrategy,
     pub options: StrategyOptions,
+    /// Initial rename detection. None follows repository config, zero disables it.
+    pub rename_threshold: Option<u8>,
     /// `--squash`: the `SQUASH_MSG` body. HEAD and `MERGE_HEAD` stay untouched.
     pub squash: Option<Vec<u8>>,
     pub no_commit: bool,
@@ -446,6 +448,7 @@ impl Repository {
         history.hooks = hooks;
         history.stop_before_commit = settings.no_commit && settings.squash.is_none();
         history.allow_unrelated = settings.allow_unrelated_histories;
+        history.rename_threshold = settings.rename_threshold;
         let (head, old) = history.start_head()?;
         let mut candidates = Vec::new();
         let mut seen = BTreeSet::new();
@@ -906,7 +909,7 @@ impl Repository {
                     history.drop_empty(&mut state)?;
                 } else if matches!(state.phase, Phase::Stopped(_)) {
                     state.manual_merge_commit = kind == HistoryKind::Merge;
-                    let message = if state.manual_merge_commit && history.hooks.is_some() {
+                    let message = if state.manual_merge_commit {
                         Some(history.manual_merge_message(&state, &request.message)?)
                     } else {
                         None
@@ -975,7 +978,9 @@ impl Repository {
             && matches!(state.phase, Phase::Stopped(_))
             && !externally_finished(&git, &state)?
         {
-            return read(&git, MESSAGE, LIMIT);
+            return Ok(
+                read(&git, MESSAGE, LIMIT)?.map(|message| resolution_message(&state, message))
+            );
         }
         Ok(None)
     }
@@ -1124,6 +1129,7 @@ struct History<'a> {
     // records the merged tree and can resume through normal conflict recovery.
     stop_before_commit: bool,
     allow_unrelated: bool,
+    rename_threshold: Option<u8>,
 }
 
 impl<'a> History<'a> {
@@ -1433,6 +1439,7 @@ impl<'a> History<'a> {
             sequence: None,
             stop_before_commit: false,
             allow_unrelated: false,
+            rename_threshold: None,
         })
     }
 
@@ -1913,7 +1920,23 @@ impl<'a> History<'a> {
             &paths,
             true,
             (&self.db, Some(&plan.blobs)),
-        )?;
+        )
+        .map_err(|error| {
+            if state.kind == HistoryKind::Merge
+                && !state.squash
+                && let Error::Other(cause) = &error
+                && let Some(WorkflowError::ChangedPath(path)) = cause.downcast_ref()
+                && !ours.contains_key(path)
+                && index_plan.worktree.contains_key(path)
+            {
+                return boxed(UntrackedMerge {
+                    fast_forward: state.fast_forward,
+                    path: path.clone(),
+                    source: error,
+                });
+            }
+            error
+        })?;
         if !carry {
             let visible = self.worktree_projection(&ours)?;
             checkout.require_clean_tree(
@@ -2116,12 +2139,13 @@ impl<'a> History<'a> {
         state.phase = Phase::Applying(worktree);
         self.write_state(state)?;
         if !squash && (deferred || conflict || merge_hooks.is_some() || empty_stop) {
-            self.stop_markers(
-                state,
-                &request
-                    .ok_or(WorkflowError::Malformed("conflict message"))?
-                    .message,
-            )?;
+            let mut message = request
+                .ok_or(WorkflowError::Malformed("conflict message"))?
+                .message;
+            if conflict && state.kind == HistoryKind::Merge {
+                append_conflicts(&mut message, plan.stages.keys());
+            }
+            self.stop_markers(state, &message)?;
         }
         head_lock.confirm_ownership()?;
         index_lock.confirm_ownership()?;
@@ -2173,12 +2197,8 @@ impl<'a> History<'a> {
         let conflicts = self.unmerged_paths()?;
         write_file(git, SQUASH_MSG, &state.message)?;
         if !conflicts.is_empty() {
-            let mut message = b"\n# Conflicts:\n".to_vec();
-            for path in &conflicts {
-                message.extend_from_slice(b"#\t");
-                message.extend_from_slice(path);
-                message.push(b'\n');
-            }
+            let mut message = Vec::new();
+            append_conflicts(&mut message, &conflicts);
             write_file(git, MESSAGE, &message)?;
         }
         failpoint("merge.squash-before-journal")?;
@@ -2303,7 +2323,10 @@ impl<'a> History<'a> {
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         self.indexed(&snapshot)?;
         if supplied.is_empty() {
-            hooks::read_message(&self.local.git, MESSAGE)
+            Ok(resolution_message(
+                state,
+                hooks::read_message(&self.local.git, MESSAGE)?,
+            ))
         } else {
             Ok(supplied.to_vec())
         }
@@ -3161,6 +3184,60 @@ impl<'a> History<'a> {
     }
 }
 
+// Strip only the generated list when consuming a stopped merge's message.
+// Keep any user edits following the list and explicit -m messages intact.
+fn resolution_message(state: &State, mut message: Vec<u8>) -> Vec<u8> {
+    if let Some(list) = message
+        .strip_prefix(state.message.as_slice())
+        .and_then(|suffix| suffix.strip_prefix(b"\n# Conflicts:\n"))
+        && list
+            .split_inclusive(|b| *b == b'\n')
+            .all(|line| line.starts_with(b"#\t"))
+    {
+        message.truncate(state.message.len());
+    }
+    message
+}
+
+fn append_conflicts<'a>(message: &mut Vec<u8>, paths: impl IntoIterator<Item = &'a Vec<u8>>) {
+    message.extend_from_slice(b"\n# Conflicts:\n");
+    for path in paths {
+        message.extend_from_slice(b"#\t");
+        message.extend_from_slice(path);
+        message.push(b'\n');
+    }
+}
+
+#[derive(Debug)]
+struct UntrackedMerge {
+    fast_forward: bool,
+    path: Vec<u8>,
+    source: Error,
+}
+
+impl std::fmt::Display for UntrackedMerge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for UntrackedMerge {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl Error {
+    /// The untracked checkout obstruction and whether this was a fast-forward.
+    pub fn untracked_merge_path(&self) -> Option<(&[u8], bool)> {
+        let Self::Other(cause) = self else {
+            return None;
+        };
+        let obstruction = cause.downcast_ref::<UntrackedMerge>()?;
+        Some((&obstruction.path, obstruction.fast_forward))
+    }
+}
+
 struct Prepared {
     checkout: Checkout,
     snapshot: IndexSnapshot,
@@ -3196,12 +3273,17 @@ impl IntegrationPlan {
         strategy: StrategyOptions,
     ) -> Result<Self, Error> {
         let style = history.repo.conflict_style()?;
-        let renames = directory::renames(history.repo, base, ours, theirs, |entry| match pending
-            .and_then(|blobs| blobs.get(&entry.id.oid()))
-        {
-            Some(bytes) => Ok(bytes.clone()),
-            None => blob(&history.db, entry.id.oid()),
-        })?;
+        let renames = directory::renames(
+            history.repo,
+            base,
+            ours,
+            theirs,
+            history.rename_threshold,
+            |entry| match pending.and_then(|blobs| blobs.get(&entry.id.oid())) {
+                Some(bytes) => Ok(bytes.clone()),
+                None => blob(&history.db, entry.id.oid()),
+            },
+        )?;
         // Borrow all three trees on the common path without file renames.
         let labels = [b"HEAD".as_slice(), label];
         let mut trees = (!renames.left.is_empty() || !renames.right.is_empty())
@@ -3225,6 +3307,7 @@ impl IntegrationPlan {
             .chain(ours.keys())
             .chain(theirs.keys())
             .collect();
+        let mut attributes = crate::store::attributes::AttributeCache::default();
         let normalizer = if strategy.renormalize {
             let wanted = paths.iter().map(|path| (*path).clone()).collect();
             Some(super::switch::Projection::read(
@@ -3255,6 +3338,15 @@ impl IntegrationPlan {
                     stages.ours.or(stages.theirs)
                 }
                 EntryPlan::MergeBlob { mode, .. } => {
+                    let (attrs, _) =
+                        attributes.query(&history.repo.inner, path, false, |name| {
+                            Ok(ours
+                                .get(name)
+                                .filter(|leaf| matches!(leaf.mode, 0o100644 | 0o100755))
+                                .map(|leaf| blob(&history.db, leaf.oid))
+                                .transpose()?)
+                        })?;
+                    let driver = history.repo.merge_driver(&attrs)?;
                     let [base, ours, theirs] =
                         [stages.base, stages.ours, stages.theirs].map(|leaf| {
                             leaf.map(
@@ -3290,23 +3382,15 @@ impl IntegrationPlan {
                         base: base_label,
                         theirs: label,
                     };
-                    let result = if strategy.patience {
-                        patience::merge(
-                            [&base, &ours, &theirs],
-                            labels,
-                            style,
-                            strategy.blob_options(),
-                        )
-                    } else {
-                        merge::merge_blob_styled_with_options(
-                            &base,
-                            &ours,
-                            &theirs,
-                            labels,
-                            style,
-                            strategy.blob_options(),
-                        )
-                    };
+                    let result = driver.apply(strategy.blob_options(), &ours, &theirs, |options| {
+                        if strategy.patience {
+                            patience::merge([&base, &ours, &theirs], labels, style, options)
+                        } else {
+                            merge::merge_blob_styled_with_options(
+                                &base, &ours, &theirs, labels, style, options,
+                            )
+                        }
+                    });
                     let bytes =
                         match result.map_err(|_| WorkflowError::Limit("three-way line matrix"))? {
                             BlobPlan::Clean(data) => Some(data),
