@@ -1243,6 +1243,9 @@ fn dispatch() -> Result<u8> {
         };
         let (name, rest) = args.split_first().ok_or("missing external command")?;
         let key = os_bytes(name)?;
+        if key.eq_ignore_ascii_case(b"filter-branch") {
+            return Err("filter-branch is unsupported: shell filters are disabled".into());
+        }
         if !external_git::valid_name(key) {
             return Err("invalid external Git command name".into());
         }

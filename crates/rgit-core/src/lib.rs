@@ -209,8 +209,8 @@ pub use rename::Rename;
 mod status;
 pub mod status_long;
 pub use status::{
-    BranchStatus, StatusEntry, StatusOptions, StatusReport, StatusVersion, SubmoduleFlags,
-    TrackedStatus, UntrackedMode,
+    BranchStatus, IgnoredMode, StatusEntry, StatusOptions, StatusReport, StatusVersion,
+    SubmoduleFlags, TrackedStatus, UntrackedMode,
 };
 mod fsx;
 pub mod reftable;

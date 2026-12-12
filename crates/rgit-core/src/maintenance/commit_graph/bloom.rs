@@ -7,6 +7,7 @@ use rgit_kernel::commit_graph::Commit;
 use crate::{
     Error, Repository,
     history_filter::TreeChanges,
+    store::commit_graph::bloom_hashes,
     store::commit_graph::{BloomChunks, Graph, MAX_FILE},
 };
 
@@ -73,36 +74,11 @@ fn append_filter<'a>(data: &mut Vec<u8>, paths: impl Iterator<Item = &'a [u8]>) 
     let len = (keys.len() * BITS as usize).div_ceil(8).max(1);
     data.resize(start + len, 0);
     for path in keys {
-        let mut hash = murmur(path, 0x293a_e76f);
-        // Some editions of gitformat-commit-graph omit the final hex digit.
-        // Verified against independently generated C Git BDAT bytes.
-        let step = murmur(path, 0x7e64_6e2c);
+        let (mut hash, step) = bloom_hashes(path);
         for _ in 0..HASHES {
             let bit = hash as usize % (len * 8);
             data[start + bit / 8] |= 1 << (bit % 8);
             hash = hash.wrapping_add(step);
         }
     }
-}
-
-fn murmur(path: &[u8], mut hash: u32) -> u32 {
-    let mix = |k: u32| {
-        k.wrapping_mul(0xcc9e_2d51)
-            .rotate_left(15)
-            .wrapping_mul(0x1b87_3593)
-    };
-    let (words, tail) = path.as_chunks::<4>();
-    for word in words {
-        hash ^= mix(u32::from_le_bytes(*word));
-        hash = hash
-            .rotate_left(13)
-            .wrapping_mul(5)
-            .wrapping_add(0xe654_6b64);
-    }
-    let mut last = [0; 4];
-    last[..tail.len()].copy_from_slice(tail);
-    hash ^= mix(u32::from_le_bytes(last)) ^ path.len() as u32;
-    hash = (hash ^ (hash >> 16)).wrapping_mul(0x85eb_ca6b);
-    hash = (hash ^ (hash >> 13)).wrapping_mul(0xc2b2_ae35);
-    hash ^ (hash >> 16)
 }

@@ -128,6 +128,9 @@ pub(crate) struct VerifyArgs {
     /// Print the verified object's contents.
     #[arg(short, long)]
     verbose: bool,
+    /// Print ref-format fields only for verified tags.
+    #[arg(long)]
+    format: Option<String>,
     #[arg(required = true)]
     objects: Vec<OsString>,
 }
@@ -143,6 +146,14 @@ pub(crate) fn run(
         Command::Signing(SigningCommand::VerifyTag(args)) => (ObjectKind::Tag, args),
         _ => return Ok(None),
     };
+    if kind != ObjectKind::Tag && args.format.is_some() {
+        return Err("--format requires verify-tag".into());
+    }
+    let format = args
+        .format
+        .as_deref()
+        .map(rgit_core::ref_format::Format::parse)
+        .transpose()?;
     let repo = Repository::discover_history(directory)?;
     let settings = external_git::settings(directory, Some(&repo), overrides)?;
     let runner = GpgLauncher {
@@ -156,10 +167,22 @@ pub(crate) fn run(
         let result = verifier.read(os_bytes(name)?, kind);
         let (result, gpg_raw) = match result {
             Ok(object) => {
-                if args.verbose {
+                if args.verbose && format.is_none() {
                     out.write_all(&verifier.payload(kind, &object.data)?)?;
                 }
                 let result = verifier.verify(kind, &object.data);
+                if result.as_ref().is_ok_and(Option::is_some)
+                    && let Some(format) = &format
+                {
+                    out.write_all(&repo.format_verified_tag(format, os_bytes(name)?, object)?)?;
+                    out.write_all(b"\n")?;
+                    continue;
+                }
+                if kind == ObjectKind::Tag && matches!(result, Ok(None)) {
+                    writeln!(diagnostics, "error: no signature found")?;
+                    status = 1;
+                    continue;
+                }
                 let mut raw = verifier.raw_gpg_records().peekable();
                 let has_records = args.raw && raw.peek().is_some();
                 if has_records {
