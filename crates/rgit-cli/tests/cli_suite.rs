@@ -42,6 +42,7 @@ mod cow_reflink_worktree;
 mod daily_workflows;
 mod diff;
 mod diff_cli;
+mod diff_p1_batch1;
 mod diff_ranges_and_filter_transport;
 mod fast_io;
 mod fast_io_notes_anonymize_revlist;
