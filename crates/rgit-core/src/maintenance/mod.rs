@@ -6,6 +6,7 @@ mod gc;
 mod gitmodules;
 pub mod pack_plumbing;
 mod pack_refs;
+mod prune;
 mod repack;
 mod run;
 
@@ -14,6 +15,7 @@ pub use commit_graph::{CommitGraphOptions, CommitGraphOutcome, SplitStrategy};
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, Prune};
 pub use gitmodules::GitmodulesProblem;
+pub use prune::{PruneOptions, PruneReport};
 pub use repack::RepackOptions;
 pub use run::{MaintenanceOptions, Task};
 
@@ -112,6 +114,10 @@ impl<'a> Storage<'a> {
     }
 
     fn mutation_policy(&self) -> Result<(), Error> {
+        self.pack_policy(false)
+    }
+
+    fn pack_policy(&self, allow_promisor: bool) -> Result<(), Error> {
         if self
             .objects
             .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
@@ -119,7 +125,7 @@ impl<'a> Storage<'a> {
         {
             return Err(Error::UnsupportedCapability("incremental multi-pack-index"));
         }
-        if self.objects.lstat(b"pack")?.is_some() {
+        if !allow_promisor && self.objects.lstat(b"pack")?.is_some() {
             for (name, _) in self.objects.read_dir(b"pack")? {
                 if name.ends_with(b".promisor") {
                     return Err(Error::UnsupportedCapability("promisor packs"));
@@ -302,7 +308,14 @@ impl<'a> Storage<'a> {
     }
 
     fn index_roots(&self, git: &Anchor, roots: &mut Roots) -> Result<(), Error> {
-        for entry in self.repo.read_index_raw_anchored(git)?.entries {
+        Self::index_entry_roots(self.repo.read_index_raw_anchored(git)?.entries, roots)
+    }
+
+    fn index_entry_roots(
+        entries: Vec<crate::inspection::StoredEntry>,
+        roots: &mut Roots,
+    ) -> Result<(), Error> {
+        for entry in entries {
             if entry.mode != 0o160000 && !entry.intent_to_add {
                 // Git can use the canonical empty tree without storing it.
                 let kind = if entry.mode == 0o040000 {

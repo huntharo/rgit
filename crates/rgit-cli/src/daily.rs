@@ -420,6 +420,7 @@ pub fn run(
                     diff,
                     similarity: args.similarity.options()?,
                     graph: args.graph,
+                    show_pulls: args.selection.show_pulls,
                     pickaxe: args
                         .pickaxe
                         .as_deref()

@@ -15,6 +15,8 @@ pub struct DescribeOptions<'a> {
     pub first_parent: bool,
     pub always: bool,
     pub exact_match: bool,
+    pub candidates: Option<usize>,
+    pub broken: Option<&'a [u8]>,
     pub long: bool,
     pub abbrev: Option<usize>,
     pub dirty: Option<&'a [u8]>,
@@ -26,6 +28,7 @@ struct Tag {
     name: Vec<u8>,
     date: Option<i64>,
     priority: u8,
+    renamed: bool,
 }
 
 impl Repository {
@@ -43,6 +46,9 @@ impl Repository {
         revision: Option<&BStr>,
         options: &DescribeOptions<'_>,
     ) -> Result<Option<Vec<u8>>, Error> {
+        if options.broken.is_some() && revision.is_some() {
+            return Err(Error::UnsupportedCapability("--broken with a commit-ish"));
+        }
         if options.dirty.is_some() && revision.is_some() {
             return Err(Error::UnsupportedCapability("--dirty with a commit-ish"));
         }
@@ -117,6 +123,7 @@ impl Repository {
             if object.kind != ObjectKind::Commit.kernel() {
                 continue;
             }
+            let renamed = priority == 2 && Some(name) != tag;
             let name = if options.all && priority == 2 {
                 [b"tags/".as_slice(), name].concat()
             } else {
@@ -126,6 +133,7 @@ impl Repository {
                 name,
                 date,
                 priority,
+                renamed,
             };
             let entry = tags.entry(target.into());
             match entry {
@@ -140,9 +148,11 @@ impl Repository {
                 _ => {}
             }
         }
+        let limit = options.candidates.unwrap_or(10).min(26);
+        let exact = options.exact_match || limit == 0;
         let candidate = if let Some(tag) = tags.get(&id) {
             Some((tag, 0))
-        } else if options.exact_match || tags.is_empty() {
+        } else if exact || tags.is_empty() {
             None
         } else if options.first_parent {
             let mut walk = QueryWalk::new(self, GraphLimits::default())?;
@@ -161,19 +171,23 @@ impl Repository {
             found
         } else {
             let mut walk = QueryWalk::new(self, GraphLimits::default())?;
-            nearest_tag(&mut walk, id, &tags)?
+            nearest_tag(&mut walk, id, &tags, limit)?
         };
 
         let mut result = match candidate {
             Some((tag, distance)) => {
                 let mut name = tag.name.clone();
-                if (options.long || distance != 0) && options.abbrev != Some(0) {
-                    let short = self.abbreviate_to(id, options.abbrev)?;
+                if tag.renamed || (options.long || distance != 0) && options.abbrev != Some(0) {
+                    let short = if options.abbrev == Some(0) {
+                        id.to_string()
+                    } else {
+                        self.abbreviate_to(id, options.abbrev)?
+                    };
                     name.extend_from_slice(format!("-{distance}-g{short}").as_bytes());
                 }
                 name
             }
-            None if options.always && !options.exact_match => {
+            None if options.always && !exact => {
                 if options.abbrev == Some(0) {
                     id.to_string().into_bytes()
                 } else {
@@ -182,10 +196,15 @@ impl Repository {
             }
             None => return Ok(None),
         };
-        if let Some(mark) = options.dirty
-            && self.describe_dirty(id)?
-        {
-            result.extend_from_slice(mark);
+        if options.dirty.is_some() || options.broken.is_some() {
+            match self.describe_dirty(id) {
+                Ok(false) => {}
+                Ok(true) => result.extend_from_slice(options.dirty.unwrap_or(b"-dirty")),
+                Err(error) => match options.broken {
+                    Some(mark) => result.extend_from_slice(mark),
+                    None => return Err(error),
+                },
+            }
         }
         Ok(Some(result))
     }
@@ -221,10 +240,10 @@ fn nearest_tag<'a>(
     walk: &mut QueryWalk,
     id: ObjectId,
     tags: &'a HashMap<ObjectId, Tag>,
+    limit: usize,
 ) -> Result<Option<(&'a Tag, usize)>, Error> {
-    const LIMIT: usize = 10;
     let order = walk.ordered(id)?;
-    let mut ancestors = HashMap::<ObjectId, u16>::new();
+    let mut ancestors = HashMap::<ObjectId, u32>::new();
     let mut candidates = Vec::<(&Tag, usize)>::new();
     let mut winner = None;
     // Carry the candidate bits to parents as commits are visited in date
@@ -237,7 +256,7 @@ fn nearest_tag<'a>(
         if winner.is_none()
             && let Some(tag) = tags.get(id)
         {
-            if candidates.len() == LIMIT {
+            if candidates.len() == limit {
                 // Rank candidates at the cutoff. Further visits finish the
                 // winner's distance without giving it a different rank.
                 winner = candidates
@@ -300,7 +319,7 @@ mod tests {
                 let mut walk = QueryWalk::new(&repo, GraphLimits::default())?;
                 WORK.set(0);
                 let (tag, distance) =
-                    nearest_tag(&mut walk, id, &tags)?.ok_or("missing nearest tag")?;
+                    nearest_tag(&mut walk, id, &tags, 10)?.ok_or("missing nearest tag")?;
                 assert_eq!(tag.name, format!("tag-{}", size - 1).as_bytes());
                 assert_eq!(distance, 1);
                 assert_eq!(walk.nodes.len(), size);
@@ -321,6 +340,7 @@ mod tests {
                     name: format!("tag-{size}").into_bytes(),
                     date: None,
                     priority: 1,
+                    renamed: false,
                 },
             );
         }

@@ -75,6 +75,7 @@ mod pathspec_magic;
 mod perf_bitmap_clone_diff;
 mod plumbing_and_reuc;
 mod protocol_v2_push_porcelain_history;
+mod prune_show_pulls_shortlog_describe;
 mod queries_sparse;
 mod real_world_parity;
 mod ref_format_rev_list_cat_file;

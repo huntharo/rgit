@@ -716,20 +716,26 @@ impl Repository {
             })
             .transpose()?;
 
-        let mut decisions = if walk.rewrite_merges() || walk.full_history && !paths.is_empty() {
+        let mut decisions = if walk.rewrite_merges()
+            || (walk.full_history || options.show_pulls) && !paths.is_empty()
+        {
             if options.follow || options.line_trace.is_some() {
                 return Err(Error::UnsupportedCapability(
                     "history simplification with --follow or -L",
                 ));
             }
-            Some(crate::rev_list::history_simplify::simplify(
+            use crate::rev_list::history_simplify::{Mode, simplify_history};
+            Some(simplify_history(
                 self,
                 walk,
                 paths,
                 tips.iter().map(|t| t.0),
                 &excluded,
                 |id| (nodes[&id].tree, &nodes[&id].parents),
-                options.graph,
+                Mode {
+                    graph: options.graph,
+                    show_pulls: options.show_pulls,
+                },
             )?)
         } else {
             None
@@ -774,10 +780,16 @@ impl Repository {
             } else {
                 &specs
             };
+            let mut parent_count = node.parents.len();
             if let Some(decisions) = &mut decisions {
                 let decision = decisions.remove(&id).ok_or(Error::GraphCycle)?;
                 show = decision.show;
                 parents = decision.parents;
+                // A pull follows its TREESAME parent in the default walk.
+                // Parent bounds see these edges before range exclusions.
+                if options.show_pulls && decision.pulls {
+                    parent_count = parents.len();
+                }
             } else if !active.is_empty() {
                 if parents.is_empty() {
                     show = !changes.between_with(None, tree, active_specs)?.is_empty();
@@ -818,7 +830,7 @@ impl Repository {
                 *children.entry(parent).or_default() += 1;
             }
             pending.extend(parents.iter().rev().copied());
-            visible.insert(id, (parents, show));
+            visible.insert(id, (parents, show, parent_count));
         }
 
         let mut ready = BinaryHeap::new();
@@ -850,7 +862,7 @@ impl Repository {
             ready.pop().map(|(_, _, id)| id)
         } {
             traversed += 1;
-            let (parents, show) = &visible[&id];
+            let (parents, show, parent_count) = &visible[&id];
             let node = &nodes[&id];
             let source = sources[&id];
             let merge = node.parents.len() > 1;
@@ -868,7 +880,7 @@ impl Repository {
                 })
             });
             if *show
-                && walk.selects_parent_count(node.parents.len())
+                && walk.selects_parent_count(*parent_count)
                 && selection
                     .as_ref()
                     .is_none_or(|selected| selected.contains_key(&id))
@@ -1366,7 +1378,7 @@ pub(crate) fn render_history_diff(
 
 fn graph_parents(
     parents: &[ObjectId],
-    visible: &HashMap<ObjectId, (Vec<ObjectId>, bool)>,
+    visible: &HashMap<ObjectId, (Vec<ObjectId>, bool, usize)>,
     simplified: &mut HashMap<ObjectId, Option<ObjectId>>,
 ) -> Result<Vec<ObjectId>, Error> {
     let mut result = Vec::new();
@@ -1379,8 +1391,8 @@ fn graph_parents(
                 break *destination;
             }
             match visible.get(&current) {
-                Some((_, true)) => break Some(current),
-                Some((parents, false)) if parents.len() == 1 => {
+                Some((_, true, _)) => break Some(current),
+                Some((parents, false, _)) if parents.len() == 1 => {
                     if chain.len() >= visible.len() {
                         return Err(store_corrupt("Cyclic simplified commit history"));
                     }

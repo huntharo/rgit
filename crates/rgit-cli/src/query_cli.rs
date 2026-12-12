@@ -54,8 +54,12 @@ pub struct Describe {
     first_parent: bool,
     #[arg(long)]
     always: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with = "candidates")]
     exact_match: bool,
+    #[arg(long, overrides_with = "exact_match")]
+    candidates: Option<usize>,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "-broken")]
+    broken: Option<OsString>,
     #[arg(long)]
     long: bool,
     #[arg(long, require_equals = true)]
@@ -229,6 +233,13 @@ pub fn run(
                 exclude: &operands(&args.exclude)?,
                 always: args.always,
                 exact_match: args.exact_match,
+                candidates: args.candidates,
+                broken: args
+                    .broken
+                    .as_deref()
+                    .map(os_bytes)
+                    .transpose()?
+                    .map(AsRef::as_ref),
                 long: args.long,
                 abbrev: args.abbrev,
                 dirty: args

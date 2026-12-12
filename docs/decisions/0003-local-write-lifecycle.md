@@ -454,3 +454,32 @@ same lifecycle.
 | --- | --- |
 | `merge.squash-before-message` | The squashed index and worktree are published. HEAD is unchanged and no `SQUASH_MSG` is written. |
 | `merge.squash-before-journal` | `SQUASH_MSG` (and any conflict list) is published. The journal still records the stopped squash. |
+
+## Standalone loose object pruning (PWR-625)
+
+Standalone prune can remove the last copy of an unreachable object. Run
+it with other writers stopped. The maintenance lock serializes cooperating
+maintenance commands. Ordinary ref and index writers do not take this lock
+and can still publish after the final snapshot check.
+
+Dry runs perform the same reachability walk without taking a lock or
+removing files. An explicit expiry overrides `gc.pruneExpire`. Without
+either, all unreachable loose objects are eligible. Honoring the configured
+expiry here is an intentional extension to standalone Git prune. Recent
+objects protect their descendants. Prune refuses recent-object hooks and
+does not fetch missing objects. With `--exclude-promisor-objects`, only
+missing objects named directly by a promisor pack can end the walk.
+
+Prune validates the roots of every worktree, including private refs,
+reflogs and indexes. It checks the roots, shallow boundaries and object
+inventories again under `objects/maintenance.lock` before deletion. Each
+unlink checks lock ownership and loose file identity under an anchored
+fanout directory. Prune leaves packs and temporary files alone. A crash
+may leave a prefix of the planned removals and a stale maintenance lock.
+After verifying that the writer has stopped, remove its stale lock and
+rerun prune to recompute reachability.
+
+| Failpoint | Observable boundary |
+| --- | --- |
+| `prune.before-unlink` | The deletion plan is complete. The snapshot still needs revalidation and all original objects remain. |
+| `prune.after-unlink` | One more unreachable loose object has been unlinked and its fanout synced where supported. |

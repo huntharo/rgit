@@ -140,6 +140,7 @@ fn history_options(paths: &[Vec<u8>], walk: RevListOptions) -> HistoryOptions<'_
         diff: HistoryDiff::None,
         similarity: SimilarityOptions::default(),
         graph: false,
+        show_pulls: false,
         pickaxe: None,
         pickaxe_regex: false,
         pickaxe_lines: None,

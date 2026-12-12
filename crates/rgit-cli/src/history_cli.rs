@@ -96,6 +96,9 @@ pub(crate) fn history_date(value: &str) -> Result<i64> {
 #[derive(Args)]
 #[group(skip)]
 pub struct GraphArgs {
+    /// Include merges that brought a selected change from a later parent.
+    #[arg(long)]
+    pub show_pulls: bool,
     #[arg(
         long,
         value_name = "COMMIT",
