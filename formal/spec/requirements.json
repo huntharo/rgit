@@ -2645,6 +2645,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::left_right_cherry_mark_matches_a_set_model"
     },
+    "REQ-DAG-920": {
+      "statement": "Fast-import N commands accept marked, raw and inline data, rebalance at 256 notes and match Git after replacement and removal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::notes_fanout_matches_git"
+    },
+    "REQ-DAG-921": {
+      "statement": "Invalid fast-import note references and incomplete inline notes leave refs and public packs unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::invalid_notes_preserve_objects_and_refs"
+    },
+    "REQ-DAG-922": {
+      "statement": "Optional import marks accept absent files and reuse valid marks while rejecting malformed or unavailable entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::optional_marks_validate_and_reuse"
+    },
+    "REQ-DAG-923": {
+      "statement": "Interrupted notes imports preserve objects before names and foreign locks and recover through a new process.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::notes_recover_at_publication_cuts"
+    },
+    "REQ-DAG-924": {
+      "statement": "Native APFS live and final-unmap writes survive a notes import with the tracked blob unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::native_apfs_live_and_final_unmap_notes"
+    },
+    "REQ-DAG-925": {
+      "statement": "Anonymized fast-export streams use consistent pseudonyms and round-trip through both Git and rgit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::anonymized_stream_round_trips"
+    },
+    "REQ-DAG-926": {
+      "statement": "Rev-list selects the Git bisect midpoint and emits matching shell variables across linear range sizes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::bisect_linear_and_variables_match_git"
+    },
+    "REQ-DAG-927": {
+      "statement": "Rev-list bisect distances, decorations and first-parent selection on merge histories match Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::bisect_merge_distances_match_git"
+    },
+    "REQ-DAG-928": {
+      "statement": "Rev-list allow-promisor permits links from configured promisor packs and rejects unrelated absent blobs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::promisor_gaps_require_marked_pack_links"
+    },
+    "REQ-DAG-929": {
+      "statement": "Rev-list missing policies handle absent parents and explicit missing object IDs like Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::missing_commit_and_explicit_oid_match_git"
+    },
     "REQ-OBJ-916": {
       "statement": "rev-list object walks, objects-edge, blob and tree filters and disk usage match C Git for loose and packed objects.",
       "tier": "os_oracle",
@@ -3938,7 +3998,7 @@
       "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::fsck_distinguishes_missing_dependencies_from_dangling_objects"
     },
     "REQ-AUDIT-994": {
-      "statement": "In a blob-filtered clone, fsck treats objects promised by promisor-pack objects as expected absences and rev-list --missing reports match C Git, while --missing=allow-promisor is refused explicitly (upstream t0410).",
+      "statement": "In a blob-filtered clone, fsck accepts promised gaps and rev-list --objects matches C Git for --missing=print, --missing=allow-any and --missing=allow-promisor (upstream t0410).",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::filtered_clone_missing_objects_match_c_git"

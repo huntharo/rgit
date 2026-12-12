@@ -86,7 +86,7 @@ Unless a batch says otherwise, new tests are in
 
 | # | Upstream | Status | rgit tests | Notes |
 | --- | --- | --- | --- | --- |
-| 41 | `t0410` | fixed+added | `filtered_clone_missing_objects_match_c_git` | rgit's fsck reported the blobs a promisor pack promises as broken links. It now treats them as C Git does. `rev-list --missing=allow-promisor` is deferred and refused. |
+| 41 | `t0410` | fixed+added | `filtered_clone_missing_objects_match_c_git` | In a blob-filtered clone, `fsck` accepts promised gaps and `rev-list --objects` matches C Git for `--missing=print`, `allow-any` and `allow-promisor`. |
 | 42 | `t1450` | fixed+added | `fsck_distinguishes_missing_dependencies_from_dangling_objects` | Objects named only by unreachable objects were reported as missing (exit 2). |
 | 43 | `t5303` | added | `damaged_pack_data_fails_verification_and_reads` | |
 | 44 | `t5309` | added | `cyclic_delta_packs_are_refused_without_publication` | |
@@ -123,7 +123,7 @@ differences are summarized in
 
 | # | Upstream | Status | rgit tests | Notes |
 | --- | --- | --- | --- | --- |
-| 61 | `t6002` | added | `bisect_start_selects_the_commit_rev_list_bisect_selects` | With distinct commit dates, `bisect start` checks out the commit C Git's `rev-list --bisect` selects. `rev-list --bisect`, `--bisect-all` and `--bisect-vars` are not provided. With equal dates, ties can differ (documented). |
+| 61 | `t6002` | added | `bisect_start_selects_the_commit_rev_list_bisect_selects` | On a merge history with distinct dates, `rev-list --bisect` and `bisect start` select the same commit as C Git. The test also compares active bisection refs. With equal dates, ties can differ (documented). |
 | 62 | `t6012` | added | `default_history_simplification_keeps_surviving_changes_like_c_git` | Default simplification, `--first-parent` and `--ancestry-path` match. `--full-history`, `--simplify-merges`, `--simplify-by-decoration` and `--show-pulls` are refused. |
 | 63 | `t6112` | fixed+added | `rev_list_object_filters_and_their_composition_match_c_git` | Repeated `--filter` options were refused; they now combine. `object:type=` and `--filter-print-omitted` remain refused. |
 | 64 | `t6401` | deferred | `criss_cross_merges_list_both_bases_and_refuse_before_writing` | `merge-base --all` reports both bases (by object ID; C Git lists the newest first). Merging through a virtual base is not implemented: `merge` and `merge-tree` refuse before writing. |
@@ -171,10 +171,10 @@ differences are summarized in
 | 91 | `t5004` | added | `archives_of_an_empty_tree_and_a_zip64_tree_match_c_git` | An empty tree has no members, a prefix is one directory member, and 65,540 entries use ZIP64 records with the same members and size. |
 | 92 | `t5100` | added | `encoded_mail_headers_and_bodies_are_decoded_like_c_git` | Encoded words, folded subjects and quoted-printable bodies match. Multipart mail is refused before anything is applied (documented). |
 | 93 | `t9300` | fixed+added | `fast_import_publishes_only_accepted_states` | Malformed streams publish only checkpointed refs in both. `from` with the null ID was rejected; it now starts a root commit or deletes a reset branch. |
-| 94 | `t9301` | deferred | `fast_import_note_records_are_refused_before_publication` | The `N` command is not implemented; the stream is refused before any publication. |
+| 94 | `t9301` | added | `fast_import_note_records_match_c_git` | Inline `N` records produce the same refs and `git notes show` output as C Git. |
 | 95 | `t9302` | added | `fast_import_storage_settings_keep_objects_readable_and_reachable` | Objects stay readable and reachable. rgit always keeps one pack, where C Git unpacks small imports (documented). |
 | 96 | `t9303` | added | `fast_import_storage_settings_keep_objects_readable_and_reachable` | Compression settings leave the objects readable and `fsck --strict` clean. |
-| 97 | `t9304` | added | `fast_import_marks_round_trip_and_malformed_marks_are_refused` | `--import-marks-if-exists` is not provided. |
+| 97 | `t9304` | added | `fast_import_marks_round_trip_and_malformed_marks_are_refused`, `fast_io_notes_anonymize_revlist.rs::optional_marks_validate_and_reuse` | `--import-marks-if-exists` accepts an absent file and validates existing marks. |
 | 98 | `t9305` | fixed+added | `fast_import_signed_commit_modes_match_c_git` | `gpgsig` headers were refused and `--signed-commits` was missing. All five modes now match C Git's commits, refs and warnings. |
 | 99 | `t9350` | added | `exported_histories_reimport_to_the_same_refs_across_tools` | Every exporter/importer pairing yields the same refs. rgit always marks annotated tags (documented). |
-| 100 | `t9351` | deferred | `anonymized_export_is_refused` | `fast-export --anonymize` is not implemented. |
+| 100 | `t9351` | added | `anonymized_exports_reimport_like_c_git` | Both exporters redact the fixture’s private data and produce identical refs after C Git imports the single-commit streams. |

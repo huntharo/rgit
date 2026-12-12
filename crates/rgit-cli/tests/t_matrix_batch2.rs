@@ -638,16 +638,17 @@ fn bisect_start_selects_the_commit_rev_list_bisect_selects() -> Result {
     for good in ["main~4", "side~3", "main~1", "side", "side~5"] {
         let repo = tempfile::tempdir()?;
         merge_history(repo.path())?;
-        let want = git_out(
-            repo.path(),
-            &["rev-list", "--bisect", "HEAD", &format!("^{good}")],
-        )?;
+        let exclude = format!("^{good}");
+        let args = ["rev-list", "--bisect", "HEAD", &exclude];
+        let want = git_out(repo.path(), &args)?;
+        let selected = run(Tool::Rgit, repo.path(), &args)?;
+        assert!(selected.status.success(), "{good}: {}", text(&selected));
+        assert_eq!(stdout(&selected), want, "good={good}");
         let output = run(Tool::Rgit, repo.path(), &["bisect", "start", "HEAD", good])?;
         assert!(output.status.success(), "{good}: {}", text(&output));
         assert_eq!(rev(repo.path(), "HEAD")?, want.trim_end(), "good={good}");
-        // `rev-list --bisect` itself is not provided.
-        let refused = run(Tool::Rgit, repo.path(), &["rev-list", "--bisect", "main"])?;
-        assert!(!refused.status.success(), "{}", text(&refused));
+        // The active bisection supplies the good and bad refs.
+        support::same(repo.path(), &["rev-list", "--bisect", "main"])?;
     }
     Ok(())
 }
@@ -2324,7 +2325,7 @@ fn fast_import_publishes_only_accepted_states() -> Result {
 
 // upstream=t9301
 #[test]
-fn fast_import_note_records_are_refused_before_publication() -> Result {
+fn fast_import_note_records_match_c_git() -> Result {
     let c = COMMITTER;
     let stream = format!(
         "commit refs/heads/main\nmark :1\n{c}data 2\nm1\nM 100644 inline f\ndata 2\nhi\n\n\
@@ -2332,12 +2333,12 @@ fn fast_import_note_records_are_refused_before_publication() -> Result {
     );
     let [(want, expected), (got, actual)] = fast_import_twins(&stream, &["--quiet"], |_| Ok(()))?;
     assert!(want.status.success(), "{}", text(&want));
-    assert_eq!(
-        git_out(expected.path(), &["notes", "show", "main"])?,
-        "note\n"
-    );
-    assert!(!got.status.success(), "{}", text(&got));
-    assert_eq!(refs_of(actual.path())?, "");
+    assert!(got.status.success(), "{}", text(&got));
+    let show = &["notes", "show", "main"];
+    let note = git_out(expected.path(), show)?;
+    assert_eq!(note, "note\n");
+    assert_eq!(git_out(actual.path(), show)?, note);
+    assert_eq!(refs_of(actual.path())?, refs_of(expected.path())?);
     Ok(())
 }
 
@@ -2616,23 +2617,34 @@ fn exported_histories_reimport_to_the_same_refs_across_tools() -> Result {
 
 // upstream=t9351
 #[test]
-fn anonymized_export_is_refused() -> Result {
+fn anonymized_exports_reimport_like_c_git() -> Result {
     let repo = tempfile::tempdir()?;
     init(repo.path())?;
     commit_file(repo.path(), "secret-name", "secret", "secret subject")?;
-    let want = run(
-        Tool::Git,
-        repo.path(),
-        &["fast-export", "--anonymize", "--all"],
-    )?;
-    assert!(want.status.success(), "{}", text(&want));
-    assert!(!stdout(&want).contains("secret"));
-    let got = run(
-        Tool::Rgit,
-        repo.path(),
-        &["fast-export", "--anonymize", "--all"],
-    )?;
-    assert!(!got.status.success(), "{}", text(&got));
-    assert!(got.stdout.is_empty());
+    // Compare the history Git reconstructs, allowing different stream framing.
+    let reimport = |exporter| -> Result<String> {
+        let stream = run(
+            exporter,
+            repo.path(),
+            &["fast-export", "--anonymize", "--all"],
+        )?;
+        assert!(stream.status.success(), "{exporter:?}: {}", text(&stream));
+        assert!(!stdout(&stream).contains("secret"), "{exporter:?}");
+        let dest = tempfile::tempdir()?;
+        init(dest.path())?;
+        let imported = run_input(
+            Tool::Git,
+            dest.path(),
+            &["fast-import", "--quiet"],
+            &stream.stdout,
+        )?;
+        assert!(imported.status.success(), "{}", text(&imported));
+        assert_eq!(
+            git_out(dest.path(), &["rev-list", "--all", "--count"])?,
+            "1\n"
+        );
+        refs_of(dest.path())
+    };
+    assert_eq!(reimport(Tool::Rgit)?, reimport(Tool::Git)?);
     Ok(())
 }

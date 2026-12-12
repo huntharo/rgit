@@ -46,6 +46,7 @@ pub struct ExportOptions<'a> {
     pub signed_tags: SignedTags,
     pub reencode: Reencode,
     pub no_data: bool,
+    pub anonymize: bool,
     pub import_marks: Option<&'a Path>,
     pub export_marks: Option<&'a Path>,
 }
@@ -140,6 +141,7 @@ impl Repository {
             omitted: BTreeSet::new(),
             tags: BTreeMap::new(),
             options,
+            anonymous: options.anonymize.then(Default::default),
             work: 0,
         };
         exporter.exclude(excluded)?;
@@ -149,6 +151,13 @@ impl Repository {
             .find(|name| name.starts_with(b"refs/heads/"))
             .or_else(|| tips.keys().next())
         {
+            let alias;
+            let stream_ref = if let Some(anonymous) = &mut exporter.anonymous {
+                alias = anonymous.reference(stream_ref)?;
+                &alias
+            } else {
+                stream_ref
+            };
             for &id in tips.values() {
                 exporter.history(id, stream_ref, &mut output, &mut warnings)?;
             }
@@ -172,7 +181,11 @@ impl Repository {
             }
             let reference = exporter.spelling(*id)?;
             output.write_all(b"reset ")?;
-            output.write_all(name)?;
+            if let Some(anonymous) = &mut exporter.anonymous {
+                output.write_all(&anonymous.reference(name)?)?;
+            } else {
+                output.write_all(name)?;
+            }
             writeln!(output, "\nfrom {reference}\n")?;
         }
         output.flush()?;
@@ -190,6 +203,7 @@ struct Exporter<'a> {
     last_mark: u32,
     omitted: BTreeSet<Oid>,
     tags: BTreeMap<Oid, Vec<u8>>,
+    anonymous: Option<super::anonymize::Anonymizer>,
     work: usize,
 }
 
@@ -213,14 +227,22 @@ impl Exporter<'_> {
         Ok(self.last_mark)
     }
 
-    fn spelling(&self, id: Oid) -> Result<String, Error> {
+    fn spelling(&mut self, id: Oid) -> Result<String, Error> {
         if let Some(mark) = self.emitted.get(&id).or_else(|| self.imported.get(&id)) {
             return Ok(format!(":{mark}"));
         }
         if self.options.no_data {
-            return Ok(ObjectId::from(id).to_string());
+            return self.object_name(id);
         }
         Err(invalid("missing fast-export object mark"))
+    }
+
+    fn object_name(&mut self, id: Oid) -> Result<String, Error> {
+        if let Some(anonymous) = &mut self.anonymous {
+            anonymous.object(id)
+        } else {
+            Ok(ObjectId::from(id).to_string())
+        }
     }
 
     fn charge(&mut self, work: usize) -> Result<(), Error> {
@@ -308,9 +330,42 @@ impl Exporter<'_> {
         if !self.options.no_data {
             let mark = self.new_mark(id, false)?;
             writeln!(output, "blob\nmark :{mark}")?;
-            write_data(output, data)?;
+            if let Some(anonymous) = &mut self.anonymous {
+                write_data(output, &anonymous.blob())?;
+            } else {
+                write_data(output, data)?;
+            }
         }
         Ok(())
+    }
+
+    fn identity(
+        &mut self,
+        output: &mut impl Write,
+        prefix: &[u8],
+        value: &[u8],
+    ) -> Result<(), Error> {
+        if let Some(anonymous) = &mut self.anonymous {
+            write_field(output, prefix, &anonymous.identity(value)?)
+        } else {
+            write_field(output, prefix, value)
+        }
+    }
+
+    fn message(&mut self, output: &mut impl Write, message: &[u8]) -> Result<(), Error> {
+        if let Some(anonymous) = &mut self.anonymous {
+            write_data(output, &anonymous.message(self.hash, message)?)
+        } else {
+            write_data(output, message)
+        }
+    }
+
+    fn path(&mut self, output: &mut impl Write, name: &[u8]) -> Result<(), Error> {
+        if let Some(anonymous) = &mut self.anonymous {
+            write_path(output, &anonymous.path(name)?)
+        } else {
+            write_path(output, name)
+        }
     }
 
     fn tree_delta(
@@ -416,6 +471,8 @@ impl Exporter<'_> {
                 }
             }
         }
+        // No original encoding header or payload survives anonymization.
+        let encoding = encoding.filter(|_| self.anonymous.is_none());
         let (encoding, reencoded) = match (encoding, self.options.reencode) {
             (None, _) => (None, None),
             (Some(encoding), Reencode::No) => (Some(encoding), None),
@@ -472,9 +529,9 @@ impl Exporter<'_> {
         output.write_all(reference)?;
         writeln!(output, "\nmark :{mark}")?;
         if let Some(author) = author {
-            write_field(output, b"author ", author)?;
+            self.identity(output, b"author ", author)?;
         }
-        write_field(
+        self.identity(
             output,
             b"committer ",
             committer.ok_or_else(|| invalid("commit has no committer"))?,
@@ -482,7 +539,7 @@ impl Exporter<'_> {
         if let Some(encoding) = encoding {
             write_field(output, b"encoding ", encoding)?;
         }
-        write_data(output, message)?;
+        self.message(output, message)?;
         if let Some(first) = first {
             writeln!(output, "from {}", self.spelling(first.oid())?)?;
         }
@@ -493,16 +550,16 @@ impl Exporter<'_> {
         }
         for name in delta.removed {
             output.write_all(b"D ")?;
-            write_path(output, &name)?;
+            self.path(output, &name)?;
         }
         for (name, (mode, object)) in delta.changed {
             let reference = if mode == 0o160000 {
-                ObjectId::from(object).to_string()
+                self.object_name(object)?
             } else {
                 self.spelling(object)?
             };
             write!(output, "M {mode:o} {reference} ")?;
-            write_path(output, &name)?;
+            self.path(output, &name)?;
         }
         output.write_all(b"\n")?;
         Ok(())
@@ -537,6 +594,13 @@ impl Exporter<'_> {
         let name = name.ok_or_else(|| invalid("tag has no name"))?;
         let full_ref = [b"refs/tags/", name].concat();
         rgit_kernel::refname::validate_refname(&full_ref)?;
+        let alias;
+        let name = if let Some(anonymous) = &mut self.anonymous {
+            alias = anonymous.reference(&full_ref)?;
+            &alias[b"refs/tags/".len()..]
+        } else {
+            name
+        };
         self.tags.insert(id, full_ref);
         if let Some(offset) = signature_start(message) {
             match self.options.signed_tags {
@@ -554,9 +618,9 @@ impl Exporter<'_> {
         write_field(output, b"tag ", name)?;
         writeln!(output, "mark :{mark}\nfrom {}", self.spelling(target)?)?;
         if let Some(tagger) = tagger {
-            write_field(output, b"tagger ", tagger)?;
+            self.identity(output, b"tagger ", tagger)?;
         }
-        write_data(output, message)
+        self.message(output, message)
     }
 }
 
@@ -643,6 +707,7 @@ mod tests {
                 hash: repo.object_hash(),
                 read: ReadSession::new(&db),
                 options: &options,
+                anonymous: None,
                 marks: Marks::new(),
                 imported: BTreeMap::new(),
                 emitted: BTreeMap::new(),

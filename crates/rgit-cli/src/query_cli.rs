@@ -8,7 +8,7 @@ use rgit_core::check_meta::decode_path_line;
 use rgit_core::describe::DescribeOptions;
 use rgit_core::history_filter::FilterOptions;
 use rgit_core::rev_list::{
-    MissingAction, ObjectFilter, Order, PatchEquivalence, RevListOptions, Side,
+    BisectMode, MissingAction, ObjectFilter, Order, PatchEquivalence, RevListOptions, Side,
 };
 use rgit_core::store::attributes::Attribute;
 use rgit_core::write::RefLog;
@@ -156,7 +156,13 @@ pub struct RevListObjects {
     /// Print the storage size of the selected objects.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "FORMAT")]
     disk_usage: Option<String>,
-    /// What to do with absent objects: error, allow-any or print.
+    #[arg(long)]
+    bisect: bool,
+    #[arg(long)]
+    bisect_all: bool,
+    #[arg(long)]
+    bisect_vars: bool,
+    /// What to do with absent objects: error, allow-any, allow-promisor or print.
     #[arg(long, value_name = "ACTION")]
     missing: Option<String>,
 }
@@ -294,7 +300,9 @@ pub(crate) fn rev_list(
     args: &crate::history_cli::RevList,
     filters: Option<&FilterOptions>,
 ) -> Result<u8> {
-    if args.revisions.is_empty() && !(args.all || args.branches || args.tags || args.remotes) {
+    if args.revisions.is_empty()
+        && !(args.all || args.branches || args.tags || args.remotes || args.object_walk.bisect)
+    {
         return Err("rev-list needs at least one revision or ref selector".into());
     }
     let (order, walk) = (&args.order, &args.object_walk);
@@ -323,6 +331,7 @@ pub(crate) fn rev_list(
     let missing = match walk.missing.as_deref() {
         None | Some("error") => MissingAction::Error,
         Some("allow-any") => MissingAction::AllowAny,
+        Some("allow-promisor") => MissingAction::AllowPromisor,
         Some("print") => MissingAction::Print,
         Some(other) => return Err(format!("invalid argument to --missing: '{other}'").into()),
     };
@@ -377,6 +386,14 @@ pub(crate) fn rev_list(
         objects_edge: walk.objects_edge,
         filter,
         missing,
+        bisect_refs: walk.bisect,
+        bisect: if walk.bisect_all {
+            Some(BisectMode::All)
+        } else if walk.bisect || walk.bisect_vars {
+            Some(BisectMode::Midpoint)
+        } else {
+            None
+        },
         ..RevListOptions::default()
     };
     args.parents.apply(&mut options);
@@ -420,6 +437,15 @@ pub(crate) fn rev_list(
     } else {
         repo.rev_list(&revisions, &options, limits)?
     };
+    if walk.bisect_vars && result.bisect.is_none() {
+        return Ok(1);
+    }
+    if walk.bisect_vars && (!walk.bisect_all || args.count) {
+        if walk.bisect_all {
+            writeln!(out, "------")?;
+        }
+        return bisect_vars(out, result.bisect.as_ref());
+    }
     if walk.disk_usage.is_some() {
         let total = repo.disk_usage(
             result
@@ -435,7 +461,7 @@ pub(crate) fn rev_list(
         }
         return Ok(0);
     }
-    if args.count {
+    if args.count && !walk.bisect_vars {
         let equivalent = result
             .commits
             .iter()
@@ -475,7 +501,20 @@ pub(crate) fn rev_list(
         } else if cherry_mark {
             out.write_all(b"+")?;
         }
-        writeln!(out, "{}", entry.id)?;
+        if walk.bisect_all
+            && let Some(bisect) = &result.bisect
+        {
+            write!(out, "{} (", entry.id)?;
+            if let Some(labels) = bisect.decorations.get(&entry.id) {
+                for label in labels {
+                    out.write_all(label)?;
+                    out.write_all(b", ")?;
+                }
+            }
+            writeln!(out, "dist={})", bisect.distances[&entry.id])?;
+        } else {
+            writeln!(out, "{}", entry.id)?;
+        }
     }
     if !args.reverse {
         for id in &result.boundary {
@@ -492,9 +531,29 @@ pub(crate) fn rev_list(
         out.write_all(name)?;
         writeln!(out)?;
     }
+    if walk.bisect_vars {
+        writeln!(out, "------")?;
+        return bisect_vars(out, result.bisect.as_ref());
+    }
     for id in &result.missing {
         writeln!(out, "?{id}")?;
     }
+    Ok(0)
+}
+
+fn bisect_vars(
+    out: &mut impl Write,
+    result: Option<&rgit_core::rev_list::BisectResult>,
+) -> Result<u8> {
+    let Some(result) = result else { return Ok(1) };
+    let good = (result.total - result.reachable) as i64 - 1;
+    let bad = result.reachable as i64 - 1;
+    writeln!(out, "bisect_rev='{}'", result.revision)?;
+    writeln!(out, "bisect_nr={}", good.max(bad))?;
+    writeln!(out, "bisect_good={good}")?;
+    writeln!(out, "bisect_bad={bad}")?;
+    writeln!(out, "bisect_all={}", result.total)?;
+    writeln!(out, "bisect_steps={}", result.steps)?;
     Ok(0)
 }
 

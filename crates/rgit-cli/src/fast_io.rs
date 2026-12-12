@@ -22,6 +22,8 @@ pub struct Import {
     stats: bool,
     #[arg(long)]
     import_marks: Option<PathBuf>,
+    #[arg(long, conflicts_with = "import_marks")]
+    import_marks_if_exists: Option<PathBuf>,
     #[arg(long)]
     export_marks: Option<PathBuf>,
     #[arg(long)]
@@ -74,6 +76,8 @@ pub struct Export {
     export_marks: Option<PathBuf>,
     #[arg(long)]
     no_data: bool,
+    #[arg(long)]
+    anonymize: bool,
     revisions: Vec<OsString>,
 }
 
@@ -91,6 +95,7 @@ pub fn run(
                 io::stdin().lock(),
                 &ImportOptions {
                     force: args.force,
+                    import_marks_if_exists: relative(&args.import_marks_if_exists).as_deref(),
                     require_done: args.done,
                     import_marks: relative(&args.import_marks).as_deref(),
                     export_marks: relative(&args.export_marks).as_deref(),
@@ -140,6 +145,7 @@ pub fn run(
                         Encoding::Abort => Reencode::Abort,
                     },
                     no_data: args.no_data,
+                    anonymize: args.anonymize,
                     import_marks: relative(&args.import_marks).as_deref(),
                     export_marks: relative(&args.export_marks).as_deref(),
                 },

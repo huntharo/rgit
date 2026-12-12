@@ -1,4 +1,5 @@
 //! Native Git fast-import stream interchange.
+mod anonymize;
 mod export;
 mod import;
 
