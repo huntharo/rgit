@@ -2591,6 +2591,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::stopped_series_abort_skip_and_continue"
     },
+    "REQ-PATH-910": {
+      "statement": "Checkout-index refuses an obstructing empty directory without force and replaces it with the indexed file when forced.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::checkout_index_directory_collision"
+    },
+    "REQ-PATH-911": {
+      "statement": "Checkout resolves a branch before a same-named path, honors the path separator and restores a lone non-revision from the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::branch_precedes_path_unless_separated"
+    },
+    "REQ-PATH-912": {
+      "statement": "A missing start point creates no branch. Checkout can reattach a dangling detached files HEAD to a packed branch matching the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::bad_start_and_missing_head_recovery"
+    },
+    "REQ-PATH-913": {
+      "statement": "Tree checkout without overlay removes selected tracked paths absent from the source and preserves untracked and out-of-scope files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::no_overlay_removes_only_selected_tracked_paths"
+    },
+    "REQ-PATH-914": {
+      "statement": "Direct, inherited, automatic and disabled tracking produce the expected branch upstream and configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::inherited_and_disabled_tracking"
+    },
+    "REQ-PATH-915": {
+      "statement": "Checkout of a recorded conflict restores the three stages, consumes the resolve-undo entry and recreates diff3 markers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::resolved_path_consumes_undo_and_restores_stages"
+    },
+    "REQ-PATH-916": {
+      "statement": "A restarted merge checkout after journal, leaf or index publication restores the conflict stages and worktree markers with the new branch selected.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::interrupted_branch_merge_replays_local_and_merged_images"
+    },
+    "REQ-PATH-917": {
+      "statement": "Merge checkout refuses an incoming tracked file over an untracked obstruction and preserves other unstaged edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::merge_never_overwrites_untracked_file"
+    },
     "REQ-WRITE-580": {
       "statement": "A configured submodule update command is refused; accepted strategies never name a program.",
       "tier": "lean_spec",

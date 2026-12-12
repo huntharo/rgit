@@ -124,6 +124,41 @@ mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
 | `branch -c\|-C\|--copy [<old>] <new>`, `branch -m\|-M [<old>] <new>` | Copy or rename a branch with its reflog and `branch.<old>.*` settings. See [branch copies](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508). |
 | `branch --edit-description [<branch>]` | Edit `branch.<name>.description` in the configured editor. |
 
+### Checkout and switch selection (PWR-662)
+
+A single local branch takes precedence over a file of the same name.
+`checkout -- <path>` selects the index path. With multiple operands,
+`checkout <tree> -- <paths>...` resolves a first operand that could name
+either a file or a tree. Without a tree, checkout restores from the index.
+`checkout HEAD` keeps the current attachment. An explicit checkout can
+leave a detached HEAD whose commit is missing when the index already
+matches the destination. The original HEAD still participates in the
+compare-and-swap.
+
+Tree checkout defaults to `--overlay`. With `--no-overlay`, selected tracked
+paths missing from the source tree are removed from the worktree and index.
+Untracked files are preserved. For an unmerged path, `--no-overlay` with
+`--ours` or `--theirs` removes the worktree file if that stage is absent.
+
+Both commands honor `--guess`, `--no-guess`, `checkout.guess` and
+`checkout.defaultRemote`. A guessed remote branch that also names a file
+requires disambiguation in checkout. When creating a branch, `-t` or
+`--track[=direct]` sets the upstream using the selected branch and its
+fetch mapping. `--track=inherit` copies a single configured upstream,
+`--no-track` suppresses automatic tracking and `branch.autoSetupMerge`
+controls the default. `switch -d` detaches and `switch -C` creates or resets
+a branch. `switch --ignore-other-worktrees` allows selecting an existing
+branch already checked out elsewhere without altering the other worktree.
+
+Branch `checkout -m` and `switch -m` carry unstaged edits across a branch
+change. For ordinary text files with unchanged modes, clean results stay
+unstaged. Overlaps write markers and record the old branch, new branch and
+local content as index stages 1, 2 and 3. The checkout journal saves the
+physical merge result for replay. Conflicting staged changes, edits requiring
+conversion, binary conflicts and delete/modify conflicts can be refused.
+There is no automatic backup stash. Checkout diagnostics and exact nonzero
+exit codes can differ from Git.
+
 ### Orphan branches (PWR-599)
 
 `checkout --orphan <name> [<start-point>]` points HEAD at the unborn branch
@@ -358,7 +393,7 @@ from C Git. Each marking invocation accepts one revision.
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
 | `hash-object [-w] [-t <type>] (--stdin\|<file>...)` | Hash raw object bytes and optionally store a loose object. Uses the repository hash, or SHA-1 outside a repository. |
 | `mktree [--missing] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
-| `checkout-index [-a] [-f] [-u] [-q] [-n] [--prefix=<prefix>] [--stdin [-z]] [--stage=1\|2\|3\|all] [--temp\|--no-temp] [-- <path>...]` | Materialize selected index entries with working-tree conversions. Leading symlinks and special files are refused. Existing directory destinations are preserved. Temporary output lists native filenames and leaves the index unchanged. `--stage=all` requires temporary output. Configured filters use the same trusted launcher as checkout. Index refresh applies only to worktree output without a prefix. |
+| `checkout-index [-a] [-f] [-u] [-q] [-n] [--prefix=<prefix>] [--stdin [-z]] [--stage=1\|2\|3\|all] [--temp\|--no-temp] [-- <path>...]` | Materialize selected index entries with working-tree conversions. Leading symlinks and special files are refused. Force can replace an empty directory at the destination. Nonempty directories are preserved. Temporary output lists native filenames and leaves the index unchanged. `--stage=all` requires temporary output. Configured filters use the same trusted launcher as checkout. Index refresh applies only to worktree output without a prefix. |
 | `refs verify [--strict] [--verbose]` | Check the reference database across files and reftable. Reports corrupt reference metadata with exit 255. Object reachability is checked by `fsck`. Loose-ref newline and whitespace diagnostics remain warnings. |
 | `update-ref [--no-deref] [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])`, `refs update [--no-deref] (<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands include direct and symbolic create, update, delete and verify. `start`, `prepare`, `commit`, and `abort` delimit transactions. Use `option no-deref` before an individual edit to act on the literal ref. The `refs update --stdin` spelling accepts the same stream as `update-ref --stdin`. Every name in a batch is refused when an existing ref is its leading directory or lies below it, or when two names in the batch nest. A refused single `-d` exits 1. The reference-transaction hook is unsupported. |
 | `for-each-ref [--count=<n>] [--sort=<key>...] [--format=<format>] [--merged[=<commit>]] [--no-merged[=<commit>]] [--contains[=<commit>]] [--no-contains[=<commit>]] [--points-at=<object>] [--ignore-case] [<patterns>...]` | List refs with prefix or glob filtering. See [reference formats](#reference-formats). |

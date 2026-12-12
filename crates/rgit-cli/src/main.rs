@@ -434,9 +434,17 @@ struct InitArgs {
 
 #[derive(Args)]
 struct SwitchArgs {
+    #[command(flatten)]
+    selection: ergonomics_cli::BranchSelection,
+    #[arg(long, conflicts_with_all = ["create", "force_create", "detach", "orphan", "merge", "track"])]
+    ignore_other_worktrees: bool,
+    #[arg(long, conflicts_with_all = ["create", "detach", "orphan"])]
+    force_create: Option<OsString>,
+    #[arg(short = 'm', long, conflicts_with = "discard_changes")]
+    merge: bool,
     #[arg(short = 'c', long, conflicts_with = "detach")]
     create: Option<OsString>,
-    #[arg(long)]
+    #[arg(short = 'd', long)]
     detach: bool,
     /// Switch to a new unborn branch, removing the tracked files.
     #[arg(long, value_name = "new-branch", conflicts_with_all = ["create", "detach"])]
@@ -937,15 +945,29 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         } else if arg == "-C"
             && !matches!(
                 command.as_deref(),
-                Some("diff" | "show" | "log" | "grep" | "blame" | "branch")
+                Some("diff" | "show" | "log" | "grep" | "blame" | "branch" | "switch")
             )
             || command.is_none() && arg == "-c"
             || command.as_deref() == Some("grep") && (arg == "-e" || arg == "--regexp")
         {
             global_value = true;
         } else if arg == "--" {
+            if command.as_deref() == Some("checkout") {
+                args.push("--explicit-separator".into());
+            }
             flags = false;
         } else if let Some(text) = arg.to_str() {
+            if command.as_deref() == Some("switch")
+                && let Some(value) = text.strip_prefix("-C")
+            {
+                arg = if value.is_empty() {
+                    "--force-create".into()
+                } else {
+                    format!("--force-create={value}").into()
+                };
+                args.push(arg);
+                continue;
+            }
             // `branch -C` force-copies; clap reserves -C for the directory.
             if command.as_deref() == Some("branch") && text == "-C" {
                 args.push("--force-copy".into());
@@ -2587,7 +2609,10 @@ fn run_local(
         Command::Workflow(WorkflowCommand::Checkout(args)) => {
             let repo = Repository::discover_history(directory)?;
             if args.patch {
-                let tree = bytes(&args.target)?;
+                if args.operands.len() > 1 {
+                    return Err("only one tree expected".into());
+                }
+                let tree = args.operands.first().map(|arg| os_bytes(arg)).transpose()?;
                 let (source, target) = match tree {
                     Some(tree) => (
                         rgit_core::DiffSource::TreeToWorktree(tree),
@@ -2602,11 +2627,15 @@ fn run_local(
                 return Ok(Some(0));
             }
             let hook = CheckoutHook::new(&repo, directory, overrides)?;
-            ergonomics_cli::checkout(args, directory)?;
-            return hook.finish(&repo, args.is_branch_checkout()).map(Some);
+            let branch = ergonomics_cli::checkout(args, directory, &repo)?;
+            return hook.finish(&repo, branch).map(Some);
         }
         Command::Switch(args) => {
             let SwitchArgs {
+                selection,
+                force_create,
+                ignore_other_worktrees,
+                merge,
                 create,
                 detach,
                 orphan,
@@ -2615,6 +2644,9 @@ fn run_local(
             } = args.as_ref();
             let repo = LocalRepository::discover_ergonomics(directory)?;
             let target = bytes(target)?.map(AsRef::as_ref);
+            let mut options = selection.options(*discard_changes, *merge, true);
+            options.ignore_other_worktrees = *ignore_other_worktrees;
+            let inferred;
             let request = if let Some(branch) = bytes(orphan)? {
                 if target.is_some() {
                     eprintln!("fatal: '--orphan' cannot take <start-point>");
@@ -2626,6 +2658,22 @@ fn run_local(
                     name: branch,
                     start: target.unwrap_or(b"HEAD"),
                 }
+            } else if let Some(name) = bytes(force_create)? {
+                SwitchTarget::Reset {
+                    name,
+                    start: target.unwrap_or(b"HEAD"),
+                }
+            } else if matches!(
+                options.track,
+                rgit_core::write::CheckoutTracking::Direct
+                    | rgit_core::write::CheckoutTracking::Inherit
+            ) {
+                let start = target.ok_or("--track requires a start point")?;
+                inferred = repo.tracking_branch_name(start)?;
+                SwitchTarget::New {
+                    name: &inferred,
+                    start,
+                }
             } else if *detach {
                 SwitchTarget::Detached(target.unwrap_or(b"HEAD"))
             } else {
@@ -2633,7 +2681,7 @@ fn run_local(
             };
             let discovered = Repository::discover_history(directory)?;
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
-            repo.switch_with(request, *discard_changes)?;
+            repo.switch_with_options(request, options)?;
             if let Some(branch) = orphan {
                 eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
             }
