@@ -807,6 +807,7 @@ mod tests {
                         repo.object_hash(),
                         &fake,
                         true,
+                        None,
                     )?;
                     let path = root.path().join(".git/objects/info/commit-graph");
                     std::fs::remove_file(&path)?;

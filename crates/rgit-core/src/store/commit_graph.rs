@@ -531,6 +531,7 @@ impl Graph {
         hash: HashKind,
         commits: &[Commit],
         generation_data: bool,
+        bloom: Option<&BloomChunks>,
     ) -> Result<Vec<u8>, Error> {
         let start = self.commits.len();
         if commits.is_empty()
@@ -634,6 +635,10 @@ impl Graph {
         if !extra.is_empty() {
             chunks.push((*b"EDGE", extra.as_slice()));
         }
+        if let Some(filters) = bloom {
+            chunks.push((*b"BIDX", filters.index.as_slice()));
+            chunks.push((*b"BDAT", filters.data.as_slice()));
+        }
         if !bases.is_empty() {
             chunks.push((*b"BASE", bases.as_slice()));
         }
@@ -684,6 +689,11 @@ fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
         return Err(Error::Malformed("commit-graph chunk terminator"));
     }
     Ok(chunks)
+}
+
+pub(crate) struct BloomChunks {
+    pub index: Vec<u8>,
+    pub data: Vec<u8>,
 }
 
 fn verify_bloom(index: Option<&[u8]>, data: Option<&[u8]>, count: usize) -> Result<(), Error> {
@@ -815,7 +825,7 @@ mod tests {
         for hash in [HashKind::Sha1, HashKind::Sha256] {
             // A parent far in the future forces child offsets past 2^31 - 1.
             let commits = chain(hash, &[8_000_000_000, 100, 200, 8_000_000_100])?;
-            let raw = Graph::default().encode_layer(hash, &commits, true)?;
+            let raw = Graph::default().encode_layer(hash, &commits, true, None)?;
             let graph = decode_single(hash, &raw)?;
             assert!(graph.uses_v2() && raw.windows(4).any(|chunk| chunk == b"GDO2"));
             assert_eq!(
@@ -826,9 +836,9 @@ mod tests {
 
             let mut base = decode_single(
                 hash,
-                &Graph::default().encode_layer(hash, &commits[..2], true)?,
+                &Graph::default().encode_layer(hash, &commits[..2], true, None)?,
             )?;
-            let top = base.encode_layer(hash, &commits[2..], true)?;
+            let top = base.encode_layer(hash, &commits[2..], true, None)?;
             base.push_layer(hash, &top, None)?;
             assert_eq!(base.layers.len(), 2);
             assert_eq!(base.corrected, graph.corrected);
@@ -837,9 +847,9 @@ mod tests {
             // A v1-only layer disables v2 for the whole chain.
             let mut mixed = decode_single(
                 hash,
-                &Graph::default().encode_layer(hash, &commits[..2], false)?,
+                &Graph::default().encode_layer(hash, &commits[..2], false, None)?,
             )?;
-            let top = mixed.encode_layer(hash, &commits[2..], true)?;
+            let top = mixed.encode_layer(hash, &commits[2..], true, None)?;
             mixed.push_layer(hash, &top, None)?;
             assert!(!mixed.uses_v2());
             assert_eq!(mixed.generation(3), 4);
@@ -851,7 +861,7 @@ mod tests {
     fn tampered_generation_data_is_rejected() -> Result<(), Error> {
         let hash = HashKind::Sha1;
         let commits = chain(hash, &[10, 20, 30])?;
-        let raw = Graph::default().encode_layer(hash, &commits, true)?;
+        let raw = Graph::default().encode_layer(hash, &commits, true, None)?;
         let at = raw
             .windows(4)
             .position(|w| w == b"GDA2")
@@ -883,7 +893,7 @@ mod tests {
             commits.sort_by_key(|c| c.id);
             let mut base = Graph::default();
             ROWS_EVALUATED.set(0);
-            let raw = base.encode_layer(hash, &commits, true)?;
+            let raw = base.encode_layer(hash, &commits, true, None)?;
             base.push_layer(hash, &raw, None)?;
             work.push(ROWS_EVALUATED.get());
         }

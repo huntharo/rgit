@@ -1,3 +1,5 @@
+mod bloom;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rgit_kernel::{
@@ -39,6 +41,8 @@ pub enum SplitStrategy {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CommitGraphOptions {
+    /// Include first-parent changed-path Bloom filters in newly written layers.
+    pub changed_paths: bool,
     /// Write a split chain instead of a single file.
     pub split: Option<SplitStrategy>,
     /// Merge while `lower <= size_multiple * new` (default 2).
@@ -154,7 +158,12 @@ pub(super) fn write(
             return Ok(CommitGraphOutcome::default());
         }
         let commits = commits.into_values().collect::<Vec<_>>();
-        let bytes = Graph::default().encode_layer(storage.hash, &commits, v2)?;
+        let base = Graph::default();
+        let filters = options
+            .changed_paths
+            .then(|| bloom::build(storage.repo, &base, &commits))
+            .transpose()?;
+        let bytes = base.encode_layer(storage.hash, &commits, v2, filters.as_ref())?;
         storage.objects.mkdir(b"info")?;
         storage.objects.sync()?;
         publish(
@@ -248,7 +257,11 @@ pub(super) fn write(
         let commits = tip.into_values().collect::<Vec<_>>();
         // A layer above a v1-only base would not make v2 usable.
         let layer_v2 = v2 && base.layers.iter().all(|layer| layer.generation_data);
-        let bytes = base.encode_layer(storage.hash, &commits, layer_v2)?;
+        let filters = options
+            .changed_paths
+            .then(|| bloom::build(storage.repo, &base, &commits))
+            .transpose()?;
+        let bytes = base.encode_layer(storage.hash, &commits, layer_v2, filters.as_ref())?;
         let id = Oid::from_bytes(
             storage.hash,
             &bytes[bytes.len() - storage.hash.byte_len()..],
