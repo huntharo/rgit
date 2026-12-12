@@ -139,7 +139,7 @@ pub fn archive_remote(
     options: &Options,
 ) -> Result<Vec<u8>, Error> {
     validate_args(args)?;
-    let (url, _) = approve(source, remote, false, options)?;
+    let url = approve(source, remote, Service::Archive, options)?.url;
     if let Some(path) = local::path(&url)? {
         if executable.is_some_and(|name| {
             !matches!(
@@ -172,7 +172,7 @@ pub fn archive_remote(
             "remote archive requires a local path, a git:// URL or an external SSH runner",
         ));
     }
-    ssh::Ssh::new(&url, options, source)?.archive_session(executable, |stream| {
+    ssh::Ssh::new(&url, None, options, source)?.archive_session(executable, |stream| {
         exchange(stream, args, &options.cancellation)
     })
 }

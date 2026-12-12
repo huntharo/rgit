@@ -3517,6 +3517,36 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::credential_cache_daemon_serves_concurrent_clients"
     },
+    "REQ-TRANSPORT-995": {
+      "statement": "SSH upload discovery accepts v0/v1 advertisements with symrefs, peeled tags and negotiated object formats. Incremental fetch offers prior tracking tips and validates the resulting history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::legacy_discovery_and_incremental_fetch_match_git"
+    },
+    "REQ-TRANSPORT-996": {
+      "statement": "An empty legacy advertisement preserves its object format. Shallow, filtered and server-option requests fail before clone publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::empty_and_v2_only_requests_are_distinct"
+    },
+    "REQ-TRANSPORT-997": {
+      "statement": "Legacy fetch accepts raw packs and rejects malformed advertisements, unoffered acknowledgments, corrupt packs and invalid sidebands without publishing refs or indexes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::raw_pack_and_malformed_responses_preserve_quarantine"
+    },
+    "REQ-TRANSPORT-998": {
+      "statement": "SSH upload and receive service flags take precedence over named remote configuration and interoperate with Git and rgit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::remote_service_overrides_interoperate_with_git_and_rgit"
+    },
+    "REQ-TRANSPORT-999": {
+      "statement": "Remote pack services require explicit or trusted selection and literal SSH words. Invalid commands and untrusted repository settings fail before SSH starts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::service_overrides_are_scoped_literal_words"
+    },
     "REQ-WRITE-980": {
       "statement": "FETCH_HEAD is published only after the pack and the tracking refs it names are visible.",
       "tier": "lean_spec",
