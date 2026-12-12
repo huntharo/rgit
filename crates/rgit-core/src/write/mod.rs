@@ -55,6 +55,7 @@ mod rerere;
 mod reset;
 mod restore;
 pub use restore::PathspecNoMatch;
+pub use rm_mv::{RemovalRefusal, RemoveOptions, RemoveOutcome};
 mod rm_mv;
 mod sparse_checkout;
 mod stash;
@@ -76,7 +77,9 @@ pub use crate::fsx::Hardening as FilesystemHardening;
 pub use bisect::{BisectAction, BisectMark, BisectOutcome, BisectRunner, BisectTerms};
 pub use branch::{LocalBranch, LocalRepository, ReftableBranches, Transfer as BranchTransfer};
 pub use checkout::{CheckoutStage, SwitchTarget};
-pub use commit::{AmendRequest, CommitHooks, CommitOutcome, CommitRequest, Signature};
+pub use commit::{
+    AmendRequest, CommitHooks, CommitOutcome, CommitRequest, CommitSelection, Signature,
+};
 pub use index::{AddOptions, AddOutcome, AddRefusal};
 pub use index_plumbing::{
     CheckoutIndexOptions, CheckoutIndexOutcome, CheckoutIndexStage, IndexEdit, ReadTreeMode,

@@ -60,10 +60,19 @@ pub struct CommitOutcome {
     pub parent: Option<ObjectId>,
 }
 
-struct CommitMode {
+/// With paths, refresh just their tracked entries. Unless --include was
+/// requested, unrelated entries in the commit come from the parent.
+#[derive(Clone, Copy, Default)]
+pub struct CommitSelection<'a> {
+    pub all: bool,
+    pub paths: &'a [Vec<u8>],
+    pub include: bool,
+}
+
+struct CommitMode<'a> {
     allow_empty: bool,
     amend: bool,
-    all: bool,
+    selection: CommitSelection<'a>,
 }
 
 /// Per-worktree state files whose presence means another operation is in
@@ -359,8 +368,27 @@ impl Repository {
         signing: Signing<'_>,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        self.commit_selected(
+            request,
+            CommitSelection {
+                all,
+                ..Default::default()
+            },
+            signing,
+            hooks,
+        )
+    }
+
+    pub fn commit_selected(
+        &self,
+        request: &CommitRequest,
+        selection: CommitSelection<'_>,
+        signing: Signing<'_>,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let signer = self.commit_signer(signing)?;
-        if !all
+        if !selection.all
+            && selection.paths.is_empty()
             && let Some(outcome) =
                 self.commit_integration_merge(request, signer.as_ref(), hooks.as_ref())?
         {
@@ -374,7 +402,7 @@ impl Repository {
             CommitMode {
                 allow_empty: request.allow_empty,
                 amend: false,
-                all,
+                selection,
             },
             signer.as_ref(),
             hooks,
@@ -456,6 +484,24 @@ impl Repository {
         signing: Signing<'_>,
         hooks: Option<CommitHooks<'_>>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
+        self.amend_selected(
+            request,
+            CommitSelection {
+                all,
+                ..Default::default()
+            },
+            signing,
+            hooks,
+        )
+    }
+
+    pub fn amend_selected(
+        &self,
+        request: &AmendRequest,
+        selection: CommitSelection<'_>,
+        signing: Signing<'_>,
+        hooks: Option<CommitHooks<'_>>,
+    ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let signer = self.commit_signer(signing)?;
         self.commit_index(
             request.message.as_deref(),
@@ -464,7 +510,7 @@ impl Repository {
             CommitMode {
                 allow_empty: true,
                 amend: true,
-                all,
+                selection,
             },
             signer.as_ref(),
             hooks,
@@ -482,15 +528,20 @@ impl Repository {
         message: Option<&[u8]>,
         author: Option<&Signature>,
         committer: &Signature,
-        mode: CommitMode,
+        mode: CommitMode<'_>,
         signer: Option<&Signer<'_>>,
         hook_options: Option<CommitHooks<'_>>,
     ) -> Result<(CommitOutcome, Vec<u8>), Error> {
         let CommitMode {
             allow_empty,
             amend,
-            all,
+            selection,
         } = mode;
+        let partial = !selection.paths.is_empty();
+        let stage_worktree = selection.all || partial;
+        if partial && selection.all {
+            return Err(Error::UnsupportedCapability("commit -a with paths"));
+        }
         if self.is_bare() {
             return Err(Error::UnsupportedCapability("commit in a bare repository"));
         }
@@ -505,13 +556,14 @@ impl Repository {
         // the commit and before the first object write.
         let anchors = RefAnchors::open(self)?;
         super::object::check_object_store(&anchors.common)?;
-        let edit_guard =
-            if amend && !all && super::merge::rebase_edit_paused(&anchors.git, self.object_hash())?
-            {
-                Some(super::branch::lock_worktrees(&anchors.common)?)
-            } else {
-                None
-            };
+        let edit_guard = if amend
+            && !stage_worktree
+            && super::merge::rebase_edit_paused(&anchors.git, self.object_hash())?
+        {
+            Some(super::branch::lock_worktrees(&anchors.common)?)
+        } else {
+            None
+        };
         let allow_rebase_edit = edit_guard.is_some()
             && super::merge::rebase_edit_paused(&anchors.git, self.object_hash())?;
         self.refuse_in_progress(&anchors.git, allow_rebase_edit)?;
@@ -594,11 +646,11 @@ impl Repository {
             .ok_or_else(|| invalid_input("missing commit message"))?;
 
         // Decide on an in-memory tree so a refusal writes nothing.
-        let worktree = all.then(|| self.worktree_anchor()).transpose()?;
-        let _operation = all
+        let worktree = stage_worktree.then(|| self.worktree_anchor()).transpose()?;
+        let _operation = stage_worktree
             .then(|| super::LockFile::acquire_at(&anchors.git, super::commit_all::GUARD))
             .transpose()?;
-        if all
+        if stage_worktree
             && super::branch::read(
                 &anchors.git,
                 super::commit_all::JOURNAL,
@@ -608,10 +660,48 @@ impl Repository {
         {
             return Err(Error::UnsupportedCapability("pending commit -a recovery"));
         }
+        let filter = partial
+            .then(|| crate::pathspec::Pathspecs::with_attributes(&self.inner, selection.paths))
+            .transpose()?;
+        let parent_entries = match parent_tree {
+            Some(tree) if partial && !selection.include => {
+                self.tree_entries_at(&anchors.common, tree)?
+            }
+            _ => Vec::new(),
+        };
         let staged = worktree
             .as_ref()
-            .map(|worktree| self.prepare_commit_all(&anchors, worktree))
+            .map(|worktree| {
+                self.prepare_commit_all(&anchors, worktree, filter.as_ref(), &parent_entries)
+            })
             .transpose()?;
+        // The journal and index.lock always contain the complete real index.
+        // Only the tree planner and the temporary hook index see this projection.
+        let projected = if let (Some(filter), Some(staged)) = (&filter, &staged)
+            && !selection.include
+        {
+            let mut rows = Vec::new();
+            for row in parent_entries {
+                if !filter.is_match(&row.path)? {
+                    rows.push(StoredEntry::from(super::switch::entry(
+                        &row.path,
+                        super::switch::Leaf {
+                            mode: row.mode,
+                            oid: row.id.oid(),
+                        },
+                    )));
+                }
+            }
+            for row in &staged.state.entries {
+                if filter.is_match(&row.path)? {
+                    rows.push(row.clone());
+                }
+            }
+            rows.sort_by(|left, right| left.path.cmp(&right.path));
+            Some(rows)
+        } else {
+            None
+        };
         let hook_index = if let Some(options) = &hook_options
             && let Some((staged, worktree)) = staged.as_ref().zip(worktree.as_ref())
             && ((!options.no_verify && options.runner.enabled(Hook::PreCommit))
@@ -621,7 +711,15 @@ impl Repository {
             self.install_commit_all_blobs(&anchors, worktree, staged)?;
             let name = format!("rgit-hook-index-{}", super::object::unique_suffix());
             let mut file = super::LockFile::acquire_at(&anchors.git, name.as_bytes())?;
-            let bytes = super::index::encode_index(&staged.state)?;
+            let bytes = if let Some(rows) = &projected {
+                let entries = rows
+                    .iter()
+                    .map(StoredEntry::kernel_entry)
+                    .collect::<Vec<_>>();
+                super::switch::encode_index(hash, staged.state.version, &entries)?
+            } else {
+                super::index::encode_index(&staged.state)?
+            };
             file.write_all(&bytes)?;
             file.sync_content()?;
             Some((file, format!("{name}.lock"), bytes))
@@ -651,7 +749,11 @@ impl Repository {
         }
         let plan = if let Some(staged) = &staged {
             let objects = staged.blobs.iter().map(|blob| blob.id).collect();
-            self.plan_tree_from_entries(&anchors, &staged.state.entries, &objects)?
+            self.plan_tree_from_entries(
+                &anchors,
+                projected.as_deref().unwrap_or(&staged.state.entries),
+                &objects,
+            )?
         } else {
             self.plan_tree_from_index(&anchors)?
         };

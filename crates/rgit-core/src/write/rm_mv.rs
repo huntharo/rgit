@@ -2,24 +2,61 @@
 
 use std::collections::BTreeSet;
 
-use rgit_kernel::index::Entry;
-
 use crate::{
     Error,
     fsx::{Anchor, Kind},
     inspection::validate_path,
     log_show::{matches_path, validate_pathspecs},
+    pathspec::{MatchKind, Pathspecs},
 };
 
 use super::{
     branch::{LocalRepository, WorkflowError, is_parent, join, missing, parents, sync_parent},
     failpoint,
-    restore::{prepare_index_bytes, prepare_index_with, select_paths_by_kind},
+    restore::{PathspecNoMatch, prepare_index_bytes, prepare_index_with},
     switch::{
-        Checkout, IndexSnapshot, Leaf, Tree, check_content, encode_index_with, entry, indexed,
-        indexed_with_conflicts, require_identity, validate_names,
+        Checkout, IndexSnapshot, Tree, check_content, encode_index_with, indexed,
+        indexed_projection, indexed_with_conflicts, require_identity, validate_names,
     },
 };
+
+#[derive(Clone, Copy, Default)]
+pub struct RemoveOptions {
+    pub cached: bool,
+    pub recursive: bool,
+    pub force: bool,
+    pub dry_run: bool,
+    pub sparse: bool,
+    pub ignore_unmatch: bool,
+}
+
+pub struct RemoveOutcome {
+    pub paths: Vec<Vec<u8>>,
+    pub outside: Vec<Vec<u8>>,
+}
+
+#[derive(Debug)]
+pub struct RemovalRefusal {
+    path: Vec<u8>,
+    staged: bool,
+    dirty: bool,
+}
+
+impl std::fmt::Display for RemovalRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match (self.staged, self.dirty) {
+            (true, true) => "staged content different from both the file and the HEAD",
+            (true, false) => "changes staged in the index",
+            _ => "local modifications",
+        };
+        write!(
+            f,
+            "the following file has {reason}:\n    {}",
+            crate::BStr::new(&self.path)
+        )
+    }
+}
+impl std::error::Error for RemovalRefusal {}
 
 impl LocalRepository {
     pub fn remove_paths(
@@ -29,21 +66,95 @@ impl LocalRepository {
         recursive: bool,
         force: bool,
     ) -> Result<Vec<Vec<u8>>, Error> {
+        Ok(self
+            .remove_with_options(
+                specs,
+                RemoveOptions {
+                    cached,
+                    recursive,
+                    force,
+                    ..Default::default()
+                },
+            )?
+            .paths)
+    }
+
+    pub fn remove_with_options(
+        &self,
+        specs: &[Vec<u8>],
+        options: RemoveOptions,
+    ) -> Result<RemoveOutcome, Error> {
+        let RemoveOptions {
+            cached,
+            recursive,
+            force,
+            dry_run,
+            sparse,
+            ignore_unmatch,
+        } = options;
         self.preflight()?;
-        let wt = self.workdir()?;
-        let snapshot = IndexSnapshot::read(&self.git)?;
-        let state = snapshot.decode(self)?;
-        let (indexed, conflicted) = indexed_with_conflicts(&state.entries)?;
-        let mut selectable = indexed.clone();
-        for entry in state.entries.iter().filter(|entry| entry.stage != 0) {
-            selectable.entry(entry.path.clone()).or_insert(Leaf {
-                mode: entry.mode,
-                oid: entry.id.oid(),
-            });
+        if specs.is_empty() {
+            return Err(WorkflowError::Malformed("empty pathspec list").into());
         }
-        let (paths, leading) = select_paths_by_kind(self, specs, &selectable, &Tree::new())?;
-        if !recursive && leading {
-            return Err(Error::UnsupportedCapability("recursive rm requires -r"));
+        let wt = self.workdir()?;
+        let projection = super::sparse_checkout::SparseWorking::for_local(self)?;
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        let state = snapshot.decode_for_projection(self, projection.is_some())?;
+        let (indexed, conflicted) = if projection.is_some() {
+            (indexed_projection(&state.entries, true)?, BTreeSet::new())
+        } else {
+            indexed_with_conflicts(&state.entries)?
+        };
+        let compiled = Pathspecs::with_attributes(&self.store, specs)?;
+        let mut hits = vec![false; specs.len()];
+        let mut skipped_hits = hits.clone();
+        let mut paths = BTreeSet::new();
+        let mut skipped = BTreeSet::new();
+        let mut rules = projection.as_ref().map(|p| p.rules()).transpose()?;
+        let mut leading = None;
+        for row in &state.entries {
+            if row.skip_worktree {
+                skipped.insert(row.path.clone());
+            }
+            let in_cone = match &mut rules {
+                Some(rules) => rules.includes(&row.path)?,
+                None => true,
+            };
+            if !sparse && (row.skip_worktree || !in_cone) {
+                compiled.matches_marking(&row.path, &mut skipped_hits)?;
+            } else if let Some(found) = compiled.matches_marking(&row.path, &mut hits)? {
+                if found.kind == MatchKind::Leading {
+                    leading.get_or_insert(found.item);
+                }
+                paths.insert(row.path.clone());
+            }
+        }
+        let mut outside = Vec::new();
+        if !ignore_unmatch {
+            for (i, item) in compiled.items().iter().enumerate() {
+                if !item.magic.exclude && !hits[i] {
+                    if !skipped_hits[i] {
+                        return Err(Error::Other(Box::new(PathspecNoMatch(specs[i].clone()))));
+                    }
+                    outside.push(specs[i].clone());
+                }
+            }
+        }
+        if !recursive && let Some(i) = leading {
+            let spec = specs.get(i).map_or(b".".as_slice(), Vec::as_slice);
+            return Err(Error::Other(
+                format!(
+                    "not removing '{}' recursively without -r",
+                    crate::BStr::new(spec)
+                )
+                .into(),
+            ));
+        }
+        if paths.is_empty() {
+            return Ok(RemoveOutcome {
+                paths: Vec::new(),
+                outside,
+            });
         }
         let db = self.store.object_database()?;
         let head = if force {
@@ -80,35 +191,47 @@ impl LocalRepository {
                     exists && (staged || dirty)
                 }
             {
-                return Err(WorkflowError::ChangedPath(path.clone()).into());
+                return Err(Error::Other(Box::new(RemovalRefusal {
+                    path: path.clone(),
+                    staged,
+                    dirty,
+                })));
             }
+        }
+        if dry_run {
+            return Ok(RemoveOutcome {
+                paths: paths.into_iter().collect(),
+                outside,
+            });
         }
         let next = state
             .entries
             .iter()
             .filter(|row| !paths.contains(&row.path))
-            .map(|row| Entry {
-                stage: row.stage,
-                ..entry(
-                    &row.path,
-                    Leaf {
-                        mode: row.mode,
-                        oid: row.id.oid(),
-                    },
-                )
-            })
+            .map(|row| row.kernel_entry())
             .collect::<Vec<_>>();
         let records = state.resolve_undo.after_entries(&next);
-        let bytes = crate::index_ext::policy::finish_with(
-            &self.store,
-            &self.git,
-            snapshot.bytes(),
+        let encoded = if let Some(projection) = &projection
+            && records.is_empty()
+        {
+            let mut remaining = indexed.clone();
+            for path in &paths {
+                remaining.remove(path);
+            }
+            projection.stash_index(self, snapshot.bytes(), &remaining, &skipped)?
+        } else {
             encode_index_with(
                 self.hash(),
                 self.index_version(snapshot.bytes())?,
                 &next,
                 &records,
-            )?,
+            )?
+        };
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.store,
+            &self.git,
+            snapshot.bytes(),
+            encoded,
             crate::SplitRequest::Config,
             crate::UntrackedRequest::Config,
         )?;
@@ -142,7 +265,10 @@ impl LocalRepository {
             prune_empty(wt, materialized.iter().chain(&unmerged))?;
         }
         finish_index(lock, "rm.after-worktree", "rm publication began")?;
-        Ok(paths.into_iter().collect())
+        Ok(RemoveOutcome {
+            paths: paths.into_iter().collect(),
+            outside,
+        })
     }
 
     pub fn move_path(&self, from: &[u8], to: &[u8], force: bool) -> Result<(), Error> {

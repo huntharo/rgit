@@ -5239,6 +5239,48 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::signed_tag_policies_round_trip"
     },
+    "REQ-FS-910": {
+      "statement": "Checkout, restore, rm, stash push, reset and commit accept C-quoted CRLF and NUL pathspec records and preserve unselected state across SHA-1 files and SHA-256 reftable fixtures.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::path_files"
+    },
+    "REQ-FS-911": {
+      "statement": "Global glob mode applies pathname wildcards, recursive directory matches, bracket classes and escaped metacharacters to index paths like Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::wildmatch_boundaries"
+    },
+    "REQ-FS-912": {
+      "statement": "Removal checks recursion and dirty content before mutation, supports cached removal and ignores unmatched items on request. Dry runs leave the index and worktree unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::rm_checks_before_removal"
+    },
+    "REQ-FS-913": {
+      "statement": "Sparse and full indexes restrict removal to the sparse projection unless --sparse is supplied, preserving the other entries and their skip-worktree bits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::rm_sparse_selection"
+    },
+    "REQ-FS-914": {
+      "statement": "Diff, log and ls-files agree with Git on literal, glob, icase, exclusion and attribute pathspecs, including top-relative history selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::magic_selects_diff_and_history"
+    },
+    "REQ-FS-916": {
+      "statement": "The core.quotePath setting controls high-byte escapes in name output while NUL framing preserves unquoted path bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::quote_path_controls_high_bytes"
+    },
+    "REQ-FS-917": {
+      "statement": "A path commit interrupted before or after ref publication recovers a single commit and preserves unrelated staged content in the real index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::partial_commit_recovery_keeps_unrelated_staging"
+    },
     "REQ-WRITE-986": {
       "statement": "Checkout-index selects explicit, stdin and all paths, projects working-tree content, honors skip-worktree and no-create, and refreshes the selected index stats.",
       "tier": "os_oracle",

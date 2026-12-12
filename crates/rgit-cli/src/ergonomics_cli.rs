@@ -138,12 +138,10 @@ pub(crate) struct AddArgs {
     /// `-u`).
     #[arg(long, conflicts_with = "patch")]
     pub renormalize: bool,
-    /// Read pathspecs from this file (`-` for standard input), one per line
-    /// with C-style quoting, or NUL-separated with `--pathspec-file-nul`.
-    #[arg(long, value_name = "file")]
-    pub pathspec_from_file: Option<OsString>,
-    #[arg(long)]
-    pub pathspec_file_nul: bool,
+    #[command(flatten)]
+    pub file: crate::PathspecFile,
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
     #[arg(required_unless_present_any = [
         "update", "all", "patch", "renormalize", "pathspec_from_file", "pathspec_file_nul",
     ])]
@@ -389,7 +387,7 @@ fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Resu
     Ok(u8::from(refs.is_empty()))
 }
 
-fn prefix(repo: &Repository, dir: &Path) -> Result<Vec<u8>> {
+pub(crate) fn prefix(repo: &Repository, dir: &Path) -> Result<Vec<u8>> {
     if repo.work_dir().is_some() {
         worktree_prefix(repo, dir)
     } else {
@@ -811,6 +809,8 @@ fn display_width(bytes: &[u8]) -> usize {
     "create", "reset_branch", "detach", "ours", "theirs", "orphan",
 ])))]
 pub(crate) struct CheckoutArgs {
+    #[command(flatten)]
+    file: crate::PathspecFile,
     #[arg(short, long, conflicts_with_all = ["checkout_mode", "force"])]
     pub(crate) patch: bool,
     #[arg(short = 'b', conflicts_with = "paths")]
@@ -844,12 +844,29 @@ pub(crate) struct CheckoutArgs {
 }
 
 impl CheckoutArgs {
-    pub(crate) fn is_branch_checkout(&self) -> bool {
-        self.paths.is_empty()
+    pub(crate) fn empty_path_file(&self, paths: &[OsString]) -> bool {
+        self.file.pathspec_from_file.is_some() && paths.is_empty()
+    }
+
+    pub(crate) fn read_paths(&self, directory: &Path) -> Result<std::borrow::Cow<'_, [OsString]>> {
+        let conflict = if self.patch {
+            Some("--patch")
+        } else if self.detach {
+            Some("--detach")
+        } else if self.create.is_some() || self.reset_branch.is_some() || self.orphan.is_some() {
+            Some("branch creation")
+        } else {
+            None
+        };
+        let paths = self.file.read(directory, &self.paths, conflict)?;
+        if self.file.pathspec_from_file.is_some() && paths.is_empty() && self.target.is_some() {
+            return Err("you must specify path(s) to restore".into());
+        }
+        Ok(paths)
     }
 }
 
-pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
+pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path, raw: &[OsString]) -> Result<u8> {
     use rgit_core::write::{CheckoutStage, LocalRepository, SwitchTarget};
     let local = LocalRepository::discover_ergonomics(directory)?;
     let target = args
@@ -858,10 +875,9 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
         .map(os_bytes)
         .transpose()?
         .map(AsRef::as_ref);
-    if !args.paths.is_empty() {
+    if !raw.is_empty() {
         let repo = Repository::discover_history(directory)?;
-        let paths =
-            crate::pathspec_arguments(&repo, &worktree_prefix(&repo, directory)?, &args.paths)?;
+        let paths = crate::pathspec_arguments(&repo, &worktree_prefix(&repo, directory)?, raw)?;
         let stage = if args.ours {
             CheckoutStage::Ours
         } else if args.theirs {
@@ -878,7 +894,7 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
         };
         let recreated = local
             .checkout_paths_counted(&paths, target, stage, args.force)
-            .map_err(|error| crate::pathspec_no_match(error, &paths, &args.paths, false))?;
+            .map_err(|error| crate::pathspec_no_match(error, &paths, raw, false))?;
         if recreated > 0 {
             eprintln!(
                 "Recreated {recreated} merge conflict{}",

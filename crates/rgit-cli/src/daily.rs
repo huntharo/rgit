@@ -13,7 +13,6 @@ use crate::{
     Command, Result, edited_message, external_git,
     history_cli::{FilterArgs, GraphArgs, HistoryCommand, ParentArgs, WalkArgs},
     identity, os_bytes, pretty, repo_relative, signing_cli, stripspace, worktree_prefix,
-    write_entry_path,
 };
 
 #[derive(Subcommand)]
@@ -178,6 +177,8 @@ impl Tag {
 
 #[derive(Args)]
 pub struct Restore {
+    #[command(flatten)]
+    file: crate::PathspecFile,
     #[arg(short, long)]
     patch: bool,
     #[arg(short = 'S', long)]
@@ -186,19 +187,29 @@ pub struct Restore {
     worktree: bool,
     #[arg(short = 's', long)]
     source: Option<OsString>,
-    #[arg(required_unless_present = "patch")]
+    #[arg(required_unless_present_any = ["patch","pathspec_from_file","pathspec_file_nul"])]
     paths: Vec<OsString>,
 }
 
 #[derive(Args)]
 pub struct Rm {
+    #[command(flatten)]
+    file: crate::PathspecFile,
     #[arg(long)]
     cached: bool,
     #[arg(short = 'r')]
     recursive: bool,
     #[arg(short = 'f', long)]
     force: bool,
-    #[arg(required = true)]
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    #[arg(short = 'q', long)]
+    quiet: bool,
+    #[arg(long)]
+    sparse: bool,
+    #[arg(long)]
+    ignore_unmatch: bool,
+    #[arg(required_unless_present_any = ["pathspec_from_file","pathspec_file_nul"])]
     paths: Vec<OsString>,
 }
 
@@ -220,6 +231,10 @@ pub struct Stash {
 
 #[derive(Args)]
 struct StashPush {
+    #[arg(short, long)]
+    patch: bool,
+    #[command(flatten)]
+    file: crate::PathspecFile,
     #[arg(short = 'm', long)]
     message: Option<OsString>,
     #[arg(short = 'u', long, overrides_with = "all")]
@@ -357,7 +372,7 @@ pub fn run(
     };
     let pathspecs = |paths: &[OsString]| -> Result<_> {
         let repo = Repository::discover_history(directory)?;
-        let prefix = worktree_prefix(&repo, directory)?;
+        let prefix = crate::ergonomics_cli::prefix(&repo, directory)?;
         crate::pathspec_arguments(&repo, &prefix, paths)
     };
     match command {
@@ -675,6 +690,9 @@ pub fn run(
             }
         }
         Command::Daily(DailyCommand::Restore(args)) => {
+            let raw = args
+                .file
+                .read(directory, &args.paths, args.patch.then_some("--patch"))?;
             if args.patch {
                 use rgit_core::{DiffSource, write::ApplyTarget};
                 let repo = Repository::discover_history(directory)?;
@@ -706,7 +724,10 @@ pub fn run(
                 )?;
                 return Ok(Some(0));
             }
-            let paths = pathspecs(&args.paths)?;
+            if raw.is_empty() {
+                return Err("you must specify path(s) to restore".into());
+            }
+            let paths = pathspecs(&raw)?;
             let revision = args
                 .source
                 .as_ref()
@@ -714,23 +735,53 @@ pub fn run(
                 .transpose()?;
             LocalRepository::discover_tags(directory)?
                 .restore(&paths, args.staged, args.worktree, revision)
-                .map_err(|error| crate::pathspec_no_match(error, &paths, &args.paths, false))?;
+                .map_err(|error| crate::pathspec_no_match(error, &paths, &raw, false))?;
         }
         Command::Daily(DailyCommand::Rm(args)) => {
+            let raw = args.file.read(directory, &args.paths, None)?;
+            if raw.is_empty() {
+                return Err("No pathspec was given. Which files should I remove?".into());
+            }
             let paths = {
                 let repo = Repository::discover_history(directory)?;
                 let prefix = worktree_prefix(&repo, directory)?;
-                crate::cwd_pathspec_arguments(&repo, &prefix, &args.paths)?
+                crate::cwd_pathspec_arguments(&repo, &prefix, &raw)?
             };
-            let removed = LocalRepository::discover_tags(directory)?
-                .remove_paths(&paths, args.cached, args.recursive, args.force)
-                .map_err(|error| crate::pathspec_no_match(error, &paths, &args.paths, true))?;
-            for path in removed {
-                out.write_all(b"rm '")?;
-                let mut escaped = Vec::new();
-                write_entry_path(&mut escaped, &path, false, false)?;
-                out.write_all(escaped.strip_suffix(b"\n").unwrap_or(&escaped))?;
-                out.write_all(b"'\n")?;
+            let options = rgit_core::write::RemoveOptions {
+                cached: args.cached,
+                recursive: args.recursive,
+                force: args.force,
+                dry_run: args.dry_run,
+                sparse: args.sparse,
+                ignore_unmatch: args.ignore_unmatch,
+            };
+            let result =
+                LocalRepository::discover_tags(directory)?.remove_with_options(&paths, options);
+            if let Err(rgit_core::Error::Other(inner)) = &result
+                && let Some(issue) = inner.downcast_ref::<rgit_core::write::RemovalRefusal>()
+            {
+                eprintln!("error: {issue}");
+                return Ok(Some(1));
+            }
+            let removed =
+                result.map_err(|error| crate::pathspec_no_match(error, &paths, &raw, true))?;
+            if !removed.outside.is_empty() {
+                eprintln!(
+                    "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:"
+                );
+                for path in &removed.outside {
+                    eprintln!("{}", rgit_core::BStr::new(path));
+                }
+                if removed.paths.is_empty() {
+                    return Ok(Some(1));
+                }
+            }
+            if !args.quiet {
+                for path in removed.paths {
+                    out.write_all(b"rm '")?;
+                    out.write_all(&path)?;
+                    out.write_all(b"'\n")?;
+                }
             }
         }
         Command::Daily(DailyCommand::Mv(args)) => {
@@ -859,10 +910,16 @@ fn stash(
      -> Result<()> {
         let repo = Repository::discover_history(directory)?;
         let prefix = worktree_prefix(&repo, directory)?;
+        let paths = options
+            .file
+            .read(directory, paths, options.patch.then_some("--patch"))?;
+        if options.patch {
+            return Err("interactive stash is unsupported".into());
+        }
         let specs = if paths.is_empty() {
             Vec::new()
         } else {
-            crate::pathspec_arguments(&repo, &prefix, paths)?
+            crate::pathspec_arguments(&repo, &prefix, &paths)?
         };
         let message = options
             .message
@@ -926,7 +983,10 @@ fn stash(
     };
     let top = &args.options;
     if args.command.is_some()
-        && (top.all
+        && (top.file.pathspec_from_file.is_some()
+            || top.file.pathspec_file_nul
+            || top.patch
+            || top.all
             || top.include_untracked
             || top.message.is_some()
             || top.keep_index

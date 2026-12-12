@@ -268,6 +268,20 @@ impl Repository {
         paths: &[&BStr],
         options: AddOptions,
     ) -> Result<AddOutcome, Error> {
+        self.add_or_preview(paths, options, false)
+    }
+
+    /// Run the same expansion and content checks without installing blobs or publishing the index.
+    pub fn preview_add(&self, paths: &[&BStr], options: AddOptions) -> Result<AddOutcome, Error> {
+        self.add_or_preview(paths, options, true)
+    }
+
+    fn add_or_preview(
+        &self,
+        paths: &[&BStr],
+        options: AddOptions,
+        dry_run: bool,
+    ) -> Result<AddOutcome, Error> {
         if self.work_dir().is_none() {
             return Err(Error::UnsupportedCapability("add in a bare repository"));
         }
@@ -332,7 +346,14 @@ impl Repository {
             paths: &pathspecs,
             lenient: &lenient,
             filter: filter.as_ref(),
+            parent: &[],
         };
+        if dry_run {
+            return self
+                .prepare_add(&anchors, &selection, config, sparse.as_ref())?
+                .map(|prepared| prepared.outcome)
+                .ok_or_else(|| refuse(AddRefusal::IndexChanged));
+        }
         for _ in 0..2 {
             if let Some(outcome) =
                 self.add_attempt(&anchors, &selection, config, sparse.as_ref())?
@@ -347,6 +368,8 @@ impl Repository {
         &self,
         anchors: &super::refs::RefAnchors,
         worktree: &Anchor,
+        filter: Option<&Pathspecs<'_>>,
+        parent: &[crate::IndexEntry],
     ) -> Result<Prepared, Error> {
         let mut config = self.add_preflight_config()?;
         config.tracked_only = true;
@@ -360,7 +383,8 @@ impl Repository {
             &AddSelection {
                 paths: &[Vec::new()],
                 lenient: &[false],
-                filter: None,
+                filter,
+                parent,
             },
             config,
             sparse.as_ref(),
@@ -570,6 +594,11 @@ impl Repository {
             }
         }
 
+        for row in selection.parent {
+            // An absent index slot still counts as tracked for this invocation.
+            // A missing worktree file remains absent in the published index.
+            tracked.entry(row.path.clone()).or_default();
+        }
         // Snapshot every metadata file a lookup can consult before use.
         let mut metadata = MetadataSnapshot::new(config.ignorecase, info_exclude, info_attributes);
         metadata.prescan(wt, pathspecs, &tracked, config.tracked_only)?;
@@ -1104,6 +1133,8 @@ struct AddSelection<'p, 'r> {
     paths: &'p [Vec<u8>],
     lenient: &'p [bool],
     filter: Option<&'p Pathspecs<'r>>,
+    /// Partial commits also refresh selected paths deleted from the index.
+    parent: &'p [crate::IndexEntry],
 }
 
 fn needs_pathspec_engine(path: &[u8]) -> bool {

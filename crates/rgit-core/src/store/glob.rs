@@ -127,7 +127,9 @@ pub(crate) fn wild(pattern: &[u8], text: &[u8], fold: bool, pathname: bool) -> b
                 let recursive = pathname
                     && offset - start >= 2
                     && (start == 0 || pattern[start - 1] == b'/')
-                    && (offset == pattern.len() || pattern[offset] == b'/');
+                    // An escaped separator permits traversal but remains a
+                    // required literal. Only an unescaped slash can disappear.
+                    && (offset == pattern.len() || pattern[offset] == b'/' || pattern[offset..].starts_with(br"\/"));
                 next.copy_from_slice(&current);
                 if recursive && pattern.get(offset) == Some(&b'/') {
                     offset += 1;
@@ -227,13 +229,15 @@ impl<'a> Class<'a> {
     }
 
     fn matches(&self, b: u8, fold: bool) -> bool {
+        // Bracket literals compare against the folded input. Ranges also
+        // test its uppercase form and retain the first byte even when reversed.
+        let b = if fold { b.to_ascii_lowercase() } else { b };
         self.items.iter().any(|item| match *item {
-            Item::Byte(c) => equal(c, b, fold),
+            Item::Byte(c) => c == b,
             Item::Range(start, end) => {
-                (start..=end).contains(&b)
-                    || (fold
-                        && ((start..=end).contains(&b.to_ascii_lowercase())
-                            || (start..=end).contains(&b.to_ascii_uppercase())))
+                start == b
+                    || (start..=end).contains(&b)
+                    || (fold && (start..=end).contains(&b.to_ascii_uppercase()))
             }
             Item::Named(name) => named(name, b, fold) == Some(true),
         }) != self.negated
