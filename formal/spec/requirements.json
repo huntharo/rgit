@@ -5611,7 +5611,15 @@
       "statement": "Checkout, restore, rm, stash push, reset and commit accept C-quoted CRLF and NUL pathspec records and preserve unselected state across SHA-1 files and SHA-256 reftable fixtures.",
       "tier": "os_oracle",
       "status": "tested",
-      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::path_files"
+      "rust_symbol": "crates/rgit-cli/tests/pathspec_p1_matrix.rs::path_files",
+      "test_callers": [
+        "checkout_files",
+        "commit_files",
+        "reset_files",
+        "restore_files",
+        "rm_files",
+        "stash_files"
+      ]
     },
     "REQ-FS-911": {
       "statement": "Global glob mode applies pathname wildcards, recursive directory matches, bracket classes and escaped metacharacters to index paths like Git.",

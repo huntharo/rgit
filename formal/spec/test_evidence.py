@@ -26,6 +26,18 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 spec.check_transitions({"id": new}, {"id": current}, {"id": change})
 
+    def test_shared_fixture_requires_registered_callers(self):
+        row = spec.read_ledger((spec.REPO / spec.LEDGER).read_text())["REQ-FS-910"]
+        symbol = row["rust_symbol"]
+        spec.verify_rust_symbol(symbol, oracle=True, callers=row["test_callers"])
+        with self.assertRaisesRegex(ValueError, "expected a Rust test"):
+            spec.verify_rust_symbol(symbol, oracle=True)
+        with self.assertRaisesRegex(ValueError, "expected test"):
+            spec.verify_rust_symbol(symbol, oracle=True, callers=["wildmatch_boundaries"])
+        reduced = dict(row, test_callers=row["test_callers"][1:])
+        with self.assertRaisesRegex(ValueError, "lost or replaced"):
+            spec.check_transitions({"id": row}, {"id": reduced}, {})
+
     def test_unknown_and_unbound_roots(self):
         entries = spec.read_ledger((spec.REPO / spec.LEDGER).read_text())
         with patch.object(spec, "selected_roots", return_value=spec.selected_roots() | {"new::root"}):

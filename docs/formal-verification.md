@@ -47,7 +47,10 @@ different claims about the same behavior.
    recorded as `specified`.
 
 The ledger counts evidence by kind. A proven row is a statement about a
-model. A tested row must resolve to a Rust test or registered case. Symbol
+model. A tested row must resolve to a Rust test or registered case.
+For a shared fixture, list its top-level tests in sorted `test_callers`.
+Each must call the fixture directly as its first statement. CI protects the
+list against silent changes along with the fixture symbol. Symbol
 resolution cannot establish test quality, platform availability or execution.
 For each `anneal_mir` row, list sorted `anneal_roots` from the request.
 The union must equal the selection. These rows remain specified until the

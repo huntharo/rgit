@@ -62,7 +62,7 @@ def verify_source():
                     raise ValueError(f"{path.relative_to(REPO)}:{line_number}: forbidden {match[0]}")
 
 
-def verify_rust_symbol(symbol, *, oracle):
+def verify_rust_symbol(symbol, *, oracle, callers=()):
     match = RUST_SYMBOL.fullmatch(symbol)
     if match is None:
         raise ValueError(f"expected repository-relative Rust file::function, got {symbol}")
@@ -71,6 +71,16 @@ def verify_rust_symbol(symbol, *, oracle):
     declaration = rf"^\s*(?:pub(?:\([^\n]*\))?\s+)?(?:(?:async|const)\s+)?fn\s+{function}\s*(?:\(|<)"
     if not re.search(declaration, source, re.MULTILINE):
         raise ValueError(f"missing Rust function {symbol}")
+
+    # A shared fixture can be the ledger symbol only when every listed
+    # top-level test calls it directly as its first statement.
+    if callers:
+        for caller in callers:
+            test = (rf"^#\[test\]\s*fn\s+{caller}\s*\(\s*\)[^{{;\n]*"
+                    rf"\{{\s*{function}\s*\(")
+            if not re.search(test, source, re.MULTILINE):
+                raise ValueError(f"expected test {caller} to call {symbol}")
+        return
 
     if oracle and not re.search(
         rf"(?m)^\s*#\[test\]\s*(?:#\[.*?\]\s*)*{declaration}", source
@@ -95,7 +105,7 @@ def validate_entries(entries):
     theorems = set()
     oracles = set()
     families = set()
-    allowed = {"statement", "tier", "status", "lean_theorem", "rust_symbol", "notes", "anneal_roots"}
+    allowed = {"statement", "tier", "status", "lean_theorem", "rust_symbol", "notes", "anneal_roots", "test_callers"}
     for req_id, entry in entries.items():
         match = REQUIREMENT.fullmatch(req_id)
         if match is None or match[1] not in FAMILIES or req_id.endswith("-000"):
@@ -103,7 +113,8 @@ def validate_entries(entries):
         families.add(match[1])
         if not isinstance(entry, dict) or set(entry) - allowed:
             raise ValueError(f"{req_id} has invalid fields")
-        if any(not isinstance(value, str) or not value.strip() for key, value in entry.items() if key != "anneal_roots"):
+        if any(not isinstance(value, str) or not value.strip()
+               for key, value in entry.items() if key not in {"anneal_roots", "test_callers"}):
             raise ValueError(f"{req_id} fields must be nonempty strings")
         if not {"statement", "tier", "status"} <= entry.keys():
             raise ValueError(f"{req_id} requires a statement, tier and status")
@@ -130,12 +141,19 @@ def validate_entries(entries):
             raise ValueError(f"{req_id} is missing its Lean theorem")
         if status == "tested" and "rust_symbol" not in entry:
             raise ValueError(f"{req_id} is missing its Rust oracle")
+        if "test_callers" in entry:
+            callers = entry["test_callers"]
+            if (status != "tested" or not isinstance(callers, list) or not callers
+                    or not all(isinstance(c, str) and re.fullmatch(r"[A-Za-z_]\w*", c)
+                               for c in callers)
+                    or callers != sorted(set(callers))):
+                raise ValueError(f"{req_id} requires unique sorted test callers on a tested row")
         if theorem := entry.get("lean_theorem"):
             if THEOREM.fullmatch(theorem) is None:
                 raise ValueError(f"{req_id} has invalid theorem name {theorem}")
             theorems.add(theorem)
         if tier != "anneal_mir" and (oracle := entry.get("rust_symbol")):
-            verify_rust_symbol(oracle, oracle=True)
+            verify_rust_symbol(oracle, oracle=True, callers=entry.get("test_callers", ()))
             oracles.add(oracle)
     if missing := FAMILIES - families:
         raise ValueError(f"missing required families: {', '.join(sorted(missing))}")
@@ -170,7 +188,7 @@ def check_transitions(baseline, entries, changes):
             raise ValueError(f"{req_id} removed or changed its contract")
         if (current.get("status") == previous["status"]
                 and all(current.get(field) == previous[field]
-                        for field in ("lean_theorem", "rust_symbol") if field in previous)):
+                        for field in ("lean_theorem", "rust_symbol", "test_callers") if field in previous)):
             continue
         # Explicit, one-way reviewed demotions only. A historical exception
         # cannot subsequently excuse dropping the test or changing its symbol.
