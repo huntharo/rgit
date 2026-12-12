@@ -1121,6 +1121,8 @@ pub fn clone_with(
 /// Explicit overrides for clone defaults inferred from the source and depth.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CloneMode {
+    /// A bare clone mapping all advertised refs to the same local names.
+    pub mirror: bool,
     pub local: Option<bool>,
     pub single_branch: Option<bool>,
 }
@@ -1139,9 +1141,18 @@ pub fn clone_with_mode(
         url, executable, ..
     } = approve(None, remote, super::SshService::Upload, options)?;
     let depth = depth_request(clone.depth, None, clone.cut, false)?;
-    let single = mode
-        .single_branch
-        .unwrap_or(clone.single_branch || depth != Depth::Keep);
+    if mode.mirror
+        && (!clone.bare
+            || clone.branch.is_some()
+            || clone.single_branch
+            || mode.single_branch == Some(true))
+    {
+        return Err(Error::Protocol("mirror requires a bare clone of all refs"));
+    }
+    let single = !mode.mirror
+        && mode
+            .single_branch
+            .unwrap_or(clone.single_branch || depth != Depth::Keep);
     let copy_local_pack = (mode.local != Some(false)
         && depth == Depth::Keep
         && !single
@@ -1263,7 +1274,10 @@ pub fn clone_with_mode(
         Ok(())
     };
     append(&mut config_append, b"url", &configured_url)?;
-    if !clone.bare {
+    if mode.mirror {
+        append(&mut config_append, b"fetch", b"+refs/*:refs/*")?;
+        append(&mut config_append, b"mirror", b"true")?;
+    } else if !clone.bare {
         if !single {
             append(
                 &mut config_append,
@@ -1332,7 +1346,10 @@ pub fn clone_with_mode(
     let tracking = tracking_prefix(b"origin")?;
     for reference in &announced.refs {
         let Some(new) = reference.id else { continue };
-        if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
+        if mode.mirror && reference.name.starts_with(b"refs/") {
+            set(reference.name.clone(), new);
+            refs.push(reference);
+        } else if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
             if single && branch != Some(reference.name.as_slice()) {
                 continue;
             }

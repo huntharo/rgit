@@ -507,21 +507,21 @@ impl Repository {
                 self.preflight_ref(anchors, name, false)?;
             }
         }
-        let head_lock = LockFile::acquire_at(&anchors.git, HEAD)?;
+        let head_lock = self.inner.lock_ref(&anchors.git, HEAD)?;
         if read_loose(&anchors.git, HEAD, hash)? != head_before {
             return Err(symbolic_conflict(HEAD));
         }
         let mut alias_locks = Vec::new();
         for (name, expected) in &links {
             if name != HEAD {
-                alias_locks.push(LockFile::acquire_at(root(name), name)?);
+                alias_locks.push(self.inner.lock_ref(root(name), name)?);
             }
             if !matches!(read_loose(root(name), name, hash)?, Some(Loose::Symbolic(target)) if target == *expected)
             {
                 return Err(symbolic_conflict(name));
             }
         }
-        let mut packed_lock = LockFile::acquire_at(&anchors.common, PACKED)?;
+        let mut packed_lock = self.inner.lock_ref(&anchors.common, PACKED)?;
         let packed_before = read(&anchors.common, PACKED, 64 * 1024 * 1024)?;
         let packed = Packed::parse(packed_before.clone().unwrap_or_default(), hash)?;
         let mut staged = Vec::new();
@@ -535,11 +535,11 @@ impl Repository {
             let lock = if name == HEAD {
                 head_lock.take()
             } else if parent_exists(anchor, name)? {
-                Some(LockFile::acquire_at(anchor, name)?)
+                Some(self.inner.lock_ref(anchor, name)?)
             } else {
                 // A missing target still needs a lock for an absence check.
                 create_ref_dirs(anchor, name)?;
-                Some(LockFile::acquire_at(anchor, name)?)
+                Some(self.inner.lock_ref(anchor, name)?)
             };
             let loose = read_loose(anchor, name, hash)?;
             let actual = match &loose {

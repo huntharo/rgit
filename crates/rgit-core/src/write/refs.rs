@@ -187,7 +187,7 @@ impl Repository {
                         super::failpoint("commit.objects-written")?;
                     }
                     create_ref_dirs(anchor, &location.name)?;
-                    head_lock = Some(LockFile::acquire_at(&anchors.git, b"HEAD")?);
+                    head_lock = Some(self.inner.lock_ref(&anchors.git, b"HEAD")?);
                 }
                 Effect::ReadHeadTarget {
                     name,
@@ -214,7 +214,7 @@ impl Repository {
                         }
                         create_ref_dirs(anchor, &location.name)?;
                     }
-                    lock = Some(LockFile::acquire_at(anchor, &location.name)?);
+                    lock = Some(self.inner.lock_ref(anchor, &location.name)?);
                 }
                 Effect::CompareUnderLock { expected, .. } => {
                     current = self.ref_value_for_update(anchors, &location)?;
@@ -1355,7 +1355,7 @@ impl Repository {
         let mut created = Vec::new();
         let operation = (|| {
             let head_lock = protect_head
-                .then(|| LockFile::acquire_at(git, b"HEAD"))
+                .then(|| self.inner.lock_ref(git, b"HEAD"))
                 .transpose()?;
             if head_lock.is_some() {
                 let target = read_loose(git, b"HEAD", self.object_hash())?;
@@ -1364,7 +1364,7 @@ impl Repository {
                     _ => None,
                 })?;
             }
-            let mut packed_lock = LockFile::acquire_at(anchor, b"packed-refs")?;
+            let mut packed_lock = self.inner.lock_ref(anchor, b"packed-refs")?;
             let hash = self.object_hash();
             let packed = Packed::parse(
                 crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?
@@ -1383,7 +1383,7 @@ impl Repository {
                         created.push((dir, identity));
                     }
                 }
-                let mut lock = LockFile::acquire_at(anchor, name)?;
+                let mut lock = self.inner.lock_ref(anchor, name)?;
                 let actual = match read_loose(anchor, name, hash)? {
                     Some(Loose::Direct(id)) => Some(id),
                     Some(Loose::Symbolic(_)) => {
@@ -1533,7 +1533,7 @@ impl Repository {
             }
             self.ref_location(&edit.name)?;
         }
-        let head_lock = LockFile::acquire_at(git, b"HEAD")?;
+        let head_lock = self.inner.lock_ref(git, b"HEAD")?;
         if let Some(Loose::Symbolic(target)) = read_loose(git, b"HEAD", hash)?
             && edits.iter().any(|edit| {
                 edit.name == target && (!self.is_bare() || matches!(edit.action, RefAction::Delete))
@@ -1543,7 +1543,7 @@ impl Repository {
                 "push would change the checked-out branch",
             ));
         }
-        let mut packed_lock = LockFile::acquire_at(anchor, b"packed-refs")?;
+        let mut packed_lock = self.inner.lock_ref(anchor, b"packed-refs")?;
         let packed_bytes = crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?
             .unwrap_or_default();
         let mut packed = Packed::parse(packed_bytes, hash)?.into_ids();
@@ -1562,7 +1562,7 @@ impl Repository {
                     sync_parent_dir(anchor, &name[..index])?;
                 }
             }
-            let lock = LockFile::acquire_at(anchor, name)?;
+            let lock = self.inner.lock_ref(anchor, name)?;
             let original = anchor.lstat(name)?;
             let actual = match read_loose(anchor, name, hash)? {
                 Some(Loose::Direct(id)) => {
@@ -1646,7 +1646,7 @@ impl Repository {
             packed_lock.write_all(&before)?;
             packed_lock.sync_content()?;
             packed_lock.publish_synced()?;
-            packed_lock = LockFile::acquire_at(anchor, b"packed-refs")?;
+            packed_lock = self.inner.lock_ref(anchor, b"packed-refs")?;
             if crate::store::read_optional(anchor, b"packed-refs", 64 * 1024 * 1024)?.as_deref()
                 != Some(&before)
             {

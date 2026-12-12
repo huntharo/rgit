@@ -5,7 +5,7 @@ use crate::{
     fsx::Kind,
     reftable::RefValue,
     store::{odb::ReadSession, read_optional},
-    write::{LockFile, failpoint},
+    write::failpoint,
 };
 
 use super::{MAX_METADATA, Storage, boxed, changed};
@@ -112,7 +112,7 @@ fn pack_selected(
         return Ok(());
     }
     let root = &storage.common;
-    let lock = LockFile::acquire_at(root, PACKED)?;
+    let lock = storage.repo.inner.lock_ref(root, PACKED)?;
     let previous = read_optional(root, PACKED, MAX_METADATA)?;
     let existing =
         crate::store::refs::parse_packed(previous.as_deref().unwrap_or_default(), storage.hash)?;
@@ -183,13 +183,13 @@ fn pack_selected(
         }
         guard.publish_synced()?;
         failpoint("maintenance.refs-after-publish")?;
-        guard = LockFile::acquire_at(root, PACKED)?;
+        guard = storage.repo.inner.lock_ref(root, PACKED)?;
         if read_optional(root, PACKED, MAX_METADATA)?.as_deref() != Some(packed.as_slice()) {
             return Err(changed("packed-refs"));
         }
     }
     for (name, id, meta) in loose {
-        let lock = match LockFile::acquire_at(root, &name) {
+        let lock = match storage.repo.inner.lock_ref(root, &name) {
             Err(Error::Locked(_)) => continue,
             other => other?,
         };

@@ -170,6 +170,8 @@ pub(crate) enum CommitGraph {
 pub(crate) struct CommitGraphWrite {
     #[arg(long, required = true)]
     reachable: bool,
+    #[arg(long)]
+    changed_paths: bool,
     /// Write a split chain: merge layers by default, or `no-merge` / `replace`.
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "merge")]
     split: Option<SplitArg>,
@@ -395,6 +397,7 @@ pub(crate) fn run(
             action: CommitGraph::Write(args),
         } => {
             repo.write_commit_graph_with(&CommitGraphOptions {
+                changed_paths: args.changed_paths,
                 split: args.split.map(|split| match split {
                     SplitArg::Merge => SplitStrategy::Merge,
                     SplitArg::NoMerge => SplitStrategy::NoMerge,
