@@ -73,6 +73,9 @@ impl LocalRepository {
                 .into_iter()
                 .map(|linked| linked.info),
         );
+        // Registration names stay fixed across moves. Git lists the main
+        // worktree first and sorts the rest by their current paths.
+        worktrees[1..].sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
         Ok(worktrees)
     }
 
@@ -210,15 +213,40 @@ impl LocalRepository {
     pub(super) fn require_unused(&self, branch: &[u8], allow_current: bool) -> Result<(), Error> {
         let current = self.git.id()?;
         let main = self.main_worktree()?;
-        if main.branch.as_deref() == Some(branch)
-            && !(allow_current && self.common.id()? == current)
-        {
+        let reserved = |info: &Worktree, admin: &Anchor| -> Result<bool, Error> {
+            let here = admin.id()? == current;
+            if info.branch.as_deref() == Some(branch) {
+                return Ok(!(allow_current && here));
+            }
+            // A bisect or rebase can temporarily detach HEAD. The operation
+            // still owns the branch it will return to. The current operation
+            // must be able to reattach its own HEAD (e.g. bisect reset).
+            if here || info.bare || info.branch.is_some() {
+                return Ok(false);
+            }
+            if let Some(start) = read(admin, b"BISECT_START", PATH_LIMIT)? {
+                let name = start.trim_ascii_end();
+                if name == branch || Some(name) == branch.strip_prefix(b"refs/heads/") {
+                    return Ok(true);
+                }
+            }
+            for path in [
+                b"rebase-merge/head-name".as_slice(),
+                b"rebase-apply/head-name",
+            ] {
+                if read(admin, path, PATH_LIMIT)?
+                    .is_some_and(|name| name.trim_ascii_end() == branch)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if reserved(&main, &self.common)? {
             return Err(WorkflowError::InUse(branch.to_vec()).into());
         }
         for linked in self.linked_worktrees()? {
-            if linked.info.branch.as_deref() == Some(branch)
-                && !(allow_current && linked.admin.id()? == current)
-            {
+            if reserved(&linked.info, &linked.admin)? {
                 return Err(WorkflowError::InUse(branch.to_vec()).into());
             }
         }

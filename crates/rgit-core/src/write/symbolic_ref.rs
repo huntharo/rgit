@@ -38,7 +38,17 @@ impl Repository {
     }
 
     pub fn symbolic_reference(&self, name: &[u8], short: bool) -> Result<Option<Vec<u8>>, Error> {
-        let target = self.inner.symbolic_reference(name, true)?;
+        self.symbolic_reference_with_mode(name, short, true)
+    }
+
+    /// Read the first symbolic edge or follow the chain to its last target.
+    pub fn symbolic_reference_with_mode(
+        &self,
+        name: &[u8],
+        short: bool,
+        recursive: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let target = self.inner.symbolic_reference(name, recursive)?;
         if short && let Some(target) = target {
             return Ok(Some(self.inner.shorten_reference(&target)?));
         }

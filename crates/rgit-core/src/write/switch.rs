@@ -1,7 +1,7 @@
 //! Preflight and apply index and worktree transitions through held anchors.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::{Read, Write},
 };
@@ -220,12 +220,10 @@ impl LocalRepository {
                 (&db, Some(&blobs)),
                 None,
                 true,
-                false,
+                CheckoutMode::FreshClone,
             )?;
-            plan.refuse_untracked_overwrites(&empty)?;
             lock.confirm_ownership()?;
-            plan.apply(wt, donors.as_ref())?;
-            failpoint("clone.after-checkout-batch")?;
+            plan.create_batch(wt, donors.as_ref())?;
         }
         failpoint("reset.after-worktree")?;
         self.check_head(&head, Some(id.oid()))?;
@@ -583,6 +581,77 @@ pub(super) struct Checkout {
 
 type CheckoutObjects<'a> = (&'a ObjectDatabase, Option<&'a BTreeMap<Oid, Vec<u8>>>);
 
+#[derive(PartialEq, Eq)]
+enum CheckoutMode {
+    Worktree,
+    OverwriteIgnored,
+    Merge,
+    FreshClone,
+}
+
+/// Sorted paths keep each directory's children together. Hold just the
+/// suffix of the active prefix, dropping siblings as we leave them. At
+/// batch boundaries reopen from the root even if the next prefix matches.
+#[derive(Default)]
+struct CloneParents<'a> {
+    stack: VecDeque<(&'a [u8], Anchor)>,
+}
+
+impl<'a> CloneParents<'a> {
+    fn leave_until(&mut self, root: &Anchor, path: &[u8]) -> Result<(), Error> {
+        while let Some((dir, held)) = self
+            .stack
+            .pop_back_if(|(dir, _)| !super::branch::is_parent(dir, path))
+        {
+            // Verify each directory binding once on departure, including
+            // the link back to the root when deeper prefixes were evicted.
+            let (parent, name) = self.stack.back().map_or((root, dir), |(prefix, parent)| {
+                (parent, &dir[prefix.len() + 1..])
+            });
+            // The handle ID is available even on Windows, where meta() is unsupported.
+            let id = held.id()?;
+            if parent
+                .lstat(name)?
+                .is_none_or(|entry| entry.kind != Kind::Dir || entry.id != id)
+            {
+                return Err(WorkflowError::ChangedPath(dir.to_vec()).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn open<'b>(
+        &'b mut self,
+        root: &'b Anchor,
+        path: &'a [u8],
+    ) -> Result<(&'b Anchor, &'a [u8]), Error> {
+        const LIMIT: usize = 32;
+        self.leave_until(root, path)?;
+        let mut start = self.stack.back().map_or(0, |(dir, _)| dir.len() + 1);
+        while let Some(slash) = path[start..].iter().position(|&byte| byte == b'/') {
+            let parent = self.stack.back().map_or(root, |(_, dir)| dir);
+            let end = start + slash;
+            let name = &path[start..end];
+            parent.mkdir(name)?;
+            let dir = parent.sub(name)?;
+            if dir.lstat(b".git")?.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "checkout into a nested repository",
+                ));
+            }
+            if self.stack.len() == LIMIT {
+                self.stack.pop_front();
+            }
+            self.stack.push_back((&path[..end], dir));
+            start = end + 1;
+        }
+        Ok((
+            self.stack.back().map_or(root, |(_, dir)| dir),
+            &path[start..],
+        ))
+    }
+}
+
 impl Checkout {
     pub(super) fn new(
         repo: &LocalRepository,
@@ -615,7 +684,11 @@ impl Checkout {
             objects,
             None,
             true,
-            objects.1.is_some(),
+            if objects.1.is_some() {
+                CheckoutMode::Merge
+            } else {
+                CheckoutMode::Worktree
+            },
         )
     }
 
@@ -638,8 +711,42 @@ impl Checkout {
             objects,
             before,
             false,
-            false,
+            CheckoutMode::Worktree,
         )
+    }
+
+    /// Only branch checkout may opt into replacing ignored, untracked files.
+    /// The same identity checks cover them as for tracked replacements.
+    pub(super) fn branch(
+        repo: &LocalRepository,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        force: bool,
+        overwrite_ignored: bool,
+        db: &ObjectDatabase,
+    ) -> Result<Self, Error> {
+        let wt = repo.workdir()?;
+        let plan = Self::plan(
+            repo,
+            Some(wt),
+            source,
+            target,
+            paths,
+            !force,
+            (db, None),
+            None,
+            true,
+            if overwrite_ignored {
+                CheckoutMode::OverwriteIgnored
+            } else {
+                CheckoutMode::Worktree
+            },
+        )?;
+        if !overwrite_ignored {
+            plan.refuse_untracked_overwrites(source)?;
+        }
+        Ok(plan)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -653,7 +760,7 @@ impl Checkout {
         objects: CheckoutObjects<'_>,
         before_recovery: Option<&Tree>,
         convert: bool,
-        merging: bool,
+        mode: CheckoutMode,
     ) -> Result<Self, Error> {
         let (db, blobs) = objects;
         let config = repo.store.config();
@@ -683,12 +790,14 @@ impl Checkout {
         let (input_attrs, output_attrs) = if convert {
             checkout_attributes(
                 repo,
-                wt,
+                // A private clone has no untracked attribute sources. Use
+                // the target tree even across checkout batch boundaries.
+                wt.filter(|_| mode != CheckoutMode::FreshClone),
                 source,
                 target,
                 paths,
                 objects,
-                merging,
+                mode == CheckoutMode::Merge,
                 allow_filter,
             )?
         } else {
@@ -768,6 +877,10 @@ impl Checkout {
                     prepare_clean(repo, wt, rule, path, expected)?;
                 }
             }
+        }
+        // A linked worktree has no existing worktree handle at planning time.
+        // Its output rules still come from the target tree and info/attributes.
+        if !output_rules.is_empty() {
             // Project encoding and newlines before handing any bytes to a
             // smudge driver, including the delayed process-filter path.
             let mut requests = Vec::new();
@@ -809,7 +922,16 @@ impl Checkout {
                 change.smudged |= change.data != data;
                 change.data = data;
             }
-            plan.observe(wt, source, require_clean)?;
+        }
+        if let Some(wt) = wt
+            && mode != CheckoutMode::FreshClone
+        {
+            plan.observe(
+                wt,
+                source,
+                require_clean,
+                (mode == CheckoutMode::OverwriteIgnored).then_some(repo),
+            )?;
             plan.confirm(wt)?;
         }
         Ok(plan)
@@ -870,7 +992,35 @@ impl Checkout {
             .map(|(path, change)| (path.as_slice(), change.leaf, change.data.as_slice()))
     }
 
-    fn observe(&mut self, wt: &Anchor, source: &Tree, require_clean: bool) -> Result<(), Error> {
+    fn observe(
+        &mut self,
+        wt: &Anchor,
+        source: &Tree,
+        require_clean: bool,
+        overwrite_ignored: Option<&LocalRepository>,
+    ) -> Result<(), Error> {
+        let mut metadata = None;
+        let mut ignored = |path: &[u8]| -> Result<bool, Error> {
+            let Some(repo) = overwrite_ignored else {
+                return Ok(false);
+            };
+            let rules = match &mut metadata {
+                Some(rules) => rules,
+                None => {
+                    let (exclude, _) = super::index::read_info_metadata(&repo.common)?;
+                    metadata.insert(super::index::MetadataSnapshot::new(
+                        repo.store.settings().ignore_case,
+                        exclude,
+                        None,
+                    ))
+                }
+            };
+            rules.read_directory(wt, b"")?;
+            for parent in parents(path) {
+                rules.read_directory(wt, parent)?;
+            }
+            rules.is_ignored(path, false)
+        };
         let paths = self
             .write
             .keys()
@@ -934,8 +1084,10 @@ impl Checkout {
                                 .keys()
                                 .any(|target| super::branch::is_parent(&path, target))) => {}
                 Some(Kind::File { .. } | Kind::Symlink) if source.contains_key(&path) => {}
+                Some(Kind::File { .. }) if ignored(&path)? => {}
                 Some(Kind::File { .. } | Kind::Symlink)
-                    if !require_clean
+                    if overwrite_ignored.is_none()
+                        && !require_clean
                         && self
                             .write
                             .get(&path)
@@ -1010,6 +1162,37 @@ impl Checkout {
             }
         }
         Ok(())
+    }
+
+    /// Only the private staging directory of a fresh clone is disposable.
+    /// Exclusive creation protects every leaf, including case aliases. The
+    /// caller syncs the index and publishes the entire directory at once.
+    fn create_batch(&self, wt: &Anchor, donors: Option<&Donors>) -> Result<(), Error> {
+        let mut parents = CloneParents::default();
+        for (path, change) in &self.write {
+            failpoint("checkout.before-leaf")?;
+            let (parent, leaf) = parents.open(wt, path)?;
+            if change.leaf.mode == 0o120000 {
+                parent.symlink(&change.data, leaf)?;
+            } else {
+                let donor = donors
+                    .map(|donors| donors.candidate(path, change.leaf, change.data.len()))
+                    .transpose()?
+                    .flatten();
+                let clone = donors.zip(donor.as_ref());
+                if write_file(parent, leaf, change, clone, Publication::PrivateClone)?
+                    && let Some((donors, donor)) = clone
+                {
+                    donors.record(parent, leaf, donor);
+                }
+            }
+            failpoint("checkout.after-leaf")?;
+        }
+        parents.leave_until(wt, b"")?;
+        if let Some(donors) = donors {
+            donors.flush();
+        }
+        failpoint("clone.after-checkout-batch")
     }
 
     /// Publish the planned worktree changes. `donors` lets regular files be
@@ -1557,7 +1740,7 @@ fn publish_file(
         parent.symlink(&change.data, temp)?;
         false
     } else {
-        write_file(parent, temp, change, clone)?
+        write_file(parent, temp, change, clone, Publication::Temporary)?
     };
     let result = (|| {
         require_identity(parent, leaf, expected)?;
@@ -1580,14 +1763,21 @@ fn publish_file(
     result.map(|()| cloned)
 }
 
+enum Publication {
+    Temporary,
+    PrivateClone,
+}
+
 fn write_file(
     parent: &Anchor,
     name: &[u8],
     change: &Change,
     clone: Option<(&Donors, &DonorFile)>,
+    publication: Publication,
 ) -> Result<bool, Error> {
+    let sync = !matches!(publication, Publication::PrivateClone);
     if let Some((donors, donor)) = clone
-        && donors.materialize(parent, name, &change.data, change.leaf.mode, donor)?
+        && donors.materialize(parent, name, &change.data, change.leaf.mode, donor, sync)?
     {
         return Ok(true);
     }
@@ -1597,6 +1787,10 @@ fn write_file(
         0o666
     };
     let mut file = parent.create_new(name, mode)?;
+    if !sync {
+        file.write_all(&change.data)?;
+        return Ok(false);
+    }
     let result = (|| {
         file.write_all(&change.data)?;
         Ok(file.sync_all()?)

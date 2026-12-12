@@ -483,3 +483,18 @@ rerun prune to recompute reachability.
 | --- | --- |
 | `prune.before-unlink` | The deletion plan is complete. The snapshot still needs revalidation and all original objects remain. |
 | `prune.after-unlink` | One more unreachable loose object has been unlinked and its fanout synced where supported. |
+
+## Large worktree blobs (PWR-652)
+
+For unconverted regular files above `core.bigFileThreshold`, staging
+hashes each file in bounded chunks during preflight. Installation streams
+the missing blobs into one private pack and checks each content hash again.
+An identity change during either read or a digest mismatch prevents
+publication. The existing quarantine installer syncs the pack before
+publishing its pack index. The working index remains unchanged until the
+ordinary index lock and snapshot comparison succeed.
+
+At `transport.pack-before-index` a handled error removes the newly linked
+pack. At `add.objects-written` the pack and pack index are durable and
+readable by C Git. An interruption can leave unreferenced objects, and a
+retry can reuse a verified pack. Neither point changes the working index.

@@ -1653,7 +1653,6 @@ fn bundle_uri_failpoint_child() -> Result {
         Path::new(&target),
         transport::CloneOptions {
             bare: false,
-            mirror: false,
             checkout: false,
             no_hardlinks: false,
             depth: None,
@@ -1809,7 +1808,6 @@ fn filtered_bundle_seeding_keeps_omitted_objects_promised() -> Result {
     };
     let mut clone = transport::CloneOptions {
         bare: false,
-        mirror: false,
         checkout: false,
         no_hardlinks: false,
         depth: None,
