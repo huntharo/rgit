@@ -43,6 +43,8 @@ pub(crate) struct ShowRefArgs {
 // run on 256 KiB threads.
 #[derive(Args)]
 pub(crate) struct LsFilesArgs {
+    #[arg(long)]
+    recurse_submodules: bool,
     #[arg(short, long)]
     cached: bool,
     #[arg(short, long)]
@@ -232,6 +234,7 @@ fn ls_files(
         .collect::<Result<Vec<_>>>()?;
     let rows = repo.list_files(
         &FileSelection {
+            recurse_submodules: args.recurse_submodules,
             cached: args.cached,
             others: args.others,
             ignored: args.ignored,
@@ -433,6 +436,8 @@ pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
 ])))]
 pub(crate) struct BranchArgs {
+    #[arg(long,conflicts_with_all=["branch_action","copy","force_copy","force_move","list","edit_description"])]
+    recurse_submodules: bool,
     #[command(flatten)]
     color: crate::terminal::ColorArgs,
     #[arg(short = 'd', long)]
@@ -724,7 +729,11 @@ pub(crate) fn branch(
             [name, start] => (*name, *start),
             _ => return Err("branch creation accepts one name and an optional start point".into()),
         };
-        local()?.create_branch_ergonomic(name, start)?;
+        if args.recurse_submodules {
+            Repository::discover_queries(directory)?.branch_with_submodules(name, start)?;
+        } else {
+            local()?.create_branch_ergonomic(name, start)?;
+        }
         0
     };
     out.flush()?;
@@ -806,11 +815,64 @@ fn display_width(bytes: &[u8]) -> usize {
     std::str::from_utf8(bytes).map_or(bytes.len(), |name| name.chars().count())
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TrackMode {
+    Direct,
+    Inherit,
+}
+
+#[derive(Args)]
+pub(crate) struct BranchSelection {
+    #[arg(long, overrides_with = "no_guess")]
+    guess: bool,
+    #[arg(long, overrides_with = "guess")]
+    no_guess: bool,
+    #[arg(short = 't', long, num_args = 0..=1, require_equals = true, default_missing_value = "direct", conflicts_with_all = ["detach", "orphan", "no_track"])]
+    track: Option<TrackMode>,
+    #[arg(long)]
+    no_track: bool,
+}
+impl BranchSelection {
+    pub(crate) fn options(
+        &self,
+        force: bool,
+        merge: bool,
+        overwrite_ignored: bool,
+    ) -> rgit_core::write::CheckoutOptions {
+        use rgit_core::write::CheckoutTracking;
+        rgit_core::write::CheckoutOptions {
+            force,
+            merge,
+            overwrite_ignored,
+            ignore_other_worktrees: false,
+            recurse_submodules: false,
+            guess: (self.guess || self.no_guess).then_some(self.guess),
+            track: match self.track {
+                Some(TrackMode::Direct) => CheckoutTracking::Direct,
+                Some(TrackMode::Inherit) => CheckoutTracking::Inherit,
+                None if self.no_track => CheckoutTracking::Disabled,
+                None => CheckoutTracking::Auto,
+            },
+        }
+    }
+}
+
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("checkout_mode").args([
     "create", "reset_branch", "detach", "ours", "theirs", "orphan",
 ])))]
 pub(crate) struct CheckoutArgs {
+    #[arg(long)]
+    recurse_submodules: bool,
+    #[command(flatten)]
+    selection: BranchSelection,
+    #[arg(long, overrides_with = "no_overlay", conflicts_with = "patch")]
+    overlay: bool,
+    #[arg(long, overrides_with = "overlay")]
+    no_overlay: bool,
+    // Preserve an empty trailing path list, which forces revision lookup.
+    #[arg(long, hide = true)]
+    explicit_separator: bool,
     #[arg(short, long, conflicts_with_all = ["checkout_mode", "force"])]
     pub(crate) patch: bool,
     #[arg(short = 'b', conflicts_with = "paths")]
@@ -825,43 +887,75 @@ pub(crate) struct CheckoutArgs {
     orphan: Option<OsString>,
     #[arg(short, long)]
     force: bool,
-    #[arg(long, requires = "paths", conflicts_with = "target")]
+    #[arg(long)]
     ours: bool,
-    #[arg(long, requires = "paths", conflicts_with = "target")]
+    #[arg(long)]
     theirs: bool,
     /// Re-create conflicted merges for the paths, including resolved ones.
-    #[arg(short = 'm', long, requires = "paths", conflicts_with_all = ["target", "ours", "theirs"])]
+    #[arg(short = 'm', long, conflicts_with_all = ["force", "ours", "theirs","patch"])]
     merge: bool,
-    #[arg(long, requires = "paths", conflicts_with_all = ["target", "ours", "theirs", "patch"])]
+    #[arg(long, conflicts_with_all = ["force", "ours", "theirs", "patch"])]
     conflict: Option<String>,
     #[arg(long, overrides_with = "no_overwrite_ignore")]
     overwrite_ignore: bool,
     #[arg(long, overrides_with = "overwrite_ignore")]
     no_overwrite_ignore: bool,
-    pub(crate) target: Option<OsString>,
+    pub(crate) operands: Vec<OsString>,
     #[arg(last = true)]
     pub(crate) paths: Vec<OsString>,
 }
 
-impl CheckoutArgs {
-    pub(crate) fn is_branch_checkout(&self) -> bool {
-        self.paths.is_empty()
-    }
-}
-
-pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
+/// Return the post-checkout hook's branch/path indicator.
+pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path, repo: &Repository) -> Result<bool> {
     use rgit_core::write::{CheckoutStage, LocalRepository, SwitchTarget};
     let local = LocalRepository::discover_ergonomics(directory)?;
-    let target = args
-        .target
-        .as_deref()
-        .map(os_bytes)
+    let mut options = args
+        .selection
+        .options(args.force, args.merge, !args.no_overwrite_ignore);
+    options.recurse_submodules = args.recurse_submodules;
+    let mut target = args
+        .operands
+        .first()
+        .map(|arg| os_bytes(arg))
         .transpose()?
         .map(AsRef::as_ref);
-    if !args.paths.is_empty() {
-        let repo = Repository::discover_history(directory)?;
-        let paths =
-            crate::pathspec_arguments(&repo, &worktree_prefix(&repo, directory)?, &args.paths)?;
+    let branch_mode = args.create.is_some()
+        || args.reset_branch.is_some()
+        || args.orphan.is_some()
+        || args.detach
+        || args.selection.track.is_some();
+    let paths = if args.explicit_separator || !args.paths.is_empty() || branch_mode {
+        if args.operands.len() > 1 {
+            return Err("only one reference expected".into());
+        }
+        &args.paths[..]
+    } else if let Some(name) = target {
+        if local.checkout_is_revision(
+            name,
+            &worktree_prefix(repo, directory)?,
+            args.operands.len() > 1,
+            options.guess,
+        )? {
+            &args.operands[1..]
+        } else {
+            target = None;
+            &args.operands[..]
+        }
+    } else {
+        &[]
+    };
+    if !paths.is_empty() {
+        if args.recurse_submodules {
+            return Err("recursive checkout of individual paths is unsupported".into());
+        }
+        if branch_mode
+            || (target.is_some()
+                && (args.ours || args.theirs || args.merge || args.conflict.is_some()))
+        {
+            return Err("incompatible checkout path options".into());
+        }
+        let original = paths;
+        let paths = crate::pathspec_arguments(repo, &worktree_prefix(repo, directory)?, original)?;
         let stage = if args.ours {
             CheckoutStage::Ours
         } else if args.theirs {
@@ -877,8 +971,8 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
             CheckoutStage::Index
         };
         let recreated = local
-            .checkout_paths_counted(&paths, target, stage, args.force)
-            .map_err(|error| crate::pathspec_no_match(error, &paths, &args.paths, false))?;
+            .checkout_paths_with_overlay(&paths, target, stage, args.force, !args.no_overlay)
+            .map_err(|error| crate::pathspec_no_match(error, &paths, original, false))?;
         if recreated > 0 {
             eprintln!(
                 "Recreated {recreated} merge conflict{}",
@@ -886,7 +980,11 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
             );
         }
     } else {
+        if args.ours || args.theirs || args.overlay || args.no_overlay || args.conflict.is_some() {
+            return Err("checkout option requires paths".into());
+        }
         let start = target.unwrap_or(b"HEAD");
+        let inferred;
         let request = if let Some(name) = &args.create {
             SwitchTarget::New {
                 name: os_bytes(name)?,
@@ -904,13 +1002,19 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
             }
         } else if args.detach {
             SwitchTarget::Detached(start)
+        } else if args.selection.track.is_some() {
+            inferred = local.tracking_branch_name(start)?;
+            SwitchTarget::New {
+                name: &inferred,
+                start,
+            }
         } else {
-            SwitchTarget::Existing(target.ok_or("checkout requires a branch, revision or paths")?)
+            SwitchTarget::Existing(start)
         };
-        local.checkout_with_overwrite_ignore(request, args.force, !args.no_overwrite_ignore)?;
+        local.checkout_with_options(request, options)?;
         if let Some(name) = &args.orphan {
             eprintln!("Switched to a new branch '{}'", name.to_string_lossy());
         }
     }
-    Ok(0)
+    Ok(paths.is_empty())
 }

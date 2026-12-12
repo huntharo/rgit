@@ -80,8 +80,70 @@ pub fn fetch_with(
     fetch: FetchOptions<'_>,
     options: &Options,
 ) -> Result<FetchOutcome, Error> {
-    fetch_with_heads(&repo.0, remote, fetch, options, FetchDestination::Tracking)
-        .map(|(outcome, _)| outcome)
+    let children = fetch_children(&repo.0, options)?;
+    let (outcome, _) =
+        fetch_with_heads(&repo.0, remote, fetch, options, FetchDestination::Tracking)?;
+    fetch_populated(children, fetch.no_write_fetch_head)?;
+    Ok(outcome)
+}
+
+// Resolve child origins and enforce protected protocol policy before
+// publishing any tracking updates. Never reuse a parent hook or service.
+fn fetch_children(
+    repo: &Repository,
+    options: &Options,
+) -> Result<Vec<(Repository, Options)>, Error> {
+    fn visit(
+        repo: &Repository,
+        options: &Options,
+        children: &mut Vec<(Repository, Options)>,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if depth > 64 {
+            return Err(Error::Protocol("submodule recursion limit"));
+        }
+        for module in repo.submodule_populated()? {
+            let child = module.repo;
+            let transport = options.for_module(module.worktree);
+            let endpoint = approve(
+                Some(&child),
+                b"origin",
+                super::SshService::Upload,
+                &transport,
+            )?;
+            if endpoint.named.is_none() {
+                return Err(Error::Protocol("submodule origin is missing"));
+            }
+            super::submodule_protocol(&child, &endpoint.url, &transport)?;
+            visit(&child, options, children, depth + 1)?;
+            children.push((child, transport));
+        }
+        Ok(())
+    }
+    let mut children = Vec::new();
+    if options.recurse_submodules {
+        visit(repo, options, &mut children, 0)?;
+    }
+    Ok(children)
+}
+
+fn fetch_populated(
+    children: Vec<(Repository, Options)>,
+    no_write_fetch_head: bool,
+) -> Result<(), Error> {
+    for (child, options) in children {
+        fetch_with_heads(
+            &child,
+            b"origin",
+            FetchOptions {
+                no_write_fetch_head,
+                ..Default::default()
+            },
+            &options,
+            FetchDestination::Tracking,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn prune(
@@ -1086,6 +1148,7 @@ pub fn pull_checked(
     let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
     let name = [b"refs/heads/".as_slice(), short].concat();
     rgit_kernel::refname::validate_refname(&name).map_err(crate::Error::from)?;
+    let children = fetch_children(&repo.0, options)?;
     let (_, target) = fetch_with_heads(
         &repo.0,
         remote,
@@ -1096,6 +1159,7 @@ pub fn pull_checked(
     let target = target
         .ok_or(Error::Protocol("remote branch not advertised"))?
         .to_string();
+    fetch_populated(children, false)?;
     let mut request = request.clone();
     if policy == PullPolicy::Merge && request.message.is_empty() {
         let url = super::remote_url(Some(repo), remote, options)?;
@@ -1169,7 +1233,19 @@ pub fn pull_checked(
             hooks,
         ),
     };
-    Ok(result?)
+    let result = result?;
+    if options.recurse_submodules {
+        repo.0.submodule_update(
+            &[],
+            write::SubmoduleUpdate {
+                recursive: true,
+                mode: Some(crate::submodule::ModuleUpdate::Checkout),
+                ..Default::default()
+            },
+            options,
+        )?;
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Copy, Debug)]

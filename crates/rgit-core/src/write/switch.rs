@@ -95,10 +95,7 @@ impl LocalRepository {
                     TreeMode::File => 0o100644,
                     TreeMode::Executable => 0o100755,
                     TreeMode::Symlink => 0o120000,
-                    TreeMode::Gitlink if fresh => 0o160000,
-                    TreeMode::Gitlink => {
-                        return Err(Error::UnsupportedCapability("gitlink checkout"));
-                    }
+                    TreeMode::Gitlink => 0o160000,
                 };
                 leaves.insert(
                     path,
@@ -393,16 +390,19 @@ pub(super) fn indexed_with_conflicts(
 }
 
 pub(super) fn indexed_projection(entries: &[StoredEntry], sparse: bool) -> Result<Tree, Error> {
+    if entries.iter().any(|entry| entry.mode == 0o160000) {
+        return Err(Error::UnsupportedCapability("special index entries"));
+    }
+    indexed_gitlinks(entries, sparse)
+}
+
+pub(super) fn indexed_gitlinks(entries: &[StoredEntry], sparse: bool) -> Result<Tree, Error> {
     let mut map = BTreeMap::new();
     for entry in entries {
         if entry.stage != 0 {
             return Err(Error::UnmergedIndex);
         }
-        if entry.assume_valid
-            || (entry.skip_worktree && !sparse)
-            || entry.intent_to_add
-            || entry.mode == 0o160000
-        {
+        if entry.assume_valid || (entry.skip_worktree && !sparse) || entry.intent_to_add {
             return Err(Error::UnsupportedCapability("special index entries"));
         }
         map.insert(
@@ -581,6 +581,7 @@ pub(super) struct Checkout {
     write: BTreeMap<Vec<u8>, Change>,
     remove: BTreeSet<Vec<u8>>,
     directories: BTreeSet<Vec<u8>>,
+    gitlinks: BTreeSet<Vec<u8>>,
     observed: BTreeMap<Vec<u8>, Option<Meta>>,
     clean: BTreeMap<Vec<u8>, Change>,
     trust_mode: bool,
@@ -757,6 +758,102 @@ impl Checkout {
         Ok(plan)
     }
 
+    /// Reconcile unstaged edits with the incoming branch. The branch
+    /// projection has already checked untracked obstructions. Pin each
+    /// local preimage for the same content checks as a clean checkout.
+    pub(super) fn merge_local(
+        &mut self,
+        repo: &LocalRepository,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        db: &ObjectDatabase,
+        label: &[u8],
+    ) -> Result<BTreeMap<Vec<u8>, [Leaf; 3]>, Error> {
+        let wt = repo.workdir()?;
+        let projection = Projection::read(repo, wt, source, target, paths, (db, None), false)?;
+        let mut conflicts = BTreeMap::new();
+        let mut loaded = 0usize;
+        for path in paths {
+            let Some(&base) = source.get(path) else {
+                continue;
+            };
+            // Gitlinks are projected by the child checkout, never as local blobs.
+            if base.mode == 0o160000 || self.was_missing(path) {
+                continue;
+            }
+            let mut expected = content(db, base, &mut loaded)?;
+            expected.emulate_link = base.mode == 0o120000 && !repo.store.settings().symlinks;
+            let rule = projection.for_path(path)?;
+            prepare_clean(repo, wt, &rule, path, &mut expected)?;
+            if matches_content(wt, path, &expected, self.trust_mode)? {
+                self.clean.insert(path.clone(), expected);
+                continue;
+            }
+            let Some(change) = self.write.get_mut(path) else {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            };
+            let Some((mut local, data)) = super::apply::image_at(wt, path, repo.hash(), false)?
+            else {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            };
+            if !self.trust_mode && local.mode != 0o120000 {
+                local.mode = base.mode;
+            }
+            if !matches!(base.mode, 0o100644 | 0o100755)
+                || local.mode != base.mode
+                || change.leaf.mode != base.mode
+                || change.smudged
+                || self.filter_attributes
+                || [&expected.data, &change.data, &data]
+                    .iter()
+                    .any(|bytes| bytes.iter().take(8000).any(|&b| b == 0))
+            {
+                return Err(Error::UnsupportedCapability(
+                    "checkout --merge requires plain text files with unchanged modes",
+                ));
+            }
+            let merged = rgit_kernel::merge::merge_file(
+                &expected.data,
+                &change.data,
+                &data,
+                &rgit_kernel::merge::FileOptions {
+                    style: rgit_kernel::merge::ConflictStyle::Merge,
+                    favor: rgit_kernel::merge::Favor::None,
+                    labels: [label, b"base", b"local"],
+                    marker_width: 7,
+                },
+            )
+            .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+            loaded = loaded
+                .saturating_add(data.len())
+                .saturating_add(merged.output.len());
+            if loaded > DATA_LIMIT {
+                return Err(WorkflowError::Limit("checkout bytes").into());
+            }
+            if merged.conflicts > 0 {
+                conflicts.insert(path.clone(), [base, change.leaf, local]);
+            }
+            self.clean.insert(path.clone(), Change::new(local, data));
+            change.data = merged.output;
+            // Journal the physical worktree result separately from the
+            // destination blob, which remains in the index for clean merges.
+            change.smudged = true;
+        }
+        self.confirm(wt)?;
+        // A stage-three entry must refer to a durable blob before the
+        // index can be published, even if the physical merge equals it.
+        for path in conflicts.keys() {
+            super::object::install_object(
+                &repo.common,
+                repo.hash(),
+                crate::ObjectKind::Blob,
+                &self.clean[path].data,
+            )?;
+        }
+        Ok(conflicts)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan(
         repo: &LocalRepository,
@@ -770,6 +867,42 @@ impl Checkout {
         convert: bool,
         mode: CheckoutMode,
     ) -> Result<Self, Error> {
+        // A gitlink identifies a foreign commit. Its directory belongs to
+        // the child checkout and must never enter the blob or removal plans.
+        let mut gitlinks = BTreeSet::new();
+        let mut files = std::borrow::Cow::Borrowed(paths);
+        for path in paths {
+            let old = source.get(path);
+            let new = target.get(path);
+            if old.is_some_and(|leaf| leaf.mode == 0o160000)
+                || new.is_some_and(|leaf| leaf.mode == 0o160000)
+            {
+                if old.into_iter().chain(new).any(|leaf| leaf.mode != 0o160000) {
+                    return Err(Error::UnsupportedCapability("gitlink type change"));
+                }
+                files.to_mut().remove(path);
+                if new.is_some() {
+                    if let Some(wt) = wt {
+                        for parent in parents(path) {
+                            if wt.lstat(parent)?.is_none() {
+                                break;
+                            }
+                            if wt.lstat(&join(parent, b".git"))?.is_some() {
+                                return Err(WorkflowError::ChangedPath(parent.to_vec()).into());
+                            }
+                        }
+                        if let Some(meta) = wt.lstat(path)? {
+                            if meta.kind != Kind::Dir {
+                                return Err(WorkflowError::ChangedPath(path.clone()).into());
+                            }
+                            continue;
+                        }
+                    }
+                    gitlinks.insert(path.clone());
+                }
+            }
+        }
+        let paths = files.as_ref();
         let (db, blobs) = objects;
         let config = repo.store.config();
         if convert && !paths.is_empty() {
@@ -779,6 +912,7 @@ impl Checkout {
             write: BTreeMap::new(),
             remove: BTreeSet::new(),
             directories: BTreeSet::new(),
+            gitlinks,
             observed: BTreeMap::new(),
             clean: BTreeMap::new(),
             filter_attributes: false,
@@ -960,7 +1094,7 @@ impl Checkout {
     ) -> Result<(), Error> {
         let paths = source
             .keys()
-            .filter(|path| !self.clean.contains_key(*path))
+            .filter(|path| source[*path].mode != 0o160000 && !self.clean.contains_key(*path))
             .cloned()
             .collect();
         let (attributes, _) = checkout_attributes(
@@ -1293,6 +1427,9 @@ impl Checkout {
             }
             failpoint("checkout.after-leaf")?;
         }
+        for path in &self.gitlinks {
+            super::submodule::ensure_gitlink(wt, path)?;
+        }
         Ok(())
     }
 
@@ -1560,6 +1697,10 @@ fn check_attribute_bytes(
             if (name == b"filter" && !allow_filter)
                 || (merging
                     && matches!(name, b"merge" | b"conflict-marker-size")
+                    && !matches!(
+                        part,
+                        b"merge" | b"merge=text" | b"merge=binary" | b"merge=union"
+                    )
                     && !default_lfs_merge)
             {
                 return Err(Error::UnsupportedCapability("checkout content conversion"));

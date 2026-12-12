@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{Read, Write};
 
+use crate::diff_options::heading::{Heading, Headings};
 use crate::diff_options::{CheckPath, ContentDiff, DiffFilter, TextChanges};
 use crate::diff_plumbing::{DiffEndpoint, RawDiff};
 use crate::fsx::{Anchor, Kind, Meta};
@@ -768,6 +769,11 @@ impl Repository {
         }
         let mut objects = InspectionObjects::new(self, &common)?;
         let mut whitespace = WhitespaceLookup::new(self, request)?;
+        let mut headings = if style == HistoryDiff::Patch {
+            Headings::new(self)?
+        } else {
+            Headings::default()
+        };
         let changed: BTreeSet<_> = changes
             .iter()
             .map(|change| change.path.as_slice())
@@ -895,7 +901,14 @@ impl Repository {
                 }
                 // Path and raw rows describe the original pair. Content options
                 // affect patches, statistics, checks and the difference bit.
-                stat = report_pair(&mut report, &pair, display, change.code, request)?;
+                stat = report_pair(
+                    &mut report,
+                    &pair,
+                    display,
+                    change.code,
+                    request,
+                    headings.for_path(from)?,
+                )?;
                 // Only the recorded commit counts towards statistics; a
                 // dirty marker alone changes no lines.
                 if same_gitlink && let Some(row) = &mut stat {
@@ -937,6 +950,7 @@ impl Repository {
                             shown.clone(),
                             b'M',
                             request,
+                            None,
                         )?;
                     }
                     if combined_worktree {
@@ -1084,6 +1098,7 @@ pub(crate) fn report_pair(
     display: Vec<u8>,
     status: u8,
     request: &DiffRequest<'_>,
+    heading: Option<&Heading>,
 ) -> Result<Option<crate::log_show::FileStat>, Error> {
     let old = pair.old.map_or(&[][..], |version| version.data.as_slice());
     let new = pair.new.map_or(&[][..], |version| version.data.as_slice());
@@ -1145,7 +1160,8 @@ pub(crate) fn report_pair(
                     &mut report.diff.patch,
                     pair,
                     &request.content,
-                    text.as_ref().map_or(PatchText::Default, PatchText::Aligned),
+                    text.as_ref()
+                        .map_or(PatchText::Default, |text| PatchText::Aligned(text, heading)),
                 )?;
             }
         }
@@ -1250,15 +1266,20 @@ pub(crate) fn classify_similarity(
         BTreeMap::new()
     };
     changes.retain(|change| change.code != b'D' || !used.contains(change.path.as_slice()));
-    for change in changes {
+    // A deleted source may feed several destinations under -C. Only its
+    // final destination consumes the source, even if the matcher found an
+    // exact rename first. Classify before filtering by status.
+    broken.retain(|path| used.contains(path.as_slice()));
+    let mut remaining = used;
+    for change in changes.iter_mut().rev() {
         if let Some(pair) = pairs.get(&change.path).or_else(|| copied.get(&change.path)) {
-            change.code = if pairs.contains_key(&change.path) {
+            change.code = if remaining.remove(pair.from.as_slice()) {
                 b'R'
             } else {
                 b'C'
             };
             change.rename = Some(pair.clone());
-        } else if change.code == b'M' && used.contains(change.path.as_slice()) {
+        } else if change.code == b'M' && broken.contains(&change.path) {
             change.code = b'A';
             change.dissimilarity = None;
         }
@@ -2477,7 +2498,7 @@ pub(crate) fn render_line_trace(
 
 enum PatchText<'a> {
     Default,
-    Aligned(&'a TextChanges<'a>),
+    Aligned(&'a TextChanges<'a>, Option<&'a Heading>),
     Traced(&'a [u8]),
 }
 
@@ -2523,6 +2544,7 @@ pub(crate) fn render_classified(
             combined: Combined::Dense,
             whitespace: None,
         },
+        None,
     )?;
     Ok(())
 }
@@ -2609,7 +2631,8 @@ fn render_pair(
     }
     let old_data = old.map_or(&[][..], |version| version.data.as_slice());
     let new_data = new.map_or(&[][..], |version| version.data.as_slice());
-    if old_data == new_data || matches!(text, PatchText::Aligned(changes) if changes.is_empty()) {
+    if old_data == new_data || matches!(text, PatchText::Aligned(changes, _) if changes.is_empty())
+    {
         return Ok(());
     }
     let old_label = if old.is_some() {
@@ -2633,13 +2656,17 @@ fn render_pair(
         output.extend_from_slice(b" differ\n");
         return Ok(());
     }
-    output.extend_from_slice(b"--- ");
-    output.extend_from_slice(old_label);
-    output.extend_from_slice(b"\n+++ ");
-    output.extend_from_slice(new_label);
-    output.push(b'\n');
+    for (prefix, label) in [(b"--- ", old_label), (b"+++ ", new_label)] {
+        output.extend_from_slice(prefix);
+        output.extend_from_slice(label);
+        // Disambiguate unquoted spaces from a traditional diff timestamp.
+        if !label.starts_with(b"\"") && label.contains(&b' ') {
+            output.push(b'\t');
+        }
+        output.push(b'\n');
+    }
     match text {
-        PatchText::Aligned(text) => text.write_patch(output)?,
+        PatchText::Aligned(text, heading) => text.write_patch(output, heading)?,
         PatchText::Traced(hunks) => output.extend_from_slice(hunks),
         PatchText::Default
             if options.abbreviation.is_none()
@@ -2653,7 +2680,9 @@ fn render_pair(
                 hunk.to_writer(&mut *output)?;
             }
         }
-        PatchText::Default => TextChanges::new(old_data, new_data, options).write_patch(output)?,
+        PatchText::Default => {
+            TextChanges::new(old_data, new_data, options).write_patch(output, None)?
+        }
     }
     Ok(())
 }

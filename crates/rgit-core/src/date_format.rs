@@ -69,6 +69,7 @@ impl<'a> Date<'a> {
         match self {
             Self::Default => values.custom("%a %b %-d %T %Y %z"),
             Self::Iso => values.custom("%F %T %z"),
+            Self::Strict if zone == "+0000" => format!("{year:04}-{month:02}-{day:02}T{clock}Z"),
             Self::Strict => format!(
                 "{year:04}-{month:02}-{day:02}T{clock}{}:{}",
                 &zone[..3],

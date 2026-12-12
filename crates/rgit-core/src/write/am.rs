@@ -17,7 +17,7 @@ use super::{
     branch::{Head, LocalRepository, WorkflowError, read},
     hooks::{self, Hook, HookCall, HookRunner},
     object::{install_object, unique_suffix},
-    switch::{Checkout, IndexSnapshot, Leaf, Tree, indexed},
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, indexed_gitlinks},
 };
 
 const DIR: &[u8] = b"rebase-apply";
@@ -432,7 +432,7 @@ impl Session<'_> {
                 .collect::<Vec<_>>();
             let trees = Repository::plan_trees(self.local.hash(), &entries)?;
             if let Some(plan) = &plan {
-                for leaf in next.values() {
+                for leaf in next.values().filter(|leaf| leaf.mode != 0o160000) {
                     if let Some(data) = plan.blobs.get(&leaf.oid) {
                         if install_object(
                             &self.local.common,
@@ -698,7 +698,7 @@ fn rollback_stage(local: &LocalRepository) -> Result<Tree, Error> {
 
 fn clean_stage(local: &LocalRepository) -> Result<Tree, Error> {
     let snapshot = IndexSnapshot::read(&local.git)?;
-    let stage = indexed(&snapshot.decode(local)?.entries)?;
+    let stage = indexed_gitlinks(&snapshot.decode(local)?.entries, false)?;
     let wt = local.workdir()?;
     let db = local.store.object_database()?;
     let mut checkout = Checkout::new(

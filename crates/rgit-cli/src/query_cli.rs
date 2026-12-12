@@ -1,3 +1,5 @@
+mod parseopt;
+
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
@@ -104,6 +106,10 @@ pub struct RevList {
     #[arg(long)]
     count: bool,
     #[arg(long)]
+    timestamp: bool,
+    #[arg(long)]
+    no_object_names: bool,
+    #[arg(long)]
     objects: bool,
     #[arg(long, conflicts_with = "no_use_bitmap_index")]
     use_bitmap_index: bool,
@@ -116,6 +122,52 @@ pub struct RevList {
 
 // Separate flattened groups keep each generated clap builder frame small;
 // the parser stack tests run on 256 KiB threads.
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct ListOutput {
+    #[arg(long, visible_alias="pretty",num_args=0..=1,require_equals=true,default_missing_value="medium")]
+    format: Option<String>,
+    #[arg(long)]
+    oneline: bool,
+    #[arg(long)]
+    date: Option<String>,
+    #[arg(long)]
+    abbrev: Option<usize>,
+    #[arg(long)]
+    abbrev_commit: bool,
+    #[arg(long)]
+    no_commit_header: bool,
+    #[arg(long = "parents")]
+    show_parents: bool,
+}
+
+#[derive(clap::Parser)]
+struct PrettyOnly {
+    #[command(flatten)]
+    pretty: crate::pretty::PrettyArgs,
+}
+
+impl ListOutput {
+    fn pretty(&self) -> Result<Option<crate::pretty::PrettyArgs>> {
+        use clap::Parser;
+        let mut argv = vec![String::from("rev-list")];
+        if self.oneline {
+            argv.push("--oneline".into());
+        } else if let Some(format) = &self.format {
+            argv.push(format!("--format={format}"));
+        } else {
+            return Ok(None);
+        }
+        if let Some(date) = &self.date {
+            argv.push(format!("--date={date}"))
+        }
+        if let Some(length) = self.abbrev {
+            argv.push(format!("--abbrev={length}"))
+        }
+        Ok(Some(PrettyOnly::try_parse_from(argv)?.pretty))
+    }
+}
+
 #[derive(Args)]
 #[group(skip)]
 pub struct RevListOrder {
@@ -274,6 +326,18 @@ pub fn run(
         }
         Command::RevList(args) => rev_list(&discover()?, directory, out, args, None)?,
         Command::Metadata(MetadataCommand::RevParse(args)) => match args.args.split_first() {
+            Some((flag, operands)) if flag == "--parseopt" => parseopt::run(out, operands)?,
+            Some((flag, [path])) if flag == "--resolve-git-dir" => {
+                let resolved =
+                    rgit_core::store::discover::resolve_git_dir(directory, Path::new(path))?;
+                if resolved.is_absolute() {
+                    write_path(out, &resolved)?;
+                } else {
+                    out.write_all(&git_path_bytes(&resolved)?)?;
+                    writeln!(out)?;
+                }
+                0
+            }
             Some((flag, operands)) if flag == "--sq-quote" => {
                 quote_revision_args(out, operands)?;
                 0
@@ -308,6 +372,18 @@ fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {
     values.iter().map(|arg| os_bytes(arg)).collect()
 }
 
+pub(crate) fn object_filter(specs: &[String]) -> Result<Option<ObjectFilter>> {
+    Ok(match specs {
+        [] => None,
+        [one] => Some(ObjectFilter::parse_spec(one)?),
+        many => Some(ObjectFilter::Combine(
+            many.iter()
+                .map(|spec| ObjectFilter::parse_spec(spec))
+                .collect::<std::result::Result<_, _>>()?,
+        )),
+    })
+}
+
 pub(crate) fn rev_list(
     repo: &Repository,
     directory: &Path,
@@ -326,23 +402,10 @@ pub(crate) fn rev_list(
     if args.count && (args.left_right || cherry_mark) && objects {
         return Err("marked counting and --objects cannot be used together".into());
     }
-    let filter = match walk.filter.as_slice() {
-        [] => None,
-        specs => {
-            if !objects {
-                return Err("object filtering requires --objects".into());
-            }
-            let mut filters = specs
-                .iter()
-                .map(|spec| ObjectFilter::parse_spec(spec))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Some(if filters.len() == 1 {
-                filters.remove(0)
-            } else {
-                ObjectFilter::Combine(filters)
-            })
-        }
-    };
+    if !objects && !walk.filter.is_empty() {
+        return Err("object filtering requires --objects".into());
+    }
+    let filter = object_filter(&walk.filter)?;
     let missing = match walk.missing.as_deref() {
         None | Some("error") => MissingAction::Error,
         Some("allow-any") => MissingAction::AllowAny,
@@ -360,7 +423,11 @@ pub(crate) fn rev_list(
             .into());
         }
     };
+    let presentation = &args.output;
+    let pretty = presentation.pretty()?;
     let mut options = RevListOptions {
+        include_parents: presentation.show_parents || pretty.is_some(),
+        read_grafts: true,
         all: args.all,
         branches: args.branches,
         tags: args.tags,
@@ -434,7 +501,9 @@ pub(crate) fn rev_list(
         return Ok(0);
     }
     if !args.count
+        && !args.timestamp
         && args.objects
+        && !options.include_parents
         && args.use_bitmap_index
         && !args.left_right
         && !args.cherry_mark
@@ -447,7 +516,7 @@ pub(crate) fn rev_list(
         }
         return Ok(0);
     }
-    let result = if let Some(filters) = filters {
+    let mut result = if let Some(filters) = filters {
         repo.rev_list_filtered(&revisions, &options, limits, filters)?
     } else {
         repo.rev_list(&revisions, &options, limits)?
@@ -508,13 +577,105 @@ pub(crate) fn rev_list(
             writeln!(out, "-{id}")?;
         }
     }
+    let format = pretty
+        .as_ref()
+        .map(|args| args.format(repo, directory, &[], false))
+        .transpose()?;
+    let mut reader = format
+        .as_ref()
+        .map(|_| rgit_core::plumbing::ObjectReader::new(repo))
+        .transpose()?;
+    let mut abbreviations = (format.is_some() || presentation.abbrev_commit)
+        .then(|| repo.abbreviations(presentation.abbrev))
+        .transpose()?;
+    let mut header = Vec::new();
     for entry in result.commits {
-        if entry.equivalent {
-            out.write_all(b"=")?;
+        if args.timestamp {
+            write!(out, "{} ", entry.time)?;
+        }
+        let mark = if entry.equivalent {
+            Some(b'=')
         } else if args.left_right {
-            out.write_all(if entry.side == Side::Left { b"<" } else { b">" })?;
+            Some(if entry.side == Side::Left { b'<' } else { b'>' })
         } else if cherry_mark {
-            out.write_all(b"+")?;
+            Some(b'+')
+        } else {
+            None
+        };
+        header.clear();
+        if let Some(mark) = mark {
+            header.push(mark)
+        }
+        let short = abbreviations
+            .as_mut()
+            .map(|view| view.abbreviate(entry.id))
+            .transpose()?
+            .unwrap_or_default();
+        if presentation.oneline || presentation.abbrev_commit {
+            header.extend_from_slice(short.as_bytes());
+        } else {
+            write!(header, "{}", entry.id)?;
+        }
+        let parents = result.parents.remove(&entry.id).unwrap_or_default();
+        if presentation.show_parents {
+            for parent in &parents {
+                write!(header, " {parent}")?
+            }
+        }
+        if let (Some(format), Some(reader)) = (&format, &mut reader) {
+            let object = reader.by_id(entry.id)?;
+            let history = rgit_core::log_show::HistoryEntry {
+                id: entry.id,
+                abbreviation: short,
+                source: Vec::new(),
+                data: object.data,
+                shallow: parents.is_empty(),
+                display_parents: parents,
+                decorations: Vec::new(),
+                files: Vec::new(),
+                name_status: false,
+                diff: Default::default(),
+                mark: None,
+            };
+            let mut body = Vec::new();
+            crate::pretty::history(
+                &mut body,
+                &[history],
+                format,
+                false,
+                Default::default(),
+                &mut None,
+            )?;
+            if format.is_oneline() {
+                out.write_all(&header)?;
+                if let Some(space) = body.iter().position(|&c| c == b' ') {
+                    out.write_all(&body[space..])?
+                } else {
+                    writeln!(out)?
+                }
+            } else {
+                if format.separates() || !presentation.no_commit_header {
+                    out.write_all(b"commit ")?;
+                    out.write_all(&header)?;
+                    writeln!(out)?;
+                }
+                let content = if format.separates() {
+                    body.splitn(2, |&c| c == b'\n').nth(1).unwrap_or_default()
+                } else {
+                    &body
+                };
+                out.write_all(content)?;
+                if format.separates()
+                    || presentation
+                        .format
+                        .as_deref()
+                        .is_some_and(|f| f.starts_with("format:"))
+                    || !content.ends_with(b"\n")
+                {
+                    writeln!(out)?
+                }
+            }
+            continue;
         }
         if walk.bisect_all
             && let Some(bisect) = &result.bisect
@@ -528,7 +689,8 @@ pub(crate) fn rev_list(
             }
             writeln!(out, "dist={})", bisect.distances[&entry.id])?;
         } else {
-            writeln!(out, "{}", entry.id)?;
+            out.write_all(&header)?;
+            writeln!(out)?;
         }
     }
     if !args.reverse {
@@ -537,6 +699,10 @@ pub(crate) fn rev_list(
         }
     }
     for entry in result.objects {
+        if args.no_object_names {
+            writeln!(out, "{}", entry.id)?;
+            continue;
+        }
         write!(out, "{} ", entry.id)?;
         let name = entry
             .name
@@ -604,18 +770,25 @@ enum SymbolicName {
     Abbreviated { strict: bool },
 }
 
-fn quote_revision_args(out: &mut impl Write, args: &[OsString]) -> Result<()> {
-    for arg in args {
-        out.write_all(b" '")?;
-        let bytes: &[u8] = os_bytes(arg)?.as_ref();
-        for &byte in bytes {
-            if matches!(byte, b'\'' | b'!') {
-                out.write_all(&[b'\'', b'\\', byte, b'\''])?;
-            } else {
-                out.write_all(&[byte])?;
-            }
+fn quote_arg(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'\'');
+    for &byte in bytes {
+        if matches!(byte, b'\'' | b'!') {
+            out.extend_from_slice(&[b'\'', b'\\', byte, b'\'']);
+        } else {
+            out.push(byte)
         }
-        out.write_all(b"'")?;
+    }
+    out.push(b'\'');
+}
+
+fn quote_revision_args(out: &mut impl Write, args: &[OsString]) -> Result<()> {
+    let mut quoted = Vec::new();
+    for arg in args {
+        quoted.clear();
+        quoted.push(b' ');
+        quote_arg(&mut quoted, os_bytes(arg)?.as_ref());
+        out.write_all(&quoted)?;
     }
     writeln!(out)?;
     Ok(())
@@ -644,11 +817,48 @@ fn rev_parse(
     let mut symbolic = None;
     let mut path_format = None;
     let mut candidates = Vec::new();
+    let mut prefix: Option<&[u8]> = None;
+    let mut fallback: Option<&[u8]> = None;
+    let mut saw_revision = false;
     let mut flags = true;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let raw: &[u8] = os_bytes(arg)?.as_ref();
         let operand = match (flags, raw) {
+            (true, b"--default") => {
+                fallback =
+                    Some(os_bytes(args.next().ok_or("--default needs an argument")?)?.as_ref());
+                false
+            }
+            (true, b"--prefix") => {
+                prefix = Some(os_bytes(args.next().ok_or("--prefix needs an argument")?)?.as_ref());
+                false
+            }
+            (true, b"--") => {
+                if !verify {
+                    writeln!(out, "--")?;
+                    for path in args.by_ref() {
+                        if !Path::new(path).is_absolute() {
+                            out.write_all(prefix.unwrap_or_default())?;
+                        }
+                        out.write_all(os_bytes(path)?.as_ref())?;
+                        writeln!(out)?;
+                    }
+                }
+                break;
+            }
+            (true, b"-") => {
+                if !verify {
+                    writeln!(out, "-")?
+                }
+                false
+            }
+            (true, raw) if raw.starts_with(b"--disambiguate=") => {
+                for id in repo.disambiguate_prefix(&raw[b"--disambiguate=".len()..])? {
+                    writeln!(out, "{id}")?;
+                }
+                false
+            }
             (true, b"--verify") => {
                 verify = true;
                 false
@@ -781,7 +991,9 @@ fn rev_parse(
                 false
             }
             (true, b"--show-prefix") => {
-                if worktree.is_some() {
+                if let Some(value) = prefix {
+                    out.write_all(value)?
+                } else if worktree.is_some() {
                     let prefix = worktree_prefix(repo, directory)?;
                     if !prefix.is_empty() {
                         out.write_all(&prefix)?;
@@ -836,20 +1048,78 @@ fn rev_parse(
             _ => true,
         };
         if operand {
+            saw_revision = true;
             if verify {
                 candidates.push(raw);
-            } else {
-                revision(repo, out, raw, symbolic, quiet, None)?;
+            } else if let Err(error) = revision(repo, out, raw, symbolic, quiet, None) {
+                let Some(rgit_core::Error::Store(cause)) = error.downcast_ref::<rgit_core::Error>()
+                else {
+                    return Err(error);
+                };
+                if !matches!(
+                    cause.as_ref(),
+                    rgit_core::store::Error::MissingRef(_)
+                        | rgit_core::store::Error::InvalidRef(_)
+                        | rgit_core::store::Error::Malformed(
+                            "Path is absent from the tree" | "missing commit parent"
+                        )
+                ) {
+                    return Err(error);
+                }
+                out.write_all(raw)?;
+                writeln!(out)?;
+                if let Some(pos) = raw.iter().position(|&c| c == b':')
+                    && pos != 0
+                {
+                    return Err(format!(
+                        "path '{}' does not exist in '{}'",
+                        BStr::new(&raw[pos + 1..]),
+                        BStr::new(&raw[..pos])
+                    )
+                    .into());
+                }
+                if repo.revision_path_exists(directory, raw)? {
+                    for path in args.by_ref() {
+                        out.write_all(os_bytes(path)?.as_ref())?;
+                        writeln!(out)?;
+                    }
+                    break;
+                }
+                return Err(format!("ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'", BStr::new(raw)).into());
             }
+        }
+    }
+    if !saw_revision && let Some(raw) = fallback {
+        if verify {
+            candidates.push(raw)
+        } else {
+            revision(repo, out, raw, symbolic, quiet, None)?
         }
     }
     if verify {
         if let [raw] = candidates.as_slice() {
             if let Err(error) = revision(repo, out, raw, symbolic, quiet, short) {
+                if let Some(rgit_core::Error::Other(cause)) =
+                    error.downcast_ref::<rgit_core::Error>()
+                    && cause.is::<rgit_core::rev_list::RevisionError>()
+                {
+                    if quiet {
+                        return Ok(128);
+                    }
+                    return Err(error);
+                }
+                if !error.is::<rgit_core::Error>()
+                    || matches!(
+                        error.downcast_ref::<rgit_core::Error>(),
+                        Some(rgit_core::Error::Io(_))
+                    )
+                {
+                    return Err(error);
+                }
                 if quiet {
                     return Ok(1);
                 }
-                return Err(error);
+                return Err("Needed a single revision".into());
             }
         } else {
             if quiet {
@@ -1088,6 +1358,8 @@ fn revision(
     let (excluded, raw) = raw
         .strip_prefix(b"^")
         .map_or((false, raw), |name| (true, name));
+    let expanded = repo.expand_revision(raw)?;
+    let raw = expanded.as_ref();
     let name = raw
         .split(|&byte| matches!(byte, b'^' | b'~'))
         .next()
@@ -1119,7 +1391,10 @@ fn revision(
             writeln!(out)?;
         }
     } else {
-        let id = repo.resolve(BStr::new(raw))?;
+        let id = match rgit_core::ObjectId::from_hex(raw) {
+            Ok(id) if id.kind() == repo.object_hash() => id,
+            _ => repo.resolve(BStr::new(raw))?,
+        };
         if excluded {
             out.write_all(b"^")?;
         }

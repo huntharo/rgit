@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 type Files<'a> = &'a [(&'a str, &'a str)];
 
-fn history(hash: &str, commits: &[(&str, &[usize], Files<'_>)]) -> Result<TempDir> {
+pub(super) fn history(hash: &str, commits: &[(&str, &[usize], Files<'_>)]) -> Result<TempDir> {
     let root = tempfile::tempdir()?;
     let dir = root.path();
     git(dir, &["init", "-b", "main", "--object-format", hash])?;
@@ -56,7 +56,7 @@ fn history(hash: &str, commits: &[(&str, &[usize], Files<'_>)]) -> Result<TempDi
     Ok(root)
 }
 
-fn fork(base: Files<'_>, left: Files<'_>, right: Files<'_>) -> Result<TempDir> {
+pub(super) fn fork(base: Files<'_>, left: Files<'_>, right: Files<'_>) -> Result<TempDir> {
     history(
         "sha1",
         &[
@@ -67,7 +67,7 @@ fn fork(base: Files<'_>, left: Files<'_>, right: Files<'_>) -> Result<TempDir> {
     )
 }
 
-fn compare_output(dir: &Path, args: &[&str], code: i32) -> Result<Output> {
+pub(super) fn compare_output(dir: &Path, args: &[&str], code: i32) -> Result<Output> {
     // Run rgit first, so it cannot reuse objects created by the oracle.
     let got = rgit(dir, args)?;
     let want = git_command(dir).args(args).output()?;
@@ -110,7 +110,7 @@ fn write_tree_records_and_unrelated_roots() -> Result {
     Ok(())
 }
 
-fn compare_state(a: &Path, b: &Path) -> Result {
+pub(super) fn compare_state(a: &Path, b: &Path) -> Result {
     for args in [
         &["show", "-s", "--format=%T %P %s", "HEAD"][..],
         &["ls-files", "--stage", "-z"],

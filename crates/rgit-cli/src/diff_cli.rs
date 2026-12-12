@@ -209,6 +209,8 @@ struct DiffContent {
     ignore_blank_lines: bool,
     #[arg(long)]
     ignore_space_at_eol: bool,
+    #[arg(long)]
+    ignore_cr_at_eol: bool,
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "plain", value_parser = ["plain", "porcelain", "none", "color"])]
     word_diff: Option<String>,
 }
@@ -262,6 +264,8 @@ impl DiffArgs {
             Whitespace::Change
         } else if self.content.ignore_space_at_eol {
             Whitespace::AtEol
+        } else if self.content.ignore_cr_at_eol {
+            Whitespace::CrAtEol
         } else {
             Whitespace::Exact
         };
@@ -333,14 +337,26 @@ impl DiffArgs {
             Some(Repository::discover_history(directory)?)
         };
         let mut request = request;
-        if request.check {
+        let external = !self.drivers.no_ext_diff && (style == HistoryDiff::Patch || also_patch);
+        if external || request.check {
             let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
-            request.whitespace =
-                crate::external_git::setting(&settings, b"core", None, b"whitespace")
-                    .map(|setting| {
-                        WhitespaceRules::parse(setting.entry.value.as_deref().unwrap_or_default())
-                    })
-                    .transpose()?;
+            if external
+                && (std::env::var_os("GIT_EXTERNAL_DIFF").is_some()
+                    || crate::external_git::setting(&settings, b"diff", None, b"external")
+                        .is_some())
+            {
+                return Err("unsupported capability: diff.external or GIT_EXTERNAL_DIFF (use --no-ext-diff)".into());
+            }
+            if request.check {
+                request.whitespace =
+                    crate::external_git::setting(&settings, b"core", None, b"whitespace")
+                        .map(|setting| {
+                            WhitespaceRules::parse(
+                                setting.entry.value.as_deref().unwrap_or_default(),
+                            )
+                        })
+                        .transpose()?;
+            }
         }
         request.submodule = match (&self.drivers.submodule, &repo) {
             (Some(format), _) => SubmoduleFormat::parse(format.as_bytes())?,
@@ -456,7 +472,10 @@ impl DiffArgs {
             crate::line_ending_warning(path, reason);
         }
         if !self.output.quiet {
-            let color = !report.diff.patch.is_empty()
+            let color = (!report.diff.patch.is_empty()
+                || patch_report
+                    .as_ref()
+                    .is_some_and(|p| !p.diff.patch.is_empty()))
                 && !self.output.nul
                 && self
                     .output
@@ -487,20 +506,25 @@ impl DiffArgs {
                     Some(mode) => {
                         out.write_all(&render_word_diff(patch, mode, request.content.algorithm))?
                     }
-                    None => pretty::diff_colored(
-                        out,
-                        &rgit_core::log_show::CommitDiff {
-                            patch: patch.to_vec(),
-                            stats: Vec::new(),
-                        },
-                        color,
-                    )?,
+                    None if color => colored_patch(out, patch, moved)?,
+                    None => out.write_all(patch)?,
                 }
             }
         }
         out.flush()?;
+        // Summary-only output reports metadata without setting Git's
+        // change bit. Quiet, statistics and patch output do set it.
+        let summary_only = self.summaries.summary
+            && !self.summaries.stat
+            && !self.summaries.shortstat
+            && !self.summaries.numstat
+            && !self.summaries.patch
+            && self.summaries.dirstat.is_none()
+            && !self.output.raw;
         Ok(u8::from(
-            (self.output.quiet || self.output.exit_code || self.selection.no_index)
+            (self.output.quiet
+                || self.output.exit_code && !summary_only
+                || self.selection.no_index)
                 && report.different,
         ) | if self.output.check && !report.issues.is_empty() {
             2
@@ -657,8 +681,8 @@ impl DiffArgs {
                 && self.summaries.dirstat.is_none()
                 && !word_diff)
         {
-            if color && moved != ColorMoved::No {
-                crate::terminal::patch_moved(out, &report.diff.patch, moved)?;
+            if color && !report.diff.patch.is_empty() {
+                colored_patch(out, &report.diff.patch, moved)?;
                 pretty::diff_colored(
                     out,
                     &rgit_core::log_show::CommitDiff {
@@ -697,6 +721,60 @@ impl DiffArgs {
         }
         Ok(())
     }
+}
+
+/// Git resets the fragment color before a function name and paints the
+/// addition sign separately from the added text. Keep metadata and moved
+/// lines on the shared renderer.
+fn colored_patch(out: &mut impl Write, patch: &[u8], moved: ColorMoved) -> Result<()> {
+    if moved != ColorMoved::No {
+        return Ok(crate::terminal::patch_moved(out, patch, moved)?);
+    }
+    let mut in_hunk = false;
+    let mut start = 0;
+    let mut end = 0;
+    for line in patch.split_inclusive(|&byte| byte == b'\n') {
+        let offset = end;
+        end += line.len();
+        if line.starts_with(b"diff ") {
+            in_hunk = false;
+        }
+        let header = line.starts_with(b"@@ ");
+        if !in_hunk && !header {
+            continue;
+        }
+        if !in_hunk {
+            crate::terminal::patch(out, &patch[start..offset])?;
+        }
+        start = end;
+        in_hunk = true;
+        let content = line.strip_suffix(b"\n").unwrap_or(line);
+        if header {
+            let end = content
+                .windows(3)
+                .position(|w| w == b" @@")
+                .map_or(content.len(), |i| i + 3);
+            crate::terminal::paint(out, Some(b"\x1b[36m"), &content[..end])?;
+            if let Some(title) = content[end..].strip_prefix(b" ") {
+                out.write_all(b" \x1b[m")?;
+                out.write_all(title)?;
+                out.write_all(b"\x1b[m")?;
+            }
+        } else if let Some(added) = content.strip_prefix(b"+") {
+            crate::terminal::paint(out, Some(b"\x1b[32m"), b"+")?;
+            if !added.is_empty() {
+                crate::terminal::paint(out, Some(b"\x1b[32m"), added)?;
+            }
+        } else if content.starts_with(b"-") {
+            crate::terminal::paint(out, Some(b"\x1b[31m"), content)?;
+        } else {
+            out.write_all(content)?;
+            out.write_all(b"\x1b[m")?;
+        }
+        out.write_all(&line[content.len()..])?;
+    }
+    crate::terminal::patch(out, &patch[start..])?;
+    Ok(())
 }
 
 fn status(out: &mut impl Write, code: u8, score: Option<u8>, nul: bool) -> Result<()> {

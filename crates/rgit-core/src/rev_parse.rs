@@ -1,0 +1,375 @@
+//! Read-only revision expressions shared by rev-parse and rev-list.
+use super::{QueryWalk, RevListOptions};
+use crate::{
+    BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
+    grep::Pattern,
+    log_show::{Commit, Person},
+    plumbing::ObjectReader,
+    store,
+};
+use std::{
+    borrow::Cow,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
+};
+
+fn missing(name: &[u8]) -> Error {
+    store::Error::MissingRef(name.to_vec()).into()
+}
+
+impl Repository {
+    /// Expand selectors before splitting on ':' (also part of timestamps and
+    /// message expressions). Leave ordinary revisions on the store fast path.
+    pub fn expand_revision<'a>(&self, raw: &'a [u8]) -> Result<Cow<'a, [u8]>, Error> {
+        if let Some(pattern) = raw.strip_prefix(b":/") {
+            return Ok(self
+                .search_message(None, pattern)?
+                .to_string()
+                .into_bytes()
+                .into());
+        }
+        let mut name = Cow::Borrowed(raw);
+        if let Some(pos) = raw.windows(2).position(|part| part == b"@{")
+            && !raw[..pos].iter().any(|c| b":^~".contains(c))
+        {
+            let mut base = raw[..pos].to_vec();
+            let mut tail = &raw[pos..];
+            for _ in 0..32 {
+                let Some(rest) = tail.strip_prefix(b"@{") else {
+                    break;
+                };
+                let end = rest
+                    .iter()
+                    .position(|&c| c == b'}')
+                    .ok_or_else(|| missing(raw))?;
+                let selector = &rest[..end];
+                if selector.starts_with(b"-") && base.is_empty() {
+                    base = self
+                        .inner
+                        .checkout_alias(&tail[..end + 3])?
+                        .ok_or_else(|| missing(raw))?;
+                } else if selector.eq_ignore_ascii_case(b"u")
+                    || selector.eq_ignore_ascii_case(b"upstream")
+                {
+                    base = self
+                        .inner
+                        .reference_full_name(&[base.as_slice(), b"@{u}"].concat())?
+                        .ok_or_else(|| missing(raw))?;
+                } else if selector.eq_ignore_ascii_case(b"push") {
+                    base = self.push_tracking_ref(&base)?;
+                } else {
+                    if base.is_empty() {
+                        base = self
+                            .inner
+                            .head_reference()?
+                            .0
+                            .unwrap_or_else(|| b"HEAD".to_vec());
+                    }
+                    base = self.log_selector(&base, selector)?.to_string().into_bytes();
+                }
+                tail = &rest[end + 1..];
+            }
+            if tail.starts_with(b"@{") {
+                return Err(store::Error::Limit("reflog selectors").into());
+            }
+            base.extend_from_slice(tail);
+            name = Cow::Owned(base);
+        }
+        if let Some(pos) = name.windows(3).position(|s| s == b"^{/")
+            && !name[..pos].contains(&b':')
+        {
+            let spec = &name[pos + 3..];
+            let end = spec
+                .iter()
+                .rposition(|&c| c == b'}')
+                .ok_or_else(|| missing(raw))?;
+            let root = self.commit_id(BStr::new(&name[..pos]))?;
+            let id = self.search_message(Some(root), &spec[..end])?;
+            name = Cow::Owned([id.to_string().as_bytes(), &spec[end + 1..]].concat());
+        }
+        let end = name
+            .iter()
+            .position(|c| b"^~:".contains(c))
+            .unwrap_or(name.len());
+        let prefix = &name[..end];
+        if (4..self.object_hash().byte_len() * 2).contains(&end)
+            && prefix.iter().all(u8::is_ascii_hexdigit)
+        {
+            let hint = match &name[end..] {
+                suffix if suffix.starts_with(b"^{tree}") || suffix.starts_with(b":") => {
+                    Some(b"treeish".as_slice())
+                }
+                suffix
+                    if suffix.starts_with(b"^{commit}")
+                        || suffix.starts_with(b"~")
+                        || suffix.starts_with(b"^") && !suffix.starts_with(b"^{") =>
+                {
+                    Some(b"committish".as_slice())
+                }
+                _ => self.config_value("core.disambiguate"),
+            };
+            if let Some(hint) = hint
+                && hint != b"none"
+                && matches!(
+                    self.inner.resolve(prefix),
+                    Err(store::Error::Malformed("ambiguous abbreviated object ID"))
+                )
+            {
+                let mut found = None;
+                let mut objects = ObjectReader::new(self)?;
+                for id in self.disambiguate_prefix(prefix)? {
+                    let mut kind = objects.by_id(id)?.kind;
+                    if kind == ObjectKind::Tag && matches!(hint, b"treeish" | b"committish") {
+                        let peeled = self.resolve(BStr::new(format!("{id}^{{}}").as_bytes()))?;
+                        kind = objects.by_id(peeled)?.kind;
+                    }
+                    let matches = match hint {
+                        b"commit" | b"committish" => kind == ObjectKind::Commit,
+                        b"treeish" => matches!(kind, ObjectKind::Tree | ObjectKind::Commit),
+                        b"tree" => kind == ObjectKind::Tree,
+                        b"blob" => kind == ObjectKind::Blob,
+                        _ => return Err(Error::UnsupportedCapability("core.disambiguate value")),
+                    };
+                    if matches && found.replace(id).is_some() {
+                        return Err(
+                            store::Error::Malformed("ambiguous abbreviated object ID").into()
+                        );
+                    }
+                }
+                if let Some(id) = found {
+                    name = Cow::Owned([id.to_string().as_bytes(), &name[end..]].concat());
+                }
+            }
+        }
+        Ok(name)
+    }
+
+    pub fn disambiguate_prefix(&self, prefix: &[u8]) -> Result<Vec<ObjectId>, Error> {
+        if !(4..=self.object_hash().byte_len() * 2).contains(&prefix.len())
+            || !prefix.iter().all(u8::is_ascii_hexdigit)
+        {
+            return Ok(Vec::new());
+        }
+        let prefix = prefix.to_ascii_lowercase();
+        Ok(self
+            .all_object_ids(false)?
+            .into_iter()
+            .filter(|id| id.to_string().as_bytes().starts_with(&prefix))
+            .collect())
+    }
+
+    fn push_tracking_ref(&self, branch: &[u8]) -> Result<Vec<u8>, Error> {
+        let full = self
+            .inner
+            .reference_full_name(if matches!(branch, b"" | b"@") {
+                b"HEAD"
+            } else {
+                branch
+            })?
+            .ok_or_else(|| missing(branch))?;
+        let short = full
+            .strip_prefix(b"refs/heads/")
+            .ok_or_else(|| missing(branch))?;
+        let config = self.inner.config();
+        let get = |name: &[u8]| {
+            config
+                .get(b"branch", Some(short), name)
+                .and_then(|v| v.value.as_deref())
+        };
+        let remote = get(b"pushremote")
+            .or_else(|| self.config_value("remote.pushdefault"))
+            .or_else(|| get(b"remote"))
+            .unwrap_or(b"origin");
+        let mapped = |dest: &[u8]| {
+            if remote == b"." {
+                Some(dest.to_vec())
+            } else {
+                crate::branch_query::fetch_destination(config, remote, dest)
+            }
+        };
+        if let Some(push) = config
+            .get(b"remote", Some(remote), b"push")
+            .and_then(|e| e.value.as_deref())
+        {
+            let push = push.strip_prefix(b"+").unwrap_or(push);
+            let mut parts = push.splitn(2, |&c| c == b':');
+            let src = parts.next().unwrap_or_default();
+            let dst = parts.next().unwrap_or(src);
+            return crate::branch_query::map_refspec(src, dst, &full)
+                .and_then(|dst| mapped(&dst))
+                .ok_or_else(|| missing(branch));
+        }
+        let current = mapped(&full);
+        let upstream = crate::status::upstream(config, short).map(|(_, name)| name);
+        match self.config_value("push.default").unwrap_or(b"simple") {
+            b"upstream" | b"tracking" => upstream,
+            b"current" | b"matching" => current,
+            b"simple" if current == upstream => current,
+            _ => None,
+        }
+        .ok_or_else(|| missing(branch))
+    }
+
+    fn log_selector(&self, name: &[u8], selector: &[u8]) -> Result<ObjectId, Error> {
+        let text = std::str::from_utf8(selector).map_err(|_| missing(name))?;
+        if let Ok(index) = text.parse::<usize>()
+            && index < 100_000_000
+        {
+            let entries = self
+                .inner
+                .read_reflog(name, index + 1)?
+                .ok_or_else(|| missing(name))?;
+            return entries.get(index).map(|e| e.new).ok_or_else(|| {
+                Error::Other(Box::new(super::RevisionError(format!(
+                    "log for '{}' only has {} entries",
+                    BStr::new(name),
+                    entries.len()
+                ))))
+            });
+        }
+        let time = crate::dates::history_date(text)
+            .or_else(|| crate::dates::parse_date(text).map(|v| v.0))
+            .ok_or_else(|| missing(name))?;
+        self.log_at_time(name, time)
+    }
+
+    // Scan newest first and stop at the first qualifying timestamp. Avoid
+    // allocating the entire message history just to inspect its dates.
+    fn log_at_time(&self, name: &[u8], time: i64) -> Result<ObjectId, Error> {
+        let mut oldest = None;
+        if let Some(stack) = self.inner.transport_reftable()? {
+            if let Some(table) = stack.snapshot().map_err(|e| Error::Other(Box::new(e)))? {
+                for candidate in crate::reflog::log_candidates(name) {
+                    let start = table
+                        .logs
+                        .partition_point(|r| r.key.as_slice() < candidate.as_slice());
+                    for row in table.logs[start..].iter().take_while(|r| {
+                        r.key
+                            .strip_prefix(candidate.as_slice())
+                            .is_some_and(|s| s.first() == Some(&0))
+                    }) {
+                        if let crate::reftable::Record::Log(Some(log)) = &row.record {
+                            let id =
+                                rgit_kernel::oid::Oid::from_bytes(self.object_hash(), &log.new)?
+                                    .into();
+                            if i128::from(log.seconds) <= i128::from(time) {
+                                return Ok(id);
+                            }
+                            oldest = Some(id);
+                        }
+                    }
+                    if oldest.is_some() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for candidate in crate::reflog::log_candidates(name) {
+                let anchor = if crate::reflog::shared_log(&candidate) {
+                    self.inner.shared()
+                } else {
+                    self.inner.git_anchor()
+                };
+                if let Some(bytes) = store::read_optional(
+                    anchor,
+                    &[b"logs/".as_slice(), &candidate].concat(),
+                    128 * 1024 * 1024,
+                )? {
+                    for line in bytes.rsplit(|&c| c == b'\n').filter(|l| !l.is_empty()) {
+                        let mut parts = line.splitn(3, |&c| c == b' ');
+                        parts.next();
+                        let id = ObjectId::from_hex(parts.next().unwrap_or_default())?;
+                        let identity = parts
+                            .next()
+                            .unwrap_or_default()
+                            .split(|&c| c == b'\t')
+                            .next()
+                            .unwrap_or_default();
+                        if Person::parse(identity)?.seconds <= time {
+                            return Ok(id);
+                        }
+                        oldest = Some(id);
+                    }
+                    break;
+                }
+            }
+        }
+        oldest.ok_or_else(|| missing(name))
+    }
+
+    fn search_message(&self, root: Option<ObjectId>, pattern: &[u8]) -> Result<ObjectId, Error> {
+        let (negative, pattern) = if let Some(rest) = pattern.strip_prefix(b"!-") {
+            (true, rest)
+        } else if pattern.starts_with(b"!!") {
+            (false, &pattern[1..])
+        } else if pattern.starts_with(b"!") {
+            return Err(missing(pattern));
+        } else {
+            (false, pattern)
+        };
+        let expression = Pattern::extended(pattern)?;
+        let mut states = Vec::new();
+        let mut budget = 100_000_000;
+        let mut walk = QueryWalk::new(self, GraphLimits::default())?;
+        let mut queue = BinaryHeap::new();
+        let mut seen = HashSet::new();
+        let mut insert =
+            |walk: &mut QueryWalk, queue: &mut BinaryHeap<_>, id| -> Result<(), Error> {
+                if seen.insert(id) {
+                    queue.push((walk.node(id)?.time, Reverse(seen.len()), id))
+                }
+                Ok(())
+            };
+        if let Some(id) = root {
+            insert(&mut walk, &mut queue, id)?
+        } else {
+            let db = self.inner.object_database()?;
+            let mut reader = store::odb::ReadSession::new(&db);
+            for (id, _) in self.history_refs(&RevListOptions {
+                all: true,
+                ..Default::default()
+            })? {
+                let (id, object) = reader.peel(id.oid(), None)?;
+                if object.kind == ObjectKind::Commit.kernel() {
+                    insert(&mut walk, &mut queue, id.into())?
+                }
+            }
+        }
+        while let Some((_, _, id)) = queue.pop() {
+            let (_, data) = walk.objects.read(id)?;
+            let commit = Commit::parse(&data, self.object_hash())?;
+            if expression.matches(commit.message, &mut states, &mut budget)? != negative {
+                return Ok(id);
+            }
+            for parent in walk.node(id)?.parents.clone() {
+                insert(&mut walk, &mut queue, parent)?
+            }
+        }
+        Err(missing(pattern))
+    }
+}
+
+impl Repository {
+    pub fn revision_path_exists(
+        &self,
+        directory: &std::path::Path,
+        raw: &[u8],
+    ) -> Result<bool, Error> {
+        let Some(root) = self.inner.worktree_anchor() else {
+            return Ok(false);
+        };
+        let Ok(prefix) = directory.strip_prefix(root.display_path()) else {
+            return Ok(false);
+        };
+        let mut name = Vec::new();
+        for component in prefix.components() {
+            name.extend_from_slice(component.as_os_str().as_encoded_bytes());
+            name.push(b'/');
+        }
+        name.extend_from_slice(raw.strip_prefix(b"./").unwrap_or(raw));
+        if crate::inspection::validate_path(&name).is_err() {
+            return Ok(false);
+        }
+        Ok(root.lstat(&name)?.is_some())
+    }
+}

@@ -131,11 +131,15 @@ impl Filter {
                 return Ok(false);
             }
         }
+        if self.grep.is_empty() {
+            return Ok(true);
+        }
+        let message = crate::log_show::Encoding::Utf8.convert(commit.encoding, commit.message);
         if self.all_match && !self.invert {
             for pattern in &self.grep {
                 if !any_line(
                     std::slice::from_ref(pattern),
-                    commit.message,
+                    &message,
                     self.fold,
                     &mut self.folded,
                     &mut self.states,
@@ -146,16 +150,15 @@ impl Filter {
             }
             return Ok(true);
         }
-        Ok(self.grep.is_empty()
-            || self.invert
-                != any_line(
-                    &self.grep,
-                    commit.message,
-                    self.fold,
-                    &mut self.folded,
-                    &mut self.states,
-                    &mut self.work,
-                )?)
+        Ok(self.invert
+            != any_line(
+                &self.grep,
+                &message,
+                self.fold,
+                &mut self.folded,
+                &mut self.states,
+                &mut self.work,
+            )?)
     }
 }
 
@@ -591,8 +594,16 @@ impl Repository {
     ) -> Result<Vec<HistoryEntry>, Error> {
         let paths = options.paths;
         // Like Git, line history implies topological order (PWR-504).
-        let topo = options.graph || options.line_trace.is_some() || options.walk.rewrite_merges();
         let walk = &options.walk;
+        use crate::rev_list::Order;
+        let topo = match walk.order {
+            Order::Default => {
+                options.graph || options.line_trace.is_some() || walk.rewrite_merges()
+            }
+            Order::Topo => true,
+            Order::Date | Order::AuthorDate => false,
+        };
+        let require_children = topo || walk.order != Order::Default;
         let limit = walk.max_count.unwrap_or(usize::MAX);
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
         if options.follow && (paths.len() != 1 || paths[0].ends_with(b"/") || specs.has_magic()) {
@@ -740,6 +751,32 @@ impl Repository {
         } else {
             None
         };
+        // A negative first-parent filter can replace precisely one tree
+        // comparison. Never use it for a rewritten path, shallow boundary,
+        // replacement object, or a pathspec that can match multiple names.
+        let bloom = if let [item] = specs.items()
+            && decisions.is_none()
+            && !options.follow
+            && shallow.is_empty()
+            && item.is_plain()
+            && !item.has_wildcards()
+            && !item.pattern.is_empty()
+            && !item.pattern.ends_with(b"/")
+            && self.config_bool("core.commitgraph")? != Some(false)
+            && self.config_bool("commitgraph.readchangedpaths")? != Some(false)
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && let Ok(objects) = common.sub(b"objects")
+        {
+            crate::store::commit_graph::WalkGraph::load_for_path(
+                &objects,
+                self.object_hash(),
+                Some(&item.pattern),
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let mut visible = HashMap::new();
         let mut children = HashMap::<_, usize>::new();
         pending.extend(tips.iter().rev().map(|(id, _)| *id));
@@ -790,6 +827,15 @@ impl Repository {
                 if options.show_pulls && decision.pulls {
                     parent_count = parents.len();
                 }
+            } else if let Some(graph) = &bloom
+                && let Some(pos) = graph.position(id.oid())
+                && graph.unchanged(pos)
+                && graph.tree(pos).ok() == Some(tree.oid())
+                && graph.parents(pos).first().map(|&p| graph.id(p))
+                    == parents.first().map(|p| p.oid())
+            {
+                parents.truncate(1);
+                show = false;
             } else if !active.is_empty() {
                 if parents.is_empty() {
                     show = !changes.between_with(None, tree, active_specs)?.is_empty();
@@ -833,19 +879,29 @@ impl Repository {
             visible.insert(id, (parents, show, parent_count));
         }
 
+        let priority = |id: ObjectId| -> Result<i64, Error> {
+            let node = &nodes[&id];
+            if walk.order == Order::AuthorDate {
+                Ok(Commit::parse(&node.data, self.object_hash())?
+                    .author
+                    .seconds)
+            } else {
+                Ok(node.time)
+            }
+        };
         let mut ready = BinaryHeap::new();
         let mut topological = Vec::new();
         let mut queued = HashSet::new();
         let mut entries = Vec::new();
         for &(tip, _) in &tips {
             if visible.contains_key(&tip)
-                && (!topo || !children.contains_key(&tip))
+                && (!require_children || !children.contains_key(&tip))
                 && queued.insert(tip)
             {
                 if topo {
                     topological.push(tip);
                 } else {
-                    ready.push((nodes[&tip].time, Reverse(queued.len()), tip));
+                    ready.push((priority(tip)?, Reverse(queued.len()), tip));
                 }
             }
         }
@@ -994,11 +1050,11 @@ impl Repository {
                     .get_mut(&parent)
                     .ok_or_else(|| store_corrupt("Missing commit parent edge"))?;
                 *count -= 1;
-                if (!topo || *count == 0) && queued.insert(parent) {
+                if (!require_children || *count == 0) && queued.insert(parent) {
                     if topo {
                         topological.push(parent);
                     } else {
-                        ready.push((nodes[&parent].time, Reverse(queued.len()), parent));
+                        ready.push((priority(parent)?, Reverse(queued.len()), parent));
                     }
                 }
             }

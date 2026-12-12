@@ -86,6 +86,7 @@ struct DecodedLayer<'a> {
     parents: ParentRows,
     times: Vec<u64>,
     data: &'a [u8],
+    bloom: Option<(&'a [u8], &'a [u8])>,
     levels: Vec<u64>,
     corrected: Vec<u64>,
 }
@@ -110,10 +111,21 @@ struct WalkLayer {
     parents: ParentRows,
     times: Vec<u64>,
     trees: Vec<u8>,
+    unchanged: Vec<bool>,
 }
 
 impl WalkGraph {
     pub(crate) fn load(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
+        Self::load_for_path(objects, hash, None)
+    }
+
+    /// Evaluate one path while each layer is in memory. Ordinary history
+    /// walks retain neither the chunks nor a per-row Bloom result.
+    pub(crate) fn load_for_path(
+        objects: &Anchor,
+        hash: HashKind,
+        path: Option<&[u8]>,
+    ) -> Result<Option<Self>, Error> {
         let mut graph = Self::default();
         let mut base = Graph::default();
         let mut links = 0usize;
@@ -131,7 +143,12 @@ impl WalkGraph {
             graph
                 .layer_of
                 .resize(layer.layer.rows().end, base.layers.len() as u8);
+            let unchanged = match (path, layer.bloom) {
+                (Some(path), Some((index, data))) => bloom_misses(path, index, data)?,
+                _ => Vec::new(),
+            };
             graph.data.push(WalkLayer {
+                unchanged,
                 parents: layer.parents,
                 times: layer.times,
                 trees,
@@ -183,6 +200,11 @@ impl WalkGraph {
     pub(crate) fn id(&self, pos: u32) -> Oid {
         let (layer, i) = self.local(pos);
         self.layers[layer].ids[i]
+    }
+
+    pub(crate) fn unchanged(&self, pos: u32) -> bool {
+        let (layer, i) = self.local(pos);
+        self.data[layer].unchanged.get(i).copied().unwrap_or(false)
     }
 
     pub(crate) fn time(&self, pos: u32) -> i64 {
@@ -456,6 +478,7 @@ impl Graph {
                 generation_data,
             },
             parents: rows,
+            bloom: get(b"BIDX").zip(get(b"BDAT")),
             times,
             data,
             levels,
@@ -694,6 +717,59 @@ fn read_chunks(body: &[u8], count: usize) -> Result<Chunks, Error> {
 pub(crate) struct BloomChunks {
     pub index: Vec<u8>,
     pub data: Vec<u8>,
+}
+
+pub(crate) fn bloom_hashes(path: &[u8]) -> (u32, u32) {
+    // Seeds confirmed against independently generated C Git BDAT bytes.
+    (murmur(path, 0x293a_e76f), murmur(path, 0x7e64_6e2c))
+}
+
+fn murmur(path: &[u8], mut hash: u32) -> u32 {
+    let mix = |k: u32| {
+        k.wrapping_mul(0xcc9e_2d51)
+            .rotate_left(15)
+            .wrapping_mul(0x1b87_3593)
+    };
+    let (words, tail) = path.as_chunks::<4>();
+    for word in words {
+        hash ^= mix(u32::from_le_bytes(*word));
+        hash = hash
+            .rotate_left(13)
+            .wrapping_mul(5)
+            .wrapping_add(0xe654_6b64);
+    }
+    let mut last = [0; 4];
+    last[..tail.len()].copy_from_slice(tail);
+    hash ^= mix(u32::from_le_bytes(last)) ^ path.len() as u32;
+    hash = (hash ^ (hash >> 16)).wrapping_mul(0x85eb_ca6b);
+    hash = (hash ^ (hash >> 13)).wrapping_mul(0xc2b2_ae35);
+    hash ^ (hash >> 16)
+}
+
+/// Offsets and header have already passed verify_bloom. An empty filter
+/// carries no information. V1 signed-byte hashing is portable for ASCII only.
+fn bloom_misses(path: &[u8], index: &[u8], data: &[u8]) -> Result<Vec<bool>, Error> {
+    let hashes = word(data, 4)?;
+    if hashes > 32 || (word(data, 0)? == 1 && !path.is_ascii()) {
+        return Ok(Vec::new());
+    }
+    let (start, step) = bloom_hashes(path);
+    let mut begin = 0;
+    let mut misses = Vec::with_capacity(index.len() / 4);
+    for offset in index.as_chunks::<4>().0 {
+        let end = u32::from_be_bytes(*offset) as usize;
+        let filter = &data[12 + begin..12 + end];
+        begin = end;
+        misses.push(
+            !filter.is_empty()
+                && (0..hashes).any(|i| {
+                    let bit =
+                        start.wrapping_add(i.wrapping_mul(step)) as usize % (filter.len() * 8);
+                    filter[bit / 8] & (1 << (bit % 8)) == 0
+                }),
+        );
+    }
+    Ok(misses)
 }
 
 fn verify_bloom(index: Option<&[u8]>, data: Option<&[u8]>, count: usize) -> Result<(), Error> {
