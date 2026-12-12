@@ -556,15 +556,23 @@ struct Change {
     leaf: Leaf,
     clean_worktree: Option<(Oid, u64)>,
     smudged: bool,
+    // Keep the logical mode for index and patch consumers while writing a
+    // regular target-text file on worktrees with link emulation enabled.
+    emulate_link: bool,
 }
 
 impl Change {
+    fn is_symlink(&self) -> bool {
+        self.leaf.mode == 0o120000 && !self.emulate_link
+    }
+
     fn new(leaf: Leaf, data: Vec<u8>) -> Self {
         Self {
             data,
             leaf,
             clean_worktree: None,
             smudged: false,
+            emulate_link: false,
         }
     }
 }
@@ -779,7 +787,8 @@ impl Checkout {
                 .map_err(boxed)?
                 .unwrap_or(!cfg!(windows)),
         };
-        if (cfg!(windows) || !repo.store.settings().symlinks)
+        if cfg!(windows)
+            && repo.store.settings().symlinks
             && paths
                 .iter()
                 .any(|path| target.get(path).is_some_and(|leaf| leaf.mode == 0o120000))
@@ -861,6 +870,11 @@ impl Checkout {
                     };
                     plan.clean.insert(path.clone(), expected);
                 }
+            }
+        }
+        if !repo.store.settings().symlinks {
+            for change in plan.write.values_mut().chain(plan.clean.values_mut()) {
+                change.emulate_link = change.leaf.mode == 0o120000;
             }
         }
         if let Some(before) = before_recovery {
@@ -969,6 +983,8 @@ impl Checkout {
         let mut loaded = 0usize;
         for path in &paths {
             let mut expected = content(db, source[path], &mut loaded)?;
+            expected.emulate_link =
+                expected.leaf.mode == 0o120000 && !repo.store.settings().symlinks;
             if let Some(rule) = rules.get(path) {
                 prepare_clean(repo, wt, rule, path, &mut expected)?;
             }
@@ -1172,7 +1188,7 @@ impl Checkout {
         for (path, change) in &self.write {
             failpoint("checkout.before-leaf")?;
             let (parent, leaf) = parents.open(wt, path)?;
-            if change.leaf.mode == 0o120000 {
+            if change.is_symlink() {
                 parent.symlink(&change.data, leaf)?;
             } else {
                 let donor = donors
@@ -1665,9 +1681,9 @@ fn matches_content(
         return Ok(false);
     };
     match meta.kind {
-        Kind::Symlink if expected.leaf.mode == 0o120000 => Ok(wt.read_link(path)? == expected.data),
+        Kind::Symlink if expected.is_symlink() => Ok(wt.read_link(path)? == expected.data),
         Kind::File { executable }
-            if expected.leaf.mode != 0o120000
+            if !expected.is_symlink()
                 && (!trust_mode || executable == (expected.leaf.mode == 0o100755))
                 && meta.len
                     == expected
@@ -1736,7 +1752,7 @@ fn publish_file(
 ) -> Result<bool, Error> {
     let temp = format!(".rgit-checkout-{}", unique_suffix());
     let temp = temp.as_bytes();
-    let cloned = if change.leaf.mode == 0o120000 {
+    let cloned = if change.is_symlink() {
         parent.symlink(&change.data, temp)?;
         false
     } else {

@@ -29,11 +29,13 @@ pub struct Import {
     #[arg(long)]
     done: bool,
     #[arg(long, value_enum, default_value = "verbatim")]
-    signed_commits: SignedCommitMode,
+    signed_commits: Signed,
+    #[arg(long, value_enum, default_value = "verbatim")]
+    signed_tags: Signed,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum SignedCommitMode {
+enum Signed {
     Verbatim,
     WarnVerbatim,
     Strip,
@@ -41,12 +43,16 @@ enum SignedCommitMode {
     Abort,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Signed {
-    Abort,
-    Verbatim,
-    WarnVerbatim,
-    Strip,
+impl From<Signed> for SignedTags {
+    fn from(mode: Signed) -> Self {
+        match mode {
+            Signed::Abort => Self::Abort,
+            Signed::Verbatim => Self::Verbatim,
+            Signed::WarnVerbatim => Self::WarnVerbatim,
+            Signed::Strip => Self::Strip,
+            Signed::WarnStrip => Self::WarnStrip,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -99,17 +105,20 @@ pub fn run(
                     require_done: args.done,
                     import_marks: relative(&args.import_marks).as_deref(),
                     export_marks: relative(&args.export_marks).as_deref(),
+                    signed_tags: Some(args.signed_tags.into()),
                     signed_commits: match args.signed_commits {
-                        SignedCommitMode::Verbatim => SignedCommits::Verbatim,
-                        SignedCommitMode::WarnVerbatim => SignedCommits::WarnVerbatim,
-                        SignedCommitMode::Strip => SignedCommits::Strip,
-                        SignedCommitMode::WarnStrip => SignedCommits::WarnStrip,
-                        SignedCommitMode::Abort => SignedCommits::Abort,
+                        Signed::Verbatim => SignedCommits::Verbatim,
+                        Signed::WarnVerbatim => SignedCommits::WarnVerbatim,
+                        Signed::Strip => SignedCommits::Strip,
+                        Signed::WarnStrip => SignedCommits::WarnStrip,
+                        Signed::Abort => SignedCommits::Abort,
                     },
                 },
             )?;
             for warning in &stats.warnings {
-                writeln!(err, "warning: {warning}")?;
+                err.write_all(b"warning: ")?;
+                err.write_all(warning)?;
+                err.write_all(b"\n")?;
             }
             if args.stats || (!args.quiet && (stats.show_stats || !stats.quiet)) {
                 writeln!(
@@ -133,12 +142,7 @@ pub fn run(
                     tags: args.tags,
                     remotes: args.remotes,
                     revisions: &revisions,
-                    signed_tags: match args.signed_tags {
-                        Signed::Abort => SignedTags::Abort,
-                        Signed::Verbatim => SignedTags::Verbatim,
-                        Signed::WarnVerbatim => SignedTags::WarnVerbatim,
-                        Signed::Strip => SignedTags::Strip,
-                    },
+                    signed_tags: args.signed_tags.into(),
                     reencode: match args.reencode {
                         Encoding::Yes => Reencode::Yes,
                         Encoding::No => Reencode::No,

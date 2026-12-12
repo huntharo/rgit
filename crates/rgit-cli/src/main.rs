@@ -1100,7 +1100,7 @@ fn dispatch() -> Result<u8> {
         if !matches!(subcommand.as_str(), "init" | "clone" | "version")
             && let Ok(directory) = dunce::canonicalize(&cli.options.directory)
         {
-            external_git::admit_bare_repository(&directory, &cli.options.config_overrides)?;
+            external_git::admit_repository(&directory, &cli.options.config_overrides)?;
         }
         if let Command::Diff(args) = &mut cli.command {
             args.path_separator = argv.iter().any(|arg| arg == "--");

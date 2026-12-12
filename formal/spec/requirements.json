@@ -5143,6 +5143,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::anchored_work_grows_subquadratically"
     },
+    "REQ-FS-900": {
+      "statement": "Recursive module initialization restores absorbed checkouts, sync refreshes registered URLs and status reports the indexed gitlinks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::nested_registration_and_absorbed_checkout"
+    },
+    "REQ-FS-901": {
+      "statement": "Invalid module paths, names and unsafe URLs cannot be registered from .gitmodules.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::invalid_module_metadata_never_registers"
+    },
+    "REQ-FS-902": {
+      "statement": "Submodule updates honor cached remote tips without fetching, advance checkout, merge and rebase on fetch and restore the indexed commit with force.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::update_strategies_follow_cached_and_remote_tips"
+    },
+    "REQ-FS-903": {
+      "statement": "Fresh module clones accept reference repositories and leave no alternates dependency when dissociated.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::reference_clones_borrow_or_dissociate"
+    },
+    "REQ-FS-904": {
+      "statement": "Permission failures publishing objects, branches, index locks and checkout files preserve staged data and refs and release owned locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::unwritable_destinations_preserve_index_and_refs"
+    },
+    "REQ-FS-905": {
+      "statement": "Initialization probes and staging of case and Unicode spellings match the host filesystem behavior observed by Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::filesystem_spelling_and_init_probes"
+    },
+    "REQ-FS-906": {
+      "statement": "Discovery under simulated foreign ownership rejects repository-local allowances and honors protected directory entries and resets for ordinary, linked and bare repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::only_protected_directory_exceptions_admit_foreign_repositories"
+    },
+    "REQ-FS-907": {
+      "statement": "Signed-tag import and export preserve or strip signature bytes, warn or abort as requested across SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules_fs_security_p0_matrix.rs::signed_tag_policies_round_trip"
+    },
     "REQ-WRITE-986": {
       "statement": "Checkout-index selects explicit, stdin and all paths, projects working-tree content, honors skip-worktree and no-create, and refreshes the selected index stats.",
       "tier": "os_oracle",
