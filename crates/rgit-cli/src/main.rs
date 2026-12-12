@@ -497,6 +497,28 @@ struct RebaseArgs {
     interactive: bool,
     #[arg(long)]
     quit: bool,
+    #[command(flatten)]
+    signing: signing_cli::CommitSigning,
+    #[arg(long)]
+    edit_todo: bool,
+    #[command(flatten)]
+    backend: RebaseBackend,
+    #[command(flatten)]
+    replay: RebaseReplay,
+    #[command(flatten)]
+    selection: RebaseSelection,
+    #[command(flatten)]
+    empty_and_refs: RebaseEmptyAndRefs,
+    #[arg(required_unless_present_any = ["root", "resume", "skip", "abort", "quit", "edit_todo", "interactive"], conflicts_with = "rebase_recovery", value_name = "UPSTREAM")]
+    upstream_or_branch: Option<OsString>,
+    #[arg(conflicts_with_all = ["root", "rebase_recovery"])]
+    branch: Option<OsString>,
+}
+
+// Keep generated clap frames within the 256 KiB parser stack budget.
+#[derive(Args)]
+#[group(skip)]
+struct RebaseBackend {
     #[arg(short = 'm', long, conflicts_with = "rebase_recovery")]
     merge: bool,
     #[arg(long, conflicts_with = "rebase_recovery")]
@@ -511,6 +533,20 @@ struct RebaseArgs {
     force_rebase: bool,
     #[arg(long, alias = "no-force-rebase", conflicts_with = "rebase_recovery")]
     ff: bool,
+    #[arg(
+        short = 'r',
+        long,
+        overrides_with = "no_rebase_merges",
+        conflicts_with = "rebase_recovery"
+    )]
+    rebase_merges: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    no_rebase_merges: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RebaseReplay {
     #[arg(
         long,
         overrides_with = "no_signoff",
@@ -529,19 +565,11 @@ struct RebaseArgs {
     autostash: bool,
     #[arg(long, conflicts_with = "rebase_recovery")]
     no_autostash: bool,
-    #[arg(
-        short = 'r',
-        long,
-        overrides_with = "no_rebase_merges",
-        conflicts_with = "rebase_recovery"
-    )]
-    rebase_merges: bool,
-    #[arg(long, conflicts_with = "rebase_recovery")]
-    no_rebase_merges: bool,
-    #[command(flatten)]
-    signing: signing_cli::CommitSigning,
-    #[arg(long)]
-    edit_todo: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RebaseSelection {
     #[arg(long, conflicts_with = "rebase_recovery")]
     onto: Option<OsString>,
     #[arg(long, conflicts_with = "rebase_recovery")]
@@ -554,6 +582,11 @@ struct RebaseArgs {
     no_autosquash: bool,
     #[arg(long, conflicts_with = "rebase_recovery")]
     root: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RebaseEmptyAndRefs {
     #[arg(
         long,
         overrides_with = "no_keep_empty",
@@ -586,10 +619,6 @@ struct RebaseArgs {
         conflicts_with = "rebase_recovery"
     )]
     no_update_refs: bool,
-    #[arg(required_unless_present_any = ["root", "resume", "skip", "abort", "quit", "edit_todo", "interactive"], conflicts_with = "rebase_recovery", value_name = "UPSTREAM")]
-    upstream_or_branch: Option<OsString>,
-    #[arg(conflicts_with_all = ["root", "rebase_recovery"])]
-    branch: Option<OsString>,
 }
 
 #[derive(Args)]
@@ -1809,15 +1838,15 @@ fn run_command(
                 repo.quit_rebase(&request)?;
                 return Ok(0);
             }
-            if args.apply {
-                let reason = if args.rebase_merges {
+            if args.backend.apply {
+                let reason = if args.backend.rebase_merges {
                     "--rebase-merges requires the merge backend"
-                } else if args.update_refs {
+                } else if args.empty_and_refs.update_refs {
                     "--update-refs requires the merge backend"
-                } else if args.merge
+                } else if args.backend.merge
                     || args.interactive
-                    || args.autosquash
-                    || args.empty.is_some()
+                    || args.selection.autosquash
+                    || args.empty_and_refs.empty.is_some()
                     || !args.strategy.values.is_empty()
                 {
                     "apply options and merge options cannot be used together"
@@ -1879,7 +1908,7 @@ fn run_command(
                 fn arg(arg: &Option<OsString>) -> Result<Option<&[u8]>> {
                     Ok(arg.as_deref().map(os_bytes).transpose()?.map(AsRef::as_ref))
                 }
-                let (upstream, branch) = if args.root {
+                let (upstream, branch) = if args.selection.root {
                     (None, arg(&args.upstream_or_branch)?)
                 } else {
                     (
@@ -1888,7 +1917,12 @@ fn run_command(
                         arg(&args.branch)?,
                     )
                 };
-                let empty = match args.empty.as_ref().map(|value| value.as_encoded_bytes()) {
+                let empty = match args
+                    .empty_and_refs
+                    .empty
+                    .as_ref()
+                    .map(|value| value.as_encoded_bytes())
+                {
                     // C Git: -i implies --empty=stop.
                     None => args.interactive.then_some(EmptyMode::Stop),
                     Some(b"drop") => Some(EmptyMode::Drop),
@@ -1908,14 +1942,15 @@ fn run_command(
                         return Ok(128);
                     }
                 };
-                let update_refs = if args.update_refs || args.no_update_refs {
-                    args.update_refs
-                } else {
-                    external_git::setting(&settings, b"rebase", None, b"updaterefs")
-                        .map(|setting| setting.entry.boolean())
-                        .transpose()?
-                        .unwrap_or(false)
-                };
+                let update_refs =
+                    if args.empty_and_refs.update_refs || args.empty_and_refs.no_update_refs {
+                        args.empty_and_refs.update_refs
+                    } else {
+                        external_git::setting(&settings, b"rebase", None, b"updaterefs")
+                            .map(|setting| setting.entry.boolean())
+                            .transpose()?
+                            .unwrap_or(false)
+                    };
                 let configured = |key| -> Result<bool> {
                     Ok(external_git::setting(&settings, b"rebase", None, key)
                         .map(|s| s.entry.boolean())
@@ -1923,7 +1958,7 @@ fn run_command(
                         .unwrap_or(false))
                 };
                 let mut trailers = Vec::new();
-                if args.signoff {
+                if args.replay.signoff {
                     let who = &request.committer;
                     trailers.push(
                         [
@@ -1936,7 +1971,7 @@ fn run_command(
                         .concat(),
                     );
                 }
-                for value in &args.trailer {
+                for value in &args.replay.trailer {
                     let bytes: &[u8] = os_bytes(value)?.as_ref();
                     trailers.push(bytes.to_vec());
                 }
@@ -1954,20 +1989,20 @@ fn run_command(
                     RebaseOptions {
                         upstream,
                         branch,
-                        onto: arg(&args.onto)?,
-                        root: args.root,
-                        autosquash: args.autosquash
+                        onto: arg(&args.selection.onto)?,
+                        root: args.selection.root,
+                        autosquash: args.selection.autosquash
                             || args.interactive
-                                && !args.no_autosquash
+                                && !args.selection.no_autosquash
                                 && configured(b"autosquash")?,
-                        force: args.force_rebase,
-                        autostash: args.autostash
-                            || !args.no_autostash && configured(b"autostash")?,
-                        rebase_merges: args.rebase_merges
-                            || !args.no_rebase_merges && configured(b"rebasemerges")?,
+                        force: args.backend.force_rebase,
+                        autostash: args.replay.autostash
+                            || !args.replay.no_autostash && configured(b"autostash")?,
+                        rebase_merges: args.backend.rebase_merges
+                            || !args.backend.no_rebase_merges && configured(b"rebasemerges")?,
                         trailers,
                         signing,
-                        keep_empty: !args.no_keep_empty,
+                        keep_empty: !args.empty_and_refs.no_keep_empty,
                         update_refs,
                         subtree,
                         strategy: rgit_core::write::StrategyOptions::parse(strategy)?,
@@ -4300,6 +4335,16 @@ mod tests {
                 &["rgit", "request-pull", "-p", "base", "origin", "main"],
                 &["rgit", "--no-pager", "log", "--color=always"],
                 &["rgit", "rebase", "-i", "--autosquash", "base"],
+                &[
+                    "rgit",
+                    "rebase",
+                    "-r",
+                    "--signoff",
+                    "--autostash",
+                    "--no-ff",
+                    "base",
+                ],
+                &["rgit", "history", "split", "HEAD~1", "--", "part"],
                 &["rgit", "grep", "-Ewn", "--context=1", "alpha|beta", "HEAD"],
                 &[
                     "rgit",
