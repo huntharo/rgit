@@ -140,6 +140,34 @@ an interrupted projection is completed by the next `checkout` or orphan
 `switch`. Like other rgit checkouts, a refused overwrite exits 128 where C Git
 exits 1, and a directory emptied by the removal is left in place.
 
+### Apply options (PWR-658)
+
+`apply` emits `--stat`, `--numstat` and `--summary` in that order. Reports and
+`--check` are read-only unless paired with `--apply`. `--allow-empty` accepts
+input with no patches. `--recount` derives hunk sizes from the body.
+`--binary` and `--allow-binary-replacement` are accepted for compatibility.
+The input and decoded binary payload limits remain 128 MiB.
+
+`--ignore-whitespace` and `--ignore-space-change` match runs of whitespace
+while preserving context bytes. `apply.ignoreWhitespace=change` enables the
+same behavior. `--no-ignore-whitespace` disables it. `--inaccurate-eof` handles
+missing end-of-file markers. `--whitespace=warn|nowarn|error|error-all|fix|strip`
+overrides `apply.whitespace`. Rules come from `core.whitespace`. Per-path
+whitespace attributes and exact warning text for every combination are
+outside this matrix.
+
+Paths are decoded and checked before stripping components. `--directory`
+prefixes the stripped paths. Rgit refuses unsafe components, symlinked
+parents (also with `--index`), unsupported conversions and occupied destinations.
+An unmatched text hunk or binary preimage exits 1. Some other refusals exit
+128 where Git exits 1. `-N` records new paths as intent-to-add unless
+`--index` or `--cached` selects ordinary staging.
+`--reject` applies matching text hunks, publishes rejected hunks as a
+worktree-only `.rej` file through the apply journal, preserves the original
+index and exits 1. An occupied
+or tracked reject destination, a rejected creation, deletion or rename, or
+combining rejects with three-way application fails before publication.
+
 ### apply --3way (PWR-599)
 
 `apply -3`/`--3way` implies `--index` unless `--cached` is given. For each
@@ -322,7 +350,7 @@ from C Git. Each marking invocation accepts one revision.
 | Invocation | Contract |
 | --- | --- |
 | `apply -3\|--3way [--index\|--cached] [-R] [--check] [<patch>...]` | Three-way apply. See [apply --3way](#apply---3way-pwr-599). |
-| `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path bytes and apply the working-tree conversion rules. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. Refusals exit 128 where C Git exits 1. A path below an untracked symlink is refused for `--index` too, where C Git writes through the link. |
+| `apply [--check] [--stat] [--numstat] [--summary] [--apply] [--index\|--cached\|-N] [-R] [-p<n>] [--directory=<dir>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. See [apply options](#apply-options-pwr-658). |
 | `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [-3] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
 | `grep [-n] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-E] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, and 128 on a search error. |

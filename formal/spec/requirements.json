@@ -2543,6 +2543,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/submodule/gitmodules.rs::accepted_values_are_confined_and_round_trip"
     },
+    "REQ-PATH-900": {
+      "statement": "Apply strips the requested path components before prefixing the destination directory and uses the resulting path for the index and worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::strip_precedes_directory"
+    },
+    "REQ-PATH-901": {
+      "statement": "Apply validates decoded path components before publishing any index or worktree change.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::decoded_paths_cannot_escape"
+    },
+    "REQ-PATH-902": {
+      "statement": "Worktree apply refuses a symbolic parent and leaves its target unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::symbolic_parent_is_never_followed"
+    },
+    "REQ-PATH-903": {
+      "statement": "Apply with rejects publishes matched hunks and a worktree-only reject file while preserving the original index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::rejects_publish_only_matching_hunks_and_sidecar"
+    },
+    "REQ-PATH-904": {
+      "statement": "Intent-to-add apply records an empty placeholder for a created path and preserves the previous index content of tracked edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::intent_only_marks_new_paths"
+    },
+    "REQ-PATH-905": {
+      "statement": "Oversized hunk coordinates or counts in a later patch prevent publication of earlier paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::overflow_in_later_hunk_never_publishes"
+    },
+    "REQ-PATH-906": {
+      "statement": "Apply check validates the preimage and leaves the index bytes and worktree unchanged on success and mismatch.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::check_verifies_preimage_without_publication"
+    },
+    "REQ-PATH-907": {
+      "statement": "After a three-way mailbox conflict, abort, skip and continue agree with Git on the remaining paths, index and branch tip and remove the session.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::stopped_series_abort_skip_and_continue"
+    },
     "REQ-WRITE-580": {
       "statement": "A configured submodule update command is refused; accepted strategies never name a program.",
       "tier": "lean_spec",

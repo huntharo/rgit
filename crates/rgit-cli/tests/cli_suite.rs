@@ -24,6 +24,7 @@ mod advanced_diff_merge_attributes;
 mod alternates_atomic_push_shallow;
 mod apfs_generation_cache;
 mod apfs_mmap_detection;
+mod apply_p1_matrix;
 mod audit_dst;
 mod audit_mbt;
 mod audit_parity;

@@ -37,6 +37,8 @@ pub(super) const JOURNAL_LIMIT: usize = INDEX_LIMIT * 2 + DATA_LIMIT;
 #[derive(Clone, Copy)]
 pub enum ApplyTarget {
     Worktree,
+    /// Apply to the worktree, recording new paths as intent-to-add.
+    Intent,
     Index,
     Both,
 }
@@ -132,7 +134,7 @@ impl Repository {
         if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
             return Err(changed(STATE));
         }
-        let plan = PatchPlan::prepare_expected(&local, &patches, target, Some(&expected))?;
+        let plan = PatchPlan::prepare_expected(&local, &patches, target, Some(&expected), None)?;
         guard.confirm_ownership()?;
         plan.publish(&local, None)
     }
@@ -143,8 +145,21 @@ impl Repository {
         target: ApplyTarget,
         check: bool,
     ) -> Result<(), Error> {
+        self.apply_with_rejects(patches, target, check, false)
+            .map(drop)
+    }
+
+    /// Rejected text hunks and the edited worktree share one recovery journal.
+    pub fn apply_with_rejects(
+        &self,
+        patches: &[FilePatch],
+        target: ApplyTarget,
+        check: bool,
+        reject: bool,
+    ) -> Result<Vec<Vec<u8>>, Error> {
         let local = self.patch_repository()?;
         local.preflight()?;
+        let mut rejected = BTreeMap::new();
         if check {
             if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
                 return Err(Error::UnsupportedCapability(
@@ -152,15 +167,22 @@ impl Repository {
                 ));
             }
             let _ = PatchPlan::prepare(&local, patches, target)?;
-            return Ok(());
+            return Ok(Vec::new());
         }
         let guard = LockFile::acquire_at(&local.git, GUARD)?;
         if recover(&local)? {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        let plan = PatchPlan::prepare(&local, patches, target)?;
+        let plan = PatchPlan::prepare_expected(
+            &local,
+            patches,
+            target,
+            None,
+            reject.then_some(&mut rejected),
+        )?;
         guard.confirm_ownership()?;
-        plan.publish(&local, None)
+        plan.publish(&local, None)?;
+        Ok(rejected.into_keys().collect())
     }
 
     /// `apply --3way`: rebuild each preimage from the blob its `index` line
@@ -270,7 +292,7 @@ impl PatchPlan {
         patches: &[FilePatch],
         target: ApplyTarget,
     ) -> Result<Self, Error> {
-        Self::prepare_expected(local, patches, target, None)
+        Self::prepare_expected(local, patches, target, None, None)
     }
 
     fn prepare_expected(
@@ -278,6 +300,7 @@ impl PatchPlan {
         patches: &[FilePatch],
         target: ApplyTarget,
         expected: Option<&BTreeMap<Vec<u8>, Option<Leaf>>>,
+        mut rejected: Option<&mut BTreeMap<Vec<u8>, Vec<u8>>>,
     ) -> Result<Self, Error> {
         let hash = local.hash();
         let worktree = if matches!(target, ApplyTarget::Index) {
@@ -288,7 +311,17 @@ impl PatchPlan {
         let snapshot = IndexSnapshot::read(&local.git)?;
         let index_bytes = read(&local.git, b"index", INDEX_LIMIT)?;
         snapshot.confirm(&local.git)?;
-        let mut staged = indexed(&snapshot.decode(local)?.entries)?;
+        let mut decoded = snapshot.decode(local)?;
+        let mut intents = BTreeSet::new();
+        if matches!(target, ApplyTarget::Intent) {
+            for entry in &mut decoded.entries {
+                if entry.intent_to_add {
+                    intents.insert(entry.path.clone());
+                    entry.intent_to_add = false;
+                }
+            }
+        }
+        let mut staged = indexed(&decoded.entries)?;
         let paths: BTreeSet<_> = patches
             .iter()
             .flat_map(|p| p.old.iter().chain(p.new.iter()))
@@ -394,7 +427,28 @@ impl PatchPlan {
                 .and_then(|leaf| blobs.get(&leaf.oid))
                 .map_or(&[][..], Vec::as_slice);
             let old_id = old.map_or(ObjectId::null(hash), |leaf| leaf.oid.into());
-            let data = patch.edit_blob(input, name, old_id)?;
+            let data = if let Some(rejects) = rejected.as_deref_mut() {
+                let mut body = Vec::new();
+                let data = patch.edit_rejecting(input, name, old_id, &mut body)?;
+                if !body.is_empty() {
+                    if patch.old != patch.new {
+                        return Err(Error::UnsupportedCapability(
+                            "rejects for file creation, removal or rename",
+                        ));
+                    }
+                    let sidecar = [name, b".rej"].concat();
+                    validate_path(&sidecar)?;
+                    if paths.contains(&sidecar)
+                        || staged.contains_key(&sidecar)
+                        || rejects.insert(sidecar, body).is_some()
+                    {
+                        return Err(changed(name));
+                    }
+                }
+                data
+            } else {
+                patch.edit_blob(input, name, old_id)?
+            };
             if let Some(path) = &patch.new {
                 if after.contains_key(path) {
                     return Err(changed(path));
@@ -420,8 +474,43 @@ impl PatchPlan {
             index_tree.remove(path);
         }
         index_tree.extend(after.iter().map(|(path, leaf)| (path.clone(), *leaf)));
+        let partial = rejected.as_ref().is_some_and(|files| !files.is_empty());
         let index = if matches!(target, ApplyTarget::Worktree) {
             None
+        } else if partial {
+            // Git discards the whole index transaction on any reject. Keep
+            // the original image as a CAS guard across checkout and replay.
+            index_bytes
+                .as_ref()
+                .map(|bytes| (Some(bytes.clone()), bytes.clone()))
+        } else if matches!(target, ApplyTarget::Intent) {
+            // Only creations get an empty-blob placeholder. Existing tracked
+            // files retain their original index contents, even when edited.
+            let empty = hash_object(hash, ObjectKind::Blob, b"")?.oid();
+            for (path, leaf) in &after {
+                if !source.contains_key(path) && !staged.contains_key(path) {
+                    staged.insert(
+                        path.clone(),
+                        Leaf {
+                            oid: empty,
+                            mode: leaf.mode,
+                        },
+                    );
+                    intents.insert(path.clone());
+                }
+            }
+            validate_names(local, staged.keys().map(Vec::as_slice))?;
+            put_blob(&mut blobs, &mut bytes, empty, Vec::new())?;
+            let entries = staged
+                .iter()
+                .map(|(path, leaf)| {
+                    let mut row = entry(path, *leaf);
+                    row.intent_to_add = intents.contains(path);
+                    row
+                })
+                .collect::<Vec<_>>();
+            let version = local.index_version(index_bytes.as_deref())?;
+            Some((index_bytes.clone(), encode_index(hash, version, &entries)?))
         } else {
             validate_names(local, index_tree.keys().map(Vec::as_slice))?;
             Some((
@@ -429,7 +518,7 @@ impl PatchPlan {
                 tree_index(local, index_bytes.as_deref(), &index_tree)?,
             ))
         };
-        let (before, after) = if let Some(wt) = worktree {
+        let (before, mut after) = if let Some(wt) = worktree {
             let rules = Projection::read(
                 local,
                 wt,
@@ -471,7 +560,31 @@ impl PatchPlan {
         } else {
             (Tree::new(), Tree::new())
         };
-        staged = index_tree;
+        if let Some(rejects) = rejected
+            && !rejects.is_empty()
+        {
+            let wt = local.workdir()?;
+            // A sidecar is raw worktree data, never an index entry or a
+            // filter input. Refuse occupied destinations before publication.
+            for (path, body) in rejects {
+                if read_image(wt, path, hash)?.is_some() {
+                    return Err(changed(path));
+                }
+                let oid = hash_object(hash, ObjectKind::Blob, body)?.oid();
+                put_blob(&mut blobs, &mut bytes, oid, std::mem::take(body))?;
+                after.insert(
+                    path.clone(),
+                    Leaf {
+                        oid,
+                        mode: 0o100644,
+                    },
+                );
+            }
+            validate_names(local, after.keys().map(Vec::as_slice))?;
+        }
+        if !partial && !matches!(target, ApplyTarget::Intent) {
+            staged = index_tree;
+        }
         let plan = Self {
             before,
             after,

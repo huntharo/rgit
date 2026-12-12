@@ -53,6 +53,40 @@ pub(crate) fn interactive(
 #[derive(Args)]
 pub struct Apply {
     #[arg(long)]
+    summary: bool,
+    #[arg(long)]
+    apply: bool,
+    #[arg(long)]
+    allow_empty: bool,
+    #[arg(long)]
+    recount: bool,
+    #[arg(long)]
+    inaccurate_eof: bool,
+    #[arg(long, alias = "allow-binary-replacement")]
+    binary: bool,
+    #[arg(short = 'z')]
+    nul: bool,
+    #[arg(short = 'N', long)]
+    intent_to_add: bool,
+    #[arg(long)]
+    reject: bool,
+    #[arg(long = "directory")]
+    patch_directory: Option<OsString>,
+    #[arg(long)]
+    whitespace: Option<String>,
+    #[arg(
+        long,
+        alias = "ignore-space-change",
+        overrides_with = "no_ignore_whitespace"
+    )]
+    ignore_whitespace: bool,
+    #[arg(
+        long,
+        alias = "no-ignore-space-change",
+        overrides_with = "ignore_whitespace"
+    )]
+    no_ignore_whitespace: bool,
+    #[arg(long)]
     check: bool,
     #[arg(long)]
     stat: bool,
@@ -170,7 +204,9 @@ pub fn run(
         return Ok(None);
     };
     match action {
-        PatchCommand::Apply(args) => return apply(directory, args, out).map(Some),
+        PatchCommand::Apply(args) => {
+            return apply::run_apply(directory, args, overrides, out).map(Some);
+        }
         PatchCommand::FormatPatch(args) => format_patch(directory, args, overrides, out)?,
         PatchCommand::Am(args) => am(directory, args, overrides)?,
     }
@@ -200,124 +236,7 @@ fn sources(directory: &Path, files: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
     Ok(sources)
 }
 
-fn apply(directory: &Path, args: &Apply, out: &mut impl Write) -> Result<u8> {
-    let report = args.stat || args.numstat;
-    let repo = if report && !args.check {
-        None
-    } else {
-        Some(Repository::discover_scripting(directory)?)
-    };
-    if let Some(repo) = &repo
-        && !args.check
-        && repo.recover_apply()?
-    {
-        return Ok(0);
-    }
-    let mut patches = Vec::new();
-    let inputs = sources(directory, &args.files)?;
-    for input in inputs {
-        patches.extend(patch_exchange::parse(&input, args.strip, args.reverse)?);
-    }
-    if let Some(repo) = &repo {
-        if repo.work_dir().is_some() {
-            let root = worktree_prefix(repo, directory)?;
-            if !root.is_empty() {
-                let contains = |path: &[u8]| {
-                    path.strip_prefix(root.as_slice())
-                        .is_some_and(|rest| rest.starts_with(b"/"))
-                };
-                patches.retain(|patch| {
-                    patch
-                        .old
-                        .as_deref()
-                        .or(patch.new.as_deref())
-                        .is_some_and(contains)
-                });
-                if patches
-                    .iter()
-                    .any(|patch| patch.new.as_deref().is_some_and(|path| !contains(path)))
-                {
-                    return Err("patch destination leaves the current directory".into());
-                }
-            }
-        }
-        let target = if args.cached {
-            ApplyTarget::Index
-        } else if args.index || args.three_way {
-            ApplyTarget::Both
-        } else {
-            ApplyTarget::Worktree
-        };
-        if args.three_way {
-            match repo.apply_three_way(&patches, args.cached, args.check)? {
-                ThreeWayApply::Recovered => return Ok(0),
-                ThreeWayApply::Merged { conflicts, modes } => {
-                    let mut err = io::stderr().lock();
-                    for (patch, mode) in patches.iter().zip(modes) {
-                        if mode == PatchMode::MissingBlob {
-                            err.write_all(
-                                b"error: repository lacks the necessary blob to perform 3-way merge.\n",
-                            )?;
-                        }
-                        if mode != PatchMode::Merged {
-                            err.write_all(b"Falling back to direct application...\n")?;
-                            continue;
-                        }
-                        let path = display_path(patch);
-                        err.write_all(b"Applied patch to '")?;
-                        err.write_all(&path)?;
-                        err.write_all(if conflicts.contains(&path) {
-                            b"' with conflicts.\n".as_slice()
-                        } else {
-                            b"' cleanly.\n"
-                        })?;
-                    }
-                    if !args.check && !conflicts.is_empty() {
-                        for path in &conflicts {
-                            err.write_all(b"U ")?;
-                            err.write_all(path)?;
-                            err.write_all(b"\n")?;
-                        }
-                        return Ok(1);
-                    }
-                }
-            }
-        } else {
-            repo.apply_patches(&patches, target, args.check)?;
-        }
-    }
-    if args.numstat {
-        for patch in &patches {
-            let stat = patch.stat();
-            let display = stat.new.or(stat.old).unwrap_or_default();
-            if stat.binary {
-                out.write_all(b"-\t-\t")?;
-            } else {
-                write!(out, "{}\t{}\t", stat.added, stat.removed)?;
-            }
-            write_entry_path(out, display, false, false)?;
-        }
-    }
-    if args.stat {
-        let changes = CommitDiff {
-            patch: Vec::new(),
-            stats: patches
-                .iter()
-                .map(|patch| {
-                    let stat = patch.stat();
-                    rgit_core::log_show::FileStat {
-                        path: display_path(patch),
-                        insertions: stat.added,
-                        deletions: stat.removed,
-                        binary_sizes: None,
-                    }
-                })
-                .collect(),
-        };
-        pretty::diff(out, &changes)?;
-    }
-    Ok(0)
-}
+mod apply;
 
 fn display_path(patch: &FilePatch) -> Vec<u8> {
     let stat = patch.stat();
