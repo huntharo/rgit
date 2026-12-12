@@ -3758,7 +3758,7 @@
       "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::fsck_distinguishes_missing_dependencies_from_dangling_objects"
     },
     "REQ-AUDIT-994": {
-      "statement": "In a blob-filtered clone, fsck treats objects promised by promisor-pack objects as expected absences and rev-list --missing reports match C Git, while --missing=allow-promisor is refused explicitly (upstream t0410).",
+      "statement": "In a blob-filtered clone, fsck accepts promised gaps and rev-list --objects matches C Git for --missing=print, --missing=allow-any and --missing=allow-promisor (upstream t0410).",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::filtered_clone_missing_objects_match_c_git"

@@ -1953,9 +1953,8 @@ fn raw_name(bytes: &[u8]) -> &std::ffi::OsStr {
 // ---------------------------------------------------------------------------
 
 // upstream=t0410
-/// In a blob-filtered clone, `rev-list --missing=print` reports the promised
-/// blobs as C Git does and fsck accepts the promisor gaps; the
-/// `allow-promisor` mode is refused explicitly (deferred).
+/// A filtered clone can report or omit promised blobs without fetching them.
+/// Both rev-list and fsck accept the gaps recorded by the promisor pack.
 #[test]
 fn filtered_clone_missing_objects_match_c_git() -> Result {
     let fixture = tempfile::tempdir()?;
@@ -1985,20 +1984,15 @@ fn filtered_clone_missing_objects_match_c_git() -> Result {
     for args in [
         &["rev-list", "--objects", "--missing=print", "HEAD"][..],
         &["rev-list", "--objects", "--missing=allow-any", "HEAD"],
+        &["rev-list", "--objects", "--missing=allow-promisor", "HEAD"],
         &["fsck"],
     ] {
         let a = run(Tool::Git, &clone, args)?;
+        assert!(a.status.success(), "{args:?}: {}", text(&a));
         let b = run(Tool::Rgit, &clone, args)?;
         assert_eq!(b.status.code(), a.status.code(), "{args:?}: {}", text(&b));
         assert_eq!(stdout(&b), stdout(&a), "{args:?}");
     }
-    let promisor = run(
-        Tool::Rgit,
-        &clone,
-        &["rev-list", "--objects", "--missing=allow-promisor", "HEAD"],
-    )?;
-    assert_eq!(promisor.status.code(), Some(128), "{}", text(&promisor));
-    assert!(promisor.stdout.is_empty());
     Ok(())
 }
 
