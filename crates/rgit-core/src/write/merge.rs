@@ -105,6 +105,45 @@ pub enum HistoryOutcome {
     Complete,
     Conflicted(Vec<Vec<u8>>),
     Paused,
+    /// A cherry-pick or rebase stopped (`--empty=stop`) on a commit whose
+    /// change is already in HEAD; `--skip`, `--continue` or `--abort` resume.
+    StoppedEmpty,
+}
+
+/// What cherry-pick and rebase do with a commit that becomes empty because
+/// its change is already in HEAD (`--empty`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyMode {
+    /// Skip the commit. For an explicit cherry-pick request, a commit that
+    /// was empty to begin with still stops, as in C Git.
+    Drop,
+    /// Record an empty commit with the original message and author.
+    Keep,
+    /// Stop with the commit's message and `CHERRY_PICK_HEAD` or rebase state.
+    Stop,
+}
+
+impl EmptyMode {
+    pub(super) fn token(self) -> &'static [u8] {
+        match self {
+            Self::Drop => b"empty-drop",
+            Self::Keep => b"empty-keep",
+            Self::Stop => b"empty-stop",
+        }
+    }
+
+    pub(super) fn decode_token(token: &[u8]) -> Option<Self> {
+        [Self::Drop, Self::Keep, Self::Stop]
+            .into_iter()
+            .find(|mode| mode.token() == token)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptyChoice {
+    Drop,
+    Keep,
+    Stop,
 }
 
 /// Strategy options shared by merge, rebase, cherry-pick and revert (`-X`).
@@ -231,6 +270,8 @@ pub struct ReplayOptions {
     pub no_commit: bool,
     /// `-X` options for every content merge of the sequence.
     pub strategy: StrategyOptions,
+    /// `--empty`; None keeps rgit's default of dropping such a pick.
+    pub empty: Option<EmptyMode>,
 }
 
 /// A replayed commit is incompatible with the requested mainline.
@@ -267,6 +308,8 @@ pub struct RebaseOptions<'a> {
     pub keep_empty: bool,
     pub update_refs: bool,
     pub strategy: StrategyOptions,
+    /// `--empty`; None drops a commit that becomes empty.
+    pub empty: Option<EmptyMode>,
 }
 
 use super::hooks::{self, Hook, HookCall};
@@ -499,6 +542,9 @@ impl Repository {
                 "replay requires cherry-pick or revert commits",
             ));
         }
+        if kind == HistoryKind::Revert && options.empty.is_some() {
+            return Err(Error::UnsupportedCapability("revert --empty"));
+        }
         if options.mainline == Some(0) {
             return Err(Error::UnsupportedCapability(
                 "mainline expects a number greater than zero",
@@ -517,6 +563,7 @@ impl Repository {
         state.mainline = options.mainline;
         state.no_commit = options.no_commit;
         state.strategy = options.strategy;
+        state.empty = options.empty;
         history.begin(&mut state)
     }
 
@@ -672,6 +719,7 @@ impl Repository {
         state.keep_empty = options.keep_empty;
         state.actions = actions;
         state.strategy = options.strategy;
+        state.empty = options.empty;
         if options.update_refs && (!up_to_date || sequence.is_some()) {
             history.plan_update_refs(&mut state)?;
         }
@@ -784,6 +832,15 @@ impl Repository {
                 }
                 if matches!(state.phase, Phase::Stopped(_)) && state.no_commit {
                     history.stage_resolution(&mut state)?;
+                } else if matches!(state.phase, Phase::Stopped(_))
+                    && history.empty_resolution(&state)?
+                {
+                    // C Git: an empty resolution is never committed by
+                    // --continue. Cherry-pick stops again; rebase drops it.
+                    if kind == HistoryKind::CherryPick {
+                        return Ok(HistoryOutcome::StoppedEmpty);
+                    }
+                    history.drop_empty(&mut state)?;
                 } else if matches!(state.phase, Phase::Stopped(_)) {
                     state.manual_merge_commit = kind == HistoryKind::Merge;
                     let message = if state.manual_merge_commit && history.hooks.is_some() {
@@ -942,6 +999,7 @@ impl State {
             mainline: None,
             no_commit: false,
             staged: None,
+            empty: None,
         }
     }
 
@@ -1485,7 +1543,19 @@ impl<'a> History<'a> {
                         "interrupted checkout; use --abort",
                     ));
                 }
-                Phase::Stopped(_) => return Ok(HistoryOutcome::Conflicted(self.conflicts()?)),
+                Phase::Stopped(_) => {
+                    let conflicts = self.conflicts()?;
+                    // A stop whose index equals HEAD is an empty stop; a stop
+                    // that rerere resolved completely is still a conflict.
+                    if conflicts.is_empty()
+                        && matches!(state.kind, HistoryKind::CherryPick | HistoryKind::Rebase)
+                        && self.indexed(&IndexSnapshot::read(&self.local.git)?)?
+                            == self.local.tree(Some(state.current))?
+                    {
+                        return Ok(HistoryOutcome::StoppedEmpty);
+                    }
+                    return Ok(HistoryOutcome::Conflicted(conflicts));
+                }
                 Phase::Paused(_) => return Ok(HistoryOutcome::Paused),
                 Phase::Publishing { result, .. } => {
                     let expected = state.head();
@@ -1877,30 +1947,37 @@ impl<'a> History<'a> {
             }
         }
         let worktree = self.write_tree(&plan.worktree)?;
+        let mut empty_stop = false;
         let result = if squash || conflict || merge_hooks.is_some() || state.no_commit {
             None
         } else if let Some(request) = &request {
-            Some(
-                if worktree == tree_id(&self.db, state.current)?
-                    && second.is_none()
-                    && !matches!(
-                        state.action(state.position),
-                        ReplayAction::Squash
-                            | ReplayAction::Reword
-                            | ReplayAction::Edit
-                            | ReplayAction::FixupEdit
-                            | ReplayAction::FixupReplace
-                    )
-                    && !state.replaying_root()
-                    && !self.keeps_empty(state, target)?
-                {
-                    state.current
-                } else {
+            let empty = worktree == tree_id(&self.db, state.current)?
+                && second.is_none()
+                && !matches!(
+                    state.action(state.position),
+                    ReplayAction::Squash
+                        | ReplayAction::Reword
+                        | ReplayAction::Edit
+                        | ReplayAction::FixupEdit
+                        | ReplayAction::FixupReplace
+                )
+                && !state.replaying_root();
+            match if empty {
+                self.empty_choice(state, target)?
+            } else {
+                EmptyChoice::Keep
+            } {
+                EmptyChoice::Drop => Some(state.current),
+                EmptyChoice::Keep => Some(
                     self.write_commit(state, worktree, second, request)?
                         .id
-                        .oid()
-                },
-            )
+                        .oid(),
+                ),
+                EmptyChoice::Stop => {
+                    empty_stop = true;
+                    None
+                }
+            }
         } else {
             Some(target)
         };
@@ -1908,7 +1985,7 @@ impl<'a> History<'a> {
         index_lock.sync_content()?;
         state.phase = Phase::Applying(worktree);
         self.write_state(state)?;
-        if !squash && (conflict || merge_hooks.is_some()) {
+        if !squash && (conflict || merge_hooks.is_some() || empty_stop) {
             self.stop_markers(
                 state,
                 &request
@@ -1946,7 +2023,7 @@ impl<'a> History<'a> {
         if squash {
             return self.finish_squash(state);
         }
-        failpoint(if conflict {
+        failpoint(if conflict || empty_stop {
             "integration.stopped"
         } else {
             "integration.after-index"
@@ -2000,15 +2077,80 @@ impl<'a> History<'a> {
             .collect())
     }
 
-    fn keeps_empty(&self, state: &State, target: Oid) -> Result<bool, Error> {
-        if !state.keep_empty || state.action(state.position).folds() {
+    /// Decide what happens to a replayed commit whose result equals HEAD.
+    /// A rebase keeps a commit that started empty under `--keep-empty` and
+    /// applies `--empty` to one that became empty. An explicit cherry-pick
+    /// `--empty=drop|stop` stops on a commit that started empty, as C Git
+    /// does; without `--empty` rgit drops both.
+    fn empty_choice(&self, state: &State, target: Oid) -> Result<EmptyChoice, Error> {
+        if state.action(state.position).folds() {
+            return Ok(EmptyChoice::Drop);
+        }
+        let started_empty = || -> Result<bool, Error> {
+            let change = replay_change(&self.db, state.kind, target, state.mainline)?;
+            let tree = |commit: Option<Oid>| match commit {
+                Some(commit) => tree_id(&self.db, commit),
+                None => Ok(ObjectId::empty_tree(self.local.hash()).oid()),
+            };
+            Ok(tree(change.base)? == tree(change.theirs)?)
+        };
+        let mode = |mode: Option<EmptyMode>| match mode {
+            Some(EmptyMode::Keep) => EmptyChoice::Keep,
+            Some(EmptyMode::Stop) => EmptyChoice::Stop,
+            Some(EmptyMode::Drop) | None => EmptyChoice::Drop,
+        };
+        Ok(match state.kind {
+            HistoryKind::Rebase if started_empty()? => {
+                if state.keep_empty {
+                    EmptyChoice::Keep
+                } else {
+                    EmptyChoice::Drop
+                }
+            }
+            HistoryKind::Rebase => mode(state.empty),
+            HistoryKind::CherryPick if state.empty == Some(EmptyMode::Drop) && started_empty()? => {
+                EmptyChoice::Stop
+            }
+            HistoryKind::CherryPick => mode(state.empty),
+            HistoryKind::Merge | HistoryKind::Revert => EmptyChoice::Drop,
+        })
+    }
+
+    /// Whether a stopped cherry-pick or rebase under `--empty=drop|stop` has
+    /// a fully merged index equal to HEAD's tree.
+    fn empty_resolution(&self, state: &State) -> Result<bool, Error> {
+        if !matches!(state.kind, HistoryKind::CherryPick | HistoryKind::Rebase)
+            || !matches!(state.empty, Some(EmptyMode::Drop | EmptyMode::Stop))
+            || state.no_commit
+            || state.action(state.position).folds()
+            || state.control().is_some()
+        {
             return Ok(false);
         }
-        let old_tree = match single_parent(&self.db, target)? {
-            Some(parent) => tree_id(&self.db, parent)?,
-            None => ObjectId::empty_tree(self.local.hash()).oid(),
-        };
-        Ok(old_tree == tree_id(&self.db, target)?)
+        self.local.check_head(&state.head(), Some(state.current))?;
+        let snapshot = IndexSnapshot::read(&self.local.git)?;
+        if self
+            .decode(&snapshot)?
+            .entries
+            .iter()
+            .any(|entry| entry.stage != 0)
+        {
+            return Ok(false);
+        }
+        Ok(self.indexed(&snapshot)? == self.local.tree(Some(state.current))?)
+    }
+
+    /// `rebase --continue` on an empty resolution: record no commit and
+    /// move to the next step.
+    fn drop_empty(&self, state: &mut State) -> Result<(), Error> {
+        if read(&self.local.git, state.kind.marker(), LIMIT)?.is_some()
+            && read(&self.local.git, state.kind.marker(), LIMIT)? != Some(state.marker_contents()?)
+        {
+            return Err(WorkflowError::Conflict(state.kind.marker().to_vec()).into());
+        }
+        self.repo.rerere_clear()?;
+        failpoint("integration.empty-before-drop")?;
+        self.advance(state, None)
     }
 
     fn conflicts(&self) -> Result<Vec<Vec<u8>>, Error> {

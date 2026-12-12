@@ -5,14 +5,18 @@ use std::{
     io::Read,
 };
 
-use rgit_kernel::oid::{HashKind, Oid};
+use rgit_kernel::{
+    merge::{self, BlobPlan, EntryPlan, MergeLabels, Stages},
+    oid::{HashKind, Oid},
+};
 
 use super::{
     LockFile, RefAction, RefEdit, RefExpectation, RefLog,
-    branch::{LocalRepository, boxed, parents, read},
-    object::{check_object_store, install_object},
+    branch::{LocalRepository, WorkflowError, boxed, parents, read},
+    object::{check_object_store, hash_object, install_object},
     switch::{
-        Checkout, IndexSnapshot, Leaf, Projection, Tree, indexed, tree_index, validate_names,
+        Checkout, IndexSnapshot, Leaf, Projection, Tree, encode_index, entry, indexed, tree_index,
+        validate_names,
     },
 };
 use crate::{
@@ -35,6 +39,31 @@ pub enum ApplyTarget {
     Worktree,
     Index,
     Both,
+}
+
+/// The result of [`Repository::apply_three_way`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum ThreeWayApply {
+    /// An interrupted apply was completed instead; the patch was not read.
+    Recovered,
+    /// The merge was published (or, with `check`, only planned). Conflicted
+    /// paths hold unmerged stages; `modes` follows the input file order.
+    Merged {
+        conflicts: Vec<Vec<u8>>,
+        modes: Vec<PatchMode>,
+    },
+}
+
+/// How `apply --3way` combined one file patch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchMode {
+    /// Merged with the preimage blob named on its `index` line.
+    Merged,
+    /// A new file applied directly.
+    Direct,
+    /// The preimage blob is missing (or the patch has no `index` line);
+    /// applied directly to the index content.
+    MissingBlob,
 }
 
 pub(super) struct PatchPlan {
@@ -132,6 +161,74 @@ impl Repository {
         let plan = PatchPlan::prepare(&local, patches, target)?;
         guard.confirm_ownership()?;
         plan.publish(&local, None)
+    }
+
+    /// `apply --3way`: rebuild each preimage from the blob its `index` line
+    /// names, apply the patch to it, and merge that result into the index
+    /// (`cached`) or into the index and worktree. Conflicts leave stages 1-3
+    /// and `merge.conflictStyle` markers. Like C Git, a file whose preimage
+    /// blob is missing falls back to direct application, and every modified
+    /// path must already be in the index. Nothing is written before the whole
+    /// patch has been planned.
+    pub fn apply_three_way(
+        &self,
+        patches: &[FilePatch],
+        cached: bool,
+        check: bool,
+    ) -> Result<ThreeWayApply, Error> {
+        let local = self.patch_repository()?;
+        local.preflight()?;
+        let guard = if check {
+            if read(&local.git, STATE, JOURNAL_LIMIT)?.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "interrupted apply; run apply to recover",
+                ));
+            }
+            None
+        } else {
+            let guard = LockFile::acquire_at(&local.git, GUARD)?;
+            if recover(&local)? {
+                return Ok(ThreeWayApply::Recovered);
+            }
+            Some(guard)
+        };
+        if !cached {
+            local.workdir()?;
+        }
+        let snapshot = IndexSnapshot::read(&local.git)?;
+        // An unmerged index is refused here, before any object is written.
+        let ours = indexed(&snapshot.decode(&local)?.entries)?;
+        let paths: BTreeSet<_> = patches
+            .iter()
+            .flat_map(|p| p.old.iter().chain(p.new.iter()))
+            .cloned()
+            .collect();
+        validate_names(&local, paths.iter().map(Vec::as_slice))?;
+        let merged = three_way(
+            self,
+            &local,
+            patches,
+            &ours,
+            MergeLabels {
+                ours: b"ours",
+                base: b"base",
+                theirs: b"theirs",
+            },
+            cached,
+            true,
+        )?;
+        snapshot.confirm(&local.git)?;
+        let outcome = ThreeWayApply::Merged {
+            conflicts: merged.conflicts,
+            modes: merged.modes,
+        };
+        let Some(guard) = guard else {
+            return Ok(outcome);
+        };
+        super::failpoint("apply.three-way-planned")?;
+        guard.confirm_ownership()?;
+        merged.plan.publish(&local, None)?;
+        Ok(outcome)
     }
 
     /// Resume a journal without reading another patch. Returns whether there
@@ -843,6 +940,242 @@ fn put_blob(
         slot.insert(data);
     }
     Ok(())
+}
+
+pub(super) struct ThreeWay {
+    pub(super) plan: PatchPlan,
+    pub(super) conflicts: Vec<Vec<u8>>,
+    /// How each file patch was combined, in input order.
+    pub(super) modes: Vec<PatchMode>,
+}
+
+/// Rebuild the patch's preimage from the blobs named on its `index`
+/// lines, apply the patch to it, and merge that result into `ours`.
+pub(super) fn three_way(
+    repo: &Repository,
+    local: &LocalRepository,
+    files: &[FilePatch],
+    ours: &Tree,
+    labels: MergeLabels<'_>,
+    index_only: bool,
+    fallback: bool,
+) -> Result<ThreeWay, Error> {
+    let hash = local.hash();
+    let db = local.store.object_database()?;
+    let mut session = crate::store::odb::ReadSession::new(&db);
+    let mut blobs = BTreeMap::<Oid, Vec<u8>>::new();
+    let load = |oid: Oid, blobs: &mut BTreeMap<Oid, Vec<u8>>| -> Result<Vec<u8>, Error> {
+        if let Some(data) = blobs.get(&oid) {
+            return Ok(data.clone());
+        }
+        let object = db.read(oid)?;
+        if object.kind != crate::store::ObjectKind::Blob {
+            return Err(Error::UnexpectedKind {
+                expected: ObjectKind::Blob,
+                actual: object.kind.into(),
+            });
+        }
+        blobs.insert(oid, object.data.clone());
+        Ok(object.data)
+    };
+    let mut base = Tree::new();
+    let mut modes = Vec::with_capacity(files.len());
+    for patch in files {
+        let Some(path) = &patch.old else {
+            let new = patch.new.as_ref().ok_or_else(bad_journal)?;
+            modes.push(if fallback && !ours.contains_key(new) {
+                PatchMode::Direct
+            } else {
+                PatchMode::Merged
+            });
+            continue;
+        };
+        // With `fallback`, a path must already be in the index, and a
+        // missing preimage blob applies that file directly: its base is the
+        // index content, so the merge takes the patched result as is.
+        let current = ours.get(path).copied();
+        if fallback && current.is_none() {
+            return Err(changed(path));
+        }
+        let preimage = match patch.ids.as_ref() {
+            // C Git applies a deletion directly.
+            _ if fallback && patch.new.is_none() => None,
+            Some((old, _)) if !old.iter().all(|&byte| byte == b'0') => {
+                session.resolve_prefix(old)?
+            }
+            _ => None,
+        };
+        let leaf = match (preimage, current) {
+            (Some(oid), _) => {
+                modes.push(PatchMode::Merged);
+                Leaf {
+                    oid,
+                    mode: patch.old_mode.unwrap_or(0o100644),
+                }
+            }
+            (None, Some(leaf)) if fallback => {
+                modes.push(if patch.new.is_none() {
+                    PatchMode::Direct
+                } else {
+                    PatchMode::MissingBlob
+                });
+                leaf
+            }
+            _ => {
+                return Err(Error::UnsupportedCapability(
+                    "three-way merge preimage blob is missing",
+                ));
+            }
+        };
+        base.insert(path.clone(), leaf);
+    }
+    let mut theirs = base.clone();
+    for patch in files {
+        let old = match &patch.old {
+            Some(path) => Some(theirs.remove(path).ok_or_else(|| changed(path))?),
+            None => None,
+        };
+        let name = patch
+            .new
+            .as_deref()
+            .or(patch.old.as_deref())
+            .ok_or_else(bad_journal)?;
+        let input = match old {
+            Some(leaf) => load(leaf.oid, &mut blobs)?,
+            None => Vec::new(),
+        };
+        let old_id = old.map_or(ObjectId::null(hash), |leaf| leaf.oid.into());
+        let data = patch.edit_blob(&input, name, old_id)?;
+        if let Some(path) = &patch.new {
+            let mode = patch
+                .new_mode
+                .or(old.map(|leaf| leaf.mode))
+                .unwrap_or(0o100644);
+            let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
+            blobs.insert(oid, data);
+            theirs.insert(path.clone(), Leaf { oid, mode });
+        } else if !data.is_empty() {
+            // A deletion must consume the whole preimage.
+            return Err(changed(name));
+        }
+    }
+    let style = repo.conflict_style()?;
+    let paths: BTreeSet<&Vec<u8>> = base
+        .keys()
+        .chain(ours.keys())
+        .chain(theirs.keys())
+        .collect();
+    let mut worktree = Tree::new();
+    let mut staged = Vec::<(Vec<u8>, Leaf, u8)>::new();
+    let mut conflicts = Vec::new();
+    for path in paths {
+        let stages = Stages {
+            base: base.get(path).copied(),
+            ours: ours.get(path).copied(),
+            theirs: theirs.get(path).copied(),
+        };
+        let mut conflict = |stages: Stages, staged: &mut Vec<(Vec<u8>, Leaf, u8)>| {
+            for (stage, leaf) in [(1, stages.base), (2, stages.ours), (3, stages.theirs)] {
+                if let Some(leaf) = leaf {
+                    staged.push((path.clone(), leaf, stage));
+                }
+            }
+            conflicts.push(path.clone());
+        };
+        match merge::resolve_entry(stages) {
+            EntryPlan::Resolved(leaf) => {
+                if let Some(leaf) = leaf {
+                    worktree.insert(path.clone(), leaf);
+                    staged.push((path.clone(), leaf, 0));
+                }
+            }
+            EntryPlan::Unmerged(stages) => {
+                conflict(stages, &mut staged);
+                if let Some(leaf) = stages.ours.or(stages.theirs) {
+                    worktree.insert(path.clone(), leaf);
+                }
+            }
+            EntryPlan::MergeBlob { mode, stages } => {
+                let side = |leaf: Option<Leaf>, blobs: &mut BTreeMap<Oid, Vec<u8>>| {
+                    leaf.map_or(Ok(Vec::new()), |leaf| load(leaf.oid, blobs))
+                };
+                let old = side(stages.base, &mut blobs)?;
+                let left = side(stages.ours, &mut blobs)?;
+                let right = side(stages.theirs, &mut blobs)?;
+                let outcome = merge::merge_blob_styled(&old, &left, &right, labels, style, 7)
+                    .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+                match outcome {
+                    BlobPlan::Clean(data) => {
+                        let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
+                        blobs.insert(oid, data);
+                        let leaf = Leaf { oid, mode };
+                        worktree.insert(path.clone(), leaf);
+                        staged.push((path.clone(), leaf, 0));
+                    }
+                    BlobPlan::Conflict(data) => {
+                        let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
+                        blobs.insert(oid, data);
+                        worktree.insert(path.clone(), Leaf { oid, mode });
+                        conflict(stages, &mut staged);
+                    }
+                    BlobPlan::BinaryConflict => {
+                        if let Some(leaf) = stages.ours {
+                            worktree.insert(path.clone(), leaf);
+                        }
+                        conflict(stages, &mut staged);
+                    }
+                }
+            }
+        }
+    }
+    validate_names(local, worktree.keys().map(Vec::as_slice))?;
+    // Objects before names: every blob the checkout or index names.
+    let needed: BTreeSet<Oid> = worktree
+        .values()
+        .chain(staged.iter().map(|(_, leaf, _)| leaf))
+        .map(|leaf| leaf.oid)
+        .collect();
+    for oid in needed {
+        if let Some(data) = blobs.get(&oid)
+            && install_object(&local.common, hash, ObjectKind::Blob, data)?.oid() != oid
+        {
+            return Err(store_corrupt("patch blob hash mismatch"));
+        }
+    }
+    let mut plan = if index_only {
+        let current = read(&local.git, b"index", INDEX_LIMIT)?;
+        let next = tree_index(local, current.as_deref(), &worktree)?;
+        PatchPlan {
+            before: Tree::new(),
+            after: Tree::new(),
+            index: Some((current, next)),
+            staged: worktree,
+            blobs: BTreeMap::new(),
+            private_images: false,
+        }
+    } else {
+        PatchPlan::checkout(local, ours.clone(), worktree)?
+    };
+    if !conflicts.is_empty() {
+        staged.sort_by(|left, right| (&left.0, left.2).cmp(&(&right.0, right.2)));
+        let entries = staged
+            .iter()
+            .map(|(path, leaf, stage)| {
+                let mut entry = entry(path, *leaf);
+                entry.stage = *stage;
+                entry
+            })
+            .collect::<Vec<_>>();
+        let (current, _) = plan.index.take().ok_or_else(bad_journal)?;
+        let version = local.index_version(current.as_deref())?;
+        let bytes = encode_index(hash, version, &entries)?;
+        plan.index = Some((current, bytes));
+    }
+    Ok(ThreeWay {
+        plan,
+        conflicts,
+        modes,
+    })
 }
 
 fn bad_journal() -> Error {

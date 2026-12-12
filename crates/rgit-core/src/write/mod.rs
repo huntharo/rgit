@@ -16,7 +16,7 @@
 mod am;
 pub use am::{AmAction, AmEmpty, AmOptions};
 mod apply;
-pub use apply::ApplyTarget;
+pub use apply::{ApplyTarget, PatchMode, ThreeWayApply};
 mod bisect;
 mod branch;
 mod branch_copy;
@@ -90,8 +90,8 @@ pub use lock::{
     RenameOutcomeUncertainError,
 };
 pub use merge::{
-    HistoryAction, HistoryKind, HistoryOutcome, MainlineError, MergePolicy, MergeSettings,
-    MergeStrategy, RebaseOptions, ReplayOptions, StrategyOptions,
+    EmptyMode, HistoryAction, HistoryKind, HistoryOutcome, MainlineError, MergePolicy,
+    MergeSettings, MergeStrategy, RebaseOptions, ReplayOptions, StrategyOptions,
 };
 pub use merge_tree::{MergeTree, MergeTreeMessage};
 pub use rebase::interactive::Runner as RebaseRunner;

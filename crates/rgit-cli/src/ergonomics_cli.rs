@@ -808,7 +808,7 @@ fn display_width(bytes: &[u8]) -> usize {
 
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("checkout_mode").args([
-    "create", "reset_branch", "detach", "ours", "theirs",
+    "create", "reset_branch", "detach", "ours", "theirs", "orphan",
 ])))]
 pub(crate) struct CheckoutArgs {
     #[arg(short, long, conflicts_with_all = ["checkout_mode", "force"])]
@@ -819,6 +819,10 @@ pub(crate) struct CheckoutArgs {
     reset_branch: Option<OsString>,
     #[arg(long, conflicts_with = "paths")]
     detach: bool,
+    /// Point HEAD at a new unborn branch, keeping (or projecting the start
+    /// point into) the index and worktree.
+    #[arg(long, value_name = "new-branch", conflicts_with = "paths")]
+    orphan: Option<OsString>,
     #[arg(short, long)]
     force: bool,
     #[arg(long, requires = "paths", conflicts_with = "target")]
@@ -882,12 +886,20 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
                 name: os_bytes(name)?,
                 start,
             }
+        } else if let Some(name) = &args.orphan {
+            SwitchTarget::Orphan {
+                name: os_bytes(name)?,
+                start: target,
+            }
         } else if args.detach {
             SwitchTarget::Detached(start)
         } else {
             SwitchTarget::Existing(target.ok_or("checkout requires a branch, revision or paths")?)
         };
         local.checkout(request, args.force)?;
+        if let Some(name) = &args.orphan {
+            eprintln!("Switched to a new branch '{}'", name.to_string_lossy());
+        }
     }
     Ok(0)
 }

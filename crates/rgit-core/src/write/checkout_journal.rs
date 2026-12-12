@@ -75,7 +75,7 @@ pub(super) fn save(
         put_field(&mut data, &old.encode()?)?;
         put_id(&mut data, old_id)?;
         put_field(&mut data, &new.head.encode()?)?;
-        put_id(&mut data, Some(new.id))?;
+        put_id(&mut data, new.id)?;
         match new.write_branch {
             None => data.push(0),
             Some(expected) => {
@@ -148,8 +148,12 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
     let old = head(&mut data, repo)?;
     let old_id = id(&mut data, repo)?;
     let new = head(&mut data, repo)?;
-    let new_id = id(&mut data, repo)?.ok_or_else(malformed)?;
+    // No object marks an orphan checkout, which leaves HEAD unborn.
+    let new_id = id(&mut data, repo)?;
     let mut write_branch = flag(&mut data)?.then(|| id(&mut data, repo)).transpose()?;
+    if new_id.is_none() && (write_branch.is_some() || !matches!(new, Head::Branch(_))) {
+        return Err(malformed());
+    }
     let label = field(&mut data)?.to_vec();
     let message = field(&mut data)?;
     let tracking = flag(&mut data)?
@@ -165,7 +169,7 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
     let _guard = repo.worktrees_lock()?;
     let actual = repo.head()?;
     let actual_id = repo.head_oid(&actual)?;
-    let published = actual == new && actual_id == Some(new_id);
+    let published = actual == new && actual_id == new_id;
     if !published && (actual != old || actual_id != old_id) {
         return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
     }
@@ -174,7 +178,7 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
         && let Some(expected) = write_branch
     {
         let current = repo.direct_ref(name)?;
-        if current == Some(new_id) {
+        if current.is_some() && current == new_id {
             // The files backend can publish the destination branch before HEAD.
             write_branch = None;
         } else if current != expected {
@@ -184,6 +188,7 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
     let new = Destination {
         head: new,
         id: new_id,
+        tree: new_id,
         write_branch,
         tracking,
         label,
@@ -191,7 +196,7 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
     repo.publish_tracking(&new, || {
         let project = || {
             if published {
-                repo.check_head(&new.head, Some(new.id))?;
+                repo.check_head(&new.head, new.id)?;
             }
             plan.replay_checkout(repo)
         };

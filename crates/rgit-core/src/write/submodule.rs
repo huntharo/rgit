@@ -733,7 +733,7 @@ fn integrate(
     };
     match outcome {
         HistoryOutcome::Complete | HistoryOutcome::UpToDate => Ok(()),
-        HistoryOutcome::Conflicted(_) | HistoryOutcome::Paused => {
+        HistoryOutcome::Conflicted(_) | HistoryOutcome::Paused | HistoryOutcome::StoppedEmpty => {
             Err(WorkflowError::Conflict(path.to_vec()).into())
         }
     }

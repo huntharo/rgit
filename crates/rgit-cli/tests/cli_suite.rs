@@ -65,6 +65,7 @@ mod merge_strategies_and_power_cmds;
 mod metadata_porcelain;
 mod notes_replace;
 mod operational_parity;
+mod orphan_apply3way_empty;
 mod pack_plumbing;
 mod pack_write;
 mod partial_clone_bundle_uri;
