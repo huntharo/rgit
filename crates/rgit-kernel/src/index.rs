@@ -2,6 +2,7 @@
 
 use crate::oid::{HashKind, Oid};
 use crate::{KernelError, buffer, path};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 const HEADER_LEN: usize = 12;
@@ -11,6 +12,32 @@ const ASSUME_VALID: u8 = 0x80;
 const NAME_MASK: u16 = 0x0fff;
 const SKIP_WORKTREE: u16 = 0x4000;
 const INTENT_TO_ADD: u16 = 0x2000;
+
+/// Insert into a canonical index ordered by raw path and stage. A resolved
+/// entry replaces the entire conflict, while conflict stages coexist with
+/// each other. Callers validate the path, payload and command policy first.
+pub fn insert_stage<T>(
+    rows: &mut BTreeMap<(Vec<u8>, u8), T>,
+    path: &[u8],
+    stage: u8,
+    value: T,
+) -> Result<(), KernelError> {
+    if stage > 3 {
+        return Err(KernelError::InvalidIndexEntry);
+    }
+    let mut key = (path.to_vec(), 0);
+    if stage == 0 {
+        for conflict in 1..=3 {
+            key.1 = conflict;
+            rows.remove(&key);
+        }
+    } else {
+        rows.remove(&key);
+    }
+    key.1 = stage;
+    rows.insert(key, value);
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Version {

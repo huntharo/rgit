@@ -43,6 +43,8 @@ jobs:
       - name: Build axiom audit
         working-directory: formal/spec
         run: lake build RgitSpec.Audit
+      - name: Exercise evidence gates
+        run: python3 formal/spec/test_evidence.py
       - name: Verify requirements ledger
         env:
           BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}

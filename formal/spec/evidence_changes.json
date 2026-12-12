@@ -1,0 +1,322 @@
+{
+  "REQ-DAG-360": {
+    "from": "RgitSpec.Queries.symmetric_range_excludes_common",
+    "reason": "Compare revision results with independently computed ancestor sets.",
+    "to": "crates/rgit-cli/tests/queries_sparse.rs::seeded_revision_ranges_match_independent_ancestor_sets"
+  },
+  "REQ-DAG-361": {
+    "from": "RgitSpec.Queries.symmetric_range_includes_either_side",
+    "reason": "Compare revision results with independently computed ancestor sets.",
+    "to": "crates/rgit-cli/tests/queries_sparse.rs::seeded_revision_ranges_match_independent_ancestor_sets"
+  },
+  "REQ-DAG-364": {
+    "from": "RgitSpec.TreePlumbing.doubling_series_doubles_candidate_budget",
+    "reason": "Measure candidate probes on colliding series at three scales.",
+    "to": "crates/rgit-core/src/range_diff.rs::patch_candidate_work_is_bounded_under_deliberate_key_collisions"
+  },
+  "REQ-FS-410": {
+    "from": "RgitSpec.HistorySearch.unchanged_count_is_rejected",
+    "reason": "Compare equal-count edits to count-changing edits through Pickaxe.matches.",
+    "to": "crates/rgit-core/src/history_filter.rs::pickaxe_scans_each_blob_once_and_skips_equal_subtrees"
+  },
+  "REQ-FS-440": {
+    "from": "RgitSpec.InspectionOutput.check_failure_sets_bit",
+    "to": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::diff_check_honors_core_whitespace_and_attributes",
+    "reason": "Compare whitespace diagnostics and command status."
+  },
+  "REQ-FS-441": {
+    "from": "RgitSpec.InspectionOutput.standalone_difference_is_one",
+    "to": "crates/rgit-cli/tests/history_diff_ergonomics.rs::standalone_diff_matches_git_outside_a_repository",
+    "reason": "Compare standalone command exit status with Git."
+  },
+  "REQ-IDX-364": {
+    "from": "RgitSpec.TreePlumbing.publication_is_whole",
+    "reason": "Check index files at real publication cuts.",
+    "to": "crates/rgit-cli/tests/tree_plumbing.rs::index_publication_recovers_after_errors_and_a_crash"
+  },
+  "REQ-IDX-365": {
+    "from": "RgitSpec.TreePlumbing.stale_index_preserves_old",
+    "reason": "Race an independent writer.",
+    "to": "crates/rgit-cli/tests/tree_plumbing.rs::index_compare_and_swap_preserves_a_competing_c_git_update"
+  },
+  "REQ-IDX-366": {
+    "from": "RgitSpec.TreePlumbing.unavailable_object_preserves_old",
+    "reason": "Check missing-object refusal.",
+    "to": "crates/rgit-cli/tests/tree_plumbing.rs::read_tree_preserves_file_directory_stages_and_write_tree_checks_objects"
+  },
+  "REQ-IDX-580": {
+    "from": "RgitSpec.Submodule.ignore_untracked_never_reports_untracked",
+    "to": "crates/rgit-cli/tests/submodules.rs::gitlink_status_and_diff_states_match_git",
+    "reason": "Compare observed gitlink states with Git under the ignore modes."
+  },
+  "REQ-IDX-864": {
+    "from": "RgitSpec.ResolveUndo.rebuild_discards_records",
+    "reason": "Exercise resolution and rebuild through real index commands.",
+    "to": "crates/rgit-cli/tests/plumbing_and_reuc.rs::resolve_undo_records_interoperate_across_formats_and_index_versions"
+  },
+  "REQ-MERGE-485": {
+    "from": "RgitSpec.Merge.unedited_side_yields_other",
+    "reason": "Compare strategy outcomes with Git on independently edited files.",
+    "to": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::merge_strategies_and_options_match_c_git"
+  },
+  "REQ-OBJ-375": {
+    "from": "RgitSpec.SigningWorktree.accepted_signature_needs_git_and_valid_key",
+    "reason": "The premise repeated the conclusion. Exercise signer namespace and validity refusals.",
+    "to": "crates/rgit-cli/tests/signing_worktree.rs::ssh_signing_round_trips_with_git_across_object_and_reference_formats"
+  },
+  "REQ-OBJ-447": {
+    "from": "RgitSpec.Interactive.status_and_exit_must_agree",
+    "reason": "Exercise the external verifier protocol instead of projecting boolean flags.",
+    "to": "crates/rgit-cli/tests/signing_worktree.rs::mock_gpg_and_gpgsm_across_object_and_reference_formats"
+  },
+  "REQ-OBJ-910": {
+    "from": "RgitSpec.RefFormat.equals_notequals_complement",
+    "to": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::for_each_ref_atoms_match_git",
+    "reason": "Compare both equality condition formats against Git on real refs."
+  },
+  "REQ-OBJ-919": {
+    "from": "RgitSpec.AlternatesAtomic.stores_beyond_the_bound_list_nothing",
+    "to": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_chain_nesting_cycles_and_syntax_match_git",
+    "reason": "Traverse actual object-store chains through the depth boundary."
+  },
+  "REQ-OBJ-920": {
+    "from": "RgitSpec.AlternatesAtomic.contributing_stores_are_bounded",
+    "to": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_chain_nesting_cycles_and_syntax_match_git",
+    "reason": "Traverse actual object-store chains through the depth boundary."
+  },
+  "REQ-REFTABLE-007": {
+    "from": "RgitSpec.RefMigration.source_selected_before_publish",
+    "reason": "Compare real snapshots across interruption instead of assuming equal snapshots.",
+    "to": "crates/rgit-cli/tests/reftable_parity_porcelain_v2.rs::migration_crash_observes_complete_snapshot_whichever_backend_is_selected"
+  },
+  "REQ-REFTABLE-008": {
+    "from": "RgitSpec.RefMigration.complete_snapshot_at_every_phase",
+    "reason": "Compare real snapshots across interruption instead of assuming equal snapshots.",
+    "to": "crates/rgit-cli/tests/reftable_parity_porcelain_v2.rs::migration_crash_observes_complete_snapshot_whichever_backend_is_selected"
+  },
+  "REQ-TRANSPORT-001": {
+    "from": "RgitSpec.Transport.forbidden_execution_cannot_dial",
+    "reason": "Exercise preflight before dialing.",
+    "to": "crates/rgit-cli/tests/transport_http.rs::execution_capabilities_refuse_before_dial_or_write"
+  },
+  "REQ-TRANSPORT-002": {
+    "from": "RgitSpec.Transport.denied_rewrite_cannot_dial",
+    "reason": "Exercise actual endpoint rewrites.",
+    "to": "crates/rgit-cli/tests/transport_external_ssh.rs::refused_destinations_and_rewrites_never_spawn"
+  },
+  "REQ-TRANSPORT-004": {
+    "from": "RgitSpec.Transport.failed_precondition_stops_publication",
+    "reason": "Observe published state around CAS and interrupted fetch.",
+    "to": "crates/rgit-cli/tests/transport_http.rs::fetch_cas_and_crash_visibility_have_independent_git_observers"
+  },
+  "REQ-TRANSPORT-014": {
+    "from": "RgitSpec.Transport.local_transport_cannot_dial",
+    "reason": "Exercise local endpoint policy.",
+    "to": "crates/rgit-cli/tests/transport_local.rs::local_endpoint_policy_refuses_helpers_hooks_and_ancestor_discovery"
+  },
+  "REQ-TRANSPORT-015": {
+    "from": "RgitSpec.Transport.indexed_shallow_commit_has_cut",
+    "reason": "Compare shallow boundary changes with Git.",
+    "to": "crates/rgit-cli/tests/transport_http.rs::smart_http_shallow_fetch_interoperates_with_c_git"
+  },
+  "REQ-TRANSPORT-016": {
+    "from": "RgitSpec.Transport.old_cut_removed_after_index",
+    "reason": "Compare shallow boundary changes with Git.",
+    "to": "crates/rgit-cli/tests/transport_http.rs::smart_http_shallow_fetch_interoperates_with_c_git"
+  },
+  "REQ-TRANSPORT-017": {
+    "from": "RgitSpec.Transport.lease_requires_expected_value",
+    "to": "crates/rgit-cli/tests/transport_local.rs::local_update_prune_push_and_lease_match_c_git",
+    "reason": "Compare accepted and refused leases with C Git."
+  },
+  "REQ-TRANSPORT-029": {
+    "from": "RgitSpec.Transport.local_command_requires_repository_trust",
+    "to": "crates/rgit-cli/tests/config_execution.rs::repository_settings_cannot_grant_execution_trust_to_a_git_pointer",
+    "reason": "Check repository-local trust restrictions at dispatch."
+  },
+  "REQ-TRANSPORT-031": {
+    "from": "RgitSpec.Transport.quote_fragment_for_apostrophe",
+    "reason": "Check complete quoted word round trips.",
+    "to": "crates/rgit-kernel/tests/ssh_argv.rs::ssh_byte_classes_and_shell_word_round_trip"
+  },
+  "REQ-TRANSPORT-580": {
+    "from": "RgitSpec.Submodule.file_needs_an_explicit_allow",
+    "reason": "Check transport decisions through the submodule entry point.",
+    "to": "crates/rgit-cli/tests/submodules.rs::submodule_transports_follow_git_protocol_policy"
+  },
+  "REQ-TRANSPORT-581": {
+    "from": "RgitSpec.Submodule.user_policy_never_admits_a_submodule_transport",
+    "reason": "Check transport decisions through the submodule entry point.",
+    "to": "crates/rgit-cli/tests/submodules.rs::submodule_transports_follow_git_protocol_policy"
+  },
+  "REQ-TRANSPORT-924": {
+    "from": "RgitSpec.AlternatesAtomic.atomic_is_all_or_nothing",
+    "to": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::seeded_atomic_push_simulation_never_publishes_a_partial_batch",
+    "reason": "Observe ref batches across independently generated scenarios."
+  },
+  "REQ-TRANSPORT-926": {
+    "from": "RgitSpec.AlternatesAtomic.atomic_local_rejection_sends_nothing",
+    "to": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::push_atomic_is_all_or_nothing_against_every_receiver",
+    "reason": "Observe local rejection, the failure report and all receiver refs."
+  },
+  "REQ-WRITE-358": {
+    "from": "RgitSpec.CommitGraph.loose_copy_survives_publication_interruptions",
+    "reason": "Check object availability after interrupted repacks.",
+    "to": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::geometric_repack_interruption_keeps_all_objects_readable"
+  },
+  "REQ-WRITE-360": {
+    "from": "RgitSpec.Queries.dirty_sparse_leaf_survives",
+    "reason": "Exercise dirty file protection on APFS.",
+    "to": "crates/rgit-cli/tests/queries_sparse.rs::native_apfs_live_and_final_unmap_sparse_checkout_refuses_dirty_file"
+  },
+  "REQ-WRITE-361": {
+    "from": "RgitSpec.Queries.sparse_interruption_keeps_recovery_intent",
+    "reason": "Reopen after sparse publication cuts.",
+    "to": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_recovers_each_publication_boundary_from_fresh_process"
+  },
+  "REQ-WRITE-364": {
+    "from": "RgitSpec.TreePlumbing.retry_converges",
+    "to": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::checkout_index_recovers_before_and_after_worktree_publication",
+    "reason": "Interrupt checkout around worktree publication and retry."
+  },
+  "REQ-WRITE-365": {
+    "from": "RgitSpec.TreePlumbing.merge_writes_only_objects",
+    "reason": "Inspect merge-tree effects in repositories.",
+    "to": "crates/rgit-cli/tests/tree_plumbing.rs::merge_tree_interoperates_in_bare_and_worktree_repositories"
+  },
+  "REQ-WRITE-370": {
+    "from": "RgitSpec.Investigation.replay_accepts_old_or_published",
+    "to": "crates/rgit-cli/tests/investigation_interchange.rs::bisect_recovers_each_persisted_transition_in_a_fresh_process",
+    "reason": "Reopen the actual bisect journal in a fresh process at each transition."
+  },
+  "REQ-WRITE-371": {
+    "from": "RgitSpec.Investigation.replay_preserves_foreign_state",
+    "to": "crates/rgit-cli/tests/investigation_interchange.rs::bisect_process_abort_leaves_locks_and_replays_without_clobbering_foreign_changes",
+    "reason": "Exercise interference after a process abort."
+  },
+  "REQ-WRITE-375": {
+    "from": "RgitSpec.SigningWorktree.prune_preserves_locked_present_and_recent",
+    "to": "crates/rgit-cli/tests/signing_worktree.rs::worktree_lifecycle_matches_independent_git",
+    "reason": "Compare real worktree retention and pruning with Git."
+  },
+  "REQ-WRITE-376": {
+    "from": "RgitSpec.SigningWorktree.move_reverse_link_follows_directory",
+    "to": "crates/rgit-cli/tests/signing_worktree.rs::signed_objects_and_worktrees_recover_at_publication_cuts",
+    "reason": "Interrupt move before and after rename, then repair the registration."
+  },
+  "REQ-WRITE-380": {
+    "from": "RgitSpec.PatchExchange.replay_old_or_published",
+    "to": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::interrupted_apply_and_am_recover_from_each_publication_phase",
+    "reason": "Compare applied contents and index trees after journal recovery."
+  },
+  "REQ-WRITE-381": {
+    "from": "RgitSpec.PatchExchange.replay_refuses_foreign",
+    "to": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::apply_and_am_preserve_foreign_journal_state",
+    "reason": "Change the tracked file or HEAD after journal preparation and check refusal and preservation."
+  },
+  "REQ-WRITE-382": {
+    "from": "RgitSpec.PatchExchange.published_mail_is_not_replayed",
+    "to": "crates/rgit-cli/tests/wave6_dst.rs::am_process_abort_after_ref_publication_does_not_replay_the_commit_twice",
+    "reason": "Check mailbox ancestry after reopening a published commit."
+  },
+  "REQ-WRITE-383": {
+    "from": "RgitSpec.PatchExchange.foreign_tip_is_never_replayed",
+    "to": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::apply_and_am_preserve_foreign_journal_state",
+    "reason": "Change the tracked file or HEAD after journal preparation and check refusal and preservation."
+  },
+  "REQ-WRITE-384": {
+    "from": "RgitSpec.PatchExchange.failed_batch_expectation_prevents_publication",
+    "reason": "Compare ref batches against an independent map.",
+    "to": "crates/rgit-cli/tests/wave6_mbt.rs::seeded_notes_and_ref_batches_match_independent_maps"
+  },
+  "REQ-WRITE-410": {
+    "from": "RgitSpec.HistorySearch.published_fold_advances_without_republication",
+    "to": "crates/rgit-cli/tests/history_search_autosquash.rs::autosquash_interrupted_publication_restarts_without_repeating_fold",
+    "reason": "Compare post-interruption tip with a clean independent autosquash."
+  },
+  "REQ-WRITE-411": {
+    "from": "RgitSpec.HistorySearch.foreign_ref_cannot_resume_fold",
+    "to": "crates/rgit-cli/tests/history_search_autosquash.rs::autosquash_interrupted_publication_restarts_without_repeating_fold",
+    "reason": "Replace the expected ref with an independent update while rebase is interrupted."
+  },
+  "REQ-WRITE-430": {
+    "from": "RgitSpec.Ergonomics.replay_refuses_foreign_image",
+    "to": "crates/rgit-cli/tests/workflow_ergonomics.rs::checkout_retry_preserves_an_edit_after_journal_publication",
+    "reason": "Observe refusal and preservation after a competing worktree edit."
+  },
+  "REQ-WRITE-431": {
+    "from": "RgitSpec.Ergonomics.replay_accepts_published_image_once",
+    "to": "crates/rgit-cli/tests/workflow_ergonomics.rs::ergonomic_write_journals_recover_in_all_layouts",
+    "reason": "Check checkout retries and commit-all publication cuts across hash and ref formats."
+  },
+  "REQ-WRITE-432": {
+    "from": "RgitSpec.Ergonomics.unpublished_commit_cannot_publish_index",
+    "to": "crates/rgit-cli/tests/workflow_ergonomics.rs::ergonomic_write_journals_recover_in_all_layouts",
+    "reason": "Check checkout retries and commit-all publication cuts across hash and ref formats."
+  },
+  "REQ-WRITE-471": {
+    "from": "RgitSpec.RepositoryLifecycle.quarantine_keeps_original_store",
+    "reason": "Observe actual quarantine cuts.",
+    "to": "crates/rgit-cli/tests/fast_io.rs::fast_import_aborts_at_quarantine_and_verified_pack_cuts"
+  },
+  "REQ-WRITE-485": {
+    "from": "RgitSpec.Merge.squash_never_moves_head_or_writes_merge_head",
+    "reason": "Observe index and HEAD state after squash.",
+    "to": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::squash_merge_stages_without_merge_head_and_commit_consumes_squash_msg"
+  },
+  "REQ-WRITE-486": {
+    "from": "RgitSpec.Merge.squash_recovery_converges",
+    "reason": "Run crash recovery instead of selecting a hard-coded final view.",
+    "to": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::interrupted_squash_recovers_with_continue_or_abort"
+  },
+  "REQ-WRITE-496": {
+    "from": "RgitSpec.Filter.required_failure_refuses",
+    "reason": "Exercise filter failures at the publication boundary.",
+    "to": "crates/rgit-cli/tests/filter_drivers.rs::process_failures_preserve_data_or_refuse_before_index_publication"
+  },
+  "REQ-WRITE-497": {
+    "from": "RgitSpec.Filter.optional_failure_preserves_input",
+    "reason": "Exercise filter failures at the publication boundary.",
+    "to": "crates/rgit-cli/tests/filter_drivers.rs::process_failures_preserve_data_or_refuse_before_index_publication"
+  },
+  "REQ-WRITE-498": {
+    "from": "RgitSpec.Filter.replay_only_installs_prepared_image",
+    "to": "crates/rgit-cli/tests/filter_drivers.rs::filtered_checkout_recovery_publishes_the_exact_smudged_image",
+    "reason": "Check recovered bytes after interrupted filtered checkout."
+  },
+  "REQ-WRITE-503": {
+    "from": "RgitSpec.Interactive.patch_selection_requires_captured_preimage",
+    "to": "crates/rgit-cli/tests/interactive_workflows.rs::native_apfs_interactive_patch_and_rebase_gates",
+    "reason": "Race a real preimage change at interactive publication on macOS."
+  },
+  "REQ-WRITE-506": {
+    "from": "RgitSpec.Interactive.exec_requires_trust_and_records_successor",
+    "to": "crates/rgit-cli/tests/interactive_workflows.rs::interactive_rebase_exec_is_not_retried_after_interruption",
+    "reason": "Exercise durable retirement at interruption. Companion trust and literal-command cases cover refusal."
+  },
+  "REQ-WRITE-580": {
+    "from": "RgitSpec.Submodule.accepted_strategies_run_no_program",
+    "to": "crates/rgit-cli/tests/submodules.rs::hostile_gitmodules_are_refused_before_any_write",
+    "reason": "Exercise a command update value through the actual parser."
+  },
+  "REQ-WRITE-893": {
+    "from": "RgitSpec.Investigation.expired_ref_requires_retained_log",
+    "to": "crates/rgit-cli/tests/metadata_porcelain.rs::reflog_expire_crash_preserves_observable_log_and_allows_retry",
+    "reason": "Observe log and reference state after an interrupted expiry."
+  },
+  "REQ-WRITE-933": {
+    "from": "RgitSpec.AlternatesAtomic.visible_dissociated_clone_has_no_alternates",
+    "reason": "Observe private destination visibility across failpoints.",
+    "to": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::dissociate_failpoints_keep_the_destination_private"
+  },
+  "REQ-WRITE-980": {
+    "from": "RgitSpec.Transport.fetch_head_names_published_refs",
+    "reason": "Observe fetch publication cuts instead of defining the phase ranks.",
+    "to": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_head_and_fetch_reflog_failpoints_recover_after_lock_removal"
+  },
+  "REQ-WRITE-983": {
+    "from": "RgitSpec.Transport.published_ref_was_logged_first",
+    "reason": "Observe fetch publication cuts instead of defining the phase ranks.",
+    "to": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_head_and_fetch_reflog_failpoints_recover_after_lock_removal"
+  }
+}

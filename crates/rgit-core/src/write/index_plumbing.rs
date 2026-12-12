@@ -518,7 +518,7 @@ impl Repository {
                             )
                             .into());
                         }
-                        add_stage(&mut rows, path, leaf, stage);
+                        insert_stage(&mut rows, path, leaf, stage)?;
                     }
                 }
                 IndexEdit::Worktree { path, executable } => {
@@ -888,8 +888,15 @@ fn insert(rows: &mut IndexRows, path: &[u8], leaf: Leaf, add: bool) -> Result<()
     if !add && !(0..=3).any(|stage| rows.contains_key(&(path.to_vec(), stage))) {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }
-    remove_path(rows, path);
-    add_stage(rows, path, leaf, 0);
+    insert_stage(rows, path, leaf, 0)
+}
+
+fn insert_stage(rows: &mut IndexRows, path: &[u8], leaf: Leaf, stage: u8) -> Result<(), Error> {
+    let value = StoredEntry::from(rgit_kernel::index::Entry {
+        stage,
+        ..entry(path, leaf)
+    });
+    rgit_kernel::index::insert_stage(rows, path, stage, value)?;
     Ok(())
 }
 

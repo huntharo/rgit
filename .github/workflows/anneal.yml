@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-  # The nightly run always verifies every root and runs every mutant.
+  # Main, nightly and manual runs always verify every root and run every mutant.
   schedule:
     - cron: '17 7 * * *'
   workflow_dispatch:
@@ -55,14 +55,28 @@ jobs:
         if: steps.paths.outputs.run == 'true'
         run: |
           mkdir -p target/anneal-receipts
-          cargo anneal verify --request formal/anneal/request.json --receipt-out target/anneal-receipts/kernel.json
-          cargo anneal inspect target/anneal-receipts/kernel.json
+          cargo anneal verify --request formal/anneal/request.json \
+            --receipt-out target/anneal-receipts/kernel.json --artifacts target/anneal-artifacts
+          cargo anneal inspect target/anneal-receipts/kernel.json \
+            --verify-artifacts target/anneal-artifacts --require-exact-artifacts \
+            --unknown-fields deny --require-untainted --require-containment \
+            --require-kernel-replay 1 --allowed-axioms Classical.choice,Quot.sound,propext
+          python3 formal/anneal/check_receipt.py target/anneal-receipts/kernel.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always() && steps.paths.outputs.run == 'true'
         with:
           name: anneal-receipts-v3
           path: target/anneal-receipts/kernel.json
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: success() && steps.paths.outputs.run == 'true'
+        with:
+          name: anneal-artifacts-v3
+          path: target/anneal-artifacts/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
 
   mutations:
     name: Reject kernel mutations (${{ matrix.shard }})
@@ -105,3 +119,4 @@ jobs:
           name: anneal-mutants-shard-${{ strategy.job-index }}
           path: target/anneal-receipts/*.json
           if-no-files-found: ignore
+          retention-days: 7

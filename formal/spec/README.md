@@ -12,14 +12,23 @@ external Lake dependencies. The checker validates the [v1 ledger](requirements.j
 requires ledger theorem names to resolve to theorem declarations in the model,
 and checks the transitive dependencies of every model declaration against Lean's
 three standard axioms. It also rejects proof placeholders and explicit axiom
-declarations in Lean source. CI supplies a base revision so previously proven
-IDs cannot be deleted or downgraded.
+declarations in Lean source. CI supplies a base revision to protect both tested and proven
+contracts. A reviewed change from a model theorem to an executable test
+requires an exact entry in [evidence_changes.json](evidence_changes.json).
+That exception cannot waive a later loss of the test.
 
 Each ledger row records the requirement, evidence tier and status. A `proven`
 row refers to a Lean theorem over the model. A `tested` row names an
 existing Rust oracle. The checker verifies its source symbol. The repository's
 Rust CI runs the oracle on the applicable platform. A `specified` row records
 the evidence still needed.
+
+The [bridge](Bridge.lean) evaluates the definitions used by the proofs.
+After changing a model, regenerate and review its expected outputs with
+`(cd formal/spec && lake env lean --run Bridge.lean > model-vectors.txt)`.
+The checker rejects stale output. The [Rust tests](../../crates/rgit-kernel/tests/model_bridge.rs)
+compare actual kernel results to those vectors. These comparisons are bounded
+by the enumerations in the bridge.
 
 ## Model boundaries
 
@@ -31,7 +40,7 @@ the evidence still needed.
   enumerates potential dominators to give an executable reference for faster
   implementations.
 - **Path safety** checks byte components, including Windows and HFS+ metadata
-  aliases. Its descent proof assumes that every directory observation is made
+  aliases, and rejects every raw trailing dot or space. Its descent proof assumes that every directory observation is made
   relative to a held root. The model covers the repository metadata and
   traversal rules. Full platform filename validity is a separate concern.
 - **Index** models v2/v3 entries after decoding. A conflict-stage insertion may
@@ -46,10 +55,6 @@ the evidence still needed.
   atomic file publication. Physical durability of third-party objects,
   partial reflog appends, and atomic identity enforcement by actual syscalls
   remain OS-boundary obligations.
-- **Submodule** models the protocol allow decision for a transport a
-  submodule operation starts, the gitlink changes status reports under each
-  ignore mode, and the refusal of command `update` strategies. URL parsing,
-  module repository I/O and the transport are covered by Rust oracles.
 - **Reftable** models prefix-coded key streams including restarts, sorted unique
   ref keys and compaction using newest-first stack order. It retains tombstones
   to preserve lookup when compacting part of a stack. Block framing, binary

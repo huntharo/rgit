@@ -36,9 +36,7 @@ and are never cancelled or replaced.
   - `rust-tests`: the four `Test (...)` jobs skip toolchain setup and
     `cargo test` only when every changed path is under `docs/` or is a
     top-level `*.md` file. No Rust test reads those files.
-  - `anneal`: `Verify kernel MIR (Profile v2)` classifies pull requests and
-    single-commit pushes to `main` (diffed against the push's `before`
-    commit; forced, multi-commit or unreadable pushes run in full):
+  - `anneal`: `Verify kernel MIR (Profile v2)` classifies pull requests only.
     - full (every root, all mutants): `formal/anneal/`, `.cargo/`,
       `.github/workflows/anneal.yml`, the workspace `Cargo.toml` or
       `Cargo.lock`, a root `rust-toolchain` file, the classifier itself,
@@ -51,7 +49,7 @@ and are never cancelled or replaced.
       changed source or its importers, every mutant runs;
     - skipped: nothing above changed, including kernel tests and unverified
       kernel modules.
-    A nightly schedule (07:17 UTC) and manual runs always verify in full.
+    Every push to `main`, the nightly schedule (07:17 UTC) and manual runs verify in full.
 - The `Workspace policy and LOC` job runs the classifier self-test.
 
 ## Test binaries

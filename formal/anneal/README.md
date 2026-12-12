@@ -1,7 +1,7 @@
 # rgit-kernel MIR verification
 
 The selected unit uses Anneal MIR Profile v2 on `x86_64-unknown-linux-gnu`.
-It states these 54 properties for all 256 inputs to each byte function.
+It selects 54 byte functions and one two-word arithmetic routine.
 Each call returns the specified value with caller memory unchanged.
 
 | Root | Return property |
@@ -28,6 +28,7 @@ Each call returns the specified value with caller memory unchanged.
 | `object::reflog_message_byte` | Reflog messages keep every byte except NUL and the four collapsed whitespace bytes. |
 | `oid::hex_byte` | The byte's base-16 digits select its two lowercase ASCII characters. |
 | `oid::hex_digit` | Decimal digits and lowercase a–f decode to 0–15. Other bytes return 255. |
+| `pack::checked_delta_base` | Given two u64 inputs, return the earlier position whose sum with the positive distance equals the current offset and which lies at or after byte 12. Return zero if none exists. |
 | `pack::entry_type` | Bits 4–6 give the packed object type. |
 | `pack::size_nibble` | The low four bits give the first packed size digit. |
 | `pack::valid_size_shift` | Only shifts below 64 can place a digit in a 64-bit size. |
@@ -65,7 +66,27 @@ The specification admits every valid input without additional caller
 preconditions. The proof runs Anneal's symbolic executor over the captured
 bodies. Lean kernel reduction checks its return and value obligations at each
 byte, and the bundled soundness theorem establishes the corresponding MIR
-behavior. The full validators, codecs, DAG traversal, write planner and I/O
+behavior.
+
+For `pack::checked_delta_base`, `checkDeltaTree` follows the captured
+branches for all 18 combinations of three facts. The distance is zero or
+positive, its comparison with the offset has three outcomes, and the
+mathematical difference compares with byte 12 in three ways. Some combinations
+are unreachable. `checkDeltaTree_sound` maps every u64 pair to one of these
+regions and proves that acceptance implies the concrete `checkTree` result
+for the unbounded specification. It checks each value obligation along the
+path, including temporary copies, and requires a non-underflowing subtraction
+for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
+all six integer comparisons are supported on the three pairs.
+
+The scalar Rust routine uses expression branches to avoid intermediate unit
+assignments and enum discriminants. The pinned V2 symbolic executor rejects
+`Rvalue.discriminant`, so the typed `delta_base` adapter remains a separate
+Rust test obligation. Unsupported expressions, calls and cuts cannot produce
+a passing certificate. The symbolic proof uses the standard axioms
+`Classical.choice`, `propext` and `Quot.sound`.
+
+The full validators, codecs, DAG traversal, write planner and I/O
 lifecycle are outside this selected unit. The scheme and tree mode inputs
 are Rust discriminants. Kernel tests also exercise the typed callers to
 check the mapping to those bytes. Merge's entry-mode reconciliation,
@@ -81,16 +102,23 @@ cargo +1.100.1 install --locked --version '=0.2.0-alpha.16' cargo-anneal
 cargo anneal setup --clear-old
 mkdir -p target/anneal-receipts
 cargo anneal verify --request formal/anneal/request.json \
-  --receipt-out target/anneal-receipts/kernel.json
-cargo anneal inspect target/anneal-receipts/kernel.json
+  --receipt-out target/anneal-receipts/kernel.json --artifacts target/anneal-artifacts
+cargo anneal inspect target/anneal-receipts/kernel.json \
+  --verify-artifacts target/anneal-artifacts --require-exact-artifacts \
+  --unknown-fields deny --require-untainted --require-containment \
+  --require-kernel-replay 1 --allowed-axioms Classical.choice,Quot.sound,propext
+python3 formal/anneal/check_receipt.py target/anneal-receipts/kernel.json
 python3 formal/anneal/check_mutations.py \
   --receipt-out target/anneal-receipts/dag-mutant.json
 ```
 
-The mutation gate includes 54 mutations, one per root across all 19 kernel modules.
-Each mutant changes one selected predicate in a separate temporary copy. The
+The mutation gate includes 57 mutations, at least one per root across all 19 kernel modules.
+Each mutant changes one selected routine in a separate temporary copy. The
 verifier runs each copy against the same Lean specification and proof. The gate
-requires exit 1 with an untainted Receipt v3 proof failure unrelated to resource
-limits. The command `python3 formal/anneal/check_mutations.py
+requires exit 1 with an untainted Receipt v3 audit failure at the exact
+certificate line and with the expected root diagnostic. The delta mutations
+exclude byte 12, admit self-reference or allow a wrapping subtraction.
+The boundary check requires successful symbolic execution and checks all
+three outcomes independently of branch layout. The command `python3 formal/anneal/check_mutations.py
 --dry-run` checks root order, proof structure and mutation sites locally.
 Use `--shard 1/4` through `--shard 4/4` to select the same partitions as CI.

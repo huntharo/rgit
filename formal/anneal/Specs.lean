@@ -178,6 +178,22 @@ noncomputable def returnsByteFunction (p : Program) (identity : String) (result 
       ∃ n : Nat, n < 256 ∧ q.args = [byte n] ∧
         returns (entryProgForBody p id) q (result n)
 
+def word (n : Nat) : Val := .scalar ⟨.i64, false, BitVec.ofNat 128 n⟩
+
+/-- A valid distance identifies a strictly earlier position in the record area.
+The sum is mathematical, so this condition cannot wrap. -/
+def deltaBase (offset distance : Nat) : Val :=
+  word (if 0 < distance ∧ 12 + distance ≤ offset then offset - distance else 0)
+
+noncomputable def returnsDeltaBase (p : Program) (identity : String) : Prop :=
+  ∃ (id : Nat) (body : Body),
+    Trusted.MirSemantics.getElem? p.bodies id = some body ∧
+    body.identity = identity ∧
+    ∀ q : Query, ValidEntryArgsV2 body q →
+      ∃ offset distance : Nat, offset < 2^64 ∧ distance < 2^64 ∧
+        q.args = [word offset, word distance] ∧
+        returns (entryProgForBody p id) q (deltaBase offset distance)
+
 noncomputable def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
     returnsByteFunction p "rust-path-v1::bundle::capability_delimiter" bundleDelimiter ∧
@@ -202,6 +218,7 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::object::reflog_message_byte" reflogMessageByte ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
     returnsByteFunction p "rust-path-v1::oid::hex_digit" oidDigit ∧
+    returnsDeltaBase p "rust-path-v1::pack::checked_delta_base" ∧
     returnsByteFunction p "rust-path-v1::pack::entry_type" packType ∧
     returnsByteFunction p "rust-path-v1::pack::size_nibble" packSizeNibble ∧
     returnsByteFunction p "rust-path-v1::pack::valid_size_shift" validSizeShift ∧

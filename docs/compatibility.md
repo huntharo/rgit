@@ -597,6 +597,15 @@ checks in a scratch directory named `.rgit-mtime-test-*`; the failure report
 is rgit's. Sparse indexes are never combined with a split index: a sparse
 writer publishes a complete index.
 
+## Portable path components
+
+The kernel rejects raw components ending in a dot or ASCII space on every
+platform to avoid ambiguous Windows names. This is stricter than the index
+policy observed with C Git 2.56.0 on macOS. With `core.protectNTFS=true`,
+`git update-index --add --cacheinfo` accepted both `foo.` and `foo `, and
+`git ls-files -z` preserved both spellings. This comparison covers index
+entries only. It makes no claim about native Windows checkout.
+
 ## Pathspecs
 
 PWR-488 adds one byte-preserving pathspec engine (`rgit-core::pathspec`) for

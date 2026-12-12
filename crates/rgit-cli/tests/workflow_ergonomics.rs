@@ -591,6 +591,32 @@ fn clear_fixture_locks(root: &Path) -> Result {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn checkout_retry_preserves_an_edit_after_journal_publication() -> Result {
+    for hash in ["sha1", "sha256"] {
+        for refs in ["files", "reftable"] {
+            let fixture = init(hash, refs)?;
+            let root = fixture.path();
+            seed(root)?;
+            let args = ["checkout", "-b", "recovered", "topic"];
+            crash_ergonomic(root, &args, "checkout.journal-published")?;
+            clear_fixture_locks(root)?;
+            let index = git(root, &["ls-files", "-sz"])?.stdout;
+            fs::write(root.join("mapped"), b"other writer")?;
+            let retry = Command::new(env!("CARGO_BIN_EXE_rgit"))
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()?;
+            assert_eq!(retry.status.code(), Some(128), "{retry:?}");
+            assert_eq!(fs::read(root.join("mapped"))?, b"other writer");
+            assert_eq!(git(root, &["ls-files", "-sz"])?.stdout, index);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn ergonomic_write_journals_recover_in_all_layouts() -> Result {
     for hash in ["sha1", "sha256"] {
@@ -651,9 +677,13 @@ fn ergonomic_write_journals_recover_in_all_layouts() -> Result {
                 fs::write(root.join("mapped"), b"automatic stage\n")?;
                 fs::remove_file(root.join("gone"))?;
                 let old = git(root, &["rev-parse", "HEAD"])?.stdout;
+                let index = git(root, &["ls-files", "-sz"])?.stdout;
                 crash_ergonomic(root, &["commit", "-qam", "recovered"], point)?;
                 let crash_tip = git(root, &["rev-parse", "HEAD"])?.stdout;
                 assert_eq!(crash_tip == old, point == "commit-all.before-ref");
+                if crash_tip == old {
+                    assert_eq!(git(root, &["ls-files", "-sz"])?.stdout, index);
+                }
                 clear_fixture_locks(root)?;
                 run(root, &["commit", "-qam", "recovered"])?;
                 assert_eq!(git(root, &["rev-parse", "HEAD^"])?.stdout, old);

@@ -67,10 +67,6 @@ def unresolve (st : State) (p : PathBytes) : State :=
       records := set st.records p none }
   | _, none => st
 
-/-- `read-tree`, `reset` and branch checkout rebuild the index from trees. -/
-def rebuild (tree : PathBytes → PathState) : State :=
-  { index := tree, records := fun _ => none }
-
 theorem set_same {α : Type} (f : PathBytes → α) (p : PathBytes) (v : α) :
     set f p v p = v := by
   simp [set]
@@ -111,10 +107,17 @@ theorem resolve_and_unresolve_preserve_other_paths (st : State) {p q : PathBytes
 
 /-- A slot removed by a later resolution replaces that slot of an older
 record; absent stages keep the older slot. -/
-theorem record_slots_prefer_removed (old : Stages) (removed : Stages) :
-    (removed.ours.isSome → (recordSlots (some old) removed).ours = removed.ours) ∧
-      (removed.ours = none → (recordSlots (some old) removed).ours = old.ours) := by
-  cases h : removed.ours <;> simp [recordSlots, h, Option.or]
+def SlotPreserved (old removed result : Option Slot) : Prop :=
+  (removed.isSome → result = removed) ∧ (removed = none → result = old)
+
+theorem record_slots_prefer_removed (old removed : Stages) :
+    let merged := recordSlots (some old) removed
+    SlotPreserved old.base removed.base merged.base ∧
+    SlotPreserved old.ours removed.ours merged.ours ∧
+    SlotPreserved old.theirs removed.theirs merged.theirs := by
+  have rule (a b : Option Slot) : SlotPreserved a b (b.or a) := by
+    cases b <;> simp [SlotPreserved, Option.or]
+  exact ⟨rule _ _, rule _ _, rule _ _⟩
 
 /-- Without a record, `--unresolve` leaves the state unchanged. -/
 theorem unresolve_without_record_is_identity (st : State) (p : PathBytes)
@@ -128,9 +131,5 @@ theorem unresolve_keeps_live_conflicts (st : State) (p : PathBytes) (stages : St
     (conflicted : st.index p = .conflict stages) :
     unresolve st p = st := by
   simp [unresolve, conflicted]
-
-/-- Rebuilding the index from trees discards every resolve-undo record. -/
-theorem rebuild_discards_records (tree : PathBytes → PathState) (p : PathBytes) :
-    (rebuild tree).records p = none := rfl
 
 end RgitSpec.ResolveUndo

@@ -19,11 +19,6 @@ def named (phase : ImportPhase) (original incoming : List Nat) : List Nat :=
   | .quarantine | .verified | .installed => original
   | .published => incoming
 
-theorem quarantine_keeps_original_store (oldObjects newObjects oldRefs newRefs : List Nat) :
-    visible .quarantine oldObjects newObjects = oldObjects ∧
-    named .quarantine oldRefs newRefs = oldRefs := by
-  exact ⟨rfl, rfl⟩
-
 theorem published_names_resolve_at_every_cut
     (phase : ImportPhase) (oldObjects newObjects oldRefs newRefs : List Nat)
     (oldConnected : ∀ id ∈ oldRefs, id ∈ oldObjects)
