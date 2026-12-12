@@ -124,14 +124,20 @@ impl Repository {
                         contacts
                     }
                 };
-                seen.extend(
-                    contacts
-                        .into_iter()
-                        .map(|contact| mailmap.resolve(contact).display(options.include_email)),
-                );
+                seen.extend(contacts.into_iter().map(|contact| {
+                    let contact = mailmap.resolve(contact);
+                    let mut name = contact.display(options.include_email);
+                    if options.include_email && contact.name.is_empty() {
+                        name.insert(0, b' ');
+                    }
+                    name
+                }));
             }
             let subject = (!options.summary_only).then(|| {
-                let mut subject = subject(commit.message);
+                let mut subject = first_paragraph(commit.message, <[u8]>::trim_ascii_end);
+                if subject.is_empty() {
+                    return b"<none>".to_vec();
+                }
                 if subject.starts_with(b"[PATCH")
                     && let Some(end) = subject.iter().position(|&byte| byte == b']')
                 {
@@ -165,9 +171,13 @@ impl Repository {
 }
 
 pub(crate) fn subject(message: &[u8]) -> Vec<u8> {
+    first_paragraph(message, <[u8]>::trim_ascii)
+}
+
+fn first_paragraph(message: &[u8], trim: fn(&[u8]) -> &[u8]) -> Vec<u8> {
     message
         .split(|&b| b == b'\n')
-        .map(|line| line.trim_ascii())
+        .map(trim)
         .skip_while(|line| line.is_empty())
         .take_while(|line| !line.is_empty())
         .collect::<Vec<_>>()

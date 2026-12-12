@@ -10,6 +10,9 @@ use crate::{
 pub(crate) struct Decision {
     pub parents: Vec<ObjectId>,
     pub show: bool,
+    /// Differs from the first parent but agrees with a later one, before
+    /// parent rewriting. The walk still follows the TREESAME edge.
+    pub pulls: bool,
 }
 
 impl RevListOptions {
@@ -18,9 +21,6 @@ impl RevListOptions {
     }
 }
 
-// Process parents before children without recursion, even with skewed dates.
-// A hidden commit forwards to its sole simplified parent. An irrelevant root
-// forwards to nothing. Excluded range boundaries remain distinct parents.
 pub(crate) fn simplify<'a>(
     repo: &Repository,
     walk: &RevListOptions,
@@ -29,6 +29,37 @@ pub(crate) fn simplify<'a>(
     excluded: &HashSet<ObjectId>,
     node: impl Fn(ObjectId) -> (ObjectId, &'a [ObjectId]),
     graph: bool,
+) -> Result<HashMap<ObjectId, Decision>, Error> {
+    simplify_history(
+        repo,
+        walk,
+        paths,
+        tips,
+        excluded,
+        node,
+        Mode {
+            graph,
+            show_pulls: false,
+        },
+    )
+}
+
+pub(crate) struct Mode {
+    pub graph: bool,
+    pub show_pulls: bool,
+}
+
+// Process parents before children without recursion, even with skewed dates.
+// A hidden commit forwards to its sole simplified parent. An irrelevant root
+// forwards to nothing. Excluded range boundaries remain distinct parents.
+pub(crate) fn simplify_history<'a>(
+    repo: &Repository,
+    walk: &RevListOptions,
+    paths: &[Vec<u8>],
+    tips: impl Iterator<Item = ObjectId>,
+    excluded: &HashSet<ObjectId>,
+    node: impl Fn(ObjectId) -> (ObjectId, &'a [ObjectId]),
+    mode: Mode,
 ) -> Result<HashMap<ObjectId, Decision>, Error> {
     let rewrite = walk.rewrite_merges();
     let specs = Pathspecs::with_attributes(&repo.inner, paths)?;
@@ -69,14 +100,21 @@ pub(crate) fn simplify<'a>(
             // A root is tested against the empty tree even if decorated.
             show = paths.is_empty() || !changes.between_with(None, tree, &specs)?.is_empty();
         }
+        let mut first_differs = false;
+        let mut pulls = false;
         let mut equal = HashSet::new();
         let mut seen = HashSet::new();
-        for &parent in parents {
+        for (index, &parent) in parents.iter().enumerate() {
             let same = !important
                 && (paths.is_empty()
                     || changes
                         .between_with(Some(node(parent).0), tree, &specs)?
                         .is_empty());
+            if index == 0 {
+                first_differs = !same;
+            } else if first_differs && same {
+                pulls = true;
+            }
             show |= !same;
             if !rewrite && !walk.full_history && same {
                 edges = vec![parent];
@@ -115,9 +153,12 @@ pub(crate) fn simplify<'a>(
                 [parent] => !equal.contains(parent),
                 _ => true,
             };
-        } else if graph && walk.full_history && parents.len() > 1 {
+        } else if mode.graph && walk.full_history && parents.len() > 1 {
             show = true;
         }
+        // Retain a pull before rewriting its children. Delaying this until
+        // rendering would bypass earlier pulls in a chain of merges.
+        show |= mode.show_pulls && pulls;
         let depth = edges
             .iter()
             .filter_map(|p| generation.get(p))
@@ -130,6 +171,7 @@ pub(crate) fn simplify<'a>(
             Decision {
                 parents: edges,
                 show,
+                pulls,
             },
         );
     }

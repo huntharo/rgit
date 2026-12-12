@@ -34,6 +34,7 @@ mod history_cli;
 mod investigation;
 mod log_graph;
 mod maintenance;
+mod maintenance_cli;
 mod metadata_cli;
 mod pack_plumbing_cli;
 mod patch_cli;
@@ -137,6 +138,8 @@ enum Command {
     PackPlumbing(pack_plumbing_cli::PackPlumbing),
     #[command(flatten)]
     Patch(patch_cli::PatchCommand),
+    /// Remove unreachable loose objects.
+    Prune(Box<maintenance_cli::PruneArgs>),
     #[command(flatten)]
     Listing(ergonomics_cli::ListingCommand),
     /// Inspect staged and unstaged changes without refreshing the index.
@@ -1375,6 +1378,7 @@ fn run_in_directory(
         | Command::Workflow(WorkflowCommand::Commit(_)) => {
             Repository::discover_integration(&directory)?
         }
+        Command::Prune(_) => rgit_core::maintenance::discover(&directory)?,
         _ if maintenance::supported(&cli.command) => rgit_core::maintenance::discover(&directory)?,
         _ => Repository::discover(&directory)?,
     };
@@ -1399,6 +1403,9 @@ fn run_in_directory(
             unreachable!("plumbing command was handled above")
         }
 
+        Command::Prune(args) => {
+            return maintenance_cli::prune(&repo, &directory, overrides, &args, out, err);
+        }
         Command::Maintenance(_) => unreachable!("maintenance was handled above"),
         Command::Power(_) => unreachable!("maintainer command was handled above"),
         Command::Workflow(WorkflowCommand::Init(_))
@@ -3865,6 +3872,16 @@ mod tests {
                     "--advertise-refs",
                     ".",
                 ],
+                &[
+                    "rgit",
+                    "prune",
+                    "-nv",
+                    "--expire=now",
+                    "--exclude-promisor-objects",
+                ],
+                &["rgit", "log", "--show-pulls", "--", "tracked"],
+                &["rgit", "describe", "--candidates=2", "--broken"],
+                &["rgit", "shortlog", "-sne", "--group=trailer:Review", "HEAD"],
                 &["rgit", "receive-pack", "--stateless-rpc", "."],
                 &["rgit", "upload-archive", "."],
                 &["rgit", "archive", "--remote=file:///tmp/repository", "HEAD"],

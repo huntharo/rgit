@@ -704,12 +704,11 @@ fn default_history_simplification_keeps_surviving_changes_like_c_git() -> Result
             assert_eq!(stdout(&got), stdout(&want), "{args:?}");
         }
     }
-    let refused = run(
-        Tool::Rgit,
-        actual.path(),
-        &["log", "--show-pulls", "--", "f"],
-    )?;
-    assert!(!refused.status.success(), "{}", text(&refused));
+    let args = ["log", "--format=%H", "--show-pulls", "--", "f"];
+    let want = git(expected.path(), &args)?;
+    let got = run(Tool::Rgit, actual.path(), &args)?;
+    assert!(got.status.success(), "{}", text(&got));
+    assert_eq!(stdout(&got), stdout(&want));
     Ok(())
 }
 

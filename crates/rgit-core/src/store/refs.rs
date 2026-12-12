@@ -180,13 +180,7 @@ impl Repository {
                 self.common.is_some(),
             )?;
             if self.common.is_some() {
-                for prefix in [
-                    b"refs/bisect".as_slice(),
-                    b"refs/worktree",
-                    b"refs/rewritten",
-                ] {
-                    collect(&self.git, prefix, &mut names, true, false)?;
-                }
+                collect_private(&self.git, &mut names)?;
             }
             if let Some(latest) = refs.replaced_packed()? {
                 names.extend(latest.keys().cloned());
@@ -991,6 +985,17 @@ pub(crate) fn is_per_worktree(name: &[u8]) -> bool {
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+}
+
+pub(crate) fn collect_private(git: &Anchor, names: &mut BTreeSet<Vec<u8>>) -> Result<(), Error> {
+    for prefix in [
+        b"refs/bisect".as_slice(),
+        b"refs/worktree",
+        b"refs/rewritten",
+    ] {
+        collect(git, prefix, names, true, false)?;
+    }
+    Ok(())
 }
 
 fn collect(

@@ -128,6 +128,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/pathspec/tests.rs::bytes_are_preserved_and_unsafe_components_refused"
     },
+    "REQ-PATH-960": {
+      "statement": "Standalone prune reports and removes unreachable loose objects while preserving pack bytes and foreign temporary files and locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::prune_reports_only_unreachable_loose_objects"
+    },
+    "REQ-PATH-961": {
+      "statement": "Prune honors configured and explicit expiration and protects older descendants of recent objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::prune_respects_expiry_and_recent_object_closure"
+    },
+    "REQ-PATH-962": {
+      "statement": "Prune preserves stashes, reflogs, detached HEADs, private refs and indexes across main and linked worktrees on both ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::prune_protects_every_worktree_and_reflog"
+    },
+    "REQ-PATH-963": {
+      "statement": "An interrupted prune preserves reachable objects and refuses to break a surviving maintenance lock before retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::prune_recovers_at_both_unlink_cuts"
+    },
+    "REQ-PATH-964": {
+      "statement": "A newly published reference between marking and deletion stops prune before the first unlink.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::prune_rechecks_roots_after_marking"
+    },
+    "REQ-PATH-965": {
+      "statement": "Prune preserves mapped worktree bytes and index state on native APFS during a live mapping and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::prune_native_apfs_live_and_final_unmap"
+    },
+    "REQ-PATH-966": {
+      "statement": "Path-limited log --show-pulls includes merges importing changes from a later parent and follows the matching parent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::show_pulls_selects_only_merges_that_import_changes"
+    },
+    "REQ-PATH-967": {
+      "statement": "Shortlog applies mailmap and counts each selected identity or trailer group once per commit across revision ranges.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::shortlog_groups_canonical_identities_once_per_commit"
+    },
+    "REQ-PATH-968": {
+      "statement": "Describe honors the candidate bound, exact matches, ref filters, first-parent ancestry and abbreviation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::describe_candidates_filters_and_first_parent_match_git"
+    },
+    "REQ-PATH-969": {
+      "statement": "Describe distinguishes clean, dirty and broken tracked state and applies the selected suffix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::describe_dirty_and_broken_marks_match_git"
+    },
     "REQ-IDX-953": {
       "statement": "ls-files, status, diff, log and grep select the same paths as C Git for glob, top, exclude, icase, literal and attr pathspecs across both hashes and ref backends.",
       "tier": "os_oracle",

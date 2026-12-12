@@ -77,6 +77,7 @@ mod perf_bitmap_clone_diff;
 mod perf_pack_reuse_and_apfs_diff;
 mod plumbing_and_reuc;
 mod protocol_v2_push_porcelain_history;
+mod prune_show_pulls_shortlog_describe;
 mod queries_sparse;
 mod real_world_parity;
 mod recursive_merge_base;
