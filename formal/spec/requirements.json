@@ -3499,6 +3499,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::seeded_combined_diffs_match_git_on_unambiguous_inputs"
     },
+    "REQ-MERGE-900": {
+      "statement": "Clean criss-cross merges combine disjoint base edits in merge and merge-tree, matching Git's tree and index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::clean_cross_combines_both_base_edits"
+    },
+    "REQ-MERGE-901": {
+      "statement": "Recursive diff3 conflicts reproduce Git's nested temporary marker widths, labels, stage blobs and worktree bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::recursive_diff3_matches_nested_markers_and_stages"
+    },
+    "REQ-MERGE-902": {
+      "statement": "Merge-base lists the newest committer date first and breaks ties by stable graph discovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::date_order_and_equal_date_parent_order_match_git"
+    },
+    "REQ-MERGE-903": {
+      "statement": "Three best common ancestors fold in reverse date order with Git-compatible stage-one contents.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::three_bases_fold_in_reverse_date_order"
+    },
+    "REQ-MERGE-904": {
+      "statement": "Excessive virtual merge depth and node counts fail before object, index, journal or reference publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::virtual_depth_and_node_limits_precede_writes"
+    },
+    "REQ-MERGE-905": {
+      "statement": "A fast-forward preserves unrelated staged additions, edits, deletions and unstaged worktree bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::staged_add_edit_delete_and_worktree_edits_survive_fast_forward"
+    },
+    "REQ-MERGE-906": {
+      "statement": "Overlapping staged or unstaged edits, removals and file obstructions refuse a fast-forward before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::overlapping_edits_and_removals_refuse_before_publication"
+    },
+    "REQ-MERGE-907": {
+      "statement": "After a conflict crash the virtual base is readable, locks are respected and abort restores the original index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::virtual_conflict_crash_preserves_stage_one_until_abort"
+    },
+    "REQ-MERGE-908": {
+      "statement": "Fast-forward recovery preserves unrelated local changes across checkout, index and ref interruption points.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::staged_fast_forward_crash_recovery_retains_local_changes"
+    },
+    "REQ-MERGE-909": {
+      "statement": "Native APFS mapped changes block both recursive and staged fast-forward checkouts while live and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::native_apfs_mapped_overlap_live_and_final_unmap"
+    },
     "REQ-IDX-590": {
       "statement": "The long human status format and status pathspecs match C Git for branch, detached, unborn, upstream, stash and in-progress operation states across every status format, both hashes and ref backends.",
       "tier": "os_oracle",

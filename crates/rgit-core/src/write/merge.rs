@@ -435,7 +435,7 @@ impl Repository {
         }
         let mut history = History::open_projected(self, request)?;
         history.hooks = hooks;
-        let (head, old) = history.start()?;
+        let (head, old) = history.start_head()?;
         let mut candidates = Vec::new();
         let mut seen = BTreeSet::new();
         for &name in targets {
@@ -1363,15 +1363,19 @@ impl<'a> History<'a> {
     }
 
     fn start(&self) -> Result<(Head, Oid), Error> {
+        let (head, id) = self.start_head()?;
+        let index = IndexSnapshot::read(&self.local.git)?;
+        self.clean(&self.local.tree(Some(id))?, &index)?;
+        Ok((head, id))
+    }
+
+    fn start_head(&self) -> Result<(Head, Oid), Error> {
         self.no_operation()?;
         let head = self.local.head()?;
         let id = self
             .local
             .head_oid(&head)?
             .ok_or(Error::UnsupportedHistory("unborn HEAD"))?;
-        let index = IndexSnapshot::read(&self.local.git)?;
-        let tree = self.local.tree(Some(id))?;
-        self.clean(&tree, &index)?;
         Ok((head, id))
     }
 
@@ -1440,15 +1444,26 @@ impl<'a> History<'a> {
         )
     }
 
-    fn base(&self, left: Oid, right: Oid) -> Result<Oid, Error> {
-        match self
-            .repo
-            .integration_bases(left.into(), right.into())?
-            .as_slice()
-        {
-            [base] => Ok(base.oid()),
+    fn base(&self, left: Oid, right: Oid) -> Result<(Tree, Vec<u8>, Blobs), Error> {
+        let bases = self.repo.integration_bases(left.into(), right.into())?;
+        match bases.as_slice() {
+            [base] => Ok((
+                self.local.tree(Some(base.oid()))?,
+                abbrev(base.oid())?,
+                Blobs::new(),
+            )),
             [] => Err(Error::UnsupportedHistory("unrelated integration histories")),
-            _ => Err(Error::UnsupportedHistory("multiple best merge bases")),
+            _ => {
+                let (tree, label, blobs) = super::merge_tree::virtual_base(self.repo, bases)?;
+                Ok((
+                    tree,
+                    label,
+                    blobs
+                        .into_iter()
+                        .map(|(id, data)| (id.oid(), data))
+                        .collect(),
+                ))
+            }
         }
     }
 
@@ -1512,12 +1527,13 @@ impl<'a> History<'a> {
     }
 
     fn begin(&self, state: &mut State) -> Result<HistoryOutcome, Error> {
+        // Refuse overlaps and planning limits before even taking the
+        // worktree lock. install rechecks the snapshot and observed paths.
+        let plan = self.prepare(state)?;
         let guard = self.local.worktrees_lock()?;
         self.no_operation()?;
         self.local
             .check_head(&state.original_head, Some(state.original))?;
-        // Prepare the first checkout before creating any state or objects.
-        let plan = self.prepare(state)?;
         self.preflight_state(state)?;
         if let Some(previous) = State::load(&self.local.git, self.local.hash())? {
             self.clean_external_merge(&previous)?;
@@ -1646,7 +1662,9 @@ impl<'a> History<'a> {
         self.local.check_head(&state.head(), Some(state.current))?;
         let snapshot = IndexSnapshot::read(&self.local.git)?;
         let ours = self.base_tree(state)?;
-        if self.indexed(&snapshot)? != ours {
+        let staged = self.indexed(&snapshot)?;
+        let carry = state.fast_forward && !state.squash;
+        if !carry && staged != ours {
             return Err(WorkflowError::ChangedPath(b"index".to_vec()).into());
         }
         let target = match state.control() {
@@ -1687,12 +1705,7 @@ impl<'a> History<'a> {
             let (base, theirs, request, second) = if state.kind == HistoryKind::Merge {
                 let mut request = self.request.clone();
                 request.message = state.message.clone();
-                (
-                    Some(self.base(state.current, target)?),
-                    Some(target),
-                    request,
-                    Some(target),
-                )
+                (None, Some(target), request, Some(target))
             } else if let Some(Control::Merge {
                 label,
                 original,
@@ -1710,31 +1723,26 @@ impl<'a> History<'a> {
                 if *edit {
                     request.message = self.edited_message(&request.message)?;
                 }
-                (
-                    Some(self.base(state.current, target)?),
-                    Some(target),
-                    request,
-                    Some(target),
-                )
+                (None, Some(target), request, Some(target))
             } else {
                 let change = replay_change(&self.db, state.kind, target, state.mainline)?;
                 let (base, theirs) = (change.base, change.theirs);
                 (base, theirs, self.replay_request(state, change)?, None)
             };
-            let base_label = match (state.kind, state.control()) {
-                (HistoryKind::Merge, _) | (_, Some(Control::Merge { .. })) => {
-                    base.map(abbrev).transpose()?.unwrap_or_default()
-                }
-                (HistoryKind::Revert, _) => {
+            let (base, base_label, mut pending) = if second.is_some() {
+                self.base(state.current, target)?
+            } else {
+                let label = if state.kind == HistoryKind::Revert {
                     replay_label(&self.db, HistoryKind::CherryPick, target)?
-                }
-                _ => [
-                    b"parent of ".as_slice(),
-                    &replay_label(&self.db, HistoryKind::CherryPick, target)?,
-                ]
-                .concat(),
+                } else {
+                    [
+                        b"parent of ".as_slice(),
+                        &replay_label(&self.db, HistoryKind::CherryPick, target)?,
+                    ]
+                    .concat()
+                };
+                (self.local.tree(base)?, label, Blobs::new())
             };
-            let base = self.local.tree(base)?;
             let theirs = self.local.tree(theirs)?;
             let theirs_label = if state.kind == HistoryKind::Merge {
                 state.label.clone()
@@ -1743,34 +1751,65 @@ impl<'a> History<'a> {
             } else {
                 replay_label(&self.db, state.kind, target)?
             };
-            (
-                IntegrationPlan::build(
-                    self,
-                    &base,
-                    &ours,
-                    &theirs,
-                    (&base_label, &theirs_label),
-                    None,
-                    state.strategy,
-                )?,
-                Some(request),
-                second,
-            )
+            let mut plan = IntegrationPlan::build(
+                self,
+                &base,
+                &ours,
+                &theirs,
+                (&base_label, &theirs_label),
+                (!pending.is_empty()).then_some(&pending),
+                state.strategy,
+            )?;
+            // Only a final conflict can reference a virtual base blob.
+            // The final worktree contains side entries or newly merged data.
+            if !pending.is_empty() {
+                for base in plan.stages.values().filter_map(|stages| stages.base) {
+                    if let Some(data) = pending.remove(&base.oid) {
+                        plan.blobs.insert(base.oid, data);
+                    }
+                }
+            }
+            (plan, Some(request), second)
         };
-        validate_names(&self.local, plan.worktree.keys().map(Vec::as_slice))?;
+        let mut paths = changed_paths(&ours, &plan.worktree);
+        // Only the index carries unrelated staged changes. The checkout
+        // delta, journal tree and published commit stay HEAD -> target.
+        let overlay = if carry && staged != ours {
+            Some(IntegrationPlan::clean(fast_forward_index(
+                &ours,
+                staged,
+                &plan.worktree,
+                &paths,
+            )?))
+        } else {
+            None
+        };
+        let index_plan = overlay.as_ref().unwrap_or(&plan);
+        validate_names(&self.local, index_plan.worktree.keys().map(Vec::as_slice))?;
         let wt = self.local.workdir()?;
         let all_paths = ours
             .keys()
-            .chain(plan.worktree.keys())
+            .chain(index_plan.worktree.keys())
             .cloned()
             .collect::<BTreeSet<_>>();
         let projection = SparsePaths::classify(self.sparse.as_ref(), wt, &all_paths)?;
-        let bytes = plan.index(
+        let bytes = index_plan.index(
             self.local.hash(),
             self.local.index_version(snapshot.bytes())?,
             &projection.skipped,
         )?;
-        let mut paths = changed_paths(&ours, &plan.worktree);
+        if carry {
+            // Generic checkout can recreate missing files. A missing tracked
+            // input here is an overlapping unstaged deletion.
+            for path in &paths {
+                if ours.contains_key(path)
+                    && !projection.skipped.contains(path)
+                    && wt.lstat(path)?.is_none()
+                {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+            }
+        }
         paths.retain(|path| !projection.outside.contains(path) || plan.stages.contains_key(path));
         let mut checkout_source = None;
         if self.sparse.is_some() && !plan.stages.is_empty() {
@@ -1791,13 +1830,15 @@ impl<'a> History<'a> {
             true,
             (&self.db, Some(&plan.blobs)),
         )?;
-        let visible = self.worktree_projection(&ours)?;
-        checkout.require_clean_tree(
-            &self.local,
-            wt,
-            visible.as_ref().unwrap_or(&ours),
-            &self.db,
-        )?;
+        if !carry {
+            let visible = self.worktree_projection(&ours)?;
+            checkout.require_clean_tree(
+                &self.local,
+                wt,
+                visible.as_ref().unwrap_or(&ours),
+                &self.db,
+            )?;
+        }
         Ok(Prepared {
             checkout,
             snapshot,
@@ -2867,7 +2908,7 @@ impl<'a> History<'a> {
         self.restore_tree(state, target)
     }
 
-    fn restore_tree(&self, state: &State, target: Tree) -> Result<(), Error> {
+    fn restore_tree(&self, state: &State, mut target: Tree) -> Result<(), Error> {
         let wt = self.local.workdir()?;
         let git = &self.local.git;
         let snapshot = IndexSnapshot::read(git)?;
@@ -2894,9 +2935,24 @@ impl<'a> History<'a> {
                 },
             );
         }
+        // Before and after index publication, entries outside the
+        // fast-forward delta still hold the original staged state. Never
+        // check out those paths on abort (they may also have unstaged edits).
+        let restore = if state.fast_forward && !state.squash {
+            let incoming = self.local.tree(Some(state.todo[0]))?;
+            let delta = changed_paths(&target, &incoming);
+            let mut staged = self.indexed(&snapshot)?;
+            apply_delta(&mut staged, &target, &delta);
+            target = staged;
+            Some(delta)
+        } else {
+            None
+        };
         let paths: BTreeSet<_> = source.keys().chain(target.keys()).cloned().collect();
         let visibility = SparsePaths::classify(self.sparse.as_ref(), wt, &paths)?;
-        let paths = paths
+        let paths = restore
+            .as_ref()
+            .unwrap_or(&paths)
             .difference(&visibility.outside)
             .chain(conflicts.intersection(&visibility.outside))
             .cloned()
@@ -3478,6 +3534,38 @@ fn blob(db: &ObjectDatabase, id: Oid) -> Result<Vec<u8>, Error> {
         return Err(WorkflowError::Malformed("merge blob type").into());
     }
     Ok(object.data)
+}
+
+fn fast_forward_index(
+    head: &Tree,
+    mut staged: Tree,
+    target: &Tree,
+    delta: &BTreeSet<Vec<u8>>,
+) -> Result<Tree, Error> {
+    for path in changed_paths(head, &staged) {
+        let prefix = join(&path, b"");
+        if delta.contains(&path)
+            || super::branch::parents(&path).any(|parent| delta.contains(parent))
+            || delta
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|item| item.starts_with(&prefix))
+        {
+            return Err(WorkflowError::ChangedPath(path).into());
+        }
+    }
+    apply_delta(&mut staged, target, delta);
+    Ok(staged)
+}
+
+fn apply_delta(index: &mut Tree, target: &Tree, delta: &BTreeSet<Vec<u8>>) {
+    for path in delta {
+        if let Some(&leaf) = target.get(path) {
+            index.insert(path.clone(), leaf);
+        } else {
+            index.remove(path);
+        }
+    }
 }
 
 fn changed_paths(source: &Tree, target: &Tree) -> BTreeSet<Vec<u8>> {
