@@ -14,6 +14,14 @@ use rgit_core::{Error, Repository};
 use crate::{Result, os_bytes, repo_relative, worktree_prefix};
 
 #[derive(Args)]
+pub(crate) struct Recursion {
+    #[arg(long, overrides_with = "no_recurse_submodules")]
+    pub recurse_submodules: bool,
+    #[arg(long, overrides_with = "recurse_submodules")]
+    no_recurse_submodules: bool,
+}
+
+#[derive(Args)]
 pub(crate) struct SubmoduleArgs {
     /// Only print error messages.
     #[arg(short, long, global = true)]

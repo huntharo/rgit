@@ -105,6 +105,7 @@ mod split_index_untr_attrs_stash;
 mod ssh_v0_fallback_and_pack_exec;
 mod status;
 mod status_trust;
+mod submodule_p1_batch1;
 mod submodule_zip_bundle;
 mod submodules;
 mod submodules_fs_security_p0_matrix;

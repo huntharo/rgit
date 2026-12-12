@@ -23,7 +23,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> cat-file -s <object>` | Uncompressed object byte length. |
 | `rgit -C <directory> cat-file <type> <object>` | Raw bytes for blob/tree/commit/tag, with bounded tag/commit peeling to the requested type. |
 | `rgit show-ref [--heads] [--tags] [--verify] [--hash[=<n>]] [--abbrev[=<n>]] [-d] [-q] [<pattern>...]` | List sorted refs matched by complete trailing components. With `--verify`, match full ref names. `--exists <ref>` tests the stored reference and exits 0 when found, 2 when absent, or 1 on lookup failure. |
-| `rgit ls-files [-c] [-o] [-i] [-m] [-d] [--exclude-standard] [-s] [-u] [-z] [<pathspec>...]` | Select cached, untracked, ignored, modified or deleted paths. Unmerged output includes all conflict stages. Standard excludes use the repository ignore cache. |
+| `rgit ls-files [--recurse-submodules] [-c] [-o] [-i] [-m] [-d] [--exclude-standard] [-s] [-u] [-z] [<pathspec>...]` | Select cached, untracked, ignored, modified or deleted paths. Unmerged output includes all conflict stages. Standard excludes use the repository ignore cache. |
 | `rgit ls-tree [-r] [-d] [-t] [-l] [--name-only] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
 | `rgit -C <directory> status [--long\|-s\|--porcelain[=v1\|v2]] [--branch] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames] [--[no-]ahead-behind] [--[no-]show-stash] [-- <pathspec>...]` | Git's long human format by default (see [status formats](#status-formats-and-pathspecs)), or short and porcelain v1/v2 output with tracked, untracked and ignored groups separately sorted. |
 | `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [--cc\|-c]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Unmerged paths print Git's combined conflict patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
@@ -413,7 +413,7 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 | `merge-tree --write-tree [--merge-base=<commit>] [--allow-unrelated-histories] [--name-only] [--[no-]messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
 | `range-diff (<base> <rev1> <rev2>\|<range1> <range2>\|<rev1>...<rev2>)` | Compare non-merge commits as two patch series. Print corresponding, changed, removed and added commits and byte-preserving inner diffs. |
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
-| `read-tree [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
+| `read-tree [--recurse-submodules] [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
 | `update-index [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. A nested repository with a directory or a gitfile pointing into the common modules directory stages its HEAD as mode 160000. |
 | `update-index [-z] --index-info` | Apply a stream of cache records, removals and numbered conflict stages in one index publication. New staged blobs must exist. Newline-delimited input accepts C-quoted paths. NUL-delimited input uses literal path bytes. |
 | `update-index [--[no-]split-index] [--untracked-cache\|--no-untracked-cache\|--force-untracked-cache]` | Write the index as a split index with a fresh shared base, as a complete index, or with an empty or no untracked cache. The last cache option wins. A request against `core.splitIndex` or `core.untrackedCache` prints Git's warning. |
@@ -1902,9 +1902,41 @@ header, the `(new submodule)`, `(submodule deleted)`, `(rewind)` or
 `>`. `--submodule=diff` prints the module's own patch with prefixed paths,
 including for added, removed and nested modules. A missing checkout uses the
 absorbed module under `modules/<name>`. Gitlinks never take part in rename
-detection. Checkout, switch, reset and merge in a superproject still refuse
-trees that add, remove or move gitlinks. `clone` and `submodule update`
-populate them.
+detection.
+
+### Superproject commands with gitlinks (PWR-666)
+
+A gitlink records a commit in another repository. Branch checkout, linked
+worktree creation, `read-tree -u` and clean history replay retain that ID
+in the index without reading a blob from the superproject. A new linked
+worktree starts with empty module directories. An ordinary pin change
+leaves the populated checkout alone. File-to-gitlink type changes and
+recursive removal of populated modules are outside this slice.
+
+- `ls-files --recurse-submodules` expands active populated indexes for
+  cached and staged output. Pathspecs see the prefixed paths.
+- `checkout --recurse-submodules` and `read-tree -u --recurse-submodules`
+  project active populated modules at the target pins. Recursion requires
+  a main worktree. A non-forced checkout conservatively refuses local
+  edits in modules that must move. Individual path checkout is excluded.
+- `branch --recurse-submodules` requires `submodule.propagateBranches=true`
+  in the repository. It creates child branches at the pins in the start
+  tree. It does not change the checked-out branches.
+- `apply --index` and `am` accept gitlink updates expressed as
+  `Subproject commit` lines. They verify the old pin against the index
+  and leave child files and HEAD unchanged.
+- `fetch --recurse-submodules` fetches configured origins of active
+  populated modules. `pull --recurse-submodules` also checks out the
+  recorded pins after successful integration. These explicit flags do
+  not implement Git's automatic on-demand fetch scheduling.
+- For branch pushes, `--recurse-submodules=check` checks pins in the
+  outgoing history against locally known remote-tracking tips of populated
+  children. `on-demand` can publish the current child branch to its
+  origin when it contains the required pins. Detached child publication,
+  custom child refspecs and recursive tag pushes are outside this slice.
+- `clone --recurse-submodules --shallow-submodules` requests depth one
+  for each child, independently of the parent depth. The normal submodule
+  protocol policy applies.
 
 Sparse checkout enables `extensions.worktreeConfig` and writes its options
 to `config.worktree`. Migration refuses common `core.worktree` or

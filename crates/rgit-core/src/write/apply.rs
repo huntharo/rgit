@@ -321,7 +321,7 @@ impl PatchPlan {
                 }
             }
         }
-        let mut staged = indexed(&decoded.entries)?;
+        let mut staged = super::switch::indexed_gitlinks(&decoded.entries, false)?;
         let paths: BTreeSet<_> = patches
             .iter()
             .flat_map(|p| p.old.iter().chain(p.new.iter()))
@@ -339,6 +339,9 @@ impl PatchPlan {
         let mut bytes = 0usize;
         for path in &paths {
             let leaf = match (worktree, &rules) {
+                _ if staged.get(path).is_some_and(|leaf| leaf.mode == 0o160000) => {
+                    staged.get(path).copied()
+                }
                 (Some(wt), Some(rules)) => {
                     if let Some((leaf, raw)) = read_image(wt, path, hash)? {
                         before_worktree.insert(path.clone(), leaf);
@@ -410,6 +413,43 @@ impl PatchPlan {
                 .as_deref()
                 .or(patch.old.as_deref())
                 .ok_or_else(|| store_corrupt("Patch has no path"))?;
+            // A gitlink hunk edits the synthetic Subproject line. Neither
+            // commit lives in this database and neither is a file image.
+            if old.is_some_and(|leaf| leaf.mode == 0o160000) || patch.new_mode == Some(0o160000) {
+                if old.is_some_and(|leaf| leaf.mode != 0o160000)
+                    || patch.new_mode.is_some_and(|mode| mode != 0o160000)
+                    || matches!(target, ApplyTarget::Intent)
+                {
+                    return Err(Error::UnsupportedCapability("gitlink patch type change"));
+                }
+                let id = old.map_or(ObjectId::null(hash), |leaf| leaf.oid.into());
+                let input = if old.is_some() {
+                    format!("Subproject commit {id}\n")
+                } else {
+                    String::new()
+                };
+                let data = patch.edit_blob(input.as_bytes(), name, id)?;
+                if let Some(path) = &patch.new {
+                    let hex = data
+                        .strip_prefix(b"Subproject commit ")
+                        .and_then(|s| s.strip_suffix(b"\n"))
+                        .ok_or_else(|| changed(name))?;
+                    let next = ObjectId::from_hex(hex)?;
+                    if next.kind() != hash || next.is_null() || after.contains_key(path) {
+                        return Err(changed(name));
+                    }
+                    after.insert(
+                        path.clone(),
+                        Leaf {
+                            oid: next.oid(),
+                            mode: 0o160000,
+                        },
+                    );
+                } else if !data.is_empty() {
+                    return Err(changed(name));
+                }
+                continue;
+            }
             if let Some(leaf) = old
                 && let std::collections::btree_map::Entry::Vacant(slot) = blobs.entry(leaf.oid)
             {
@@ -531,6 +571,9 @@ impl PatchPlan {
             private_images |= rules.has_filters();
             let mut projected = Tree::new();
             for (path, leaf) in after {
+                if leaf.mode == 0o160000 {
+                    continue;
+                }
                 if source.get(&path) == Some(&leaf)
                     && let Some(&raw) = before_worktree.get(&path)
                 {

@@ -312,6 +312,8 @@ enum TransportCommand {
 #[derive(Args)]
 #[command(group(ArgGroup::new("pull_policy").required(true).args(["ff_only", "no_rebase", "rebase"])))]
 struct PullArgs {
+    #[command(flatten)]
+    recursion: submodule_cli::Recursion,
     #[arg(long)]
     ff_only: bool,
     #[arg(long)]
@@ -641,6 +643,10 @@ struct CloneArgs {
     /// Initialize and check out every submodule, recursively.
     #[arg(long, visible_alias = "recursive")]
     recurse_submodules: bool,
+    #[arg(long, overrides_with = "no_shallow_submodules")]
+    shallow_submodules: bool,
+    #[arg(long, overrides_with = "shallow_submodules")]
+    no_shallow_submodules: bool,
     /// Borrow objects from a local repository through alternates.
     #[arg(long, value_name = "repository")]
     reference: Vec<PathBuf>,
@@ -656,6 +662,8 @@ struct CloneArgs {
 
 #[derive(Args)]
 struct FetchArgs {
+    #[command(flatten)]
+    recursion: submodule_cli::Recursion,
     #[command(flatten)]
     server: ServerOptions,
     #[command(flatten)]
@@ -690,6 +698,10 @@ struct FetchArgs {
 
 #[derive(Args)]
 struct PushArgs {
+    #[arg(long,require_equals=true,value_parser=["no","check","on-demand"],overrides_with="no_recurse_submodules")]
+    recurse_submodules: Option<String>,
+    #[arg(long, overrides_with = "recurse_submodules")]
+    no_recurse_submodules: bool,
     /// Remote SSH receive service.
     #[arg(long, value_name = "PATH")]
     receive_pack: Option<OsString>,
@@ -2959,6 +2971,8 @@ fn run_transport(
                 bundle_uri,
                 ref_format,
                 recurse_submodules,
+                shallow_submodules,
+                no_shallow_submodules: _,
                 reference,
                 reference_if_able,
                 dissociate,
@@ -3022,6 +3036,11 @@ fn run_transport(
                 let request = integration_request(&repo, &[]).ok();
                 for row in repo.submodule_clone_recursive(
                     rgit_core::write::SubmoduleUpdate {
+                        depth: if *shallow_submodules {
+                            NonZeroU32::new(1)
+                        } else {
+                            None
+                        },
                         request: request.as_ref(),
                         ..Default::default()
                     },
@@ -3039,6 +3058,7 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Fetch(args)) => {
             let FetchArgs {
+                recursion,
                 remote,
                 prune,
                 no_prune: _,
@@ -3058,6 +3078,7 @@ fn run_transport(
             let repo = transport::TransportRepository::discover(dir)?;
             let exclude = cut.exclude()?;
             let mut options = server.apply(transport_options(dir, Some(overrides))?)?;
+            options.recurse_submodules = recursion.recurse_submodules;
             options.reflog_action = reflog_action("fetch");
             let result = transport::fetch_with(
                 &repo,
@@ -3281,6 +3302,7 @@ fn run_transport(
                 &request,
                 &{
                     let mut options = transport_options(dir, Some(overrides))?;
+                    options.recurse_submodules = args.recursion.recurse_submodules;
                     options.reflog_action = reflog_action("pull");
                     options
                 },
@@ -3293,6 +3315,8 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Push(args)) => {
             let PushArgs {
+                recurse_submodules,
+                no_recurse_submodules: _,
                 receive_pack,
                 remote,
                 refspecs,
@@ -3375,6 +3399,11 @@ fn run_transport(
                     .map(AsRef::as_ref),
                 &mappings,
                 PushOptions {
+                    recurse: match recurse_submodules.as_deref() {
+                        Some("check") => transport::PushSubmodules::Check,
+                        Some("on-demand") => transport::PushSubmodules::OnDemand,
+                        _ => transport::PushSubmodules::No,
+                    },
                     force: *force,
                     tags: *tags,
                     leases: &leases,

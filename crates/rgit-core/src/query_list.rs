@@ -14,6 +14,7 @@ use rgit_kernel::tree::TreeMode;
 
 #[derive(Default)]
 pub struct FileSelection {
+    pub recurse_submodules: bool,
     pub cached: bool,
     pub others: bool,
     pub ignored: bool,
@@ -246,7 +247,16 @@ impl Repository {
             || !(opts.others || opts.modified || opts.deleted || opts.killed);
         let inspect_worktree =
             opts.others || opts.modified || opts.deleted || opts.ignored || opts.killed;
-        let entries = if opts.sparse && !inspect_worktree && paths.is_empty() && !opts.eol {
+        let entries = if opts.recurse_submodules {
+            if inspect_worktree || opts.unmerged || opts.eol || opts.sparse {
+                return Err(Error::UnsupportedCapability(
+                    "recursive ls-files requires cached or stage output",
+                ));
+            }
+            let mut entries = Vec::new();
+            self.recursive_entries(b"", 0, &mut entries)?;
+            entries
+        } else if opts.sparse && !inspect_worktree && paths.is_empty() && !opts.eol {
             crate::inspection::entries(&self.read_index_raw_anchored(&self.git_dir_anchor()?)?)
         } else {
             self.index_entries()?
@@ -384,6 +394,34 @@ impl Repository {
         selector.check()?;
         self.fill_line_endings(opts, &mut listing)?;
         Ok(listing)
+    }
+
+    fn recursive_entries(
+        &self,
+        prefix: &[u8],
+        depth: usize,
+        out: &mut Vec<IndexEntry>,
+    ) -> Result<(), Error> {
+        if depth >= 32 {
+            return Err(Error::UnsupportedCapability("submodule recursion limit"));
+        }
+        let mut modules = self
+            .submodule_populated()?
+            .into_iter()
+            .map(|m| (m.path, m.repo))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for mut entry in self.index_entries()? {
+            if entry.mode == 0o160000
+                && entry.stage == 0
+                && let Some(child) = modules.remove(&entry.path)
+            {
+                child.recursive_entries(&[prefix, &entry.path, b"/"].concat(), depth + 1, out)?;
+            } else {
+                entry.path = [prefix, &entry.path].concat();
+                out.push(entry);
+            }
+        }
+        Ok(())
     }
 
     fn fill_line_endings(

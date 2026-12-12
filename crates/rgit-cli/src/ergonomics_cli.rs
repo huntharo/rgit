@@ -43,6 +43,8 @@ pub(crate) struct ShowRefArgs {
 // run on 256 KiB threads.
 #[derive(Args)]
 pub(crate) struct LsFilesArgs {
+    #[arg(long)]
+    recurse_submodules: bool,
     #[arg(short, long)]
     cached: bool,
     #[arg(short, long)]
@@ -232,6 +234,7 @@ fn ls_files(
         .collect::<Result<Vec<_>>>()?;
     let rows = repo.list_files(
         &FileSelection {
+            recurse_submodules: args.recurse_submodules,
             cached: args.cached,
             others: args.others,
             ignored: args.ignored,
@@ -433,6 +436,8 @@ pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
 ])))]
 pub(crate) struct BranchArgs {
+    #[arg(long,conflicts_with_all=["branch_action","copy","force_copy","force_move","list","edit_description"])]
+    recurse_submodules: bool,
     #[command(flatten)]
     color: crate::terminal::ColorArgs,
     #[arg(short = 'd', long)]
@@ -724,7 +729,11 @@ pub(crate) fn branch(
             [name, start] => (*name, *start),
             _ => return Err("branch creation accepts one name and an optional start point".into()),
         };
-        local()?.create_branch_ergonomic(name, start)?;
+        if args.recurse_submodules {
+            Repository::discover_queries(directory)?.branch_with_submodules(name, start)?;
+        } else {
+            local()?.create_branch_ergonomic(name, start)?;
+        }
         0
     };
     out.flush()?;
@@ -811,6 +820,8 @@ fn display_width(bytes: &[u8]) -> usize {
     "create", "reset_branch", "detach", "ours", "theirs", "orphan",
 ])))]
 pub(crate) struct CheckoutArgs {
+    #[arg(long)]
+    recurse_submodules: bool,
     #[arg(short, long, conflicts_with_all = ["checkout_mode", "force"])]
     pub(crate) patch: bool,
     #[arg(short = 'b', conflicts_with = "paths")]
@@ -859,6 +870,9 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
         .transpose()?
         .map(AsRef::as_ref);
     if !args.paths.is_empty() {
+        if args.recurse_submodules {
+            return Err("recursive checkout of individual paths is unsupported".into());
+        }
         let repo = Repository::discover_history(directory)?;
         let paths =
             crate::pathspec_arguments(&repo, &worktree_prefix(&repo, directory)?, &args.paths)?;
@@ -907,7 +921,11 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
         } else {
             SwitchTarget::Existing(target.ok_or("checkout requires a branch, revision or paths")?)
         };
-        local.checkout_with_overwrite_ignore(request, args.force, !args.no_overwrite_ignore)?;
+        if args.recurse_submodules {
+            local.checkout_recursive(request, args.force, !args.no_overwrite_ignore)?;
+        } else {
+            local.checkout_with_overwrite_ignore(request, args.force, !args.no_overwrite_ignore)?;
+        }
         if let Some(name) = &args.orphan {
             eprintln!("Switched to a new branch '{}'", name.to_string_lossy());
         }

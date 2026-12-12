@@ -45,8 +45,17 @@ pub enum Lease<'a> {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PushSubmodules {
+    #[default]
+    No,
+    Check,
+    OnDemand,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PushOptions<'a> {
+    pub recurse: PushSubmodules,
     pub force: bool,
     pub tags: bool,
     pub leases: &'a [Lease<'a>],
@@ -111,7 +120,7 @@ pub fn push_with(
     push: PushOptions<'_>,
     options: &Options,
 ) -> Result<PushOutcome, Error> {
-    crate::without_replace_objects(|| push_raw(repo, remote, refspecs, push, options))
+    crate::without_replace_objects(|| push_raw(repo, remote, refspecs, push, options, 0))
 }
 
 fn push_raw(
@@ -120,8 +129,12 @@ fn push_raw(
     refspecs: &[PushRef<'_>],
     push: PushOptions<'_>,
     options: &Options,
+    depth: usize,
 ) -> Result<PushOutcome, Error> {
     let repo = &repo.0;
+    if depth > 64 {
+        return Err(Error::Protocol("submodule recursion limit"));
+    }
     let (branch, _) = repo.inner.head_reference()?;
     let short = branch
         .as_deref()
@@ -143,6 +156,12 @@ fn push_raw(
         executable,
         named,
     } = approve(Some(repo), remote, super::SshService::Receive, options)?;
+    if depth != 0 {
+        if named.is_none() {
+            return Err(Error::Protocol("submodule origin is missing"));
+        }
+        super::submodule_protocol(repo, &url, options)?;
+    }
     super::quarantine::check_store(repo)?;
     let tracking = named
         .as_deref()
@@ -371,6 +390,9 @@ fn push_raw(
                 });
             }
         }
+        if push.recurse != PushSubmodules::No && !updates.is_empty() {
+            push_modules(repo, &updates, push, options, depth)?;
+        }
         if push.dry_run {
             for update in updates.drain(..) {
                 statuses.insert(update.name, PushStatus::Accepted);
@@ -589,6 +611,121 @@ fn plan_updates(
         }
     }
     Ok((updates, statuses))
+}
+
+// Inspect commits selected for publication, including intermediate pins
+// that no longer occur at the tip. The index may describe a different tree.
+fn push_modules(
+    repo: &Repository,
+    updates: &[ReceiveUpdate],
+    push: PushOptions<'_>,
+    options: &Options,
+    depth: usize,
+) -> Result<(), Error> {
+    let modules = repo.submodule_populated()?;
+    if modules.is_empty() {
+        return Ok(());
+    }
+    let mut pins = BTreeMap::<Vec<u8>, BTreeSet<ObjectId>>::new();
+    for update in updates {
+        let new = ObjectId::from(update.new);
+        if new.is_null() || !update.name.starts_with(b"refs/heads/") {
+            continue;
+        }
+        let old = ObjectId::from(update.old);
+        let range = if old.is_null() {
+            new.to_string()
+        } else {
+            format!("{old}..{new}")
+        };
+        let history = repo.rev_list(
+            &[BStr::new(range.as_bytes())],
+            &Default::default(),
+            GraphLimits::default(),
+        )?;
+        for commit in history.commits {
+            options.cancellation.check()?;
+            for row in repo.tree_entries_at(repo.inner.shared(), commit.id)? {
+                if row.mode == 0o160000 {
+                    pins.entry(row.path).or_default().insert(row.id);
+                }
+            }
+        }
+    }
+    for module in modules {
+        let Some(required) = pins.get(&module.path) else {
+            continue;
+        };
+        let child = module.repo;
+        let refs = local_refs(&child)?;
+        let tips = refs
+            .iter()
+            .filter(|(name, _)| name.starts_with(b"refs/remotes/"))
+            .map(|(_, id)| *id)
+            .collect::<BTreeSet<_>>();
+        if tips.is_empty() {
+            continue;
+        }
+        let contains = |pin: ObjectId, tip: ObjectId| -> Result<bool, Error> {
+            Ok(pin == tip
+                || child.is_ancestor(
+                    BStr::new(pin.to_string().as_bytes()),
+                    BStr::new(tip.to_string().as_bytes()),
+                    GraphLimits::default(),
+                )?)
+        };
+        let mut missing = false;
+        for &pin in required {
+            let mut found = false;
+            for &tip in &tips {
+                if contains(pin, tip)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                if push.recurse == PushSubmodules::Check {
+                    return Err(Error::Protocol(
+                        "submodule changes cannot be found on any remote",
+                    ));
+                }
+                let head = child
+                    .inner
+                    .head_id()?
+                    .ok_or(Error::Protocol("submodule has no HEAD"))?;
+                if !contains(pin, head.into())? {
+                    return Err(Error::Protocol(
+                        "submodule branch does not contain the required commit",
+                    ));
+                }
+                missing = true;
+            }
+        }
+        if missing {
+            let next = options.for_module(module.worktree);
+            let result = push_raw(
+                &super::TransportRepository(child),
+                Some(b"origin"),
+                &[],
+                PushOptions {
+                    recurse: push.recurse,
+                    dry_run: push.dry_run,
+                    ..Default::default()
+                },
+                &next,
+                depth + 1,
+            )?;
+            if result.tracking_error.is_some()
+                || result
+                    .refs
+                    .values()
+                    .any(|s| !matches!(s, PushStatus::Accepted | PushStatus::UpToDate))
+            {
+                return Err(Error::Protocol("submodule push failed"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn non_fast_forward(

@@ -86,8 +86,7 @@ impl LocalRepository {
         super::merge::clear_squash_messages(&self.git)
     }
 
-    // The ordinary switch walker refuses gitlinks. Retain their OIDs
-    // here while syncing the superproject trees before index publication.
+    // Retain gitlink OIDs while syncing the superproject trees before publication.
     fn reset_tree(&self, db: &ObjectDatabase, id: Oid) -> Result<Tree, Error> {
         let commit = read_commit(db, id)?;
         let mut trees = headers(&commit.data, b"tree ");

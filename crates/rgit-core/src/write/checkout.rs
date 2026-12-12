@@ -120,6 +120,7 @@ impl Repository {
             false,
             true,
             false,
+            None,
             Some(ReceiveCheckout {
                 branch: reference,
                 expected: (!old.is_null()).then(|| old.oid()),
@@ -137,13 +138,13 @@ impl LocalRepository {
     /// `checkout`, so an interrupted projection is recovered first.
     pub fn switch_with(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
         if !request.is_orphan() {
-            return self.switch_checkout(request, force, false, false, None);
+            return self.switch_checkout(request, force, false, false, None, None);
         }
         let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(());
         }
-        self.switch_checkout(request, force, false, false, None)
+        self.switch_checkout(request, force, false, false, None, None)
     }
 
     pub fn checkout(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
@@ -160,7 +161,26 @@ impl LocalRepository {
         if journal::recover(self)? {
             return Ok(());
         }
-        self.switch_checkout(request, force, true, overwrite_ignored, None)
+        self.switch_checkout(request, force, true, overwrite_ignored, None, None)
+    }
+
+    pub fn checkout_recursive(
+        &self,
+        request: SwitchTarget<'_>,
+        force: bool,
+        overwrite_ignored: bool,
+    ) -> Result<(), Error> {
+        let repo = crate::Repository {
+            inner: crate::store::Repository::open_submodule(
+                self.git.clone(),
+                self.workdir()?.clone(),
+            )?,
+        };
+        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
+        if journal::recover(self)? {
+            return Ok(());
+        }
+        self.switch_checkout(request, force, true, overwrite_ignored, Some(&repo), None)
     }
 
     /// Journaled `checkout -b <name> <start>` for `stash branch`. Returns
@@ -171,7 +191,14 @@ impl LocalRepository {
         if journal::recover(self)? {
             return Ok(false);
         }
-        self.switch_checkout(SwitchTarget::New { name, start }, false, true, false, None)?;
+        self.switch_checkout(
+            SwitchTarget::New { name, start },
+            false,
+            true,
+            false,
+            None,
+            None,
+        )?;
         Ok(true)
     }
 
@@ -280,6 +307,7 @@ impl LocalRepository {
         force: bool,
         allow_revision: bool,
         overwrite_ignored: bool,
+        recursive: Option<&crate::Repository>,
         receive: Option<ReceiveCheckout<'_>>,
     ) -> Result<(), Error> {
         self.preflight()?;
@@ -330,7 +358,7 @@ impl LocalRepository {
             .iter()
             .map(crate::inspection::StoredEntry::kernel_entry)
         {
-            check_checkout_entry(&entry, sparse.is_some())?;
+            check_checkout_entry(&entry, sparse.is_some(), true)?;
             if entry.stage != 0 && !force {
                 return Err(Error::UnmergedIndex);
             }
@@ -400,6 +428,7 @@ impl LocalRepository {
         if receive.is_some() {
             checkout.require_clean_tree(self, wt, &source, &db)?;
         }
+        let children = super::submodule::checkout_children(recursive, &target, force)?;
         let donors = super::cow::Donors::discover(self, wt, true, &target)?;
         if let Some(id) = destination.tree {
             self.sync_object(id)?;
@@ -430,6 +459,7 @@ impl LocalRepository {
             guard.confirm_ownership()?;
             snapshot.confirm(&self.git)?;
             index_lock.confirm_ownership()?;
+            super::submodule::project_children(&children, force)?;
             if journaled {
                 checkout.confirm(wt)?;
                 journal::save(
@@ -719,7 +749,7 @@ impl LocalRepository {
             .iter()
             .map(crate::inspection::StoredEntry::kernel_entry)
         {
-            check_checkout_entry(&value, sparse.is_some())?;
+            check_checkout_entry(&value, sparse.is_some(), false)?;
             let leaf = index_leaf(&value);
             source.entry(value.path.to_vec()).or_insert(leaf);
             stages
@@ -949,11 +979,15 @@ impl LocalRepository {
     }
 }
 
-fn check_checkout_entry(entry: &Entry<'_>, sparse: bool) -> Result<(), Error> {
+fn check_checkout_entry(
+    entry: &Entry<'_>,
+    sparse: bool,
+    allow_gitlinks: bool,
+) -> Result<(), Error> {
     if entry.assume_valid
         || (entry.skip_worktree && !sparse)
         || entry.intent_to_add
-        || entry.stat[6] == 0o160000
+        || (!allow_gitlinks && entry.stat[6] == 0o160000)
     {
         return Err(Error::UnsupportedCapability("special index entries"));
     }

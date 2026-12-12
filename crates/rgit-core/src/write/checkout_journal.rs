@@ -33,6 +33,9 @@ pub(super) fn save(
     let mut bytes = 0usize;
     let private_images = checkout.filter_attributes();
     for path in paths {
+        if target.get(path).is_some_and(|leaf| leaf.mode == 0o160000) {
+            continue;
+        }
         let prior = image_at(wt, path, repo.hash(), true)?;
         if let Some((leaf, data)) = prior {
             before.insert(path.clone(), leaf);
