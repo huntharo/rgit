@@ -4,7 +4,7 @@ mod export;
 mod import;
 
 pub use export::{ExportOptions, Reencode, SignedTags};
-pub use import::{ImportOptions, ImportStats};
+pub use import::{ImportOptions, ImportStats, SignedCommits};
 
 use std::{
     collections::BTreeMap,

@@ -647,6 +647,7 @@ impl AtomicFixture {
     }
 }
 
+// upstream=t5543
 #[test]
 fn push_atomic_is_all_or_nothing_against_every_receiver() -> Result {
     for (hash, backend) in CASES {
@@ -875,6 +876,7 @@ fn shallow_source(root: &Path, hash: &str, backend: &str) -> Result<PathBuf> {
     Ok(source)
 }
 
+// upstream=t5537
 #[test]
 fn extended_shallow_fetch_matches_git_over_the_wire() -> Result {
     for (hash, backend) in CASES {
@@ -991,6 +993,7 @@ fn serve(service: &str, repo: &Path, input: &[u8], v2: bool) -> Result<Output> {
     Ok(child.wait_with_output()?)
 }
 
+// upstream=t5704
 /// Malformed framing and hostile atomic command batches end with explicit
 /// errors or per-ref rejections, never a panic, partial publication or a
 /// leftover quarantine.

@@ -184,7 +184,15 @@ impl Repository {
             .as_ref()
             .and_then(|c| c.get(b"core", None, b"worktree"))
             .or_else(|| config.get(b"core", None, b"worktree"));
-        if worktree_setting.is_some() && entry != Entry::Submodule {
+        if let Some(setting) = worktree_setting
+            && entry != Entry::Submodule
+            && !names_discovered_worktree(
+                &git,
+                worktree.as_ref(),
+                common.is_some(),
+                setting.value.as_deref(),
+            )?
+        {
             return Err(Error::Unsupported("core.worktree"));
         }
 
@@ -302,6 +310,25 @@ impl Repository {
     pub fn settings(&self) -> Settings {
         self.settings
     }
+}
+
+/// Whether `core.worktree`, resolved against the Git directory as Git does,
+/// names the very checkout discovery entered through. A submodule's Git
+/// directory records its checkout this way; admitting only that agreement
+/// never redirects the worktree elsewhere.
+fn names_discovered_worktree(
+    git: &Anchor,
+    worktree: Option<&Anchor>,
+    linked: bool,
+    setting: Option<&[u8]>,
+) -> Result<bool, Error> {
+    let (Some(worktree), Some(setting)) = (worktree.filter(|_| !linked), setting) else {
+        return Ok(false);
+    };
+    let Ok(path) = resolve_path(git.display_path(), setting)?.canonicalize() else {
+        return Ok(false);
+    };
+    Ok(Anchor::open(&path, Root::Worktree)?.id()? == worktree.id()?)
 }
 
 fn resolve_path(base: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {

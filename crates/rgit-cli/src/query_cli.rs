@@ -147,9 +147,10 @@ pub struct RevListObjects {
     #[arg(long)]
     objects_edge: bool,
     /// Omit objects: blob:none, blob:limit=<n>[kmg], tree:<depth>,
-    /// sparse:oid=<blob-ish> or combine:<spec>+<spec>.
+    /// sparse:oid=<blob-ish> or combine:<spec>+<spec>. Repeated filters
+    /// combine, as in Git.
     #[arg(long, value_name = "SPEC")]
-    filter: Option<String>,
+    filter: Vec<String>,
     /// Print the storage size of the selected objects.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "", value_name = "FORMAT")]
     disk_usage: Option<String>,
@@ -307,13 +308,21 @@ pub(crate) fn rev_list(
     if args.count && (args.left_right || cherry_mark) && objects {
         return Err("marked counting and --objects cannot be used together".into());
     }
-    let filter = match walk.filter.as_deref() {
-        None => None,
-        Some(spec) => {
+    let filter = match walk.filter.as_slice() {
+        [] => None,
+        specs => {
             if !objects {
                 return Err("object filtering requires --objects".into());
             }
-            Some(ObjectFilter::parse_spec(spec)?)
+            let mut filters = specs
+                .iter()
+                .map(|spec| ObjectFilter::parse_spec(spec))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Some(if filters.len() == 1 {
+                filters.remove(0)
+            } else {
+                ObjectFilter::Combine(filters)
+            })
         }
     };
     let missing = match walk.missing.as_deref() {

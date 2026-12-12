@@ -41,6 +41,19 @@ pub struct ImportOptions<'a> {
     pub import_marks: Option<&'a Path>,
     pub import_marks_if_exists: Option<&'a Path>,
     pub export_marks: Option<&'a Path>,
+    /// How commit signatures in the stream are handled.
+    pub signed_commits: SignedCommits,
+}
+
+/// `fast-import --signed-commits=<mode>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignedCommits {
+    #[default]
+    Verbatim,
+    WarnVerbatim,
+    Strip,
+    WarnStrip,
+    Abort,
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +62,8 @@ pub struct ImportStats {
     pub refs: usize,
     pub quiet: bool,
     pub show_stats: bool,
+    /// Warnings Git prints while importing, in stream order.
+    pub warnings: Vec<&'static str>,
 }
 
 impl Repository {
@@ -96,6 +111,7 @@ impl Repository {
             bytes: 0,
             commands: 0,
             stats: ImportStats::default(),
+            signed_commits: options.signed_commits,
         };
         let mut require_done = options.require_done;
         let mut pending = None;
@@ -144,6 +160,7 @@ impl Repository {
 }
 
 struct Importer<'a> {
+    signed_commits: SignedCommits,
     repo: &'a Repository,
     db: &'a ObjectDatabase,
     read: ReadSession<&'a ObjectDatabase>,
@@ -221,6 +238,15 @@ impl Importer<'_> {
         Ok(())
     }
 
+    /// A `from` operand. As in Git, the null object ID starts the branch
+    /// over without a parent, or deletes it when nothing is committed.
+    fn start_point(&mut self, raw: &[u8]) -> Result<Option<Oid>, Error> {
+        if raw.len() == 2 * self.hash().byte_len() && raw.iter().all(|&byte| byte == b'0') {
+            return Ok(None);
+        }
+        self.reference(raw).map(Some)
+    }
+
     fn reference(&mut self, raw: &[u8]) -> Result<Oid, Error> {
         if raw.starts_with(b":") {
             return self
@@ -281,10 +307,12 @@ impl Importer<'_> {
             .and_then(|line| line.strip_prefix(b"from "))
         {
             Some(target) => {
-                let id = self.reference(target)?;
-                self.object(id)?;
+                let id = self.start_point(target)?;
+                if let Some(id) = id {
+                    self.object(id)?;
+                }
                 command = next(input, &mut self.commands)?;
-                Some(id)
+                id
             }
             None => None,
         };
@@ -343,9 +371,9 @@ impl Importer<'_> {
             .and_then(|line| line.strip_prefix(b"from "))
         {
             Some(target) => {
-                let id = self.reference(target)?;
+                let id = self.start_point(target)?;
                 command = next(input, &mut self.commands)?;
-                Some(id)
+                id
             }
             None => previous,
         };
@@ -434,6 +462,19 @@ impl Importer<'_> {
         field_bytes(&mut bytes, b"committer ", committer)?;
         if let Some(encoding) = header.encoding {
             field_bytes(&mut bytes, b"encoding ", &encoding)?;
+        }
+        // Kept signatures go SHA-1 first, each payload line continued with
+        // a space, as Git's importer lays them out.
+        for (name, payload) in header.signatures.values() {
+            bytes.extend_from_slice(name);
+            bytes.push(b' ');
+            for &byte in payload {
+                bytes.push(byte);
+                if byte == b'\n' {
+                    bytes.push(b' ');
+                }
+            }
+            bytes.push(b'\n');
         }
         bytes.push(b'\n');
         bytes.extend_from_slice(&header.data);
@@ -605,6 +646,9 @@ impl Importer<'_> {
                     signature(value)?;
                     header.committer = Some(value.to_vec());
                 }
+                b"gpgsig" if commit && header.encoding.is_none() => {
+                    self.signature(input, value, &mut header)?;
+                }
                 b"encoding" if commit && header.encoding.is_none() && !value.is_empty() => {
                     header.encoding = Some(value.to_vec());
                 }
@@ -615,6 +659,66 @@ impl Importer<'_> {
                 _ => return Err(invalid("unknown or repeated fast-import header")),
             }
         }
+    }
+
+    /// `gpgsig <hash-algo> <signature-format>` followed by its `data`,
+    /// handled as `--signed-commits` directs before it is validated.
+    fn signature(
+        &mut self,
+        input: &mut impl BufRead,
+        value: &[u8],
+        header: &mut Header,
+    ) -> Result<(), Error> {
+        let warning = match self.signed_commits {
+            SignedCommits::Abort => {
+                return Err(invalid(
+                    "encountered signed commit; use --signed-commits=<mode> to handle it",
+                ));
+            }
+            SignedCommits::Verbatim | SignedCommits::Strip => None,
+            SignedCommits::WarnVerbatim => Some("importing a commit signature verbatim"),
+            SignedCommits::WarnStrip => Some("stripping a commit signature"),
+        };
+        self.stats.warnings.extend(warning);
+        if matches!(
+            self.signed_commits,
+            SignedCommits::Strip | SignedCommits::WarnStrip
+        ) {
+            let line = required(input, &mut self.commands)?;
+            let size = line
+                .strip_prefix(b"data ")
+                .ok_or_else(|| invalid("expected 'data n' after gpgsig"))?;
+            data(input, size)?;
+            return Ok(());
+        }
+        let (algorithm, _format) = split_once(value, b' ')
+            .filter(|(_, format)| !format.is_empty() && !format.contains(&b' '))
+            .ok_or_else(|| {
+                invalid("expected gpgsig format: 'gpgsig <hash-algo> <signature-format>'")
+            })?;
+        let (rank, name) = match algorithm {
+            b"sha1" => (0, b"gpgsig".as_slice()),
+            b"sha256" => (1, b"gpgsig-sha256".as_slice()),
+            _ => return Err(invalid("unknown git hash algorithm in gpgsig")),
+        };
+        let line = required(input, &mut self.commands)?;
+        let size = line
+            .strip_prefix(b"data ")
+            .ok_or_else(|| invalid("expected 'data n' after gpgsig"))?;
+        let payload = data(input, size)?;
+        match header.signatures.entry(rank) {
+            Entry::Occupied(_) => {
+                self.stats.warnings.push(if rank == 0 {
+                    "multiple SHA-1 signatures found, ignoring additional signature"
+                } else {
+                    "multiple SHA-256 signatures found, ignoring additional signature"
+                });
+            }
+            Entry::Vacant(slot) => {
+                slot.insert((name.to_vec(), payload));
+            }
+        }
+        Ok(())
     }
 
     fn confirm_fast_forward(&mut self, old: Oid, new: Oid) -> Result<bool, Error> {
@@ -771,6 +875,8 @@ struct Header {
     author: Option<Vec<u8>>,
     committer: Option<Vec<u8>>,
     encoding: Option<Vec<u8>>,
+    /// Commit signatures by hash rank (SHA-1 first): header name and payload.
+    signatures: BTreeMap<u8, (Vec<u8>, Vec<u8>)>,
     data: Vec<u8>,
 }
 

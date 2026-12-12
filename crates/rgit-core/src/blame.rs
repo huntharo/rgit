@@ -13,6 +13,7 @@ use similar::{Algorithm, DiffOp, capture_diff_slices};
 use crate::{
     BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository,
     diff::WorktreeRead,
+    diff_options::DiffAlgorithm,
     inspection::{InspectionObjects, find_tree_entry, store_corrupt, validate_path},
     log_show::Commit,
 };
@@ -64,6 +65,12 @@ pub struct BlameOptions {
     /// `-C[<num>]` given 1-3 times, with the minimum alphanumeric bytes.
     pub copies: Option<(u8, usize)>,
     pub contents: Option<Contents>,
+    /// The line alignment, from `--diff-algorithm`, `--minimal` or
+    /// `diff.algorithm`.
+    pub diff_algorithm: crate::diff_options::DiffAlgorithm,
+    /// `--no-textconv`: blame raw blob bytes even where a text conversion
+    /// driver is configured. rgit never runs a textconv program.
+    pub no_textconv: bool,
 }
 
 /// Default `-M` threshold, in alphanumeric bytes.
@@ -159,7 +166,12 @@ impl Walk<'_> {
         file: &File,
         claims: &mut Vec<Claim>,
     ) -> Result<Vec<Claim>, Error> {
-        let mapping = line_matches(previous, file, self.options.ignore_whitespace)?;
+        let mapping = line_matches(
+            previous,
+            file,
+            self.options.ignore_whitespace,
+            self.options.diff_algorithm,
+        )?;
         let mut passed = Vec::new();
         claims.retain(|&(line, destination)| {
             if let Some(parent_line) = mapping[line] {
@@ -279,7 +291,12 @@ impl Walk<'_> {
         file: &File,
         claims: &mut Vec<Claim>,
     ) -> Result<Vec<Claim>, Error> {
-        let mapping = line_matches(previous, file, self.options.ignore_whitespace)?;
+        let mapping = line_matches(
+            previous,
+            file,
+            self.options.ignore_whitespace,
+            self.options.diff_algorithm,
+        )?;
         let guesses = guess_lines(previous, file, &mapping);
         let mut passed = Vec::new();
         let mut kept = Vec::new();
@@ -468,7 +485,10 @@ impl Repository {
 
         validate_path(path)?;
         self.inspection_execution_policy()?;
-        for config in std::iter::once(self.inner.config()).chain(self.inner.worktree_config()) {
+        for config in std::iter::once(self.inner.config())
+            .chain(self.inner.worktree_config())
+            .filter(|_| !options.no_textconv)
+        {
             if config
                 .entries()
                 .iter()
@@ -842,7 +862,7 @@ fn renamed_file(
             continue;
         }
         let old = File::new(entry.id, data)?;
-        let retained = line_matches(&old, file, false)?
+        let retained = line_matches(&old, file, false, DiffAlgorithm::Myers)?
             .into_iter()
             .flatten()
             .map(|i| old.lines[i].len())
@@ -933,7 +953,12 @@ fn slide_down(mapping: &mut [Option<usize>], old: &[Cow<'_, [u8]>], new: &[Cow<'
     }
 }
 
-fn line_matches(old: &File, new: &File, whitespace: bool) -> Result<Vec<Option<usize>>, Error> {
+fn line_matches(
+    old: &File,
+    new: &File,
+    whitespace: bool,
+    algorithm: DiffAlgorithm,
+) -> Result<Vec<Option<usize>>, Error> {
     let old_keys = old.keys(whitespace);
     let new_keys = new.keys(whitespace);
     let (a, b) = (old_keys.len(), new_keys.len());
@@ -953,6 +978,31 @@ fn line_matches(old: &File, new: &File, whitespace: bool) -> Result<Vec<Option<u
     }
     if (a - front - back).saturating_mul(b - front - back) > 16_000_000 {
         return Err(store_corrupt("Blame line alignment limit exceeded"));
+    }
+    // The Myers alignment below is already minimal.
+    if matches!(
+        algorithm,
+        DiffAlgorithm::Patience | DiffAlgorithm::Histogram
+    ) {
+        let ops = crate::diff_options::alignment::align(
+            &old_keys[front..a - back],
+            &new_keys[front..b - back],
+            algorithm,
+        );
+        for op in ops {
+            if let DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } = op
+            {
+                for offset in 0..len {
+                    mapping[front + new_index + offset] = Some(front + old_index + offset);
+                }
+            }
+        }
+        slide_down(&mut mapping, &old_keys, &new_keys);
+        return Ok(mapping);
     }
     // Align the reversed middle so equal-cost choices keep later old lines,
     // deleting before inserting as Git's line diff does.

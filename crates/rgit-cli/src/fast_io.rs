@@ -7,7 +7,7 @@ use std::{
 use clap::{Args, ValueEnum};
 use rgit_core::{
     BStr, Repository,
-    write::fast_io::{ExportOptions, ImportOptions, Reencode, SignedTags},
+    write::fast_io::{ExportOptions, ImportOptions, Reencode, SignedCommits, SignedTags},
 };
 
 use crate::{Command, Result, os_bytes};
@@ -28,6 +28,17 @@ pub struct Import {
     export_marks: Option<PathBuf>,
     #[arg(long)]
     done: bool,
+    #[arg(long, value_enum, default_value = "verbatim")]
+    signed_commits: SignedCommitMode,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SignedCommitMode {
+    Verbatim,
+    WarnVerbatim,
+    Strip,
+    WarnStrip,
+    Abort,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -88,8 +99,18 @@ pub fn run(
                     require_done: args.done,
                     import_marks: relative(&args.import_marks).as_deref(),
                     export_marks: relative(&args.export_marks).as_deref(),
+                    signed_commits: match args.signed_commits {
+                        SignedCommitMode::Verbatim => SignedCommits::Verbatim,
+                        SignedCommitMode::WarnVerbatim => SignedCommits::WarnVerbatim,
+                        SignedCommitMode::Strip => SignedCommits::Strip,
+                        SignedCommitMode::WarnStrip => SignedCommits::WarnStrip,
+                        SignedCommitMode::Abort => SignedCommits::Abort,
+                    },
                 },
             )?;
+            for warning in &stats.warnings {
+                writeln!(err, "warning: {warning}")?;
+            }
             if args.stats || (!args.quiet && (stats.show_stats || !stats.quiet)) {
                 writeln!(
                     err,
