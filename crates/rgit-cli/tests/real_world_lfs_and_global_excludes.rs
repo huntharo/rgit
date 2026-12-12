@@ -401,6 +401,60 @@ fn transfer_ignores_source_filters_and_lfs_metadata() -> Result {
 }
 
 #[test]
+fn clone_closes_delayed_filter_before_publication() -> Result {
+    let Some(python) = ["python3", "python"].into_iter().find(|program| {
+        Command::new(program)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }) else {
+        eprintln!("SKIP filter shutdown oracle: Python 3 unavailable");
+        return Ok(());
+    };
+    let f = Fixture::new("sha1", "files")?;
+    fs::write(f.repo.join(".gitattributes"), b"*.bin filter=fixture\n")?;
+    fs::write(f.repo.join("delay.bin"), b"repo:delayed\n")?;
+    git(&f.repo, &["add", "."])?;
+    git(&f.repo, &["commit", "-m", "delayed smudge"])?;
+
+    // Unix lets the clone rename a child's working directory. Check the
+    // original staging path at shutdown so that ordering is observable there too.
+    let script = f.base.path().join("mock.py");
+    fs::write(
+        &script,
+        concat!(
+            "import atexit, os\n",
+            "staging = os.getcwd()\n",
+            "atexit.register(lambda: log_event(b'private' if os.path.isdir(staging) else b'published'))\n",
+            include_str!("filter_support/mock.py")
+        ),
+    )?;
+    let log = f.base.path().join("packets");
+    let quote = |p: &std::path::Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let driver = format!(
+        "filter.fixture.process={python} {} process {}",
+        quote(&script),
+        quote(&log)
+    );
+    success(f.command(true).current_dir(f.base.path()).args([
+        "-c",
+        &driver,
+        "-c",
+        "filter.fixture.required=true",
+        "clone",
+        "./repo",
+        "dest",
+    ]))?;
+    assert_eq!(
+        fs::read(f.base.path().join("dest/delay.bin"))?,
+        b"work:delayed\n"
+    );
+    let events = fs::read_to_string(log)?;
+    assert!(events.ends_with("eof:\nprivate:\n"), "{events}");
+    Ok(())
+}
+
+#[test]
 fn clone_smudges_real_lfs_pointers_with_global_driver() -> Result {
     if !Command::new("git-lfs")
         .arg("version")
