@@ -39,27 +39,27 @@ pub(super) fn read_bounded(
     }))
 }
 
-pub(super) enum Checksum {
+pub(crate) enum Checksum {
     Sha1(Box<sha1dc::Hasher>),
     Sha256(Sha256),
 }
 
 impl Checksum {
-    pub(super) fn new(kind: HashKind) -> Self {
+    pub(crate) fn new(kind: HashKind) -> Self {
         match kind {
             HashKind::Sha1 => Self::Sha1(Box::new(sha1dc::Hasher::new())),
             HashKind::Sha256 => Self::Sha256(Sha256::new()),
         }
     }
 
-    pub(super) fn update(&mut self, bytes: &[u8]) {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
         match self {
             Self::Sha1(hash) => hash.update(bytes),
             Self::Sha256(hash) => hash.update(bytes),
         }
     }
 
-    pub(super) fn finish(self) -> Result<Oid, Error> {
+    pub(crate) fn finish(self) -> Result<Oid, Error> {
         match self {
             Self::Sha1(hash) => {
                 let digest = hash.finalize().map_err(|_| Error::Collision)?;

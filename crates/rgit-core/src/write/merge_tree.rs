@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rgit_kernel::merge::{self, BlobPlan, EntryPlan, Stages};
 
-use crate::diff::{DiffChange, detect_renames, diff_blob};
+use super::merge::directory::{self, Renames};
 use crate::diff_plumbing::{tree_root, tree_snapshot};
 use crate::inspection::InspectionObjects;
 use crate::store::attributes::{self, Attribute};
-use crate::{BStr, Error, IndexEntry, ObjectId, ObjectKind, Repository};
+use crate::{BStr, Error, ObjectId, ObjectKind, Repository};
 
 use super::branch::WorkflowError;
 use super::object::{check_object_store, hash_object};
@@ -52,6 +52,16 @@ impl Repository {
         theirs: &BStr,
         base: Option<&BStr>,
     ) -> Result<MergeTree, Error> {
+        self.merge_tree_with_policy(ours, theirs, base, false)
+    }
+
+    pub fn merge_tree_with_policy(
+        &self,
+        ours: &BStr,
+        theirs: &BStr,
+        base: Option<&BStr>,
+        allow_unrelated: bool,
+    ) -> Result<MergeTree, Error> {
         let common = self.common_anchor()?;
         check_object_store(&common)?;
         let mut objects = InspectionObjects::new(self, &common)?;
@@ -61,7 +71,7 @@ impl Repository {
             Some(base) => vec![self.commit_id(base)?],
             None => self.integration_bases(ours_id, theirs_id)?,
         };
-        if bases.is_empty() {
+        if bases.is_empty() && !allow_unrelated {
             return Err(Error::UnsupportedHistory("unrelated merge-tree histories"));
         }
         let left = tree_root(self, &mut objects, ours_id)?;
@@ -155,30 +165,17 @@ impl Repository {
                 attribute_files.insert(path.clone(), data);
             }
         }
+        let renames = directory::renames(self, &base, &left, &right, |entry| {
+            pending_blob(objects, &blobs, entry.id)
+        })?;
+        let labels = [ours.as_ref(), theirs.as_ref()];
+        let mut aligned = align([&mut base, &mut left, &mut right], &renames, labels)?;
+        aligned.split_types([&base, &left, &right], labels, None)?;
         let mut plan = MergePlan {
-            tree: Tree::new(),
-            conflicts: BTreeMap::new(),
-            messages: Vec::new(),
+            tree: aligned.tree,
+            conflicts: aligned.conflicts,
+            messages: aligned.messages,
             blobs,
-        };
-        let rename_enabled = match self.config_bool("merge.renames")? {
-            Some(enabled) => enabled,
-            None if self.config_value("diff.renames") == Some(b"copies") => true,
-            None => self.config_bool("diff.renames")?.unwrap_or(true),
-        };
-        // Directory renames are detected on the trees before rename alignment.
-        let original = [&base, &left, &right].map(|tree| (*tree).clone());
-        let renamed = if rename_enabled {
-            plan.align_renames(
-                objects,
-                &mut base,
-                &mut left,
-                &mut right,
-                ours.as_ref(),
-                theirs.as_ref(),
-            )?
-        } else {
-            BTreeMap::new()
         };
         let paths: BTreeSet<_> = base
             .keys()
@@ -193,18 +190,10 @@ impl Repository {
                 ours: left.get(*path).copied(),
                 theirs: right.get(*path).copied(),
             };
-            if let Some(info) = renamed.get(*path)
-                && (stages.ours.is_none() || stages.theirs.is_none())
-            {
-                let message = rename_delete(path, info, ours.as_ref(), theirs.as_ref());
-                plan.messages.push(message);
-                plan.conflicts.insert(path.to_vec(), stages);
-                if let Some(leaf) = stages.ours.or(stages.theirs) {
-                    plan.tree.insert(path.to_vec(), leaf);
-                }
+            if plan.conflicts.contains_key(*path) {
                 continue;
             }
-            let result = match merge::resolve_entry(stages) {
+            let result = match resolve_entry(stages) {
                 EntryPlan::Resolved(leaf) => leaf,
                 EntryPlan::Unmerged(_) => {
                     plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
@@ -315,15 +304,7 @@ impl Repository {
 
         // A path one side added under a directory the other side renamed
         // follows `merge.directoryRenames`, as in `merge`.
-        let [original_base, original_left, original_right] = &original;
-        let moves = super::merge::directory::moves(
-            self,
-            original_base,
-            original_left,
-            original_right,
-            |entry| pending_blob(objects, &plan.blobs, entry.id),
-        )?;
-        for movement in moves {
+        for movement in renames.moves {
             if plan.tree.contains_key(&movement.to) || plan.conflicts.contains_key(&movement.from) {
                 continue;
             }
@@ -449,126 +430,253 @@ impl Repository {
     }
 }
 
-impl MergePlan {
-    fn align_renames(
-        &mut self,
-        objects: &mut InspectionObjects,
-        base: &mut Tree,
-        left: &mut Tree,
-        right: &mut Tree,
-        ours: &[u8],
-        theirs: &[u8],
-    ) -> Result<BTreeMap<Vec<u8>, RenameSource>, Error> {
-        let left_renames = renames(objects, &self.blobs, base, left)?;
-        let right_renames = renames(objects, &self.blobs, base, right)?;
-        let sources = left_renames
-            .keys()
-            .chain(right_renames.keys())
-            .collect::<BTreeSet<_>>();
-        let mut renamed = BTreeMap::new();
-        for from in sources {
-            let old = base[from];
-            match (left_renames.get(from), right_renames.get(from)) {
-                (Some(a), Some(b)) if a != b => {
-                    if right.contains_key(a) || left.contains_key(b) {
-                        return Err(Error::UnsupportedCapability(
-                            "overlapping merge-tree rename destinations",
-                        ));
-                    }
-                    let (left, right) = (left.remove(a), right.remove(b));
-                    base.remove(from);
-                    self.conflicts.insert(
-                        from.clone(),
+#[derive(Default)]
+pub(super) struct Alignment {
+    pub(super) tree: Tree,
+    pub(super) conflicts: BTreeMap<Vec<u8>, Stages>,
+    pub(super) messages: Vec<MergeTreeMessage>,
+}
+
+// Normalize file identities before entry selection in both planners. Only
+// split destinations and deletion conflicts need stages outside the usual
+// three-way comparison.
+pub(super) fn align(
+    [base, left, right]: [&mut Tree; 3],
+    renames: &Renames,
+    [ours, theirs]: [&[u8]; 2],
+) -> Result<Alignment, Error> {
+    let mut plan = Alignment::default();
+    let (left_renames, right_renames) = (&renames.left, &renames.right);
+    let sources = left_renames
+        .keys()
+        .chain(right_renames.keys())
+        .collect::<BTreeSet<_>>();
+
+    for from in sources {
+        let old = base[from];
+        match (left_renames.get(from), right_renames.get(from)) {
+            (Some(a), Some(b)) if a != b => {
+                if right.contains_key(a) || left.contains_key(b) {
+                    return Err(Error::UnsupportedCapability(
+                        "overlapping merge-tree rename destinations",
+                    ));
+                }
+                let (left, right) = (left.remove(a), right.remove(b));
+                base.remove(from);
+                plan.conflicts.insert(
+                    from.clone(),
+                    Stages {
+                        base: Some(old),
+                        ours: None,
+                        theirs: None,
+                    },
+                );
+                for (path, stages, leaf) in [
+                    (
+                        a,
                         Stages {
-                            base: Some(old),
-                            ours: None,
+                            base: None,
+                            ours: left,
                             theirs: None,
                         },
-                    );
-                    for (path, stages, leaf) in [
-                        (
-                            a,
-                            Stages {
-                                base: None,
-                                ours: left,
-                                theirs: None,
-                            },
-                            left,
-                        ),
-                        (
-                            b,
-                            Stages {
-                                base: None,
-                                ours: None,
-                                theirs: right,
-                            },
-                            right,
-                        ),
-                    ] {
-                        self.conflicts.insert(path.clone(), stages);
-                        if let Some(leaf) = leaf {
-                            self.tree.insert(path.clone(), leaf);
-                        }
+                        left,
+                    ),
+                    (
+                        b,
+                        Stages {
+                            base: None,
+                            ours: None,
+                            theirs: right,
+                        },
+                        right,
+                    ),
+                ] {
+                    plan.conflicts.insert(path.clone(), stages);
+                    if let Some(leaf) = leaf {
+                        plan.tree.insert(path.clone(), leaf);
                     }
-                    let mut message = message(
+                }
+                let mut message = message(
+                    from,
+                    "CONFLICT (rename/rename)",
+                    &[
+                        b"CONFLICT (rename/rename): ",
                         from,
-                        "CONFLICT (rename/rename)",
-                        &[
-                            b"CONFLICT (rename/rename): ",
-                            from,
-                            b" renamed to ",
-                            a,
-                            b" in ",
-                            ours,
-                            b" and to ",
-                            b,
-                            b" in ",
-                            theirs,
-                            b".",
-                        ],
-                    );
-                    message.paths.extend([a.clone(), b.clone()]);
-                    self.messages.push(message);
-                }
-                (Some(to), Some(_)) => {
-                    base.remove(from);
-                    base.insert(to.clone(), old);
-                }
-                (Some(to), None) | (None, Some(to)) => {
-                    let renamed_left = left_renames.contains_key(from);
-                    let other = if renamed_left {
-                        &mut *right
-                    } else {
-                        &mut *left
-                    };
-                    if other.contains_key(to) {
-                        return Err(Error::UnsupportedCapability(
-                            "merge-tree rename/add conflict",
-                        ));
-                    }
-                    base.remove(from);
-                    base.insert(to.clone(), old);
-                    if let Some(other) = other.remove(from) {
-                        if renamed_left {
-                            right.insert(to.clone(), other);
+                        b" renamed to ",
+                        a,
+                        b" in ",
+                        ours,
+                        b" and to ",
+                        b,
+                        b" in ",
+                        theirs,
+                        b".",
+                    ],
+                );
+                message.paths.extend([a.clone(), b.clone()]);
+                plan.messages.push(message);
+            }
+            (Some(to), Some(_)) => {
+                base.remove(from);
+                base.insert(to.clone(), old);
+            }
+            (Some(to), None) | (None, Some(to)) => {
+                let renamed_left = left_renames.contains_key(from);
+                let other = if renamed_left {
+                    &mut *right
+                } else {
+                    &mut *left
+                };
+                base.remove(from);
+                let source = other.remove(from);
+                if other.contains_key(to) {
+                    // Rename/add and two sources converging on one name
+                    // are add/add at the destination. Carry edits from
+                    // the old name when the rename itself was exact.
+                    if let Some(modified) = source.filter(|entry| *entry != old) {
+                        let moved = if renamed_left {
+                            &mut *left
                         } else {
-                            left.insert(to.clone(), other);
+                            &mut *right
+                        };
+                        if moved.get(to) != Some(&old) {
+                            return Err(Error::UnsupportedCapability(
+                                "overlapping edits in rename/add",
+                            ));
                         }
+                        moved.insert(to.clone(), modified);
                     }
-                    renamed.insert(
+                } else if let Some(entry) = source {
+                    base.insert(to.clone(), old);
+                    other.insert(to.clone(), entry);
+                } else {
+                    let stages = Stages {
+                        base: Some(old),
+                        ours: left.get(to).copied(),
+                        theirs: right.get(to).copied(),
+                    };
+                    plan.conflicts.insert(to.clone(), stages);
+                    plan.tree.insert(
                         to.clone(),
-                        RenameSource {
+                        stages
+                            .ours
+                            .or(stages.theirs)
+                            .ok_or(WorkflowError::Malformed("missing rename destination"))?,
+                    );
+                    plan.messages.push(rename_delete(
+                        to,
+                        &RenameSource {
                             from: from.clone(),
                             left: renamed_left,
                         },
-                    );
+                        ours,
+                        theirs,
+                    ));
                 }
-                (None, None) => {}
             }
+            (None, None) => {}
         }
-        Ok(renamed)
     }
+    Ok(plan)
+}
 
+impl Alignment {
+    pub(super) fn split_types(
+        &mut self,
+        [base, left, right]: [&Tree; 3],
+        [ours, theirs]: [&[u8]; 2],
+        wt: Option<&crate::fsx::Anchor>,
+    ) -> Result<(), Error> {
+        for (path, &a) in left.iter() {
+            let Some(&b) = right.get(path) else { continue };
+            let old = base.get(path).copied();
+            if !matches!(
+                (a.mode, b.mode),
+                (0o120000, 0o100644 | 0o100755) | (0o100644 | 0o100755, 0o120000)
+            ) || old == Some(a)
+                || old == Some(b)
+            {
+                continue;
+            }
+            // A symlink keeps the original name. The regular file, including
+            // its matching base stage, moves to a free sibling.
+            let regular_left = a.mode != 0o120000;
+            let label = if regular_left { ours } else { theirs };
+            let tag: Vec<u8> = label
+                .iter()
+                .map(|&c| if c == b'/' { b'_' } else { c })
+                .collect();
+            let stem = [path.as_slice(), b"~", &tag].concat();
+            let mut sibling = stem.clone();
+            for n in 1..=1001 {
+                let prefix = [sibling.as_slice(), b"/"].concat();
+                if ![base, left, right, &self.tree].iter().any(|tree| {
+                    tree.contains_key(&sibling)
+                        || tree
+                            .range(prefix.clone()..)
+                            .next()
+                            .is_some_and(|(p, _)| p.starts_with(&prefix))
+                }) && wt
+                    .map(|root| root.lstat(&sibling))
+                    .transpose()?
+                    .flatten()
+                    .is_none()
+                {
+                    break;
+                }
+                if n > 1000 {
+                    return Err(WorkflowError::Limit("distinct type conflict names").into());
+                }
+                sibling = [stem.as_slice(), format!("_{n}").as_bytes()].concat();
+            }
+            for (name, left_side) in [(path, !regular_left), (&sibling, regular_left)] {
+                let leaf = if left_side { a } else { b };
+                self.tree.insert(name.clone(), leaf);
+                self.conflicts.insert(
+                    name.clone(),
+                    Stages {
+                        base: old
+                            .filter(|entry| (entry.mode == 0o120000) == (leaf.mode == 0o120000)),
+                        ours: left_side.then_some(leaf),
+                        theirs: (!left_side).then_some(leaf),
+                    },
+                );
+            }
+            let mut info = message(
+            path,
+            "CONFLICT (distinct modes)",
+            &[
+                b"CONFLICT (distinct types): ",
+                path,
+                b" had different types on each side; renamed one of them so each can be recorded somewhere.",
+            ],
+        );
+            info.paths.push(sibling);
+            self.messages.push(info);
+        }
+        Ok(())
+    }
+}
+
+// With different executable bits on two added files, preserve the index
+// modes but still merge their contents using our mode in the worktree.
+pub(super) fn resolve_entry(stages: Stages) -> EntryPlan {
+    if let (None, Some(a), Some(b)) = (stages.base, stages.ours, stages.theirs)
+        && matches!(
+            (a.mode, b.mode),
+            (0o100644, 0o100755) | (0o100755, 0o100644)
+        )
+        && a.oid != b.oid
+    {
+        return EntryPlan::MergeBlob {
+            mode: a.mode,
+            stages,
+        };
+    }
+    merge::resolve_entry(stages)
+}
+
+impl MergePlan {
     fn conflict(&mut self, path: &[u8], stages: Stages, ours: &[u8], theirs: &[u8]) {
         self.conflicts.insert(path.to_vec(), stages);
         let info = match (stages.base, stages.ours, stages.theirs) {
@@ -688,64 +796,6 @@ fn rename_delete(path: &[u8], info: &RenameSource, ours: &[u8], theirs: &[u8]) -
     );
     record.paths.push(info.from.clone());
     record
-}
-
-fn renames(
-    objects: &mut InspectionObjects,
-    pending: &Pending,
-    old: &Tree,
-    new: &Tree,
-) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
-    let convert = |path: &Vec<u8>, leaf: &Leaf| IndexEntry {
-        path: path.clone(),
-        mode: leaf.mode,
-        id: leaf.oid.into(),
-        stage: 0,
-        assume_unchanged: false,
-        skip_worktree: false,
-        intent_to_add: false,
-    };
-    let removed = old
-        .iter()
-        .filter(|(path, _)| !new.contains_key(*path))
-        .map(|(path, leaf)| convert(path, leaf))
-        .collect::<Vec<_>>();
-    let added = new
-        .iter()
-        .filter(|(path, _)| !old.contains_key(*path))
-        .map(|(path, leaf)| convert(path, leaf))
-        .collect::<Vec<_>>();
-    if removed.is_empty() || added.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let changes = removed
-        .iter()
-        .map(|entry| (b'D', entry))
-        .chain(added.iter().map(|entry| (b'A', entry)))
-        .map(|(code, entry)| DiffChange {
-            path: entry.path.clone(),
-            code,
-            rename: None,
-            dissimilarity: None,
-        })
-        .collect::<Vec<_>>();
-    let before = removed
-        .iter()
-        .map(|entry| (entry.path.as_slice(), entry))
-        .collect();
-    let after = added
-        .iter()
-        .map(|entry| (entry.path.as_slice(), entry))
-        .collect();
-    Ok(detect_renames(&changes, &before, &after, 50, |entry| {
-        match pending.get(&entry.id) {
-            Some(data) => Ok(data.clone()),
-            None => Ok(diff_blob(objects, entry)?.data),
-        }
-    })?
-    .into_iter()
-    .map(|(destination, pair)| (pair.from, destination))
-    .collect())
 }
 
 // A virtual commit has the union of the ancestry of all tips folded so

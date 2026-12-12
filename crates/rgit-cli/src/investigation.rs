@@ -46,8 +46,10 @@ pub(crate) enum InvestigationCommand {
 pub struct ReflogArgs {
     #[arg(short = 'n', long = "max-count", default_value_t = usize::MAX)]
     count: usize,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "format")]
     oneline: bool,
+    #[arg(long, visible_alias = "pretty")]
+    format: Option<String>,
     #[arg(long)]
     expire: Option<String>,
     #[arg(long)]
@@ -242,7 +244,7 @@ fn reflog(
     if args
         .operands
         .first()
-        .is_some_and(|action| action == "expire")
+        .is_some_and(|action| action == "expire" || action == "delete")
     {
         return expire_reflogs(directory, overrides, out, args);
     }
@@ -265,17 +267,26 @@ fn reflog(
         _ => return Err("reflog accepts show and at most one ref".into()),
     };
     let repo = Repository::discover_history(directory)?;
-    let (name, rows) = repo.reflog(name, args.count)?;
-    let mut output = Vec::new();
-    for (index, row) in rows.into_iter().enumerate() {
-        write!(output, "{} ", repo.abbreviate(row.new)?)?;
-        output.write_all(&name)?;
-        write!(output, "@{{{index}}}: ")?;
-        output.write_all(&row.message)?;
-        output.push(b'\n');
-    }
-    out.write_all(&output)?;
+    let pretty = crate::pretty::PrettyArgs::for_reflog(args.format.clone());
+    let format = pretty.format(&repo, directory, overrides, false)?;
+    let options = rgit_core::rev_list::RevListOptions {
+        max_count: Some(args.count),
+        ..Default::default()
+    };
+    crate::pretty::reflog(out, &format, name, &options)?;
     Ok(0)
+}
+
+pub(crate) fn reflog_selector(input: &BStr) -> Option<(&BStr, usize)> {
+    let bytes: &[u8] = input.as_ref();
+    let at = bytes.windows(2).rposition(|w| w == b"@{")?;
+    let digits = bytes[at + 2..].strip_suffix(b"}")?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let index = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    let name = if at == 0 { b"HEAD" } else { &bytes[..at] };
+    Some((BStr::new(name), index))
 }
 
 fn expire_reflogs(
@@ -286,7 +297,7 @@ fn expire_reflogs(
 ) -> Result<u8> {
     use rgit_core::write::reflog_expire::{ExpireOptions, Expiry, Retention};
 
-    if args.count != usize::MAX || args.oneline {
+    if args.count != usize::MAX || args.oneline || args.format.is_some() {
         return Err("reflog show options cannot be used with expire".into());
     }
     let repo = Repository::discover_history(directory)?;
@@ -309,47 +320,79 @@ fn expire_reflogs(
         verbose: args.verbose,
         ..ExpireOptions::default()
     };
-    for setting in repo.config_stack(directory, None, true, overrides)? {
-        let entry = setting.entry;
-        if entry.section.as_ref() != b"gc"
-            || !matches!(
-                entry.name.as_slice(),
-                b"reflogexpire" | b"reflogexpireunreachable"
-            )
-        {
-            continue;
-        }
-        let value = entry
-            .value
-            .as_deref()
-            .ok_or("reflog expiry config requires a value")?;
-        let time = parse(std::str::from_utf8(value)?)?;
-        let config = if let Some(pattern) = entry.subsection {
-            let index = options
-                .scoped
-                .iter()
-                .position(|(other, _)| other.as_slice() == pattern.as_ref())
-                .unwrap_or_else(|| {
-                    options
-                        .scoped
-                        .push((pattern.to_vec(), Retention::default()));
-                    options.scoped.len() - 1
-                });
-            &mut options.scoped[index].1
-        } else {
-            &mut options.configured
-        };
-        if entry.name == b"reflogexpire" {
-            config.expire = Some(time);
-        } else {
-            config.unreachable = Some(time);
-        }
-    }
     let names = crate::metadata_cli::bytes(&args.operands[1..])?;
-    for row in repo.expire_reflogs(&names, &options)? {
+    let delete = args.operands[0] == "delete";
+    let mut decisions = Vec::new();
+    if delete {
+        if args.all || args.stale_fix || args.expire.is_some() || args.expire_unreachable.is_some()
+        {
+            return Err("expiry policy cannot be used with reflog delete".into());
+        }
+        if names.is_empty() {
+            eprintln!("error: no reflog specified to delete");
+            return Ok(255);
+        }
+        let mut selectors = Vec::new();
+        for name in names {
+            let Some((reference, ordinal)) = reflog_selector(name) else {
+                eprintln!("error: not a reflog: {name}");
+                return Ok(255);
+            };
+            selectors.push((name, reference, ordinal));
+        }
+        for (name, reference, ordinal) in selectors {
+            match repo.delete_reflog_entry(reference, ordinal, &options) {
+                Ok(rows) => decisions.extend(rows),
+                Err(rgit_core::Error::InvalidRefName(_)) => {
+                    eprintln!("error: no reflog for '{name}'");
+                    return Ok(255);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    } else {
+        for setting in repo.config_stack(directory, None, true, overrides)? {
+            let entry = setting.entry;
+            if entry.section.as_ref() != b"gc"
+                || !matches!(
+                    entry.name.as_slice(),
+                    b"reflogexpire" | b"reflogexpireunreachable"
+                )
+            {
+                continue;
+            }
+            let value = entry
+                .value
+                .as_deref()
+                .ok_or("reflog expiry config requires a value")?;
+            let time = parse(std::str::from_utf8(value)?)?;
+            let config = if let Some(pattern) = entry.subsection {
+                let index = options
+                    .scoped
+                    .iter()
+                    .position(|(other, _)| other.as_slice() == pattern.as_ref())
+                    .unwrap_or_else(|| {
+                        options
+                            .scoped
+                            .push((pattern.to_vec(), Retention::default()));
+                        options.scoped.len() - 1
+                    });
+                &mut options.scoped[index].1
+            } else {
+                &mut options.configured
+            };
+            if entry.name == b"reflogexpire" {
+                config.expire = Some(time);
+            } else {
+                config.unreachable = Some(time);
+            }
+        }
+        decisions = repo.expire_reflogs(&names, &options)?;
+    }
+    for row in decisions {
         let prefix: &[u8] = if row.keep {
             b"keep "
-        } else if args.dry_run && row.all {
+        } else if args.dry_run && (delete || row.all) {
             b"would prune "
         } else {
             b"prune "

@@ -19,6 +19,22 @@ use crate::{
     trailers,
 };
 
+#[derive(Debug)]
+pub struct MalformedFormat(String);
+
+impl std::fmt::Display for MalformedFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "malformed format string %({}", self.0)
+    }
+}
+
+impl std::error::Error for MalformedFormat {}
+
+pub enum RefWarning {
+    BadName(Vec<u8>),
+    Broken(Vec<u8>),
+}
+
 fn usage(message: impl Into<String>) -> Error {
     Error::Other(message.into().into())
 }
@@ -496,7 +512,7 @@ impl Format {
             if let Some(after) = rest.strip_prefix('(') {
                 let (key, after) = after
                     .split_once(')')
-                    .ok_or_else(|| usage(format!("malformed format string %({after}")))?;
+                    .ok_or_else(|| Error::Other(Box::new(MalformedFormat(after.to_owned()))))?;
                 rest = after;
                 flush(&mut stack, &mut nodes, &mut literal);
                 let (name, option) = match key.split_once(':') {
@@ -885,7 +901,11 @@ struct Row {
 }
 
 impl Repository {
-    fn ref_candidates(&self, query: &RefQuery<'_>) -> Result<Vec<Candidate>, Error> {
+    fn ref_candidates(
+        &self,
+        query: &RefQuery<'_>,
+        references: Vec<crate::store::refs::Reference>,
+    ) -> Result<Vec<Candidate>, Error> {
         let mut budget = crate::store::glob::budget();
         let mut charge = |name: &[u8], pattern: &[u8]| {
             budget = budget
@@ -910,7 +930,7 @@ impl Repository {
                 });
             }
         }
-        for reference in self.references()? {
+        for reference in references {
             let name = &reference.name;
             let matched = match query.source {
                 RefSource::All => {
@@ -971,7 +991,7 @@ impl Repository {
                 result.push(Candidate {
                     name: reference.name,
                     label: None,
-                    id: reference.id,
+                    id: reference.oid.into(),
                 });
             }
         }
@@ -981,7 +1001,40 @@ impl Repository {
     /// Select, filter, sort and render references. Each returned row is the
     /// formatted text without a line terminator.
     pub fn ref_rows(&self, query: &RefQuery<'_>) -> Result<Vec<Vec<u8>>, Error> {
-        let mut candidates = self.ref_candidates(query)?;
+        self.ref_rows_with_warnings(query, &mut Vec::new())
+    }
+
+    /// List readable names even when a loose sibling is malformed. Retain
+    /// strict enumeration for mutation callers and propagate I/O failures.
+    pub fn ref_rows_with_warnings(
+        &self,
+        query: &RefQuery<'_>,
+        warnings: &mut Vec<RefWarning>,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        use crate::store::{Error as StoreError, refs::RefDefect};
+        let references = if matches!(query.source, RefSource::All) {
+            let (refs, defects) = self.inner.fsck_references()?;
+            for (name, defect) in defects {
+                match defect {
+                    RefDefect::BadName => warnings.push(RefWarning::BadName(name)),
+                    RefDefect::BadContent(StoreError::RefCycle) => {}
+                    RefDefect::BadContent(
+                        StoreError::Kernel(_)
+                        | StoreError::InvalidRef(_)
+                        | StoreError::Malformed(_),
+                    ) => warnings.push(RefWarning::Broken(name)),
+                    RefDefect::BadContent(error) => return Err(error.into()),
+                }
+            }
+            refs
+        } else {
+            self.inner.references()?
+        };
+        let names = references
+            .iter()
+            .map(|reference| reference.name.clone())
+            .collect();
+        let mut candidates = self.ref_candidates(query, references)?;
         let common = self.common_anchor()?;
         let mut objects = InspectionObjects::new(self, &common)?;
         let hash = self.object_hash();
@@ -1084,11 +1137,6 @@ impl Repository {
                 .collect();
         }
 
-        let names: BTreeSet<Vec<u8>> = self
-            .references()?
-            .into_iter()
-            .map(|reference| reference.name)
-            .collect();
         let (config, trailer_config) = match query.config_directory {
             Some(directory) => (
                 Config::from_entries(

@@ -41,6 +41,8 @@ pub struct MergeTreeArgs {
     #[arg(long, required = true)]
     write_tree: bool,
     #[arg(long)]
+    allow_unrelated_histories: bool,
+    #[arg(long)]
     merge_base: Option<OsString>,
     #[arg(long)]
     name_only: bool,
@@ -70,6 +72,8 @@ pub struct WriteTreeArgs {
 
 #[derive(Args)]
 pub struct ReadTreeArgs {
+    #[arg(short = 'n', long)]
+    dry_run: bool,
     #[arg(long, conflicts_with_all = ["reset", "merge", "prefix", "update"])]
     empty: bool,
     #[arg(long, conflicts_with_all = ["merge", "prefix"])]
@@ -86,6 +90,13 @@ pub struct ReadTreeArgs {
 
 #[derive(Args)]
 pub struct UpdateIndexArgs {
+    #[arg(long, overrides_with = "index_version")]
+    show_index_version: bool,
+    #[arg(long, conflicts_with_all = [
+        "refresh", "index_version", "index_info", "add", "remove", "force_remove", "cacheinfo", "chmod",
+        "skip_worktree", "no_skip_worktree", "assume_unchanged", "no_assume_unchanged", "paths"
+    ])]
+    really_refresh: bool,
     #[arg(long, value_parser = clap::value_parser!(u8).range(2..=4), conflicts_with_all = ["refresh", "index_info"])]
     index_version: Option<u8>,
     #[arg(long, conflicts_with_all = [
@@ -235,10 +246,11 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
     let repo = || Repository::discover_scripting(directory);
     let status = match command {
         TreePlumbingCommand::MergeTree(args) => {
-            let result = repo()?.merge_tree(
+            let result = repo()?.merge_tree_with_policy(
                 os_bytes(&args.left)?,
                 os_bytes(&args.right)?,
                 args.merge_base.as_deref().map(os_bytes).transpose()?,
+                args.allow_unrelated_histories,
             )?;
             merge_tree_output(args, &result, out)?
         }
@@ -302,11 +314,19 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             } else {
                 ReadTreeMode::Replace
             };
-            repo()?.read_tree(mode, &bytes(&args.revisions)?, args.update)?;
+            repo()?.read_tree_with_dry_run(
+                mode,
+                &bytes(&args.revisions)?,
+                args.update,
+                args.dry_run,
+            )?;
             0
         }
         TreePlumbingCommand::UpdateIndex(args) => {
             let repo = repo()?;
+            if args.show_index_version {
+                writeln!(out, "{}", repo.on_disk_index_version()?)?;
+            }
             if args.test_untracked_cache {
                 let probe = repo.test_untracked_cache()?;
                 let mut message = b"Testing mtime in '".to_vec();
@@ -319,8 +339,8 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
                 message.extend_from_slice(if probe.ok { b" OK\n" } else { b" FAILED\n" });
                 io::stderr().write_all(&message)?;
                 u8::from(!probe.ok)
-            } else if args.refresh {
-                let issues = repo.refresh_index()?;
+            } else if args.refresh || args.really_refresh {
+                let issues = repo.refresh_index_with_assumed(args.really_refresh)?;
                 for issue in &issues {
                     let (path, message) = match issue {
                         RefreshIssue::NeedsUpdate(path) => (path, b": needs update\n".as_slice()),

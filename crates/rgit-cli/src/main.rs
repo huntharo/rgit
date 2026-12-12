@@ -318,15 +318,25 @@ struct PullArgs {
     no_rebase: bool,
     #[arg(long)]
     rebase: bool,
+    #[arg(long, overrides_with = "no_verify_signatures")]
+    verify_signatures: bool,
+    #[arg(long, overrides_with = "verify_signatures")]
+    no_verify_signatures: bool,
     remote: Option<OsString>,
     #[arg(requires = "remote")]
     branch: Option<OsString>,
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort"])))]
+#[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff"])))]
 struct MergeArgs {
+    #[arg(long)]
+    quit: bool,
+    #[arg(long, requires = "target")]
+    no_commit: bool,
+    #[arg(long, requires = "target")]
+    allow_unrelated_histories: bool,
     #[arg(short = 'n', long)]
     no_verify: bool,
     #[arg(long, requires = "target", overrides_with = "no_verify_signatures")]
@@ -607,8 +617,16 @@ struct CloneArgs {
     no_hardlinks: bool,
     #[arg(long)]
     depth: Option<NonZeroU32>,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_single_branch")]
     single_branch: bool,
+    #[arg(long, overrides_with = "single_branch")]
+    no_single_branch: bool,
+    #[arg(short = 'l', long, overrides_with = "no_local")]
+    local: bool,
+    #[arg(long, overrides_with = "local")]
+    no_local: bool,
+    #[arg(short = 'q', long)]
+    quiet: bool,
     #[arg(short = 'b', long)]
     branch: Option<OsString>,
     #[arg(long)]
@@ -639,22 +657,28 @@ struct FetchArgs {
     server: ServerOptions,
     #[command(flatten)]
     cut: ShallowCutArgs,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_prune")]
     prune: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with = "prune")]
+    no_prune: bool,
+    #[arg(short = 't', long, overrides_with = "no_tags")]
     tags: bool,
+    #[arg(long, overrides_with = "tags")]
+    no_tags: bool,
     #[arg(long, conflicts_with = "unshallow")]
     depth: Option<NonZeroU32>,
     #[arg(long)]
-    deepen: Option<NonZeroU32>,
+    deepen: Option<u32>,
     #[arg(long)]
     update_shallow: bool,
     #[arg(long)]
     unshallow: bool,
     #[arg(long)]
     filter: Option<OsString>,
-    #[arg(long)]
+    #[arg(long, overrides_with = "write_fetch_head")]
     no_write_fetch_head: bool,
+    #[arg(long, overrides_with = "no_write_fetch_head")]
+    write_fetch_head: bool,
     #[arg(short = 'q', long)]
     quiet: bool,
     #[arg(default_value = "origin")]
@@ -748,6 +772,8 @@ impl RecoveryArgs {
 
 #[derive(Subcommand)]
 enum RefsCommand {
+    /// Pack loose references or compact the reftable stack.
+    Optimize(Box<maintenance::PackRefs>),
     /// Verify the reference database.
     Verify {
         #[arg(long = "strict")]
@@ -786,6 +812,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let mut command = None;
     let mut global_value = false;
     let mut flags = true;
+    let mut ls_remote_short_help = None;
     for (position, mut arg) in input.into_iter().enumerate() {
         if position == 0 || !flags {
             args.push(arg);
@@ -826,6 +853,13 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             match command {
                 None if !text.starts_with('-') => command = Some(text.to_owned()),
+                Some(ref name) if name == "ls-remote" && text == "-h" => {
+                    // As the sole argument -h requests help, otherwise it means --heads.
+                    if args.last().is_some_and(|last| last == "ls-remote") {
+                        ls_remote_short_help = Some(args.len());
+                    }
+                    arg = "--branches".into();
+                }
                 Some(ref name) if name == "grep" => {
                     // Clap inherits the global -C directory option. Git uses
                     // the same spelling for context after the grep command.
@@ -883,6 +917,14 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         }
                     }
                 }
+                Some(ref name) if matches!(name.as_str(), "log" | "reflog") => {
+                    if let Some(n) = text.strip_prefix('-')
+                        && !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        arg = format!("--max-count={n}").into();
+                    }
+                }
                 Some(ref name) if name == "show-ref" => {
                     if let Some(length) = text.strip_prefix("--hash=") {
                         args.push("--hash".into());
@@ -903,6 +945,11 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
         }
         args.push(arg);
+    }
+    if let Some(index) = ls_remote_short_help
+        && args.len() == index + 1
+    {
+        args[index] = "-h".into();
     }
     args
 }
@@ -1203,6 +1250,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                         | WorkflowCommand::Merge(_)
                         | WorkflowCommand::Rebase(_)
                 ) | Command::Transport(TransportCommand::Clone(_))
+                    | Command::Object(plumbing_cli::ObjectCommand::CheckoutIndex(_))
                     | Command::Switch(_)
                     | Command::Reset(_)
                     | Command::Daily(daily::DailyCommand::Restore(_))
@@ -1212,7 +1260,8 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                     | Command::Patch(
                         patch_cli::PatchCommand::Apply(_) | patch_cli::PatchCommand::Am(_)
                     )
-            ) {
+            ) || matches!(&cli.command, Command::Worktrees(args) if args.is_add())
+            {
                 let overrides = cli.options.config_overrides.clone();
                 rgit_core::filter::with_launcher(
                     directory.clone(),
@@ -1371,6 +1420,10 @@ fn run_command(
     }
     if let Command::Workflow(WorkflowCommand::Refs { action }) = &cli.command {
         match action {
+            RefsCommand::Optimize(args) => {
+                let repo = Repository::discover_history(&directory)?;
+                return args.run(&repo, &directory, overrides);
+            }
             RefsCommand::Verify { verbose, .. } => {
                 let result = Repository::discover_scripting(&directory)
                     .and_then(|repo| repo.verify_refs(*verbose));
@@ -1479,6 +1532,9 @@ fn run_command(
         }
         Command::Workflow(WorkflowCommand::Merge(args)) => {
             let MergeArgs {
+                quit,
+                no_commit,
+                allow_unrelated_histories,
                 no_verify,
                 verify_signatures,
                 no_verify_signatures,
@@ -1492,6 +1548,10 @@ fn run_command(
                 strategy,
                 target,
             } = *args;
+            if quit {
+                repo.quit_merge()?;
+                return Ok(0);
+            }
             let request = integration_request(&repo, &messages)?;
             let mut merge_settings = rgit_core::write::MergeSettings {
                 strategy: strategy
@@ -1504,6 +1564,8 @@ fn run_command(
                     .unwrap_or_default(),
                 options: strategy.options.parse()?,
                 squash: None,
+                no_commit,
+                allow_unrelated_histories,
             };
             if squash {
                 merge_settings.squash = Some(power_cli::squash_message(
@@ -1603,6 +1665,10 @@ fn run_command(
                     hooks,
                 )?
             };
+            if result == HistoryOutcome::Paused {
+                eprintln!("Automatic merge went well; stopped before committing as requested");
+                return Ok(0);
+            }
             return print_history(out, result, "merge");
         }
         Command::Workflow(WorkflowCommand::CherryPick(args)) => {
@@ -2880,6 +2946,10 @@ fn run_transport(
                 server,
                 cut,
                 single_branch,
+                no_single_branch,
+                local,
+                no_local,
+                quiet,
                 branch,
                 filter,
                 bundle_uri,
@@ -2907,7 +2977,7 @@ fn run_transport(
                 Some(path) => path.clone(),
                 None => PathBuf::from(transport::clone_name(raw, *bare)?),
             });
-            transport::clone_with(
+            transport::clone_with_mode(
                 raw,
                 &target,
                 CloneOptions {
@@ -2935,6 +3005,10 @@ fn run_transport(
                         .transpose()?
                         .map(AsRef::as_ref),
                 },
+                transport::CloneMode {
+                    local: (*local || *no_local).then_some(*local),
+                    single_branch: no_single_branch.then_some(false),
+                },
                 &server.apply(transport_options(dir, Some(overrides))?)?,
             )?;
             if *recurse_submodules {
@@ -2947,6 +3021,9 @@ fn run_transport(
                     },
                     &transport_options(&target, Some(overrides))?,
                 )? {
+                    if *quiet {
+                        continue;
+                    }
                     out.write_all(b"Submodule path '")?;
                     out.write_all(&row.path)?;
                     writeln!(out, "': checked out '{}'", row.id)?;
@@ -2958,7 +3035,10 @@ fn run_transport(
             let FetchArgs {
                 remote,
                 prune,
+                no_prune: _,
                 tags,
+                no_tags,
+                write_fetch_head: _,
                 depth,
                 server,
                 cut,
@@ -2979,13 +3059,14 @@ fn run_transport(
                 FetchOptions {
                     prune: *prune,
                     tags: *tags,
+                    no_tags: *no_tags,
                     depth: *depth,
                     cut: transport::ShallowCut {
                         since: cut.since()?,
                         exclude: &exclude,
                     },
                     unshallow: *unshallow,
-                    deepen: *deepen,
+                    deepen: deepen.and_then(NonZeroU32::new),
                     update_shallow: *update_shallow,
                     filter: filter
                         .as_deref()
@@ -3002,15 +3083,32 @@ fn run_transport(
             0
         }
         Command::Daily(daily::DailyCommand::Remote(args)) => match &args.command {
-            Some(daily::RemoteCommand::Prune { name }) => {
+            Some(daily::RemoteCommand::Prune { name, dry_run }) => {
                 let repo = transport::TransportRepository::discover(dir)?;
-                let names = transport::prune(
-                    &repo,
-                    os_bytes(name)?,
-                    &transport_options(dir, Some(overrides))?,
-                )?;
+                let options = transport_options(dir, Some(overrides))?;
+                let remote = os_bytes(name)?;
+                let names = transport::prune_with_preview(&repo, remote, &options, *dry_run)?;
+                if !names.is_empty() {
+                    write_transport_line(out, b"Pruning ", remote, b"")?;
+                    write_transport_line(
+                        out,
+                        b"URL: ",
+                        &transport::remote_url(Some(&repo), remote, &options)?,
+                        b"",
+                    )?;
+                }
                 for name in names {
-                    write_transport_line(out, b"pruned ", &name, b"")?;
+                    let prefix: &[u8] = if *dry_run {
+                        b" * [would prune] "
+                    } else {
+                        b" * [pruned] "
+                    };
+                    write_transport_line(
+                        out,
+                        prefix,
+                        name.strip_prefix(b"refs/remotes/").unwrap_or(&name),
+                        b"",
+                    )?;
                 }
                 0
             }
@@ -3141,7 +3239,27 @@ fn run_transport(
                 runner: &runner,
                 no_verify: false,
             });
-            let result = transport::pull_with_hooks(
+            let settings = external_git::settings(dir, Some(&integration), overrides)?;
+            let verify = args.verify_signatures
+                || (!args.no_verify_signatures
+                    && external_git::setting(&settings, b"merge", None, b"verifysignatures")
+                        .map(|s| s.entry.boolean())
+                        .transpose()?
+                        .unwrap_or(false));
+            let launcher = external_git::GpgLauncher {
+                repo: &integration,
+                settings: &settings,
+            };
+            let mut verifier = verify
+                .then(|| {
+                    signing_cli::verifier(
+                        &integration,
+                        &launcher,
+                        rgit_core::signing::gpg::Trust::Marginal,
+                    )
+                })
+                .transpose()?;
+            let result = transport::pull_checked(
                 &repo,
                 remote
                     .as_deref()
@@ -3160,7 +3278,10 @@ fn run_transport(
                     options.reflog_action = reflog_action("pull");
                     options
                 },
-                hooks,
+                transport::PullChecks {
+                    hooks,
+                    verifier: verifier.as_mut(),
+                },
             )?;
             return print_history(out, result, "pull").map(Some);
         }
@@ -3399,7 +3520,7 @@ fn ls_remote(
         .collect::<Result<Vec<_>>>()?;
     struct Row {
         name: Vec<u8>,
-        id: Option<rgit_core::ObjectId>,
+        id: rgit_core::ObjectId,
         symref: Option<Vec<u8>>,
     }
     let mut rows = Vec::new();
@@ -3419,11 +3540,11 @@ fn ls_remote(
                     .any(|pattern| transport::ref_pattern_matches(pattern, name))
         };
         if matches(&name)
-            && (reference.id.is_some() || (args.symref && reference.symref_target.is_some()))
+            && let Some(id) = reference.id
         {
             rows.push(Row {
                 name: name.clone(),
-                id: reference.id,
+                id,
                 symref: reference.symref_target.filter(|_| args.symref),
             });
         }
@@ -3432,7 +3553,7 @@ fn ls_remote(
             if matches(&name) {
                 rows.push(Row {
                     name,
-                    id: Some(peeled),
+                    id: peeled,
                     symref: None,
                 });
             }
@@ -3443,10 +3564,7 @@ fn ls_remote(
             let order = match field {
                 LsRemoteSort::Name => left.name.cmp(&right.name),
                 LsRemoteSort::Version => version_cmp(&left.name, &right.name),
-                LsRemoteSort::Object => left
-                    .id
-                    .map(|id| id.to_string())
-                    .cmp(&right.id.map(|id| id.to_string())),
+                LsRemoteSort::Object => left.id.cmp(&right.id),
             };
             if reverse { order.reverse() } else { order }
         });
@@ -3459,11 +3577,9 @@ fn ls_remote(
             out.write_all(&row.name)?;
             out.write_all(b"\n")?;
         }
-        if let Some(id) = row.id {
-            write!(out, "{id}\t")?;
-            out.write_all(&row.name)?;
-            out.write_all(b"\n")?;
-        }
+        write!(out, "{}\t", row.id)?;
+        out.write_all(&row.name)?;
+        out.write_all(b"\n")?;
     }
     out.flush()?;
     Ok(if args.exit_code && rows.is_empty() {
