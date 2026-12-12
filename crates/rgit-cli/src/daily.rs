@@ -295,9 +295,15 @@ pub(crate) enum RemoteCommand {
         new: OsString,
     },
     GetUrl {
+        #[arg(long)]
+        push: bool,
+        #[arg(long)]
+        all: bool,
         name: OsString,
     },
     Prune {
+        #[arg(short = 'n', long)]
+        dry_run: bool,
         name: OsString,
     },
     Update {
@@ -740,14 +746,27 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
         Some(RemoteCommand::SetUrl { name, url }) => {
             local.set_remote_url(bytes(name)?, bytes(url)?)?
         }
-        Some(RemoteCommand::GetUrl { name }) => {
-            let urls = local.remotes()?;
-            let url = urls
-                .get(bytes(name)?)
-                .and_then(|remote| remote.fetch.first())
-                .ok_or("remote has no fetch URL")?;
-            out.write_all(url)?;
-            out.write_all(b"\n")?;
+        Some(RemoteCommand::GetUrl { name, push, all }) => {
+            let remotes = local.remotes()?;
+            let Some(remote) = remotes.get(bytes(name)?) else {
+                eprintln!("error: No such remote '{}'", bytes(name)?.escape_ascii());
+                return Ok(Some(2));
+            };
+            let urls = if *push && !remote.push.is_empty() {
+                &remote.push
+            } else {
+                &remote.fetch
+            };
+            if urls.is_empty() {
+                return Err("remote has no URL".into());
+            }
+            for url in urls {
+                out.write_all(url)?;
+                out.write_all(b"\n")?;
+                if !all {
+                    break;
+                }
+            }
         }
         Some(RemoteCommand::SetBranches {
             add,
