@@ -23,3 +23,4 @@ mod reftable_interop;
 mod reftable_lifecycle;
 mod store_conformance;
 mod symlinks_false;
+mod wave26_28_mbt;

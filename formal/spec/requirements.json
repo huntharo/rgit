@@ -4021,6 +4021,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/cow.rs::records_round_trip_and_reject_damage"
     },
+    "REQ-FS-990": {
+      "statement": "Invalid and foreign APFS baselines never hide same-size edits or seed dirty bytes. Concurrent readers converge on the verified image.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave26_28_mbt.rs::seeded_generation_corruption_never_hides_or_caches_an_edit"
+    },
+    "REQ-FS-991": {
+      "statement": "Seeded reference creation, replacement and deletion agree with C Git after stale comparisons and aborted transactions on both backends and both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/tests/wave26_28_mbt.rs::seeded_ref_transactions_follow_only_committed_cas_edits"
+    },
+    "REQ-FS-992": {
+      "statement": "Checkout verifies donor bytes and conversion sources, rejects dirty, untracked and symlink donors and preserves read-only donor permissions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::seeded_checkout_shares_only_eligible_donors"
+    },
+    "REQ-FS-993": {
+      "statement": "Reshare preserves user bytes and foreign locks through clone, exchange and ledger publication interruptions. A fresh run can complete sharing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::every_reshare_cut_preserves_dirty_and_untracked_bytes"
+    },
+    "REQ-FS-994": {
+      "statement": "A changed displaced file and an independently edited published clone both survive exchange rollback and subsequent recovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::concurrent_edits_to_both_names_survive_exchange_rollback"
+    },
+    "REQ-FS-995": {
+      "statement": "Checkout-index, refs update and geometric repack interruptions leave readable objects and whole published snapshots across the hash and ref storage matrix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::index_ref_and_pack_crashes_preserve_the_published_snapshot"
+    },
+    "REQ-FS-996": {
+      "statement": "Three-way apply replay refuses a new worktree edit after an interrupted publication and completes once the expected image returns.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::journal_replay_never_overwrites_a_post_crash_edit"
+    },
+    "REQ-FS-997": {
+      "statement": "Orphan switch and checkout refuse destructive dirty projections and preserve untracked files across interrupted worktree publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::orphan_crash_preserves_untracked_and_refuses_dirty_removal"
+    },
+    "REQ-FS-998": {
+      "statement": "An interrupted empty cherry-pick or rebase stop retains the journal needed to skip or abort without changing the original tip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::empty_stop_after_abort_signal_still_allows_skip_or_abort"
+    },
+    "REQ-FS-999": {
+      "statement": "Directory scan work, file opens and metadata operations stay within subquadratic growth budgets for geometric repack, checkout-index, three-way apply, refs verify and supported worktree reshare scans.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave26_28_dst_scaling_audit.rs::anchored_work_grows_subquadratically"
+    },
     "REQ-WRITE-986": {
       "statement": "Checkout-index selects explicit, stdin and all paths, projects working-tree content, honors skip-worktree and no-create, and refreshes the selected index stats.",
       "tier": "os_oracle",

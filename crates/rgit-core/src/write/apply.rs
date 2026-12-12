@@ -963,6 +963,9 @@ pub(super) fn three_way(
     let hash = local.hash();
     let db = local.store.object_database()?;
     let mut session = crate::store::odb::ReadSession::new(&db);
+    // Resolve all preimages before installing blobs. Scan and sort each
+    // local loose fanout only once, even for a batch of colliding prefixes.
+    let mut loose = crate::store::odb::LoosePrefixes::default();
     let mut blobs = BTreeMap::<Oid, Vec<u8>>::new();
     let load = |oid: Oid, blobs: &mut BTreeMap<Oid, Vec<u8>>| -> Result<Vec<u8>, Error> {
         if let Some(data) = blobs.get(&oid) {
@@ -1001,7 +1004,7 @@ pub(super) fn three_way(
             // C Git applies a deletion directly.
             _ if fallback && patch.new.is_none() => None,
             Some((old, _)) if !old.iter().all(|&byte| byte == b'0') => {
-                session.resolve_prefix(old)?
+                session.resolve_prefix_cached(old, &mut loose)?
             }
             _ => None,
         };

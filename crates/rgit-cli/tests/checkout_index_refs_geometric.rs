@@ -38,7 +38,7 @@ fn initialize(root: &Path, hash: &str, backend: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn native(root: &Path) -> Command {
+pub(super) fn native(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rgit"));
     command
         .current_dir(root)
@@ -57,7 +57,7 @@ fn success(output: Output) -> Result<Output> {
     Ok(output)
 }
 
-fn stream(mut command: Command, args: &[&str], input: &[u8]) -> Result<Output> {
+pub(super) fn stream(mut command: Command, args: &[&str], input: &[u8]) -> Result<Output> {
     let mut child = command
         .args(args)
         .stdin(Stdio::piped())
@@ -76,7 +76,7 @@ fn stream(mut command: Command, args: &[&str], input: &[u8]) -> Result<Output> {
     })
 }
 
-fn remove_fixture_file(path: &Path) -> Result {
+pub(super) fn remove_fixture_file(path: &Path) -> Result {
     #[cfg(windows)]
     {
         let mut permissions = path.metadata()?.permissions();
@@ -455,7 +455,7 @@ fn ref_transactions_match_git_and_reject_stale_or_overlapping_edits() -> Result 
     Ok(())
 }
 
-fn listed_table(root: &Path) -> Result<PathBuf> {
+pub(super) fn listed_table(root: &Path) -> Result<PathBuf> {
     let dir = root.join(".git/reftable");
     let list = fs::read_to_string(dir.join("tables.list"))?;
     Ok(dir.join(list.lines().last().ok_or("missing reftable")?))
@@ -530,7 +530,11 @@ fn pack_dir(root: &Path) -> PathBuf {
     root.join(".git/objects/pack")
 }
 
-fn make_pack(root: &Path, name: &str, count: usize) -> Result<(PathBuf, BTreeSet<String>)> {
+pub(super) fn make_pack(
+    root: &Path,
+    name: &str,
+    count: usize,
+) -> Result<(PathBuf, BTreeSet<String>)> {
     let mut ids = BTreeSet::new();
     for index in 0..count {
         let content = format!("{name} object {index}\n");
