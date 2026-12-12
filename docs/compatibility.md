@@ -115,9 +115,9 @@ mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
 
 | Invocation | Contract |
 | --- | --- |
-| `checkout <branch>`, `checkout -b <name> [<start>]`, `checkout -B <name> [<start>]`, `checkout --detach [<revision>]` | Switch between branches and detached commits. A unique remote fetch mapping can create a local tracking branch. Refuse conflicting edits unless forced. Untracked obstructions are preserved even with force. |
+| `checkout <branch>`, `checkout -b <name> [<start>]`, `checkout -B <name> [<start>]`, `checkout --detach [<revision>]` | Switch between branches and detached commits. A unique remote fetch mapping can create a local tracking branch. Refuse conflicting edits unless forced. Branch checkout replaces ignored regular files by default (also `--overwrite-ignore`). `--no-overwrite-ignore` protects them. Other untracked obstructions are preserved even with force. |
 | `checkout --orphan <new-branch> [<start-point>]`, `switch --orphan <new-branch>`, `switch -f\|--discard-changes` | Point HEAD at an unborn branch. See [orphan branches](#orphan-branches-pwr-599). |
-| `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. |
+| `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. `-m` recreates the conflict. `--conflict=merge\|diff3\|zdiff3` selects its marker style. |
 | `branch [-a\|-r] [-v\|-vv] [--list] [-i] [--format=<format>] [--sort=<key>...] [--merged [<commit>]] [--no-merged [<commit>]] [--contains [<commit>]] [--no-contains [<commit>]] [--points-at <object>] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--format`, `--sort`, `--points-at`, `--no-contains`, `-i` and combined filters use the [reference format](#reference-formats) engine; a detached HEAD row always comes first. `-v` and `-vv` combine with every filter and sort: the engine selects and orders the rows and the verbose renderer aligns them, adds `[ahead N, behind M]` or `[gone]` (with the upstream name under `-vv`) and the subject, as C Git does. Colored verbose names are padded inside the color span; the upstream name is blue. `color.branch.<slot>` overrides are not read. `--show-current` prints the attached branch name. |
 | `branch -u <upstream> [<branch>]`, `branch --unset-upstream [<branch>]` | Replace or remove the repository-local tracking configuration through one `config.lock` publication. |
 | `branch -c\|-C\|--copy [<old>] <new>`, `branch -m\|-M [<old>] <new>` | Copy or rename a branch with its reflog and `branch.<old>.*` settings. See [branch copies](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508). |
@@ -328,7 +328,7 @@ from C Git. Each marking invocation accepts one revision.
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
 | `hash-object [-w] [-t <type>] (--stdin\|<file>...)` | Hash raw object bytes and optionally store a loose object. Uses the repository hash, or SHA-1 outside a repository. |
 | `mktree [--missing] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
-| `checkout-index [-a] [-f] [-u] [-q] [-n] [--prefix=<prefix>] [--stdin [-z]] [--stage=1\|2\|3\|all] [--temp] [-- <path>...]` | Materialize selected index entries with working-tree conversions. Leading symlinks and special files are refused. Existing directory destinations are preserved. Temporary output lists native filenames and leaves the index unchanged. Index refresh applies only to worktree output without a prefix. |
+| `checkout-index [-a] [-f] [-u] [-q] [-n] [--prefix=<prefix>] [--stdin [-z]] [--stage=1\|2\|3\|all] [--temp\|--no-temp] [-- <path>...]` | Materialize selected index entries with working-tree conversions. Leading symlinks and special files are refused. Existing directory destinations are preserved. Temporary output lists native filenames and leaves the index unchanged. `--stage=all` requires temporary output. Configured filters use the same trusted launcher as checkout. Index refresh applies only to worktree output without a prefix. |
 | `refs verify [--strict] [--verbose]` | Check the reference database across files and reftable. Reports corrupt reference metadata with exit 255. Object reachability is checked by `fsck`. Loose-ref newline and whitespace diagnostics remain warnings. |
 | `update-ref [--no-deref] [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])`, `refs update [--no-deref] (<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands include direct and symbolic create, update, delete and verify. `start`, `prepare`, `commit`, and `abort` delimit transactions. Use `option no-deref` before an individual edit to act on the literal ref. The `refs update --stdin` spelling accepts the same stream as `update-ref --stdin`. Every name in a batch is refused when an existing ref is its leading directory or lies below it, or when two names in the batch nest. A refused single `-d` exits 1. The reference-transaction hook is unsupported. |
 | `for-each-ref [--count=<n>] [--sort=<key>...] [--format=<format>] [--merged[=<commit>]] [--no-merged[=<commit>]] [--contains[=<commit>]] [--no-contains[=<commit>]] [--points-at=<object>] [--ignore-case] [<patterns>...]` | List refs with prefix or glob filtering. See [reference formats](#reference-formats). |
@@ -2166,6 +2166,12 @@ is `added with --lock`. `worktree prune [-n] [-v] [--expire <time>]` reports
 removals on standard error and never removes a locked or present worktree.
 That invariant is proven as REQ-WRITE-375.
 
+`worktree list` keeps the main worktree first and sorts linked entries by
+current path after a move. `--verbose` expands lock and prune reasons.
+`--porcelain -z` preserves raw path and reason bytes. A linked worktree
+that detaches HEAD during bisect or rebase still reserves its original
+branch against checkout, reset by `checkout -B`, addition and deletion.
+
 `diff --check` applies `core.whitespace` (including `-c` overrides) and the
 `whitespace` attribute for each path. Supported classes are `blank-at-eol`,
 `space-before-tab`, `indent-with-non-tab`, `tab-in-indent`, `blank-at-eof`,
@@ -2223,8 +2229,11 @@ rgit-only behavior; C Git has no equivalent. See
 - Differences and limits: macOS ACLs are inherited from a donor. Windows
   has no reflink path, so `always` and `reshare` are refused there. On macOS
   and Linux, `reshare` can start in a linked reftable checkout.
-  `worktree add` still writes blob bytes without conversion, so only
-  unconverted donors match it.
+  `worktree add` projects the target tree's attributes, including built-in
+  conversions and permitted smudge filters, before publishing the worktree.
+  Checkout with `checkout.workers` and `checkout.thresholdForParallelism`
+  configured is tested for equivalent results. The general projection engine
+  publishes files serially.
 
 ## Configuration and client extensions
 

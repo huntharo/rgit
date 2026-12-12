@@ -1203,6 +1203,7 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                         | WorkflowCommand::Merge(_)
                         | WorkflowCommand::Rebase(_)
                 ) | Command::Transport(TransportCommand::Clone(_))
+                    | Command::Object(plumbing_cli::ObjectCommand::CheckoutIndex(_))
                     | Command::Switch(_)
                     | Command::Reset(_)
                     | Command::Daily(daily::DailyCommand::Restore(_))
@@ -1212,7 +1213,8 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                     | Command::Patch(
                         patch_cli::PatchCommand::Apply(_) | patch_cli::PatchCommand::Am(_)
                     )
-            ) {
+            ) || matches!(&cli.command, Command::Worktrees(args) if args.is_add())
+            {
                 let overrides = cli.options.config_overrides.clone();
                 rgit_core::filter::with_launcher(
                     directory.clone(),
