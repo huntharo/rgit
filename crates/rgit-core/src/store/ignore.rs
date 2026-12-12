@@ -180,22 +180,44 @@ fn load_excludes(repo: &Repository, command: Option<&Command>) -> Result<Option<
             None => return Err(Error::Malformed("missing core.excludesFile value")),
         },
         None => {
-            let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| config_stack::home().map(|home| home.join(".config")))
-            else {
+            // Git appends a literal suffix to the environment spelling.
+            // PathBuf::join would insert a native separator on Windows.
+            let mut path = if let Some(xdg) =
+                std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+            {
+                xdg
+            } else if let Some(home) = config_stack::home() {
+                let mut path = home.into_os_string();
+                path.push("/.config");
+                path
+            } else {
                 return Ok(None);
             };
-            dir.join("git/ignore")
+            path.push("/git/ignore");
+            PathBuf::from(path)
         }
     };
-    Ok(
-        config_stack::read_file(&root.join(&path), METADATA_LIMIT)?.map(|bytes| Excludes {
-            name: path.as_os_str().as_encoded_bytes().to_vec(),
-            rules: IgnoreRules::new(&bytes, repo.settings().ignore_case),
-        }),
-    )
+    let Some(bytes) = config_stack::read_file(&root.join(&path), METADATA_LIMIT)? else {
+        return Ok(None);
+    };
+    let mut name = path.into_os_string().into_encoded_bytes();
+    // Git for Windows expands ~/ with forward slashes. Preserve literal
+    // configured paths and XDG prefixes, including their original separators.
+    if cfg!(windows)
+        && setting
+            .and_then(|s| s.entry.value.as_deref())
+            .is_some_and(|value| value.starts_with(b"~/"))
+    {
+        for byte in &mut name {
+            if *byte == b'\\' {
+                *byte = b'/';
+            }
+        }
+    }
+    Ok(Some(Excludes {
+        name,
+        rules: IgnoreRules::new(&bytes, repo.settings().ignore_case),
+    }))
 }
 
 #[derive(Default)]

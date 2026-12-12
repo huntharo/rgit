@@ -181,10 +181,12 @@ fn home_xdg_and_tilde_match_git() -> Result {
         fs::create_dir_all(f.base.path().join(dir))?;
         fs::write(f.base.path().join(dir).join("ignore"), b"hidden\n")?;
     }
-    for home_only in [false, true] {
+    for xdg in [Some("xdg"), Some("xdg/"), None] {
         let check = |ours| {
             let mut cmd = f.command(ours);
-            if home_only {
+            if let Some(dir) = xdg {
+                cmd.env("XDG_CONFIG_HOME", f.base.path().join(dir));
+            } else {
                 cmd.env_remove("XDG_CONFIG_HOME");
             }
             cmd.env_remove("GIT_CONFIG_GLOBAL")
