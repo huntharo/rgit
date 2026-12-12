@@ -1,5 +1,7 @@
 //! Git signatures over the original object bytes.
 
+#[cfg(any(unix, test))]
+mod agent;
 pub mod gpg;
 
 use std::{
@@ -14,6 +16,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use puressh::{
+    format::Reader,
     hostkey::{HostKey, host_key_verify_by_name},
     key::PrivateKey,
 };
@@ -50,6 +53,8 @@ enum Failure {
     Input(&'static str),
     Codec(sshsig::Error),
     Ssh(puressh::Error),
+    #[cfg(any(unix, test))]
+    Agent(&'static str, puressh::Error),
 }
 
 impl fmt::Display for Failure {
@@ -57,6 +62,8 @@ impl fmt::Display for Failure {
         match self {
             Self::Input(message) => f.write_str(message),
             Self::Codec(error) => write!(f, "invalid SSH signature: {error:?}"),
+            #[cfg(any(unix, test))]
+            Self::Agent(context, error) => write!(f, "{context}: {error}"),
             Self::Ssh(error) => write!(f, "SSH signing or verification failed: {error}"),
         }
     }
@@ -66,6 +73,8 @@ impl std::error::Error for Failure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Ssh(error) => Some(error),
+            #[cfg(any(unix, test))]
+            Self::Agent(_, error) => Some(error),
             Self::Input(_) | Self::Codec(_) => None,
         }
     }
@@ -89,6 +98,8 @@ fn input(message: &'static str) -> Error {
 
 pub(crate) enum Signer<'a> {
     Ssh(Box<dyn HostKey + Send>),
+    #[cfg(unix)]
+    Agent(agent::Agent),
     External {
         format: gpg::Format,
         key: Option<&'a [u8]>,
@@ -131,50 +142,53 @@ impl<'a> Signer<'a> {
         let key = explicit_key
             .or_else(|| value(repo, b"user", None, b"signingkey"))
             .filter(|key| !key.is_empty())
-            .ok_or_else(|| input("SSH signing requires a private key path (user.signingKey)"))?;
-        if key.starts_with(b"key::") || key.starts_with(b"ssh-") && key.contains(&b' ') {
-            return Err(Error::UnsupportedCapability(
-                "SSH public-key signing requires an agent",
-            ));
+            .ok_or_else(|| input("SSH signing requires user.signingKey or an explicit key"))?;
+        if let Some(literal) = key.strip_prefix(b"key::") {
+            return Self::from_agent(public_line(literal)?, false).map(Some);
         }
-        let pem = credential(repo, key, 128 * 1024)?;
-        if !pem.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
-            return Err(input("expected an unencrypted OpenSSH private key"));
+        let bytes = credential(repo, key, 128 * 1024)?;
+        if !bytes.starts_with(PEM_BEGIN.as_bytes()) {
+            return Self::from_agent(public_line(&bytes)?, false).map(Some);
         }
         let pem =
-            std::str::from_utf8(&pem).map_err(|_| input("invalid OpenSSH private key text"))?;
+            std::str::from_utf8(&bytes).map_err(|_| input("invalid OpenSSH private key text"))?;
+        if let Some(public) = encrypted_public_key(pem)? {
+            return Self::from_agent(public, true).map(Some);
+        }
         let key = PrivateKey::parse_openssh_pem(pem, None).map_err(Failure::Ssh)?;
         let key = key.into_host_key().map_err(Failure::Ssh)?;
         signature_algorithm(key.algorithm().as_bytes())?;
         Ok(Some(Self::Ssh(key)))
     }
 
+    #[cfg(unix)]
+    fn from_agent(key: Vec<u8>, encrypted: bool) -> Result<Self, Error> {
+        agent::Agent::connect(key, encrypted).map(Self::Agent)
+    }
+
+    #[cfg(not(unix))]
+    fn from_agent(_: Vec<u8>, _: bool) -> Result<Self, Error> {
+        Err(Error::UnsupportedCapability(
+            "SSH agent signing requires Unix, use an unencrypted OpenSSH private key",
+        ))
+    }
+
     pub(crate) fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
-        let key = match self {
-            Self::Ssh(key) => key,
+        match self {
+            Self::Ssh(key) => ssh_signature(&key.public_blob(), data, |message| {
+                key.sign(message).map_err(|e| Failure::Ssh(e).into())
+            }),
+            #[cfg(unix)]
+            Self::Agent(agent) => agent.sign(data),
             Self::External {
                 format,
                 key,
                 runner,
-            } => {
-                return gpg::signed(
-                    runner.run(*format, gpg::Operation::Sign { key: *key }, data)?,
-                    *format,
-                );
-            }
-        };
-        let public_key = key.public_blob();
-        let mut envelope = Envelope {
-            key: &public_key,
-            reserved: b"",
-            hash: Hash::Sha512,
-            signature: b"",
-        };
-        let signature = key
-            .sign(&envelope.signed_data(&Sha512::digest(data))?)
-            .map_err(Failure::Ssh)?;
-        envelope.signature = &signature;
-        Ok(sshsig::armor(&envelope.encode()?)?)
+            } => gpg::signed(
+                runner.run(*format, gpg::Operation::Sign { key: *key }, data)?,
+                *format,
+            ),
+        }
     }
 
     pub(crate) fn sign_commit(&self, hash: HashKind, data: &mut Vec<u8>) -> Result<(), Error> {
@@ -196,6 +210,38 @@ impl<'a> Signer<'a> {
     }
 }
 
+fn ssh_signature(
+    key: &[u8],
+    data: &[u8],
+    sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, Error>,
+) -> Result<Vec<u8>, Error> {
+    let mut envelope = Envelope {
+        key,
+        reserved: b"",
+        hash: Hash::Sha512,
+        signature: b"",
+    };
+    let signature = sign(&envelope.signed_data(&Sha512::digest(data))?)?;
+    envelope.signature = &signature;
+    Ok(sshsig::armor(&envelope.encode()?)?)
+}
+
+fn verify_ssh(public: &[u8], message: &[u8], blob: &[u8]) -> Result<&'static str, Error> {
+    let mut signature = blob;
+    let (algorithm, key_algorithm, key_type) =
+        signature_algorithm(sshsig::string(&mut signature)?)?;
+    let mut key = public;
+    if sshsig::string(&mut key)? != key_algorithm
+        || sshsig::string(&mut signature)?.is_empty()
+        || !signature.is_empty()
+    {
+        return Err(input("mismatched key algorithm or malformed SSH signature"));
+    }
+    let verifier = host_key_verify_by_name(algorithm, public).map_err(Failure::Ssh)?;
+    verifier.verify(message, blob).map_err(Failure::Ssh)?;
+    Ok(key_type)
+}
+
 fn commit_header(hash: HashKind) -> &'static [u8] {
     match hash {
         HashKind::Sha1 => b"gpgsig ",
@@ -211,6 +257,87 @@ fn signature_algorithm(name: &[u8]) -> Result<(&'static str, &'static [u8], &'st
         b"rsa-sha2-256" => Ok(("rsa-sha2-256", b"ssh-rsa", "RSA")),
         _ => Err(Error::UnsupportedCapability("SSH signature algorithm")),
     }
+}
+
+const PEM_BEGIN: &str = "-----BEGIN OPENSSH PRIVATE KEY-----";
+
+/// OpenSSH PROTOCOL.key keeps the public blob outside the encrypted section.
+/// Leave all parsing of unencrypted private material to the local signer.
+fn encrypted_public_key(pem: &str) -> Result<Option<Vec<u8>>, Error> {
+    let malformed = || input("invalid OpenSSH private key envelope");
+    let body = pem
+        .trim_end()
+        .strip_prefix(PEM_BEGIN)
+        .and_then(|body| body.strip_suffix("-----END OPENSSH PRIVATE KEY-----"))
+        .ok_or_else(malformed)?;
+    let encoded: String = body.split_ascii_whitespace().collect();
+    let decoded = STANDARD.decode(encoded).map_err(|_| malformed())?;
+    let mut header = Reader::new(
+        decoded
+            .strip_prefix(b"openssh-key-v1\0")
+            .ok_or_else(malformed)?,
+    );
+    let cipher = header.read_string().map_err(Failure::Ssh)?;
+    if cipher == b"none" {
+        return Ok(None);
+    }
+    let kdf = header.read_string().map_err(Failure::Ssh)?;
+    let options = header.read_string().map_err(Failure::Ssh)?;
+    if cipher.is_empty()
+        || kdf != b"bcrypt"
+        || options.is_empty()
+        || header.read_u32().map_err(Failure::Ssh)? != 1
+    {
+        return Err(malformed());
+    }
+    let key = header.read_string().map_err(Failure::Ssh)?;
+    let ciphertext = header.read_string().map_err(Failure::Ssh)?;
+    // Authenticated ciphers append the authentication tag outside the string.
+    let tag_len = match cipher {
+        b"aes128-gcm@openssh.com"
+        | b"aes256-gcm@openssh.com"
+        | b"chacha20-poly1305@openssh.com" => 16,
+        _ => 0,
+    };
+    if ciphertext.is_empty() || header.remaining() != tag_len {
+        return Err(malformed());
+    }
+    Ok(Some(key.to_vec()))
+}
+
+fn public_line(line: &[u8]) -> Result<Vec<u8>, Error> {
+    let malformed = || input("expected one OpenSSH public key or an OpenSSH private key");
+    let line = line.trim_ascii();
+    if line.contains(&b'\n') || line.contains(&b'\r') {
+        return Err(malformed());
+    }
+    let mut words = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    public_blob(
+        words.next().ok_or_else(malformed)?,
+        words.next().ok_or_else(malformed)?,
+    )
+}
+
+fn public_blob(algorithm: &[u8], encoded: &[u8]) -> Result<Vec<u8>, Error> {
+    if !matches!(
+        algorithm,
+        b"ssh-ed25519" | b"ecdsa-sha2-nistp256" | b"ssh-rsa"
+    ) {
+        return Err(Error::UnsupportedCapability("SSH public key algorithm"));
+    }
+    if encoded.len() > 16 * 1024 {
+        return Err(input("SSH public key exceeds size limit"));
+    }
+    let key = STANDARD
+        .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        .map_err(|_| input("invalid SSH public key base64"))?;
+    if sshsig::string(&mut key.as_slice())? != algorithm {
+        return Err(input("mismatched SSH public key algorithm"));
+    }
+    Ok(key)
 }
 
 fn native_path(value: &[u8]) -> Result<&Path, Error> {
@@ -387,24 +514,15 @@ impl<'a> Verifier<'a> {
         };
         let wire = sshsig::unarmor(&armor)?;
         let envelope = sshsig::decode(&wire)?;
-        let mut signature = envelope.signature;
-        let (algorithm, key_algorithm, key_type) =
-            signature_algorithm(sshsig::string(&mut signature)?)?;
-        let mut key = envelope.key;
-        if sshsig::string(&mut key)? != key_algorithm
-            || sshsig::string(&mut signature)?.is_empty()
-            || !signature.is_empty()
-        {
-            return Err(input("mismatched key algorithm or malformed SSH signature"));
-        }
-        let verifier = host_key_verify_by_name(algorithm, envelope.key).map_err(Failure::Ssh)?;
         let digest = match envelope.hash {
             Hash::Sha256 => Sha256::digest(&payload).to_vec(),
             Hash::Sha512 => Sha512::digest(&payload).to_vec(),
         };
-        verifier
-            .verify(&envelope.signed_data(&digest)?, envelope.signature)
-            .map_err(Failure::Ssh)?;
+        let key_type = verify_ssh(
+            envelope.key,
+            &envelope.signed_data(&digest)?,
+            envelope.signature,
+        )?;
         if self.signers.is_none() {
             self.signers = Some(load_allowed(self.repo)?);
         }
@@ -588,23 +706,8 @@ fn allowed_line(line: &str) -> Result<Allowed, Error> {
     }
     let mut words = keys.split_ascii_whitespace();
     let algorithm = words.next().ok_or_else(malformed)?;
-    if !matches!(algorithm, "ssh-ed25519" | "ecdsa-sha2-nistp256" | "ssh-rsa") {
-        return Err(Error::UnsupportedCapability(
-            "allowed signers key algorithm",
-        ));
-    }
     let encoded = words.next().ok_or_else(malformed)?;
-    if encoded.len() > 16 * 1024 {
-        return Err(malformed());
-    }
-    allowed.key = STANDARD
-        .decode(encoded)
-        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
-        .map_err(|_| malformed())?;
-    let mut key = allowed.key.as_slice();
-    if sshsig::string(&mut key)? != algorithm.as_bytes() {
-        return Err(malformed());
-    }
+    allowed.key = public_blob(algorithm.as_bytes(), encoded.as_bytes())?;
     Ok(allowed)
 }
 

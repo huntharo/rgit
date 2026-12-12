@@ -87,11 +87,11 @@ pub(crate) fn verifier<'a>(
 
 #[derive(Args)]
 pub(crate) struct CommitSigning {
-    /// Sign the commit with the configured or specified private key.
+    /// Sign the commit with the configured or specified key.
     #[arg(short = 'S', num_args = 0..=1, default_missing_value = "",
           overrides_with_all = ["gpg_sign", "no_gpg_sign"])]
     short_sign: Option<OsString>,
-    /// Sign the commit with the configured or specified private key.
+    /// Sign the commit with the configured or specified key.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "",
           overrides_with_all = ["short_sign", "no_gpg_sign"])]
     gpg_sign: Option<OsString>,

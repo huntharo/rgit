@@ -109,6 +109,7 @@ mod revision_p1_batch1;
 mod server_services;
 mod signing_worktree;
 mod split_index_untr_attrs_stash;
+mod ssh_agent_signing;
 mod ssh_v0_fallback_and_pack_exec;
 mod status;
 mod status_trust;

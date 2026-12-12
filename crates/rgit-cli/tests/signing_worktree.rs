@@ -16,15 +16,15 @@ const TIME: i64 = 1_700_000_000;
 const HASHES: [&str; 2] = ["sha1", "sha256"];
 const BACKENDS: [&str; 2] = ["files", "reftable"];
 
-struct Fixture {
+pub(super) struct Fixture {
     _temp: tempfile::TempDir,
     home: PathBuf,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     gpg_home: PathBuf,
 }
 
 impl Fixture {
-    fn new(hash: &str, backend: &str) -> Result<Self> {
+    pub(super) fn new(hash: &str, backend: &str) -> Result<Self> {
         let fixture = Self::unborn(hash, backend)?;
         fs::write(fixture.root.join("tracked"), b"tracked bytes\n")?;
         fixture.git(&["add", "tracked"])?;
@@ -57,7 +57,7 @@ impl Fixture {
         Ok(fixture)
     }
 
-    fn command(&self, program: &str, root: &Path) -> Command {
+    pub(super) fn command(&self, program: &str, root: &Path) -> Command {
         let mut command = Command::new(program);
         command.current_dir(root);
         isolate(&mut command, &self.home);
@@ -65,19 +65,20 @@ impl Fixture {
         command.env("TZ", "UTC");
         command
             .env("GNUPGHOME", &self.gpg_home)
+            .env_remove("SSH_AUTH_SOCK")
             .env_remove("GIT_CONFIG_PARAMETERS");
         command
     }
 
-    fn git(&self, args: &[&str]) -> Result<Output> {
+    pub(super) fn git(&self, args: &[&str]) -> Result<Output> {
         self.run("git", &self.root, args, Some(0))
     }
 
-    fn rgit(&self, args: &[&str], status: i32) -> Result<Output> {
+    pub(super) fn rgit(&self, args: &[&str], status: i32) -> Result<Output> {
         self.run(env!("CARGO_BIN_EXE_rgit"), &self.root, args, Some(status))
     }
 
-    fn run(
+    pub(super) fn run(
         &self,
         program: &str,
         root: &Path,
@@ -97,7 +98,7 @@ impl Fixture {
         Ok(output)
     }
 
-    fn input(&self, program: &str, args: &[&str], bytes: &[u8]) -> Result<Output> {
+    pub(super) fn input(&self, program: &str, args: &[&str], bytes: &[u8]) -> Result<Output> {
         let mut child = self
             .command(program, &self.root)
             .args(args)
