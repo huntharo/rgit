@@ -54,6 +54,7 @@
       "object::reflog_message_byte",
       "oid::hex_byte",
       "oid::hex_digit",
+      "pack::checked_delta_base",
       "pack::entry_type",
       "pack::size_nibble",
       "pack::valid_size_shift",
