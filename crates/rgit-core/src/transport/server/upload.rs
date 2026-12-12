@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     num::NonZeroU32,
 };
@@ -73,18 +73,26 @@ pub fn upload_pack(
     }
     let filter = repo.config_bool("uploadpack.allowfilter")?.unwrap_or(false);
     let result = if version == Protocol::V2 {
+        let features = Features {
+            filter,
+            ref_in_want: repo
+                .config_bool("uploadpack.allowrefinwant")?
+                .unwrap_or(false),
+            promisors: wire::advertise_promisors(repo)?,
+        };
         if mode != ServiceMode::Stateless {
             line(output, b"version 2\n")?;
             line(output, &[b"agent=", wire::AGENT, b"\n"].concat())?;
             line(output, b"ls-refs=unborn\n")?;
-            line(
-                output,
-                if filter {
-                    b"fetch=shallow wait-for-done filter\n"
-                } else {
-                    b"fetch=shallow wait-for-done\n"
-                },
-            )?;
+            let mut fetch = b"fetch=shallow wait-for-done".to_vec();
+            if filter {
+                fetch.extend_from_slice(b" filter");
+            }
+            if features.ref_in_want {
+                fetch.extend_from_slice(b" ref-in-want");
+            }
+            fetch.push(b'\n');
+            line(output, &fetch)?;
             line(output, b"server-option\n")?;
             line(
                 output,
@@ -95,12 +103,23 @@ pub fn upload_pack(
                 ]
                 .concat(),
             )?;
+            if !features.promisors.names.is_empty() {
+                line(
+                    output,
+                    &[
+                        b"promisor-remote=".as_slice(),
+                        &features.promisors.fields,
+                        b"\n",
+                    ]
+                    .concat(),
+                )?;
+            }
             finish(output)?;
         }
         if mode == ServiceMode::Advertise {
             return Ok(());
         }
-        serve_v2(repo, mode, filter, input, output, &cancel)
+        serve_v2(repo, mode, &features, input, output, &cancel)
     } else {
         let refs = local::list(repo, &cancel)?;
         if mode != ServiceMode::Stateless {
@@ -183,17 +202,22 @@ fn advertise_legacy(refs: &RemoteRefs, filter: bool, output: &mut impl Write) ->
     finish(output)
 }
 
+struct Features {
+    filter: bool,
+    ref_in_want: bool,
+    promisors: wire::AdvertisedPromisors,
+}
+
 fn serve_v2(
     repo: &Repository,
     mode: ServiceMode,
-    filter: bool,
+    features: &Features,
     input: &mut impl Read,
     output: &mut impl Write,
     cancel: &Cancellation,
 ) -> Result<(), Error> {
     let mut reader = wire::Reader::new(cancel);
     let hash = repo.object_hash();
-    let mut cached_refs = None;
     loop {
         let command = match reader.packet_or_eof(input)? {
             None | Some(wire::Packet::Flush) => return Ok(()),
@@ -202,27 +226,68 @@ fn serve_v2(
             _ => return Err(Error::Protocol("invalid or unsupported Git v2 command")),
         };
         let mut count = 0;
+        let mut acknowledged = false;
         let args = loop {
             match reader.packet(input)? {
                 wire::Packet::Delimiter => break reader.lines(input)?,
                 wire::Packet::Flush => break Vec::new(),
                 wire::Packet::Data(data) if count < 258 => {
-                    validate_capability(data.strip_suffix(b"\n").unwrap_or(data), hash, true)?;
+                    let cap = data.strip_suffix(b"\n").unwrap_or(data);
+                    if let Some(names) = cap.strip_prefix(b"promisor-remote=") {
+                        let mut seen = BTreeSet::new();
+                        if acknowledged
+                            || names.split(|&b| b == b';').any(|name| {
+                                !features.promisors.names.contains(name) || !seen.insert(name)
+                            })
+                        {
+                            return Err(Error::Protocol("invalid promisor-remote acknowledgment"));
+                        }
+                        acknowledged = true;
+                    } else {
+                        validate_capability(cap, hash, true)?;
+                    }
                     count += 1;
                 }
                 _ => return Err(Error::Protocol("invalid Git v2 capability packet")),
             }
         };
-        let refs = match &cached_refs {
-            Some(refs) => refs,
-            None => cached_refs.insert(list_refs(repo, cancel)?),
-        };
+        // A fetch can follow ls-refs on a long-lived connection. Resolve all
+        // names and authorize the pack from one fresh fetch snapshot.
+        let refs = &list_refs(repo, cancel)?;
         if command == b"ls-refs" {
             ls_refs(refs, &args, output)?;
         } else {
             let mut request = Request::default();
+            let mut wanted = BTreeMap::new();
             for arg in &args {
-                request.argument(arg, hash, filter)?;
+                let Some(name) = arg.strip_prefix(b"want-ref ") else {
+                    request.argument(arg, hash, features.filter)?;
+                    continue;
+                };
+                let id = refs
+                    .refs
+                    .binary_search_by(|r| r.name.as_slice().cmp(name))
+                    .ok()
+                    .and_then(|i| refs.refs[i].id);
+                let reason = if !features.ref_in_want {
+                    "want-ref is disabled"
+                } else if let Some(id) = id {
+                    if wanted.insert(name, id).is_none() {
+                        request.wants.insert(id.oid());
+                        continue;
+                    }
+                    "duplicate want-ref"
+                } else {
+                    "unknown ref"
+                };
+                let mut message = [b"ERR ".as_slice(), reason.as_bytes()].concat();
+                if features.ref_in_want && name.len() < 4096 && wire::ref_name(name).is_ok() {
+                    message.push(b' ');
+                    message.extend_from_slice(name);
+                }
+                line(output, &message)?;
+                output.flush()?;
+                return Err(Error::Protocol(reason));
             }
             authorize(repo, refs, &request, true, cancel)?;
             if request.done {
@@ -230,6 +295,16 @@ fn serve_v2(
                 if pack.boundaries != request.shallow {
                     line(output, b"shallow-info\n")?;
                     write_shallows(output, &request.shallow, &pack.boundaries)?;
+                    output.write_all(b"0001")?;
+                }
+                if !wanted.is_empty() {
+                    line(output, b"wanted-refs\n")?;
+                    for (name, id) in wanted {
+                        line(
+                            output,
+                            &[id.to_string().as_bytes(), b" ", name, b"\n"].concat(),
+                        )?;
+                    }
                     output.write_all(b"0001")?;
                 }
                 line(output, b"packfile\n")?;

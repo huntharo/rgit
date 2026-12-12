@@ -591,7 +591,7 @@ impl Repository {
     ) -> Result<Vec<HistoryEntry>, Error> {
         let paths = options.paths;
         // Like Git, line history implies topological order (PWR-504).
-        let topo = options.graph || options.line_trace.is_some();
+        let topo = options.graph || options.line_trace.is_some() || options.walk.rewrite_merges();
         let walk = &options.walk;
         let limit = walk.max_count.unwrap_or(usize::MAX);
         let specs = crate::pathspec::Pathspecs::with_attributes(&self.inner, paths)?;
@@ -716,6 +716,24 @@ impl Repository {
             })
             .transpose()?;
 
+        let mut decisions = if walk.rewrite_merges() || walk.full_history && !paths.is_empty() {
+            if options.follow || options.line_trace.is_some() {
+                return Err(Error::UnsupportedCapability(
+                    "history simplification with --follow or -L",
+                ));
+            }
+            Some(crate::rev_list::history_simplify::simplify(
+                self,
+                walk,
+                paths,
+                tips.iter().map(|t| t.0),
+                &excluded,
+                |id| (nodes[&id].tree, &nodes[&id].parents),
+                options.graph,
+            )?)
+        } else {
+            None
+        };
         let mut visible = HashMap::new();
         let mut children = HashMap::<_, usize>::new();
         pending.extend(tips.iter().rev().map(|(id, _)| *id));
@@ -756,7 +774,11 @@ impl Repository {
             } else {
                 &specs
             };
-            if !active.is_empty() {
+            if let Some(decisions) = &mut decisions {
+                let decision = decisions.remove(&id).ok_or(Error::GraphCycle)?;
+                show = decision.show;
+                parents = decision.parents;
+            } else if !active.is_empty() {
                 if parents.is_empty() {
                     show = !changes.between_with(None, tree, active_specs)?.is_empty();
                 }

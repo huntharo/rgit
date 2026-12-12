@@ -60,9 +60,14 @@ pub fn compare(left: &TreeEntry<'_>, right: &TreeEntry<'_>) -> Ordering {
 fn sort_byte(entry: &TreeEntry<'_>, offset: usize) -> u8 {
     match entry.name.get(offset) {
         Some(&byte) => byte,
-        None if entry.mode == TreeMode::Tree => b'/',
-        None => 0,
+        None => sort_suffix(entry.mode as u8),
     }
+}
+
+/// Only a directory sorts as if its name ended in a slash.
+fn sort_suffix(mode: u8) -> u8 {
+    const DIRECTORY: u8 = TreeMode::Tree as u8;
+    if mode == DIRECTORY { b'/' } else { 0 }
 }
 
 fn validate_order(entries: &[TreeEntry<'_>]) -> Result<(), KernelError> {
@@ -186,4 +191,29 @@ pub fn encode(entries: &[TreeEntry<'_>], kind: HashKind) -> Result<Vec<u8>, Kern
         offset += 1;
     }
     Ok(output)
+}
+
+#[test]
+fn only_directories_sort_after_a_dot_suffix() {
+    for mode in 0..=255 {
+        assert_eq!(sort_suffix(mode), if mode == 0 { 47 } else { 0 });
+    }
+    for mode in [
+        TreeMode::Tree,
+        TreeMode::File,
+        TreeMode::Executable,
+        TreeMode::Symlink,
+        TreeMode::Gitlink,
+    ] {
+        let entry = TreeEntry {
+            mode,
+            name: b"a",
+            oid: Oid::Sha1([0; 20]),
+        };
+        let sibling = TreeEntry {
+            name: b"a.b",
+            ..entry
+        };
+        assert_eq!(compare(&entry, &sibling).is_gt(), mode == TreeMode::Tree);
+    }
 }

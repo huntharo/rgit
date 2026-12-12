@@ -21,6 +21,8 @@ MUTATIONS = (
      "bundle-key-mutant.json"),
     ("src/bundle.rs", "(byte > 32)", "(byte >= 32)",
      "bundle-value-mutant.json"),
+    ("src/commit_graph.rs", "low & 3", "low & 1",
+     "commit-graph-time-high-mutant.json"),
     ("src/commit_graph.rs", "first & 128 != 0", "first & 64 != 0",
      "commit-graph-mutant.json"),
     ("src/config.rs", "(byte <= b'Z')) | ((byte >= b'a')", "(byte <= b'_')) | ((byte >= b'a')",
@@ -29,6 +31,8 @@ MUTATIONS = (
      "config-key-name-mutant.json"),
     ("src/config.rs", "(byte <= b'.')", "(byte <= b'/')",
      "config-section-name-mutant.json"),
+    ("src/index.rs", "first <= b'Z'", "first < b'Z'",
+     "index-optional-extension-mutant.json"),
     ("src/index.rs", "byte & ASSUME_VALID != 0", "byte & EXTENDED != 0",
      "index-assume-valid-mutant.json"),
     ("src/index.rs", "byte & EXTENDED != 0", "byte & 0x20 != 0",
@@ -41,8 +45,12 @@ MUTATIONS = (
      "identity-forbidden-mutant.json"),
     ("src/object.rs", "(byte != b'\\t')", "(byte != 11)",
      "reflog-message-mutant.json"),
+    ("src/oid.rs", "byte - b'a' + 10", "byte - b'a' + 9",
+     "oid-hex-digit-mutant.json"),
     ("src/oid.rs", "39 * (low >= 10)", "40 * (low >= 10)",
      "oid-hex-byte-mutant.json"),
+    ("src/pack.rs", "shift < 64\n}", "shift < 63\n}",
+     "pack-valid-size-shift-mutant.json"),
     ("src/pack.rs", "(byte >> 4) & 7", "(byte >> 4) & 3",
      "pack-type-mutant.json"),
     ("src/pack.rs", "byte & 15", "byte & 7",
@@ -51,12 +59,22 @@ MUTATIONS = (
      "pack-continuation-mutant.json"),
     ("src/pack.rs", "byte & 127", "byte & 63",
      "pack-offset-digit-mutant.json"),
+    ("src/path.rs", "byte == b':'", "byte == b';'",
+     "path-forbidden-component-byte-mutant.json"),
     ("src/path.rs", "byte <= b'Z'", "byte < b'Z'",
      "path-fold-ascii-mutant.json"),
+    ("src/dag.rs", "mark & COVERED != 0", "mark & COVERED == 0",
+     "dag-covered-mutant.json"),
     ("src/dag.rs", "mark & 3 == 3", "mark & 3 == 2",
      None),
+    ("src/refname.rs", "byte == b'.'", "byte == b'-'",
+     "refname-leading-dot-mutant.json"),
     ("src/refname.rs", "(byte == b'~')", "(byte == b'`')",
      "refname-forbidden-byte-mutant.json"),
+    ("src/reftable.rs", "byte >= 128", "byte > 128",
+     "reftable-varint-continues-mutant.json"),
+    ("src/reftable.rs", "low & 7", "low & 3",
+     "reftable-value-tag-mutant.json"),
     ("src/reftable.rs", "byte & 0x7f", "byte & 0x3f",
      "reftable-mutant.json"),
     ("src/resolve_undo.rs", "byte == 0", "byte == 1",
@@ -65,10 +83,14 @@ MUTATIONS = (
      "resolve-undo-mode-digit-mutant.json"),
     ("src/pktline.rs", "(byte & 31) + 9", "(byte & 31) + 8",
      "pktline-mutant.json"),
+    ("src/sshsig.rs", "byte & 15 == 0", "byte & 7 == 0",
+     "sshsig-double-padding-bits-mutant.json"),
     ("src/sshsig.rs", "byte == 1", "byte == 2",
      "sshsig-version-mutant.json"),
     ("src/sshsig.rs", "byte & 3 == 0", "byte & 1 == 0",
      "sshsig-padding-mutant.json"),
+    ("src/transport.rs", "tag == SSH", "tag != SSH",
+     "transport-push-scheme-mutant.json"),
     ("src/transport.rs", "(byte == b'_')", "(byte == b'@')",
      "capability-key-mutant.json"),
     ("src/transport.rs", "(byte != 10)", "(byte != 13)",
@@ -85,14 +107,20 @@ MUTATIONS = (
      "ssh-path-byte-mutant.json"),
     ("src/ssh_argv.rs", "byte == 39", "byte == 34",
      "ssh-quote-byte-mutant.json"),
+    ("src/merge.rs", "byte <= b'\\r'", "byte < b'\\r'",
+     "merge-space-byte-mutant.json"),
     ("src/merge.rs", "relations & 2 != 0", "relations & 2 == 0",
      "merge-choice-mutant.json"),
     ("src/merge.rs", "byte == 0", "byte == 1",
      "merge-binary-mutant.json"),
+    ("src/tree.rs", "mode == DIRECTORY", "mode != DIRECTORY",
+     "tree-sort-suffix-mutant.json"),
     ("src/tree.rs", "byte == b' '", "byte == b'\\t'",
      "tree-mode-separator-mutant.json"),
     ("src/tree.rs", "byte == 0", "byte == 1",
      "tree-name-terminator-mutant.json"),
+    ("src/write_plan.rs", "flags & 0b10 != 0", "flags & 0b01 != 0",
+     "write-plan-requires-head-match-mutant.json"),
     ("src/write_plan.rs", "flags & 0b11 != 0", "flags & 0b01 != 0",
      "write-plan-head-lock-mutant.json"),
 )
@@ -149,6 +177,7 @@ def main():
     shard = select_shard(selected, index, total)
     if args.dry_run:
         check_shard_partition()
+        check_mutation_coverage(here, request)
     if not shard:
         print(f"No kernel mutants assigned to shard {index}/{total}.")
         return
@@ -209,6 +238,20 @@ def select_mutations(request, only_sources):
     if not selected:
         raise ValueError(f"--only-sources selects no mutants: {', '.join(wanted)}")
     return selected
+
+
+def check_mutation_coverage(here, request):
+    """Check each rustfmt-formatted top-level root has its own mutation site."""
+    kernel = here / request["compilation"]["source_root"]
+    for root in request["scope"]["roots"]:
+        module, function = root.split("::")
+        source = f"src/{module}.rs"
+        rust = (kernel / source).read_text()
+        body = re.search(rf"^(?:pub )?(?:const )?fn {function}\(.*?^}}", rust, re.M | re.S)
+        if not body:
+            raise SystemExit(f"Cannot find kernel root {root}")
+        if not any(path == source and site in body[0] for path, site, _, _ in MUTATIONS):
+            raise SystemExit(f"Anneal root without a mutant: {root}")
 
 
 def check_structure(here, request):

@@ -559,9 +559,7 @@ fn protocol_v2_commands_capabilities_and_malformed_records_match_c_git() -> Resu
         );
     }
 
-    // C Git advertises ref-in-want and promisor remotes only when
-    // configured; rgit advertises neither, so it never exposes promisor
-    // metadata.
+    // Compare the configured capabilities independently of the agent string.
     git(
         repo.path(),
         &["config", "uploadpack.allowRefInWant", "true"],
@@ -577,15 +575,26 @@ fn protocol_v2_commands_capabilities_and_malformed_records_match_c_git() -> Resu
     )?;
     git(repo.path(), &["config", "remote.lop.promisor", "true"])?;
     let advertise = ["--advertise-refs", "--stateless-rpc"];
-    let want = stdout(&upload_pack(Tool::Git, repo.path(), &advertise, b"")?);
-    let got = upload_pack(Tool::Rgit, repo.path(), &advertise, b"")?;
-    assert!(
-        want.contains("ref-in-want") && want.contains("promisor-remote=name=lop"),
-        "{want}"
-    );
-    assert!(got.status.success(), "{}", text(&got));
-    assert!(!stdout(&got).contains("ref-in-want"), "{}", text(&got));
-    assert!(!stdout(&got).contains("promisor-remote"), "{}", text(&got));
+    for tool in TOOLS {
+        let output = upload_pack(tool, repo.path(), &advertise, b"")?;
+        assert!(output.status.success(), "{tool:?}: {}", text(&output));
+        let advertised = stdout(&output);
+        assert!(
+            advertised.lines().any(|line| {
+                line.get(4..)
+                    .and_then(|line| line.strip_prefix("fetch="))
+                    .is_some_and(|features| features.split(' ').any(|f| f == "ref-in-want"))
+            }),
+            "{tool:?}: {advertised}"
+        );
+        assert!(
+            advertised.lines().any(|line| {
+                line.get(4..)
+                    == Some("promisor-remote=name=lop,url=https://example.invalid/lop.git")
+            }),
+            "{tool:?}: {advertised}"
+        );
+    }
     Ok(())
 }
 
@@ -679,16 +688,27 @@ fn default_history_simplification_keeps_surviving_changes_like_c_git() -> Result
         assert!(got.status.success(), "{args:?}: {}", text(&got));
         assert_eq!(stdout(&got), stdout(&want), "{args:?}");
     }
-    // The other simplification modes are refused explicitly.
     for mode in [
         "--full-history",
         "--simplify-merges",
         "--simplify-by-decoration",
-        "--show-pulls",
     ] {
-        let output = run(Tool::Rgit, actual.path(), &["log", mode, "--", "f"])?;
-        assert!(!output.status.success(), "{mode}: {}", text(&output));
+        for args in [
+            ["log", "--format=%H", mode, "--", "f"],
+            ["rev-list", mode, "HEAD", "--", "f"],
+        ] {
+            let want = git(expected.path(), &args)?;
+            let got = run(Tool::Rgit, actual.path(), &args)?;
+            assert!(got.status.success(), "{args:?}: {}", text(&got));
+            assert_eq!(stdout(&got), stdout(&want), "{args:?}");
+        }
     }
+    let refused = run(
+        Tool::Rgit,
+        actual.path(),
+        &["log", "--show-pulls", "--", "f"],
+    )?;
+    assert!(!refused.status.success(), "{}", text(&refused));
     Ok(())
 }
 

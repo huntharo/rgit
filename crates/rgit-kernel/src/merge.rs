@@ -220,8 +220,12 @@ impl Default for BlobOptions {
 }
 
 /// C `isspace` in the C locale.
+#[allow(
+    clippy::manual_range_contains,
+    reason = "Anneal uses scalar MIR comparisons"
+)]
 pub fn space_byte(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+    (byte == b' ') | ((byte >= b'\t') & (byte <= b'\r'))
 }
 
 /// The comparison key of one line under a whitespace mode.
@@ -1400,5 +1404,17 @@ mod merge_file_tests {
             b"1\n2\n<<<<<<< o\nnonl\n=======\nother\n>>>>>>> t\n"
         );
         Ok(())
+    }
+}
+
+#[test]
+fn line_keys_drop_exactly_c_locale_whitespace() {
+    for byte in 0..=255 {
+        let key = line_key(&[b'a', byte, b'b'], LineSpace::All);
+        if b" \t\n\x0b\x0c\r".contains(&byte) {
+            assert_eq!(key, b"ab");
+        } else {
+            assert_eq!(key, [b'a', byte, b'b']);
+        }
     }
 }
