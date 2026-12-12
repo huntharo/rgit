@@ -2825,6 +2825,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::missing_commit_and_explicit_oid_match_git"
     },
+    "REQ-DAG-930": {
+      "statement": "Single-file graph walks match Git for both hash formats, ranges, ordering, dates and parent filters.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::single_graph_history_matches_git"
+    },
+    "REQ-DAG-931": {
+      "statement": "Split graph walks preserve global parent positions across layers and match Git for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::split_graph_history_matches_git"
+    },
+    "REQ-DAG-932": {
+      "statement": "Commits outside a split graph retain their edges into indexed history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::new_commits_cross_into_existing_graph"
+    },
+    "REQ-DAG-933": {
+      "statement": "Missing, truncated or checksum-invalid graph layers fall back to the object walk.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::broken_graph_files_fall_back"
+    },
+    "REQ-DAG-934": {
+      "statement": "A graph with a valid checksum and reordered tip parents or out-of-bounds edges cannot change first-parent history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::verified_but_wrong_tip_parents_are_ignored"
+    },
+    "REQ-DAG-935": {
+      "statement": "Shallow boundaries and active replacements take precedence over recorded graph edges.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::shallow_and_replaced_history_ignore_graph_edges"
+    },
+    "REQ-DAG-936": {
+      "statement": "A missing interior parent is an error without partial output even when the graph still covers it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_rev_list_commit_graph.rs::graph_cannot_hide_a_missing_parent"
+    },
+    "REQ-DAG-937": {
+      "statement": "Graph walks enforce node and link limits, decode only uncovered nodes, and honor core.commitGraph=false.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/rev_list.rs::graph_walk_decodes_only_uncovered_commits"
+    },
+    "REQ-DAG-938": {
+      "statement": "Without a MIDX, repeated hits probe the most recently used pack first, independently of its physical slot.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::repeated_pack_hits_take_one_probe"
+    },
+    "REQ-DAG-939": {
+      "statement": "Indexed reads check the selected record and full verification checks the entire pack even after a point read.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::point_reads_and_full_pack_verification"
+    },
     "REQ-OBJ-916": {
       "statement": "rev-list object walks, objects-edge, blob and tree filters and disk usage match C Git for loose and packed objects.",
       "tier": "os_oracle",

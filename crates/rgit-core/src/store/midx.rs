@@ -34,6 +34,119 @@ impl Midx {
         &self.names
     }
 
+    /// Verify the common four-chunk layout in one sequential pass for a
+    /// single graph tip. Keep only the matching location. Other layouts,
+    /// including large offsets and bitmap chunks, use the general reader.
+    pub(super) fn stream_find(
+        dir: &Anchor,
+        target: Oid,
+        pack_limit: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        use std::io::Read;
+        let hash = target.kind();
+        let width = hash.byte_len();
+        let (mut file, meta) = dir.open_read(b"multi-pack-index")?;
+        if meta.len > super::odb::PACK_INDEX_LIMIT as u64 {
+            return Err(Error::Limit("repository file size"));
+        }
+        let mut digest = super::loose::Checksum::new(hash);
+        let mut read = |buf: &mut [u8]| -> Result<(), Error> {
+            file.read_exact(buf)?;
+            digest.update(buf);
+            Ok(())
+        };
+        let mut header = [0; 72];
+        read(&mut header)?;
+        if &header[..4] != b"MIDX"
+            || !matches!(header[4], 1 | 2)
+            || header[5..8] != [hash_version(hash), 4, 0]
+        {
+            return Ok(None);
+        }
+        let packs = word(&header, 8)? as usize;
+        if packs > pack_limit {
+            return Err(Error::Limit("pack count"));
+        }
+        let mut starts = [0; 5];
+        for (i, name) in [b"PNAM", b"OIDF", b"OIDL", b"OOFF", &[0; 4]]
+            .iter()
+            .enumerate()
+        {
+            let at = 12 + i * 12;
+            if &header[at..at + 4] != *name {
+                return Ok(None);
+            }
+            starts[i] = wide(&header, at + 4)?;
+        }
+        let [names, fan, ids, locations, end] = starts;
+        if names != header.len() as u64
+            || fan < names
+            || fan > names + (packs * 80 + 3) as u64
+            || ids != fan + 1024
+            || end != meta.len.saturating_sub(width as u64)
+        {
+            return Ok(None);
+        }
+        let mut raw = vec![0; (fan - names) as usize];
+        read(&mut raw)?;
+        let names = parse_names(&raw, packs, header[4], &mut 0)?;
+        if !names.iter().all(|name| valid_idx(name, hash)) {
+            return Err(Error::Malformed("multi-pack-index pack name"));
+        }
+        let mut fanout = [0; 1024];
+        read(&mut fanout)?;
+        let count = object_count(&fanout)?;
+        if locations != ids + count as u64 * width as u64 || end != locations + count as u64 * 8 {
+            return Ok(None);
+        }
+        let mut buffer = vec![0; 8192 * width];
+        let mut counts = [0u32; 256];
+        let mut previous = [0u8; 32];
+        let mut found = None;
+        for start in (0..count).step_by(8192) {
+            let block = &mut buffer[..(count - start).min(8192) * width];
+            read(block)?;
+            for (i, id) in block.chunks_exact(width).enumerate() {
+                if start + i > 0 && &previous[..width] >= id {
+                    return Err(Error::Malformed("object index OID ordering"));
+                }
+                previous[..width].copy_from_slice(id);
+                counts[id[0] as usize] += 1;
+                if id == target.as_bytes() {
+                    found = Some(start + i);
+                }
+            }
+        }
+        let mut total = 0;
+        for (i, n) in counts.into_iter().enumerate() {
+            total += n;
+            if word(&fanout, i * 4)? != total {
+                return Err(Error::Malformed("object index fanout"));
+            }
+        }
+        let mut hit = None;
+        for start in (0..count).step_by(8192) {
+            let block = &mut buffer[..(count - start).min(8192) * 8];
+            read(block)?;
+            for (i, record) in block.chunks_exact(8).enumerate() {
+                let slot = word(record, 0)? as usize;
+                let offset = u64::from(word(record, 4)?);
+                if slot >= packs || offset < PACK_HEADER {
+                    return Err(Error::Malformed("multi-pack-index object location"));
+                }
+                if found == Some(start + i) {
+                    hit = Some((names[slot].clone(), offset));
+                }
+            }
+        }
+        let mut trailer = [0; 32];
+        file.read_exact(&mut trailer[..width])?;
+        if digest.finish()?.as_bytes() != &trailer[..width] || file.read(&mut [0])? != 0 {
+            return Err(Error::Checksum("object index"));
+        }
+        Ok(hit)
+    }
+
     pub(crate) fn parse(kind: HashKind, raw: Vec<u8>, pack_limit: usize) -> Result<Self, Error> {
         let body = verify_index(kind, &raw)?;
         let &[

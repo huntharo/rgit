@@ -236,6 +236,60 @@ impl Entry {
 }
 
 impl Index {
+    /// Stream a checked OID table for bulk presence checks. No reverse
+    /// offset map or retained index bytes are needed for this merge.
+    pub(super) fn visit_ids(
+        dir: &Anchor,
+        name: &[u8],
+        kind: HashKind,
+        budget: &mut usize,
+        mut visit: impl FnMut(&[u8]),
+    ) -> Result<Oid, Error> {
+        let (mut file, meta) = dir.open_read(name)?;
+        if meta.len > (*budget).min(super::odb::PACK_INDEX_LIMIT) as u64 {
+            return Err(Error::Limit("pack index size"));
+        }
+        *budget -= meta.len as usize;
+        let width = kind.byte_len();
+        let mut digest = super::loose::Checksum::new(kind);
+        let mut header = [0; 8 + FANOUT_SIZE];
+        file.read_exact(&mut header)?;
+        digest.update(&header);
+        if !header.starts_with(b"\xfftOc") || word(&header, 4)? != 2 {
+            return Err(Error::Unsupported("pack index format other than v2"));
+        }
+        let count = object_count(&header[8..])? as u64;
+        let min = header.len() as u64 + count * (width + 8) as u64 + 2 * width as u64;
+        if meta.len < min || meta.len > min + count * 8 || !(meta.len - min).is_multiple_of(8) {
+            return Err(Error::Malformed("pack index length"));
+        }
+        let mut buf = vec![0; 8192 * width];
+        let mut remaining = count as usize;
+        while remaining != 0 {
+            let n = remaining.min(8192);
+            let block = &mut buf[..n * width];
+            file.read_exact(block)?;
+            digest.update(block);
+            for id in block.chunks_exact(width) {
+                visit(id);
+            }
+            remaining -= n;
+        }
+        let mut rest = meta.len as usize - header.len() - count as usize * width - 2 * width;
+        while rest != 0 {
+            let n = rest.min(buf.len());
+            file.read_exact(&mut buf[..n])?;
+            digest.update(&buf[..n]);
+            rest -= n;
+        }
+        file.read_exact(&mut buf[..2 * width])?;
+        digest.update(&buf[..width]);
+        if digest.finish()?.as_bytes() != &buf[width..2 * width] || file.read(&mut [0])? != 0 {
+            return Err(Error::Checksum("object index"));
+        }
+        Ok(Oid::from_bytes(kind, &buf[..width])?)
+    }
+
     pub(super) fn parse(kind: HashKind, raw: Vec<u8>) -> Result<Self, Error> {
         let body = verify_index(kind, &raw)?;
         if !body.starts_with(b"\xfftOc") || word(body, 4)? != 2 {
@@ -392,6 +446,8 @@ impl Index {
 pub(super) struct Pack {
     file: BufReader<File>,
     position: Option<u64>,
+    verified: bool,
+    expected: Oid,
     end: u64,
     hash: HashKind,
 }
@@ -521,22 +577,59 @@ impl Pack {
                 super::oid_from_hex(hash, spelling)?
             }
         };
-        file.rewind()?;
-        let actual = checksum(hash, (&mut file).take(end))?;
+        file.seek(SeekFrom::Start(end))?;
         let mut trailer = [0; 32];
         file.read_exact(&mut trailer[..width as usize])?;
-        if actual != expected || actual.as_bytes() != &trailer[..width as usize] {
+        if expected.as_bytes() != &trailer[..width as usize] {
             return Err(Error::Checksum("pack"));
         }
         if file.read(&mut [0])? != 0 {
             return Err(Error::Malformed("pack grew during read"));
         }
-        Ok(Self {
+        let mut pack = Self {
             file: BufReader::new(file),
             position: None,
+            verified: false,
+            expected,
             end,
             hash,
-        })
+        };
+        // MIDX-only packs have no per-record CRC or exact record ends.
+        if index.is_none() {
+            pack.verify()?;
+        }
+        Ok(pack)
+    }
+
+    pub(super) fn open_verified(
+        anchor: &Anchor,
+        name: &[u8],
+        hash: HashKind,
+        index: Option<&Index>,
+    ) -> Result<Self, Error> {
+        let mut pack = Self::open(anchor, name, hash, index)?;
+        pack.verify()?;
+        Ok(pack)
+    }
+
+    /// Upgrade the same handle if a point read preceded inventory or reuse.
+    pub(super) fn verify(&mut self) -> Result<(), Error> {
+        if !self.verified {
+            self.position = None;
+            self.file.rewind()?;
+            let actual = checksum(self.hash, (&mut self.file).take(self.end))?;
+            let mut trailer = [0; 32];
+            let bytes = &mut trailer[..self.hash.byte_len()];
+            self.file.read_exact(bytes)?;
+            if actual != self.expected || bytes != actual.as_bytes() {
+                return Err(Error::Checksum("pack"));
+            }
+            if self.file.read(&mut [0])? != 0 {
+                return Err(Error::Malformed("pack grew during read"));
+            }
+            self.verified = true;
+        }
+        Ok(())
     }
 
     pub(super) fn read(
@@ -778,6 +871,8 @@ pub(crate) fn index_stream(
     }
     let mut pack = Pack {
         file: scan.input,
+        verified: true,
+        expected: digest,
         position: None,
         end,
         hash,
