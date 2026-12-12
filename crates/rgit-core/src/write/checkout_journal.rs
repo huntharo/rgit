@@ -189,6 +189,7 @@ pub(super) fn recover(repo: &LocalRepository) -> Result<bool, Error> {
         }
     }
     let new = Destination {
+        shared: false,
         head: new,
         id: new_id,
         tree: new_id,

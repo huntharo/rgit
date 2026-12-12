@@ -2591,6 +2591,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::stopped_series_abort_skip_and_continue"
     },
+    "REQ-PATH-910": {
+      "statement": "Checkout-index refuses an obstructing empty directory without force and replaces it with the indexed file when forced.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::checkout_index_directory_collision"
+    },
+    "REQ-PATH-911": {
+      "statement": "Checkout resolves a branch before a same-named path, honors the path separator and restores a lone non-revision from the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::branch_precedes_path_unless_separated"
+    },
+    "REQ-PATH-912": {
+      "statement": "A missing start point creates no branch. Checkout can reattach a dangling detached files HEAD to a packed branch matching the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::bad_start_and_missing_head_recovery"
+    },
+    "REQ-PATH-913": {
+      "statement": "Tree checkout without overlay removes selected tracked paths absent from the source and preserves untracked and out-of-scope files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::no_overlay_removes_only_selected_tracked_paths"
+    },
+    "REQ-PATH-914": {
+      "statement": "Direct, inherited, automatic and disabled tracking produce the expected branch upstream and configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::inherited_and_disabled_tracking"
+    },
+    "REQ-PATH-915": {
+      "statement": "Checkout of a recorded conflict restores the three stages, consumes the resolve-undo entry and recreates diff3 markers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::resolved_path_consumes_undo_and_restores_stages"
+    },
+    "REQ-PATH-916": {
+      "statement": "A restarted merge checkout after journal, leaf or index publication restores the conflict stages and worktree markers with the new branch selected.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::interrupted_branch_merge_replays_local_and_merged_images"
+    },
+    "REQ-PATH-917": {
+      "statement": "Merge checkout refuses an incoming tracked file over an untracked obstruction and preserves other unstaged edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_p1_matrix.rs::merge_never_overwrites_untracked_file"
+    },
     "REQ-WRITE-580": {
       "statement": "A configured submodule update command is refused; accepted strategies never name a program.",
       "tier": "lean_spec",
@@ -4045,6 +4093,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_names_broken_links_like_c_git"
     },
+    "REQ-OBJ-902": {
+      "statement": "Both object formats produce C Git's v2 index bytes at a forced 64-bit offset threshold and reject damaged pack records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::forced_large_offsets_and_corruption"
+    },
+    "REQ-OBJ-903": {
+      "statement": "Revision packing rejects a missing parent without publishing a pack or its index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::absent_parent_aborts_before_publication"
+    },
+    "REQ-OBJ-904": {
+      "statement": "Filtered revision packs have the same object membership as C Git with an existing bitmap, including depth and blob size boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::filtered_pack_membership_matches_git"
+    },
+    "REQ-OBJ-905": {
+      "statement": "Multi-pack bitmap queries honor a separate reverse index and fsck rejects duplicate positions even with a valid checksum.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::external_reverse_index_controls_bitmap_order"
+    },
+    "REQ-OBJ-906": {
+      "statement": "Bitmap queries and fsck accept C Git pseudo merges alongside a lookup table and reject malformed extension lengths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::pseudo_merge_and_lookup_extensions_coexist"
+    },
+    "REQ-OBJ-907": {
+      "statement": "Post-2038 commit times and overflowing corrected-date offsets match C Git's graph bytes and revision timestamps.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::timestamp_high_bits_and_corrected_date_overflow"
+    },
+    "REQ-OBJ-908": {
+      "statement": "Foreground auto GC respects disabled thresholds and aggressive pruning preserves the largest pack, refs and reachable objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::auto_gc_prune_aggressive_and_keep_largest"
+    },
+    "REQ-OBJ-909": {
+      "statement": "Loose-object, pack-refs, incremental repack, commit-graph and GC maintenance tasks preserve C Git reachability on files and reftable repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::maintenance_tasks_retain_refs_and_reachability"
+    },
     "REQ-WRITE-950": {
       "statement": "Fsck --lost-found writes the same lost-found files as C Git.",
       "tier": "os_oracle",
@@ -4092,6 +4188,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::rev_list_and_log_graph_filters_match_c_git"
+    },
+    "REQ-DAG-900": {
+      "statement": "Across both hashes and ref stores, rebase --onto selects the suffix after the upstream and parents it at the destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::onto_selects_only_the_requested_suffix"
+    },
+    "REQ-DAG-901": {
+      "statement": "Skipping a stopped pick preserves the remaining replay, quitting preserves conflict stages and abort restores the branch.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::skip_preserves_tail_and_quit_preserves_index"
+    },
+    "REQ-DAG-902": {
+      "statement": "A signoff requested before a conflict applies once to the resolved commit and to each subsequent pick.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::signoff_survives_conflict_and_continue"
+    },
+    "REQ-DAG-903": {
+      "statement": "A tracked autostash is restored on successful replay or abort without removing an earlier stash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::autostash_restores_tracked_changes_without_consuming_an_older_stash"
+    },
+    "REQ-DAG-904": {
+      "statement": "Flattening and reconstructing a two-parent topic produce the corresponding C Git parent lists, commits and checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::flatten_and_recreate_a_fork_and_join"
+    },
+    "REQ-DAG-905": {
+      "statement": "Force and no-ff replay unchanged commits with the new committer date while ff preserves the original tip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::force_rebase_and_no_ff_recreate_unchanged_picks"
+    },
+    "REQ-DAG-906": {
+      "statement": "A damaged original head prevents rebase abort until repaired without losing the stopped index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::damaged_original_head_blocks_abort_until_repaired"
+    },
+    "REQ-DAG-907": {
+      "statement": "Linear history edits of a non-tip commit reproduce C Git descendant commits and index contents for available history operations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::experimental_history_rewrites_the_selected_commit_and_descendants"
     },
     "REQ-MERGE-503": {
       "statement": "cherry-pick and revert -m replay a merge against the chosen parent, reject a missing -m or parent before any write with C Git's diagnostics, and produce C Git's commits.",
@@ -4422,6 +4566,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::unsigned_heads_refused_before_fast_forward"
+    },
+    "REQ-MERGE-920": {
+      "statement": "A union content merge in merge-tree writes the combined blob and tree while preserving the worktree and index for either hash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::merge_tree_union_respects_attributes_without_checkout"
+    },
+    "REQ-MERGE-921": {
+      "statement": "Formatting FETCH_HEAD excludes not-for-merge records and honors the log limit, destination and explicit title.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::format_local_heads_with_log_and_destination"
+    },
+    "REQ-MERGE-922": {
+      "statement": "Path attributes select binary conflict handling and union combination independently in the same merge.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::built_in_merge_drivers_override_content_detection"
+    },
+    "REQ-MERGE-923": {
+      "statement": "A configured or explicit renormalizing merge cleans historical CRLF inputs before combining nonoverlapping changes under text=auto.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::text_auto_renormalizes_historical_crlf"
+    },
+    "REQ-MERGE-924": {
+      "statement": "Explicit rename similarity and disable options decide whether the other side's edit follows a move or leaves a modify/delete conflict.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::rename_threshold_controls_edit_transport"
+    },
+    "REQ-MERGE-925": {
+      "statement": "Fast-forward policy, branch merge options and log limits affect parents, stopping state and shortlog text with explicit CLI overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::merge_configuration_and_overrides"
+    },
+    "REQ-MERGE-926": {
+      "statement": "Merge commit bodies preserve message paragraphs and file input and can include a shortlog under a custom title.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::custom_merge_messages_and_log"
+    },
+    "REQ-MERGE-927": {
+      "statement": "A stopped no-ff merge records the target, mode and sorted conflict list and abort restores the checkout and clears the markers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::conflicted_merge_state_and_abort"
     },
     "REQ-WRITE-485": {
       "statement": "No merge --squash publication cut moves HEAD or writes MERGE_HEAD, and SQUASH_MSG appears only after the squashed index.",
@@ -5365,6 +5557,48 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::linked_branch_is_reserved_during_bisect_and_rebase"
     },
+    "REQ-WRITE-910": {
+      "statement": "Revision queries distinguish a literal dash from previous checkouts, resolve tracking and reflog selectors, and retain symbolic branch names across both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::checkout_and_tracking_selectors"
+    },
+    "REQ-WRITE-911": {
+      "statement": "Worktree, nested and bare location queries and prefixed path operands match Git directory spelling and exit status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::directory_queries_and_path_prefixes"
+    },
+    "REQ-WRITE-912": {
+      "statement": "Option specifications from stdin produce shell-quoted output with long, short, attached and separated arguments outside a repository.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::parseopt_normalizes_arguments_without_a_repository"
+    },
+    "REQ-WRITE-914": {
+      "statement": "Caret expressions peel tags and search messages from one tip while colon-slash searches select the newest matching commit across refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::peeling_and_message_search"
+    },
+    "REQ-WRITE-915": {
+      "statement": "A colliding commit and blob extend a short name and resolve by the configured object kind.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::prefix_collision_uses_object_kind"
+    },
+    "REQ-WRITE-916": {
+      "statement": "Revision listing uses declared graft parents and stops at shallow boundaries for parent records and counts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::grafted_and_shallow_parents"
+    },
+    "REQ-WRITE-917": {
+      "statement": "Revision listing displays commit headers, oneline layouts and user templates with Git record boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch1.rs::list_format_records"
+    },
     "REQ-PARITY-980": {
       "statement": "checkout --orphan keeps or projects the start point's index and worktree and switch --orphan removes tracked files while keeping untracked ones; both leave HEAD on an unborn branch without reflog entries, matching C Git on files and reftable.",
       "tier": "os_oracle",
@@ -5484,6 +5718,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::filtered_blob_respects_driver_trust"
+    },
+    "REQ-PARITY-900": {
+      "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::range_diff_reworded_series"
+    },
+    "REQ-PARITY-901": {
+      "statement": "Copy detection reuses an unchanged source and assigns the rename to the final destination when the source disappears.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::three_destinations_share_one_source"
+    },
+    "REQ-PARITY-902": {
+      "statement": "Binary patches, statistics and change status match Git for small binary replacements in SHA-1 and SHA-256 repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::binary_literal_and_summary"
+    },
+    "REQ-PARITY-903": {
+      "statement": "Ignoring CR at end of line treats CRLF and LF alike but preserves trailing spaces and a final unterminated CR.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::ignore_cr_is_narrower_than_ignore_eol"
+    },
+    "REQ-PARITY-904": {
+      "statement": "Repository diff driver patterns select the function heading for patches on matching paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::attribute_function_heading"
+    },
+    "REQ-PARITY-905": {
+      "statement": "Patch output refuses a configured diff.external without running it. Explicit --no-ext-diff and quiet comparisons remain internal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::external_diff_requires_explicit_opt_out"
+    },
+    "REQ-PARITY-906": {
+      "statement": "Patience alignment retains a unique anchor across repeated lines and an explicit algorithm overrides repository configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::patience_aligns_unique_anchors"
+    },
+    "REQ-PARITY-907": {
+      "statement": "Full and dense combined diffs show both sides of a manually resolved conflict before staging and after committing the merge.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::combined_merge_resolution"
     },
     "REQ-ANNEAL-965": {
       "statement": "Only the HTTP, HTTPS and SSH tags permit a push. The Git daemon and unknown tags are read-only.",

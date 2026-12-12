@@ -120,7 +120,11 @@ fn read_tree_moves_index_leaving_module_alone() -> Result {
 // upstream=t2013
 #[test]
 fn checkout_detaches_module_at_pin() -> Result {
-    transition(&["checkout", "--recurse-submodules", "base"], |_| Ok(()))
+    transition(&["checkout", "--recurse-submodules", "base"], |_| Ok(()))?;
+    transition(
+        &["checkout", "--merge", "--recurse-submodules", "base"],
+        |_| Ok(()),
+    )
 }
 
 // upstream=t2405

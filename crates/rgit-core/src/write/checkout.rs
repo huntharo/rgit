@@ -18,7 +18,7 @@ use super::{
         HEAD, Head, LocalRepository, WorkflowError, boxed, branch_name, direct, join,
         preflight_path, publish_logged,
     },
-    branch_tracking::{Tracking, tracking_edits},
+    branch_tracking::{CheckoutTracking, Tracking, tracking_edits},
     failpoint,
     refs::create_ref_dirs,
     restore::select_paths,
@@ -30,6 +30,18 @@ use super::{
 
 #[path = "checkout_journal.rs"]
 mod journal;
+
+/// Branch selection policies shared by checkout and switch.
+#[derive(Clone, Copy, Default)]
+pub struct CheckoutOptions {
+    pub force: bool,
+    pub overwrite_ignored: bool,
+    pub guess: Option<bool>,
+    pub track: CheckoutTracking,
+    pub merge: bool,
+    pub ignore_other_worktrees: bool,
+    pub recurse_submodules: bool,
+}
 
 pub enum SwitchTarget<'a> {
     Existing(&'a [u8]),
@@ -74,6 +86,7 @@ pub enum CheckoutStage {
 }
 
 struct Destination {
+    shared: bool,
     head: Head,
     /// HEAD's object after the checkout; None for an unborn orphan branch.
     id: Option<Oid>,
@@ -117,10 +130,8 @@ impl Repository {
                 name: branch,
                 start: target.as_bytes(),
             },
-            false,
+            CheckoutOptions::default(),
             true,
-            false,
-            None,
             Some(ReceiveCheckout {
                 branch: reference,
                 expected: (!old.is_null()).then(|| old.oid()),
@@ -137,14 +148,28 @@ impl LocalRepository {
     /// `switch` with `--discard-changes`. An orphan switch is journaled like
     /// `checkout`, so an interrupted projection is recovered first.
     pub fn switch_with(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
-        if !request.is_orphan() {
-            return self.switch_checkout(request, force, false, false, None, None);
+        self.switch_with_options(
+            request,
+            CheckoutOptions {
+                force,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn switch_with_options(
+        &self,
+        request: SwitchTarget<'_>,
+        options: CheckoutOptions,
+    ) -> Result<(), Error> {
+        if !request.is_orphan() && !options.merge {
+            return self.switch_checkout(request, options, false, None);
         }
         let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(());
         }
-        self.switch_checkout(request, force, false, false, None, None)
+        self.switch_checkout(request, options, false, None)
     }
 
     pub fn checkout(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
@@ -157,11 +182,14 @@ impl LocalRepository {
         force: bool,
         overwrite_ignored: bool,
     ) -> Result<(), Error> {
-        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
-        if journal::recover(self)? {
-            return Ok(());
-        }
-        self.switch_checkout(request, force, true, overwrite_ignored, None, None)
+        self.checkout_with_options(
+            request,
+            CheckoutOptions {
+                force,
+                overwrite_ignored,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn checkout_recursive(
@@ -170,17 +198,27 @@ impl LocalRepository {
         force: bool,
         overwrite_ignored: bool,
     ) -> Result<(), Error> {
-        let repo = crate::Repository {
-            inner: crate::store::Repository::open_submodule(
-                self.git.clone(),
-                self.workdir()?.clone(),
-            )?,
-        };
+        self.checkout_with_options(
+            request,
+            CheckoutOptions {
+                force,
+                overwrite_ignored,
+                recurse_submodules: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn checkout_with_options(
+        &self,
+        request: SwitchTarget<'_>,
+        options: CheckoutOptions,
+    ) -> Result<(), Error> {
         let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(());
         }
-        self.switch_checkout(request, force, true, overwrite_ignored, Some(&repo), None)
+        self.switch_checkout(request, options, true, None)
     }
 
     /// Journaled `checkout -b <name> <start>` for `stash branch`. Returns
@@ -193,12 +231,58 @@ impl LocalRepository {
         }
         self.switch_checkout(
             SwitchTarget::New { name, start },
-            false,
+            CheckoutOptions::default(),
             true,
-            false,
-            None,
             None,
         )?;
+        Ok(true)
+    }
+
+    fn can_guess(&self, guess: Option<bool>) -> Result<bool, Error> {
+        match guess {
+            Some(value) => Ok(value),
+            None => Ok(self
+                .store
+                .config()
+                .boolean(b"checkout", b"guess")
+                .map_err(boxed)?
+                .unwrap_or(true)),
+        }
+    }
+
+    /// With no separator a revision takes precedence over an index path.
+    /// Only an absent name permits fallback. Propagate corrupt refs and I/O errors.
+    pub fn checkout_is_revision(
+        &self,
+        name: &[u8],
+        prefix: &[u8],
+        multiple: bool,
+        guess: Option<bool>,
+    ) -> Result<bool, Error> {
+        match self.store.resolve(name) {
+            Ok(_) if !multiple => return Ok(true),
+            Ok(_) => {}
+            Err(crate::store::Error::MissingRef(_) | crate::store::Error::InvalidRef(_)) => {
+                if multiple
+                    || branch_name(name).is_err()
+                    || !self.can_guess(guess)?
+                    || self.guessed_tracking(name)?.is_none()
+                {
+                    return Ok(false);
+                }
+            }
+            Err(error) => return Err(boxed(error)),
+        }
+        // A remote guess or a revision followed by implicit pathspecs
+        // must not silently win over a same-named file in the invocation directory.
+        let path = join(prefix, name);
+        let wt = self.workdir()?;
+        if rgit_kernel::path::validate_path(&path).is_ok()
+            && crate::status::tracked_parents(wt, &path, |_| Ok(()))?
+            && wt.lstat(&path)?.is_some()
+        {
+            return Err(WorkflowError::Conflict(path).into());
+        }
         Ok(true)
     }
 
@@ -206,15 +290,38 @@ impl LocalRepository {
         &self,
         request: SwitchTarget<'_>,
         allow_revision: bool,
+        options: CheckoutOptions,
     ) -> Result<Destination, Error> {
         let mut tracking = None;
         let (head, id, write_branch, label) = match request {
             SwitchTarget::Existing(raw) => {
+                if allow_revision && matches!(raw, b"HEAD" | b"@") {
+                    let head = self.head()?;
+                    let id = self
+                        .head_oid(&head)?
+                        .ok_or_else(|| WorkflowError::MissingBranch(raw.to_vec()))?;
+                    let label = match &head {
+                        Head::Branch(name) => crate::branch_query::short_ref(name).to_vec(),
+                        Head::Detached(_) => raw.to_vec(),
+                    };
+                    return Ok(Destination {
+                        shared: false,
+                        head,
+                        id: Some(id),
+                        tree: Some(id),
+                        write_branch: None,
+                        tracking: None,
+                        label,
+                    });
+                }
                 let previous = self.store.checkout_alias(raw)?;
                 let short = previous.as_deref().unwrap_or(raw);
                 if let Ok(full) = branch_name(short) {
                     if let Some(id) = self.direct_ref(&full)? {
                         return Ok(Destination {
+                            shared: options.ignore_other_worktrees
+                                && !allow_revision
+                                && !options.merge,
                             head: Head::Branch(full),
                             id: Some(id),
                             tree: Some(id),
@@ -224,11 +331,13 @@ impl LocalRepository {
                         });
                     }
                     if previous.is_none()
+                        && self.can_guess(options.guess)?
                         && let Some((upstream, dest)) = self.guessed_tracking(short)?
                     {
                         tracking = Some(upstream);
                         let id = self.resolve_commit(&dest)?;
                         return Ok(Destination {
+                            shared: false,
                             head: Head::Branch(full),
                             id: Some(id),
                             tree: Some(id),
@@ -255,12 +364,9 @@ impl LocalRepository {
                 if expected.is_some() && matches!(request, SwitchTarget::New { .. }) {
                     return Err(WorkflowError::Conflict(full).into());
                 }
-                (
-                    Head::Branch(full),
-                    self.resolve_commit(start)?,
-                    Some(expected),
-                    name.to_vec(),
-                )
+                let id = self.resolve_commit(start)?;
+                tracking = self.checkout_tracking(&full, start, options.track)?;
+                (Head::Branch(full), id, Some(expected), name.to_vec())
             }
             SwitchTarget::Detached(revision) => {
                 let id = self.resolve_commit(revision)?;
@@ -282,6 +388,7 @@ impl LocalRepository {
                     _ => None,
                 };
                 return Ok(Destination {
+                    shared: false,
                     head: Head::Branch(full),
                     id: None,
                     tree,
@@ -292,6 +399,7 @@ impl LocalRepository {
             }
         };
         Ok(Destination {
+            shared: false,
             head,
             id: Some(id),
             tree: Some(id),
@@ -304,12 +412,15 @@ impl LocalRepository {
     fn switch_checkout(
         &self,
         request: SwitchTarget<'_>,
-        force: bool,
+        options: CheckoutOptions,
         allow_revision: bool,
-        overwrite_ignored: bool,
-        recursive: Option<&crate::Repository>,
         receive: Option<ReceiveCheckout<'_>>,
     ) -> Result<(), Error> {
+        let CheckoutOptions {
+            force,
+            overwrite_ignored,
+            ..
+        } = options;
         self.preflight()?;
         let wt = self.workdir()?;
         let sparse = SparseWorking::for_local(self)?;
@@ -332,8 +443,8 @@ impl LocalRepository {
             return self.checkout_unborn(&old, name, stack.as_ref());
         }
         let orphan = request.is_orphan();
-        let journaled = allow_revision || orphan;
-        let destination = self.destination(request, allow_revision)?;
+        let journaled = allow_revision || orphan || options.merge;
+        let destination = self.destination(request, allow_revision, options)?;
         let detached_same = matches!(
             (&old, &destination.head),
             (Head::Detached(old), Head::Detached(new)) if old == new
@@ -346,11 +457,24 @@ impl LocalRepository {
                 self.preflight_new_branch(name)?;
                 preflight_path(&self.common, &join(b"logs", name))?;
             }
-            self.require_unused(name, old == destination.head)?;
+            if !destination.shared {
+                self.require_unused(name, old == destination.head)?;
+            }
         }
         let snapshot = IndexSnapshot::read(&self.git)?;
         let input = snapshot.decode_for_projection(self, sparse.is_some())?;
-        let old_tree = self.tree(old_id)?;
+        // A missing detached HEAD has no base tree. Keep the actual old
+        // object name for the HEAD compare-and-swap and reflog.
+        let old_tree = match self.tree(old_id) {
+            Err(Error::Other(error))
+                if allow_revision
+                    && matches!(old, Head::Detached(_))
+                    && matches!(error.downcast_ref::<crate::store::Error>(), Some(crate::store::Error::MissingObject(id)) if Some(*id)==old_id) =>
+            {
+                Tree::new()
+            }
+            result => result?,
+        };
         let target = self.tree(destination.tree)?;
         let mut source = Tree::new();
         for entry in input
@@ -406,6 +530,35 @@ impl LocalRepository {
         }));
         next.sort_unstable_by_key(|entry| entry.path);
         validate_names(self, next.iter().map(|entry| entry.path))?;
+        let db = self.store.object_database()?;
+        let paths = updates.difference(&visibility.outside).cloned().collect();
+        let mut checkout = Checkout::branch(
+            self,
+            &source,
+            &target,
+            &paths,
+            force || options.merge,
+            overwrite_ignored,
+            &db,
+        )?;
+        if options.merge {
+            let conflicts =
+                checkout.merge_local(self, &source, &target, &paths, &db, &destination.label)?;
+            if !conflicts.is_empty() {
+                next.retain(|entry| !conflicts.contains_key(entry.path));
+                for path in &paths {
+                    if let Some(stages) = conflicts.get(path) {
+                        for (stage, leaf) in (1..=3).zip(stages) {
+                            next.push(Entry {
+                                stage,
+                                ..entry(path, *leaf)
+                            });
+                        }
+                    }
+                }
+                next.sort_unstable_by_key(|entry| (entry.path, entry.stage));
+            }
+        }
         let bytes = crate::index_ext::policy::finish_with(
             &self.store,
             &self.git,
@@ -414,22 +567,22 @@ impl LocalRepository {
             crate::SplitRequest::Config,
             crate::UntrackedRequest::Config,
         )?;
-        let db = self.store.object_database()?;
-        let paths = updates.difference(&visibility.outside).cloned().collect();
-        let mut checkout = Checkout::branch(
-            self,
-            &source,
-            &target,
-            &paths,
-            force,
-            overwrite_ignored,
-            &db,
-        )?;
         if receive.is_some() {
             checkout.require_clean_tree(self, wt, &source, &db)?;
         }
-        let children = super::submodule::checkout_children(recursive, &target, force)?;
-        let donors = super::cow::Donors::discover(self, wt, true, &target)?;
+        let recursive = if options.recurse_submodules {
+            Some(Repository {
+                inner: crate::store::Repository::open_submodule(self.git.clone(), wt.clone())?,
+            })
+        } else {
+            None
+        };
+        let children = super::submodule::checkout_children(recursive.as_ref(), &target, force)?;
+        let donors = if options.merge {
+            None
+        } else {
+            super::cow::Donors::discover(self, wt, true, &target)?
+        };
         if let Some(id) = destination.tree {
             self.sync_object(id)?;
         }
@@ -576,12 +729,16 @@ impl LocalRepository {
             Head::Branch(name) if new.id.is_none() => {
                 // An orphan branch stays unborn: no lock (its directories
                 // may not exist), only the absence check under HEAD's lock.
-                self.require_unused(name, *old == new.head)?;
+                if !new.shared {
+                    self.require_unused(name, *old == new.head)?;
+                }
                 self.check_branch(name, None)?;
                 None
             }
             Head::Branch(name) => {
-                self.require_unused(name, *old == new.head)?;
+                if !new.shared {
+                    self.require_unused(name, *old == new.head)?;
+                }
                 if new.write_branch == Some(None) {
                     self.prepare_branch(name)?;
                 }
@@ -676,7 +833,9 @@ impl LocalRepository {
             checks.push((name.clone(), old_id.map(direct)));
         }
         if let Head::Branch(name) = &new.head {
-            self.require_unused(name, *old == new.head)?;
+            if !new.shared {
+                self.require_unused(name, *old == new.head)?;
+            }
             if let (Some(expected), Some(id)) = (new.write_branch, new.id) {
                 changes.push(Change {
                     name: name.clone(),
@@ -723,6 +882,17 @@ impl LocalRepository {
         stage: CheckoutStage,
         force: bool,
     ) -> Result<usize, Error> {
+        self.checkout_paths_with_overlay(paths, revision, stage, force, true)
+    }
+
+    pub fn checkout_paths_with_overlay(
+        &self,
+        paths: &[Vec<u8>],
+        revision: Option<&[u8]>,
+        stage: CheckoutStage,
+        force: bool,
+        overlay: bool,
+    ) -> Result<usize, Error> {
         let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(0);
@@ -766,7 +936,7 @@ impl LocalRepository {
             }
             None => source.clone(),
         };
-        let specs = if revision.is_some() {
+        let specs = if revision.is_some() && overlay {
             select_paths(self, paths, &target, &target)?
         } else {
             select_paths(self, paths, &source, &target)?
@@ -814,6 +984,8 @@ impl LocalRepository {
                 };
                 if let Some(leaf) = version {
                     target.insert(path, *leaf);
+                } else if !overlay && matches!(stage, CheckoutStage::Ours | CheckoutStage::Theirs) {
+                    target.remove(&path);
                 } else if force {
                     selected.remove(&path);
                 } else {
@@ -828,7 +1000,11 @@ impl LocalRepository {
                 .map(crate::inspection::StoredEntry::kernel_entry)
                 .filter(|entry| !selected.contains(entry.path))
                 .collect::<Vec<_>>();
-            next.extend(selected.iter().map(|path| entry(path, target[path])));
+            next.extend(
+                selected
+                    .iter()
+                    .filter_map(|path| Some(entry(path, *target.get(path)?))),
+            );
             next.sort_unstable_by(|left, right| {
                 (left.path, left.stage).cmp(&(right.path, right.stage))
             });

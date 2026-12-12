@@ -16,6 +16,15 @@ pub enum BranchUpstreamOutcome {
     SelfTracking,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CheckoutTracking {
+    #[default]
+    Auto,
+    Direct,
+    Inherit,
+    Disabled,
+}
+
 pub(super) struct Tracking {
     pub remote: Vec<u8>,
     pub source: Vec<u8>,
@@ -124,6 +133,16 @@ impl LocalRepository {
         name: &[u8],
         branch: &[u8],
     ) -> Result<TrackingResolution, Error> {
+        self.lookup_tracking(config, name, branch)?
+            .ok_or_else(|| WorkflowError::MissingBranch(name.to_vec()).into())
+    }
+
+    fn lookup_tracking(
+        &self,
+        config: &Config,
+        name: &[u8],
+        branch: &[u8],
+    ) -> Result<Option<TrackingResolution>, Error> {
         let mut candidates = Vec::new();
         if name.starts_with(b"refs/") {
             candidates.push(name.to_vec());
@@ -144,14 +163,14 @@ impl LocalRepository {
                 .symbolic_reference(&candidate, true)?
                 .unwrap_or(candidate);
             if full == branch {
-                return Ok(TrackingResolution::SelfTracking);
+                return Ok(Some(TrackingResolution::SelfTracking));
             }
             if full.starts_with(b"refs/heads/") {
-                return Ok(TrackingResolution::Upstream(Tracking {
+                return Ok(Some(TrackingResolution::Upstream(Tracking {
                     remote: b".".to_vec(),
                     display: short_ref(&full).to_vec(),
                     source: full,
-                }));
+                })));
             }
             let mut mappings = remotes(config).flat_map(|remote| {
                 fetch_mappings(config, remote, &full, true).map(move |source| (remote, source))
@@ -160,14 +179,101 @@ impl LocalRepository {
                 if mappings.next().is_some() {
                     return Err(WorkflowError::Conflict(full.clone()).into());
                 }
-                return Ok(TrackingResolution::Upstream(Tracking {
+                return Ok(Some(TrackingResolution::Upstream(Tracking {
                     remote: remote.to_vec(),
                     source,
                     display: short_ref(&full).to_vec(),
-                }));
+                })));
             }
         }
-        Err(WorkflowError::MissingBranch(name.to_vec()).into())
+        Ok(None)
+    }
+
+    pub fn tracking_branch_name(&self, start: &[u8]) -> Result<Vec<u8>, Error> {
+        if let TrackingResolution::Upstream(upstream) =
+            self.find_tracking(self.store.config(), start, b"")?
+            && upstream.remote != b"."
+            && let Some(short) = upstream.source.strip_prefix(b"refs/heads/")
+        {
+            return Ok(short.to_vec());
+        }
+        Err(WorkflowError::Malformed("missing branch name for --track").into())
+    }
+
+    pub(super) fn checkout_tracking(
+        &self,
+        branch: &[u8],
+        start: &[u8],
+        mode: CheckoutTracking,
+    ) -> Result<Option<Tracking>, Error> {
+        let config = self.store.config();
+        let auto = config.get(b"branch", None, b"autosetupmerge");
+        let setting = auto.and_then(|e| e.value.as_deref()).unwrap_or(b"true");
+        let inherit = mode == CheckoutTracking::Inherit
+            || (mode == CheckoutTracking::Auto && setting.eq_ignore_ascii_case(b"inherit"));
+        let always = setting.eq_ignore_ascii_case(b"always");
+        let simple = setting.eq_ignore_ascii_case(b"simple");
+        if mode == CheckoutTracking::Disabled
+            || (mode == CheckoutTracking::Auto
+                && !inherit
+                && !always
+                && !simple
+                && !auto
+                    .map(|e| e.boolean())
+                    .transpose()
+                    .map_err(boxed)?
+                    .unwrap_or(true))
+        {
+            return Ok(None);
+        }
+        let current;
+        let upstream = if matches!(start, b"HEAD" | b"@") {
+            current = self.head()?;
+            match &current {
+                Head::Branch(name) => name.as_slice(),
+                Head::Detached(_) if mode == CheckoutTracking::Auto => return Ok(None),
+                Head::Detached(_) => {
+                    return Err(WorkflowError::Malformed("cannot track detached HEAD").into());
+                }
+            }
+        } else {
+            start
+        };
+        let Some(resolved) = self.lookup_tracking(config, upstream, branch)? else {
+            return if mode == CheckoutTracking::Auto {
+                Ok(None)
+            } else {
+                Err(WorkflowError::MissingBranch(start.to_vec()).into())
+            };
+        };
+        let TrackingResolution::Upstream(tracking) = resolved else {
+            return Ok(None);
+        };
+        if inherit {
+            if tracking.remote != b"." {
+                return Ok(None);
+            }
+            let value = |key: &[u8]| {
+                config
+                    .get(b"branch", Some(&tracking.display), key)
+                    .and_then(|entry| entry.value.clone())
+            };
+            let (Some(remote), Some(source)) = (value(b"remote"), value(b"merge")) else {
+                return Ok(None);
+            };
+            return Ok(Some(Tracking {
+                remote,
+                source,
+                display: tracking.display,
+            }));
+        }
+        if mode == CheckoutTracking::Auto
+            && !always
+            && (tracking.remote == b"." || simple && tracking.source != branch)
+        {
+            return Ok(None);
+        }
+        Ok(Some(tracking))
     }
 
     pub(super) fn guessed_tracking(

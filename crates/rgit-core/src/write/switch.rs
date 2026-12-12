@@ -758,6 +758,102 @@ impl Checkout {
         Ok(plan)
     }
 
+    /// Reconcile unstaged edits with the incoming branch. The branch
+    /// projection has already checked untracked obstructions. Pin each
+    /// local preimage for the same content checks as a clean checkout.
+    pub(super) fn merge_local(
+        &mut self,
+        repo: &LocalRepository,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        db: &ObjectDatabase,
+        label: &[u8],
+    ) -> Result<BTreeMap<Vec<u8>, [Leaf; 3]>, Error> {
+        let wt = repo.workdir()?;
+        let projection = Projection::read(repo, wt, source, target, paths, (db, None), false)?;
+        let mut conflicts = BTreeMap::new();
+        let mut loaded = 0usize;
+        for path in paths {
+            let Some(&base) = source.get(path) else {
+                continue;
+            };
+            // Gitlinks are projected by the child checkout, never as local blobs.
+            if base.mode == 0o160000 || self.was_missing(path) {
+                continue;
+            }
+            let mut expected = content(db, base, &mut loaded)?;
+            expected.emulate_link = base.mode == 0o120000 && !repo.store.settings().symlinks;
+            let rule = projection.for_path(path)?;
+            prepare_clean(repo, wt, &rule, path, &mut expected)?;
+            if matches_content(wt, path, &expected, self.trust_mode)? {
+                self.clean.insert(path.clone(), expected);
+                continue;
+            }
+            let Some(change) = self.write.get_mut(path) else {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            };
+            let Some((mut local, data)) = super::apply::image_at(wt, path, repo.hash(), false)?
+            else {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            };
+            if !self.trust_mode && local.mode != 0o120000 {
+                local.mode = base.mode;
+            }
+            if !matches!(base.mode, 0o100644 | 0o100755)
+                || local.mode != base.mode
+                || change.leaf.mode != base.mode
+                || change.smudged
+                || self.filter_attributes
+                || [&expected.data, &change.data, &data]
+                    .iter()
+                    .any(|bytes| bytes.iter().take(8000).any(|&b| b == 0))
+            {
+                return Err(Error::UnsupportedCapability(
+                    "checkout --merge requires plain text files with unchanged modes",
+                ));
+            }
+            let merged = rgit_kernel::merge::merge_file(
+                &expected.data,
+                &change.data,
+                &data,
+                &rgit_kernel::merge::FileOptions {
+                    style: rgit_kernel::merge::ConflictStyle::Merge,
+                    favor: rgit_kernel::merge::Favor::None,
+                    labels: [label, b"base", b"local"],
+                    marker_width: 7,
+                },
+            )
+            .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
+            loaded = loaded
+                .saturating_add(data.len())
+                .saturating_add(merged.output.len());
+            if loaded > DATA_LIMIT {
+                return Err(WorkflowError::Limit("checkout bytes").into());
+            }
+            if merged.conflicts > 0 {
+                conflicts.insert(path.clone(), [base, change.leaf, local]);
+            }
+            self.clean.insert(path.clone(), Change::new(local, data));
+            change.data = merged.output;
+            // Journal the physical worktree result separately from the
+            // destination blob, which remains in the index for clean merges.
+            change.smudged = true;
+        }
+        self.confirm(wt)?;
+        // A stage-three entry must refer to a durable blob before the
+        // index can be published, even if the physical merge equals it.
+        for path in conflicts.keys() {
+            super::object::install_object(
+                &repo.common,
+                repo.hash(),
+                crate::ObjectKind::Blob,
+                &self.clean[path].data,
+            )?;
+        }
+        Ok(conflicts)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan(
         repo: &LocalRepository,
@@ -1601,6 +1697,10 @@ fn check_attribute_bytes(
             if (name == b"filter" && !allow_filter)
                 || (merging
                     && matches!(name, b"merge" | b"conflict-marker-size")
+                    && !matches!(
+                        part,
+                        b"merge" | b"merge=text" | b"merge=binary" | b"merge=union"
+                    )
                     && !default_lfs_merge)
             {
                 return Err(Error::UnsupportedCapability("checkout content conversion"));

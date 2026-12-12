@@ -1135,10 +1135,7 @@ impl Repository {
             if !same {
                 if file.before.is_some()
                     && (!options.force
-                        || matches!(
-                            file.before.map(|meta| meta.kind),
-                            Some(Kind::Dir | Kind::Other)
-                        ))
+                        || matches!(file.before.map(|meta| meta.kind), Some(Kind::Other)))
                 {
                     outcome
                         .issues
@@ -1338,7 +1335,15 @@ fn checkout_index_publish(
     let result = (|| {
         failpoint("checkout-index.before-worktree")?;
         super::switch::require_identity(&parent, leaf, file.before)?;
-        if file.before.is_some() {
+        if file
+            .before
+            .is_some_and(|meta| meta.kind == crate::fsx::Kind::Dir)
+        {
+            // Force may replace an empty directory. Never descend into an
+            // obstruction or overwrite a new occupant after rmdir.
+            parent.rmdir(leaf)?;
+            parent.rename_noreplace(name, leaf)?;
+        } else if file.before.is_some() {
             parent.replace_worktree(name, leaf)?;
         } else {
             parent.rename_noreplace(name, leaf)?;

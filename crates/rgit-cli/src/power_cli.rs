@@ -183,7 +183,7 @@ pub(crate) fn squash_message(
     Ok(message)
 }
 
-fn read_bounded(reader: impl Read, what: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded(reader: impl Read, what: &str) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     reader.take(INPUT_LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > INPUT_LIMIT {
@@ -447,26 +447,7 @@ fn fmt_merge_msg(
         None => read_bounded(io::stdin().lock(), "merge input")?,
     };
     let settings = external_git::settings(directory, Some(&repo), overrides)?;
-    let limit = if args.no_log {
-        0
-    } else if let Some(limit) = args.log {
-        limit
-    } else {
-        match external_git::setting(&settings, b"merge", None, b"log") {
-            None => 0,
-            Some(setting) => match setting
-                .entry
-                .value
-                .as_deref()
-                .and_then(|value| std::str::from_utf8(value).ok())
-                .and_then(|value| value.trim().parse::<usize>().ok())
-            {
-                Some(count) => count,
-                None if setting.entry.boolean()? => 20,
-                None => 0,
-            },
-        }
-    };
+    let limit = merge_log_limit(&settings, args.log, args.no_log)?;
     let mut heads = Vec::new();
     for line in input.split(|&byte| byte == b'\n') {
         if line.is_empty() {
@@ -476,6 +457,64 @@ fn fmt_merge_msg(
             heads.push(head);
         }
     }
+    let heads = independent_heads(&repo, heads)?;
+    if heads.is_empty() {
+        // An explicit title is still printed when nothing is left to merge.
+        if let Some(text) = &args.message {
+            let mut text = os_bytes(text)?.to_vec();
+            while text.ends_with(b"\n") {
+                text.pop();
+            }
+            text.push(b'\n');
+            out.write_all(&text)?;
+        }
+        return Ok(0);
+    }
+    let mut message = if let Some(text) = &args.message {
+        let mut text = os_bytes(text)?.to_vec();
+        while text.ends_with(b"\n") {
+            text.pop();
+        }
+        text
+    } else {
+        let mut title = merge_title(&heads);
+        let branch = match &args.into_name {
+            Some(name) => Some(os_bytes(name)?.to_vec()),
+            None => repo.current_branch()?,
+        };
+        append_destination(&settings, branch, &mut title);
+        title
+    };
+    message.push(b'\n');
+    let tags = heads
+        .iter()
+        .map(|head| Ok(tag_message(&repo, head)?.map(|body| (head, body))))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    match tags.as_slice() {
+        [] => {}
+        [(_, body)] => {
+            message.push(b'\n');
+            message.extend_from_slice(body);
+        }
+        many => {
+            message.push(b'\n');
+            for (head, body) in many {
+                message.extend_from_slice(b"\n# ");
+                message.extend_from_slice(&head.description);
+                message.push(b'\n');
+                message.extend_from_slice(body);
+            }
+        }
+    }
+    append_merge_log(&repo, &settings, &heads, limit, &mut message)?;
+    out.write_all(&message)?;
+    Ok(0)
+}
+
+fn independent_heads(repo: &Repository, heads: Vec<MergeHead>) -> Result<Vec<MergeHead>> {
     // A head reachable from another listed head adds nothing to the merge.
     let mut redundant = vec![false; heads.len()];
     for (index, head) in heads.iter().enumerate() {
@@ -514,87 +553,109 @@ fn fmt_merge_msg(
         .zip(redundant)
         .filter_map(|(head, redundant)| (!redundant).then_some(head))
         .collect();
-    if heads.is_empty() {
-        // An explicit title is still printed when nothing is left to merge.
-        if let Some(text) = &args.message {
-            let mut text = os_bytes(text)?.to_vec();
-            while text.ends_with(b"\n") {
-                text.pop();
+    Ok(heads)
+}
+
+fn append_destination(
+    settings: &[rgit_core::store::config_stack::Setting],
+    branch: Option<Vec<u8>>,
+    title: &mut Vec<u8>,
+) {
+    let suppress: Vec<Vec<u8>> = {
+        let mut patterns = Vec::new();
+        let mut configured = false;
+        for setting in settings.iter().filter(|setting| {
+            rgit_core::store::config_stack::matches_key(&setting.entry, b"merge.suppressdest")
+                .unwrap_or(false)
+        }) {
+            configured = true;
+            match setting.entry.value.as_deref() {
+                Some(b"") | None => patterns.clear(),
+                Some(value) => patterns.push(value.to_vec()),
             }
-            text.push(b'\n');
-            out.write_all(&text)?;
         }
-        return Ok(0);
-    }
-    let mut message = if let Some(text) = &args.message {
-        let mut text = os_bytes(text)?.to_vec();
-        while text.ends_with(b"\n") {
-            text.pop();
+        if configured {
+            patterns
+        } else {
+            vec![b"main".to_vec(), b"master".to_vec()]
         }
-        text
-    } else {
-        let mut title = merge_title(&heads);
-        let branch = match &args.into_name {
-            Some(name) => Some(os_bytes(name)?.to_vec()),
-            None => repo.current_branch()?,
-        };
-        let suppress: Vec<Vec<u8>> = {
-            let mut patterns = Vec::new();
-            let mut configured = false;
-            for setting in settings.iter().filter(|setting| {
-                rgit_core::store::config_stack::matches_key(&setting.entry, b"merge.suppressdest")
-                    .unwrap_or(false)
-            }) {
-                configured = true;
-                match setting.entry.value.as_deref() {
-                    Some(b"") | None => patterns.clear(),
-                    Some(value) => patterns.push(value.to_vec()),
-                }
-            }
-            if configured {
-                patterns
-            } else {
-                vec![b"main".to_vec(), b"master".to_vec()]
-            }
-        };
-        let destination = branch.unwrap_or_else(|| b"HEAD".to_vec());
-        if !suppress.iter().any(|pattern| glob(pattern, &destination)) {
-            title.extend_from_slice(b" into ");
-            title.extend_from_slice(&destination);
-        }
-        title
     };
-    message.push(b'\n');
-    let tags = heads
-        .iter()
-        .map(|head| Ok(tag_message(&repo, head)?.map(|body| (head, body))))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    match tags.as_slice() {
-        [] => {}
-        [(_, body)] => {
-            message.push(b'\n');
-            message.extend_from_slice(body);
-        }
-        many => {
-            message.push(b'\n');
-            for (head, body) in many {
-                message.extend_from_slice(b"\n# ");
-                message.extend_from_slice(&head.description);
-                message.push(b'\n');
-                message.extend_from_slice(body);
-            }
-        }
+    let destination = branch.unwrap_or_else(|| b"HEAD".to_vec());
+    if !suppress.iter().any(|pattern| glob(pattern, &destination)) {
+        title.extend_from_slice(b" into ");
+        title.extend_from_slice(&destination);
     }
+}
+
+pub(crate) fn merge_log_limit(
+    settings: &[rgit_core::store::config_stack::Setting],
+    log: Option<usize>,
+    no_log: bool,
+) -> Result<usize> {
+    Ok(if no_log {
+        0
+    } else if let Some(limit) = log {
+        limit
+    } else {
+        match external_git::setting(settings, b"merge", None, b"log") {
+            None => 0,
+            Some(setting) => match setting
+                .entry
+                .value
+                .as_deref()
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.trim().parse::<usize>().ok())
+            {
+                Some(count) => count,
+                None if setting.entry.boolean()? => 20,
+                None => 0,
+            },
+        }
+    })
+}
+
+pub(crate) fn local_merge_log(
+    repo: &Repository,
+    settings: &[rgit_core::store::config_stack::Setting],
+    targets: &[&[u8]],
+    limit: usize,
+    message: &mut Vec<u8>,
+) -> Result<()> {
+    let mut heads = Vec::new();
+    for &name in targets {
+        let commit = peel_commit(repo, name)?;
+        heads.push(MergeHead {
+            id: commit,
+            commit,
+            kind: HeadKind::Branch,
+            name: name.to_vec(),
+            source: b".".to_vec(),
+            description: Vec::new(),
+        });
+    }
+    let heads = independent_heads(repo, heads)?;
+    if message.is_empty() {
+        *message = merge_title(&heads);
+        append_destination(settings, repo.current_branch()?, message);
+        message.push(b'\n');
+    }
+    append_merge_log(repo, settings, &heads, limit, message)
+}
+
+fn append_merge_log(
+    repo: &Repository,
+    settings: &[rgit_core::store::config_stack::Setting],
+    heads: &[MergeHead],
+    limit: usize,
+    message: &mut Vec<u8>,
+) -> Result<()> {
     if limit > 0 {
         let merger = (
-            identity_name(&repo, &settings, "AUTHOR")?,
-            identity_name(&repo, &settings, "COMMITTER")?,
+            identity_name(repo, settings, "AUTHOR")?,
+            identity_name(repo, settings, "COMMITTER")?,
         );
         let head_exists = repo.resolve(BStr::new(b"HEAD")).is_ok();
-        for head in &heads {
+        for head in heads {
             let hex = head.commit.to_string();
             let mut revisions = vec![BStr::new(hex.as_bytes())];
             if head_exists {
@@ -609,7 +670,7 @@ fn fmt_merge_msg(
             let mut merges = 0usize;
             let mut commits = Vec::with_capacity(listed.commits.len());
             for row in &listed.commits {
-                let data = read_commit_data(&repo, row.id)?;
+                let data = read_commit_data(repo, row.id)?;
                 let commit = Commit::parse(&data, repo.object_hash())?;
                 let merge = commit.parents.len() > 1;
                 merges += usize::from(merge);
@@ -623,7 +684,7 @@ fn fmt_merge_msg(
             let total = subjects.len();
             subjects.truncate(limit);
             message.push(b'\n');
-            credits(&authors, &committers, (&merger.0, &merger.1), &mut message);
+            credits(&authors, &committers, (&merger.0, &merger.1), message);
             message.extend_from_slice(b"* ");
             message.extend_from_slice(&head.label());
             message.push(b':');
@@ -641,8 +702,7 @@ fn fmt_merge_msg(
             }
         }
     }
-    out.write_all(&message)?;
-    Ok(0)
+    Ok(())
 }
 
 fn whatchanged(
