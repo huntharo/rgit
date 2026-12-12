@@ -303,7 +303,7 @@ impl LocalRepository {
         };
         let checkout_id = (!orphan).then_some(id);
         let shared_stack = self.store.transport_reftable()?;
-        let main_head = self.head()?;
+        let source_head = self.head()?;
         if let Head::Branch(name) = &head {
             self.require_unused(name, false)?;
             if create || orphan {
@@ -463,22 +463,30 @@ impl LocalRepository {
                         value: Some(parse_log(self.hash(), &log)?),
                     });
                 }
-                let main = table_head(&main_head);
+                // The source HEAD and any existing destination branch
+                // are CAS guards. Adding a worktree must not rewrite them.
+                let mut checks = vec![(HEAD.to_vec(), Some(table_head(&source_head)))];
+                let mut changes = Vec::new();
+                if create {
+                    changes.push(Change {
+                        name: name.clone(),
+                        expected: None,
+                        value: target,
+                    });
+                } else {
+                    checks.push((name.clone(), Some(target)));
+                }
                 stack
-                    .update(
-                        &[
-                            Change {
-                                name: HEAD.to_vec(),
-                                expected: Some(main.clone()),
-                                value: main,
-                            },
-                            Change {
-                                name: name.clone(),
-                                expected: (!create).then(|| target.clone()),
-                                value: target,
-                            },
-                        ],
+                    .update_scripting(
+                        &changes,
                         &logs,
+                        &checks,
+                        self.store.settings().ignore_case,
+                        || {
+                            guard.confirm_ownership()?;
+                            head_guard.confirm_ownership()?;
+                            Ok(())
+                        },
                     )
                     .map_err(boxed)?;
             }

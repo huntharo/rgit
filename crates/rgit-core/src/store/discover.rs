@@ -157,11 +157,6 @@ impl Repository {
         let config =
             Config::parse(read_optional(shared, b"config", METADATA_LIMIT)?.unwrap_or_default())?;
         let format = config.format(transport)?;
-        if format.reftable && common.is_some() {
-            return Err(Error::Unsupported(
-                "linked worktrees using reftable transport",
-            ));
-        }
         let worktree_config = if format.worktree_config {
             read_optional(&git, b"config.worktree", METADATA_LIMIT)?
                 .map(Config::parse)
@@ -266,7 +261,9 @@ impl Repository {
             super::HashKind::Sha1 => crate::reftable::Hash::Sha1,
             super::HashKind::Sha256 => crate::reftable::Hash::Sha256,
         };
-        let stack = crate::reftable::Stack::open_at(self.shared(), hash)
+        // The common stack owns shared refs. Its optional worktree stack
+        // owns the linked HEAD, private namespace and corresponding logs.
+        let stack = crate::reftable::Stack::for_worktree(self.shared(), &self.git, hash)
             .map_err(|error| Error::Filesystem(crate::Error::Other(Box::new(error))))?;
         Ok(Some(stack))
     }

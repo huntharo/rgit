@@ -27,7 +27,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit ls-tree [-r] [-d] [-t] [-l] [--name-only] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
 | `rgit -C <directory> status [--long\|-s\|--porcelain[=v1\|v2]] [--branch] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames] [--[no-]ahead-behind] [--[no-]show-stash] [-- <pathspec>...]` | Git's long human format by default (see [status formats](#status-formats-and-pathspecs)), or short and porcelain v1/v2 output with tracked, untracked and ignored groups separately sorted. |
 | `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [--cc\|-c]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Unmerged paths print Git's combined conflict patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
-| `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases are sorted by object ID; plain mode returns one of them. |
+| `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases follow descending committer date, with ties in discovery order. Plain mode returns the first. |
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
@@ -171,8 +171,8 @@ checkout before performing another request. `commit -a` publishes the saved
 index if the commit was published, or retries staging when HEAD still holds
 the expected old value. Recovery compares the observed images to the journal
 and refuses unrelated edits. After a process interruption, remove stale locks
-only after confirming their owner has exited. Reftable checkout currently
-covers standalone worktrees. The checkout CLI uses silent success output and
+only after confirming their owner has exited. Reftable checkout covers main
+and linked worktrees. The checkout CLI uses silent success output and
 [pathspecs](#pathspecs). Explicit ignored add operands refuse the
 whole command.
 
@@ -404,8 +404,9 @@ conversion uses the existing inspection policy. Refresh is a standalone mode
 and refuses gitlinks.
 
 Merge-tree uses the kernel entry selection and text merge engine, and uses the
-shared rename detector. Automatic base selection requires a single best common
-ancestor. Supply `--merge-base` to select a base explicitly. Rename/add and
+shared rename detector. Automatic selection folds multiple best common
+ancestors as described under [history integration](#history-integration-experimental).
+Supply `--merge-base` to select a base explicitly. Rename/add and
 overlapping rename destinations are refused. Similarity, conflict marker
 placement, and messaging can differ for ambiguous changes. Custom merge drivers and conflict marker settings are refused when a
 content merge would use them.
@@ -894,13 +895,27 @@ recovery projects the captured bytes without invoking a filter.
 ## History integration (experimental)
 
 Integration supports SHA-1 and SHA-256 worktrees using files refs or a
-standalone reftable stack. It requires an existing HEAD and an index matching
-its tree. It compares all tracked file contents before checkout, including
-unmodified index entries and same-size APFS mapped writes. Unrelated
-untracked files are permitted. An untracked or ignored path that would be
+standalone reftable stack. It requires an existing HEAD. A non-squash
+fast-forward applies only the paths that differ between HEAD and the target.
+It keeps unrelated staged additions, edits and deletions and leaves their
+worktree contents alone, including on abort. Staged overlaps (including
+file/directory collisions) and dirty incoming paths are refused before
+publication, even if a staged change matches the target. Other integrations
+require the index to match HEAD and check all tracked contents. Checkout
+checks include same-size APFS mapped writes. Unrelated untracked files
+are permitted. An untracked or ignored path that would be
 overwritten is refused. Changed files keep their native path bytes within
 the checkout path policy. Rebase detaches HEAD for replay, then publishes the
 new branch tip and reattaches HEAD after the last step.
+
+For a two-head criss-cross merge, `merge` and `merge-tree --write-tree`
+fold the best common ancestors in reverse `merge-base --all` order. Each
+step uses the ancestry of all previously folded tips. A conflicted text
+base uses temporary branch labels and two extra marker characters per
+nesting level. Its blob can appear in stage 1. The fold allows eight
+levels, 64 virtual merges and 64 MiB of virtual blob data. Exceeding a
+limit stops planning before publication. Unrelated top-level histories
+remain unsupported.
 
 A conflict exits 1 and leaves stage 1 (base), 2 (ours), and 3 (theirs) for
 the sides present. Text edits separated by unchanged lines are combined.
@@ -1272,6 +1287,10 @@ verified seed pack if a later step fails. Standalone `bundle verify` and
 remote.
 
 Push defaults to the current branch and prefers its configured push remote.
+`--porcelain` prints the destination URL and tab-separated per-ref results on
+stdout, with up-to-date refs first and rejected refs last. `--dry-run` or
+`-n` plans the push against the advertisement without sending updates or
+publishing tracking refs. Use `--no-verify` to skip the pre-push hook.
 Push accepts branch or tag mappings, deletions and `--tags`. A plain push
 requires fast-forward branch updates and permits new tags. `--force` can
 replace either. `--force-with-lease` compares the advertised ref to its
@@ -1350,6 +1369,13 @@ marks each side, `--cherry-mark` marks or counts patches that appear on both
 sides, and `--cherry-pick` omits both copies. `--left-only` and `--right-only`
 keep one side, and `--cherry` is `--right-only --cherry-mark --no-merges`.
 Patch comparison uses the same stable patch signatures as `cherry`.
+
+For path-limited `log` and `rev-list`, `--full-history` walks all merge
+parents. `--simplify-merges` rewrites parents through unchanged commits,
+then removes redundant ancestry. `--simplify-by-decoration` also preserves
+commits named by HEAD, branches, tags, remote-tracking refs or the stash.
+Separate paths from revisions with `--`. Merge simplification with line
+history or rename following is unsupported.
 
 `--topo-order`, `--date-order` and `--author-date-order` never show a parent
 before a child among the listed commits. Topological order follows one line
@@ -1608,12 +1634,37 @@ atomic snapshot against concurrent repository mutation or object pruning.
 
 `init --ref-format=files|reftable` selects a reference backend with either
 object format. Reftable uses the format-v1 extension, a physical HEAD
-marker and a native table for the initial symbolic HEAD. Standalone
-reftable supports add, commit and amend, restore, rm, mv, stash, bisect,
-remote tracking changes and the worktree lifecycle. Worktree operations
-are entered from the main repository. C Git can open the linked checkouts
-that rgit creates. rgit discovery from a linked reftable checkout remains
-unsupported.
+marker and a native table for the initial symbolic HEAD. Reftable
+supports add, commit and amend, restore, rm, mv, stash, bisect,
+remote tracking changes and the worktree lifecycle.
+
+### Linked worktrees and qualified refs (PWR-608)
+
+With files or reftable, use `main-worktree/HEAD` or `worktrees/<id>/HEAD`
+to name another checkout's tip. The ID is the single directory name below
+`$GIT_COMMON_DIR/worktrees`. The same selectors work with private root refs
+and `refs/bisect/`, `refs/worktree/` and `refs/rewritten/`. Use shared names
+such as `refs/heads/topic` directly. As in Git, `show-ref --exists` accepts
+a selector and `show-ref --verify` requires a stored ref name.
+
+A linked reftable checkout reads private refs and their logs from
+`$GIT_DIR/reftable` and shared refs and their logs from
+`$GIT_COMMON_DIR/reftable`. The common stack's private records belong to
+the main checkout. Git's multi-record `MERGE_HEAD` and `FETCH_HEAD` files
+remain in the individual Git directory. Revision lookup reads the first
+object from each. Git 2.56 accepts worktree selectors for those two files
+only with the files backend. rgit accepts them with either backend.
+
+Writers lock the common list before the linked list, compare both sets of
+expected values under lock and stage complete tables before publication.
+Each list rename is atomic. A crash between renames can leave a shared
+branch advanced with the previous private HEAD log, or a branch rename
+published with HEAD still naming the old branch. Inspect both lists and
+the affected refs before retrying. Remove stale locks only after confirming
+that the writer has exited. The failpoints `reftable.table-written`,
+`reftable.after-common` and `reftable.after-local` cover these boundaries.
+
+### Migration
 
 `refs migrate --ref-format=files|reftable [--dry-run]` copies live refs,
 symbolic targets and ordered reflogs. Dry runs validate without changing
@@ -1647,7 +1698,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `check-mailmap [--stdin] [<contact>...]` | Apply repository-root `.mailmap`, `mailmap.blob`, and `mailmap.file`, in order. Bare repositories default to `HEAD:.mailmap` for the blob. |
 | `interpret-trailers [--trailer <key>[=:]<value>] [--where <position>] [--if-exists <action>] [--if-missing <action>] [--only-trailers] [--only-input] [--unfold] [--parse] [--in-place] [<file>...]` | Read or edit the final trailer block and preserve any patch after the divider. In-place edits use a lock and atomic rename. External trailer commands are refused. |
 | `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
-| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--left-only`, `--right-only`, `--cherry-mark`, `--cherry-pick`, `--cherry`, `--boundary`, `--ancestry-path`, `--topo-order`, `--date-order`, `--author-date-order`, `--count`, `--objects`, `--objects-edge`, `--filter=<spec>`, `--missing=<action>`, `--disk-usage[=human]`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
+| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--left-only`, `--right-only`, `--cherry-mark`, `--cherry-pick`, `--cherry`, `--boundary`, `--ancestry-path`, `--full-history`, `--simplify-merges`, `--simplify-by-decoration`, `--topo-order`, `--date-order`, `--author-date-order`, `--count`, `--objects`, `--objects-edge`, `--filter=<spec>`, `--missing=<action>`, `--disk-usage[=human]`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
 | `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` logs an entry with an empty message when `core.logAllRefUpdates` is `always` or true, unset in a non-bare repository, or when HEAD already has a log. Without a configured identity that entry uses `rgit <rgit@localhost>`, as `switch` does. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
@@ -2052,8 +2103,8 @@ merged by update index. Both behaviors match C Git.
 A files copy holds `worktrees.rgit`, `HEAD`, the new ref, `packed-refs`,
 the source ref and reflog locks. It publishes the new reflog and then the
 reference by lock-then-rename. Reftable copies and renames publish the ref,
-reflogs and `HEAD` in one stack replacement. The configuration then follows
-through one `config.lock` publication. An interruption between the two leaves
+reflogs and `HEAD` in one replacement per affected stack. Configuration
+follows through one `config.lock` publication. An interruption between the two leaves
 the complete reference without its settings, which is reported as an
 interrupted copy. Copying a branch onto itself is a no-op; C Git
 appends a self-copy reflog entry.
@@ -2133,10 +2184,10 @@ rgit-only behavior; C Git has no equivalent. See
   `MAP_SHARED` edit is skipped even when `lstat` is unchanged. Native APFS
   live and final-unmap gates cover this.
 - Differences and limits: macOS ACLs are inherited from a donor. Windows
-  has no reflink path, so `always` and `reshare` are refused there. Run
-  `reshare` from the main worktree when linked worktrees use reftable,
-  because rgit cannot open those for commands. `worktree add` still writes
-  blob bytes without conversion, so only unconverted donors match it.
+  has no reflink path, so `always` and `reshare` are refused there. On macOS
+  and Linux, `reshare` can start in a linked reftable checkout.
+  `worktree add` still writes blob bytes without conversion, so only
+  unconverted donors match it.
 
 ## Configuration and client extensions
 
@@ -2158,9 +2209,9 @@ first-key bytes follow the Anneal-verified `rgit_kernel::config` predicates.
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,
 post-commit, pre-push, post-checkout, post-merge, post-rewrite,
-applypatch-msg, and pre-applypatch. Commit, merge, and push bypass their
-verifiable hooks with `--no-verify` or `-n`. These flags also bypass mail
-hooks for `am`. An automatic merge commit runs pre-merge-commit and the
+applypatch-msg, and pre-applypatch. Commit, merge, push, and am bypass their
+verifiable hooks with `--no-verify`. For push, `-n` selects a dry run. Commit,
+merge, and am accept `-n` for `--no-verify`. An automatic merge commit runs pre-merge-commit and the
 message hooks against the staged merge. A rejected hook leaves a stopped
 merge with the original HEAD. A successful fast-forward or automatic merge
 runs post-merge. Finishing a stopped merge runs the commit hooks and
@@ -2195,7 +2246,7 @@ built-in conversions. `status` and worktree `diff` use the same pipeline to
 compare working files with the index. `checkout`, `switch`, `reset --hard`,
 `restore`, `merge`, `rebase`, `apply`, `am` and `archive` materialize smudged
 bytes. Existing command, layout and built-in conversion limits apply.
-Reftable reset supports a standalone worktree. Archive uses the exported tree's
+Reftable reset supports main and linked worktrees. Archive uses the exported tree's
 attributes, or worktree attributes with `--worktree-attributes`, and requests
 smudging synchronously before `export-subst` expansion. Git LFS can use
 `git-lfs filter-process` or the installed `git-lfs clean -- %f` and
@@ -2426,6 +2477,20 @@ warnings and exits 1 after the summary. Tag-specific message sections are
 not added.
 
 ## Protocol options, notes display, replacement reads, and fsmonitor
+
+Protocol v2 upload-pack advertises `ref-in-want` when
+`uploadpack.allowRefInWant` is true. It resolves wanted names together from
+the fetch snapshot. The client refuses changed mappings between discovery
+and fetch so the original update plan cannot publish stale refs.
+
+`uploadpack.advertisePromisorRemote` (or `promisor.advertise`) opts into
+advertising configured promisor names and URLs. Optional
+`partialCloneFilter` and `token` fields require explicit selection in
+`promisor.advertiseFields` (or `promisor.sendFields`). Client
+`promisor.acceptFromServer` defaults to `none`. `knownName` requires a
+configured promisor, `knownUrl` also requires byte-identical URLs, and
+`all` acknowledges all valid advertised names. Acknowledgment never
+installs endpoints or credentials and does not relax pack validation.
 
 Protocol v2 upload-pack requests use the advertised object format, opt into
 `agent` and `wait-for-done` when offered, and send ordered `-o` /

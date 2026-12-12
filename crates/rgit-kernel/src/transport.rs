@@ -69,7 +69,15 @@ pub fn scheme(url: &[u8]) -> Result<Scheme, Refusal> {
 /// Only authenticated or local transports may publish refs. The Git daemon
 /// protocol has no authentication, so it is limited to read-only services.
 pub fn may_push(scheme: Scheme) -> bool {
-    !matches!(scheme, Scheme::Git)
+    push_scheme(scheme as u8)
+}
+
+/// Allow only the three writable scheme discriminants. Unknown tags fail closed.
+fn push_scheme(tag: u8) -> bool {
+    const HTTP: u8 = Scheme::Http as u8;
+    const HTTPS: u8 = Scheme::Https as u8;
+    const SSH: u8 = Scheme::Ssh as u8;
+    (tag == HTTP) | (tag == HTTPS) | (tag == SSH)
 }
 
 /// `protocol.<name>.allow` and `protocol.allow` values.
@@ -199,4 +207,14 @@ pub fn server_option_byte(byte: u8) -> bool {
 /// Bytes permitted in the revision argument of a deepen-not request.
 pub fn shallow_revision_byte(byte: u8) -> bool {
     (byte > 32) & (byte != 127)
+}
+
+#[test]
+fn push_allowlist_excludes_daemon_and_unknown_tags() {
+    for scheme in [Scheme::Http, Scheme::Https, Scheme::Ssh, Scheme::Git] {
+        assert_eq!(may_push(scheme), scheme != Scheme::Git);
+    }
+    for tag in 0..=255 {
+        assert_eq!(push_scheme(tag), tag < 3);
+    }
 }

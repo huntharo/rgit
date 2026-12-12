@@ -395,7 +395,9 @@ impl Repository {
     }
 
     pub(crate) fn exact_ref_id(&self, name: &[u8]) -> Result<Option<Oid>, Error> {
-        validate_name(name)?;
+        // show-ref --verify accepts stored names. Worktree selectors are
+        // lookup syntax for revisions and show-ref --exists only.
+        validate_stored_name(name)?;
         Ok(RefView::open(self)?
             .follow(name)?
             .map(|reference| reference.oid))
@@ -653,6 +655,25 @@ impl Repository {
     }
 }
 
+fn table_value(kind: HashKind, value: crate::reftable::RefValue) -> Result<Option<Value>, Error> {
+    use crate::reftable::RefValue;
+    Ok(Some(match value {
+        RefValue::Deletion => return Ok(None),
+        RefValue::Direct(oid) => Value::Direct(PackedRef {
+            oid: Oid::from_bytes(kind, &oid)?,
+            peeled: None,
+        }),
+        RefValue::Peeled(oid, peeled) => Value::Direct(PackedRef {
+            oid: Oid::from_bytes(kind, &oid)?,
+            peeled: Some(Oid::from_bytes(kind, &peeled)?),
+        }),
+        RefValue::Symbolic(target) => {
+            validate_name(&target)?;
+            Value::Symbolic(target)
+        }
+    }))
+}
+
 struct RefView<'a> {
     repo: &'a Repository,
     packed: BTreeMap<Vec<u8>, PackedRef>,
@@ -666,7 +687,7 @@ impl<'a> RefView<'a> {
     fn open(repo: &'a Repository) -> Result<Self, Error> {
         let kind = repo.format().hash;
         if let Some(stack) = repo.transport_reftable()? {
-            use crate::reftable::{Record, RefValue};
+            use crate::reftable::Record;
             let mut values = BTreeMap::new();
             let snapshot = stack
                 .snapshot()
@@ -675,40 +696,10 @@ impl<'a> RefView<'a> {
                 let Record::Ref { value, .. } = entry.record else {
                     return Err(Error::Malformed("reftable entry kind"));
                 };
-                // C Git records these pseudorefs in the reftable stack.
-                // They are read by their workflows and omitted from ref DWIM.
-                if matches!(
-                    entry.key.as_slice(),
-                    b"AUTO_MERGE"
-                        | b"BISECT_EXPECTED_REV"
-                        | b"BISECT_HEAD"
-                        | b"CHERRY_PICK_HEAD"
-                        | b"REVERT_HEAD"
-                        | b"REBASE_HEAD"
-                        | b"MERGE_HEAD"
-                        | b"MERGE_AUTOSTASH"
-                        | b"NOTES_MERGE_PARTIAL"
-                        | b"NOTES_MERGE_REF"
-                ) {
-                    continue;
+                validate_stored_name(&entry.key)?;
+                if let Some(value) = table_value(kind, value)? {
+                    values.insert(entry.key, value);
                 }
-                validate_name(&entry.key)?;
-                let value = match value {
-                    RefValue::Deletion => continue,
-                    RefValue::Direct(oid) => Value::Direct(PackedRef {
-                        oid: Oid::from_bytes(kind, &oid)?,
-                        peeled: None,
-                    }),
-                    RefValue::Peeled(oid, peeled) => Value::Direct(PackedRef {
-                        oid: Oid::from_bytes(kind, &oid)?,
-                        peeled: Some(Oid::from_bytes(kind, &peeled)?),
-                    }),
-                    RefValue::Symbolic(target) => {
-                        validate_name(&target)?;
-                        Value::Symbolic(target)
-                    }
-                };
-                values.insert(entry.key, value);
             }
             return Ok(Self {
                 repo,
@@ -749,15 +740,65 @@ impl<'a> RefView<'a> {
     }
 
     fn value(&self, name: &[u8]) -> Result<Option<Value>, Error> {
-        if let Some(table) = &self.table {
-            return Ok(table.get(name).cloned());
+        if let Some((id, short)) = qualified(name)? {
+            let common = self.repo.shared();
+            let git = if let Some(id) = id {
+                let path = [b"worktrees/".as_slice(), id].concat();
+                if common.lstat(&path)?.is_none() {
+                    return Ok(None);
+                }
+                let admin = common.sub(&path)?;
+                // Never follow an admin redirect supplied by a lookup. Only
+                // registered children of the held common directory qualify.
+                if read_optional(&admin, b"commondir", REF_LIMIT)?.is_none()
+                    || read_optional(&admin, b"gitdir", REF_LIMIT)?.is_none()
+                {
+                    return Ok(None);
+                }
+                admin
+            } else {
+                common.clone()
+            };
+            // Git qualifies only the first hop. A symbolic target is
+            // another name resolved in the caller's ordinary ref view.
+            return self.value_at(&git, short, true);
         }
-        let local = matches!(name, b"HEAD" | b"ORIG_HEAD") || is_per_worktree(name);
-        let root = if local {
+        let root = if is_per_worktree(name) {
             &self.repo.git
         } else {
             self.repo.shared()
         };
+        self.value_at(root, name, false)
+    }
+
+    fn value_at(
+        &self,
+        root: &Anchor,
+        name: &[u8],
+        qualified: bool,
+    ) -> Result<Option<Value>, Error> {
+        if matches!(name, b"FETCH_HEAD" | b"MERGE_HEAD")
+            && let Some(oid) = pseudoref(root, self.kind, name)?
+        {
+            return Ok(Some(Value::Direct(PackedRef { oid, peeled: None })));
+        }
+        if let Some(table) = &self.table {
+            if !qualified {
+                return Ok(table.get(name).cloned());
+            }
+            let hash = match self.kind {
+                HashKind::Sha1 => crate::reftable::Hash::Sha1,
+                HashKind::Sha256 => crate::reftable::Hash::Sha256,
+            };
+            return match crate::reftable::Stack::open_at(root, hash)
+                .and_then(|stack| stack.reference(name))
+                .map_err(|error| Error::Filesystem(crate::Error::Other(Box::new(error))))?
+            {
+                Some(value) => table_value(self.kind, value),
+                None => Ok(None),
+            };
+        }
+        let local = is_per_worktree(name);
         // Descending through a leaf or looking up a directory does not name a ref.
         let packed = || -> Result<Option<Value>, Error> {
             if let Some(reference) = self.packed.get(name) {
@@ -814,16 +855,12 @@ impl<'a> RefView<'a> {
     }
 
     fn resolve_name(&self, name: &[u8]) -> Result<Oid, Error> {
-        if name == b"FETCH_HEAD" {
-            return fetch_head(&self.repo.git, self.kind)?
-                .ok_or_else(|| Error::MissingRef(name.to_vec()));
-        }
-        if name == b"ORIG_HEAD"
+        if root_ref(name)
             && let Some(reference) = self.follow(name)?
         {
             return Ok(reference.oid);
         }
-        if name == b"HEAD" || name.starts_with(b"refs/") {
+        if name == b"HEAD" || name.starts_with(b"refs/") || qualified(name)?.is_some() {
             validate_name(name)?;
             return self
                 .follow(name)?
@@ -850,10 +887,10 @@ impl<'a> RefView<'a> {
     }
 }
 
-/// The first record of this worktree's `FETCH_HEAD`, which names the
-/// object a revision lookup of `FETCH_HEAD` resolves to.
-fn fetch_head(git: &Anchor, kind: HashKind) -> Result<Option<Oid>, Error> {
-    let Some(bytes) = read_optional(git, b"FETCH_HEAD", FETCH_HEAD_LIMIT)? else {
+/// Git stores FETCH_HEAD and MERGE_HEAD as files with either backend.
+/// Revision lookup selects the first object from their multi-record format.
+fn pseudoref(git: &Anchor, kind: HashKind, name: &[u8]) -> Result<Option<Oid>, Error> {
+    let Some(bytes) = read_optional(git, name, FETCH_HEAD_LIMIT)? else {
         return Ok(None);
     };
     let Some(first) = bytes
@@ -883,8 +920,56 @@ fn dwim(name: &[u8]) -> [Vec<u8>; 6] {
     ]
 }
 
+fn root_ref(name: &[u8]) -> bool {
+    (name.ends_with(b"_HEAD")
+        || name.starts_with(b"BISECT_")
+        || matches!(
+            name,
+            b"HEAD"
+                | b"AUTO_MERGE"
+                | b"MERGE_AUTOSTASH"
+                | b"NOTES_MERGE_PARTIAL"
+                | b"NOTES_MERGE_REF"
+        ))
+        && name
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || matches!(b, b'-' | b'_'))
+}
+
+type Qualified<'a> = (Option<&'a [u8]>, &'a [u8]);
+
+fn qualified(name: &[u8]) -> Result<Option<Qualified<'_>>, Error> {
+    let invalid = || Error::InvalidRef(name.to_vec());
+    let (id, short) = if let Some(rest) = name.strip_prefix(b"worktrees/") {
+        let end = rest.iter().position(|&b| b == b'/').ok_or_else(invalid)?;
+        let id = &rest[..end];
+        if rgit_kernel::path::validate_component(id).is_err()
+            || id.starts_with(b".rgit-wt-")
+            || id.ends_with(b".lock")
+        {
+            return Err(invalid());
+        }
+        (Some(id), &rest[end + 1..])
+    } else if let Some(short) = name.strip_prefix(b"main-worktree/") {
+        (None, short)
+    } else {
+        return Ok(None);
+    };
+    if name.len() > REF_LIMIT || !is_per_worktree(short) || validate_stored_name(short).is_err() {
+        return Err(invalid());
+    }
+    Ok(Some((id, short)))
+}
+
 fn validate_name(name: &[u8]) -> Result<(), Error> {
-    if matches!(name, b"HEAD" | b"ORIG_HEAD") {
+    if qualified(name)?.is_some() {
+        return Ok(());
+    }
+    validate_stored_name(name)
+}
+
+fn validate_stored_name(name: &[u8]) -> Result<(), Error> {
+    if root_ref(name) && name.len() <= REF_LIMIT {
         return Ok(());
     }
     if name.len() > REF_LIMIT
@@ -897,14 +982,15 @@ fn validate_name(name: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn is_per_worktree(name: &[u8]) -> bool {
-    [
-        b"refs/bisect/".as_slice(),
-        b"refs/worktree/",
-        b"refs/rewritten/",
-    ]
-    .iter()
-    .any(|prefix| name.starts_with(prefix))
+pub(crate) fn is_per_worktree(name: &[u8]) -> bool {
+    !name.contains(&b'/')
+        || [
+            b"refs/bisect/".as_slice(),
+            b"refs/worktree/",
+            b"refs/rewritten/",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 fn collect(

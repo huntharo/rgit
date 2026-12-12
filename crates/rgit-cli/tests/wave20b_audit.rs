@@ -966,14 +966,7 @@ fn rev_parse_git_path_classifies_common_and_private_paths_like_git() -> Result {
             "-b",
             "side",
         ])?;
-        let mut cwds = vec![repo.root(), linked.clone(), linked.join("dir")];
-        if refs == "reftable" {
-            // rgit refuses to open a reftable repository from a linked worktree.
-            let refused = repo.run_in(RGIT, &linked, &["rev-parse", "--git-path", "HEAD"])?;
-            assert_eq!(refused.status.code(), Some(128), "{}", describe(&refused));
-            assert!(String::from_utf8_lossy(&refused.stderr).contains("unsupported"));
-            cwds.truncate(1);
-        }
+        let cwds = [repo.root(), linked.clone(), linked.join("dir")];
         for hooks in ["/dev/null", "custom hooks", "rel/../x/"] {
             // core.hooksPath (key 0 of the isolated config) relocates hooks/.
             let env = [("GIT_CONFIG_VALUE_0", hooks)];

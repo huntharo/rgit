@@ -150,9 +150,9 @@ work is repeated, and nothing else.
 - Reshare skips files with extended attributes (other than Linux
   `security.*` labels and macOS `com.apple.provenance`), hard links and BSD
   flags, because replacing them would drop or change that metadata.
-- rgit cannot open a linked reftable worktree for commands, so run
-  `worktree reshare` from the main worktree in that layout. The scan itself
-  covers linked reftable worktrees.
+- Since PWR-608, `worktree reshare` also runs directly from a linked
+  reftable checkout. The scan still uses each checkout's own index and
+  verifies the bytes of each candidate before replacement.
 - Windows and other platforms have no reflink path. `always` and `reshare`
   are refused there.
 

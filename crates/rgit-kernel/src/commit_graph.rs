@@ -38,6 +38,11 @@ pub fn last_edge(first: u8) -> bool {
     first & 128 != 0
 }
 
+/// The last generation byte also holds the top two bits of the 34-bit time.
+fn time_high(low: u8) -> u8 {
+    low & 3
+}
+
 pub fn encode(hash: HashKind, commits: &[Commit]) -> Result<Vec<u8>, KernelError> {
     let parents = positions(hash, commits)?;
     let generations = levels(&parents, |_, level| level.min(u64::from(MAX_GENERATION)))?;
@@ -168,7 +173,7 @@ pub fn decode(hash: HashKind, body: &[u8]) -> Result<Graph, KernelError> {
             })
             .collect::<Result<_, _>>()?;
         let high = word(row, width + 8)?;
-        let time = (u64::from(high & 3) << 32) | u64::from(word(row, width + 12)?);
+        let time = (u64::from(time_high(high as u8)) << 32) | u64::from(word(row, width + 12)?);
         generations.push(high >> 2);
         parents.push(edges);
         commits.push(Commit {
@@ -420,4 +425,11 @@ fn wide(bytes: &[u8], at: usize) -> Result<u64, KernelError> {
 
 fn push_word(bytes: &mut Vec<u8>, word: u32) {
     bytes.extend_from_slice(&word.to_be_bytes());
+}
+
+#[test]
+fn generation_bits_do_not_change_time() {
+    for byte in 0..=255 {
+        assert_eq!(time_high(byte), byte % 4);
+    }
 }

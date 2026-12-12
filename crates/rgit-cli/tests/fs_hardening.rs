@@ -1350,6 +1350,7 @@ fn inspection_fixture(hash: Hash) -> Result<Fixture> {
     let fx = Fixture::new(hash)?;
     // Exercise the anchored leaf reads on every invocation. Disable only
     // this fixture's optional cache before taking the exact snapshot.
+    #[cfg(target_os = "macos")]
     git(&fx.repo(), &["config", "rgit.apfsGenCache", "never"])?;
     Ok(fx)
 }

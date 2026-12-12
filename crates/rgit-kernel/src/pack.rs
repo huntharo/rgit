@@ -23,9 +23,14 @@ pub const fn varint_digit(byte: u8) -> u8 {
     byte & 127
 }
 
+/// Even a zero digit needs a valid shift in the 64-bit size accumulator.
+fn valid_size_shift(shift: u8) -> bool {
+    shift < 64
+}
+
 pub fn append_size_digit(value: u64, byte: u8, shift: u32) -> Result<u64, KernelError> {
     let digit = u64::from(varint_digit(byte));
-    if shift >= u64::BITS || digit > u64::MAX >> shift {
+    if !u8::try_from(shift).is_ok_and(valid_size_shift) || digit > u64::MAX >> shift {
         return Err(KernelError::InvalidPackVarint);
     }
     Ok(value | (digit << shift))
@@ -50,6 +55,17 @@ pub fn delta_base(offset: u64, distance: u64) -> Result<u64, KernelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_shifts_never_wrap_or_discard_bits() {
+        for shift in (0..=256).chain([u32::MAX]) {
+            for byte in 0..=255 {
+                let wide = u128::from(byte % 128).checked_shl(shift);
+                let fits = shift < 64 && wide.is_some_and(|value| value <= u128::from(u64::MAX));
+                assert_eq!(append_size_digit(0, byte, shift).is_ok(), fits);
+            }
+        }
+    }
 
     #[test]
     fn header_fields_partition_every_byte() {

@@ -1,10 +1,11 @@
 //! Native reftable stack for an explicitly selected Git directory and hash.
 //!
 //! Callers select the repository's reftable backend and ensure that new
-//! object IDs refer to durable objects before publishing them here. A batch
-//! publishes its refs and log entries together through one list rename.
+//! object IDs refer to durable objects before publishing them here. Each physical
+//! stack publishes its refs and logs together through one list rename.
 
 mod file;
+mod linked;
 
 use std::collections::{BTreeMap, BTreeSet, hash_map::RandomState};
 use std::hash::BuildHasher;
@@ -99,20 +100,21 @@ impl From<FormatError> for Error {
 
 /// Compare the stored record directly, without dereferencing symbolic refs.
 /// An absent or deleted ref compares equal to `None`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Change {
     pub name: Vec<u8>,
     pub expected: Option<RefValue>,
     pub value: RefValue,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LogChange {
     pub name: Vec<u8>,
     pub value: Option<LogUpdate>,
 }
 
 pub struct Stack {
+    local: Option<Box<Stack>>,
     git: Anchor,
     hash: Hash,
 }
@@ -123,19 +125,31 @@ struct Layer {
     table: Table,
 }
 
+struct Plan<'a> {
+    prefix: Vec<Layer>,
+    header: Header,
+    bytes: Vec<u8>,
+    _inputs: Vec<LockFile<'a>>,
+}
+
 impl Stack {
     pub fn open(git_dir: &Path, hash: Hash) -> Result<Self, Error> {
         let git = Anchor::open(git_dir, Root::GitDir)?;
         git.sub(DIR)?;
-        Ok(Self { git, hash })
+        Ok(Self {
+            git,
+            hash,
+            local: None,
+        })
     }
 
     pub(crate) fn open_at(root: &Anchor, hash: Hash) -> Result<Self, Error> {
-        let stack = Self::open(root.display_path(), hash)?;
-        if stack.git.id()? != root.id()? {
-            return Err(Error::ChangedStack);
-        }
-        Ok(stack)
+        root.sub(DIR)?;
+        Ok(Self {
+            git: root.clone(),
+            hash,
+            local: None,
+        })
     }
 
     /// Install a complete snapshot into a private, empty reftable directory.
@@ -148,6 +162,15 @@ impl Stack {
     /// Return the merged snapshot, including the latest tombstones and
     /// the original update index of each retained record.
     pub fn snapshot(&self) -> Result<Option<Table>, Error> {
+        let Some(local) = &self.local else {
+            return self.physical_snapshot();
+        };
+        let common = self.physical_snapshot()?.ok_or(Error::InvalidList)?;
+        let private = local.physical_snapshot()?.ok_or(Error::InvalidList)?;
+        linked::view(common, private).map(Some)
+    }
+
+    fn physical_snapshot(&self) -> Result<Option<Table>, Error> {
         let dir = self.git.sub(DIR)?;
         let mut list = read(&dir, LIST)?;
         for _ in 0..16 {
@@ -170,8 +193,19 @@ impl Stack {
         Err(Error::ChangedStack)
     }
 
+    /// A physical stack for HEAD and the three private namespaces. In
+    /// the main worktree the same stack also owns the shared refs.
+    fn worktree_stack(&self) -> &Self {
+        self.local.as_deref().unwrap_or(self)
+    }
+
     pub(crate) fn reference(&self, name: &[u8]) -> Result<Option<RefValue>, Error> {
-        Ok(self.snapshot()?.and_then(|table| {
+        let stack = if crate::store::refs::is_per_worktree(name) {
+            self.worktree_stack()
+        } else {
+            self
+        };
+        Ok(stack.physical_snapshot()?.and_then(|table| {
             table.refs.into_iter().find_map(|entry| match entry.record {
                 Record::Ref { value, .. } if entry.key == name && value != RefValue::Deletion => {
                     Some(value)
@@ -223,9 +257,28 @@ impl Stack {
         scripting: Option<bool>,
         before_publish: impl FnOnce() -> Result<(), Error>,
     ) -> Result<Option<u64>, Error> {
+        if let Some(local) = &self.local {
+            return self.update_linked(local, changes, logs, checks, scripting, before_publish);
+        }
         let dir = self.git.sub(DIR)?;
         let lock = self.lock(&dir)?;
-        let layers = self.load(&dir, &read(&dir, LIST)?)?;
+        let plan = self.plan_update(&dir, changes, logs, checks, scripting)?;
+        check_lock(&dir, &lock)?;
+        before_publish()?;
+        let Some(plan) = plan else { return Ok(None) };
+        publish(&dir, lock, &plan.prefix, plan.header, &plan.bytes)?;
+        Ok(Some(plan.header.max))
+    }
+
+    fn plan_update<'a>(
+        &self,
+        dir: &'a Anchor,
+        changes: &[Change],
+        logs: &[LogChange],
+        checks: &[(Vec<u8>, Option<RefValue>)],
+        scripting: Option<bool>,
+    ) -> Result<Option<Plan<'a>>, Error> {
+        let mut layers = self.load(dir, &read(dir, LIST)?)?;
         for (name, expected) in checks {
             validate_name(name)?;
             if current(&layers, name) != expected.as_ref() {
@@ -233,8 +286,6 @@ impl Stack {
             }
         }
         if changes.is_empty() && logs.is_empty() {
-            check_lock(&dir, &lock)?;
-            before_publish()?;
             return Ok(None);
         }
         let update = layers
@@ -267,7 +318,7 @@ impl Stack {
             }
         }
         if discard_logs {
-            let _inputs = lock_layers(&dir, &layers)?;
+            let _inputs = lock_layers(dir, &layers)?;
             let tables = layers
                 .iter()
                 .map(|layer| &layer.table)
@@ -282,10 +333,12 @@ impl Stack {
             }
             compacted.logs = retained;
             let bytes = file::encode(&compacted)?;
-            check_lock(&dir, &lock)?;
-            before_publish()?;
-            publish(&dir, lock, &[], compacted.header, &bytes)?;
-            return Ok(Some(update));
+            return Ok(Some(Plan {
+                prefix: Vec::new(),
+                header: compacted.header,
+                bytes,
+                _inputs,
+            }));
         }
         let mut bytes = file::encode(&table)?;
         let mut sizes: Vec<_> = layers.iter().map(|layer| layer.size).collect();
@@ -294,7 +347,7 @@ impl Stack {
         let mut start = layers.len();
         let mut header = table.header;
         if let Some(candidate) = geometric_suffix(&sizes) {
-            match lock_layers(&dir, &layers[candidate..]) {
+            match lock_layers(dir, &layers[candidate..]) {
                 Ok(inputs) => {
                     locks = inputs;
                     let tables: Vec<_> = layers[candidate..]
@@ -311,11 +364,13 @@ impl Stack {
                 Err(error) => return Err(error.into()),
             }
         }
-        check_lock(&dir, &lock)?;
-        before_publish()?;
-        publish(&dir, lock, &layers[..start], header, &bytes)?;
-        drop(locks);
-        Ok(Some(update))
+        layers.truncate(start);
+        Ok(Some(Plan {
+            prefix: layers,
+            header,
+            bytes,
+            _inputs: locks,
+        }))
     }
 
     /// Replace the logical snapshot under the list lock. Used for edits
@@ -324,6 +379,9 @@ impl Stack {
         &self,
         edit: impl FnOnce(&mut Table, u64) -> Result<bool, Error>,
     ) -> Result<(), Error> {
+        if let Some(local) = &self.local {
+            return self.edit_linked(local, edit);
+        }
         let dir = self.git.sub(DIR)?;
         let lock = self.lock(&dir)?;
         let layers = self.load(&dir, &read(&dir, LIST)?)?;
@@ -689,7 +747,21 @@ fn publish(
     header: Header,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    check_lock(dir, &lock)?;
+    stage_list(dir, &mut lock, prefix, header, bytes)?;
+    // The shared lock failpoints are inside commit, immediately before and
+    // after the list rename. A complete but unlisted table can remain.
+    failpoint("reftable.table-written")?;
+    Ok(lock.commit()?)
+}
+
+fn stage_list(
+    dir: &Anchor,
+    lock: &mut LockFile<'_>,
+    prefix: &[Layer],
+    header: Header,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    check_lock(dir, lock)?;
     let name = write_table(dir, header, bytes)?;
     let mut list = Vec::new();
     for name in prefix
@@ -701,10 +773,7 @@ fn publish(
         list.push(b'\n');
     }
     lock.write_all(&list)?;
-    // The shared lock failpoints are inside commit, immediately before and
-    // after the list rename. A complete but unlisted table can remain.
-    failpoint("reftable.table-written")?;
-    Ok(lock.commit()?)
+    Ok(())
 }
 
 fn write_table(dir: &Anchor, header: Header, bytes: &[u8]) -> Result<Vec<u8>, Error> {

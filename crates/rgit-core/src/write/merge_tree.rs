@@ -26,11 +26,23 @@ pub struct MergeTreeMessage {
     pub text: Vec<u8>,
 }
 
+type Pending = BTreeMap<ObjectId, Vec<u8>>;
+
+struct MergeInputs<'a> {
+    base: Tree,
+    left: Tree,
+    right: Tree,
+    ours: &'a BStr,
+    theirs: &'a BStr,
+    base_label: &'a [u8],
+    depth: usize,
+}
+
 struct MergePlan {
     tree: Tree,
     conflicts: BTreeMap<Vec<u8>, Stages>,
     messages: Vec<MergeTreeMessage>,
-    blobs: BTreeMap<ObjectId, Vec<u8>>,
+    blobs: Pending,
 }
 
 impl Repository {
@@ -45,56 +57,98 @@ impl Repository {
         let mut objects = InspectionObjects::new(self, &common)?;
         let ours_id = self.commit_id(ours)?;
         let theirs_id = self.commit_id(theirs)?;
-        let base_id = if let Some(base) = base {
-            self.commit_id(base)?
-        } else {
-            match self.integration_bases(ours_id, theirs_id)?.as_slice() {
-                [base] => *base,
-                [] => return Err(Error::UnsupportedHistory("unrelated merge-tree histories")),
-                _ => {
-                    return Err(Error::UnsupportedHistory(
-                        "multiple merge-tree bases; use --merge-base",
-                    ));
-                }
-            }
+        let bases = match base {
+            Some(base) => vec![self.commit_id(base)?],
+            None => self.integration_bases(ours_id, theirs_id)?,
         };
-        let [base, left, right] =
-            [base_id, ours_id, theirs_id].map(|id| tree_root(self, &mut objects, id));
-        let (base, left, right) = (base?, left?, right?);
-        let style = self.conflict_style()?;
-        let base_label = base_id.to_string().as_bytes()[..7].to_vec();
-        if left == right || base == left || base == right {
+        if bases.is_empty() {
+            return Err(Error::UnsupportedHistory("unrelated merge-tree histories"));
+        }
+        let left = tree_root(self, &mut objects, ours_id)?;
+        let right = tree_root(self, &mut objects, theirs_id)?;
+        let single = match bases.as_slice() {
+            [id] => Some(tree_root(self, &mut objects, *id)?),
+            _ => None,
+        };
+        self.conflict_style()?;
+        if single.is_some_and(|base| left == right || base == left || base == right) {
             return Ok(MergeTree {
-                id: if base == left { right } else { left },
+                id: if single == Some(left) { right } else { left },
                 conflicts: BTreeMap::new(),
                 messages: Vec::new(),
             });
         }
-
-        let mut tree = |id| {
-            Ok::<Tree, Error>(
-                tree_snapshot(self, &mut objects, id, true, &[])?
-                    .into_iter()
-                    .map(|row| {
-                        (
-                            row.path,
-                            Leaf {
-                                oid: row.id.oid(),
-                                mode: row.mode,
-                            },
-                        )
-                    })
-                    .collect(),
-            )
+        let mut virtuals = VirtualBases::default();
+        let (base, label) = virtuals.fold(self, &mut objects, bases, 1)?;
+        let inputs = MergeInputs {
+            base,
+            left: snapshot(self, &mut objects, left)?,
+            right: snapshot(self, &mut objects, right)?,
+            ours,
+            theirs,
+            base_label: &label,
+            depth: 0,
         };
-        let (mut base, mut left, mut right) = (tree(base)?, tree(left)?, tree(right)?);
+        let plan = self.plan_merge(&mut objects, inputs, virtuals.blobs)?;
+        let mut checked = BTreeSet::new();
+        let files = plan
+            .tree
+            .iter()
+            .map(|(path, leaf)| (path.as_slice(), leaf.mode, leaf.oid.into()))
+            .collect::<Vec<_>>();
+        let trees = Self::plan_trees(self.object_hash(), &files)?;
+        for &(_, mode, id) in &files {
+            if mode != 0o160000 && checked.insert(id) && !plan.blobs.contains_key(&id) {
+                blob(&mut objects, id)?;
+            }
+        }
+        // Intermediate blobs stay virtual unless the output tree or a
+        // reported conflict stage actually names them.
+        checked.extend(
+            plan.conflicts
+                .values()
+                .filter_map(|stages| stages.base.map(|leaf| ObjectId::from(leaf.oid))),
+        );
+        for (id, data) in plan.blobs {
+            if !checked.contains(&id) {
+                continue;
+            }
+            if self.write_loose_object_at(&common, ObjectKind::Blob, &data)? != id {
+                return Err(Error::Injected("merge-tree blob hash mismatch"));
+            }
+        }
+        self.write_planned_trees(&common, &trees)?;
+        Ok(MergeTree {
+            id: trees.root,
+            conflicts: plan.conflicts,
+            messages: plan.messages,
+        })
+    }
+
+    fn plan_merge(
+        &self,
+        objects: &mut InspectionObjects,
+        inputs: MergeInputs<'_>,
+        blobs: Pending,
+    ) -> Result<MergePlan, Error> {
+        let MergeInputs {
+            mut base,
+            mut left,
+            mut right,
+            ours,
+            theirs,
+            base_label,
+            depth,
+        } = inputs;
+        let style = self.conflict_style()?;
+        let common = self.common_anchor()?;
         let (_, info) = super::read_info_metadata(&common)?;
         let mut attribute_files = BTreeMap::new();
         for (path, leaf) in &left {
             if path.rsplit(|&byte| byte == b'/').next() == Some(b".gitattributes")
                 && matches!(leaf.mode, 0o100644 | 0o100755)
             {
-                let data = blob(&mut objects, leaf.oid.into())?;
+                let data = pending_blob(objects, &blobs, leaf.oid.into())?;
                 if data.len() > 8 * 1024 * 1024 {
                     return Err(WorkflowError::Limit("merge attributes").into());
                 }
@@ -105,7 +159,7 @@ impl Repository {
             tree: Tree::new(),
             conflicts: BTreeMap::new(),
             messages: Vec::new(),
-            blobs: BTreeMap::new(),
+            blobs,
         };
         let rename_enabled = match self.config_bool("merge.renames")? {
             Some(enabled) => enabled,
@@ -116,7 +170,7 @@ impl Repository {
         let original = [&base, &left, &right].map(|tree| (*tree).clone());
         let renamed = if rename_enabled {
             plan.align_renames(
-                &mut objects,
+                objects,
                 &mut base,
                 &mut left,
                 &mut right,
@@ -132,6 +186,7 @@ impl Repository {
             .chain(right.keys())
             .map(Vec::as_slice)
             .collect();
+        let mut virtual_bytes: usize = plan.blobs.values().map(Vec::len).sum();
         for path in &paths {
             let stages = Stages {
                 base: base.get(*path).copied(),
@@ -153,12 +208,16 @@ impl Repository {
                 EntryPlan::Resolved(leaf) => leaf,
                 EntryPlan::Unmerged(_) => {
                     plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
-                    stages.ours.or(stages.theirs)
+                    if depth > 0 {
+                        stages.base
+                    } else {
+                        stages.ours.or(stages.theirs)
+                    }
                 }
                 EntryPlan::MergeBlob { mode, .. } => {
                     let [old, left, right] =
                         [stages.base, stages.ours, stages.theirs].map(|leaf| {
-                            leaf.map(|leaf| blob(&mut objects, leaf.oid.into()))
+                            leaf.map(|leaf| pending_blob(objects, &plan.blobs, leaf.oid.into()))
                                 .transpose()
                         });
                     let old = old?.unwrap_or_default();
@@ -197,11 +256,11 @@ impl Repository {
                             &right,
                             merge::MergeLabels {
                                 ours: ours.as_ref(),
-                                base: &base_label,
+                                base: base_label,
                                 theirs: theirs.as_ref(),
                             },
                             style,
-                            7,
+                            7 + 2 * depth,
                         )
                         .map_err(|_| WorkflowError::Limit("three-way line matrix"))?,
                     };
@@ -230,6 +289,12 @@ impl Repository {
                                 plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
                             }
                             let id = hash_object(self.object_hash(), ObjectKind::Blob, &data)?;
+                            if depth > 0 {
+                                virtual_bytes = virtual_bytes.saturating_add(data.len());
+                                if virtual_bytes > MAX_VIRTUAL_BYTES {
+                                    return Err(WorkflowError::Limit("virtual merge bytes").into());
+                                }
+                            }
                             plan.blobs.insert(id, data);
                             Some(Leaf {
                                 oid: id.oid(),
@@ -238,7 +303,7 @@ impl Repository {
                         }
                         BlobPlan::BinaryConflict => {
                             plan.conflict(path, stages, ours.as_ref(), theirs.as_ref());
-                            stages.ours
+                            if depth > 0 { stages.base } else { stages.ours }
                         }
                     }
                 }
@@ -256,7 +321,7 @@ impl Repository {
             original_base,
             original_left,
             original_right,
-            |entry| blob(&mut objects, entry.id),
+            |entry| pending_blob(objects, &plan.blobs, entry.id),
         )?;
         for movement in moves {
             if plan.tree.contains_key(&movement.to) || plan.conflicts.contains_key(&movement.from) {
@@ -380,29 +445,7 @@ impl Repository {
             }
             plan.conflicts.insert(sibling, stages);
         }
-        let mut checked = BTreeSet::new();
-        let files = plan
-            .tree
-            .iter()
-            .map(|(path, leaf)| (path.as_slice(), leaf.mode, leaf.oid.into()))
-            .collect::<Vec<_>>();
-        let trees = Self::plan_trees(self.object_hash(), &files)?;
-        for &(_, mode, id) in &files {
-            if mode != 0o160000 && checked.insert(id) && !plan.blobs.contains_key(&id) {
-                blob(&mut objects, id)?;
-            }
-        }
-        for (id, data) in plan.blobs {
-            if self.write_loose_object_at(&common, ObjectKind::Blob, &data)? != id {
-                return Err(Error::Injected("merge-tree blob hash mismatch"));
-            }
-        }
-        self.write_planned_trees(&common, &trees)?;
-        Ok(MergeTree {
-            id: trees.root,
-            conflicts: plan.conflicts,
-            messages: plan.messages,
-        })
+        Ok(plan)
     }
 }
 
@@ -416,8 +459,8 @@ impl MergePlan {
         ours: &[u8],
         theirs: &[u8],
     ) -> Result<BTreeMap<Vec<u8>, RenameSource>, Error> {
-        let left_renames = renames(objects, base, left)?;
-        let right_renames = renames(objects, base, right)?;
+        let left_renames = renames(objects, &self.blobs, base, left)?;
+        let right_renames = renames(objects, &self.blobs, base, right)?;
         let sources = left_renames
             .keys()
             .chain(right_renames.keys())
@@ -546,6 +589,36 @@ impl MergePlan {
     }
 }
 
+fn pending_blob(
+    objects: &mut InspectionObjects,
+    pending: &Pending,
+    id: ObjectId,
+) -> Result<Vec<u8>, Error> {
+    match pending.get(&id) {
+        Some(bytes) => Ok(bytes.clone()),
+        None => blob(objects, id),
+    }
+}
+
+fn snapshot(
+    repo: &Repository,
+    objects: &mut InspectionObjects,
+    root: ObjectId,
+) -> Result<Tree, Error> {
+    Ok(tree_snapshot(repo, objects, root, true, &[])?
+        .into_iter()
+        .map(|row| {
+            (
+                row.path,
+                Leaf {
+                    oid: row.id.oid(),
+                    mode: row.mode,
+                },
+            )
+        })
+        .collect())
+}
+
 fn blob(objects: &mut InspectionObjects, id: ObjectId) -> Result<Vec<u8>, Error> {
     let (actual, data) = objects.read(id)?;
     if actual != ObjectKind::Blob {
@@ -619,6 +692,7 @@ fn rename_delete(path: &[u8], info: &RenameSource, ours: &[u8], theirs: &[u8]) -
 
 fn renames(
     objects: &mut InspectionObjects,
+    pending: &Pending,
     old: &Tree,
     new: &Tree,
 ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
@@ -664,9 +738,91 @@ fn renames(
         .map(|entry| (entry.path.as_slice(), entry))
         .collect();
     Ok(detect_renames(&changes, &before, &after, 50, |entry| {
-        Ok(diff_blob(objects, entry)?.data)
+        match pending.get(&entry.id) {
+            Some(data) => Ok(data.clone()),
+            None => Ok(diff_blob(objects, entry)?.data),
+        }
     })?
     .into_iter()
     .map(|(destination, pair)| (pair.from, destination))
     .collect())
+}
+
+// A virtual commit has the union of the ancestry of all tips folded so
+// far. Keep those tips instead of inventing an object ID or writing refs.
+const MAX_DEPTH: usize = 8;
+const MAX_NODES: usize = 64;
+const MAX_VIRTUAL_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct VirtualBases {
+    nodes: usize,
+    blobs: Pending,
+}
+
+impl VirtualBases {
+    fn fold(
+        &mut self,
+        repo: &Repository,
+        objects: &mut InspectionObjects,
+        mut bases: Vec<ObjectId>,
+        depth: usize,
+    ) -> Result<(Tree, Vec<u8>), Error> {
+        let Some(first) = bases.pop() else {
+            // The two tips can have unrelated roots even when their
+            // descendants have multiple common ancestors.
+            return Ok((Tree::new(), b"empty tree".to_vec()));
+        };
+        if !bases.is_empty() && depth > MAX_DEPTH {
+            return Err(WorkflowError::Limit("virtual merge depth").into());
+        }
+        if bases.len() > MAX_NODES - self.nodes {
+            return Err(WorkflowError::Limit("virtual merge nodes").into());
+        }
+        self.nodes += bases.len();
+        let root = tree_root(repo, objects, first)?;
+        let mut left = snapshot(repo, objects, root)?;
+        if bases.is_empty() {
+            return Ok((left, first.to_string().as_bytes()[..7].to_vec()));
+        }
+
+        // Git lists bases newest first but combines them oldest first.
+        let mut tips = vec![first];
+        while let Some(next) = bases.pop() {
+            let ancestors = if tips.len() == 1 {
+                repo.integration_bases(first, next)?
+            } else {
+                let mut roots = vec![next];
+                roots.extend_from_slice(&tips);
+                repo.hypothetical_merge_bases(&roots, crate::GraphLimits::default())?
+            };
+            let (base, label) = self.fold(repo, objects, ancestors, depth + 1)?;
+            let root = tree_root(repo, objects, next)?;
+            let inputs = MergeInputs {
+                base,
+                left,
+                right: snapshot(repo, objects, root)?,
+                ours: BStr::new(b"Temporary merge branch 1"),
+                theirs: BStr::new(b"Temporary merge branch 2"),
+                base_label: &label,
+                depth,
+            };
+            let plan = repo.plan_merge(objects, inputs, std::mem::take(&mut self.blobs))?;
+            left = plan.tree;
+            self.blobs = plan.blobs;
+            tips.push(next);
+        }
+        Ok((left, b"merged common ancestors".to_vec()))
+    }
+}
+
+pub(super) fn virtual_base(
+    repo: &Repository,
+    bases: Vec<ObjectId>,
+) -> Result<(Tree, Vec<u8>, Pending), Error> {
+    let common = repo.common_anchor()?;
+    let mut objects = InspectionObjects::new(repo, &common)?;
+    let mut virtuals = VirtualBases::default();
+    let (tree, label) = virtuals.fold(repo, &mut objects, bases, 1)?;
+    Ok((tree, label, virtuals.blobs))
 }

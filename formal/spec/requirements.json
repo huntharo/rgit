@@ -176,6 +176,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/attrs.rs::archive_zip_omits_export_ignored_members"
     },
+    "REQ-OBJ-985": {
+      "statement": "A v2 upload-pack advertising ref-in-want resolves all requested names together and emits sorted wanted-refs before the pack for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::wanted_refs_precede_the_pack_for_both_hashes"
+    },
+    "REQ-OBJ-986": {
+      "statement": "A disabled, duplicate or unknown want-ref fails before any wanted-refs or packfile section.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::invalid_wants_never_emit_partial_results"
+    },
+    "REQ-OBJ-987": {
+      "statement": "A C Git v2 fetch from rgit and an rgit clone from C Git request named refs and install the advertised commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::named_fetch_interoperates_with_git"
+    },
+    "REQ-OBJ-988": {
+      "statement": "Only explicitly advertised promisor remotes with URLs and selected optional fields are sent or accepted in a v2 server acknowledgment.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::promisor_advertisement_is_opt_in_and_field_limited"
+    },
+    "REQ-OBJ-989": {
+      "statement": "The client honors none, knownName, knownUrl and all for v2 promisor names without persisting server-supplied configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::promisor_acceptance_compares_local_name_and_url"
+    },
+    "REQ-OBJ-990": {
+      "statement": "Push porcelain reports new, up-to-date, fast-forward, forced, deleted and rejected updates with C Git stdout and status for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::porcelain_push_matches_git_for_every_update_kind"
+    },
+    "REQ-OBJ-991": {
+      "statement": "Porcelain dry runs and locally rejected atomic pushes report the planned outcomes without publishing remote or tracking refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::porcelain_dry_run_and_atomic_rejections_do_not_publish"
+    },
+    "REQ-OBJ-992": {
+      "statement": "Path-limited log and rev-list --full-history include relevant changes on all merge sides as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::full_history_visits_every_parent"
+    },
+    "REQ-OBJ-993": {
+      "statement": "Log and rev-list --simplify-merges reduce redundant parent lines while retaining discarded changes in path-limited walks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::simplify_merges_rewrites_redundant_parents"
+    },
+    "REQ-OBJ-994": {
+      "statement": "Log and rev-list --simplify-by-decoration retain branch and peeled tag tips alongside selected path history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::simplify_by_decoration_keeps_named_commits"
+    },
     "REQ-IDX-853": {
       "statement": "Interactive hunk navigation visits undecided hunks and bulk selection preserves prior decisions on canonicalized CRLF text without a final newline.",
       "tier": "os_oracle",
@@ -2970,6 +3030,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::sparse_stash_with_out_of_cone_untracked_and_staged_paths_matches_git"
     },
+    "REQ-REFTABLE-900": {
+      "statement": "Qualified main and linked HEAD lookups, ancestry, log and diff select the requested worktree across both hash formats and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::qualified_head_and_history_match_git"
+    },
+    "REQ-REFTABLE-901": {
+      "statement": "Private namespaces, root refs and file-backed pseudorefs remain worktree-local and resolvable from the selected worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::qualified_private_names_do_not_leak"
+    },
+    "REQ-REFTABLE-902": {
+      "statement": "Worktree selectors reject escaping, empty, malformed and unregistered IDs and refuse symlink traversal on Unix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::invalid_worktree_paths_are_refused"
+    },
+    "REQ-REFTABLE-903": {
+      "statement": "Linked commits advance the shared branch and local HEAD log while preserving the main worktree, index and HEAD log.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_commit_keeps_head_and_reflog_private"
+    },
+    "REQ-REFTABLE-904": {
+      "statement": "Linked update-ref and refs update route private and shared refs to the correct store and leave Git-verifiable references.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_updates_check_both_namespaces"
+    },
+    "REQ-REFTABLE-905": {
+      "statement": "Linked branch creation, switch, reset and detached checkout keep HEAD and ORIG_HEAD worktree-local.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_branch_switch_checkout_and_reset"
+    },
+    "REQ-REFTABLE-906": {
+      "statement": "Adding a worktree from a linked checkout creates a usable admin directory and list, repair and prune agree on membership.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_worktree_add_repair_and_prune"
+    },
+    "REQ-REFTABLE-907": {
+      "statement": "A foreign list lock or a failed comparison prevents publication in either reftable stack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::foreign_list_lock_blocks_both_publications"
+    },
+    "REQ-REFTABLE-908": {
+      "statement": "Each list at a crash boundary is complete and Git-readable, with the shared branch published before the linked HEAD log.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::interrupted_dual_publication_has_complete_git_readable_lists"
+    },
+    "REQ-REFTABLE-909": {
+      "statement": "Linked reftable reshare on APFS preserves edits made through live and finally unmapped writable mappings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_reshare_apfs_live_and_final_unmap"
+    },
     "REQ-REFTABLE-483": {
       "statement": "Pruning from a linked worktree keeps every object C Git keeps, including objects reachable from either worktree's HEAD, index and private refs.",
       "tier": "os_oracle",
@@ -3498,6 +3618,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::seeded_combined_diffs_match_git_on_unambiguous_inputs"
+    },
+    "REQ-MERGE-900": {
+      "statement": "Clean criss-cross merges combine disjoint base edits in merge and merge-tree, matching Git's tree and index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::clean_cross_combines_both_base_edits"
+    },
+    "REQ-MERGE-901": {
+      "statement": "Recursive diff3 conflicts reproduce Git's nested temporary marker widths, labels, stage blobs and worktree bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::recursive_diff3_matches_nested_markers_and_stages"
+    },
+    "REQ-MERGE-902": {
+      "statement": "Merge-base lists the newest committer date first and breaks ties by stable graph discovery.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::date_order_and_equal_date_parent_order_match_git"
+    },
+    "REQ-MERGE-903": {
+      "statement": "Three best common ancestors fold in reverse date order with Git-compatible stage-one contents.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::three_bases_fold_in_reverse_date_order"
+    },
+    "REQ-MERGE-904": {
+      "statement": "Excessive virtual merge depth and node counts fail before object, index, journal or reference publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::virtual_depth_and_node_limits_precede_writes"
+    },
+    "REQ-MERGE-905": {
+      "statement": "A fast-forward preserves unrelated staged additions, edits, deletions and unstaged worktree bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::staged_add_edit_delete_and_worktree_edits_survive_fast_forward"
+    },
+    "REQ-MERGE-906": {
+      "statement": "Overlapping staged or unstaged edits, removals and file obstructions refuse a fast-forward before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::overlapping_edits_and_removals_refuse_before_publication"
+    },
+    "REQ-MERGE-907": {
+      "statement": "After a conflict crash the virtual base is readable, locks are respected and abort restores the original index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::virtual_conflict_crash_preserves_stage_one_until_abort"
+    },
+    "REQ-MERGE-908": {
+      "statement": "Fast-forward recovery preserves unrelated local changes across checkout, index and ref interruption points.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::staged_fast_forward_crash_recovery_retains_local_changes"
+    },
+    "REQ-MERGE-909": {
+      "statement": "Native APFS mapped changes block both recursive and staged fast-forward checkouts while live and after final unmap.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/recursive_merge_base.rs::native_apfs_mapped_overlap_live_and_final_unmap"
     },
     "REQ-IDX-590": {
       "statement": "The long human status format and status pathspecs match C Git for branch, detached, unborn, upstream, stash and in-progress operation states across every status format, both hashes and ref backends.",
@@ -4200,6 +4380,86 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::empty_mode_arguments_match_git"
+    },
+    "REQ-ANNEAL-965": {
+      "statement": "Only the HTTP, HTTPS and SSH tags permit a push. The Git daemon and unknown tags are read-only.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.push_scheme",
+      "rust_symbol": "crates/rgit-kernel/src/transport.rs::push_scheme",
+      "notes": "Anneal CI must inspect the receipt and reject transport-push-scheme-mutant.json. Kernel coverage includes push_allowlist_excludes_daemon_and_unknown_tags."
+    },
+    "REQ-ANNEAL-966": {
+      "statement": "Space and bytes 9 through 13 are exactly the whitespace bytes for merge line keys.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.merge_space",
+      "rust_symbol": "crates/rgit-kernel/src/merge.rs::space_byte",
+      "notes": "Anneal CI must inspect the receipt and reject merge-space-byte-mutant.json. Kernel coverage includes line_keys_drop_exactly_c_locale_whitespace."
+    },
+    "REQ-ANNEAL-967": {
+      "statement": "The low three bits of the reftable key suffix encode the value tag independently of the suffix length.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.reftable_suffix",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::value_tag",
+      "notes": "Anneal CI must inspect the receipt and reject reftable-value-tag-mutant.json. Kernel coverage includes suffix_tags_and_continuations_partition_the_byte."
+    },
+    "REQ-ANNEAL-968": {
+      "statement": "Object ID digits decode ASCII decimal and lowercase a through f to 0 through 15, with 255 for invalid input.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.oid_digit",
+      "rust_symbol": "crates/rgit-kernel/src/oid.rs::hex_digit",
+      "notes": "Anneal CI must inspect the receipt and reject oid-hex-digit-mutant.json. Kernel coverage includes oid_digits_use_only_lowercase_hex."
+    },
+    "REQ-ANNEAL-969": {
+      "statement": "Path components exclude NUL, slash, colon and backslash. Ref components also reject a leading dot. Tree sorting appends a synthetic slash for directories and NUL otherwise.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.component_boundaries",
+      "rust_symbol": "crates/rgit-kernel/src/path.rs::forbidden_component_byte",
+      "notes": "Anneal CI must inspect the receipt and reject path-forbidden-component-byte-mutant.json, refname-leading-dot-mutant.json, tree-sort-suffix-mutant.json. Kernel coverage includes interior_path_bytes_exclude_separators_streams_and_nul, ref_components_reject_leading_dots, only_directories_sort_after_a_dot_suffix."
+    },
+    "REQ-ANNEAL-970": {
+      "statement": "Only an ASCII uppercase initial marks an optional index extension.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.optional_extension",
+      "rust_symbol": "crates/rgit-kernel/src/index.rs::optional_extension",
+      "notes": "Anneal CI must inspect the receipt and reject index-optional-extension-mutant.json. Kernel coverage includes extension_signatures_require_an_uppercase_initial."
+    },
+    "REQ-ANNEAL-971": {
+      "statement": "The low two bits of the generation word carry the high time bits. In DAG merge-base marks, bit 2 records coverage independently of the two tip bits.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.graph_fields",
+      "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::time_high",
+      "notes": "Anneal CI must inspect the receipt and reject commit-graph-time-high-mutant.json, dag-covered-mutant.json. Kernel coverage includes generation_bits_do_not_change_time, covered_ancestors_are_not_best_bases."
+    },
+    "REQ-ANNEAL-972": {
+      "statement": "A pack size shift must be below 64 even for a zero digit.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.pack_size_shift",
+      "rust_symbol": "crates/rgit-kernel/src/pack.rs::valid_size_shift",
+      "notes": "Anneal CI must inspect the receipt and reject pack-valid-size-shift-mutant.json. Kernel coverage includes size_shifts_never_wrap_or_discard_bits."
+    },
+    "REQ-ANNEAL-973": {
+      "statement": "The second base64 sextet before double padding in SSHSIG armor must have its four low bits clear.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.double_padding",
+      "rust_symbol": "crates/rgit-kernel/src/sshsig.rs::double_padding_bits",
+      "notes": "Anneal CI must inspect the receipt and reject sshsig-double-padding-bits-mutant.json. Kernel coverage includes double_padding_requires_a_canonical_sextet."
+    },
+    "REQ-ANNEAL-974": {
+      "statement": "Bit 1 of the named ref options requires a HEAD target match and implies a HEAD lock. Logging alone does not require a match.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "lean_theorem": "RgitSpec.AnnealBytes.head_target_match",
+      "rust_symbol": "crates/rgit-kernel/src/write_plan.rs::requires_head_match",
+      "notes": "Anneal CI must inspect the receipt and reject write-plan-requires-head-match-mutant.json. Kernel coverage includes head_target_match_is_independent_of_logging."
     }
   }
 }
