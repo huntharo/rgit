@@ -600,6 +600,9 @@ struct CloneArgs {
     cut: ShallowCutArgs,
     #[arg(long)]
     bare: bool,
+    /// Copy all advertised refs into a bare repository.
+    #[arg(long, conflicts_with_all = ["branch", "single_branch"])]
+    mirror: bool,
     #[arg(short = 'n', long)]
     no_checkout: bool,
     /// Copy local objects without sharing source inodes.
@@ -2874,6 +2877,7 @@ fn run_transport(
                 remote,
                 target,
                 bare,
+                mirror,
                 no_checkout,
                 no_hardlinks,
                 depth,
@@ -2889,7 +2893,8 @@ fn run_transport(
                 reference_if_able,
                 dissociate,
             } = args.as_ref();
-            if *recurse_submodules && (*bare || *no_checkout) {
+            let bare = *bare || *mirror;
+            if *recurse_submodules && (bare || *no_checkout) {
                 return Err("--recurse-submodules requires a checked-out worktree".into());
             }
             let exclude = cut.exclude()?;
@@ -2905,13 +2910,14 @@ fn run_transport(
             let raw = os_bytes(remote)?;
             let target = dir.join(match target {
                 Some(path) => path.clone(),
-                None => PathBuf::from(transport::clone_name(raw, *bare)?),
+                None => PathBuf::from(transport::clone_name(raw, bare)?),
             });
             transport::clone_with(
                 raw,
                 &target,
                 CloneOptions {
-                    bare: *bare,
+                    bare,
+                    mirror: *mirror,
                     checkout: !*no_checkout,
                     no_hardlinks: *no_hardlinks,
                     depth: *depth,

@@ -274,6 +274,7 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
                 &partial,
                 transport::CloneOptions {
                     bare: false,
+                    mirror: false,
                     checkout: false,
                     no_hardlinks: false,
                     depth: None,

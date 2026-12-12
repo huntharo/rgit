@@ -895,6 +895,8 @@ pub fn pull_with_hooks(
 #[derive(Clone, Copy, Debug)]
 pub struct CloneOptions<'a> {
     pub bare: bool,
+    /// A bare clone mapping all advertised refs to the same local names.
+    pub mirror: bool,
     pub checkout: bool,
     pub no_hardlinks: bool,
     pub depth: Option<NonZeroU32>,
@@ -1018,6 +1020,7 @@ pub fn clone(
         destination,
         CloneOptions {
             bare,
+            mirror: false,
             checkout,
             no_hardlinks: false,
             depth: None,
@@ -1047,16 +1050,22 @@ pub fn clone_with(
         url, executable, ..
     } = approve(None, remote, super::SshService::Upload, options)?;
     let depth = depth_request(clone.depth, None, clone.cut, false)?;
-    let single = clone.single_branch || depth != Depth::Keep;
-    let copy_local_pack =
-        (!single && filter.is_none() && clone.references.is_empty() && !clone.dissociate)
-            .then_some(if url.starts_with(b"file:") {
-                CopyPack::Wanted
-            } else {
-                CopyPack::Local {
-                    hardlinks: !clone.no_hardlinks,
-                }
-            });
+    if clone.mirror && (!clone.bare || clone.branch.is_some() || clone.single_branch) {
+        return Err(Error::Protocol("mirror requires a bare clone of all refs"));
+    }
+    let single = !clone.mirror && (clone.single_branch || depth != Depth::Keep);
+    let copy_local_pack = (!single
+        && depth == Depth::Keep
+        && filter.is_none()
+        && clone.references.is_empty()
+        && !clone.dissociate)
+        .then_some(if url.starts_with(b"file:") {
+            CopyPack::Wanted
+        } else {
+            CopyPack::Local {
+                hardlinks: !clone.no_hardlinks,
+            }
+        });
     let destination = std::path::absolute(destination)?;
     let parent = destination
         .parent()
@@ -1165,7 +1174,10 @@ pub fn clone_with(
         Ok(())
     };
     append(&mut config_append, b"url", &configured_url)?;
-    if !clone.bare {
+    if clone.mirror {
+        append(&mut config_append, b"fetch", b"+refs/*:refs/*")?;
+        append(&mut config_append, b"mirror", b"true")?;
+    } else if !clone.bare {
         if !single {
             append(
                 &mut config_append,
@@ -1251,7 +1263,10 @@ pub fn clone_with(
     let tracking = tracking_prefix(b"origin")?;
     for reference in &announced.refs {
         let Some(new) = reference.id else { continue };
-        if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
+        if clone.mirror && reference.name.starts_with(b"refs/") {
+            set(reference.name.clone(), new);
+            refs.push(reference);
+        } else if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
             if single && branch != Some(reference.name.as_slice()) {
                 continue;
             }
