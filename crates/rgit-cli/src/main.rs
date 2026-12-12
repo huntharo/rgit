@@ -324,9 +324,15 @@ struct PullArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort"])))]
+#[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
 #[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff"])))]
 struct MergeArgs {
+    #[arg(long)]
+    quit: bool,
+    #[arg(long, requires = "target")]
+    no_commit: bool,
+    #[arg(long, requires = "target")]
+    allow_unrelated_histories: bool,
     #[arg(short = 'n', long)]
     no_verify: bool,
     #[arg(long, requires = "target", overrides_with = "no_verify_signatures")]
@@ -1479,6 +1485,9 @@ fn run_command(
         }
         Command::Workflow(WorkflowCommand::Merge(args)) => {
             let MergeArgs {
+                quit,
+                no_commit,
+                allow_unrelated_histories,
                 no_verify,
                 verify_signatures,
                 no_verify_signatures,
@@ -1492,6 +1501,10 @@ fn run_command(
                 strategy,
                 target,
             } = *args;
+            if quit {
+                repo.quit_merge()?;
+                return Ok(0);
+            }
             let request = integration_request(&repo, &messages)?;
             let mut merge_settings = rgit_core::write::MergeSettings {
                 strategy: strategy
@@ -1504,6 +1517,8 @@ fn run_command(
                     .unwrap_or_default(),
                 options: strategy.options.parse()?,
                 squash: None,
+                no_commit,
+                allow_unrelated_histories,
             };
             if squash {
                 merge_settings.squash = Some(power_cli::squash_message(
@@ -1603,6 +1618,10 @@ fn run_command(
                     hooks,
                 )?
             };
+            if result == HistoryOutcome::Paused {
+                eprintln!("Automatic merge went well; stopped before committing as requested");
+                return Ok(0);
+            }
             return print_history(out, result, "merge");
         }
         Command::Workflow(WorkflowCommand::CherryPick(args)) => {
