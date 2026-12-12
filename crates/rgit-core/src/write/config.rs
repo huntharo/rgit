@@ -6,7 +6,10 @@ use rgit_kernel::config::{key_first_byte, key_name_byte};
 
 use crate::{
     Error,
-    store::config::{Config, Entry},
+    store::{
+        config::{Config, Entry},
+        config_query::Pattern,
+    },
 };
 
 use super::{
@@ -37,15 +40,20 @@ impl LocalRepository {
     }
 
     pub fn config_set(&self, key: &[u8], value: &[u8]) -> Result<bool, Error> {
-        self.config_change(key, Some(value), false)
+        change_config_at(&self.common, CONFIG, key, Some(value), false, None)
     }
 
     pub fn config_unset(&self, key: &[u8], all: bool) -> Result<bool, Error> {
-        self.config_change(key, None, all)
+        self.config_unset_matching(key, all, None)
     }
 
-    fn config_change(&self, key: &[u8], value: Option<&[u8]>, all: bool) -> Result<bool, Error> {
-        change_config_at(&self.common, CONFIG, key, value, all)
+    pub fn config_unset_matching(
+        &self,
+        key: &[u8],
+        all: bool,
+        pattern: Option<&Pattern>,
+    ) -> Result<bool, Error> {
+        change_config_at(&self.common, CONFIG, key, None, all, pattern)
     }
 }
 
@@ -55,6 +63,7 @@ fn change_config_at(
     key: &[u8],
     value: Option<&[u8]>,
     all: bool,
+    pattern: Option<&Pattern>,
 ) -> Result<bool, Error> {
     let (section, subsection, name) = split_key(key)?;
     edit_named(
@@ -67,7 +76,9 @@ fn change_config_at(
                 .transpose()?
                 .unwrap_or_default();
             for (entry, range) in config.entries().iter().zip(&config.variables) {
-                if matches(entry, section, subsection, name) {
+                if matches(entry, section, subsection, name)
+                    && pattern.map_or(Ok(true), |p| p.matches_value(entry.value.as_deref()))?
+                {
                     edits.push((range.clone(), replacement.clone()));
                 }
             }
@@ -119,10 +130,27 @@ impl crate::Repository {
         value: Option<&[u8]>,
         all: bool,
     ) -> Result<bool, Error> {
+        self.worktree_config_change_matching(key, value, all, None)
+    }
+
+    pub fn worktree_config_change_matching(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        all: bool,
+        pattern: Option<&Pattern>,
+    ) -> Result<bool, Error> {
         if self.inner.format().worktree_config {
-            change_config_at(self.inner.git_anchor(), b"config.worktree", key, value, all)
+            change_config_at(
+                self.inner.git_anchor(),
+                b"config.worktree",
+                key,
+                value,
+                all,
+                pattern,
+            )
         } else if self.git_dir() == self.common_dir() {
-            change_config_at(self.inner.shared(), CONFIG, key, value, all)
+            change_config_at(self.inner.shared(), CONFIG, key, value, all, pattern)
         } else {
             Err(WorkflowError::Malformed("worktree config extension is disabled").into())
         }
@@ -137,6 +165,16 @@ pub fn config_file_change(
     value: Option<&[u8]>,
     all: bool,
 ) -> Result<bool, Error> {
+    config_file_change_matching(path, key, value, all, None)
+}
+
+pub fn config_file_change_matching(
+    path: &std::path::Path,
+    key: &[u8],
+    value: Option<&[u8]>,
+    all: bool,
+    pattern: Option<&Pattern>,
+) -> Result<bool, Error> {
     let parent = path
         .parent()
         .ok_or(WorkflowError::Malformed("config parent"))?;
@@ -144,7 +182,7 @@ pub fn config_file_change(
         .file_name()
         .ok_or(WorkflowError::Malformed("config file name"))?;
     let root = crate::fsx::Anchor::open(parent, crate::fsx::Root::ExplicitDiff)?;
-    change_config_at(&root, name.as_encoded_bytes(), key, value, all)
+    change_config_at(&root, name.as_encoded_bytes(), key, value, all, pattern)
 }
 
 fn edit_named<T>(

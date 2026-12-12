@@ -6,7 +6,7 @@ use rgit_core::{
     history_filter::LineTrace,
     log_show::{Decorate, HistoryDiff, HistoryOptions},
     signing::{Signing, gpg},
-    write::LocalRepository,
+    write::{LocalRepository, StashFiles},
 };
 
 use crate::{
@@ -124,6 +124,13 @@ pub struct Show {
     revision: OsString,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TagCleanup {
+    Strip,
+    Whitespace,
+    Verbatim,
+}
+
 #[derive(Args)]
 pub struct Tag {
     #[arg(short, long, overrides_with_all = ["no_sign", "local_user"])]
@@ -140,6 +147,8 @@ pub struct Tag {
     annotate: bool,
     #[arg(short = 'm', long)]
     message: Vec<OsString>,
+    #[arg(long, value_enum, default_value = "strip", conflicts_with_all = ["list", "delete"])]
+    cleanup: TagCleanup,
     #[arg(short = 'f', long)]
     force: bool,
     #[command(flatten)]
@@ -211,8 +220,11 @@ pub struct Stash {
 struct StashPush {
     #[arg(short = 'm', long)]
     message: Option<OsString>,
-    #[arg(short = 'u', long)]
+    #[arg(short = 'u', long, overrides_with = "all")]
     include_untracked: bool,
+    /// Include ignored files as well as untracked files.
+    #[arg(short = 'a', long, overrides_with = "include_untracked")]
+    all: bool,
     /// Leave changes already added to the index intact.
     #[arg(short = 'k', long, overrides_with = "no_keep_index")]
     keep_index: bool,
@@ -592,21 +604,23 @@ pub fn run(
                 let signing = signing_cli::configured(requested, &launcher, b"tag", annotate)?;
                 let annotation = if annotate || !matches!(signing, Signing::Off) {
                     let signed = committer(&repo)?;
-                    let message = if args.message.is_empty() {
-                        let message =
-                            edited_message(&external_git::edit(&repo, &settings, b"", false)?);
-                        if message.is_empty() {
-                            return Err("aborting tag due to empty tag message".into());
-                        }
-                        message
+                    let raw = if args.message.is_empty() {
+                        external_git::edit(&repo, &settings, b"", false)?
                     } else {
-                        let paragraphs = args
-                            .message
+                        args.message
                             .iter()
                             .map(|message| bytes(message))
-                            .collect::<Result<Vec<_>>>()?;
-                        stripspace(&paragraphs.join(b"\n\n".as_slice()))
+                            .collect::<Result<Vec<_>>>()?
+                            .join(b"\n\n".as_slice())
                     };
+                    let message = match args.cleanup {
+                        TagCleanup::Strip => edited_message(&raw),
+                        TagCleanup::Whitespace => stripspace(&raw),
+                        TagCleanup::Verbatim => raw,
+                    };
+                    if args.message.is_empty() && message.is_empty() {
+                        return Err("aborting tag due to empty tag message".into());
+                    }
                     (Some(signed), message)
                 } else {
                     (None, Vec::new())
@@ -806,7 +820,13 @@ fn stash(
         let now = current_seconds()?;
         let result = local.push_stash_paths(
             message,
-            options.include_untracked,
+            if options.all {
+                StashFiles::All
+            } else if options.include_untracked {
+                StashFiles::Untracked
+            } else {
+                StashFiles::Tracked
+            },
             options.keep_index,
             &identity(&repo, "AUTHOR", now)?,
             &identity(&repo, "COMMITTER", now)?,
@@ -853,7 +873,11 @@ fn stash(
     };
     let top = &args.options;
     if args.command.is_some()
-        && (top.include_untracked || top.message.is_some() || top.keep_index || top.no_keep_index)
+        && (top.all
+            || top.include_untracked
+            || top.message.is_some()
+            || top.keep_index
+            || top.no_keep_index)
     {
         return Err("place stash push options after the subcommand".into());
     }

@@ -88,6 +88,7 @@ mod submodule_zip_bundle;
 mod submodules;
 mod t_matrix_batch1;
 mod t_matrix_batch2;
+mod t_matrix_batch3;
 mod transport_external_ssh;
 mod transport_http;
 mod transport_local;

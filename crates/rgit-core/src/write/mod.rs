@@ -27,7 +27,7 @@ mod checkout;
 mod commit;
 mod commit_all;
 pub(crate) mod config;
-pub use config::config_file_change;
+pub use config::{config_file_change, config_file_change_matching};
 mod cow;
 mod failpoint;
 pub mod fast_io;
@@ -102,7 +102,7 @@ pub use refs::{
 pub use remote::RemoteUrls;
 pub use rerere::{RerereAction, with_rerere_session};
 pub use reset::ResetMode;
-pub use stash::{SavedStash, StashPathspecNoMatch};
+pub use stash::{SavedStash, StashFiles, StashPathspecNoMatch};
 pub use update_ref::{RefAction, RefCommand, RefEdit, SymbolicEdit};
 pub use worktree::{
     PrunedWorktree, ReshareItem, ReshareReport, ReshareSkip, Worktree, WorktreeTarget,

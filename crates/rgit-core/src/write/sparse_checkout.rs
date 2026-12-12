@@ -498,7 +498,22 @@ impl Repository {
             let skip = !matcher.includes(&entry.path, fold, &mut match_budget)?;
             let was_skipped = entry.skip_worktree;
             if skip || was_skipped {
-                let present = wt.lstat(&entry.path)?.is_some();
+                let meta = wt.lstat(&entry.path)?;
+                let present = meta.is_some();
+                // A skipped regular file recreated by the user has no
+                // refreshed index stat. Admit it without replacing its bytes.
+                // A later reapply can prune it after an index refresh.
+                if pending.is_none()
+                    && was_skipped
+                    && matches!(action, SparseAction::Reapply | SparseAction::Disable)
+                    && matches!(entry.mode, 0o100644 | 0o100755)
+                    && meta.is_some_and(|m| matches!(m.kind, Kind::File { .. }))
+                {
+                    entry.stat = Default::default();
+                    entry.skip_worktree = false;
+                    index_changed = true;
+                    continue;
+                }
                 if skip && present {
                     source.insert(entry.path.clone(), leaf);
                     paths.insert(entry.path.clone());

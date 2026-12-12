@@ -3793,6 +3793,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch1.rs::cherry_pick_empty_modes_match_or_refuse_before_writing"
     },
+    "REQ-AUDIT-960": {
+      "statement": "Stash push -a captures and restores ignored files through the third parent, while -u leaves them in place (upstream t3905).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::stash_extra_parent_separates_ignored_files"
+    },
+    "REQ-AUDIT-961": {
+      "statement": "Tag cleanup modes strip, whitespace and verbatim produce the same unsigned tag bytes as C Git for multiple message paragraphs (upstream t7004).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::tag_cleanup_modes_preserve_message_boundaries"
+    },
+    "REQ-AUDIT-962": {
+      "statement": "Notes expand a flat tree with two targets per leading hex digit on add and collapse the surviving note after pruning missing targets (upstream t3305).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::notes_fanout_expands_and_collapses"
+    },
+    "REQ-AUDIT-963": {
+      "statement": "Sparse reapply preserves a newly materialized skipped file and collapses its directory after the index is refreshed and the file is clean (upstream t1092).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::sparse_reapply_distinguishes_refreshed_outside_file"
+    },
+    "REQ-AUDIT-964": {
+      "statement": "Disabling sparse checkout preserves local edits in a recreated out-of-cone regular file (upstream t1091).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::sparse_outside_edit_survives_disable"
+    },
+    "REQ-AUDIT-965": {
+      "statement": "Rerere GC keeps a fresh preimage and clear removes its empty cache directory (upstream t4200).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::rerere_gc_retains_fresh_preimage_until_clear"
+    },
+    "REQ-AUDIT-966": {
+      "statement": "A prefixed tar archive of a selected subtree applies committed export-ignore and export-subst attributes despite worktree edits (upstream t5000, t5001, t5002).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::archive_tar_uses_committed_attributes_for_selected_subtree"
+    },
+    "REQ-AUDIT-967": {
+      "statement": "Unbundling a thin increment after its base reconstructs the tip blob without moving refs for SHA-1 and SHA-256 (upstream t6020).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::bundle_thin_delta_installs_after_base_without_refs"
+    },
+    "REQ-AUDIT-968": {
+      "statement": "Immediate GC from the main worktree retains a blob reachable only from a linked worktree index (upstream t5304).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::prune_keeps_linked_worktree_index_only_blob"
+    },
+    "REQ-AUDIT-969": {
+      "statement": "Config --unset-all matches whole values, preserves multiline near matches, rejects an invalid pattern before mutation and exits 5 on a repeated miss (upstream t1300).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::config_unset_all_removes_only_matching_duplicates"
+    },
     "REQ-PARITY-950": {
       "statement": "Bisect start --no-checkout keeps HEAD, index and worktree untouched, records the candidate in BISECT_HEAD (a file or a reftable pseudo-ref), marks it when no revision is given, tests it under bisect run and removes it on reset.",
       "tier": "os_oracle",

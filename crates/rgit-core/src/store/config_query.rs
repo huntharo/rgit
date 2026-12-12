@@ -521,15 +521,9 @@ impl Pattern {
     pub fn matches(&self, text: &[u8]) -> Result<bool, crate::Error> {
         let mut states = Vec::new();
         let mut budget = PATTERN_WORK;
-        // Values can contain newlines; match each line like a POSIX
-        // regexec without REG_NEWLINE would see them as ordinary bytes.
-        let mut found = false;
-        for line in text.split(|&b| b == b'\n') {
-            if self.regex.matches(line, &mut states, &mut budget)? {
-                found = true;
-                break;
-            }
-        }
+        // A multiline value is a single match subject. In particular,
+        // anchors must not select one line for removal by --unset-all.
+        let found = self.regex.matches(text, &mut states, &mut budget)?;
         Ok(found != self.negated)
     }
 

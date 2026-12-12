@@ -48,11 +48,7 @@ impl NotesTree {
             self.notes
                 .entry(target)
                 .and_modify(|(_, old)| *old = blob)
-                .or_insert_with(|| {
-                    let hex = target.to_string();
-                    let (bucket, leaf) = hex.as_bytes().split_at(2);
-                    ([bucket, b"/", leaf].concat(), blob)
-                });
+                .or_insert_with(|| (target.to_string().into_bytes(), blob));
         } else {
             self.notes.remove(&target);
         }
@@ -515,8 +511,21 @@ impl Repository {
         if self.inner.transport_reftable()?.is_none() {
             self.preflight_ref(&anchors, name, true)?;
         }
+        // Fan out the first byte when every high nibble branches.
+        // Recompute after removals as well as additions. Preserve deeper
+        // imported paths and unrelated leaves when rewriting the tree.
+        let mut counts = [0_usize; 16];
+        for id in tree.notes.keys() {
+            counts[usize::from(id.as_bytes()[0] >> 4)] += 1;
+        }
+        let fanout = counts.into_iter().all(|count| count >= 2);
         let mut leaves = tree.other;
-        for (path, blob) in tree.notes.into_values() {
+        for (mut path, blob) in tree.notes.into_values() {
+            if fanout && path[2] != b'/' {
+                path.insert(2, b'/');
+            } else if !fanout && path[2] == b'/' && path[5] != b'/' {
+                path.remove(2);
+            }
             if leaves.insert(path.clone(), (0o100644, blob)).is_some() {
                 return Err(Error::InvalidPath(path));
             }
