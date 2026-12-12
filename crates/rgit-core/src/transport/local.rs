@@ -25,7 +25,11 @@ use super::{
 };
 
 pub(super) enum Peer<'a> {
-    Network(Box<Connection<'a>>, wire::PromisorPolicy),
+    Network(
+        Box<Connection<'a>>,
+        wire::PromisorPolicy,
+        Option<wire::Protocol>,
+    ),
     Local(Box<Repository>, &'a Cancellation),
 }
 
@@ -47,14 +51,16 @@ pub(super) struct FetchedPack {
 impl<'a> Peer<'a> {
     pub(super) fn open(
         url: &[u8],
+        executable: Option<Vec<u8>>,
         options: &'a Options,
         source: Option<&Repository>,
     ) -> Result<Self, Error> {
         options.cancellation.check()?;
         let Some(path) = path(url)? else {
             return Ok(Self::Network(
-                Box::new(Connection::new(url, options, source)?),
+                Box::new(Connection::new(url, executable, options, source)?),
                 wire::PromisorPolicy::load(source, options)?,
+                None,
             ));
         };
         if options.http_credential.is_some() || options.ssh_credential.is_some() {
@@ -76,7 +82,7 @@ impl<'a> Peer<'a> {
 
     pub(super) fn cancel(&self) -> &'a Cancellation {
         match self {
-            Self::Network(connection, _) => connection.cancel(),
+            Self::Network(connection, ..) => connection.cancel(),
             Self::Local(_, cancel) => cancel,
         }
     }
@@ -87,15 +93,24 @@ impl<'a> Peer<'a> {
 
     pub(super) fn list_for_fetch(&mut self, filter: bool) -> Result<RemoteRefs, Error> {
         let result = match self {
-            Self::Network(connection, policy) => wire::ls_refs(connection, filter, policy),
+            Self::Network(connection, policy, discovery) => {
+                wire::ls_refs(connection, filter, policy).map(|(refs, protocol)| {
+                    *discovery = Some(protocol);
+                    refs
+                })
+            }
             Self::Local(repo, cancel) => list(repo, cancel),
         };
         self.cancel().finish(result)
     }
 
+    pub(super) fn legacy(&self) -> bool {
+        matches!(self, Self::Network(_, _, Some(wire::Protocol::Legacy)))
+    }
+
     pub(super) fn bundle_uris(&mut self) -> Result<Vec<Vec<u8>>, Error> {
         match self {
-            Self::Network(connection, policy) => wire::bundle_uris(connection, policy),
+            Self::Network(connection, policy, _) => wire::bundle_uris(connection, policy),
             Self::Local(_, _) => Ok(Vec::new()),
         }
     }
@@ -136,8 +151,9 @@ impl<'a> Peer<'a> {
         out: &mut impl Write,
     ) -> Result<FetchedPack, Error> {
         match self {
-            Self::Network(connection, policy) => {
-                let boundaries = wire::fetch(connection, policy, plan, !tags.is_empty(), out)?;
+            Self::Network(connection, policy, discovery) => {
+                let boundaries =
+                    wire::fetch(connection, policy, *discovery, plan, !tags.is_empty(), out)?;
                 Ok(FetchedPack {
                     boundaries,
                     index: None,

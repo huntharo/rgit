@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::diff::{DiffChange, WorktreeRead, detect_renames, diff_blob};
+use crate::diff::{ContentChecks, DiffChange, WorktreeRead, detect_renames, diff_blob};
 use crate::fsx::{Anchor, Kind};
 use crate::inspection::validate_path;
 use crate::store::index::IndexView;
@@ -328,6 +328,7 @@ impl Repository {
             mode: 0,
             id: ObjectId::null(hash),
         };
+        let mut checks = ContentChecks::new(index, trust.is_none() && filter.is_none());
         for position in 0..index.len() {
             // Most rows of a monitored worktree need no more than this.
             if cfg!(not(target_os = "macos"))
@@ -395,7 +396,7 @@ impl Repository {
             {
                 continue;
             }
-            if let Some((code, version)) = worktree.change_row(row, None)? {
+            if let Some((code, version)) = checks.change(&mut worktree, position, row)? {
                 working_modes.insert(row.path, version.as_ref().map_or(0, |version| version.mode));
                 if options.rename_threshold.is_some()
                     && code == b'A'
@@ -768,8 +769,8 @@ pub(crate) fn walk_worktree_with(
 
 /// List `directory` through `handle` and, depth first, each directory below
 /// it, appending rows (the first level has no parent). Each child directory
-/// is opened without following links from its held parent (Unix) or from
-/// the root, and is opaque when its listing holds `.git`. `skip` drops a
+/// is opened without following links from its held parent, or from
+/// the root beyond the descriptor budget, and is opaque when its listing holds `.git`. `skip` drops a
 /// first-level child and everything below it.
 pub(crate) fn walk_into(
     root: &Anchor,
@@ -779,21 +780,22 @@ pub(crate) fn walk_into(
     visit: &mut impl FnMut(&[u8], &Anchor, &[(Vec<u8>, Kind)]) -> Result<(), Error>,
     skip: &impl Fn(&[u8], Kind) -> bool,
 ) -> Result<(), Error> {
-    let mut pending: Vec<(Option<usize>, Anchor)> = vec![(None, handle)];
-    while let Some((index, base)) = pending.pop() {
-        let (path, held) = match index {
-            None => (directory.to_vec(), base),
-            Some(index) => {
-                let path = entries[index].path.clone();
-                #[cfg(unix)]
-                let held = {
-                    let leaf = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
-                    base.sub(leaf)?
-                };
-                #[cfg(not(unix))]
-                let held = base.sub(&path)?;
-                (path, held)
+    // Clones share a descriptor, but a pending sibling at every level can
+    // still pin an unbounded chain. Beyond the budget reopen from the
+    // anchored root, preserving no-follow resolution for every component.
+    const HELD_LEVELS: usize = 64;
+    let mut pending = vec![(None::<usize>, Some(handle), 0usize)];
+    while let Some((index, base, depth)) = pending.pop() {
+        let path = index
+            .map_or(directory, |i| entries[i].path.as_slice())
+            .to_vec();
+        let held = match (index, base) {
+            (None, Some(handle)) => handle,
+            (Some(_), Some(parent)) => {
+                let leaf = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
+                parent.sub(leaf)?
             }
+            (_, None) => root.sub(&path)?,
         };
         let listing = held.read_dir_types(b"")?;
         if let Some(index) = index
@@ -803,9 +805,7 @@ pub(crate) fn walk_into(
             continue;
         }
         visit(&path, &held, &listing)?;
-        // Windows resolves each directory from the root rather than holding
-        // ancestor handles across the walk.
-        let base = if cfg!(unix) { &held } else { root };
+        let retain = depth < HELD_LEVELS;
         for (name, kind) in listing {
             if entries.len() >= MAX_WALK_ENTRIES {
                 return Err(Error::UnsupportedCapability(
@@ -823,7 +823,7 @@ pub(crate) fn walk_into(
             }
             if kind == Kind::Dir {
                 crate::write::failpoint("inspect.before-untracked-descend")?;
-                pending.push((Some(entries.len()), base.clone()));
+                pending.push((Some(entries.len()), retain.then(|| held.clone()), depth + 1));
             }
             entries.push(WalkEntry {
                 path: child,

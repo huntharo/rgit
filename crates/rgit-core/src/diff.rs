@@ -526,10 +526,8 @@ impl Repository {
                 let mut working = Vec::new();
                 let mut unstaged = Vec::new();
                 #[cfg(target_os = "macos")]
-                let use_bulk = worktree.enable_apfs_cache(&git, view.modified());
-                #[cfg(not(target_os = "macos"))]
-                let use_bulk = false;
-                let mut stats = WorktreeStats::new(&anchor, &view, paths.is_empty() && !use_bulk);
+                worktree.enable_apfs_cache(&git, view.modified());
+                let mut checks = ContentChecks::new(&view, paths.is_empty());
                 for (pos, entry) in view
                     .iter()
                     .enumerate()
@@ -566,7 +564,7 @@ impl Repository {
                         };
                     let change = match observed {
                         None | Some(GitlinkObservation::Replaced) => {
-                            worktree.change_row(entry, stats.get(pos))?
+                            checks.change(&mut worktree, pos, entry)?
                         }
                         Some(GitlinkObservation::Missing) => Some((b'D', None)),
                         Some(GitlinkObservation::Unpopulated) => None,
@@ -1383,29 +1381,38 @@ fn diff_blob_row(objects: &mut InspectionObjects, entry: EntryRef<'_>) -> Result
     })
 }
 
-/// Prefetch no-follow leaf stats in bounded windows. Missing and special
-/// entries go through the ordinary serial classifier. Regular files still
-/// open relative to the worktree and are checked against the observed inode
-/// before reading their bytes, including live shared-map edits.
-struct WorktreeStats<'a> {
-    anchor: &'a Anchor,
+/// A window of ordered results. Only the caller resolves attributes, invokes
+/// filters, consults the object database and emits warnings. A worker can
+/// always leave an unstarted row for the ordinary reader.
+enum Check {
+    Serial(Option<Meta>),
+    Read {
+        conversion: crate::conversion::Conversion,
+        #[cfg(target_os = "macos")]
+        cacheable: bool,
+    },
+    Clean,
+    Changed(Version, Option<&'static str>),
+    IndexCrlf(u32, crate::conversion::Conversion, Vec<u8>),
+}
+
+pub(crate) struct ContentChecks<'a> {
     index: &'a IndexView,
     workers: usize,
     start: usize,
-    rows: Vec<Option<Meta>>,
+    rows: Vec<Result<Check, Error>>,
 }
 
-impl<'a> WorktreeStats<'a> {
+impl<'a> ContentChecks<'a> {
     const WINDOW: usize = 8192;
 
-    fn new(anchor: &'a Anchor, index: &'a IndexView, all_paths: bool) -> Self {
-        let workers = if all_paths && index.len() >= 4096 {
+    pub(crate) fn new(index: &'a IndexView, all_paths: bool) -> Self {
+        let workers = if all_paths && index.len() >= 256 {
             std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
         } else {
             1
         };
         Self {
-            anchor,
             index,
             workers,
             start: 0,
@@ -1413,51 +1420,264 @@ impl<'a> WorktreeStats<'a> {
         }
     }
 
-    fn get(&mut self, position: usize) -> Option<Meta> {
+    pub(crate) fn change(
+        &mut self,
+        reader: &mut WorktreeRead<'_>,
+        position: usize,
+        entry: EntryRef<'_>,
+    ) -> Result<Option<(u8, Option<Version>)>, Error> {
         if self.workers == 1 {
-            return None;
+            return reader.change_row(entry, None);
         }
-        if self.rows.is_empty() || position >= self.start + self.rows.len() {
-            self.start = position;
-            self.rows
-                .resize(Self::WINDOW.min(self.index.len() - position), None);
-            self.rows.fill(None);
-            let (anchor, index) = (self.anchor, self.index);
-            let len = self.rows.len().div_ceil(self.workers);
-            std::thread::scope(|scope| {
-                for (chunk, rows) in self.rows.chunks_mut(len).enumerate() {
-                    // An unstarted worker leaves its rows on the serial path.
-                    let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                        #[cfg(unix)]
-                        let mut dirs = crate::fsx::DirCache::new(anchor);
-                        for (offset, meta) in rows.iter_mut().enumerate() {
-                            let row = position + chunk * len + offset;
-                            *meta = if index.plain(row)
-                                && index.mode(row) != crate::submodule::GITLINK
-                            {
-                                #[cfg(unix)]
-                                let observed = dirs.lstat(index.path(row));
-                                #[cfg(not(unix))]
-                                let observed = anchor.lstat(index.path(row));
-                                observed.ok().flatten().filter(|meta| {
-                                    matches!(meta.kind, Kind::File { .. } | Kind::Symlink)
-                                })
-                            } else {
-                                None
-                            };
-                        }
-                    });
-                }
-            });
+        if position >= self.start + self.rows.len() {
+            self.fill(reader, position);
         }
-        self.rows.get(position - self.start).copied().flatten()
+        let row = &mut self.rows[position - self.start];
+        let (version, warning) = match std::mem::replace(row, Ok(Check::Clean))? {
+            Check::Clean => return Ok(None),
+            Check::Serial(meta) => return reader.change_row(entry, meta),
+            Check::Read { .. } => return reader.change_row(entry, None),
+            Check::Changed(version, warning) => (version, warning),
+            Check::IndexCrlf(mode, conversion, data) => {
+                let keep = reader.index_has_crlf(entry)?;
+                let (data, warning) = conversion.clean(data, keep, reader.warnings.is_some())?;
+                let id = hash_object(reader.repo.object_hash(), ObjectKind::Blob, &data)?;
+                (Version { mode, data, id }, warning)
+            }
+        };
+        reader.warn(entry, version.id, warning);
+        reader.classify(entry, Some(version))
     }
+
+    fn fill(&mut self, reader: &mut WorktreeRead<'_>, start: usize) {
+        self.start = start;
+        self.rows.clear();
+        let index = self.index;
+        let end = index.len().min(start + Self::WINDOW);
+        let mut pending = false;
+        for position in start..end {
+            let plan = if index.plain(position)
+                && matches!(index.mode(position), 0o100644 | 0o100755)
+                && let Some(entry) = index.get(position)
+            {
+                reader.plan(entry)
+            } else {
+                Ok(Check::Serial(None))
+            };
+            pending |= matches!(plan, Ok(Check::Read { .. }));
+            // A failed metadata read can leave a partial snapshot. Stop
+            // planning here and deliver the error at its index position.
+            let failed = plan.is_err();
+            self.rows.push(plan);
+            if failed {
+                break;
+            }
+        }
+        if !pending {
+            return;
+        }
+        // Release the planner's held prefix before allocating worker caches.
+        #[cfg(unix)]
+        {
+            reader.dirs = Some(crate::fsx::DirCache::new(reader.anchor));
+        }
+        let pass = ContentPass {
+            anchor: reader.anchor,
+            repo: reader.repo,
+            replacements: reader.replacements,
+            filemode: reader.filemode,
+            warnings: reader.warnings.is_some(),
+            #[cfg(target_os = "macos")]
+            apfs: std::sync::Mutex::new(&mut reader.apfs),
+        };
+        let width = self.rows.len().div_ceil(self.workers);
+        std::thread::scope(|scope| {
+            for (chunk, rows) in self.rows.chunks_mut(width).enumerate() {
+                let pass = &pass;
+                let first = start + chunk * width;
+                // If spawning fails, Read slots fall back on the calling thread.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    #[cfg(unix)]
+                    let mut dirs = crate::fsx::DirCache::new(pass.anchor);
+                    let mut buffer = Vec::new();
+                    let mut retained = 0;
+                    for (offset, slot) in rows.iter_mut().enumerate() {
+                        // Bound speculative dirty payload per worker. A single
+                        // large file may exceed the budget, just as in serial.
+                        if retained >= 8 * 1024 * 1024 {
+                            break;
+                        }
+                        let Ok(Check::Read {
+                            conversion,
+                            #[cfg(target_os = "macos")]
+                            cacheable,
+                        }) = slot
+                        else {
+                            continue;
+                        };
+                        let Some(entry) = index.get(first + offset) else {
+                            continue;
+                        };
+                        *slot = pass.check(
+                            entry,
+                            *conversion,
+                            &mut buffer,
+                            #[cfg(unix)]
+                            &mut dirs,
+                            #[cfg(target_os = "macos")]
+                            *cacheable,
+                        );
+                        match slot {
+                            Ok(
+                                Check::Changed(Version { data, .. }, _)
+                                | Check::IndexCrlf(_, _, data),
+                            ) => retained += data.capacity(),
+                            Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+struct ContentPass<'a> {
+    anchor: &'a Anchor,
+    repo: &'a Repository,
+    replacements: bool,
+    filemode: bool,
+    warnings: bool,
+    #[cfg(target_os = "macos")]
+    apfs: std::sync::Mutex<&'a mut Option<crate::status::apfs::Inspection>>,
+}
+
+impl ContentPass<'_> {
+    fn check(
+        &self,
+        entry: EntryRef<'_>,
+        conversion: crate::conversion::Conversion,
+        buffer: &mut Vec<u8>,
+        #[cfg(unix)] dirs: &mut crate::fsx::DirCache<'_>,
+        #[cfg(target_os = "macos")] cacheable: bool,
+    ) -> Result<Check, Error> {
+        let path = entry.path;
+        #[cfg(unix)]
+        let (directory, leaf, meta) = if let Some(end) = path.iter().rposition(|&b| b == b'/') {
+            let Ok(parent) = dirs.get(&path[..end]) else {
+                return Ok(Check::Serial(None));
+            };
+            let leaf = &path[end + 1..];
+            let meta = parent.lstat(leaf)?;
+            (parent, leaf, meta)
+        } else {
+            (self.anchor.clone(), path, dirs.lstat(path)?)
+        };
+        #[cfg(not(unix))]
+        let (directory, leaf, meta) = {
+            if !crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
+                return Ok(Check::Serial(None));
+            }
+            (self.anchor.clone(), path, self.anchor.lstat(path)?)
+        };
+        let Some(
+            meta @ Meta {
+                kind: Kind::File { .. },
+                ..
+            },
+        ) = meta
+        else {
+            return Ok(Check::Serial(meta));
+        };
+        let (mut file, opened) = open_tracked(&directory, leaf, meta, false)?;
+        #[cfg(target_os = "macos")]
+        let before = before_read(&file, opened, cacheable)?;
+        let mode = regular_mode(self.filemode, opened, entry.mode);
+        file.read_to_end(buffer)?;
+        let data = conversion.encoding.decode(std::mem::take(buffer))?;
+        let hash = |bytes: &[u8]| hash_object(self.repo.object_hash(), ObjectKind::Blob, bytes);
+        let (data, warning, id) = if !conversion.active() {
+            let id = hash(&data)?;
+            (data, None, id)
+        } else if crate::conversion::has_crlf(&data) && conversion.automatic_crlf(&data) {
+            // The index guard precedes ident collapse. Only an exact match
+            // proves what the indexed bytes contain without opening a blob.
+            let id = hash(&data)?;
+            if self.replacements || id != entry.id {
+                return Ok(Check::IndexCrlf(mode, conversion, data));
+            }
+            let len = data.len();
+            let (data, warning) = conversion.clean(data, true, self.warnings)?;
+            let id = if data.len() == len { id } else { hash(&data)? };
+            (data, warning, id)
+        } else {
+            let (data, warning) = conversion.clean(data, false, self.warnings)?;
+            let id = hash(&data)?;
+            (data, warning, id)
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(before) = before
+            && let Some(apfs) = self.apfs.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            apfs.record(entry, mode, id, data.len(), &file, before);
+        }
+        if mode == entry.mode && id == entry.id {
+            if data.capacity() <= 1024 * 1024 {
+                *buffer = data;
+                buffer.clear();
+            }
+            Ok(Check::Clean)
+        } else {
+            Ok(Check::Changed(Version { mode, data, id }, warning))
+        }
+    }
+}
+
+fn regular_mode(filemode: bool, opened: Meta, indexed: u32) -> u32 {
+    let executable = if filemode {
+        opened.kind == (Kind::File { executable: true })
+    } else {
+        indexed == 0o100755
+    };
+    if executable { 0o100755 } else { 0o100644 }
+}
+
+fn open_tracked(
+    directory: &Anchor,
+    leaf: &[u8],
+    meta: Meta,
+    refresh: bool,
+) -> Result<(std::fs::File, Meta), Error> {
+    crate::write::failpoint("inspect.before-leaf-open")?;
+    let (file, opened) = directory.open_read(leaf)?;
+    if opened.id != meta.id || refresh && opened != meta {
+        return Err(Error::UnsupportedCapability(
+            "tracked path changed while opening",
+        ));
+    }
+    Ok((file, opened))
+}
+
+#[cfg(target_os = "macos")]
+fn before_read(
+    file: &std::fs::File,
+    opened: Meta,
+    cacheable: bool,
+) -> Result<Option<crate::status::apfs::BeforeRead>, Error> {
+    if !cacheable {
+        return Ok(None);
+    }
+    let before = crate::status::apfs::BeforeRead::sample(file, opened);
+    crate::write::failpoint("apfs-gen-cache.after-pre-generation")?;
+    Ok(before)
 }
 
 pub(crate) struct WorktreeRead<'a> {
     anchor: &'a Anchor,
     repo: &'a Repository,
-    objects: InspectionObjects,
+    common: &'a Anchor,
+    objects: Option<InspectionObjects>,
+    replacements: bool,
     snapshot: MetadataSnapshot,
     conversion: crate::conversion::Config,
     warnings: Option<Vec<(Vec<u8>, &'static str)>>,
@@ -1498,7 +1718,7 @@ impl<'a> WorktreeRead<'a> {
         common: &'a Anchor,
         candidates: impl IntoIterator<Item = IndexEntry>,
     ) -> Result<Self, Error> {
-        let mut objects = InspectionObjects::new(repo, common)?;
+        let mut objects = None;
         crate::write::failpoint("inspect.before-info-read")?;
         let (exclude, attributes) = read_info_metadata(common)?;
         let ignorecase = repo.config_bool("core.ignorecase")?.unwrap_or(false);
@@ -1513,13 +1733,15 @@ impl<'a> WorktreeRead<'a> {
         if let Some(entry) = indexed_attributes.get(b".gitattributes".as_slice())
             && snapshot.bytes(&entry.path).is_none()
         {
-            let blob = diff_blob(&mut objects, entry)?;
+            let blob = diff_blob(objects.insert(InspectionObjects::new(repo, common)?), entry)?;
             snapshot.insert(entry.path.clone(), blob.data);
         }
         Ok(Self {
             anchor,
             repo,
+            common,
             objects,
+            replacements: !crate::replace::for_reads(&repo.inner)?.is_empty(),
             snapshot,
             conversion: crate::conversion::Config::read(&repo.inner)?,
             warnings: None,
@@ -1569,7 +1791,13 @@ impl<'a> WorktreeRead<'a> {
         if self.snapshot.bytes(&path).is_none()
             && crate::status::tracked_parents(self.anchor, &path, |_| Ok(()))?
         {
-            let blob = diff_blob(&mut self.objects, entry)?;
+            let objects = match &mut self.objects {
+                Some(objects) => objects,
+                None => self
+                    .objects
+                    .insert(InspectionObjects::new(self.repo, self.common)?),
+            };
+            let blob = diff_blob(objects, entry)?;
             self.snapshot.insert(path, blob.data);
         }
         Ok(())
@@ -1696,7 +1924,9 @@ impl<'a> WorktreeRead<'a> {
         Ok(Self {
             anchor,
             repo,
-            objects,
+            common,
+            objects: Some(objects),
+            replacements: true,
             snapshot,
             conversion: crate::conversion::Config::read(&repo.inner)?,
             warnings: None,
@@ -1791,6 +2021,49 @@ impl<'a> WorktreeRead<'a> {
         }
     }
 
+    fn plan(&mut self, entry: EntryRef<'_>) -> Result<Check, Error> {
+        let path = entry.path;
+        if self.monitor.contains(path) {
+            return Ok(Check::Serial(None));
+        }
+        crate::inspection::validate_path(path)?;
+        self.ensure_metadata(path)?;
+        if let Some(end) = path.iter().rposition(|&b| b == b'/')
+            && !self.snapshot.is_scanned(&path[..end])
+        {
+            return Ok(Check::Serial(None));
+        }
+        let attrs = self.snapshot.attributes(path)?;
+        if matches!(
+            attrs.get(b"filter".as_slice()),
+            Some(Attribute::Value(_) | Attribute::Set)
+        ) {
+            return Ok(Check::Serial(None));
+        }
+        // Deletions and type changes need no regular-file conversion.
+        // Let the serial classifier decide whether to report a bad rule.
+        let Ok(conversion) = crate::conversion::Conversion::new(self.conversion, &attrs) else {
+            return Ok(Check::Serial(None));
+        };
+        #[cfg(target_os = "macos")]
+        let cacheable =
+            !conversion.active() && self.apfs.as_ref().is_some_and(|apfs| apfs.candidate(entry));
+        #[cfg(target_os = "macos")]
+        if cacheable
+            && self
+                .apfs
+                .as_mut()
+                .is_some_and(|apfs| apfs.unchanged(entry, self.filemode))
+        {
+            return Ok(Check::Clean);
+        }
+        Ok(Check::Read {
+            conversion,
+            #[cfg(target_os = "macos")]
+            cacheable,
+        })
+    }
+
     pub(crate) fn change(
         &mut self,
         entry: &IndexEntry,
@@ -1829,6 +2102,14 @@ impl<'a> WorktreeRead<'a> {
                 cacheable,
             )?
             .map(|(version, _)| version);
+        self.classify(entry, version)
+    }
+
+    fn classify(
+        &mut self,
+        entry: EntryRef<'_>,
+        version: Option<Version>,
+    ) -> Result<Option<(u8, Option<Version>)>, Error> {
         if entry.skip_worktree && version.is_none() {
             return Ok(None);
         }
@@ -1941,7 +2222,6 @@ impl<'a> WorktreeRead<'a> {
         let Some(meta) = meta else {
             return Ok(None);
         };
-        crate::write::failpoint("inspect.before-leaf-open")?;
         let changed = || Error::UnsupportedCapability("tracked path changed while opening");
         let mut stat = Stat::default();
         let mut warning = None;
@@ -1950,6 +2230,7 @@ impl<'a> WorktreeRead<'a> {
         let (mode, data) = match meta.kind {
             Kind::Dir => return Ok(None),
             Kind::Symlink => {
+                crate::write::failpoint("inspect.before-leaf-open")?;
                 let target = directory.read_link(leaf)?;
                 if directory.lstat(leaf)? != Some(meta) {
                     return Err(changed());
@@ -1960,29 +2241,15 @@ impl<'a> WorktreeRead<'a> {
                 (0o120000, target)
             }
             Kind::File { .. } => {
-                let (mut file, opened) = directory.open_read(leaf)?;
-                if opened.id != meta.id || refresh && opened != meta {
-                    return Err(changed());
-                }
+                let (mut file, opened) = open_tracked(&directory, leaf, meta, refresh)?;
                 #[cfg(target_os = "macos")]
-                let before = if cacheable {
-                    let before = crate::status::apfs::BeforeRead::sample(&file, opened);
-                    crate::write::failpoint("apfs-gen-cache.after-pre-generation")?;
-                    before
-                } else {
-                    None
-                };
+                let before = before_read(&file, opened, cacheable)?;
                 let (mode, data) = if entry.mode == 0o120000 && !self.symlinks {
                     let mut data = Vec::new();
                     file.read_to_end(&mut data)?;
                     (0o120000, data)
                 } else {
-                    let executable = if self.filemode {
-                        opened.kind == (Kind::File { executable: true })
-                    } else {
-                        entry.mode == 0o100755
-                    };
-                    let mode = if executable { 0o100755 } else { 0o100644 };
+                    let mode = regular_mode(self.filemode, opened, entry.mode);
                     #[cfg(target_os = "macos")]
                     let (data, issue) = if cacheable {
                         let mut data = std::mem::take(&mut self.read_buffer);
@@ -2026,12 +2293,16 @@ impl<'a> WorktreeRead<'a> {
         if let (Some(apfs), Some((file, before))) = (&mut self.apfs, witness) {
             apfs.record(entry, mode, id, data.len(), &file, before);
         }
+        self.warn(entry, id, warning);
+        Ok(Some((Version { mode, data, id }, stat)))
+    }
+
+    fn warn(&mut self, entry: EntryRef<'_>, id: ObjectId, warning: Option<&'static str>) {
         if id != entry.id
             && let (Some(reason), Some(warnings)) = (warning, &mut self.warnings)
         {
-            warnings.push((path.to_vec(), reason));
+            warnings.push((entry.path.to_vec(), reason));
         }
-        Ok(Some((Version { mode, data, id }, stat)))
     }
 
     #[cfg(not(windows))]
@@ -2072,11 +2343,34 @@ impl<'a> WorktreeRead<'a> {
             &data,
         )?;
         let data = conversion.encoding.decode(filtered.unwrap_or(data))?;
-        conversion.clean_for_diff(data, self.warnings.is_some(), || {
-            Ok(!entry.intent_to_add
-                && entry.mode != 0o120000
-                && crate::conversion::has_crlf(&diff_blob_row(&mut self.objects, entry)?.data))
-        })
+        if !conversion.active() {
+            return Ok((data, None));
+        }
+        if !self.replacements
+            && !entry.intent_to_add
+            && entry.mode != 0o120000
+            && crate::conversion::has_crlf(&data)
+            && conversion.automatic_crlf(&data)
+            && hash_object(self.repo.object_hash(), ObjectKind::Blob, &data)? == entry.id
+        {
+            return conversion.clean(data, true, self.warnings.is_some());
+        }
+        conversion.clean_for_diff(data, self.warnings.is_some(), || self.index_has_crlf(entry))
+    }
+
+    fn index_has_crlf(&mut self, entry: EntryRef<'_>) -> Result<bool, Error> {
+        if entry.intent_to_add || entry.mode == 0o120000 {
+            return Ok(false);
+        }
+        let objects = match &mut self.objects {
+            Some(objects) => objects,
+            None => self
+                .objects
+                .insert(InspectionObjects::new(self.repo, self.common)?),
+        };
+        Ok(crate::conversion::has_crlf(
+            &diff_blob_row(objects, entry)?.data,
+        ))
     }
 }
 
@@ -2489,7 +2783,9 @@ mod slab_diff_tests {
     fn clean_index_scan_and_stat_windows_have_bounded_work()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = tempfile::tempdir()?;
-        let root = Anchor::open(fixture.path(), crate::fsx::Root::Worktree)?;
+        let repo = crate::write::init(fixture.path(), &Default::default())?;
+        let root = repo.worktree_anchor()?;
+        let common = repo.common_anchor()?;
         for count in [4096, 8192, 16384] {
             let entries = (0..count)
                 .map(|row| IndexEntry {
@@ -2513,15 +2809,20 @@ mod slab_diff_tests {
                 .is_empty()
             );
             assert_eq!(visited, count);
-            let mut stats = WorktreeStats::new(&root, &view, true);
+            let mut reader = WorktreeRead::new_lazy(&repo, &root, &common, [])?;
+            let mut stats = ContentChecks::new(&view, true);
             stats.workers = 2;
             let mut prefetched = 0;
             for row in 0..count {
-                assert!(stats.get(row).is_none());
+                let entry = view.get(row).ok_or("missing row")?;
+                assert!(matches!(
+                    stats.change(&mut reader, row, entry)?,
+                    Some((b'D', None))
+                ));
                 if stats.start == row {
                     prefetched += stats.rows.len();
                 }
-                assert!(stats.rows.capacity() <= WorktreeStats::WINDOW);
+                assert!(stats.rows.capacity() <= ContentChecks::WINDOW);
             }
             assert_eq!(prefetched, count);
         }

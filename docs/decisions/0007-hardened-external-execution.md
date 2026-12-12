@@ -223,7 +223,7 @@ rewrites. A user or hostname atom accepts ASCII letters, digits, hyphen,
 dot, and underscore, with hyphen disallowed at the start. Bracketed IPv6
 authorities must parse as IPv6. Paths are nonempty and reject leading
 hyphen, ASCII control bytes and DEL. URL paths decode percent escapes and
-SCP paths preserve bytes literally. The remote command contains the fixed
+SCP paths preserve bytes literally. The remote command contains the selected
 Git service followed by one POSIX single-quoted path. An apostrophe in the
 path becomes `'\''`. Remote helper spellings such as `ext::` and `fd::`
 are refused, including after URL rewriting.
@@ -237,12 +237,18 @@ destination, and the remote command as one argument. Upload sets
 use `-P` for a port, and TortoisePlink also receives `-batch`. The simple
 variant refuses an explicit port.
 
-Upload-pack requires Git protocol v2. The SSH server must accept
-`GIT_PROTOCOL`, or its upload service must otherwise provide v2. A client
-that accepts the flags but does not forward the environment variable can
-fail upload negotiation. The referenced riser CLI source accepts the
-requested argv, but does not yet pass its parsed SendEnv patterns to the
-transport client.
+If the server drops `GIT_PROTOCOL`, the client accepts a v0/v1
+advertisement under ADR-0006. The same parser handles external and
+in-process SSH.
+
+An explicit upload or receive service flag overrides the corresponding
+`remote.<name>.uploadpack` or `remote.<name>.receivepack` value for the
+selected SSH peer. Apply the repository ownership or protected
+`safe.directory` gate to unprotected values. The program uses a restricted
+ASCII path alphabet. Quote absolute directories containing spaces as part
+of one executable word. Only `git` or `rgit` can take the fixed matching
+`upload-pack` or `receive-pack` subcommand. Quote the repository path as
+a separate word. The service never selects a local executable.
 
 ## Evidence
 

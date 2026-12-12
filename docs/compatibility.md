@@ -1095,11 +1095,11 @@ the entry still listed. Before application, finish with `stash pop
 
 | Transport | ls-remote | clone and fetch | push |
 | --- | --- | --- | --- |
-| Smart HTTP | Git v2 `ls-refs` | Git v2 `fetch` | Smart receive-pack with per-ref acknowledgment |
-| Smart HTTPS | Same v2 protocol with server certificate verification | Same fetch protocol | Same receive-pack protocol, with optional explicit credentials |
-| SSH URL or SCP-style SSH | Git v2 via `git-upload-pack` on the authenticated server | Git v2 `fetch` | `git-receive-pack` on the authenticated server |
+| Smart HTTP | Git v2 or v0/v1 refs | Git v2 or complete-history v0/v1 fetch | Smart receive-pack with per-ref acknowledgment |
+| Smart HTTPS | Same protocols with server certificate verification | Same fetch protocol | Same receive-pack protocol, with optional explicit credentials |
+| SSH URL or SCP-style SSH | Git v2 or v0/v1 via the authenticated server | Git v2 or complete-history v0/v1 fetch | `git-receive-pack` on the authenticated server |
 | Local paths and `file://` | Read anchored refs | Copy an eligible pack or generate and validate the selected closure in process | Validate a native pack and update the target using anchored locks |
-| `git://` daemon | Git v2 `ls-refs`, or the v0/v1 advertisement when the daemon ignores `version=2` | Git v2 `fetch`; v0 complete fetch without shallow, filter or server options | Refused (read-only) |
+| `git://` daemon | Git v2 `ls-refs`, or the v0/v1 advertisement when the daemon ignores `version=2` | Git v2 or complete-history v0/v1 fetch | Refused (read-only) |
 | Remote helpers and dumb HTTP | Refused | Refused | Refused |
 
 Complete plain-path clones of a self-contained object store can transfer
@@ -1321,6 +1321,21 @@ store. The first default HTTPS request configures the shared agent, and the
 first TLS connection initializes its verifier. On Linux a running process
 keeps the roots it first loaded.
 
+Network clients request Git v2. When a server or intermediary drops
+`GIT_PROTOCOL`, ls-remote, clone and fetch also accept v0/v1 advertisements.
+Legacy fetch offers up to 32 prior tracking or seed tips in one round and
+accepts side-band-64k or raw, self-contained packs. Shallow history, partial
+clone filters and server options require v2. A fetch that negotiated
+`ref-in-want` refuses a downgrade before sending named wants.
+
+For SSH, `clone`, `fetch` and `ls-remote` accept `--upload-pack=<path>` or
+`-u <path>`. Push accepts `--receive-pack=<path>`. These override the named
+remote's `uploadpack` or `receivepack` setting. A local setting requires
+repository execution trust. Use a literal executable or the matching
+subcommand, for example `--upload-pack='/opt/remote tools/rgit upload-pack'`.
+Only absolute directory components may contain spaces. Additional arguments
+and shell syntax are refused. Other transports refuse service overrides.
+
 The CLI uses external SSH by default. `RGIT_SSH`, `GIT_SSH_COMMAND`,
 `core.sshCommand`, `GIT_SSH` and `ssh` on `PATH` are considered in
 that order. Repository-local executable settings require ownership or a
@@ -1328,7 +1343,7 @@ protected `safe.directory` allowance. Commands accept literal arguments
 and POSIX quoting without local shell interpretation. Setting
 `RGIT_SSH_KEY` selects the in-process client and uses
 `RGIT_SSH_KNOWN_HOSTS` (default `~/.ssh/known_hosts`). The SSH runner
-contract and protocol v2 requirements are in
+contract and service selection rules are in
 [decision 0007](decisions/0007-hardened-external-execution.md).
 
 HTTP, HTTPS, local transport and in-process SSH refuse ambient Git

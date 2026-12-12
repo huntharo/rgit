@@ -21,8 +21,8 @@ DER trust anchors supplied through the API replace the platform roots for
 that client. Bearer and Basic credentials require an operator-specified HTTPS
 origin that matches the final URL. SSH authenticates the server against
 `known_hosts` before key authentication. Unknown, mismatching and revoked keys
-fail. The client requests only the fixed Git service on the authenticated peer
-and admits only literal ASCII path components for that SSH request. No local
+fail. The client requests the selected Git service on the authenticated peer
+under the SSH command policy in ADR-0007. No local
 shell, server-supplied command, SSH agent, forwarding, prompt or external
 helper participates.
 
@@ -39,7 +39,7 @@ HTTPS agent.
 
 1. Read repository-local configuration and any enabled worktree configuration.
    Refuse includes, credential helpers, filter drivers including LFS, hooks
-   configuration, external SSH or Git service overrides, active fsmonitor,
+   configuration, untrusted SSH or Git service overrides, active fsmonitor,
    signing commands and disabled TLS verification. For push, refuse a local
    `pre-push` hook. System/global Git and SSH configuration are outside the
    configuration boundary. The transport explicitly refuses the ambient Git
@@ -63,13 +63,13 @@ HTTPS agent.
    same scheme and authority. The client validates each Location and caps
    the chain at four. It refuses protocol-relative, cross-origin and
    push/fetch POST redirects. No proxy or cookie state is imported.
-4. Read service advertisements with a bounded pkt-line decoder. Fetch and
-   ls-remote require Git protocol v2, except that a `git://` daemon which
-   ignores the `version=2` request parameter may answer with a v0/v1
-   advertisement. That fallback lists refs and performs a complete fetch
-   (wants, flush, `done`, `NAK`, side-band-64k pack); shallow, filtered and
-   server-option requests are refused. TCP connects and every read and
-   write carry timeouts. Push requires receive-pack's
+4. Read service advertisements with a bounded pkt-line decoder. SSH, Smart
+   HTTP(S) and the daemon may return a v0/v1 advertisement when v2 was
+   requested. For complete history, send wants, flush, at most 32 haves and
+   `done`. Accept `NAK` or acknowledgments for offered IDs and receive a
+   side-band-64k or raw pack under the same byte and quarantine limits.
+   Refuse shallow, filtered and server-option requests on v0/v1. TCP
+   connects and every read and write carry timeouts. Push requires receive-pack's
    `report-status` protocol with explicit old/new IDs. Negotiate one object
    hash. Git v2 shallow requests carry existing cuts and a requested depth.
    Local fetch computes the same cut by counting commit edges from wanted tips.

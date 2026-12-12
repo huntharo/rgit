@@ -35,12 +35,13 @@ pub(super) enum Connection<'a> {
 impl<'a> Connection<'a> {
     pub(super) fn new(
         url: &[u8],
+        executable: Option<Vec<u8>>,
         options: &'a Options,
         repo: Option<&Repository>,
     ) -> Result<Self, Error> {
         options.cancellation.check()?;
         if super::ssh::is_ssh(url) {
-            return Ok(Self::Ssh(Ssh::new(url, options, repo)?));
+            return Ok(Self::Ssh(Ssh::new(url, executable, options, repo)?));
         }
         let mode = scheme(url)?;
         if mode == Scheme::Git {
