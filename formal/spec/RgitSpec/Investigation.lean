@@ -34,21 +34,6 @@ theorem bestScore_dominates (total : Nat) (candidates : List Candidate)
       · simp only [bestScore, skipped, Bool.false_eq_true, ↓reduceIte]
         exact Nat.le_trans (ih member) (Nat.le_max_right _ _)
 
-/-- Each journal entry compares actual bytes under that file's lock. Replaying
-an entry accepts either the old state or the already published state. -/
-def replayFile {α : Type} [DecidableEq α] (old next actual : α) : Option α :=
-  if actual = old ∨ actual = next then some next else none
-
-theorem replay_accepts_old_or_published {α : Type} [DecidableEq α] (old next : α) :
-    replayFile old next old = some next ∧ replayFile old next next = some next := by
-  simp [replayFile]
-
-theorem replay_preserves_foreign_state {α : Type} [DecidableEq α]
-    (old next actual : α) (differentOld : actual ≠ old)
-    (differentNext : actual ≠ next) :
-    replayFile old next actual = none := by
-  simp [replayFile, differentOld, differentNext]
-
 inductive TestMark where
   | old | new | skip
   deriving DecidableEq
@@ -72,25 +57,5 @@ theorem bisect_test_status_protocol (code : Int) :
     have ordinary : code ≠ 125 := by omega
     have outOfRange : ¬(0 < code ∧ code ≤ 127) := by omega
     simp [testMark, nonzero, ordinary, outOfRange]
-
-/-- Files expiry holds the ref lock across both renames. A fresh observer can
-see the old ref with the retained log if the process stops between renames. -/
-inductive ExpiryCut
-  | beforeLog | afterLog | afterRef
-
-def expiryObservation {α β : Type} (before after : α × β) :
-    ExpiryCut → α × β
-  | .beforeLog => before
-  | .afterLog => (before.1, after.2)
-  | .afterRef => after
-
-theorem expired_ref_requires_retained_log {α β : Type} (before after : α × β)
-    (cut : ExpiryCut) (changed : before.1 ≠ after.1)
-    (observed : (expiryObservation before after cut).1 = after.1) :
-    (expiryObservation before after cut).2 = after.2 := by
-  cases cut with
-  | beforeLog => exact False.elim (changed observed)
-  | afterLog => rfl
-  | afterRef => rfl
 
 end RgitSpec.Investigation

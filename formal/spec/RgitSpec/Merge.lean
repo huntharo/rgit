@@ -88,67 +88,6 @@ theorem favor_matches_marker_resolution [DecidableEq α] (ours theirs : List α)
   · subst h; simp [resolveHunk, keepSide]
   · simp [resolveHunk, keepSide, h]
 
-/-- Whitespace options decide which sides still have edits. A side with no
-remaining edit contributes nothing, so the other side's file is the result. -/
-def oneSided (oursEdited theirsEdited : Bool) (ours theirs : List α) : Option (List α) :=
-  if !oursEdited then some theirs
-  else if !theirsEdited then some ours
-  else none
-
-theorem unedited_side_yields_other (ours theirs : List α) :
-    oneSided false true ours theirs = some theirs ∧
-    oneSided true false ours theirs = some ours ∧
-    oneSided false false ours theirs = some theirs := by
-  simp [oneSided]
-
-/-- `merge --squash` publication cuts, in order. -/
-inductive SquashCut where
-  | preflight | journal | checkout | index | message | done
-  deriving DecidableEq
-
-structure SquashView where
-  headMoved : Bool
-  mergeHead : Bool
-  indexNew : Bool
-  squashMsg : Bool
-  journal : Bool
-  deriving DecidableEq
-
-def squashView : SquashCut → SquashView
-  | .preflight => ⟨false, false, false, false, false⟩
-  | .journal => ⟨false, false, false, false, true⟩
-  | .checkout => ⟨false, false, false, false, true⟩
-  | .index => ⟨false, false, true, false, true⟩
-  | .message => ⟨false, false, true, true, true⟩
-  | .done => ⟨false, false, true, true, false⟩
-
-/-- `--continue` finishes a squash whose index is published; `--abort`
-restores the pre-squash view from any journaled cut. -/
-def squashContinue (cut : SquashCut) : Option SquashView :=
-  match cut with
-  | .index | .message => some (squashView .done)
-  | .done => some (squashView .done)
-  | _ => none
-
-def squashAbort (cut : SquashCut) : SquashView :=
-  match cut with
-  | .done => squashView .done
-  | _ => squashView .preflight
-
-theorem squash_never_moves_head_or_writes_merge_head (cut : SquashCut) :
-    (squashView cut).headMoved = false ∧ (squashView cut).mergeHead = false := by
-  cases cut <;> simp [squashView]
-
-theorem squash_message_follows_index (cut : SquashCut) :
-    (squashView cut).squashMsg = true → (squashView cut).indexNew = true := by
-  cases cut <;> simp [squashView]
-
-theorem squash_recovery_converges (cut : SquashCut) :
-    (squashView cut).journal = true →
-      (squashAbort cut = squashView .preflight) ∧
-      ((squashView cut).indexNew = true → squashContinue cut = some (squashView .done)) := by
-  cases cut <;> simp [squashView, squashAbort, squashContinue]
-
 /-- `merge.conflictStyle` for one conflict region. `pre` and `suf` are the
 lines both sides share at the region's ends, `left`/`right` the differing
 middles and `base` the whole base range. Markers are opaque tokens. -/

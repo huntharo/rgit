@@ -7,7 +7,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.index_assume_valid",
       "rust_symbol": "crates/rgit-kernel/src/index.rs::assume_valid_flag",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-assume-valid-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-assume-valid-mutant.json.",
+      "anneal_roots": [
+        "index::assume_valid_flag"
+      ]
     },
     "REQ-ANNEAL-951": {
       "statement": "The high flags byte announces extended index flags exactly when bit 6 is set.",
@@ -15,7 +18,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.index_extended",
       "rust_symbol": "crates/rgit-kernel/src/index.rs::extended_flag",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-extended-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-extended-mutant.json.",
+      "anneal_roots": [
+        "index::extended_flag"
+      ]
     },
     "REQ-ANNEAL-952": {
       "statement": "Bits 5 and 4 in the high index flags byte select stages 0 through 3 independently of the other flags and name length.",
@@ -23,7 +29,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.index_stage",
       "rust_symbol": "crates/rgit-kernel/src/index.rs::stage_from_flags",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-stage-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for index-stage-mutant.json.",
+      "anneal_roots": [
+        "index::stage_from_flags"
+      ]
     },
     "REQ-ANNEAL-953": {
       "statement": "Only ASCII space separates a raw tree entry's mode from its name.",
@@ -31,7 +40,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.tree_mode_separator",
       "rust_symbol": "crates/rgit-kernel/src/tree.rs::mode_separator",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for tree-mode-separator-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for tree-mode-separator-mutant.json.",
+      "anneal_roots": [
+        "tree::mode_separator"
+      ]
     },
     "REQ-ANNEAL-954": {
       "statement": "Only NUL separates a raw tree entry's name from its binary object ID.",
@@ -39,7 +51,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.tree_name_terminator",
       "rust_symbol": "crates/rgit-kernel/src/tree.rs::name_terminator",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for tree-name-terminator-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for tree-name-terminator-mutant.json.",
+      "anneal_roots": [
+        "tree::name_terminator"
+      ]
     },
     "REQ-ANNEAL-955": {
       "statement": "Only NUL terminates a path or mode field in a resolve-undo record.",
@@ -47,7 +62,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.resolve_undo_field_terminator",
       "rust_symbol": "crates/rgit-kernel/src/resolve_undo.rs::field_terminator",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for resolve-undo-field-terminator-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for resolve-undo-field-terminator-mutant.json.",
+      "anneal_roots": [
+        "resolve_undo::field_terminator"
+      ]
     },
     "REQ-ANNEAL-956": {
       "statement": "Resolve-undo mode bytes admit exactly the ASCII digits 0 through 7.",
@@ -55,7 +73,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.resolve_undo_mode_digit",
       "rust_symbol": "crates/rgit-kernel/src/resolve_undo.rs::mode_digit",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for resolve-undo-mode-digit-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for resolve-undo-mode-digit-mutant.json.",
+      "anneal_roots": [
+        "resolve_undo::mode_digit"
+      ]
     },
     "REQ-ANNEAL-957": {
       "statement": "A named ref requires HEAD locked when the reflog option or the required HEAD target match is set.",
@@ -63,7 +84,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.write_head_lock",
       "rust_symbol": "crates/rgit-kernel/src/write_plan.rs::needs_head_lock",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for write-plan-head-lock-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for write-plan-head-lock-mutant.json.",
+      "anneal_roots": [
+        "write_plan::needs_head_lock"
+      ]
     },
     "REQ-ANNEAL-958": {
       "statement": "Both hash formats decode stage, assume-valid, and extended flags independently from raw v3 index entries, with v2 refusing extended entries.",
@@ -94,21 +118,30 @@
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/oid.rs::hex_byte",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for oid-hex-byte-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for oid-hex-byte-mutant.json.",
+      "anneal_roots": [
+        "oid::hex_byte"
+      ]
     },
     "REQ-ANNEAL-963": {
       "statement": "Path byte folding maps ASCII uppercase letters to lowercase and preserves every other byte.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/path.rs::fold_ascii",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for path-fold-ascii-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for path-fold-ascii-mutant.json.",
+      "anneal_roots": [
+        "path::fold_ascii"
+      ]
     },
     "REQ-ANNEAL-964": {
       "statement": "The refname byte classifier rejects controls, space, DEL, tilde, caret, colon, question mark, asterisk, left bracket and backslash.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/refname.rs::forbidden_byte",
-      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for refname-forbidden-byte-mutant.json."
+      "notes": "Anneal CI inspects the selected-unit receipt and requires a proof failure for refname-forbidden-byte-mutant.json.",
+      "anneal_roots": [
+        "refname::forbidden_byte"
+      ]
     },
     "REQ-PATH-950": {
       "statement": "Pathspec magic parsing partitions every long and short signature, honours global pathspec settings and refuses invalid, incompatible or unimplemented magic with C Git's wording before any read.",
@@ -449,9 +482,9 @@
     },
     "REQ-WRITE-506": {
       "statement": "Interactive rebase dispatches an exec only with an executable literal command and repository trust, after retiring that step in the durable cursor.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Interactive.exec_requires_trust_and_records_successor"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::interactive_rebase_exec_is_not_retried_after_interruption"
     },
     "REQ-WRITE-507": {
       "statement": "Interactive patch selection stages canonical text and restores its physical encoding while ordinary apply still accepts Git binary patches.",
@@ -461,15 +494,15 @@
     },
     "REQ-WRITE-503": {
       "statement": "Interactive patch publication requires the captured destination preimage.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Interactive.patch_selection_requires_captured_preimage"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/interactive_workflows.rs::native_apfs_interactive_patch_and_rebase_gates"
     },
     "REQ-OBJ-447": {
       "statement": "An external signature requires a successful process and coherent machine-readable signature and trust evidence.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Interactive.status_and_exit_must_agree"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::mock_gpg_and_gpgsm_across_object_and_reference_formats"
     },
     "REQ-WRITE-504": {
       "statement": "An interrupted exec dispatch does not replay the command when the operator continues.",
@@ -491,21 +524,21 @@
     },
     "REQ-WRITE-496": {
       "statement": "A required filter failure prevents preparation of a publication image.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Filter.required_failure_refuses"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::process_failures_preserve_data_or_refuse_before_index_publication"
     },
     "REQ-WRITE-497": {
       "statement": "An optional filter failure passes through the original bytes.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Filter.optional_failure_preserves_input"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::process_failures_preserve_data_or_refuse_before_index_publication"
     },
     "REQ-WRITE-498": {
       "statement": "Checkout replay can apply only the prepared image and requires the recorded preimage.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Filter.replay_only_installs_prepared_image"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/filter_drivers.rs::filtered_checkout_recovery_publishes_the_exact_smudged_image"
     },
     "REQ-WRITE-499": {
       "statement": "Interrupted filtered checkout replays the prepared smudged bytes without relaunching the driver or creating raw worktree blob objects.",
@@ -582,9 +615,9 @@
     },
     "REQ-WRITE-893": {
       "statement": "When a files-backend expiry publishes a direct reference update, it has already published the retained reflog.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Investigation.expired_ref_requires_retained_log"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/metadata_porcelain.rs::reflog_expire_crash_preserves_observable_log_and_allows_retry"
     },
     "REQ-WRITE-894": {
       "statement": "In-place trailer edits preserve foreign locks and publish a whole old or new image at each tested crash cut.",
@@ -783,14 +816,22 @@
       "tier": "anneal_mir",
       "status": "specified",
       "lean_theorem": "RgitSpec.Pack.header_fields_bounded",
-      "notes": "The Profile v2 request selects pack::entry_type and pack::size_nibble. CI retains and inspects the v3 receipt."
+      "notes": "The Profile v2 request selects pack::entry_type and pack::size_nibble. CI retains and inspects the v3 receipt.",
+      "anneal_roots": [
+        "pack::entry_type",
+        "pack::size_nibble"
+      ]
     },
     "REQ-OBJ-452": {
       "statement": "The pack varint continuation flag and OFS_DELTA payload digit are independently decoded from every possible input byte.",
       "tier": "anneal_mir",
       "status": "specified",
       "lean_theorem": "RgitSpec.Pack.offset_step_retains_digit",
-      "notes": "The Profile v2 request selects pack::varint_continues and pack::varint_digit. CI retains and inspects the v3 receipt."
+      "notes": "The Profile v2 request selects pack::varint_continues and pack::varint_digit. CI retains and inspects the v3 receipt.",
+      "anneal_roots": [
+        "pack::varint_continues",
+        "pack::varint_digit"
+      ]
     },
     "REQ-OBJ-453": {
       "statement": "An accepted OFS_DELTA distance addresses an earlier offset beyond the pack header.",
@@ -806,15 +847,15 @@
     },
     "REQ-FS-440": {
       "statement": "A whitespace problem sets the check-failure bit independently of the difference bit.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.InspectionOutput.check_failure_sets_bit"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_branch_worktree_diff.rs::diff_check_honors_core_whitespace_and_attributes"
     },
     "REQ-FS-441": {
       "statement": "A successful standalone diff returns one exactly when the comparison differs.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.InspectionOutput.standalone_difference_is_one"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_diff_ergonomics.rs::standalone_diff_matches_git_outside_a_repository"
     },
     "REQ-DAG-441": {
       "statement": "History lane work is bounded by the number and width of active rows.",
@@ -932,21 +973,21 @@
     },
     "REQ-WRITE-430": {
       "statement": "Checkout recovery refuses a worktree or index image unrelated to either side of the journal.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Ergonomics.replay_refuses_foreign_image"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::checkout_retry_preserves_an_edit_after_journal_publication"
     },
     "REQ-WRITE-431": {
       "statement": "Checkout recovery treats a published image as complete without replacing it again.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Ergonomics.replay_accepts_published_image_once"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::ergonomic_write_journals_recover_in_all_layouts"
     },
     "REQ-WRITE-432": {
       "statement": "An unpublished automatic-stage commit cannot publish its index through recovery.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Ergonomics.unpublished_commit_cannot_publish_index"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/workflow_ergonomics.rs::ergonomic_write_journals_recover_in_all_layouts"
     },
     "REQ-WRITE-433": {
       "statement": "Native file/directory transitions preserve untracked content in either reference layout.",
@@ -1076,21 +1117,21 @@
     },
     "REQ-FS-410": {
       "statement": "Pickaxe rejects equal before and after occurrence counts.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.HistorySearch.unchanged_count_is_rejected"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/history_filter.rs::pickaxe_scans_each_blob_once_and_skips_equal_subtrees"
     },
     "REQ-WRITE-410": {
       "statement": "A replacement commit already published by autosquash advances the journal without replaying the fold.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.HistorySearch.published_fold_advances_without_republication"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::autosquash_interrupted_publication_restarts_without_repeating_fold"
     },
     "REQ-WRITE-411": {
       "statement": "Autosquash recovery refuses a reference unrelated to the pending fold.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.HistorySearch.foreign_ref_cannot_resume_fold"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/history_search_autosquash.rs::autosquash_interrupted_publication_restarts_without_repeating_fold"
     },
     "REQ-DAG-411": {
       "statement": "History filters, decorations, rename following and pickaxe agree with C Git on independent fixtures across both object formats and ref backends.",
@@ -1191,33 +1232,33 @@
     },
     "REQ-WRITE-380": {
       "statement": "An apply journal replays a complete preimage or already published postimage to the desired value.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.PatchExchange.replay_old_or_published"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::interrupted_apply_and_am_recover_from_each_publication_phase"
     },
     "REQ-WRITE-381": {
       "statement": "An apply journal refuses an unrelated worktree or index value.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.PatchExchange.replay_refuses_foreign"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::apply_and_am_preserve_foreign_journal_state"
     },
     "REQ-WRITE-382": {
       "statement": "Mailbox recovery advances past an already published commit without publishing it again.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.PatchExchange.published_mail_is_not_replayed"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_dst.rs::am_process_abort_after_ref_publication_does_not_replay_the_commit_twice"
     },
     "REQ-WRITE-383": {
       "statement": "Mailbox recovery refuses a reference value unrelated to its pending transition.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.PatchExchange.foreign_tip_is_never_replayed"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/patch_grep_notes_plumbing.rs::apply_and_am_preserve_foreign_journal_state"
     },
     "REQ-WRITE-384": {
       "statement": "A failed expectation prevents reference batch publication.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.PatchExchange.failed_batch_expectation_prevents_publication"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/wave6_mbt.rs::seeded_notes_and_ref_batches_match_independent_maps"
     },
     "REQ-WRITE-385": {
       "statement": "Fresh rgit processes recover interrupted apply and mailbox transitions across both object formats.",
@@ -1269,15 +1310,15 @@
     },
     "REQ-WRITE-370": {
       "statement": "Replaying a bisect state file converges from either the old or the already published value.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Investigation.replay_accepts_old_or_published"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::bisect_recovers_each_persisted_transition_in_a_fresh_process"
     },
     "REQ-WRITE-371": {
       "statement": "Replaying a bisect state file refuses an unrelated value.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Investigation.replay_preserves_foreign_state"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/investigation_interchange.rs::bisect_process_abort_leaves_locks_and_replays_without_clobbering_foreign_changes"
     },
     "REQ-WRITE-372": {
       "statement": "Fresh processes replay interrupted bisect transitions across both object formats.",
@@ -1574,15 +1615,15 @@
     },
     "REQ-REFTABLE-007": {
       "statement": "A migration selects the source before config publication, even when its destination has already been prepared.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.RefMigration.source_selected_before_publish"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_parity_porcelain_v2.rs::migration_crash_observes_complete_snapshot_whichever_backend_is_selected"
     },
     "REQ-REFTABLE-008": {
       "statement": "At every migration phase, the selected backend exposes the original snapshot when the prepared destination represents that snapshot.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.RefMigration.complete_snapshot_at_every_phase"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_parity_porcelain_v2.rs::migration_crash_observes_complete_snapshot_whichever_backend_is_selected"
     },
     "REQ-REFTABLE-009": {
       "statement": "The native round trip preserves Git-visible refs, symbolic targets and reflogs across both hashes.",
@@ -1630,10 +1671,9 @@
     },
     "REQ-WRITE-005": {
       "statement": "The Rust write planner refines the Lean lifecycle transitions.",
-      "tier": "anneal_mir",
+      "tier": "lean_spec",
       "status": "specified",
-      "lean_theorem": "RgitSpec.WriteLifecycle.step_preserves",
-      "notes": "Requires a planner refinement receipt from the Anneal track."
+      "notes": "Open refinement obligation. The effect planner is outside the selected unit. The lifecycle model alone cannot establish correspondence."
     },
     "REQ-WRITE-006": {
       "statement": "Entering the verified phases of publication implies that the old snapshot matched the expected value under the locks.",
@@ -1643,15 +1683,15 @@
     },
     "REQ-TRANSPORT-001": {
       "statement": "Execution requests never grant network access.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.forbidden_execution_cannot_dial"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::execution_capabilities_refuse_before_dial_or_write"
     },
     "REQ-TRANSPORT-002": {
       "statement": "Denied rewrite or redirect endpoints cannot authorize a dial.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.denied_rewrite_cannot_dial"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_external_ssh.rs::refused_destinations_and_rewrites_never_spawn"
     },
     "REQ-TRANSPORT-003": {
       "statement": "Pkt-line data payloads exactly account for the declared length within the wire limit.",
@@ -1661,23 +1701,29 @@
     },
     "REQ-TRANSPORT-004": {
       "statement": "Validation, CAS and prepublication cancellation determine whether public effects can begin.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.failed_precondition_stops_publication"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::fetch_cas_and_crash_visibility_have_independent_git_observers"
     },
     "REQ-TRANSPORT-005": {
       "statement": "The pkt-line digit decoder maps each ASCII hex digit to its value and every other byte to the invalid sentinel.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/pktline.rs::hex_digit",
-      "notes": "The selected-unit receipt and Rust mutation gate verify the scalar classifier over all 256 inputs."
+      "notes": "The selected-unit receipt and Rust mutation gate verify the scalar classifier over all 256 inputs.",
+      "anneal_roots": [
+        "pktline::hex_digit"
+      ]
     },
     "REQ-TRANSPORT-006": {
       "statement": "The URL byte predicate excludes control bytes, whitespace, non-ASCII bytes and backslash.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/transport.rs::url_byte_allowed",
-      "notes": "The selected-unit receipt and Rust mutation gate verify the scalar classifier over all 256 inputs."
+      "notes": "The selected-unit receipt and Rust mutation gate verify the scalar classifier over all 256 inputs.",
+      "anneal_roots": [
+        "transport::url_byte_allowed"
+      ]
     },
     "REQ-TRANSPORT-007": {
       "statement": "Execution capabilities refuse before Smart HTTP makes a network dial or mutates repository state.",
@@ -1723,27 +1769,27 @@
     },
     "REQ-TRANSPORT-014": {
       "statement": "The local transport cannot authorize a network connection.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.local_transport_cannot_dial"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::local_endpoint_policy_refuses_helpers_hooks_and_ancestor_discovery"
     },
     "REQ-TRANSPORT-015": {
       "statement": "Indexed shallow commits have their new cut recorded.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.indexed_shallow_commit_has_cut"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::smart_http_shallow_fetch_interoperates_with_c_git"
     },
     "REQ-TRANSPORT-016": {
       "statement": "Existing cuts remain until the completed parent history is indexed.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.old_cut_removed_after_index"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_http.rs::smart_http_shallow_fetch_interoperates_with_c_git"
     },
     "REQ-TRANSPORT-017": {
       "statement": "An explicit force-with-lease update requires the advertised value to equal the expectation.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.lease_requires_expected_value"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_local.rs::local_update_prune_push_and_lease_match_c_git"
     },
     "REQ-TRANSPORT-018": {
       "statement": "An offset delta points strictly backward and the chain depth stays within fifty.",
@@ -1828,14 +1874,20 @@
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/merge.rs::select_entry",
-      "notes": "Anneal Profile v2 selected_unit in formal/anneal/request.json."
+      "notes": "Anneal Profile v2 selected_unit in formal/anneal/request.json.",
+      "anneal_roots": [
+        "merge::select_entry"
+      ]
     },
     "REQ-MERGE-008": {
       "statement": "For every input byte, detect NUL without changing caller memory.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/merge.rs::binary_byte",
-      "notes": "Anneal Profile v2 selected_unit in formal/anneal/request.json."
+      "notes": "Anneal Profile v2 selected_unit in formal/anneal/request.json.",
+      "anneal_roots": [
+        "merge::binary_byte"
+      ]
     },
     "REQ-MERGE-009": {
       "statement": "A fresh process can abort after stopped merge or rebase publication without losing the original tip, and preserves the interrupted writer's lock until it is explicitly removed.",
@@ -1914,7 +1966,10 @@
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::last_edge",
-      "notes": "The selected-unit receipt and Rust mutation gate verify the flag over all 256 bytes."
+      "notes": "The selected-unit receipt and Rust mutation gate verify the flag over all 256 bytes.",
+      "anneal_roots": [
+        "commit_graph::last_edge"
+      ]
     },
     "REQ-DAG-358": {
       "statement": "C Git and rgit round-trip commit-graph files with skewed dates and octopus parents across both hashes and ref backends.",
@@ -1924,9 +1979,9 @@
     },
     "REQ-WRITE-358": {
       "statement": "After interruption at any maintenance publication boundary, an object is still addressable by its original or durable replacement name.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.CommitGraph.loose_copy_survives_publication_interruptions"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::geometric_repack_interruption_keeps_all_objects_readable"
     },
     "REQ-WRITE-359": {
       "statement": "Fresh C Git processes observe the complete object inventory after interrupted maintenance and after retry.",
@@ -1948,27 +2003,27 @@
     },
     "REQ-DAG-360": {
       "statement": "A symmetric range excludes commits reachable from both tips.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Queries.symmetric_range_excludes_common"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::seeded_revision_ranges_match_independent_ancestor_sets"
     },
     "REQ-DAG-361": {
       "statement": "A symmetric range includes commits reachable from either tip individually.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Queries.symmetric_range_includes_either_side"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::seeded_revision_ranges_match_independent_ancestor_sets"
     },
     "REQ-WRITE-360": {
       "statement": "A dirty tracked sparse leaf survives pruning.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Queries.dirty_sparse_leaf_survives"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::native_apfs_live_and_final_unmap_sparse_checkout_refuses_dirty_file"
     },
     "REQ-WRITE-361": {
       "statement": "A worktree transition without a published index leaves the sparse recovery intent visible.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Queries.sparse_interruption_keeps_recovery_intent"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/queries_sparse.rs::sparse_checkout_recovers_each_publication_boundary_from_fresh_process"
     },
     "REQ-DAG-362": {
       "statement": "Revision ranges agree with independent ancestor closures across both hashes.",
@@ -2008,39 +2063,39 @@
     },
     "REQ-IDX-364": {
       "statement": "Index plumbing publishes a whole image after comparing the index and checking lock ownership.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.TreePlumbing.publication_is_whole"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::index_publication_recovers_after_errors_and_a_crash"
     },
     "REQ-IDX-365": {
       "statement": "A stale index snapshot refuses index publication.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.TreePlumbing.stale_index_preserves_old"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::index_compare_and_swap_preserves_a_competing_c_git_update"
     },
     "REQ-IDX-366": {
       "statement": "An unavailable referenced object refuses index publication.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.TreePlumbing.unavailable_object_preserves_old"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::read_tree_preserves_file_directory_stages_and_write_tree_checks_objects"
     },
     "REQ-WRITE-364": {
       "statement": "An interrupted checkout can be retried for an old or already materialized leaf.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.TreePlumbing.retry_converges"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::checkout_index_recovers_before_and_after_worktree_publication"
     },
     "REQ-WRITE-365": {
       "statement": "A worktree-free merge changes only the object inventory.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.TreePlumbing.merge_writes_only_objects"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_plumbing.rs::merge_tree_interoperates_in_bare_and_worktree_repositories"
     },
     "REQ-DAG-364": {
       "statement": "The bounded candidate budget grows linearly with the right-hand patch series.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.TreePlumbing.doubling_series_doubles_candidate_budget"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/range_diff.rs::patch_candidate_work_is_bounded_under_deliberate_key_collisions"
     },
     "REQ-WRITE-366": {
       "statement": "Both Git implementations exchange merge results and conflict stages across SHA-1 and SHA-256, bare and non-bare repositories, and files and reftable refs.",
@@ -2098,35 +2153,41 @@
     },
     "REQ-OBJ-375": {
       "statement": "A trusted SSH signer must match Git and be valid at the signed object timestamp.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.SigningWorktree.accepted_signature_needs_git_and_valid_key"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::ssh_signing_round_trips_with_git_across_object_and_reference_formats"
     },
     "REQ-OBJ-376": {
       "statement": "Only the low byte one is accepted in a zero-extended SSHSIG version field.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/sshsig.rs::version_byte",
-      "notes": "Requires the clean selected-unit receipt and proof-rejected mutation in the Anneal workflow."
+      "notes": "Requires the clean selected-unit receipt and proof-rejected mutation in the Anneal workflow.",
+      "anneal_roots": [
+        "sshsig::version_byte"
+      ]
     },
     "REQ-OBJ-377": {
       "statement": "The two unused low bits must be zero before a single base64 padding character.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/sshsig.rs::padding_bits",
-      "notes": "Requires the clean selected-unit receipt and proof-rejected mutation in the Anneal workflow."
+      "notes": "Requires the clean selected-unit receipt and proof-rejected mutation in the Anneal workflow.",
+      "anneal_roots": [
+        "sshsig::padding_bits"
+      ]
     },
     "REQ-WRITE-375": {
       "statement": "Pruning preserves locked, present and unexpired worktrees.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.SigningWorktree.prune_preserves_locked_present_and_recent"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::worktree_lifecycle_matches_independent_git"
     },
     "REQ-WRITE-376": {
       "statement": "A move publishes the reverse registration after the directory rename, with a repairable cut.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.SigningWorktree.move_reverse_link_follows_directory"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/signing_worktree.rs::signed_objects_and_worktrees_recover_at_publication_cuts"
     },
     "REQ-OBJ-378": {
       "statement": "C Git and rgit verify each other's signed commits and tags in both object and reference formats.",
@@ -2157,34 +2218,46 @@
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/ssh_argv.rs::name_byte",
-      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI."
+      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI.",
+      "anneal_roots": [
+        "ssh_argv::name_byte"
+      ]
     },
     "REQ-TRANSPORT-026": {
       "statement": "A leading hyphen is refused in each SSH destination atom and repository path.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/ssh_argv.rs::first_byte_allowed",
-      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI."
+      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI.",
+      "anneal_roots": [
+        "ssh_argv::first_byte_allowed"
+      ]
     },
     "REQ-TRANSPORT-027": {
       "statement": "SSH repository paths exclude ASCII control bytes and DEL.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/ssh_argv.rs::path_byte",
-      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI."
+      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI.",
+      "anneal_roots": [
+        "ssh_argv::path_byte"
+      ]
     },
     "REQ-TRANSPORT-028": {
       "statement": "The apostrophe is the only byte that needs escaping inside a POSIX single-quoted word.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/ssh_argv.rs::quote_byte",
-      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI."
+      "notes": "Verify the selected-unit v3 receipt and negative mutation in Anneal CI.",
+      "anneal_roots": [
+        "ssh_argv::quote_byte"
+      ]
     },
     "REQ-TRANSPORT-029": {
       "statement": "A repository-local executable setting requires repository ownership or a protected directory allowance.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.local_command_requires_repository_trust"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/config_execution.rs::repository_settings_cannot_grant_execution_trust_to_a_git_pointer"
     },
     "REQ-TRANSPORT-030": {
       "statement": "An admitted SSH destination atom or repository path is nonempty and does not begin with an option prefix.",
@@ -2194,9 +2267,9 @@
     },
     "REQ-TRANSPORT-031": {
       "statement": "The POSIX shell fragment for a literal apostrophe closes quotes, escapes the apostrophe, and reopens quotes.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.quote_fragment_for_apostrophe"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/ssh_argv.rs::ssh_byte_classes_and_shell_word_round_trip"
     },
     "REQ-TRANSPORT-032": {
       "statement": "The external SSH boundary matches C Git services across SHA-1, SHA-256, files and reftable with exact client argv and protocol environment.",
@@ -2218,9 +2291,9 @@
     },
     "REQ-WRITE-471": {
       "statement": "Unpublished fast-import input leaves the original object store and refs visible.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.RepositoryLifecycle.quarantine_keeps_original_store"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io.rs::fast_import_aborts_at_quarantine_and_verified_pack_cuts"
     },
     "REQ-WRITE-472": {
       "statement": "A crash cut in the fast-import publication sequence leaves every visible ref connected to the original object store or the verified replacement pack.",
@@ -2305,21 +2378,30 @@
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/transport.rs::capability_key_byte",
-      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary."
+      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary.",
+      "anneal_roots": [
+        "transport::capability_key_byte"
+      ]
     },
     "REQ-TRANSPORT-036": {
       "statement": "Server and push options preserve arbitrary bytes except NUL and line feed.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/transport.rs::server_option_byte",
-      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary."
+      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary.",
+      "anneal_roots": [
+        "transport::server_option_byte"
+      ]
     },
     "REQ-TRANSPORT-037": {
       "statement": "A shallow exclusion token contains no ASCII space, controls, or DEL. Non-ASCII bytes are preserved.",
       "tier": "anneal_mir",
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/transport.rs::shallow_revision_byte",
-      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary."
+      "notes": "Anneal checks all 256 inputs and the Rust mutation gate rejects a changed boundary.",
+      "anneal_roots": [
+        "transport::shallow_revision_byte"
+      ]
     },
     "REQ-TRANSPORT-038": {
       "statement": "Relative, timestamp, and exclusion cuts preserve local C Git shallow history and boundary records across object and ref formats.",
@@ -2453,7 +2535,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/bundle.rs::capability_delimiter",
       "lean_theorem": "RgitSpec.Bundle.delimiter_not_in_key",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace equals with colon."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace equals with colon.",
+      "anneal_roots": [
+        "bundle::capability_delimiter"
+      ]
     },
     "REQ-OBJ-479": {
       "statement": "Bundle v3 capability keys admit exactly lowercase ASCII letters and hyphen.",
@@ -2461,7 +2546,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/bundle.rs::capability_key_byte",
       "lean_theorem": "RgitSpec.Bundle.key_bytes_are_visible",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore.",
+      "anneal_roots": [
+        "bundle::capability_key_byte"
+      ]
     },
     "REQ-OBJ-480": {
       "statement": "Bundle v3 capability values admit exactly visible ASCII bytes.",
@@ -2469,7 +2557,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/bundle.rs::capability_value_byte",
       "lean_theorem": "RgitSpec.Bundle.value_bytes_exclude_line_terminators",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit ASCII space."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit ASCII space.",
+      "anneal_roots": [
+        "bundle::capability_value_byte"
+      ]
     },
     "REQ-WRITE-482": {
       "statement": "Interactive rebase obeys update-ref todo steps, keeping stacked refs at their prior values until completion and skipping branches checked out in another worktree.",
@@ -2515,15 +2606,15 @@
     },
     "REQ-TRANSPORT-580": {
       "statement": "A transport started by a submodule operation follows Git's protocol allow policy: GIT_ALLOW_PROTOCOL is exact, a protected scheme rule overrides protocol.allow, user denies, and file needs an explicit allow.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Submodule.file_needs_an_explicit_allow"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::submodule_transports_follow_git_protocol_policy"
     },
     "REQ-TRANSPORT-581": {
       "statement": "A user protocol policy never admits a submodule-initiated transport.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Submodule.user_policy_never_admits_a_submodule_transport"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::submodule_transports_follow_git_protocol_policy"
     },
     "REQ-TRANSPORT-582": {
       "statement": "Submodule add refuses or admits local file transports exactly as C Git does for default, always, never, user, protocol.allow and GIT_ALLOW_PROTOCOL settings, leaving no module state when refused.",
@@ -2641,15 +2732,15 @@
     },
     "REQ-WRITE-580": {
       "statement": "A configured submodule update command is refused; accepted strategies never name a program.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Submodule.accepted_strategies_run_no_program"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::hostile_gitmodules_are_refused_before_any_write"
     },
     "REQ-IDX-580": {
       "statement": "Status reports no gitlink change under ignore=all, only moved commits under ignore=dirty, and never untracked content under ignore=untracked.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Submodule.ignore_untracked_never_reports_untracked"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodules.rs::gitlink_status_and_diff_states_match_git"
     },
     "REQ-IDX-581": {
       "statement": "Gitlink status (short, porcelain v1 and v2), ignore modes, configured ignore settings and diff short, log and diff presentations, raw rows and statistics match C Git across both hashes and reference backends.",
@@ -2725,9 +2816,9 @@
     },
     "REQ-IDX-864": {
       "statement": "Rebuilding the index from trees discards every resolve-undo record.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.ResolveUndo.rebuild_discards_records"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/plumbing_and_reuc.rs::resolve_undo_records_interoperate_across_formats_and_index_versions"
     },
     "REQ-IDX-865": {
       "statement": "The REUC payload codec round-trips sorted records with absent stages on SHA-1 and SHA-256.",
@@ -2809,9 +2900,9 @@
     },
     "REQ-OBJ-910": {
       "statement": "Reference format conditionals with equals and notequals select complementary branches, and whitespace-only tests are false.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.RefFormat.equals_notequals_complement"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ref_format_rev_list_cat_file.rs::for_each_ref_atoms_match_git"
     },
     "REQ-OBJ-911": {
       "statement": "refname:lstrip and the complementary rstrip keep a partition of the name's components.",
@@ -3098,15 +3189,15 @@
     },
     "REQ-OBJ-919": {
       "statement": "An alternates file is read only for stores nested at most five levels below the repository, so deeper stores contribute objects but list no further stores.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.AlternatesAtomic.stores_beyond_the_bound_list_nothing"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_chain_nesting_cycles_and_syntax_match_git"
     },
     "REQ-OBJ-920": {
       "statement": "Every store that contributes objects through alternates sits at most one level below the deepest alternates file that is read.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.AlternatesAtomic.contributing_stores_are_bounded"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::alternates_chain_nesting_cycles_and_syntax_match_git"
     },
     "REQ-OBJ-921": {
       "statement": "Object lookup through objects/info/alternates matches C Git for nested chains, cycles, comments, blank lines, missing stores, relative, C-quoted and whitespace-bearing paths, abbreviated IDs, history and fsck, for SHA-1 and SHA-256.",
@@ -3128,9 +3219,9 @@
     },
     "REQ-TRANSPORT-924": {
       "statement": "An atomic ref batch leaves the receiver's refs either unchanged or with every update applied.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.AlternatesAtomic.atomic_is_all_or_nothing"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::seeded_atomic_push_simulation_never_publishes_a_partial_batch"
     },
     "REQ-TRANSPORT-925": {
       "statement": "An atomic ref batch with any failed expectation changes no ref.",
@@ -3140,9 +3231,10 @@
     },
     "REQ-TRANSPORT-926": {
       "statement": "A client atomic push that rejects any ref locally sends no ref commands.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.AlternatesAtomic.atomic_local_rejection_sends_nothing"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::push_atomic_is_all_or_nothing_against_every_receiver",
+      "notes": "The integration test observes the report and unchanged remote refs. It cannot rule out every wire command."
     },
     "REQ-TRANSPORT-927": {
       "statement": "push --atomic against local, C Git and rgit receivers on files and reftable updates every requested ref or none, reports withheld refs as atomic push failed, and accepts out-of-order and new names together.",
@@ -3182,9 +3274,9 @@
     },
     "REQ-WRITE-933": {
       "statement": "A dissociating clone is visible only after its alternates file is gone.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.AlternatesAtomic.visible_dissociated_clone_has_no_alternates"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/alternates_atomic_push_shallow.rs::dissociate_failpoints_keep_the_destination_private"
     },
     "REQ-WRITE-934": {
       "statement": "Handled errors and crashes during clone --dissociate leave no destination directory, and a retry produces a self-contained clone.",
@@ -3294,7 +3386,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/config.rs::section_name_byte",
       "lean_theorem": "RgitSpec.ConfigSyntax.section_name_byte_excludes_delimiters",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit slash."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit slash.",
+      "anneal_roots": [
+        "config::section_name_byte"
+      ]
     },
     "REQ-OBJ-491": {
       "statement": "A config variable name starts with exactly an ASCII letter.",
@@ -3302,7 +3397,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/config.rs::key_first_byte",
       "lean_theorem": "RgitSpec.ConfigSyntax.key_first_byte_continues_name",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit the punctuation between Z and underscore."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit the punctuation between Z and underscore.",
+      "anneal_roots": [
+        "config::key_first_byte"
+      ]
     },
     "REQ-OBJ-492": {
       "statement": "Config variable names and dotless section names admit exactly ASCII alphanumerics and hyphen.",
@@ -3310,7 +3408,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/config.rs::key_name_byte",
       "lean_theorem": "RgitSpec.ConfigSyntax.key_name_byte_excludes_syntax",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace hyphen with underscore.",
+      "anneal_roots": [
+        "config::key_name_byte"
+      ]
     },
     "REQ-OBJ-493": {
       "statement": "A loose object header declares its payload size with exactly the ASCII decimal digits.",
@@ -3318,7 +3419,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/object.rs::header_size_digit",
       "lean_theorem": "RgitSpec.ObjectRecords.size_digit_excludes_header_delimiters",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit colon."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Admit colon.",
+      "anneal_roots": [
+        "object::header_size_digit"
+      ]
     },
     "REQ-OBJ-494": {
       "statement": "Identity names and emails refuse exactly NUL, line feed and the angle brackets.",
@@ -3326,7 +3430,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/object.rs::identity_forbidden_byte",
       "lean_theorem": "RgitSpec.ObjectRecords.identity_admitted_bytes_keep_one_field",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace the closing angle bracket with equals."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Replace the closing angle bracket with equals.",
+      "anneal_roots": [
+        "object::identity_forbidden_byte"
+      ]
     },
     "REQ-OBJ-495": {
       "statement": "Reflog messages copy every byte verbatim except NUL, which ends the message, and space, tab, line feed and carriage return, which collapse.",
@@ -3334,7 +3441,10 @@
       "status": "specified",
       "rust_symbol": "crates/rgit-kernel/src/object.rs::reflog_message_byte",
       "lean_theorem": "RgitSpec.ObjectRecords.reflog_message_byte_is_single_line",
-      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Preserve tab and collapse vertical tab."
+      "notes": "Anneal checks every byte and caller memory preservation. Mutation: Preserve tab and collapse vertical tab.",
+      "anneal_roots": [
+        "object::reflog_message_byte"
+      ]
     },
     "REQ-OBJ-496": {
       "statement": "Config parsing accepts or rejects every byte at a section-header, first-key and later-key position exactly as C Git does, including form feed and comments after a bare key.",
@@ -3885,15 +3995,15 @@
     },
     "REQ-WRITE-980": {
       "statement": "FETCH_HEAD is published only after the pack and the tracking refs it names are visible.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.fetch_head_names_published_refs"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_head_and_fetch_reflog_failpoints_recover_after_lock_removal"
     },
     "REQ-WRITE-983": {
       "statement": "A files tracking ref is renamed only after its fetch reflog line, and that line names objects already visible.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Transport.published_ref_was_logged_first"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::fetch_head_and_fetch_reflog_failpoints_recover_after_lock_removal"
     },
     "REQ-WRITE-984": {
       "statement": "Interrupted FETCH_HEAD, ref-transaction and reflog publication leave whole old or new files and recover after the dead writer's locks are removed.",
@@ -4473,9 +4583,9 @@
     },
     "REQ-MERGE-485": {
       "statement": "When whitespace options leave one side without edits, the merge result is the other side's file.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Merge.unedited_side_yields_other"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::merge_strategies_and_options_match_c_git"
     },
     "REQ-MERGE-486": {
       "statement": "Merge -X ours, theirs and whitespace options, -s ours and the default strategy produce C Git's exit status, tree, parents, index, worktree and merge state across both hashes and reference backends.",
@@ -4599,15 +4709,15 @@
     },
     "REQ-WRITE-485": {
       "statement": "No merge --squash publication cut moves HEAD or writes MERGE_HEAD, and SQUASH_MSG appears only after the squashed index.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Merge.squash_never_moves_head_or_writes_merge_head"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::squash_merge_stages_without_merge_head_and_commit_consumes_squash_msg"
     },
     "REQ-WRITE-486": {
       "statement": "An interrupted squash aborts to the pre-squash view from every journaled cut, and continues to the completed view once the index is published.",
-      "tier": "lean_spec",
-      "status": "proven",
-      "lean_theorem": "RgitSpec.Merge.squash_recovery_converges"
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::interrupted_squash_recovers_with_continue_or_abort"
     },
     "REQ-WRITE-487": {
       "statement": "Merge --squash stages C Git's index, worktree, SQUASH_MSG and conflict list without MERGE_HEAD; commit consumes SQUASH_MSG into C Git's single-parent commit, and commit or reset removes the squash messages.",
@@ -5755,7 +5865,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.push_scheme",
       "rust_symbol": "crates/rgit-kernel/src/transport.rs::push_scheme",
-      "notes": "Anneal CI must inspect the receipt and reject transport-push-scheme-mutant.json. Kernel coverage includes push_allowlist_excludes_daemon_and_unknown_tags."
+      "notes": "Anneal CI must inspect the receipt and reject transport-push-scheme-mutant.json. Kernel coverage includes push_allowlist_excludes_daemon_and_unknown_tags.",
+      "anneal_roots": [
+        "transport::push_scheme"
+      ]
     },
     "REQ-ANNEAL-966": {
       "statement": "Space and bytes 9 through 13 are exactly the whitespace bytes for merge line keys.",
@@ -5763,7 +5876,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.merge_space",
       "rust_symbol": "crates/rgit-kernel/src/merge.rs::space_byte",
-      "notes": "Anneal CI must inspect the receipt and reject merge-space-byte-mutant.json. Kernel coverage includes line_keys_drop_exactly_c_locale_whitespace."
+      "notes": "Anneal CI must inspect the receipt and reject merge-space-byte-mutant.json. Kernel coverage includes line_keys_drop_exactly_c_locale_whitespace.",
+      "anneal_roots": [
+        "merge::space_byte"
+      ]
     },
     "REQ-ANNEAL-967": {
       "statement": "The low three bits of the reftable key suffix encode the value tag independently of the suffix length.",
@@ -5771,7 +5887,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.reftable_suffix",
       "rust_symbol": "crates/rgit-kernel/src/reftable.rs::value_tag",
-      "notes": "Anneal CI must inspect the receipt and reject reftable-value-tag-mutant.json. Kernel coverage includes suffix_tags_and_continuations_partition_the_byte."
+      "notes": "Anneal CI must inspect the receipt and reject reftable-value-tag-mutant.json. Kernel coverage includes suffix_tags_and_continuations_partition_the_byte.",
+      "anneal_roots": [
+        "reftable::value_tag"
+      ]
     },
     "REQ-ANNEAL-968": {
       "statement": "Object ID digits decode ASCII decimal and lowercase a through f to 0 through 15, with 255 for invalid input.",
@@ -5779,7 +5898,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.oid_digit",
       "rust_symbol": "crates/rgit-kernel/src/oid.rs::hex_digit",
-      "notes": "Anneal CI must inspect the receipt and reject oid-hex-digit-mutant.json. Kernel coverage includes oid_digits_use_only_lowercase_hex."
+      "notes": "Anneal CI must inspect the receipt and reject oid-hex-digit-mutant.json. Kernel coverage includes oid_digits_use_only_lowercase_hex.",
+      "anneal_roots": [
+        "oid::hex_digit"
+      ]
     },
     "REQ-ANNEAL-969": {
       "statement": "Path components exclude NUL, slash, colon and backslash. Ref components also reject a leading dot. Tree sorting appends a synthetic slash for directories and NUL otherwise.",
@@ -5787,7 +5909,12 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.component_boundaries",
       "rust_symbol": "crates/rgit-kernel/src/path.rs::forbidden_component_byte",
-      "notes": "Anneal CI must inspect the receipt and reject path-forbidden-component-byte-mutant.json, refname-leading-dot-mutant.json, tree-sort-suffix-mutant.json. Kernel coverage includes interior_path_bytes_exclude_separators_streams_and_nul, ref_components_reject_leading_dots, only_directories_sort_after_a_dot_suffix."
+      "notes": "Anneal CI must inspect the receipt and reject path-forbidden-component-byte-mutant.json, refname-leading-dot-mutant.json, tree-sort-suffix-mutant.json. Kernel coverage includes interior_path_bytes_exclude_separators_streams_and_nul, ref_components_reject_leading_dots, only_directories_sort_after_a_dot_suffix.",
+      "anneal_roots": [
+        "path::forbidden_component_byte",
+        "refname::leading_dot",
+        "tree::sort_suffix"
+      ]
     },
     "REQ-ANNEAL-970": {
       "statement": "Only an ASCII uppercase initial marks an optional index extension.",
@@ -5795,7 +5922,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.optional_extension",
       "rust_symbol": "crates/rgit-kernel/src/index.rs::optional_extension",
-      "notes": "Anneal CI must inspect the receipt and reject index-optional-extension-mutant.json. Kernel coverage includes extension_signatures_require_an_uppercase_initial."
+      "notes": "Anneal CI must inspect the receipt and reject index-optional-extension-mutant.json. Kernel coverage includes extension_signatures_require_an_uppercase_initial.",
+      "anneal_roots": [
+        "index::optional_extension"
+      ]
     },
     "REQ-ANNEAL-971": {
       "statement": "The low two bits of the generation word carry the high time bits. In DAG merge-base marks, bit 2 records coverage independently of the two tip bits.",
@@ -5803,7 +5933,12 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.graph_fields",
       "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::time_high",
-      "notes": "Anneal CI must inspect the receipt and reject commit-graph-time-high-mutant.json, dag-covered-mutant.json. Kernel coverage includes generation_bits_do_not_change_time, covered_ancestors_are_not_best_bases."
+      "notes": "Anneal CI must inspect the receipt and reject commit-graph-time-high-mutant.json, dag-covered-mutant.json. Kernel coverage includes generation_bits_do_not_change_time, covered_ancestors_are_not_best_bases.",
+      "anneal_roots": [
+        "commit_graph::time_high",
+        "dag::covered",
+        "dag::reached_from_both"
+      ]
     },
     "REQ-ANNEAL-972": {
       "statement": "A pack size shift must be below 64 even for a zero digit.",
@@ -5811,7 +5946,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.pack_size_shift",
       "rust_symbol": "crates/rgit-kernel/src/pack.rs::valid_size_shift",
-      "notes": "Anneal CI must inspect the receipt and reject pack-valid-size-shift-mutant.json. Kernel coverage includes size_shifts_never_wrap_or_discard_bits."
+      "notes": "Anneal CI must inspect the receipt and reject pack-valid-size-shift-mutant.json. Kernel coverage includes size_shifts_never_wrap_or_discard_bits.",
+      "anneal_roots": [
+        "pack::valid_size_shift"
+      ]
     },
     "REQ-ANNEAL-973": {
       "statement": "The second base64 sextet before double padding in SSHSIG armor must have its four low bits clear.",
@@ -5819,7 +5957,10 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.double_padding",
       "rust_symbol": "crates/rgit-kernel/src/sshsig.rs::double_padding_bits",
-      "notes": "Anneal CI must inspect the receipt and reject sshsig-double-padding-bits-mutant.json. Kernel coverage includes double_padding_requires_a_canonical_sextet."
+      "notes": "Anneal CI must inspect the receipt and reject sshsig-double-padding-bits-mutant.json. Kernel coverage includes double_padding_requires_a_canonical_sextet.",
+      "anneal_roots": [
+        "sshsig::double_padding_bits"
+      ]
     },
     "REQ-ANNEAL-974": {
       "statement": "Bit 1 of the named ref options requires a HEAD target match and implies a HEAD lock. Logging alone does not require a match.",
@@ -5827,7 +5968,66 @@
       "status": "specified",
       "lean_theorem": "RgitSpec.AnnealBytes.head_target_match",
       "rust_symbol": "crates/rgit-kernel/src/write_plan.rs::requires_head_match",
-      "notes": "Anneal CI must inspect the receipt and reject write-plan-requires-head-match-mutant.json. Kernel coverage includes head_target_match_is_independent_of_logging."
+      "notes": "Anneal CI must inspect the receipt and reject write-plan-requires-head-match-mutant.json. Kernel coverage includes head_target_match_is_independent_of_logging.",
+      "anneal_roots": [
+        "write_plan::requires_head_match"
+      ]
+    },
+    "REQ-ANNEAL-975": {
+      "statement": "Reftable varint bytes carry a continuation flag and seven payload bits.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "reftable::varint_continues",
+        "reftable::varint_digit"
+      ],
+      "notes": "Only the per-byte decomposition is selected. The variable-length decoder remains outside the unit."
+    },
+    "REQ-ANNEAL-976": {
+      "statement": "For every pair of u64 inputs, return the earlier pack record position at or beyond byte 12 whose sum with the distance equals the current offset, or zero if no such position exists.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pack::checked_delta_base"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/pack.rs::checked_delta_base",
+      "notes": "The public adapter translates zero to InvalidPackOffset. The selected scalar routine owns all bounds and arithmetic."
+    },
+    "REQ-PATH-673": {
+      "statement": "Component validation agrees with the Lean model for every interior and final byte in representative names and an alias corpus.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::component_acceptance"
+    },
+    "REQ-DAG-673": {
+      "statement": "The kernel and Lean return identical best-base sets for every pair of tips in every four-node ordered DAG.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::all_four_node_best_bases"
+    },
+    "REQ-IDX-673": {
+      "statement": "Index insertion matches Lean on all canonical stage sets, preserving neighbors and replacing the requested mode.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::canonical_stage_insertion"
+    },
+    "REQ-REFTABLE-673": {
+      "statement": "The wire prefix lengths match Lean through two restarts and all fixture keys can be sought in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::block_prefixes_and_seek"
+    },
+    "REQ-REFTABLE-674": {
+      "statement": "Three-table compaction agrees with Lean for all absence, value and deletion combinations at one key.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::compaction_with_tombstones"
+    },
+    "REQ-OBJ-673": {
+      "statement": "The typed pack delta adapter matches widened arithmetic at small and maximal offsets and distances.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/model_bridge.rs::delta_base_matches_widened_arithmetic"
     }
   }
 }

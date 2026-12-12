@@ -33,13 +33,15 @@ def WindowsAlias (c : Component) : Prop :=
   folded = dotGit ∨ folded = shortGit
 
 def HfsAlias (c : Component) : Prop :=
-  (stripHfsIgnorables c).map asciiLower = dotGit
+  let folded := (stripHfsIgnorables c).map asciiLower
+  folded = dotGit ∨ folded = shortGit
 
 /-- Components are already split at slash. The colon guard also excludes
 Windows alternate data streams. Trailing dots/spaces must not hide a traversal
 component or a spelling of the repository metadata directory. -/
 def SafeComponent (c : Component) : Prop :=
-  c ≠ [] ∧ c ≠ [46] ∧ c ≠ [46, 46] ∧ trimWindowsSuffix c ≠ [] ∧
+  c ≠ [] ∧ c.getLast? ≠ some 46 ∧ c.getLast? ≠ some 32 ∧
+  stripHfsIgnorables c ∉ [[], [46], [46, 46]] ∧
   0 ∉ c ∧ 47 ∉ c ∧ 92 ∉ c ∧ 58 ∉ c ∧ ¬ WindowsAlias c ∧ ¬ HfsAlias c
 
 instance (c : Component) : Decidable (SafeComponent c) := by
@@ -78,6 +80,11 @@ theorem cross_platform_examples :
     checkPath [[46, 71, 73, 84, 46, 32]] = false ∧
     checkPath [[71, 73, 84, 126, 49]] = false ∧
     checkPath [[46, 71, 0xe2, 0x80, 0x8d, 73, 84]] = false ∧
+    checkPath [[102, 111, 111, 46]] = false ∧
+    checkPath [[102, 111, 111, 32]] = false ∧
+    checkPath [[0xef, 0xbb, 0xbf]] = false ∧
+    checkPath [[46, 46, 0xe2, 0x80, 0x8d]] = false ∧
+    checkPath [[103, 105, 116, 126, 49, 0xef, 0xbb, 0xbf]] = false ∧
     checkPath [[255], [97]] = true := by
   decide
 

@@ -7,7 +7,7 @@ different claims about the same behavior.
 | Tier | Evidence | Execution |
 | --- | --- | --- |
 | 1. Git requirements and recovery model | Lean kernel checks on standalone models in `formal/spec/`, plus `formal/spec/requirements.json` traceability | Pinned Lean 4 toolchain locally and in CI |
-| 2. Rust kernel refinement | Anneal Profile v2 proofs over captured `rgit-kernel` MIR in `formal/anneal/`, inspected v3 receipts, and negative mutation results | Pinned Google Anneal `0.2.0-alpha` on `x86_64-unknown-linux-gnu` |
+| 2. Rust kernel refinement | Anneal Profile v2 proofs over captured `rgit-kernel` MIR in `formal/anneal/`, inspected v3 receipts, and negative mutation results | Pinned Google Anneal `0.2.0-alpha.16` on `x86_64-unknown-linux-gnu` |
 | 3. Filesystem and interoperability | Native crash, concurrency, APFS mmap, and black-box C Git oracles for `fsx`, core and CLI | Native Linux, macOS/APFS, and Windows/NTFS CI |
 
 ## Tier 1. Model the requirements in Lean 4
@@ -26,9 +26,9 @@ different claims about the same behavior.
    | `RgitSpec.Object` | Object kind, length framing, SHA-1/SHA-256 identity, reachability, and objects before names. |
    | `RgitSpec.Dag` | Acyclic finite ancestry, sound topological ordering, and completeness and maximality of best common ancestors. |
    | `RgitSpec.PathSafety` | Native relative path validation, including empty, dot and parent components, NUL, separator policy, and platform-specific `.git` aliases. Model confinement under a no-follow anchored resolver. |
-   | `RgitSpec.Index` | Strict `(path bytes, stage)` ordering, stage-zero exclusivity, permitted modes and index v2/v3 framing. |
-   | `RgitSpec.WriteLifecycle` | Preflight before writes, object sync before locking, identity and CAS while locked, reflog append, rename, and directory sync. At every crash cut, published files are wholly old or new, published names refer to available durable objects under the model assumptions, and no foreign lock is published or removed. Model partially logged, logged-but-unpublished, and published-but-unsynced outcomes. |
-   | `RgitSpec.Reftable` | Prefix-compression and restart-table round trips, ordered unique keys, monotonic update indices across stacked tables, and acknowledged-update retention through compaction and recovery. |
+   | `RgitSpec.Index` | Strict `(path bytes, stage)` ordering, stage-zero exclusivity, and permitted modes after decoding. Rust tests cover binary framing. |
+   | `RgitSpec.WriteLifecycle` | Preflight before writes, object sync before locking, identity and CAS while locked, reflog append, rename, and directory sync. At every crash cut, published files are wholly old or new, published names refer to available durable objects under the model assumptions, and no foreign lock is published or removed. Partial log writes and syscall atomicity require native testing. |
+   | `RgitSpec.Reftable` | Key prefix round trips with explicit restart markers and newest-record retention through compaction. Stack ordering is a premise. Publication recovery requires native tests. |
 
 3. Run `(cd formal/spec && lake build)` with the checked-in Lean toolchain.
    Audit the transitive axiom dependencies of every ledger theorem, using
@@ -37,7 +37,7 @@ different claims about the same behavior.
    axiom, or dependency on `sorryAx`, including in helper declarations.
 4. Update `formal/spec/requirements.json` in the same change. Use stable IDs such
    as `REQ-OBJ-001`, `REQ-DAG-001`, `REQ-PATH-001`, `REQ-IDX-001`,
-   `REQ-WRITE-001`, `REQ-REFTABLE-001`, `REQ-APFS-001`, and `REQ-WIN-001`.
+   `REQ-WRITE-001`, `REQ-REFTABLE-001` and `REQ-APFS-001`.
    Each entry identifies its tier (`lean_spec`, `anneal_mir`, or `os_oracle`),
    the exact `lean_theorem` and/or `rust_symbol` for the evidence at that tier,
    and a `status` of `specified`, `proven`, or `tested`. Use qualified
@@ -46,14 +46,32 @@ different claims about the same behavior.
    of previously proven or tested coverage. Keep unverified obligations
    recorded as `specified`.
 
+The ledger counts evidence by kind. A proven row is a statement about a
+model. A tested row must resolve to a Rust test or registered case. Symbol
+resolution cannot establish test quality, platform availability or execution.
+For each `anneal_mir` row, list sorted `anneal_roots` from the request.
+The union must equal the selection. These rows remain specified until the
+separate Linux job supplies evidence for the exact revision.
+
+CI passes `--base-ref` to protect statements and existing evidence on tested
+and proven rows. When replacing a weak model claim with a test, preserve its
+ID and statement and record the old theorem, new test and rationale under
+`from`, `to` and `reason` in `formal/spec/evidence_changes.json`. Review
+these entries as evidence reductions. They apply only to that exact
+proven-to-tested transition. No exemption permits dropping a tested row.
+Use [the model bridge](../formal/spec/README.md) to compare bounded examples
+of path validation, DAG best bases, stage insertion and reftable behavior.
+
 ## Tier 2. Verify the Rust kernel with Anneal
 
-The [selected unit](../formal/anneal/README.md) covers 54 byte functions
-across 19 kernel modules. Each proof checks all 256 inputs, the exact return
-value and preservation of caller memory. The 54 Rust mutations exercise one
-site per root. CI partitions the full run into four shards of 14, 14, 13 and
-13 mutations. A local dry run checks the partition and mutation sites. Only
-the Linux verifier produces evidence of proof acceptance or rejection.
+The [selected unit](../formal/anneal/README.md) contains 54 byte functions
+checked on all 256 inputs and the pack delta base calculation over two
+unrestricted unsigned 64-bit words. The obligations include exact return and
+unchanged caller memory. The typed pack error adapter, pack decoding,
+publication planner and I/O remain outside this unit. The four mutation
+shards cover 57 changes, including three delta boundary errors. A dry run
+checks coverage and sites. Only Linux verification establishes acceptance or
+rejection for captured MIR.
 
 ### Kernel coding rules
 
@@ -76,8 +94,7 @@ the Linux verifier produces evidence of proof acceptance or rejection.
 ### Verify and inspect
 
 1. Run the verifier on native x86-64 Linux or an equivalent Linux runner.
-   Use the pinned `0.2.0-alpha` toolchain from the approved Google Anneal
-   checkout (`~/github/anneal` for local development). Record the exact
+   Use the pinned `0.2.0-alpha.16` toolchain installed as in the Anneal workflow. Record the exact
    Anneal revision and capture, rustc, sysroot and Lean toolchain identities.
    Use the pinned CI configuration for all baseline and mutation runs.
 2. For each unit under `formal/anneal/`, write `Specs.lean`, `Proof.lean`,
@@ -94,11 +111,14 @@ the Linux verifier produces evidence of proof acceptance or rejection.
    directory. The directory containing both outputs must exist.
 
    ```sh
-   cargo anneal verify --request formal/anneal/<unit>/request.json \
-     --receipt-out <receipt.json> --artifacts <new-artifact-directory>
-   cargo anneal inspect <receipt.json> \
-     --allow-anneal-unstable=mir_ast,mir_semantics,refinement \
-     --unknown-fields deny --verify-artifacts <new-artifact-directory>
+   mkdir -p target/anneal-receipts
+   cargo anneal verify --request formal/anneal/request.json \
+     --receipt-out target/anneal-receipts/kernel.json --artifacts target/anneal-artifacts
+   cargo anneal inspect target/anneal-receipts/kernel.json \
+     --verify-artifacts target/anneal-artifacts --require-exact-artifacts \
+     --unknown-fields deny --require-untainted --require-containment \
+     --require-kernel-replay 1 --allowed-axioms Classical.choice,Quot.sound,propext
+   python3 formal/anneal/check_receipt.py target/anneal-receipts/kernel.json
    ```
 
 4. Require Receipt Schema v3, `mir-profile-v2`, the expected x86-64 Linux
@@ -107,14 +127,15 @@ the Linux verifier produces evidence of proof acceptance or rejection.
    Check covered roots, theorem and specification closure, source and
    artifact digests, toolchain provenance, exclusions, assumptions, and
    deferred obligations against the ledger and PR. Require empty taints
-   and no unexpected exclusions, axiom or feature admissions. The
-   inspection allowlist admits the three named experimental Anneal
-   semantics, including `refinement` for envelope roots. CI must refuse
+   and no unexpected exclusions, axiom or feature admissions. Inspection requires
+   containment, at least one replay kernel and only the standard Lean axioms
+   `Classical.choice`, `Quot.sound` and `propext` in the audit. A separate check compares selected
+   body IDs, capture settings and Rust file digests to the checkout. CI must refuse
    `--allow-sorry-in-proof`, unpinned Lean, unsandboxed elaboration, assumed
    stubs and other verification relaxations. Keep baseline receipts and
-   retained artifacts with the CI run. Review assurance changes against the
+   retained artifacts with the CI run for seven days. Review assurance changes against the
    previous receipt when replacing evidence. CI verifies every `main` push
-   and every pull request that changes an Anneal input; see
+   and every pull request that changes an Anneal input under the
    [CI path gates](ci.md#ordering-and-path-gates).
 
 The [pinned Anneal alpha guide](https://github.com/google/anneal/blob/7661de86150356a69dab18e3c8be57418b61fc76/docs/alpha.md)
@@ -137,7 +158,7 @@ validator, or omit the durable-object precondition in a publication planner.
    implementation. Replay the same specification, proof, root selection,
    toolchain and flags. Use fresh receipt and artifact paths.
 3. Require `cargo anneal verify` to exit 1 and confirm the failure is at the
-   affected proof obligation. A build error, unsupported-MIR rejection,
+   expected Proof.lean line with the root-specific reduction diagnostic. A build error, unsupported-MIR rejection,
    operational failure or timeout leaves the gate unsatisfied.
 4. Record the requirement ID, mutation diff or deterministic recipe, command,
    failing obligation and exit code in the PR and retain the log. Restore

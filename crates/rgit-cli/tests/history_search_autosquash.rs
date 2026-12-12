@@ -760,6 +760,15 @@ fn autosquash_interrupted_publication_restarts_without_repeating_fold() -> Resul
                 check(a, &["rebase", "--continue"], 128)?;
                 assert_eq!(fs::read(&stale)?, contents);
                 fs::remove_file(stale)?;
+                // Refuse a third tip on either side of the pending fold.
+                let prior = rev(a, "HEAD")?;
+                git(a, &["update-ref", "HEAD", "base"])?;
+                check(a, &["rebase", "--continue"], 128)?;
+                assert_eq!(rev(a, "HEAD")?, rev(a, "base")?);
+                git(
+                    a,
+                    &["update-ref", "HEAD", std::str::from_utf8(&prior)?.trim()],
+                )?;
                 check(a, &["rebase", "--continue"], 0)?;
                 assert_eq!(rev(a, "HEAD")?, rev(b, "HEAD")?);
             }

@@ -422,6 +422,55 @@ fn apply_refuses_each_unsafe_path_without_publication() -> Result {
 
 #[cfg(debug_assertions)]
 #[test]
+fn apply_and_am_preserve_foreign_journal_state() -> Result {
+    for hash in FORMATS {
+        for mailbox in [false, true] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            init(root, hash, "files")?;
+            for message in ["ancestor", "old", "new"] {
+                fs::write(root.join("tracked"), format!("{message}\n"))?;
+                commit(root, message)?;
+            }
+            let foreign = rev(root, "HEAD~2")?;
+            let (args, cut, input) = if mailbox {
+                (
+                    vec!["am"],
+                    "am.commit-prepared",
+                    git(root, &["format-patch", "-1", "--stdout"])?,
+                )
+            } else {
+                (
+                    vec!["apply", "--index"],
+                    "apply.journal-published",
+                    git(root, &["diff", "HEAD^", "HEAD"])?,
+                )
+            };
+            git(root, &["reset", "--hard", "HEAD^"])?;
+            pipe(
+                rgit_command(root).env("RGIT_FAILPOINT", format!("{cut}:error")),
+                &args,
+                &input.stdout,
+                128,
+            )?;
+            if mailbox {
+                assert!(root.join(".git/rebase-apply/rgit-state").is_file());
+                git(root, &["update-ref", "HEAD", &foreign])?;
+                rg(root, &["am", "--continue"], b"", 128)?;
+                assert_eq!(rev(root, "HEAD")?, foreign);
+            } else {
+                assert!(root.join(".git/rgit-apply").is_file());
+                fs::write(root.join("tracked"), b"concurrent edit")?;
+                rg(root, &["apply"], b"", 128)?;
+                assert_eq!(fs::read(root.join("tracked"))?, b"concurrent edit");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn interrupted_apply_and_am_recover_from_each_publication_phase() -> Result {
     for hash in FORMATS {
         let fixture = tempfile::tempdir()?;

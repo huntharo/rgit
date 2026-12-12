@@ -11,6 +11,8 @@ import sys
 
 SPEC = Path(__file__).resolve().parent
 REPO = SPEC.parent.parent
+REQUEST = REPO / "formal/anneal/request.json"
+CHANGES = SPEC / "evidence_changes.json"
 LEDGER = "formal/spec/requirements.json"
 FAMILIES = {
     "OBJ", "DAG", "PATH", "IDX", "WRITE", "REFTABLE", "FS", "APFS", "TRANSPORT", "MERGE",
@@ -60,7 +62,7 @@ def verify_source():
                     raise ValueError(f"{path.relative_to(REPO)}:{line_number}: forbidden {match[0]}")
 
 
-def verify_rust_symbol(symbol):
+def verify_rust_symbol(symbol, *, oracle):
     match = RUST_SYMBOL.fullmatch(symbol)
     if match is None:
         raise ValueError(f"expected repository-relative Rust file::function, got {symbol}")
@@ -70,12 +72,30 @@ def verify_rust_symbol(symbol):
     if not re.search(declaration, source, re.MULTILINE):
         raise ValueError(f"missing Rust function {symbol}")
 
+    if oracle and not re.search(
+        rf"(?m)^\s*#\[test\]\s*(?:#\[.*?\]\s*)*{declaration}", source
+    ):
+        # Lifecycle tests register per-driver cases through their shared harness.
+        if not (Path(filename).name in {"lifecycle_write_gates.rs", "lifecycle_failpoints.rs", "fs_hardening.rs"}
+                and re.search(rf"rgit_only!\([^)]*\b{function}\b", source)):
+            raise ValueError(f"expected a Rust test or registered lifecycle case: {symbol}")
+
+
+def selected_roots():
+    request = json.loads(REQUEST.read_text(), object_pairs_hook=unique_fields)
+    roots = request["scope"]["roots"]
+    if not roots or roots != sorted(set(roots)):
+        raise ValueError("expected unique sorted Anneal roots")
+    return set(roots)
+
 
 def validate_entries(entries):
+    roots = selected_roots()
+    bound = set()
     theorems = set()
     oracles = set()
     families = set()
-    allowed = {"statement", "tier", "status", "lean_theorem", "rust_symbol", "notes"}
+    allowed = {"statement", "tier", "status", "lean_theorem", "rust_symbol", "notes", "anneal_roots"}
     for req_id, entry in entries.items():
         match = REQUIREMENT.fullmatch(req_id)
         if match is None or match[1] not in FAMILIES or req_id.endswith("-000"):
@@ -83,13 +103,27 @@ def validate_entries(entries):
         families.add(match[1])
         if not isinstance(entry, dict) or set(entry) - allowed:
             raise ValueError(f"{req_id} has invalid fields")
-        if any(not isinstance(value, str) or not value.strip() for value in entry.values()):
+        if any(not isinstance(value, str) or not value.strip() for key, value in entry.items() if key != "anneal_roots"):
             raise ValueError(f"{req_id} fields must be nonempty strings")
         if not {"statement", "tier", "status"} <= entry.keys():
             raise ValueError(f"{req_id} requires a statement, tier and status")
         tier, status = entry["tier"], entry["status"]
         if status not in STATUS_BY_TIER.get(tier, ()):
             raise ValueError(f"{req_id} has invalid tier/status {tier}/{status}")
+        if tier == "anneal_mir":
+            targets = entry.get("anneal_roots")
+            if (not isinstance(targets, list) or not targets
+                    or not all(isinstance(root, str) and root in roots for root in targets)
+                    or targets != sorted(set(targets))):
+                raise ValueError(f"{req_id} requires unique sorted roots in {REQUEST.name}")
+            symbols = [f"crates/rgit-kernel/src/{root.replace('::', '.rs::')}" for root in targets]
+            if "rust_symbol" in entry and entry["rust_symbol"] not in symbols:
+                raise ValueError(f"{req_id} Rust symbol does not match its Anneal roots")
+            for symbol in symbols:
+                verify_rust_symbol(symbol, oracle=False)
+            bound.update(targets)
+        elif "anneal_roots" in entry:
+            raise ValueError(f"{req_id} only anneal_mir rows can bind roots")
         if status == "specified" and "notes" not in entry:
             raise ValueError(f"{req_id} must identify the outstanding evidence")
         if status == "proven" and "lean_theorem" not in entry:
@@ -100,12 +134,14 @@ def validate_entries(entries):
             if THEOREM.fullmatch(theorem) is None:
                 raise ValueError(f"{req_id} has invalid theorem name {theorem}")
             theorems.add(theorem)
-        if oracle := entry.get("rust_symbol"):
-            verify_rust_symbol(oracle)
+        if tier != "anneal_mir" and (oracle := entry.get("rust_symbol")):
+            verify_rust_symbol(oracle, oracle=True)
             oracles.add(oracle)
     if missing := FAMILIES - families:
         raise ValueError(f"missing required families: {', '.join(sorted(missing))}")
-    return theorems, oracles
+    if roots != bound:
+        raise ValueError(f"unbound Anneal roots: {sorted(roots - bound)}")
+    return theorems, oracles, bound
 
 
 def verify_baseline(entries, base_ref):
@@ -121,13 +157,40 @@ def verify_baseline(entries, base_ref):
     if not location:
         return
     data = subprocess.check_output(["git", "show", f"{commit}:{LEDGER}"], cwd=REPO, text=True)
-    for req_id, previous in read_ledger(data).items():
-        if previous["status"] == "proven" and entries.get(req_id, {}).get("status") != "proven":
-            raise ValueError(f"{req_id} lost its proven status relative to {commit}")
+    changes = json.loads(CHANGES.read_text(), object_pairs_hook=unique_fields)
+    check_transitions(read_ledger(data), entries, changes)
+
+
+def check_transitions(baseline, entries, changes):
+    for req_id, previous in baseline.items():
+        if previous["status"] not in {"tested", "proven"}:
+            continue
+        current = entries.get(req_id, {})
+        if current.get("statement") != previous["statement"]:
+            raise ValueError(f"{req_id} removed or changed its contract")
+        if (current.get("status") == previous["status"]
+                and all(current.get(field) == previous[field]
+                        for field in ("lean_theorem", "rust_symbol") if field in previous)):
+            continue
+        # Explicit, one-way reviewed demotions only. A historical exception
+        # cannot subsequently excuse dropping the test or changing its symbol.
+        change = changes.get(req_id, {})
+        if (previous["status"] == "proven" and current.get("status") == "tested"
+                and change.get("from") == previous["lean_theorem"]
+                and change.get("to") == current["rust_symbol"]
+                and isinstance(change.get("reason"), str) and change["reason"].strip()):
+            continue
+        raise ValueError(f"{req_id} lost or replaced {previous['status']} evidence")
 
 
 def audit(theorems):
     subprocess.run(["lake", "build", "RgitSpec.Audit"], cwd=SPEC, check=True)
+    vectors = subprocess.check_output(
+        ["lake", "env", "lean", "-DwarningAsError=true", "--run", "Bridge.lean"],
+        cwd=SPEC, text=True,
+    )
+    if vectors != (SPEC / "model-vectors.txt").read_text(encoding="utf-8"):
+        raise ValueError("stale model vectors: run lake env lean --run Bridge.lean > model-vectors.txt in formal/spec")
     commands = ["import RgitSpec.Audit", ""]
     commands += [f"#audit_theorem {name}" for name in sorted(theorems)]
     subprocess.run(
@@ -138,19 +201,25 @@ def audit(theorems):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-ref", help="Git revision whose proven requirements must be retained")
+    parser.add_argument("--base-ref", help="Git revision whose tested and proven requirements must be retained")
     args = parser.parse_args()
     try:
         verify_source()
         entries = read_ledger((REPO / LEDGER).read_text(encoding="utf-8"))
-        theorems, oracles = validate_entries(entries)
+        theorems, oracles, bound = validate_entries(entries)
         verify_baseline(entries, args.base_ref)
         audit(theorems)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"spec audit failed: {error}", file=sys.stderr)
         return 1
-    print(f"Verified {len(entries)} requirements, {len(theorems)} Lean theorems and "
-          f"{len(oracles)} Rust oracle symbols. All model declarations passed the axiom audit.")
+    def count(status):
+        return sum(entry["status"] == status for entry in entries.values())
+
+    print(f"{len(entries)} requirements: {count('proven')} Lean model proofs, "
+          f"{count('tested')} Rust test/oracle rows, {count('specified')} specified. "
+          f"{len(bound)} Anneal MIR-bound roots (request only). "
+          f"Axiom audit passed for {len(theorems)} named theorems. "
+          f"Located {len(oracles)} distinct oracle symbols. Test execution and MIR receipts are separate.")
     return 0
 
 

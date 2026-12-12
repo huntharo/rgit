@@ -17,14 +17,4 @@ theorem generation_advances_before_saturation (parent maximumParent : Nat)
   unfold generation
   omega
 
-/-- A packed copy is available only after both its contents and name are durable. -/
-def survives (loose packSynced indexPublished pruneRequested : Bool) : Bool :=
-  let packed := packSynced && indexPublished
-  packed || (loose && !(pruneRequested && packed))
-
-theorem loose_copy_survives_publication_interruptions
-    (packSynced indexPublished pruneRequested : Bool) :
-    survives true packSynced indexPublished pruneRequested = true := by
-  cases packSynced <;> cases indexPublished <;> cases pruneRequested <;> rfl
-
 end RgitSpec.CommitGraph
