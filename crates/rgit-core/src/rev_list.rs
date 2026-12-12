@@ -5,6 +5,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use crate::history_filter::{Filter, FilterOptions};
 use crate::inspection::{InspectionObjects, decode_tree, object_link, store_corrupt};
 use crate::log_show::Commit;
+use crate::store::commit_graph::WalkGraph;
 use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::TreeMode;
 
@@ -399,7 +400,24 @@ struct Tip {
     side: Side,
 }
 
-type Pending = BinaryHeap<(i64, Reverse<usize>, ObjectId, Side)>;
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Visit {
+    Row(u32),
+    Object(ObjectId),
+}
+
+type Pending = BinaryHeap<(i64, Reverse<usize>, Visit, Side)>;
+
+#[derive(Debug)]
+struct StaleGraph;
+
+impl std::fmt::Display for StaleGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("commit-graph disagrees with commit")
+    }
+}
+
+impl std::error::Error for StaleGraph {}
 
 pub(crate) struct CommitNode {
     pub(crate) parents: Vec<ObjectId>,
@@ -419,6 +437,10 @@ pub(crate) struct QueryWalk {
     missing: MissingAction,
     missing_commits: Vec<ObjectId>,
     pub(crate) nodes: HashMap<ObjectId, CommitNode>,
+    graph: WalkGraph,
+    checked: HashSet<u32>,
+    visited: Vec<bool>,
+    rows: usize,
     edges: usize,
     limits: GraphLimits,
     hash: crate::store::HashKind,
@@ -433,6 +455,10 @@ impl QueryWalk {
             missing: MissingAction::Error,
             missing_commits: Vec::new(),
             nodes: HashMap::new(),
+            graph: WalkGraph::default(),
+            checked: HashSet::new(),
+            visited: Vec::new(),
+            rows: 0,
             edges: 0,
             limits,
             hash: repo.object_hash(),
@@ -440,7 +466,7 @@ impl QueryWalk {
     }
 
     pub(crate) fn node(&mut self, id: ObjectId) -> Result<&CommitNode, Error> {
-        let count = self.nodes.len();
+        let count = self.nodes.len() + self.rows;
         Ok(match self.nodes.entry(id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -481,17 +507,114 @@ impl QueryWalk {
         })
     }
 
+    // Check every tip, including negative tips and each ODB-to-graph
+    // transition. A mismatch invalidates the entire walk, even if earlier
+    // tips already contributed to exclusions or output.
+    fn check_row(&mut self, pos: u32, data: &[u8]) -> Result<(), Error> {
+        let commit = Commit::parse(data, self.hash)?;
+        if self.graph.time(pos) != commit.committer.seconds
+            || self.graph.tree(pos)? != commit.tree.oid()
+            || !self
+                .graph
+                .parents(pos)
+                .iter()
+                .map(|&p| self.graph.id(p))
+                .eq(commit.parents.iter().map(|id| id.oid()))
+        {
+            return Err(Error::Other(Box::new(StaleGraph)));
+        }
+        self.checked.insert(pos);
+        Ok(())
+    }
+
+    fn enter(&mut self, id: ObjectId) -> Result<Visit, Error> {
+        let Some(pos) = self.graph.position(id.oid()) else {
+            return Ok(Visit::Object(id));
+        };
+        if !self.checked.contains(&pos) && !self.visited[pos as usize] {
+            let (actual, data) = self.objects.read(id)?;
+            if actual != ObjectKind::Commit {
+                return Err(Error::UnexpectedKind {
+                    expected: ObjectKind::Commit,
+                    actual,
+                });
+            }
+            self.check_row(pos, &data)?;
+        }
+        Ok(Visit::Row(pos))
+    }
+
+    fn visit_row(&mut self, pos: u32) -> Result<(), Error> {
+        if !std::mem::replace(&mut self.visited[pos as usize], true) {
+            self.rows += 1;
+            if self.nodes.len() + self.rows > self.limits.max_commits {
+                return Err(Error::GraphLimit {
+                    resource: "commits",
+                    limit: self.limits.max_commits,
+                });
+            }
+            self.edges += self.graph.parents(pos).len();
+            if self.edges > self.limits.max_parent_links {
+                return Err(Error::GraphLimit {
+                    resource: "parent links",
+                    limit: self.limits.max_parent_links,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn id(&self, visit: Visit) -> ObjectId {
+        match visit {
+            Visit::Row(pos) => self.graph.id(pos).into(),
+            Visit::Object(id) => id,
+        }
+    }
+
+    fn summary(&self, id: ObjectId) -> Result<(i64, usize), Error> {
+        if let Some(pos) = self.graph.position(id.oid()) {
+            return Ok((self.graph.time(pos), self.graph.parents(pos).len()));
+        }
+        let node = self
+            .nodes
+            .get(&id)
+            .ok_or_else(|| store_corrupt("missing selected commit"))?;
+        Ok((node.time, node.parents.len()))
+    }
+
+    fn tree(&mut self, id: ObjectId) -> Result<ObjectId, Error> {
+        if let Some(pos) = self.graph.position(id.oid()) {
+            self.visit_row(pos)?;
+            return Ok(self.graph.tree(pos)?.into());
+        }
+        Ok(self.node(id)?.tree)
+    }
+
     pub(crate) fn reachable(
         &mut self,
         roots: impl IntoIterator<Item = ObjectId>,
     ) -> Result<HashSet<ObjectId>, Error> {
         let mut reached = HashSet::new();
-        let mut pending: Vec<_> = roots.into_iter().collect();
-        while let Some(id) = pending.pop() {
+        let mut pending = roots.into_iter().map(Visit::Object).collect::<Vec<_>>();
+        while let Some(next) = pending.pop() {
             #[cfg(test)]
             REACHABILITY_WORK.with(|work| work.set(work.get() + 1));
-            if reached.insert(id) {
-                pending.extend(&self.node(id)?.parents);
+            let id = self.id(next);
+            if !reached.insert(id) {
+                continue;
+            }
+            match if let Visit::Object(id) = next {
+                self.enter(id)?
+            } else {
+                next
+            } {
+                Visit::Row(pos) => {
+                    self.visit_row(pos)?;
+                    pending.extend(self.graph.parents(pos).iter().copied().map(Visit::Row));
+                }
+                Visit::Object(id) => {
+                    pending.extend(self.node(id)?.parents.iter().copied().map(Visit::Object));
+                }
             }
         }
         Ok(reached)
@@ -531,34 +654,67 @@ impl QueryWalk {
         equivalent: &HashSet<ObjectId>,
     ) -> Result<Vec<ListedCommit>, Error> {
         let mut seen = HashSet::new();
+        let mut marked = vec![false; self.graph.len()];
         let mut pending = Pending::new();
         let mut serial = 0usize;
-        let mut insert = |walk: &mut Self, pending: &mut Pending, id, side| {
-            if !excluded.contains(&id) && seen.insert(id) {
-                if walk.missing != MissingAction::Error && !walk.present(id)? {
-                    walk.missing_commits.push(id);
-                    return Ok(());
-                }
-                pending.push((walk.node(id)?.time, Reverse(serial), id, side));
-                serial += 1;
+        let mut insert = |walk: &mut Self, pending: &mut Pending, next, side| {
+            let id = walk.id(next);
+            if !excluded.is_empty() && excluded.contains(&id) {
+                return Ok(());
             }
+            let next = match next {
+                Visit::Object(id) => walk.enter(id)?,
+                row => row,
+            };
+            let time = match next {
+                Visit::Row(pos) => {
+                    if std::mem::replace(&mut marked[pos as usize], true) {
+                        return Ok(());
+                    }
+                    walk.visit_row(pos)?;
+                    walk.graph.time(pos)
+                }
+                Visit::Object(id) => {
+                    if !seen.insert(id) {
+                        return Ok(());
+                    }
+                    if walk.missing != MissingAction::Error && !walk.present(id)? {
+                        walk.missing_commits.push(id);
+                        return Ok(());
+                    }
+                    walk.node(id)?.time
+                }
+            };
+            pending.push((time, Reverse(serial), next, side));
+            serial += 1;
             Ok::<_, Error>(())
         };
-        let mut result = Vec::new();
         let limit = options.max_count.unwrap_or(usize::MAX);
+        // The CLI shares this result with --count. Avoid doubling the
+        // output buffer for a full traversal of a large indexed history.
+        let capacity = if excluded.is_empty() && !options.first_parent && filter.is_none() {
+            self.graph.len().min(limit).min(self.limits.max_commits)
+        } else {
+            0
+        };
+        let mut result = Vec::with_capacity(capacity);
         if limit == 0 {
             return Ok(result);
         }
         for tip in tips {
-            insert(self, &mut pending, tip.id, tip.side)?;
+            insert(self, &mut pending, Visit::Object(tip.id), tip.side)?;
         }
         let mut skip = options.skip;
-        while let Some((time, _, id, side)) = pending.pop() {
+        while let Some((time, _, next, side)) = pending.pop() {
             if filter.as_ref().is_some_and(|(f, _)| f.too_old(time)) {
                 continue;
             }
-            let mut parents = self.node(id)?.parents.clone();
-            let mut selected = options.selects_parent_count(parents.len());
+            let id = self.id(next);
+            let count = match next {
+                Visit::Row(pos) => self.graph.parents(pos).len(),
+                Visit::Object(id) => self.nodes[&id].parents.len(),
+            };
+            let mut selected = options.selects_parent_count(count);
             if selected && let Some((f, needs_commit)) = &mut filter {
                 selected = f.within_upper_bound(time);
                 if selected && *needs_commit {
@@ -583,10 +739,16 @@ impl QueryWalk {
                     }
                 }
             }
-            if options.first_parent {
-                parents.truncate(1);
-            }
-            for parent in parents {
+            let follow = if options.first_parent {
+                count.min(1)
+            } else {
+                count
+            };
+            for i in 0..follow {
+                let parent = match next {
+                    Visit::Row(pos) => Visit::Row(self.graph.parents(pos)[i]),
+                    Visit::Object(id) => Visit::Object(self.nodes[&id].parents[i]),
+                };
                 insert(self, &mut pending, parent, side)?;
             }
         }
@@ -611,10 +773,7 @@ impl QueryWalk {
         }
         let mut skip = options.skip;
         for entry in list {
-            let (time, parent_count) = {
-                let node = self.node(entry.id)?;
-                (node.time, node.parents.len())
-            };
+            let (time, parent_count) = self.summary(entry.id)?;
             let mut selected = options.selects_parent_count(parent_count)
                 && (!options.left_only || entry.side == Side::Left)
                 && (!options.right_only || entry.side == Side::Right);
@@ -647,12 +806,28 @@ impl QueryWalk {
         Ok(result)
     }
 
-    fn parents_of(&mut self, id: ObjectId, first_parent: bool) -> Result<Vec<ObjectId>, Error> {
-        let mut parents = self.node(id)?.parents.clone();
-        if first_parent {
-            parents.truncate(1);
-        }
-        Ok(parents)
+    /// Selection has already visited these commits. Borrow either source
+    /// so reordering, ancestry and bisection need no per-row ID vector.
+    fn parents_of(
+        &self,
+        id: ObjectId,
+        first_parent: bool,
+    ) -> Result<impl Iterator<Item = ObjectId> + '_, Error> {
+        let (indexed, decoded): (&[u32], &[ObjectId]) =
+            if let Some(pos) = self.graph.position(id.oid()) {
+                (self.graph.parents(pos), &[])
+            } else {
+                let node = self
+                    .nodes
+                    .get(&id)
+                    .ok_or_else(|| store_corrupt("missing selected commit"))?;
+                (&[], &node.parents)
+            };
+        Ok(indexed
+            .iter()
+            .map(|&p| ObjectId::from(self.graph.id(p)))
+            .chain(decoded.iter().copied())
+            .take(if first_parent { 1 } else { usize::MAX }))
     }
 
     /// Keep commits that are a target, have a parent chain inside `list`
@@ -672,18 +847,17 @@ impl QueryWalk {
                 if kept.contains_key(&id) {
                     continue;
                 }
-                let parents = self.parents_of(id, first_parent)?;
+                let mut parents = self.parents_of(id, first_parent)?;
                 if expanded {
                     let value = bottoms.contains(&id)
-                        || parents.iter().any(|parent| {
-                            bottoms.contains(parent) || kept.get(parent).copied().unwrap_or(false)
+                        || parents.any(|parent| {
+                            bottoms.contains(&parent) || kept.get(&parent).copied().unwrap_or(false)
                         });
                     kept.insert(id, value);
                 } else {
                     stack.push((id, true));
                     stack.extend(
                         parents
-                            .into_iter()
                             .filter(|parent| members.contains(parent) && !kept.contains_key(parent))
                             .map(|parent| (parent, false)),
                     );
@@ -712,12 +886,12 @@ impl QueryWalk {
         let mut uninteresting = Vec::new();
         let mut interesting = Vec::new();
         for &id in shown {
-            for parent in self.node(id)?.parents.clone() {
+            for parent in self.parents_of(id, false)? {
                 if listed.contains(&parent) || !seen.insert(parent) {
                     continue;
                 }
                 if excluded.contains(&parent) {
-                    uninteresting.push((self.node(parent)?.time, parent));
+                    uninteresting.push((self.summary(parent)?.0, parent));
                 } else {
                     interesting.push(parent);
                 }
@@ -751,18 +925,17 @@ impl QueryWalk {
             .enumerate()
             .map(|(index, entry)| (entry.id, index))
             .collect();
+        let mut offsets = vec![0];
         let mut parents = Vec::with_capacity(list.len());
         let mut indegree = vec![0usize; list.len()];
         for entry in &list {
-            let local: Vec<usize> = self
-                .parents_of(entry.id, first_parent)?
-                .iter()
-                .filter_map(|parent| position.get(parent).copied())
-                .collect();
-            for &parent in &local {
-                indegree[parent] += 1;
+            for parent in self.parents_of(entry.id, first_parent)? {
+                if let Some(&index) = position.get(&parent) {
+                    indegree[index] += 1;
+                    parents.push(index);
+                }
             }
-            parents.push(local);
+            offsets.push(parents.len());
         }
         let mut output = Vec::with_capacity(list.len());
         match order {
@@ -771,7 +944,7 @@ impl QueryWalk {
                 stack.reverse();
                 while let Some(index) = stack.pop() {
                     output.push(index);
-                    for &parent in &parents[index] {
+                    for &parent in &parents[offsets[index]..offsets[index + 1]] {
                         indegree[parent] -= 1;
                         if indegree[parent] == 0 {
                             stack.push(parent);
@@ -783,7 +956,7 @@ impl QueryWalk {
                 let mut times = Vec::with_capacity(list.len());
                 for entry in &list {
                     times.push(if order == Order::Date {
-                        self.node(entry.id)?.time
+                        self.summary(entry.id)?.0
                     } else {
                         self.author_time(entry.id)?
                     });
@@ -796,7 +969,7 @@ impl QueryWalk {
                 }
                 while let Some((_, _, index)) = queue.pop() {
                     output.push(index);
-                    for &parent in &parents[index] {
+                    for &parent in &parents[offsets[index]..offsets[index + 1]] {
                         indegree[parent] -= 1;
                         if indegree[parent] == 0 {
                             queue.push((times[parent], Reverse(serial), parent));
@@ -835,10 +1008,14 @@ impl QueryWalk {
         let mut stack = Vec::new();
         let mut work = 0usize;
         let mut best = None;
+        let mut parents = Vec::new();
         for entry in order.iter().rev() {
             let id = entry.id;
-            let mut parents = self.parents_of(id, first_parent)?;
-            parents.retain(|p| weights.contains_key(p));
+            parents.clear();
+            parents.extend(
+                self.parents_of(id, first_parent)?
+                    .filter(|p| weights.contains_key(p)),
+            );
             let weight = match parents.as_slice() {
                 [] => 1,
                 [parent] => weights[parent] + 1,
@@ -854,10 +1031,8 @@ impl QueryWalk {
                         }
                         if visited.insert(node) {
                             stack.extend(
-                                self.nodes[&node]
-                                    .parents
-                                    .iter()
-                                    .filter(|p| weights.contains_key(*p)),
+                                self.parents_of(node, first_parent)?
+                                    .filter(|p| weights.contains_key(p)),
                             );
                         }
                     }
@@ -1284,16 +1459,62 @@ impl Repository {
         limits: GraphLimits,
         filter: Option<(&mut Filter, bool)>,
     ) -> Result<RevList, Error> {
+        let mut filter = filter;
         let mut walk = QueryWalk::new(self, limits)?;
+        if options.paths.is_empty()
+            && !options.rewrite_merges()
+            && options.cherry == PatchEquivalence::Ignore
+            && options.order != Order::AuthorDate
+            && options.missing == MissingAction::Error
+            && filter
+                .as_ref()
+                .is_none_or(|(_, needs_commit)| !needs_commit)
+            && walk.shallow.is_empty()
+            && self.config_bool("core.commitgraph")? != Some(false)
+            && crate::replace::for_reads(&self.inner)?.is_empty()
+            && let Ok(objects) = self.common_anchor()?.sub(b"objects")
+            && let Ok(Some(graph)) = WalkGraph::load(&objects, self.object_hash())
+        {
+            walk.visited.resize(graph.len(), false);
+            walk.graph = graph;
+            let dates = filter.as_mut().map(|(f, _)| (&mut **f, false));
+            match self.rev_list_walk(revisions, options, walk, dates) {
+                Err(Error::Other(err)) if err.is::<StaleGraph>() => {
+                    walk = QueryWalk::new(self, limits)?;
+                }
+                result => return result,
+            }
+        }
+        self.rev_list_walk(revisions, options, walk, filter)
+    }
+
+    fn rev_list_walk(
+        &self,
+        revisions: &[&BStr],
+        options: &RevListOptions,
+        mut walk: QueryWalk,
+        filter: Option<(&mut Filter, bool)>,
+    ) -> Result<RevList, Error> {
+        let limits = walk.limits;
         walk.missing = options.missing;
         let mut tips = Vec::new();
         let mut objects = Vec::new();
         let mut negative_objects = Vec::new();
         let mut exclusions = Vec::new();
         let db = self.inner.object_database()?;
-        let mut reader = crate::store::odb::ReadSession::new(&db);
+        use crate::store::odb::{ObjectDatabase, ReadSession};
+        let mut reader =
+            if walk.graph.len() != 0 && revisions.len() == 1 && !options.has_ref_selectors() {
+                ReadSession::for_graph_tip(&db)
+            } else {
+                ReadSession::new(&db)
+            };
         let mut missing = Vec::new();
-        let mut add = |id: ObjectId, name: &[u8], side, negative: bool| {
+        let mut add = |id: ObjectId,
+                       name: &[u8],
+                       side,
+                       negative: bool,
+                       reader: &mut ReadSession<&ObjectDatabase>| {
             if options.missing != MissingAction::Error && !reader.contains_local(id.oid())? {
                 if !negative && options.missing == MissingAction::Print {
                     missing.push(id);
@@ -1302,6 +1523,9 @@ impl Repository {
             }
             let (oid, object) = reader.peel(id.oid(), None)?;
             if object.kind == ObjectKind::Commit.kernel() {
+                if let Some(pos) = walk.graph.position(oid) {
+                    walk.check_row(pos, &object.data)?;
+                }
                 if negative {
                     exclusions.push(ObjectId::from(oid));
                 } else {
@@ -1344,14 +1568,15 @@ impl Repository {
                 } else {
                     right
                 }))?;
-                add(left, b"", Side::Left, !symmetric)?;
-                add(right, b"", Side::Right, false)?;
+                add(left, b"", Side::Left, !symmetric, &mut reader)?;
+                add(right, b"", Side::Right, false, &mut reader)?;
             } else if let Some(exclude) = raw.strip_prefix(b"^") {
                 add(
                     self.resolve(BStr::new(exclude))?,
                     exclude,
                     Side::Right,
                     true,
+                    &mut reader,
                 )?;
             } else {
                 let name = raw
@@ -1365,14 +1590,16 @@ impl Repository {
                     && id.kind() == self.object_hash()
                 {
                     id
-                } else {
+                } else if raw.contains(&b':') {
                     self.resolve(revision)?
+                } else {
+                    self.inner.resolve_with(raw, &mut reader)?.into()
                 };
-                add(id, name, Side::Right, false)?;
+                add(id, name, Side::Right, false, &mut reader)?;
             }
         }
         for (id, name) in self.history_refs(options)? {
-            add(id, &name, Side::Right, false)?;
+            add(id, &name, Side::Right, false, &mut reader)?;
         }
 
         if options.bisect_refs {
@@ -1386,10 +1613,12 @@ impl Repository {
                     b"",
                     Side::Right,
                     reference.name != b"refs/bisect/bad",
+                    &mut reader,
                 )?;
             }
         }
 
+        drop(reader);
         // A symmetric range excludes the shared ancestors of that pair only.
         for revision in revisions {
             let raw: &[u8] = revision.as_ref();
@@ -1564,7 +1793,7 @@ impl Repository {
             for &id in &edges {
                 negative.push((
                     ListedObject {
-                        id: walk.node(id)?.tree,
+                        id: walk.tree(id)?,
                         name: Vec::new(),
                     },
                     false,
@@ -1576,7 +1805,7 @@ impl Repository {
             for entry in &commits {
                 positive.push((
                     ListedObject {
-                        id: walk.node(entry.id)?.tree,
+                        id: walk.tree(entry.id)?,
                         name: Vec::new(),
                     },
                     false,
@@ -1611,6 +1840,9 @@ impl Repository {
         }
         if !options.objects_edge {
             edges.clear();
+        }
+        if walk.rows != 0 && !matches!(db.covers_graph(&walk.graph, &walk.visited), Ok(true)) {
+            return Err(Error::Other(Box::new(StaleGraph)));
         }
         Ok(RevList {
             bisect,
@@ -1765,6 +1997,83 @@ mod tests {
         eprintln!("MIDX bitmap words combined at n, 2n and 4n commits: {work:?}");
         for pair in work.windows(2) {
             assert!(pair[1] * 2 <= pair[0] * 5, "{work:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_walk_decodes_only_uncovered_commits() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::maintenance::{CommitGraphOptions, SplitStrategy};
+        for size in [16, 64, 256] {
+            let dir = tempfile::tempdir()?;
+            let (repo, ids) = merge_chain(dir.path(), size)?;
+            let run = |expected| -> Result<(), Box<dyn std::error::Error>> {
+                COMMITS_DECODED.set(0);
+                let list = repo.rev_list(
+                    &[BStr::new(b"main")],
+                    &RevListOptions::default(),
+                    GraphLimits::default(),
+                )?;
+                assert!(
+                    list.commits
+                        .iter()
+                        .map(|c| c.id)
+                        .eq(ids.iter().rev().copied())
+                );
+                assert_eq!(COMMITS_DECODED.get(), expected);
+                Ok(())
+            };
+            run(size)?;
+            // Publish a graph with only a prefix, then a second layer.
+            let set_tip = |i: usize| -> Result<(), Box<dyn std::error::Error>> {
+                let out = Command::new("git")
+                    .current_dir(dir.path())
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", dir.path().join("no-global-config"))
+                    .args(["update-ref", "refs/heads/main", &ids[i].to_string()])
+                    .output()?;
+                assert!(out.status.success(), "{out:?}");
+                Ok(())
+            };
+            set_tip(size - 3)?;
+            let options = CommitGraphOptions {
+                split: Some(SplitStrategy::NoMerge),
+                ..Default::default()
+            };
+            repo.write_commit_graph_with(&options)?;
+            set_tip(size - 1)?;
+            run(2)?;
+            repo.write_commit_graph_with(&options)?;
+            run(0)?;
+            for limits in [
+                GraphLimits {
+                    max_commits: size - 1,
+                    ..GraphLimits::default()
+                },
+                GraphLimits {
+                    max_parent_links: 2 * size - 4,
+                    ..GraphLimits::default()
+                },
+            ] {
+                assert!(matches!(
+                    repo.rev_list(&[BStr::new(b"main")], &RevListOptions::default(), limits),
+                    Err(Error::GraphLimit { .. })
+                ));
+            }
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.path().join(".git/config"))?
+                .write_all(b"\n[core]\ncommitGraph = false\n")?;
+            let disabled = Repository::discover(dir.path())?;
+            COMMITS_DECODED.set(0);
+            disabled.rev_list(
+                &[BStr::new(b"main")],
+                &RevListOptions::default(),
+                GraphLimits::default(),
+            )?;
+            assert_eq!(COMMITS_DECODED.get(), size);
         }
         Ok(())
     }

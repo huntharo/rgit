@@ -77,6 +77,7 @@ mod pathspec_magic;
 mod perf_bitmap_clone_diff;
 mod perf_pack_reuse_and_apfs_diff;
 mod perf_parallel_diff_and_walk;
+mod perf_rev_list_commit_graph;
 mod perf_worktree_fd_cache_and_clean;
 mod plumbing_and_reuc;
 mod protocol_v2_push_porcelain_history;

@@ -62,6 +62,150 @@ pub(crate) struct Graph {
     pub(crate) corrected: Vec<u64>,
 }
 
+struct ParentRows {
+    ends: Vec<u32>,
+    edges: Vec<u32>,
+}
+
+impl ParentRows {
+    fn new(count: usize) -> Self {
+        Self {
+            ends: Vec::with_capacity(count),
+            edges: Vec::with_capacity(count),
+        }
+    }
+
+    fn get(&self, i: usize) -> &[u32] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.edges[start as usize..self.ends[i] as usize]
+    }
+}
+
+struct DecodedLayer<'a> {
+    layer: Layer,
+    parents: ParentRows,
+    times: Vec<u64>,
+    data: &'a [u8],
+    levels: Vec<u64>,
+    corrected: Vec<u64>,
+}
+
+impl DecodedLayer<'_> {
+    fn tree(&self, i: usize, hash: HashKind) -> Result<Oid, Error> {
+        let width = hash.byte_len();
+        Oid::from_bytes(hash, &self.data[i * (width + 16)..][..width]).map_err(Into::into)
+    }
+}
+
+/// Indexed by global parent positions, including across split boundaries.
+/// Keep just one copy of each ID and no per-commit heap allocations.
+#[derive(Default)]
+pub(crate) struct WalkGraph {
+    layers: Vec<Layer>,
+    data: Vec<WalkLayer>,
+    layer_of: Vec<u8>,
+}
+
+struct WalkLayer {
+    parents: ParentRows,
+    times: Vec<u64>,
+    trees: Vec<u8>,
+}
+
+impl WalkGraph {
+    pub(crate) fn load(objects: &Anchor, hash: HashKind) -> Result<Option<Self>, Error> {
+        let mut graph = Self::default();
+        let mut base = Graph::default();
+        let mut links = 0usize;
+        let mut append = |raw: &[u8], expected| {
+            let layer = base.decode_layer(hash, raw, expected)?;
+            links += layer.parents.edges.len();
+            if links > crate::GraphLimits::default().max_parent_links {
+                return Err(Error::Limit("commit-graph links"));
+            }
+            let width = hash.byte_len();
+            let mut trees = Vec::with_capacity(layer.times.len() * width);
+            for row in layer.data.chunks_exact(width + 16) {
+                trees.extend_from_slice(&row[..width]);
+            }
+            graph
+                .layer_of
+                .resize(layer.layer.rows().end, base.layers.len() as u8);
+            graph.data.push(WalkLayer {
+                parents: layer.parents,
+                times: layer.times,
+                trees,
+            });
+            if base.layers.is_empty() {
+                base.levels = layer.levels;
+                base.corrected = layer.corrected;
+            } else {
+                base.levels.extend(layer.levels);
+                base.corrected.extend(layer.corrected);
+            }
+            base.layers.push(layer.layer);
+            Ok(())
+        };
+        if let Some(raw) = read_optional(objects, GRAPH, MAX_FILE)? {
+            append(&raw, None)?;
+        } else if let Some(raw) = read_optional(objects, CHAIN, 128 * MAX_LAYERS)? {
+            for id in parse_chain(hash, &raw)? {
+                let bytes = read_optional(objects, &layer_path(id), MAX_FILE)?
+                    .ok_or(Error::Malformed("missing commit-graph chain layer"))?;
+                append(&bytes, Some(id))?;
+            }
+        } else {
+            return Ok(None);
+        }
+        graph.layers = base.layers;
+        Ok(Some(graph))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.layer_of.len()
+    }
+
+    pub(crate) fn position(&self, id: Oid) -> Option<u32> {
+        self.layers.iter().rev().find_map(|layer| {
+            layer
+                .ids
+                .binary_search(&id)
+                .ok()
+                .map(|i| (layer.start + i) as u32)
+        })
+    }
+
+    fn local(&self, pos: u32) -> (usize, usize) {
+        let layer = self.layer_of[pos as usize] as usize;
+        (layer, pos as usize - self.layers[layer].start)
+    }
+
+    pub(crate) fn id(&self, pos: u32) -> Oid {
+        let (layer, i) = self.local(pos);
+        self.layers[layer].ids[i]
+    }
+
+    pub(crate) fn time(&self, pos: u32) -> i64 {
+        let (layer, i) = self.local(pos);
+        self.data[layer].times[i] as i64
+    }
+
+    pub(crate) fn tree(&self, pos: u32) -> Result<Oid, Error> {
+        let (layer, i) = self.local(pos);
+        let hash = self.layers[layer].ids[i].kind();
+        let width = hash.byte_len();
+        Ok(Oid::from_bytes(
+            hash,
+            &self.data[layer].trees[i * width..][..width],
+        )?)
+    }
+
+    pub(crate) fn parents(&self, pos: u32) -> &[u32] {
+        let (layer, i) = self.local(pos);
+        self.data[layer].parents.get(i)
+    }
+}
+
 /// Where the graph a reader uses came from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Source {
@@ -120,6 +264,43 @@ impl Graph {
         raw: &[u8],
         expected: Option<Oid>,
     ) -> Result<(), Error> {
+        let decoded = self.decode_layer(hash, raw, expected)?;
+        let start = decoded.layer.start;
+        for (i, &time) in decoded.times.iter().enumerate() {
+            let row = decoded.parents.get(i);
+            let parents = row
+                .iter()
+                .map(|&p| {
+                    let p = p as usize;
+                    if p >= start {
+                        decoded.layer.ids[p - start]
+                    } else {
+                        self.commits[p].id
+                    }
+                })
+                .collect();
+            self.commits.push(Commit {
+                id: decoded.layer.ids[i],
+                tree: decoded.tree(i, hash)?,
+                parents,
+                time,
+            });
+            self.parents.push(row.to_vec());
+        }
+        self.levels.extend(decoded.levels);
+        self.corrected.extend(decoded.corrected);
+        self.layers.push(decoded.layer);
+        Ok(())
+    }
+
+    // The walk and maintenance readers share all validation. Only the
+    // latter needs to expand global positions into lists of object IDs.
+    fn decode_layer<'a>(
+        &self,
+        hash: HashKind,
+        raw: &'a [u8],
+        expected: Option<Oid>,
+    ) -> Result<DecodedLayer<'a>, Error> {
         let width = hash.byte_len();
         let end = raw
             .len()
@@ -165,7 +346,7 @@ impl Graph {
             return Err(Error::Malformed("commit-graph fanout"));
         }
         let count = oids.len() / width;
-        let start = self.commits.len();
+        let start = self.levels.len();
         let total = start
             .checked_add(count)
             .filter(|&total| total <= MAX_COMMITS && total < NONE as usize)
@@ -188,24 +369,21 @@ impl Graph {
         }
         verify_bloom(get(b"BIDX"), get(b"BDAT"), count)?;
         let mut used = vec![false; extra.len() / 4];
-        let mut rows = Vec::with_capacity(count);
-        let mut trees = Vec::with_capacity(count);
+        let mut rows = ParentRows::new(count);
         let mut times = Vec::with_capacity(count);
-        let mut stored = Vec::with_capacity(count);
         for row in data.chunks_exact(row_len) {
-            trees.push(Oid::from_bytes(hash, &row[..width])?);
             let first = word(row, width)?;
             let second = word(row, width + 4)?;
-            let mut edges = Vec::new();
+            let before = rows.edges.len();
             if first != NONE {
-                edges.push(first);
+                rows.edges.push(first);
             }
             if second != NONE {
                 if first == NONE {
                     return Err(Error::Malformed("commit-graph parent order"));
                 }
                 if second & EDGE == 0 {
-                    edges.push(second);
+                    rows.edges.push(second);
                 } else {
                     let mut at = (second & !EDGE) as usize;
                     loop {
@@ -216,35 +394,34 @@ impl Graph {
                             return Err(Error::Malformed("shared commit-graph EDGE list"));
                         }
                         let edge = word(extra, at * 4)?;
-                        edges.push(edge & !EDGE);
+                        rows.edges.push(edge & !EDGE);
                         if edge & EDGE != 0 {
                             break;
                         }
                         at += 1;
                     }
-                    if edges.len() < 3 {
+                    if rows.edges.len() - before < 3 {
                         return Err(Error::Malformed("short commit-graph EDGE list"));
                     }
                 }
             }
-            if edges.iter().any(|&p| p as usize >= total) {
+            if rows.edges[before..].iter().any(|&p| p as usize >= total) {
                 return Err(Error::Malformed("commit-graph parent position"));
             }
             let high = word(row, width + 8)?;
             times.push((u64::from(high & 3) << 32) | u64::from(word(row, width + 12)?));
-            stored.push(u64::from(high >> 2));
-            rows.push(edges);
+            rows.ends.push(
+                u32::try_from(rows.edges.len()).map_err(|_| Error::Limit("commit-graph links"))?,
+            );
         }
         if used.contains(&false) {
             return Err(Error::Malformed("unused commit-graph EDGE entry"));
         }
-        let (levels, corrected) = self.evaluate(&rows, &times, start)?;
-        if levels
-            .iter()
-            .zip(&stored)
-            .any(|(&level, &stored)| level.min(MAX_LEVEL) != stored)
-        {
-            return Err(Error::Malformed("commit-graph generation number"));
+        let (levels, corrected) = self.evaluate(|i| rows.get(i), &times, start)?;
+        for (&level, row) in levels.iter().zip(data.chunks_exact(row_len)) {
+            if level.min(MAX_LEVEL) != u64::from(word(row, width + 8)? >> 2) {
+                return Err(Error::Malformed("commit-graph generation number"));
+            }
         }
         let generation_data = match get(b"GDA2") {
             Some(offsets) => {
@@ -271,48 +448,32 @@ impl Graph {
             None if get(b"GDO2").is_none() => false,
             None => return Err(Error::Malformed("commit-graph GDO2 without GDA2")),
         };
-        for (i, ((row, tree), time)) in rows.iter().zip(trees).zip(&times).enumerate() {
-            let parents = row
-                .iter()
-                .map(|&p| {
-                    let p = p as usize;
-                    if p >= start {
-                        ids[p - start]
-                    } else {
-                        self.commits[p].id
-                    }
-                })
-                .collect();
-            self.commits.push(Commit {
-                id: ids[i],
-                tree,
-                parents,
-                time: *time,
-            });
-        }
-        self.parents.extend(rows);
-        self.levels.extend(levels);
-        self.corrected.extend(corrected);
-        self.layers.push(Layer {
-            checksum,
-            start,
-            ids,
-            generation_data,
-        });
-        Ok(())
+        Ok(DecodedLayer {
+            layer: Layer {
+                checksum,
+                start,
+                ids,
+                generation_data,
+            },
+            parents: rows,
+            times,
+            data,
+            levels,
+            corrected,
+        })
     }
 
     /// Topological levels and corrected commit dates of new rows whose
     /// global parent positions below `start` are already evaluated.
-    fn evaluate(
+    fn evaluate<'a>(
         &self,
-        rows: &[Vec<u32>],
+        parents: impl Fn(usize) -> &'a [u32],
         times: &[u64],
         start: usize,
     ) -> Result<(Vec<u64>, Vec<u64>), Error> {
         #[cfg(test)]
-        ROWS_EVALUATED.set(ROWS_EVALUATED.get() + rows.len());
-        let n = rows.len();
+        ROWS_EVALUATED.set(ROWS_EVALUATED.get() + times.len());
+        let n = times.len();
         let mut levels = vec![0u64; n];
         let mut corrected = vec![0u64; n];
         let mut state = vec![0u8; n];
@@ -325,7 +486,7 @@ impl Graph {
             stack.push((root, 0));
             while let Some(top) = stack.last_mut() {
                 let (row, next) = *top;
-                if let Some(&parent) = rows[row].get(next) {
+                if let Some(&parent) = parents(row).get(next) {
                     top.1 += 1;
                     if let Some(local) = (parent as usize).checked_sub(start) {
                         match state[local] {
@@ -340,7 +501,7 @@ impl Graph {
                     continue;
                 }
                 let (mut level, mut date) = (0u64, 0u64);
-                for &parent in &rows[row] {
+                for &parent in parents(row) {
                     let parent = parent as usize;
                     let (l, d) = match parent.checked_sub(start) {
                         Some(local) => (levels[local], corrected[local]),
@@ -406,7 +567,7 @@ impl Graph {
             rows.push(row);
         }
         let times: Vec<_> = commits.iter().map(|c| c.time).collect();
-        let (levels, corrected) = self.evaluate(&rows, &times, start)?;
+        let (levels, corrected) = self.evaluate(|i| &rows[i], &times, start)?;
         let oids: Vec<u8> = commits
             .iter()
             .flat_map(|c| c.id.as_bytes().iter().copied())

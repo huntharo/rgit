@@ -83,6 +83,62 @@ impl ObjectDatabase {
         }
     }
 
+    /// Check the existence of all graph rows actually visited. A graph
+    /// checksum cannot tell us if a pack or a loose parent was retired.
+    /// Merge sorted positions with each physical index, then check any
+    /// remainder loose. Unproven coverage requests the ordinary ODB walk.
+    pub(crate) fn covers_graph(
+        &self,
+        graph: &super::commit_graph::WalkGraph,
+        visited: &[bool],
+    ) -> Result<bool, Error> {
+        let mut pending: Vec<_> = (0..graph.len() as u32)
+            .filter(|&pos| visited[pos as usize])
+            .collect();
+        if let Some(catalog) = Catalog::open_with_midx(&self.objects, self.kind, false)? {
+            pending.sort_by_key(|&pos| graph.id(pos));
+            let mut budget = INDEX_BUDGET;
+            for slot in catalog.slots {
+                if pending.is_empty() {
+                    break;
+                }
+                let mut cursor = 0;
+                let hash = Index::visit_ids(
+                    &catalog.pack_dir,
+                    &slot.idx_name,
+                    self.kind,
+                    &mut budget,
+                    |id| {
+                        while let Some(&pos) = pending.get(cursor) {
+                            match graph.id(pos).as_bytes().cmp(id) {
+                                std::cmp::Ordering::Less => cursor += 1,
+                                std::cmp::Ordering::Equal => {
+                                    pending[cursor] = u32::MAX;
+                                    cursor += 1;
+                                    break;
+                                }
+                                std::cmp::Ordering::Greater => break,
+                            }
+                        }
+                    },
+                )?;
+                pack::check_pack_trailer(&catalog.pack_dir, &pack_name(&slot.idx_name)?, hash)?;
+                pending.retain(|&pos| pos != u32::MAX);
+            }
+        }
+        for pos in pending {
+            let path = loose_path(graph.id(pos))?;
+            if !self
+                .objects
+                .lstat(&path)?
+                .is_some_and(|meta| matches!(meta.kind, Kind::File { .. }) && meta.len > 0)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Number of reachable alternate object directories.
     pub(crate) fn alternate_count(&self) -> usize {
         self.alternates.len()
@@ -97,6 +153,8 @@ impl ObjectDatabase {
         // A one-shot read cannot amortize a directory listing. In particular,
         // write workflows repeatedly open a fresh ODB as new shards appear.
         // Probe this one path directly, as for a non-listable directory.
+        // Preserve the public one-shot API's whole-pack corruption contract.
+        session.verify_packs = true;
         session.loose_shards = Some(LooseShards([u64::MAX; 4]));
         session.read(oid)
     }
@@ -214,6 +272,9 @@ impl LooseShards {
 }
 
 pub(crate) struct ReadSession<D> {
+    verify_packs: bool,
+    stream_tip: bool,
+    cached_tip: Option<(Oid, Object)>,
     loose_shards: Option<LooseShards>,
     db: D,
     catalog: Option<Option<Catalog>>,
@@ -293,6 +354,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Self {
             db,
             catalog: None,
+            verify_packs: false,
+            stream_tip: false,
+            cached_tip: None,
             loose_shards: None,
             alternates,
             object_limit,
@@ -462,11 +526,65 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
 
     /// Read a packed object from this repository's own object directory,
     /// without consulting alternates or promisors.
+    /// Resolution and peeling may read the same tip twice. Avoid loading
+    /// an entire MIDX to verify that one object in a graph-backed walk.
+    pub(crate) fn for_graph_tip(db: D) -> Self {
+        let mut session = Self::new(db);
+        session.stream_tip = true;
+        session
+    }
+
+    fn read_tip(&self, oid: Oid) -> Result<Option<Object>, Error> {
+        let db = self.db.borrow();
+        if db.objects.lstat(b"pack/multi-pack-index")?.is_none() {
+            return Ok(None);
+        }
+        let Some(mut catalog) = Catalog::open_with_midx(&db.objects, db.kind, false)? else {
+            return Ok(None);
+        };
+        let Some((name, offset)) = Midx::stream_find(&catalog.pack_dir, oid, PACK_LIMIT)? else {
+            return Ok(None);
+        };
+        let Some(slot) = catalog.slots.iter().position(|s| s.idx_name == name) else {
+            return Ok(None);
+        };
+        let entry = catalog.at(slot, offset, Some(oid)).map_err(Error::from)?;
+        // Only closed, indexed packs qualify. Retry via normal discovery if
+        // the pack disappeared or a reference delta needs an external base.
+        let resolved = Self::resolve_entry(
+            None,
+            &mut catalog,
+            slot,
+            entry,
+            None,
+            None,
+            self.object_limit,
+        )
+        .map_err(Error::from)?;
+        Ok(Some(Arc::unwrap_or_clone(resolved.object)))
+    }
+
     pub(crate) fn read_packed_local(&mut self, oid: Oid) -> Result<Object, Error> {
+        if let Some((id, object)) = self.cached_tip.take()
+            && id == oid
+        {
+            return Ok(object);
+        }
+        if std::mem::take(&mut self.stream_tip)
+            && self.catalog.is_none()
+            && let Ok(Some(object)) = self.read_tip(oid)
+        {
+            self.cached_tip = Some((oid, object.clone()));
+            return Ok(object);
+        }
         let limit = self.object_limit;
+        let verify = self.verify_packs;
         self.with_catalog(|db, catalog| {
             let catalog = catalog.ok_or(Error::MissingObject(oid))?;
             let (slot, entry) = catalog.lookup(oid)?.ok_or(Error::MissingObject(oid))?;
+            if verify {
+                catalog.open_pack(slot)?.verify()?;
+            }
             let object =
                 Self::resolve_entry(Some(db), catalog, slot, entry, None, None, limit)?.object;
             Ok(Arc::unwrap_or_clone(object))
@@ -761,7 +879,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 if let Some((slot, entry)) = catalog.lookup(id)?
                     && catalog.index(slot)?.is_some()
                 {
-                    catalog.open_pack(slot)?;
+                    catalog.open_pack(slot)?.verify()?;
                     plan.push((slot, entry));
                 }
             }
@@ -887,7 +1005,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if index.pack_hash() != spelled {
                 return Err(Error::Checksum("cloned pack index name").into());
             }
-            catalog.open_pack(slot).map_err(Error::from)?;
+            catalog.open_pack(slot).map_err(Error::from)?.verify()?;
             Self::visit_index(
                 Some(db),
                 &mut catalog,
@@ -1223,6 +1341,10 @@ struct Catalog {
     hash: HashKind,
     midx: Option<Midx>,
     slots: Vec<Slot>,
+    // Keep physical slot numbers stable for MIDX, delta keys and inventory.
+    probe_order: Vec<usize>,
+    #[cfg(test)]
+    probes: usize,
     index_budget: usize,
     verified: bool,
     decode: Option<pack::DecodeBuffers>,
@@ -1235,7 +1357,7 @@ impl Catalog {
         hash: HashKind,
         index: Arc<Index>,
     ) -> Result<Self, Error> {
-        let pack = Pack::open(anchor, name, hash, Some(&index))?;
+        let pack = Pack::open_verified(anchor, name, hash, Some(&index))?;
         Ok(Self {
             pack_dir: anchor.clone(),
             hash,
@@ -1246,6 +1368,9 @@ impl Catalog {
                 index: Some(index),
                 pack: Some(pack),
             }],
+            probe_order: vec![0],
+            #[cfg(test)]
+            probes: 0,
             index_budget: 0,
             verified: false,
             decode: None,
@@ -1319,6 +1444,9 @@ impl Catalog {
             pack_dir,
             hash,
             midx,
+            probe_order: (0..slots.len()).collect(),
+            #[cfg(test)]
+            probes: 0,
             slots,
             index_budget: INDEX_BUDGET,
             verified: false,
@@ -1369,7 +1497,7 @@ impl Catalog {
         slot: usize,
         entries: &[Entry],
     ) -> Result<ResolvedBases, CatalogError> {
-        self.open_pack(slot)?;
+        self.open_pack(slot)?.verify()?;
         let mut needed = BTreeSet::new();
         for &entry in entries {
             let base = match self.open_pack(slot)?.record_kind(entry)? {
@@ -1398,10 +1526,18 @@ impl Catalog {
         {
             return Ok(Some((slot, self.at(slot, offset, Some(oid))?)));
         }
-        for slot in 0..self.slots.len() {
+        for i in 0..self.probe_order.len() {
+            let slot = self.probe_order[i];
+            #[cfg(test)]
+            {
+                self.probes += 1;
+            }
             if let Some(index) = self.index(slot)?
                 && let Some(entry) = index.find(oid)?
             {
+                if i != 0 && self.midx.is_none() {
+                    self.probe_order[..=i].rotate_right(1);
+                }
                 return Ok(Some((slot, entry)));
             }
         }
@@ -1509,6 +1645,96 @@ mod tests {
         Ok(String::from_utf8(git(root, &["rev-parse", "HEAD"])?)?
             .trim_end()
             .to_owned())
+    }
+
+    #[test]
+    fn repeated_pack_hits_take_one_probe() -> Result<(), Box<dyn std::error::Error>> {
+        for hash in ["sha1", "sha256"] {
+            let root = tempfile::tempdir()?;
+            packed_commit(root.path(), hash)?;
+            for i in 1..5 {
+                git(
+                    root.path(),
+                    &["commit", "--allow-empty", "-qm", &i.to_string()],
+                )?;
+                git(root.path(), &["repack", "-d"])?;
+            }
+            let db = Repository::discover(root.path())?.object_database()?;
+            let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("catalog")?;
+            assert!(catalog.midx.is_none());
+            assert_eq!(catalog.slots.len(), 5);
+            // Each incremental pack contains a distinct commit. Pick a
+            // unique ID even if an empty tree is repeated across packs.
+            let mut ids = BTreeMap::new();
+            for slot in 0..5 {
+                for row in catalog
+                    .index(slot)
+                    .map_err(Error::from)?
+                    .ok_or("index")?
+                    .rows()
+                {
+                    ids.entry(row?.0).or_insert_with(Vec::new).push(slot);
+                }
+            }
+            for slot in [4, 2, 0, 4] {
+                let (&id, _) = ids
+                    .iter()
+                    .find(|(_, slots)| slots.as_slice() == [slot])
+                    .ok_or("id")?;
+                let before = catalog.probes;
+                let expected = catalog
+                    .probe_order
+                    .iter()
+                    .position(|&s| s == slot)
+                    .ok_or("slot")?
+                    + 1;
+                for _ in 0..101 {
+                    assert_eq!(
+                        catalog.lookup(id).map_err(Error::from)?.ok_or("hit")?.0,
+                        slot
+                    );
+                }
+                assert_eq!(catalog.probes - before, expected + 100);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn point_reads_and_full_pack_verification() -> Result<(), Box<dyn std::error::Error>> {
+        for hash in ["sha1", "sha256"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let commit = packed_commit(root, hash)?;
+            let db = Repository::discover(root)?.object_database()?;
+            let oid = Oid::from_hex(commit.as_bytes()).map_err(Error::from)?;
+            let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("catalog")?;
+            let index = catalog.index(0).map_err(Error::from)?.ok_or("index")?;
+            let other = index
+                .entries_in_pack_order()
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .find(|entry| entry.oid != Some(oid))
+                .ok_or("tree")?;
+            let name = String::from_utf8(pack_name(&catalog.slots[0].idx_name)?)?;
+            let path = root.join(".git/objects/pack").join(name);
+            let mut bytes = std::fs::read(&path)?;
+            bytes[other.offset as usize + 1] ^= 1;
+            std::fs::rename(&path, path.with_extension("original"))?;
+            std::fs::write(&path, bytes)?;
+            let mut reader = ReadSession::new(&db);
+            assert_eq!(reader.read(oid)?.kind, ObjectKind::Commit);
+            assert!(matches!(
+                reader.read(other.oid.ok_or("id")?),
+                Err(Error::Checksum("pack entry"))
+            ));
+            assert!(matches!(
+                reader.pack_inventory(true),
+                Err(Error::Checksum("pack"))
+            ));
+            assert!(matches!(db.read(oid), Err(Error::Checksum("pack"))));
+        }
+        Ok(())
     }
 
     #[test]
