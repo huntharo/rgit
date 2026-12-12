@@ -387,20 +387,31 @@ pub fn run(
                 cat_file(&repo, args, out)?;
             }
         }
-        ObjectCommand::ForEachRef(args) => crate::ref_format::run(
-            &Repository::discover_scripting(directory)?,
-            &crate::ref_format::Listing {
-                source: rgit_core::ref_format::RefSource::All,
-                format: &args.format,
-                filters: &args.filters,
-                ignore_case: args.ignore_case,
-                count: args.count,
-                patterns: &bytes(&args.patterns)?,
-                directory,
-                overrides,
-            },
-            out,
-        )?,
+        ObjectCommand::ForEachRef(args) => {
+            if let Err(error) = crate::ref_format::run(
+                &Repository::discover_scripting(directory)?,
+                &crate::ref_format::Listing {
+                    source: rgit_core::ref_format::RefSource::All,
+                    format: &args.format,
+                    filters: &args.filters,
+                    ignore_case: args.ignore_case,
+                    count: args.count,
+                    patterns: &bytes(&args.patterns)?,
+                    directory,
+                    overrides,
+                },
+                out,
+            ) {
+                if let Some(rgit_core::Error::Other(cause)) =
+                    error.downcast_ref::<rgit_core::Error>()
+                    && cause.is::<rgit_core::ref_format::MalformedFormat>()
+                {
+                    writeln!(err, "error: {cause}")?;
+                    return Ok(Some(129));
+                }
+                return Err(error);
+            }
+        }
         ObjectCommand::CheckoutIndex(args) => {
             return checkout_index(directory, args, out, err).map(Some);
         }

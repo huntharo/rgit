@@ -29,6 +29,7 @@ pub enum Error {
     Filesystem(crate::Error),
     Format(FormatError),
     Compression(Box<dyn std::error::Error + Send + Sync>),
+    EntryTooLarge,
     InvalidList,
     MissingTable(Vec<u8>),
     ChangedStack,
@@ -48,6 +49,7 @@ impl std::fmt::Display for Error {
             Self::Filesystem(error) => error.fmt(f),
             Self::Format(error) => error.fmt(f),
             Self::Compression(error) => write!(f, "reftable zlib stream: {error}"),
+            Self::EntryTooLarge => f.write_str("unable to compact stack: entry too large"),
             Self::InvalidList => f.write_str("invalid reftable tables.list"),
             Self::MissingTable(name) => {
                 write!(f, "missing reftable {}", String::from_utf8_lossy(name))
@@ -406,17 +408,35 @@ impl Stack {
     /// Compact every layer into one table. The list lock serializes writers
     /// while the input locks exclude Git's independent compactors.
     pub fn compact(&self) -> Result<bool, Error> {
+        self.compact_with(false, None)
+    }
+
+    pub(crate) fn compact_with(
+        &self,
+        auto: bool,
+        block_size: Option<usize>,
+    ) -> Result<bool, Error> {
         let dir = self.git.sub(DIR)?;
         let lock = self.lock(&dir)?;
         let layers = self.load(&dir, &read(&dir, LIST)?)?;
         if layers.len() < 2 {
             return Ok(false);
         }
-        let _inputs = lock_layers(&dir, &layers)?;
-        let tables: Vec<_> = layers.iter().map(|layer| &layer.table).collect();
+        let start = if auto {
+            let sizes: Vec<_> = layers.iter().map(|layer| layer.size).collect();
+            let Some(start) = geometric_suffix(&sizes) else {
+                return Ok(false);
+            };
+            start
+        } else {
+            0
+        };
+        let (prefix, inputs) = layers.split_at(start);
+        let _inputs = lock_layers(&dir, inputs)?;
+        let tables: Vec<_> = inputs.iter().map(|layer| &layer.table).collect();
         let compacted = merge(&tables)?.ok_or(Error::InvalidBatch)?;
-        let bytes = file::encode(&compacted)?;
-        publish(&dir, lock, &[], compacted.header, &bytes)?;
+        let bytes = file::encode_with_limit(&compacted, block_size)?;
+        publish(&dir, lock, prefix, compacted.header, &bytes)?;
         Ok(true)
     }
 

@@ -79,21 +79,33 @@ pub(crate) fn run(repo: &Repository, listing: &Listing<'_>, out: &mut impl Write
         revisions(&filters.no_contains)?,
         revisions(&filters.points_at)?,
     );
-    let rows = repo.ref_rows(&RefQuery {
-        source: listing.source,
-        patterns: listing.patterns,
-        merged: &merged,
-        no_merged: &no_merged,
-        contains: &contains,
-        no_contains: &no_contains,
-        points_at: &points_at,
-        ignore_case: listing.ignore_case,
-        sort: &sort,
-        count: listing.count,
-        format: &format,
-        config_directory: Some(listing.directory),
-        config_overrides: listing.overrides,
-    })?;
+    let mut warnings = Vec::new();
+    let rows = repo.ref_rows_with_warnings(
+        &RefQuery {
+            source: listing.source,
+            patterns: listing.patterns,
+            merged: &merged,
+            no_merged: &no_merged,
+            contains: &contains,
+            no_contains: &no_contains,
+            points_at: &points_at,
+            ignore_case: listing.ignore_case,
+            sort: &sort,
+            count: listing.count,
+            format: &format,
+            config_directory: Some(listing.directory),
+            config_overrides: listing.overrides,
+        },
+        &mut warnings,
+    )?;
+    for warning in warnings {
+        use rgit_core::ref_format::RefWarning;
+        let (kind, name) = match warning {
+            RefWarning::BadName(name) => ("ref with broken name", name),
+            RefWarning::Broken(name) => ("broken ref", name),
+        };
+        eprintln!("warning: ignoring {kind} {}", BStr::new(&name));
+    }
     for row in rows {
         out.write_all(&row)?;
         out.write_all(b"\n")?;

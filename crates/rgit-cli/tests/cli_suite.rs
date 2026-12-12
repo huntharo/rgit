@@ -87,6 +87,7 @@ mod real_world_lfs_and_global_excludes;
 mod real_world_parity;
 mod recursive_merge_base;
 mod ref_format_rev_list_cat_file;
+mod refs_p0_matrix;
 mod reftable_linked_worktrees;
 mod reftable_parity_porcelain_v2;
 mod rerere_and_blame;

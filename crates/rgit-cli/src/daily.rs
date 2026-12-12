@@ -51,6 +51,8 @@ pub struct DecorationArgs {
 
 #[derive(Args)]
 pub struct Log {
+    #[arg(short = 'g', long)]
+    walk_reflogs: bool,
     #[arg(long)]
     show_signature: bool,
     #[command(flatten)]
@@ -361,6 +363,37 @@ pub fn run(
                 overrides,
                 args.filters.has_identity_pattern(),
             )?;
+            if args.walk_reflogs {
+                if args.revisions.len() > 1
+                    || !args.paths.is_empty()
+                    || args.graph
+                    || args.follow
+                    || args.stat
+                    || args.patch
+                    || args.name_only
+                    || args.name_status
+                    || args.line_trace.is_some()
+                    || args.pickaxe.is_some()
+                    || args.pickaxe_lines.is_some()
+                    || args.filters.active()
+                    || args.show_signature
+                {
+                    return Err("unsupported selection or output for a reflog walk".into());
+                }
+                let name = args
+                    .revisions
+                    .first()
+                    .map(|arg| os_bytes(arg))
+                    .transpose()?
+                    .unwrap_or(rgit_core::BStr::new(b"HEAD"));
+                pretty::reflog(
+                    out,
+                    &format,
+                    name,
+                    &args.walk.options(&args.selection, &args.parents)?,
+                )?;
+                return Ok(Some(0));
+            }
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
             let (revisions, path_args) = if args.follow && args.paths.is_empty() {
                 let (path, revisions) = args

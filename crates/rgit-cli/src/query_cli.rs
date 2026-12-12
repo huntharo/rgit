@@ -179,6 +179,10 @@ pub struct OrderedArgs {
 
 #[derive(Args)]
 pub struct SymbolicRef {
+    #[arg(long, overrides_with = "no_recurse")]
+    recurse: bool,
+    #[arg(long)]
+    no_recurse: bool,
     #[arg(short = 'q', long)]
     quiet: bool,
     #[arg(long)]
@@ -1240,16 +1244,25 @@ fn symbolic_ref(repo: &Repository, out: &mut impl Write, args: &SymbolicRef) -> 
             .transpose()?;
         repo.edit_symbolic_ref(name, Some(target), log.as_ref())?;
     } else if args.delete {
-        repo.edit_symbolic_ref(name, None, None)?;
-    } else if let Some(target) = repo.symbolic_reference(name, args.short)? {
-        out.write_all(&target)?;
-        writeln!(out)?;
-    } else {
-        if !args.quiet {
-            eprintln!("fatal: ref {name} is not a symbolic ref");
-            return Ok(128);
+        if name == b"HEAD" {
+            return Err("deleting 'HEAD' is not allowed".into());
         }
-        return Ok(1);
+        repo.edit_symbolic_ref(name, None, None)?;
+    } else {
+        match repo.symbolic_reference_with_mode(name, args.short, !args.no_recurse) {
+            Ok(Some(target)) => {
+                out.write_all(&target)?;
+                writeln!(out)?;
+            }
+            Ok(None) if args.quiet => return Ok(1),
+            Ok(None) => return Err(format!("ref {name} is not a symbolic ref").into()),
+            Err(rgit_core::Error::Store(error))
+                if matches!(*error, rgit_core::store::Error::RefCycle) =>
+            {
+                return Err(format!("No such ref: {name}").into());
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(0)
 }
