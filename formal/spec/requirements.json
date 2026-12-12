@@ -4939,6 +4939,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::native_apfs_live_and_final_unmap_gates"
     },
+    "REQ-WRITE-901": {
+      "statement": "Temporary checkout-index conflict outputs preserve the staged entries and emit each selected stage's bytes. An explicit --no-temp restores ordinary file output and conflicts with --stage=all.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::checkout_index_temporary_stages_leave_conflict_intact"
+    },
+    "REQ-WRITE-902": {
+      "statement": "Branch checkout protects untracked obstructions during file and directory transitions and honors --[no-]overwrite-ignore for ignored regular files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::checkout_refuses_obstructions_and_honors_overwrite_ignore"
+    },
+    "REQ-WRITE-903": {
+      "statement": "Checkout patch mode applies selected hunks from the index or an explicit tree to the same destinations as Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::checkout_patch_selects_worktree_and_tree_hunks"
+    },
+    "REQ-WRITE-904": {
+      "statement": "Restore patch mode respects the selected source, destination and pathspec for independently accepted and rejected hunks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::restore_patch_limits_changes_to_selected_destination"
+    },
+    "REQ-WRITE-905": {
+      "statement": "With parallel checkout configured, tree projection applies target and nested attribute rules for EOL and ident without changing indexed blobs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::worker_checkout_obeys_target_and_nested_attributes"
+    },
+    "REQ-WRITE-906": {
+      "statement": "Linked worktree creation converts target blobs before publication and keeps the originating HEAD and index independent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::linked_add_projects_attributes_and_creates_private_head"
+    },
+    "REQ-WRITE-907": {
+      "statement": "Worktree list orders moved registrations by checkout path after the main entry and encodes lock and pruning reasons in text, verbose and both porcelain formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::list_orders_by_location_and_encodes_lock_and_prune_reasons"
+    },
+    "REQ-WRITE-908": {
+      "statement": "A linked checkout reserves its branch while attached and during the temporary detachment of bisect or a conflicted rebase.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/worktree_checkout_p0_matrix.rs::linked_branch_is_reserved_during_bisect_and_rebase"
+    },
     "REQ-PARITY-980": {
       "statement": "checkout --orphan keeps or projects the start point's index and worktree and switch --orphan removes tracked files while keeping untracked ones; both leave HEAD on an unborn branch without reflog entries, matching C Git on files and reftable.",
       "tier": "os_oracle",

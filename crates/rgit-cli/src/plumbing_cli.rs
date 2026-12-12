@@ -125,8 +125,10 @@ pub struct CheckoutIndex {
     nul: bool,
     #[arg(long, value_parser = ["1", "2", "3", "all"])]
     stage: Option<String>,
-    #[arg(long)]
+    #[arg(long, overrides_with = "no_temp")]
     temp: bool,
+    #[arg(long, overrides_with = "temp")]
+    no_temp: bool,
     paths: Vec<OsString>,
 }
 
@@ -442,6 +444,9 @@ fn checkout_index(
 ) -> Result<u8> {
     use rgit_core::write::{CheckoutIndexOptions, CheckoutIndexStage};
 
+    if args.no_temp && args.stage.as_deref() == Some("all") {
+        return Err("options '--stage=all' and '--no-temp' cannot be used together".into());
+    }
     let repo = Repository::discover_scripting(directory)?;
     let cwd = worktree_prefix(&repo, directory)?;
     let mut paths = bytes(&args.paths)?;

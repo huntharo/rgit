@@ -122,4 +122,5 @@ mod wave6c_audit;
 mod wave7b_audit;
 mod wave8b_audit;
 mod workflow_ergonomics;
+mod worktree_checkout_p0_matrix;
 mod write_cli;
