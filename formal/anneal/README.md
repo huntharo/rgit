@@ -66,11 +66,27 @@ The specification admits every valid input without additional caller
 preconditions. The proof runs Anneal's symbolic executor over the captured
 bodies. Lean kernel reduction checks its return and value obligations at each
 byte, and the bundled soundness theorem establishes the corresponding MIR
-behavior. For the delta root, `deltaArithmetic` relates symbolic word
-subtraction and guards to addition over unbounded naturals. The new symbolic proof depends on
-`Classical.choice` as well as `propext` and `Quot.sound`. These are the three
-standard axioms allowed by the pinned verifier. The typed `delta_base`
-adapter is tested separately. The full validators, codecs, DAG traversal, write planner and I/O
+behavior.
+
+For `pack::checked_delta_base`, `checkDeltaTree` follows the captured
+branches for all 18 combinations of three facts. The distance is zero or
+positive, its comparison with the offset has three outcomes, and the
+mathematical difference compares with byte 12 in three ways. Some combinations
+are unreachable. `checkDeltaTree_sound` maps every u64 pair to one of these
+regions and proves that acceptance implies the concrete `checkTree` result
+for the unbounded specification. It checks each value obligation along the
+path, including temporary copies, and requires a non-underflowing subtraction
+for both `Sub` and `SubUnchecked`. Comparison operands can be reversed and
+all six integer comparisons are supported on the three pairs.
+
+The scalar Rust routine uses expression branches to avoid intermediate unit
+assignments and enum discriminants. The pinned V2 symbolic executor rejects
+`Rvalue.discriminant`, so the typed `delta_base` adapter remains a separate
+Rust test obligation. Unsupported expressions, calls and cuts cannot produce
+a passing certificate. The symbolic proof uses the standard axioms
+`Classical.choice`, `propext` and `Quot.sound`.
+
+The full validators, codecs, DAG traversal, write planner and I/O
 lifecycle are outside this selected unit. The scheme and tree mode inputs
 are Rust discriminants. Kernel tests also exercise the typed callers to
 check the mapping to those bytes. Merge's entry-mode reconciliation,
@@ -102,6 +118,7 @@ verifier runs each copy against the same Lean specification and proof. The gate
 requires exit 1 with an untainted Receipt v3 audit failure at the exact
 certificate line and with the expected root diagnostic. The delta mutations
 exclude byte 12, admit self-reference or allow a wrapping subtraction.
-A concrete check tests all three outcomes independently of tree shape. The command `python3 formal/anneal/check_mutations.py
+The boundary check requires successful symbolic execution and checks all
+three outcomes independently of branch layout. The command `python3 formal/anneal/check_mutations.py
 --dry-run` checks root order, proof structure and mutation sites locally.
 Use `--shard 1/4` through `--shard 4/4` to select the same partitions as CI.

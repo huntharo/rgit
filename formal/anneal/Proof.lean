@@ -226,83 +226,301 @@ private theorem wordDecode {n : Nat} (h : n < 2^64) :
     decodeScalar ⟨.i64, false, BitVec.ofNat 128 n⟩ = (n : Int) := by
   rw [decodeScalar_unsigned_of_lt (by rw [wordBits h]; exact h), wordBits h]; rfl
 
--- This is the symbolic execution certificate. The subsequent theorem checks
--- the arithmetic independently against the unbounded addition in Specs.
-private def positive : SymValV2 := .binOp .gt (.arg 1) (.conc (Specs.word 0))
-private def fits : SymValV2 := .binOp .le (.arg 1) (.arg 0)
-private def difference : SymValV2 := .binOp .sub (.arg 0) (.arg 1)
-private def inRecords : SymValV2 := .binOp .ge difference (.conc (Specs.word 12))
-private def deltaReturn (v : SymValV2) : SymTreeV2 := .ret u64Ty v [.checkVal v u64Ty]
-private def deltaTree : SymTreeV2 :=
-  let reject := deltaReturn (.conc (Specs.word 0))
-  .splitBool positive [.checkVal positive .bool] reject
-    (.splitBool fits [.checkVal fits .bool] reject
-      (.splitBool inRecords [.checkVal difference u64Ty, .checkVal inRecords .bool]
-        reject (deltaReturn difference)))
+-- Abstract interpretation over the comparisons that determine OFS_DELTA.
+-- A region represents every input pair with the same three comparisons.
+private inductive Rank where
+  | lt | eq | gt
+  deriving DecidableEq
 
-private theorem differenceEval {a d : Nat} (ha : a < 2^64) (hd : d < 2^64) (le : d ≤ a) :
-    difference.eval [Specs.word a, Specs.word d] = some (Specs.word (a - d)) := by
-  change valBinOp? .sub (Specs.word a) (Specs.word d) = _
-  unfold valBinOp? Specs.word
-  rw [evalBinOp_sub_unsigned_eq .i64 (by rw [wordBits ha]; exact ha)
+private def Rank.swap : Rank → Rank
+  | .lt => .gt
+  | .gt => .lt
+  | .eq => .eq
+
+private structure Region where
+  positive : Bool
+  distanceOffset : Rank
+  baseHeader : Rank
+
+private def relation (x y : Nat) : Rank :=
+  if x < y then .lt else if x = y then .eq else .gt
+
+private def region (a d : Nat) : Region :=
+  ⟨decide (0 < d), relation d a, relation (a - d) 12⟩
+
+private inductive Word where
+  | offset | distance | base | zero | header
+  deriving DecidableEq
+
+private def number (a d : Nat) : Word → Nat
+  | .offset => a
+  | .distance => d
+  | .base => a - d
+  | .zero => 0
+  | .header => 12
+
+private theorem bounded {a d : Nat} (ha : a < 2^64) (hd : d < 2^64) (w : Word) :
+    number a d w < 2^64 := by
+  cases w <;> simp only [number] <;> omega
+
+-- Only recognize subtraction when the region proves it cannot underflow.
+private def readWord (r : Region) : SymValV2 → Option Word
+  | .arg 0 => some .offset
+  | .arg 1 => some .distance
+  | .conc (.scalar ⟨.i64, false, bits⟩) =>
+    if bits = 0 then some .zero else if bits = 12 then some .header else none
+  | .binOp .sub (.arg 0) (.arg 1) | .binOp .subUnchecked (.arg 0) (.arg 1) =>
+    if r.distanceOffset = .gt then none else some .base
+  | _ => none
+
+private theorem noWrap {a d : Nat} (fit : relation d a ≠ .gt) : d ≤ a := by
+  cases (inferInstance : Decidable (d ≤ a)) with
+  | isTrue h => exact h
+  | isFalse h =>
+    simp [relation, show ¬ d < a by omega, show d ≠ a by omega] at fit
+
+private theorem readWord_sound {a d : Nat} (ha : a < 2^64) (hd : d < 2^64)
+    {v : SymValV2} {w : Word} (h : readWord (region a d) v = some w) :
+    v.eval [Specs.word a, Specs.word d] = some (Specs.word (number a d w)) := by
+  unfold readWord at h
+  split at h
+  · cases h; rfl
+  · cases h; rfl
+  · split at h
+    · rename_i e; subst e; cases h; rfl
+    · split at h
+      · rename_i e; subst e; cases h; rfl
+      · contradiction
+  · split at h
+    · contradiction
+    · rename_i fit
+      cases h
+      have le : d ≤ a := noWrap fit
+      change valBinOp? .sub (Specs.word a) (Specs.word d) = some (Specs.word (a-d))
+      unfold valBinOp? Specs.word
+      rw [evalBinOp_sub_unsigned_eq .i64 (by rw [wordBits ha]; exact ha)
         (by rw [wordBits hd]; exact hd), wordBits ha, wordBits hd]
-  have eq : Nat.mod (a + (intWidthModulus .i64 - d)) (intWidthModulus .i64) = a - d := by
-    change (a + (2^64 - d)) % 2^64 = a - d
-    omega
-  rw [eq]
+      have eq : Nat.mod (a + (intWidthModulus .i64 - d)) (intWidthModulus .i64) = a - d := by
+        change (a + (2^64 - d)) % 2^64 = a - d
+        omega
+      rw [eq]
+  · split at h
+    · contradiction
+    · rename_i fit
+      cases h
+      have le : d ≤ a := noWrap fit
+      change valBinOp? .subUnchecked (Specs.word a) (Specs.word d) = some (Specs.word (a-d))
+      unfold valBinOp? Specs.word
+      rw [evalBinOp_subUnchecked_unsigned_of_le .i64 (by rw [wordBits ha]; exact ha)
+        (by rw [wordBits hd]; exact hd) (by rw [wordBits hd, wordBits ha]; exact le),
+        wordBits ha, wordBits hd]
+  · contradiction
 
-private theorem deltaArithmetic (a d : Nat) (ha : a < 2^64) (hd : d < 2^64) :
-    checkTree [Specs.word a, Specs.word d] (Specs.deltaBase a d) deltaTree = true := by
-  let args := [Specs.word a, Specs.word d]
-  have hp : positive.eval args = some (.bool (decide (0 < (d : Int)))) := by
-    change some (Val.bool (decide (decodeScalar ⟨.i64, false, BitVec.ofNat 128 d⟩ > (0 : Int)))) = _
-    rw [wordDecode hd]
-  have hf : fits.eval args = some (.bool (decide ((d : Int) ≤ (a : Int)))) := by
-    change some (Val.bool (decide (decodeScalar ⟨.i64, false, BitVec.ofNat 128 d⟩ ≤
-      decodeScalar ⟨.i64, false, BitVec.ofNat 128 a⟩))) = _
-    rw [wordDecode hd, wordDecode ha]
-  have hb (b : Bool) : checkValV2 (.bool b) .bool = true := rfl
-  have reject : checkTree args (Specs.word 0) (deltaReturn (.conc (Specs.word 0))) = true := rfl
-  change checkTree args _ _ = true
-  unfold deltaTree Specs.deltaBase
-  cases (inferInstance : Decidable (0 < (d : Int))) with
-  | isTrue pos =>
-    cases (inferInstance : Decidable ((d : Int) ≤ (a : Int))) with
-    | isTrue fit =>
-      have hs : difference.eval args = some (Specs.word (a - d)) :=
-        differenceEval ha hd (by omega)
-      have hr : inRecords.eval args = some (.bool (decide (((a - d : Nat) : Int) ≥ 12))) := by
-        rw [inRecords, SymValV2.eval_binOp, hs]
-        change some (Val.bool (decide (decodeScalar ⟨.i64, false, BitVec.ofNat 128 (a-d)⟩ ≥ (12 : Int)))) = _
-        rw [wordDecode (by omega)]
-      have valid := wordValid (show a - d < 2^64 by omega)
-      cases (inferInstance : Decidable (((a - d : Nat) : Int) ≥ 12)) with
-      | isTrue enough =>
-        rw [ite_eq_left (show 0 < d ∧ 12 + d ≤ a by omega)]
-        have success : checkTree args (Specs.word (a-d)) (deltaReturn difference) = true := by
-          simp only [deltaReturn, checkTree, checkObligations, hs, valid, Bool.true_and]
-          change decide (ReturnKey.word (BitVec.ofNat 128 (a-d)) = .word (BitVec.ofNat 128 (a-d))) = true
-          exact decide_eq_true rfl
-        simp only [checkTree, checkObligations, hp, hf, hr, hs, pos, fit, enough, valid, hb,
-          decide_true, Bool.true_and, success]
-      | isFalse enough =>
-        rw [ite_eq_right (show ¬(0 < d ∧ 12 + d ≤ a) by omega)]
-        simp only [checkTree, checkObligations, hp, hf, hr, hs, pos, fit, enough, valid, hb,
-          decide_true, decide_false, Bool.true_and, reject]
-    | isFalse fit =>
-      rw [ite_eq_right (show ¬(0 < d ∧ 12 + d ≤ a) by omega)]
-      simp only [checkTree, checkObligations, hp, hf, pos, fit, hb,
-        decide_true, decide_false, Bool.true_and, reject]
-  | isFalse pos =>
-    rw [ite_eq_right (show ¬(0 < d ∧ 12 + d ≤ a) by omega)]
-    simp only [checkTree, checkObligations, hp, pos, hb, decide_false, Bool.true_and, reject]
+private def relative (r : Region) : Word → Word → Option Rank
+  | .distance, .zero => some (if r.positive then .gt else .eq)
+  | .zero, .distance => some (if r.positive then .lt else .eq)
+  | .distance, .offset => some r.distanceOffset
+  | .offset, .distance => some r.distanceOffset.swap
+  | .base, .header => some r.baseHeader
+  | .header, .base => some r.baseHeader.swap
+  | _, _ => none
 
-private theorem deltaFunction {p : Program} {id : Nat} {body : Body}
+private theorem relation_swap (x y : Nat) : relation y x = (relation x y).swap := by
+  cases (inferInstance : Decidable (x < y)) with
+  | isTrue h => simp [relation, h, show ¬ y < x by omega, show y ≠ x by omega, Rank.swap]
+  | isFalse h =>
+    cases Nat.decEq x y with
+    | isTrue eq => subst x; simp [relation, Rank.swap]
+    | isFalse ne => simp [relation, h, ne, show y < x by omega, Rank.swap]
+
+private theorem relative_sound {a d : Nat} {x y : Word} {o : Rank}
+    (h : relative (region a d) x y = some o) :
+    relation (number a d x) (number a d y) = o := by
+  unfold relative at h
+  split at h <;> try contradiction
+  all_goals cases h; first | rfl | exact relation_swap _ _ | skip
+  all_goals cases d <;> simp [number, region, relation]
+
+private def compareOp (op : BinOp) (o : Rank) : Option Bool :=
+  match op with
+  | .lt => some (decide (o = .lt))
+  | .le => some (decide (o ≠ .gt))
+  | .gt => some (decide (o = .gt))
+  | .ge => some (decide (o ≠ .lt))
+  | .eq => some (decide (o = .eq))
+  | .ne => some (decide (o ≠ .eq))
+  | _ => none
+
+private theorem compareOp_sound {x y : Nat} (hx : x < 2^64) (hy : y < 2^64)
+    {op : BinOp} {b : Bool} (h : compareOp op (relation x y) = some b) :
+    valBinOp? op (Specs.word x) (Specs.word y) = some (.bool b) := by
+  unfold compareOp at h
+  split at h <;> try contradiction
+  all_goals
+    cases h
+    simp only [valBinOp?, Specs.word, evalBinOp, BinOp.isShift, IntWidth.beq,
+      wordDecode hx, wordDecode hy]
+    cases (inferInstance : Decidable (x < y)) with
+    | isTrue h => simp [relation, h] <;> omega
+    | isFalse h =>
+      cases Nat.decEq x y with
+      | isTrue eq => subst x; simp [relation]
+      | isFalse ne => simp [relation, h, ne] <;> omega
+
+private def guardValue (r : Region) : SymValV2 → Option Bool
+  | .binOp op l v =>
+    match readWord r l, readWord r v with
+    | some x, some y =>
+      match relative r x y with
+      | some o => compareOp op o
+      | none => none
+    | _, _ => none
+  | _ => none
+
+private theorem guardValue_sound {a d : Nat} (ha : a < 2^64) (hd : d < 2^64)
+    {v : SymValV2} {b : Bool} (h : guardValue (region a d) v = some b) :
+    v.eval [Specs.word a, Specs.word d] = some (.bool b) := by
+  unfold guardValue at h
+  split at h
+  · split at h
+    · rename_i x y hx hy
+      split at h
+      · rename_i o ho
+        rw [SymValV2.eval_binOp, readWord_sound ha hd hx, readWord_sound ha hd hy]
+        rw [← relative_sound ho] at h
+        exact compareOp_sound (bounded ha hd x) (bounded ha hd y) h
+      · contradiction
+    · contradiction
+  · contradiction
+
+private def validValue (r : Region) (v : SymValV2) : MirTy → Bool
+  | .int .i64 false => (readWord r v).isSome
+  | .bool => (guardValue r v).isSome
+  | _ => false
+
+private def validObs (r : Region) : List SymObligationV2 → Bool
+  | [] => true
+  | .checkVal v ty :: rest => validValue r v ty && validObs r rest
+  | _ => false
+
+private theorem validObs_sound {a d : Nat} (ha : a < 2^64) (hd : d < 2^64) :
+    ∀ obs, validObs (region a d) obs = true →
+      checkObligations [Specs.word a, Specs.word d] obs = true
+  | [], _ => rfl
+  | .checkVal v ty :: rest, h => by
+    have ⟨hv, hr⟩ := (Bool.and_eq_true _ _).mp h
+    rw [checkObligations, validObs_sound ha hd rest hr, Bool.and_true]
+    unfold validValue at hv
+    split at hv
+    · cases hw : readWord (region a d) v with
+      | none => rw [hw] at hv; cases hv
+      | some w =>
+        rw [readWord_sound ha hd hw]
+        exact wordValid (bounded ha hd w)
+    · cases hb : guardValue (region a d) v with
+      | none => rw [hb] at hv; cases hv
+      | some b => rw [guardValue_sound ha hd hb]; rfl
+    · contradiction
+  | .refsValid .. :: _, h | .reborrowValid .. :: _, h => by cases h
+
+private def expectedWord (r : Region) : Word :=
+  if r.positive && decide (r.distanceOffset ≠ .gt) && decide (r.baseHeader ≠ .lt)
+  then .base else .zero
+
+private theorem expectedWord_sound (a d : Nat) :
+    Specs.word (number a d (expectedWord (region a d))) = Specs.deltaBase a d := by
+  have fit : relation d a ≠ .gt ↔ d ≤ a := by
+    constructor
+    · exact noWrap
+    · intro le
+      cases Nat.decEq d a with
+      | isTrue e => subst d; simp [relation]
+      | isFalse n => simp [relation, show d < a by omega]
+  have enough : relation (a-d) 12 ≠ .lt ↔ 12 ≤ a - d := by
+    unfold relation
+    split <;> simp_all <;> split <;> simp_all <;> omega
+  unfold Specs.deltaBase expectedWord
+  simp only [region, Bool.and_eq_true, decide_eq_true_eq, fit, enough]
+  split <;> split <;> first | rfl | omega
+
+-- Trace the actual branch taken in each region. Every assignment obligation
+-- is checked, including copies through temporary locals in pre-optimization MIR.
+private def returnWord (r : Region) (v : SymValV2) : MirTy → Bool
+  | .int .i64 false => decide (readWord r v = some (expectedWord r))
+  | _ => false
+
+private def checkRegion (r : Region) : SymTreeV2 → Bool
+  | .ret ty v obs => validObs r obs && returnWord r v ty
+  | .splitBool v obs no yes =>
+    validObs r obs && match guardValue r v with
+      | some false => checkRegion r no
+      | some true => checkRegion r yes
+      | none => false
+  | _ => false
+
+private theorem checkRegion_sound {a d : Nat} (ha : a < 2^64) (hd : d < 2^64) :
+    ∀ t, checkRegion (region a d) t = true →
+      checkTree [Specs.word a, Specs.word d] (Specs.deltaBase a d) t = true
+  | .ret ty v obs, h => by
+    have ⟨ho, he⟩ := (Bool.and_eq_true _ _).mp h
+    unfold returnWord at he
+    split at he
+    · rw [checkTree, validObs_sound ha hd obs ho, Bool.true_and,
+        readWord_sound ha hd (of_decide_eq_true he), expectedWord_sound]
+      unfold Specs.deltaBase Specs.word
+      exact decide_eq_true rfl
+    · contradiction
+  | .splitBool v obs no yes, h => by
+    have ⟨ho, hg⟩ := (Bool.and_eq_true _ _).mp h
+    rw [checkTree, validObs_sound ha hd obs ho, Bool.true_and]
+    cases hb : guardValue (region a d) v with
+    | none => rw [hb] at hg; cases hg
+    | some b =>
+      rw [guardValue_sound ha hd hb]
+      rw [hb] at hg
+      cases b with
+      | false => exact checkRegion_sound ha hd no hg
+      | true => exact checkRegion_sound ha hd yes hg
+  | .assertGuard .., h | .cutBlock .., h | .cutCall .., h => by cases h
+
+private def everyRank (p : Rank → Bool) : Bool := p .lt && p .eq && p .gt
+
+private theorem everyRank_sound {p : Rank → Bool} (h : everyRank p = true)
+    (o : Rank) : p o = true := by
+  have ⟨h₁, h₂⟩ := (Bool.and_eq_true _ _).mp h
+  have ⟨l, e⟩ := (Bool.and_eq_true _ _).mp h₁
+  cases o
+  · exact l
+  · exact e
+  · exact h₂
+
+-- Cover the full product, including unreachable combinations. The soundness
+-- proof below instantiates it with the region of the actual query.
+private def checkDeltaTree (tree : SymTreeV2) : Bool :=
+  everyRank fun order => everyRank fun gap =>
+    checkRegion ⟨false, order, gap⟩ tree && checkRegion ⟨true, order, gap⟩ tree
+
+private theorem checkDeltaTree_sound {tree : SymTreeV2} (cert : checkDeltaTree tree = true)
+    (a d : Nat) (ha : a < 2^64) (hd : d < 2^64) :
+    checkTree [Specs.word a, Specs.word d] (Specs.deltaBase a d) tree = true := by
+  apply checkRegion_sound ha hd
+  have all (r : Region) : checkRegion r tree = true := by
+    cases r with
+    | mk positive order gap =>
+      unfold checkDeltaTree at cert
+      have h := everyRank_sound (everyRank_sound cert order) gap
+      cases positive
+      · exact ((Bool.and_eq_true _ _).mp h).1
+      · exact ((Bool.and_eq_true _ _).mp h).2
+  exact all _
+
+private theorem deltaFunction {p : Program} {id : Nat} {body : Body} {tree : SymTreeV2}
     (hBody : Trusted.MirSemantics.getElem? p.bodies id = some body)
     (hAdm : BodyStaticAdmittedV2 p body = true)
     (hParams : (body.locals.drop 1).take body.argumentCount = [u64Ty, u64Ty])
     (hCount : body.argumentCount = 2)
-    (hExec : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 id body) [] = .ok deltaTree)
+    (hExec : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 id body) [] = .ok tree)
+    (cert : checkDeltaTree tree = true)
     (q : Query) (hValid : ValidEntryArgsV2 body q) :
     WellFormedV2 (entryProgForBody p id) q ∧
       ∃ a d : Nat, a < 2^64 ∧ d < 2^64 ∧ q.args = [Specs.word a, Specs.word d] ∧
@@ -321,11 +539,11 @@ private theorem deltaFunction {p : Program} {id : Nat} {body : Body}
     | 0 => exact ⟨_, rfl⟩
     | 1 => exact ⟨_, rfl⟩
     | _ + 2 => omega
-  have hc : checkTree q.args (Specs.deltaBase a d) deltaTree = true := by
-    rw [hArgs]; exact deltaArithmetic a d ha hd
+  have hc : checkTree q.args (Specs.deltaBase a d) tree = true := by
+    rw [hArgs]; exact checkDeltaTree_sound cert a d ha hd
   have h := symExecV2_exact_of_tree hBody hAdm hValid (by rw [hParams]; rfl) hLen hExec
       (fun _ _ hf => False.elim hf) (fun _ _ _ _ _ hf => False.elim hf)
-      (checkTreeSound deltaTree hc)
+      (checkTreeSound tree hc)
   exact ⟨h.1, a, d, ha, hd, hArgs, h.2⟩
 
 private theorem bundleDelimiterCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_0 q) :
@@ -460,25 +678,21 @@ private theorem oidDigitCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.
       Specs.returns (entryProgForBody Captured.program 21) q (Specs.oidDigit n) :=
   byteFunction rfl rfl rfl rfl rfl (by rfl) q hValid
 
--- A changed bound must also fail this concrete semantic obligation. A
--- changed symbolic tree alone would be insufficient mutation evidence.
-private noncomputable def checkDeltaBoundary (body : Body) : Bool :=
-  match symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 22 body) [] with
-  | .ok tree =>
-    -- First record, self-reference, and subtraction wrapping to UINT64_MAX.
-    [1, 0, 14].all fun d => checkTree [Specs.word 13, Specs.word d] (Specs.deltaBase 13 d) tree
-  -- Only a semantic mismatch counts here. deltaCorrect independently
-  -- requires successful symbolic execution on the unmutated body.
-  | .error _ => true
+-- Require successful execution even for the negative control. Only a
+-- wrong result at the header, zero distance or underflow counts as a hit.
+private noncomputable def checkDeltaBoundary (body : Body) {tree : SymTreeV2}
+    (_ : symExecTreeV2 body SymCutConfigV2.empty 128 (initSymFrameV2 22 body) [] = .ok tree) :
+    Bool :=
+  [1, 0, 14].all fun d => checkTree [Specs.word 13, Specs.word d] (Specs.deltaBase 13 d) tree
 
-private theorem deltaBoundary : checkDeltaBoundary Captured.body_22 = true := by rfl
+private theorem deltaBoundary : checkDeltaBoundary Captured.body_22 rfl = true := by rfl
 
 private theorem deltaCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_22 q) :
     WellFormedV2 (entryProgForBody Captured.program 22) q ∧
       ∃ a d : Nat, a < 2^64 ∧ d < 2^64 ∧ q.args = [Specs.word a, Specs.word d] ∧
         Specs.returns (entryProgForBody Captured.program 22) q (Specs.deltaBase a d) :=
   deltaFunction (p := Captured.program) (id := 22) (body := Captured.body_22)
-    rfl rfl rfl rfl (by rfl) q hValid
+    rfl rfl rfl rfl rfl (by rfl) q hValid
 
 private theorem packTypeCorrect (q : Query) (hValid : ValidEntryArgsV2 Captured.body_23 q) :
     WellFormedV2 (entryProgForBody Captured.program 23) q ∧

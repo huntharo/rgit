@@ -289,7 +289,7 @@ def check_structure(here, request):
             if root != "pack::checked_delta_base":
                 raise SystemExit("Unexpected delta-base root")
             diagnostic = f"checkDeltaBoundary Captured.body_{index}"
-            pattern = rf"{re.escape(diagnostic)} = true := by rfl"
+            pattern = rf"{re.escape(diagnostic)} rfl = true := by rfl"
         else:
             diagnostic = f"checkBytes Specs.{value}"
             pattern = (rf"Captured\.body_{index} q\) :(?:(?!private theorem).)+?"

@@ -47,14 +47,14 @@ pub fn append_offset_digit(distance: u64, byte: u8) -> Result<u64, KernelError> 
 
 /// Resolve an OFS_DELTA distance. Zero is outside the record area and
 /// represents rejection at the scalar boundary. Compare before subtracting.
+/// Keep both branches value-producing so pre-optimization MIR stays scalar.
 fn checked_delta_base(offset: u64, distance: u64) -> u64 {
     if distance > 0 && distance <= offset {
         let base = offset - distance;
-        if base >= HEADER_LEN {
-            return base;
-        }
+        if base >= HEADER_LEN { base } else { 0 }
+    } else {
+        0
     }
-    0
 }
 
 pub fn delta_base(offset: u64, distance: u64) -> Result<u64, KernelError> {
