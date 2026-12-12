@@ -3030,6 +3030,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::sparse_stash_with_out_of_cone_untracked_and_staged_paths_matches_git"
     },
+    "REQ-REFTABLE-900": {
+      "statement": "Qualified main and linked HEAD lookups, ancestry, log and diff select the requested worktree across both hash formats and ref backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::qualified_head_and_history_match_git"
+    },
+    "REQ-REFTABLE-901": {
+      "statement": "Private namespaces, root refs and file-backed pseudorefs remain worktree-local and resolvable from the selected worktree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::qualified_private_names_do_not_leak"
+    },
+    "REQ-REFTABLE-902": {
+      "statement": "Worktree selectors reject escaping, empty, malformed and unregistered IDs and refuse symlink traversal on Unix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::invalid_worktree_paths_are_refused"
+    },
+    "REQ-REFTABLE-903": {
+      "statement": "Linked commits advance the shared branch and local HEAD log while preserving the main worktree, index and HEAD log.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_commit_keeps_head_and_reflog_private"
+    },
+    "REQ-REFTABLE-904": {
+      "statement": "Linked update-ref and refs update route private and shared refs to the correct store and leave Git-verifiable references.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_updates_check_both_namespaces"
+    },
+    "REQ-REFTABLE-905": {
+      "statement": "Linked branch creation, switch, reset and detached checkout keep HEAD and ORIG_HEAD worktree-local.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_branch_switch_checkout_and_reset"
+    },
+    "REQ-REFTABLE-906": {
+      "statement": "Adding a worktree from a linked checkout creates a usable admin directory and list, repair and prune agree on membership.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_worktree_add_repair_and_prune"
+    },
+    "REQ-REFTABLE-907": {
+      "statement": "A foreign list lock or a failed comparison prevents publication in either reftable stack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::foreign_list_lock_blocks_both_publications"
+    },
+    "REQ-REFTABLE-908": {
+      "statement": "Each list at a crash boundary is complete and Git-readable, with the shared branch published before the linked HEAD log.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::interrupted_dual_publication_has_complete_git_readable_lists"
+    },
+    "REQ-REFTABLE-909": {
+      "statement": "Linked reftable reshare on APFS preserves edits made through live and finally unmapped writable mappings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reftable_linked_worktrees.rs::linked_reshare_apfs_live_and_final_unmap"
+    },
     "REQ-REFTABLE-483": {
       "statement": "Pruning from a linked worktree keeps every object C Git keeps, including objects reachable from either worktree's HEAD, index and private refs.",
       "tier": "os_oracle",
