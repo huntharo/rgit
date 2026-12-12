@@ -4249,6 +4249,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::unsigned_heads_refused_before_fast_forward"
     },
+    "REQ-MERGE-920": {
+      "statement": "A union content merge in merge-tree writes the combined blob and tree while preserving the worktree and index for either hash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::merge_tree_union_respects_attributes_without_checkout"
+    },
+    "REQ-MERGE-921": {
+      "statement": "Formatting FETCH_HEAD excludes not-for-merge records and honors the log limit, destination and explicit title.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::format_local_heads_with_log_and_destination"
+    },
+    "REQ-MERGE-922": {
+      "statement": "Path attributes select binary conflict handling and union combination independently in the same merge.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::built_in_merge_drivers_override_content_detection"
+    },
+    "REQ-MERGE-923": {
+      "statement": "A configured or explicit renormalizing merge cleans historical CRLF inputs before combining nonoverlapping changes under text=auto.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::text_auto_renormalizes_historical_crlf"
+    },
+    "REQ-MERGE-924": {
+      "statement": "Explicit rename similarity and disable options decide whether the other side's edit follows a move or leaves a modify/delete conflict.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::rename_threshold_controls_edit_transport"
+    },
+    "REQ-MERGE-925": {
+      "statement": "Fast-forward policy, branch merge options and log limits affect parents, stopping state and shortlog text with explicit CLI overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::merge_configuration_and_overrides"
+    },
+    "REQ-MERGE-926": {
+      "statement": "Merge commit bodies preserve message paragraphs and file input and can include a shortlog under a custom title.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::custom_merge_messages_and_log"
+    },
+    "REQ-MERGE-927": {
+      "statement": "A stopped no-ff merge records the target, mode and sorted conflict list and abort restores the checkout and clears the markers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fmt_merge_p1_matrix.rs::conflicted_merge_state_and_abort"
+    },
     "REQ-WRITE-485": {
       "statement": "No merge --squash publication cut moves HEAD or writes MERGE_HEAD, and SQUASH_MSG appears only after the squashed index.",
       "tier": "lean_spec",

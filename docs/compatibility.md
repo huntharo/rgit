@@ -33,7 +33,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
 | `rgit add [-u\|-A] [-f] [--renormalize] [--pathspec-from-file=<file> [--pathspec-file-nul]] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. `--renormalize` restages tracked paths through the current clean conversion, including CRLF text that `-u` would keep; like C Git it needs a pathspec unless `-u` is given. `--pathspec-from-file` reads one pathspec per line (C-quoted lines are decoded, a CR before LF is dropped; `-` is standard input) or NUL-separated names with `--pathspec-file-nul`, and refuses pathspec arguments, `-p` and empty entries as C Git does. |
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
-| `rgit -C <directory> merge [--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [--no-commit] [--allow-unrelated-histories] [-m <message>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
+| `rgit -C <directory> merge [--ff\|--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [--no-commit] [--allow-unrelated-histories] [--log[=<n>]] [-m <message>\|-F <file>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` / `merge --quit` | Commit the resolved index, restore the original checkout, or forget a stopped rgit merge while preserving the index and worktree. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
 | `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--empty=(drop\|keep\|stop)] [--update-refs] <upstream> [<branch>]` | Replay the selected branch's linear commits. `--root [<branch>]` includes the root commit. Accepts `--continue`, `--skip`, and `--abort`. See [empty replays](#empty-replays-pwr-599). |
@@ -934,9 +934,9 @@ with `add`, which removes the conflict stages for the selected path.
 
 Both ref backends keep `ORIG_HEAD`, with a reftable record in a reftable
 repository. A stopped merge records `MERGE_HEAD`, `MERGE_MSG`, and
-`MERGE_MODE` (`no-ff` only for an explicit `--no-ff`). C Git also appends a
-commented `# Conflicts:` list to `MERGE_MSG` for a stopped merge, pick,
-revert or rebase; rgit writes that list only after `merge --squash`. Pick and revert record `CHERRY_PICK_HEAD` or `REVERT_HEAD`
+`MERGE_MODE` (`no-ff` for a no-fast-forward policy). Conflicted merges
+and squashes include a commented list of unmerged paths in `MERGE_MSG`.
+Picks, reverts and rebases still omit that list. Pick and revert record `CHERRY_PICK_HEAD` or `REVERT_HEAD`
 and `MERGE_MSG`. Rebase records `rebase-merge/{head-name,orig-head,onto,msgnum,end}`,
 its todo and completed picks, and, on conflict, `REBASE_HEAD`,
 `rebase-merge/stopped-sha`, and the message. C Git can finish or abort a
@@ -2479,6 +2479,20 @@ integration journal so `--continue` applies them to later steps. Other
 options such as `subtree` are refused before any write. `-X patience` uses
 the patience diff alignments to separate independent edits. Overlapping
 regions still use the kernel text merger, so conflict boundaries may differ.
+
+For `merge`, `-X find-renames[=<n>]`, `-X rename-threshold=<n>` and
+`-X no-renames` override rename detection during initial planning.
+The default similarity is 50%. The built-in `merge=binary` and
+`merge=union` attributes select whole-file conflict handling and
+combination of conflicting text, respectively. `merge.renormalize` sets
+the default for the renormalization option.
+
+`merge.ff` supplies the fast-forward default. The current branch's
+`mergeoptions` can specify fast-forward, commit, log and strategy options
+as whitespace-separated switches. Explicit command-line choices win.
+`merge.log`, `--log[=<n>]` and `--no-log` control the local branch
+shortlog. `-F <file>` reads a merge message from a file or from standard
+input for `-`. The input limit is 16 MiB.
 
 `merge --no-commit` leaves a non-fast-forward merge ready to commit.
 Fast-forwards still advance HEAD. `merge --quit` forgets a stopped rgit

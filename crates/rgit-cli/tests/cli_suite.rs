@@ -44,6 +44,7 @@ mod diff_ranges_and_filter_transport;
 mod fast_io;
 mod fast_io_notes_anonymize_revlist;
 mod filter_drivers;
+mod fmt_merge_p1_matrix;
 mod fs_hardening;
 mod fsmonitor;
 mod g1_local;

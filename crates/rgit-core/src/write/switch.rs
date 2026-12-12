@@ -1544,6 +1544,10 @@ fn check_attribute_bytes(
             if (name == b"filter" && !allow_filter)
                 || (merging
                     && matches!(name, b"merge" | b"conflict-marker-size")
+                    && !matches!(
+                        part,
+                        b"merge" | b"merge=text" | b"merge=binary" | b"merge=union"
+                    )
                     && !default_lfs_merge)
             {
                 return Err(Error::UnsupportedCapability("checkout content conversion"));

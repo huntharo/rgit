@@ -16,8 +16,8 @@ use rgit_core::transport::{
 };
 use rgit_core::write::{
     AmendRequest, CommitRequest, EmptyMode, HistoryAction, HistoryKind, HistoryOutcome,
-    InitOptions, LocalRepository, MergePolicy, ObjectFormat, RebaseOptions, RefFormat, ResetMode,
-    Signature, SwitchTarget,
+    InitOptions, LocalRepository, ObjectFormat, RebaseOptions, RefFormat, ResetMode, Signature,
+    SwitchTarget,
 };
 use rgit_core::{BStr, GraphLimits, Repository};
 
@@ -35,6 +35,7 @@ mod investigation;
 mod log_graph;
 mod maintenance;
 mod maintenance_cli;
+mod merge_cli;
 mod metadata_cli;
 mod pack_plumbing_cli;
 mod patch_cli;
@@ -329,7 +330,7 @@ struct PullArgs {
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
-#[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff"])))]
+#[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
 struct MergeArgs {
     #[arg(long)]
     quit: bool,
@@ -337,7 +338,7 @@ struct MergeArgs {
     no_commit: bool,
     #[arg(long, requires = "target")]
     allow_unrelated_histories: bool,
-    #[arg(short = 'n', long)]
+    #[arg(long)]
     no_verify: bool,
     #[arg(long, requires = "target", overrides_with = "no_verify_signatures")]
     verify_signatures: bool,
@@ -347,6 +348,23 @@ struct MergeArgs {
     ff_only: bool,
     #[arg(long, requires = "target")]
     no_ff: bool,
+    #[arg(long, requires = "target")]
+    ff: bool,
+    #[arg(long, requires = "target", overrides_with = "no_commit")]
+    commit: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "20", overrides_with = "no_log")]
+    log: Option<usize>,
+    #[arg(long, overrides_with = "log")]
+    no_log: bool,
+    #[arg(short = 'n', long)]
+    no_stat: bool,
+    #[arg(
+        short = 'F',
+        long = "file",
+        requires = "target",
+        conflicts_with = "squash"
+    )]
+    file: Option<PathBuf>,
     #[arg(short = 'm', long = "message", conflicts_with = "abort")]
     messages: Vec<OsString>,
     #[arg(long = "continue")]
@@ -1517,6 +1535,9 @@ fn run_command(
             out.write_all(&repo.rerere(action)?)?;
         }
         Command::Workflow(WorkflowCommand::Merge(args)) => {
+            let mut args = *args;
+            let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+            let (policy, rename_threshold) = merge_cli::configure(&repo, &settings, &mut args)?;
             let MergeArgs {
                 quit,
                 no_commit,
@@ -1524,21 +1545,37 @@ fn run_command(
                 no_verify,
                 verify_signatures,
                 no_verify_signatures,
-                ff_only,
-                no_ff,
                 messages,
                 resume,
                 abort,
-                autoupdate: _,
                 squash,
                 strategy,
                 target,
-            } = *args;
+                file,
+                log,
+                no_log,
+                ..
+            } = args;
             if quit {
                 repo.quit_merge()?;
                 return Ok(0);
             }
-            let request = integration_request(&repo, &messages)?;
+            let mut request = integration_request(&repo, &messages)?;
+            if let Some(path) = file {
+                let input = if path == Path::new("-") {
+                    power_cli::read_bounded(io::stdin().lock(), "merge message")?
+                } else {
+                    power_cli::read_bounded(
+                        std::fs::File::open(directory.join(path))?,
+                        "merge message",
+                    )?
+                };
+                request.message.extend_from_slice(&input);
+                request.message = stripspace(&request.message);
+                if request.message.is_empty() || request.message.contains(&0) {
+                    return Err("invalid merge message".into());
+                }
+            }
             let mut merge_settings = rgit_core::write::MergeSettings {
                 strategy: strategy
                     .name
@@ -1549,6 +1586,7 @@ fn run_command(
                     .transpose()?
                     .unwrap_or_default(),
                 options: strategy.options.parse()?,
+                rename_threshold,
                 squash: None,
                 no_commit,
                 allow_unrelated_histories,
@@ -1573,18 +1611,20 @@ fn run_command(
                 .filter(|runner| runner.any())
                 .map(|runner| rgit_core::write::CommitHooks { runner, no_verify });
             let result = if !target.is_empty() {
-                let policy = if ff_only {
-                    MergePolicy::FastForwardOnly
-                } else if no_ff {
-                    MergePolicy::NoFastForward
-                } else {
-                    MergePolicy::FastForward
-                };
                 let targets = target
                     .iter()
                     .map(|target| os_bytes(target).map(AsRef::<[u8]>::as_ref))
                     .collect::<Result<Vec<_>>>()?;
-                let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+                let limit = power_cli::merge_log_limit(&settings, log, no_log)?;
+                if !squash && limit > 0 {
+                    power_cli::local_merge_log(
+                        &repo,
+                        &settings,
+                        &targets,
+                        limit,
+                        &mut request.message,
+                    )?;
+                }
                 let verify = verify_signatures
                     || (!no_verify_signatures
                         && external_git::setting(&settings, b"merge", None, b"verifysignatures")
@@ -1624,7 +1664,27 @@ fn run_command(
                         eprintln!("{}", rgit_core::Error::OctopusConflict);
                         return Ok(1);
                     }
-                    result => result?,
+                    Err(error) => {
+                        if let Some((path, fast_forward)) = error.untracked_merge_path() {
+                            let mut err = io::stderr().lock();
+                            writeln!(
+                                err,
+                                "error: The following untracked working tree files would be overwritten by merge:"
+                            )?;
+                            err.write_all(b"\t")?;
+                            write_entry_path(&mut err, path, false, false)?;
+                            writeln!(
+                                err,
+                                "Please move or remove them before you merge.\nAborting"
+                            )?;
+                            if !fast_forward {
+                                writeln!(err, "Merge with strategy ort failed.")?;
+                            }
+                            return Ok(if fast_forward { 1 } else { 2 });
+                        }
+                        return Err(error.into());
+                    }
+                    Ok(outcome) => outcome,
                 };
                 if squash {
                     if result == HistoryOutcome::UpToDate {
