@@ -584,6 +584,7 @@ type CheckoutObjects<'a> = (&'a ObjectDatabase, Option<&'a BTreeMap<Oid, Vec<u8>
 #[derive(PartialEq, Eq)]
 enum CheckoutMode {
     Worktree,
+    OverwriteIgnored,
     Merge,
     FreshClone,
 }
@@ -714,6 +715,40 @@ impl Checkout {
         )
     }
 
+    /// Only branch checkout may opt into replacing ignored, untracked files.
+    /// The same identity checks cover them as for tracked replacements.
+    pub(super) fn branch(
+        repo: &LocalRepository,
+        source: &Tree,
+        target: &Tree,
+        paths: &BTreeSet<Vec<u8>>,
+        force: bool,
+        overwrite_ignored: bool,
+        db: &ObjectDatabase,
+    ) -> Result<Self, Error> {
+        let wt = repo.workdir()?;
+        let plan = Self::plan(
+            repo,
+            Some(wt),
+            source,
+            target,
+            paths,
+            !force,
+            (db, None),
+            None,
+            true,
+            if overwrite_ignored {
+                CheckoutMode::OverwriteIgnored
+            } else {
+                CheckoutMode::Worktree
+            },
+        )?;
+        if !overwrite_ignored {
+            plan.refuse_untracked_overwrites(source)?;
+        }
+        Ok(plan)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan(
         repo: &LocalRepository,
@@ -842,6 +877,10 @@ impl Checkout {
                     prepare_clean(repo, wt, rule, path, expected)?;
                 }
             }
+        }
+        // A linked worktree has no existing worktree handle at planning time.
+        // Its output rules still come from the target tree and info/attributes.
+        if !output_rules.is_empty() {
             // Project encoding and newlines before handing any bytes to a
             // smudge driver, including the delayed process-filter path.
             let mut requests = Vec::new();
@@ -883,10 +922,17 @@ impl Checkout {
                 change.smudged |= change.data != data;
                 change.data = data;
             }
-            if mode != CheckoutMode::FreshClone {
-                plan.observe(wt, source, require_clean)?;
-                plan.confirm(wt)?;
-            }
+        }
+        if let Some(wt) = wt
+            && mode != CheckoutMode::FreshClone
+        {
+            plan.observe(
+                wt,
+                source,
+                require_clean,
+                (mode == CheckoutMode::OverwriteIgnored).then_some(repo),
+            )?;
+            plan.confirm(wt)?;
         }
         Ok(plan)
     }
@@ -946,7 +992,35 @@ impl Checkout {
             .map(|(path, change)| (path.as_slice(), change.leaf, change.data.as_slice()))
     }
 
-    fn observe(&mut self, wt: &Anchor, source: &Tree, require_clean: bool) -> Result<(), Error> {
+    fn observe(
+        &mut self,
+        wt: &Anchor,
+        source: &Tree,
+        require_clean: bool,
+        overwrite_ignored: Option<&LocalRepository>,
+    ) -> Result<(), Error> {
+        let mut metadata = None;
+        let mut ignored = |path: &[u8]| -> Result<bool, Error> {
+            let Some(repo) = overwrite_ignored else {
+                return Ok(false);
+            };
+            let rules = match &mut metadata {
+                Some(rules) => rules,
+                None => {
+                    let (exclude, _) = super::index::read_info_metadata(&repo.common)?;
+                    metadata.insert(super::index::MetadataSnapshot::new(
+                        repo.store.settings().ignore_case,
+                        exclude,
+                        None,
+                    ))
+                }
+            };
+            rules.read_directory(wt, b"")?;
+            for parent in parents(path) {
+                rules.read_directory(wt, parent)?;
+            }
+            rules.is_ignored(path, false)
+        };
         let paths = self
             .write
             .keys()
@@ -1010,8 +1084,10 @@ impl Checkout {
                                 .keys()
                                 .any(|target| super::branch::is_parent(&path, target))) => {}
                 Some(Kind::File { .. } | Kind::Symlink) if source.contains_key(&path) => {}
+                Some(Kind::File { .. }) if ignored(&path)? => {}
                 Some(Kind::File { .. } | Kind::Symlink)
-                    if !require_clean
+                    if overwrite_ignored.is_none()
+                        && !require_clean
                         && self
                             .write
                             .get(&path)

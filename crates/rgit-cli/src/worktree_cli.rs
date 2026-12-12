@@ -21,6 +21,13 @@ pub(crate) enum WorktreeRoot {
     Worktree(Box<WorktreeArgs>),
 }
 
+impl WorktreeRoot {
+    pub(crate) fn is_add(&self) -> bool {
+        let Self::Worktree(args) = self;
+        matches!(args.command, WorktreeCommand::Add(_))
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct WorktreeArgs {
     #[command(subcommand)]
@@ -74,6 +81,8 @@ struct WorktreeAddArgs {
 
 #[derive(Args)]
 struct WorktreeListArgs {
+    #[arg(short, long, conflicts_with = "porcelain")]
+    verbose: bool,
     #[arg(long)]
     porcelain: bool,
     #[arg(short = 'z', requires = "porcelain")]
@@ -175,14 +184,14 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
         }
         WorktreeCommand::List(args) => {
             let null_head = rgit_core::ObjectId::null(repo.hash()).to_string();
-            for worktree in repo.worktrees()? {
-                print_worktree(
-                    out,
-                    &worktree,
-                    args.porcelain,
-                    args.nul,
-                    null_head.as_bytes(),
-                )?;
+            let entries = repo.worktrees()?;
+            let paths = entries
+                .iter()
+                .map(|entry| crate::git_path_bytes(dunce::simplified(&entry.path)))
+                .collect::<Result<Vec<_>>>()?;
+            let width = paths.iter().map(|path| path.len()).max().unwrap_or(0);
+            for (entry, path) in entries.iter().zip(paths) {
+                print_worktree(out, entry, args, &path, width, null_head.as_bytes())?;
             }
         }
         WorktreeCommand::Remove(args) => {
@@ -333,26 +342,18 @@ fn worktree_cutoff(value: &str) -> Result<i64> {
 fn print_worktree(
     out: &mut impl Write,
     entry: &Worktree,
-    porcelain: bool,
-    nul: bool,
+    args: &WorktreeListArgs,
+    path: &[u8],
+    width: usize,
     null_head: &[u8],
 ) -> Result<()> {
-    let path: &[u8] = os_bytes(entry.path.as_os_str())?;
-    #[cfg(windows)]
-    let path = path
-        .strip_prefix(b"\\\\?\\")
-        .unwrap_or(path)
-        .iter()
-        .map(|&b| if b == b'\\' { b'/' } else { b })
-        .collect::<Vec<_>>();
-    #[cfg(windows)]
-    let path = path.as_slice();
+    let nul = args.nul;
     let id = entry
         .id
         .map(|id| id.to_hex())
         .transpose()
         .map_err(rgit_core::Error::from)?;
-    if porcelain {
+    if args.porcelain {
         let sep = if nul { 0 } else { b'\n' };
         out.write_all(b"worktree ")?;
         if nul {
@@ -396,10 +397,10 @@ fn print_worktree(
         out.write_all(&[sep])?;
     } else {
         out.write_all(path)?;
+        write!(out, "{:padding$}", "", padding = width - path.len() + 1)?;
         if entry.bare {
-            out.write_all(b" (bare)")?;
+            out.write_all(b"(bare)")?;
         } else {
-            out.write_all(b"  ")?;
             out.write_all(id.as_ref().map_or(b"0000000".as_slice(), |hex| &hex[..7]))?;
             if let Some(branch) = &entry.branch {
                 out.write_all(b" [")?;
@@ -409,11 +410,23 @@ fn print_worktree(
                 out.write_all(b" (detached HEAD)")?;
             }
         }
-        if entry.locked.is_some() {
-            out.write_all(b" locked")?;
+        if let Some(reason) = &entry.locked {
+            if args.verbose {
+                out.write_all(b"\n\tlocked")?;
+                if !reason.is_empty() {
+                    out.write_all(b": ")?;
+                    out.write_all(reason)?;
+                }
+            } else {
+                out.write_all(b" locked")?;
+            }
         }
         if entry.prunable {
-            out.write_all(b" prunable")?;
+            if args.verbose {
+                out.write_all(b"\n\tprunable: gitdir file points to non-existent location")?;
+            } else {
+                out.write_all(b" prunable")?;
+            }
         }
         writeln!(out)?;
     }

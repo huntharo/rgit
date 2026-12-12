@@ -69,6 +69,8 @@ pub enum CheckoutStage {
     Theirs,
     /// Re-create the conflicted merge, restoring resolve-undo stages first.
     Merge,
+    /// Re-create the merge using an explicit marker style.
+    MergeWithStyle(rgit_kernel::merge::ConflictStyle),
 }
 
 struct Destination {
@@ -117,6 +119,7 @@ impl Repository {
             },
             false,
             true,
+            false,
             Some(ReceiveCheckout {
                 branch: reference,
                 expected: (!old.is_null()).then(|| old.oid()),
@@ -134,21 +137,30 @@ impl LocalRepository {
     /// `checkout`, so an interrupted projection is recovered first.
     pub fn switch_with(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
         if !request.is_orphan() {
-            return self.switch_checkout(request, force, false, None);
+            return self.switch_checkout(request, force, false, false, None);
         }
         let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(());
         }
-        self.switch_checkout(request, force, false, None)
+        self.switch_checkout(request, force, false, false, None)
     }
 
     pub fn checkout(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
+        self.checkout_with_overwrite_ignore(request, force, true)
+    }
+
+    pub fn checkout_with_overwrite_ignore(
+        &self,
+        request: SwitchTarget<'_>,
+        force: bool,
+        overwrite_ignored: bool,
+    ) -> Result<(), Error> {
         let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
         if journal::recover(self)? {
             return Ok(());
         }
-        self.switch_checkout(request, force, true, None)
+        self.switch_checkout(request, force, true, overwrite_ignored, None)
     }
 
     /// Journaled `checkout -b <name> <start>` for `stash branch`. Returns
@@ -159,7 +171,7 @@ impl LocalRepository {
         if journal::recover(self)? {
             return Ok(false);
         }
-        self.switch_checkout(SwitchTarget::New { name, start }, false, true, None)?;
+        self.switch_checkout(SwitchTarget::New { name, start }, false, true, false, None)?;
         Ok(true)
     }
 
@@ -267,6 +279,7 @@ impl LocalRepository {
         request: SwitchTarget<'_>,
         force: bool,
         allow_revision: bool,
+        overwrite_ignored: bool,
         receive: Option<ReceiveCheckout<'_>>,
     ) -> Result<(), Error> {
         self.preflight()?;
@@ -375,11 +388,18 @@ impl LocalRepository {
         )?;
         let db = self.store.object_database()?;
         let paths = updates.difference(&visibility.outside).cloned().collect();
-        let mut checkout = Checkout::new(self, Some(wt), &source, &target, &paths, !force, &db)?;
+        let mut checkout = Checkout::branch(
+            self,
+            &source,
+            &target,
+            &paths,
+            force,
+            overwrite_ignored,
+            &db,
+        )?;
         if receive.is_some() {
             checkout.require_clean_tree(self, wt, &source, &db)?;
         }
-        checkout.refuse_untracked_overwrites(&source)?;
         let donors = super::cow::Donors::discover(self, wt, true, &target)?;
         if let Some(id) = destination.tree {
             self.sync_object(id)?;
@@ -677,7 +697,11 @@ impl LocalRepository {
         if journal::recover(self)? {
             return Ok(0);
         }
-        if stage == CheckoutStage::Merge && revision.is_some() {
+        let merge = matches!(
+            stage,
+            CheckoutStage::Merge | CheckoutStage::MergeWithStyle(_)
+        );
+        if merge && revision.is_some() {
             return Err(Error::UnsupportedCapability(
                 "checkout --merge with a tree-ish",
             ));
@@ -727,7 +751,7 @@ impl LocalRepository {
         if revision.is_none() {
             for path in selected.clone() {
                 let versions = &stages[path.as_slice()];
-                if stage == CheckoutStage::Merge {
+                if merge {
                     let recorded = if versions.contains_key(&0) {
                         resolve_undo.take(&path).map(|record| {
                             record
@@ -752,7 +776,9 @@ impl LocalRepository {
                     continue;
                 }
                 let version = match stage {
-                    CheckoutStage::Index | CheckoutStage::Merge => None,
+                    CheckoutStage::Index
+                    | CheckoutStage::Merge
+                    | CheckoutStage::MergeWithStyle(_) => None,
                     CheckoutStage::Ours => versions.get(&2),
                     CheckoutStage::Theirs => versions.get(&3),
                 };
@@ -825,16 +851,19 @@ impl LocalRepository {
             None
         };
         if !recreated.is_empty() {
-            let style = self
-                .store
-                .config()
-                .get(b"merge", None, b"conflictstyle")
-                .and_then(|entry| entry.value.clone());
-            let style = match style.as_deref() {
-                None | Some(b"merge") => rgit_kernel::merge::ConflictStyle::Merge,
-                Some(b"diff3") => rgit_kernel::merge::ConflictStyle::Diff3,
-                Some(b"zdiff3") => rgit_kernel::merge::ConflictStyle::Zdiff3,
-                Some(_) => return Err(Error::UnsupportedCapability("merge.conflictStyle value")),
+            let style = if let CheckoutStage::MergeWithStyle(style) = stage {
+                style
+            } else {
+                match self
+                    .store
+                    .config()
+                    .get(b"merge", None, b"conflictstyle")
+                    .and_then(|entry| entry.value.as_deref())
+                {
+                    None => rgit_kernel::merge::ConflictStyle::Merge,
+                    Some(value) => rgit_kernel::merge::ConflictStyle::parse(value)
+                        .ok_or(Error::UnsupportedCapability("merge.conflictStyle value"))?,
+                }
             };
             super::object::check_object_store(&self.common)?;
             for (path, ([base, ours, theirs], _)) in &recreated {

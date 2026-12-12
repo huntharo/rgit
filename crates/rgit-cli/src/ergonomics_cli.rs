@@ -832,6 +832,12 @@ pub(crate) struct CheckoutArgs {
     /// Re-create conflicted merges for the paths, including resolved ones.
     #[arg(short = 'm', long, requires = "paths", conflicts_with_all = ["target", "ours", "theirs"])]
     merge: bool,
+    #[arg(long, requires = "paths", conflicts_with_all = ["target", "ours", "theirs", "patch"])]
+    conflict: Option<String>,
+    #[arg(long, overrides_with = "no_overwrite_ignore")]
+    overwrite_ignore: bool,
+    #[arg(long, overrides_with = "overwrite_ignore")]
+    no_overwrite_ignore: bool,
     pub(crate) target: Option<OsString>,
     #[arg(last = true)]
     pub(crate) paths: Vec<OsString>,
@@ -860,6 +866,11 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
             CheckoutStage::Ours
         } else if args.theirs {
             CheckoutStage::Theirs
+        } else if let Some(style) = &args.conflict {
+            CheckoutStage::MergeWithStyle(
+                rgit_core::text_plumbing::ConflictStyle::parse(style.as_bytes())
+                    .ok_or("unknown conflict style")?,
+            )
         } else if args.merge {
             CheckoutStage::Merge
         } else {
@@ -896,7 +907,7 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path) -> Result<u8> {
         } else {
             SwitchTarget::Existing(target.ok_or("checkout requires a branch, revision or paths")?)
         };
-        local.checkout(request, args.force)?;
+        local.checkout_with_overwrite_ignore(request, args.force, !args.no_overwrite_ignore)?;
         if let Some(name) = &args.orphan {
             eprintln!("Switched to a new branch '{}'", name.to_string_lossy());
         }
