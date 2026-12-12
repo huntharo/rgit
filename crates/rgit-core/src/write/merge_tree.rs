@@ -166,6 +166,8 @@ impl Repository {
             None if self.config_value("diff.renames") == Some(b"copies") => true,
             None => self.config_bool("diff.renames")?.unwrap_or(true),
         };
+        // Directory renames are detected on the trees before rename alignment.
+        let original = [&base, &left, &right].map(|tree| (*tree).clone());
         let renamed = if rename_enabled {
             plan.align_renames(
                 objects,
@@ -309,6 +311,75 @@ impl Repository {
             if let Some(leaf) = result {
                 plan.tree.insert(path.to_vec(), leaf);
             }
+        }
+
+        // A path one side added under a directory the other side renamed
+        // follows `merge.directoryRenames`, as in `merge`.
+        let [original_base, original_left, original_right] = &original;
+        let moves = super::merge::directory::moves(
+            self,
+            original_base,
+            original_left,
+            original_right,
+            |entry| blob(&mut objects, entry.id),
+        )?;
+        for movement in moves {
+            if plan.tree.contains_key(&movement.to) || plan.conflicts.contains_key(&movement.from) {
+                continue;
+            }
+            let Some(leaf) = plan.tree.remove(&movement.from) else {
+                continue;
+            };
+            let (added, renamed) = if movement.ours {
+                (ours.as_ref(), theirs.as_ref())
+            } else {
+                (theirs.as_ref(), ours.as_ref())
+            };
+            let (from, to) = (movement.from.as_slice(), movement.to.as_slice());
+            let mut info = if movement.conflict {
+                plan.conflicts.insert(
+                    movement.to.clone(),
+                    Stages {
+                        base: None,
+                        ours: movement.ours.then_some(leaf),
+                        theirs: (!movement.ours).then_some(leaf),
+                    },
+                );
+                message(
+                    to,
+                    "CONFLICT (directory rename suggested)",
+                    &[
+                        b"CONFLICT (file location): ",
+                        from,
+                        b" added in ",
+                        added,
+                        b" inside a directory that was renamed in ",
+                        renamed,
+                        b", suggesting it should perhaps be moved to ",
+                        to,
+                        b".",
+                    ],
+                )
+            } else {
+                message(
+                    to,
+                    "Path updated due to directory rename",
+                    &[
+                        b"Path updated: ",
+                        from,
+                        b" added in ",
+                        added,
+                        b" inside a directory that was renamed in ",
+                        renamed,
+                        b"; moving it to ",
+                        to,
+                        b".",
+                    ],
+                )
+            };
+            info.paths.push(movement.from.clone());
+            plan.messages.push(info);
+            plan.tree.insert(movement.to, leaf);
         }
 
         let collisions = merge::file_directory_conflicts(plan.tree.keys().map(Vec::as_slice))

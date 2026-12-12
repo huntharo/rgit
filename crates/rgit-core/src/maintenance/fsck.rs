@@ -91,6 +91,8 @@ pub struct FsckReport {
     pub checked: Vec<(crate::ObjectKind, ObjectId)>,
     pub auxiliary: Vec<&'static str>,
     pub errors: Vec<Error>,
+    /// `.gitmodules` findings, with the kind and ID of the object at fault.
+    pub gitmodules: Vec<(crate::ObjectKind, ObjectId, super::GitmodulesProblem)>,
     /// Bits for object/storage (1), connectivity (2), refs (8), and commit-graph (16).
     pub status: u8,
 }
@@ -99,6 +101,13 @@ impl FsckReport {
     fn error(&mut self, bit: u8, error: Error) {
         self.status |= bit;
         self.errors.push(error);
+    }
+
+    fn gitmodules(&mut self, kind: ObjectKind, id: Oid, problem: super::GitmodulesProblem) {
+        if problem.error {
+            self.status |= 1;
+        }
+        self.gitmodules.push((kind.into(), id.into(), problem));
     }
 
     fn missing(&mut self, kind: Option<ObjectKind>, id: Oid) {
@@ -220,6 +229,8 @@ impl Repository {
         let mut absent: BTreeMap<Oid, Option<ObjectKind>> = BTreeMap::new();
         let mut broken = BTreeSet::new();
         let mut edges = roots.len();
+        // Blobs some tree names `.gitmodules`, checked once the scan is done.
+        let mut gitmodules = BTreeSet::new();
         let mut queue: Vec<_> = ids.into_iter().map(|id| (id, None)).collect();
         queue.extend(roots.iter().copied());
         while let Some((id, expected)) = queue.pop() {
@@ -291,6 +302,21 @@ impl Repository {
                     report.error(1, object_error(id, error));
                 }
             }
+            if !options.connectivity_only
+                && object.kind == ObjectKind::Tree
+                && let Ok(entries) = rgit_kernel::tree::decode(&object.data, storage.hash)
+            {
+                for entry in entries {
+                    if !super::gitmodules::is_gitmodules(entry.name) {
+                        continue;
+                    }
+                    if entry.mode == rgit_kernel::tree::TreeMode::Symlink {
+                        report.gitmodules(ObjectKind::Tree, id, super::gitmodules::symlink());
+                    } else {
+                        gitmodules.insert(entry.oid);
+                    }
+                }
+            }
             if options.name_objects
                 && object.kind == ObjectKind::Tree
                 && let Ok(entries) = rgit_kernel::tree::decode(&object.data, storage.hash)
@@ -333,6 +359,19 @@ impl Repository {
                     scan.links.insert(id, links);
                 }
                 Err(error) => report.error(1, object_error(id, boxed(error))),
+            }
+        }
+        for id in gitmodules {
+            match scan.kinds.get(&id) {
+                Some(ObjectKind::Blob) => {
+                    if let Ok(object) = reader.read(id) {
+                        for problem in super::gitmodules::check_blob(&object.data) {
+                            report.gitmodules(ObjectKind::Blob, id, problem);
+                        }
+                    }
+                }
+                Some(&kind) => report.gitmodules(kind, id, super::gitmodules::non_blob()),
+                None => {}
             }
         }
         // Check physical loose copies independently of the object resolver.

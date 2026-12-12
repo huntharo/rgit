@@ -3733,6 +3733,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave22_24_audit.rs::split_index_untr_and_pathspec_magic_round_trip_with_c_git"
     },
+    "REQ-AUDIT-970": {
+      "statement": "merge-tree relocates a path one side added under a directory the other side renamed according to merge.directoryRenames (conflict by default, true, false), with C Git's tree, stages, exit status and messages (upstream t6423).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::directory_rename_merges_follow_the_configured_policy_like_c_git"
+    },
+    "REQ-AUDIT-971": {
+      "statement": "Mixed and hard resets on an unborn branch empty the index (and remove tracked files) while HEAD stays unborn without ORIG_HEAD, and a soft reset changes nothing, matching C Git on files and reftable backends (upstream t7106).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::reset_on_an_unborn_branch_empties_the_index_and_keeps_it_unborn"
+    },
+    "REQ-AUDIT-972": {
+      "statement": "Discovery admits a core.worktree that names the very checkout it entered through, so commands inside a C Git submodule use the submodule's own object store and reference backend, matching C Git (upstream t7424).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::superproject_and_submodule_keep_their_own_reference_backends"
+    },
+    "REQ-AUDIT-973": {
+      "statement": "fsck reports C Git's gitmodulesName, gitmodulesPath, gitmodulesUrl, gitmodulesUpdate, gitmodulesBlob and gitmodulesParse findings with matching exit status, and fetch or clone refuse an enabled fetch.fsckObjects or transfer.fsckObjects before any write (upstream t7450).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::malformed_gitmodules_fail_fsck_and_incoming_object_checks"
+    },
+    "REQ-AUDIT-974": {
+      "statement": "merge --abort keeps unstaged edits to paths whose index entry matches the restored tree and refuses, before writing, when a path the merge changed has unstaged edits, matching C Git's index, worktree and refs (upstream t7611).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::merge_abort_keeps_unrelated_edits_and_refuses_to_lose_touched_ones"
+    },
+    "REQ-AUDIT-975": {
+      "statement": "blame aligns lines with --diff-algorithm, then --minimal, then diff.algorithm, producing C Git's porcelain attribution for Myers, minimal, patience and histogram (upstream t8015).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::blame_diff_algorithm_follows_option_then_configuration"
+    },
+    "REQ-AUDIT-976": {
+      "statement": "blame copy and move detection attribute split content to its source path, and the human format adds C Git's file name column when a line came from another path (upstream t8011).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::blame_copy_detection_attributes_split_content_to_its_source"
+    },
+    "REQ-AUDIT-977": {
+      "statement": "fast-import publishes only accepted states for malformed streams, and a from with the null object ID starts a root commit or deletes a reset branch, matching C Git's refs and exit status (upstream t9300).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::fast_import_publishes_only_accepted_states"
+    },
+    "REQ-AUDIT-978": {
+      "statement": "fast-import --signed-commits verbatim, warn-verbatim, strip, warn-strip and abort handle gpgsig headers with C Git's commit objects, refs, warnings and refusals (upstream t9305).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::fast_import_signed_commit_modes_match_c_git"
+    },
+    "REQ-AUDIT-979": {
+      "statement": "A local push leaves C Git's receiver refs for plain, forced, renamed, deleted, tag and rejected refspecs and records the receiver's push reflog lines under core.logAllRefUpdates (upstream t5516).",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch2.rs::push_refspec_forms_update_receiver_refs_and_reflogs_like_c_git"
+    },
     "REQ-AUDIT-990": {
       "statement": "An update-ref transaction, branch creation, copy or rename that would nest a reference name as file and directory with an existing ref or another name in the same batch is refused whole on files and reftable backends, with C Git's diagnostics, before any ref changes (upstream t1404).",
       "tier": "os_oracle",

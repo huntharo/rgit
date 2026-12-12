@@ -215,6 +215,7 @@ fn untracked_files_no_never_walks() -> Result {
     Ok(())
 }
 
+// upstream=t7063
 #[test]
 fn untracked_cache_follows_git_as_it_goes_stale() -> Result {
     let fixture = repository()?;
@@ -319,6 +320,7 @@ fn monitored() -> Result<tempfile::TempDir> {
     Ok(fixture)
 }
 
+// upstream=t7527
 #[cfg(unix)]
 #[test]
 fn precise_monitor_replies_are_trusted_like_git() -> Result {

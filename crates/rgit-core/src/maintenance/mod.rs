@@ -3,6 +3,7 @@ mod clean;
 mod commit_graph;
 mod fsck;
 mod gc;
+mod gitmodules;
 pub mod pack_plumbing;
 mod pack_refs;
 mod repack;
@@ -12,6 +13,7 @@ pub use clean::{CleanMode, CleanOptions};
 pub use commit_graph::{CommitGraphOptions, CommitGraphOutcome, SplitStrategy};
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, Prune};
+pub use gitmodules::GitmodulesProblem;
 pub use repack::RepackOptions;
 pub use run::{MaintenanceOptions, Task};
 
