@@ -12,8 +12,16 @@ use rgit_kernel::tree::TreeMode;
 #[path = "history_simplify.rs"]
 pub(crate) mod history_simplify;
 
+#[path = "rev_parse.rs"]
+mod rev_parse;
+
 #[derive(Clone, Default)]
 pub struct RevListOptions {
+    /// Return effective parents alongside each selected commit.
+    pub include_parents: bool,
+    /// Opt in only for explicit read-only listings. Other callers retain
+    /// the ancestry contract that rejects rewritten history.
+    pub read_grafts: bool,
     pub full_history: bool,
     pub simplify_merges: bool,
     pub simplify_by_decoration: bool,
@@ -382,6 +390,7 @@ pub struct BisectResult {
 }
 
 pub struct RevList {
+    pub parents: HashMap<ObjectId, Vec<ObjectId>>,
     pub bisect: Option<BisectResult>,
     pub commits: Vec<ListedCommit>,
     pub objects: Vec<ListedObject>,
@@ -434,6 +443,7 @@ thread_local! {
 pub(crate) struct QueryWalk {
     objects: InspectionObjects,
     shallow: HashSet<ObjectId>,
+    grafts: HashMap<ObjectId, Vec<ObjectId>>,
     missing: MissingAction,
     missing_commits: Vec<ObjectId>,
     pub(crate) nodes: HashMap<ObjectId, CommitNode>,
@@ -448,10 +458,65 @@ pub(crate) struct QueryWalk {
 
 impl QueryWalk {
     pub(crate) fn new(repo: &Repository, limits: GraphLimits) -> Result<Self, Error> {
+        Self::open(repo, limits, false)
+    }
+
+    fn open(repo: &Repository, limits: GraphLimits, accept_grafts: bool) -> Result<Self, Error> {
         let common = repo.common_anchor()?;
+        let (shallow, grafts) = if accept_grafts {
+            let shallow =
+                crate::graph::read_shallow_boundaries(&common, repo.object_hash(), limits)?;
+            let mut grafts = HashMap::new();
+            let mut edges = 0;
+            let limit = limits
+                .max_commits
+                .saturating_add(limits.max_parent_links)
+                .saturating_mul(66);
+            if let Some(bytes) = crate::store::read_optional(&common, b"info/grafts", limit)? {
+                let invalid = || Error::UnsupportedHistory("malformed commit grafts");
+                for line in bytes.split(|&c| c == b'\n').map(<[u8]>::trim_ascii) {
+                    if line.is_empty() || line.starts_with(b"#") {
+                        continue;
+                    }
+                    let mut ids = line
+                        .split(u8::is_ascii_whitespace)
+                        .filter(|s| !s.is_empty())
+                        .map(|part| {
+                            let id = ObjectId::from_hex(part).map_err(|_| invalid())?;
+                            if id.kind() != repo.object_hash() {
+                                return Err(invalid());
+                            }
+                            Ok(id)
+                        });
+                    let id = ids.next().ok_or_else(invalid)??;
+                    let mut parents = Vec::new();
+                    for parent in ids {
+                        edges += 1;
+                        if edges > limits.max_parent_links {
+                            return Err(Error::GraphLimit {
+                                resource: "graft parents",
+                                limit: limits.max_parent_links,
+                            });
+                        }
+                        parents.push(parent?);
+                    }
+                    if grafts.len() >= limits.max_commits {
+                        return Err(Error::GraphLimit {
+                            resource: "grafts",
+                            limit: limits.max_commits,
+                        });
+                    }
+                    grafts.entry(id).or_insert(parents);
+                }
+            }
+            (shallow, grafts)
+        } else {
+            (repo.history_boundaries(&common, limits)?, HashMap::new())
+        };
         Ok(Self {
             objects: InspectionObjects::new(repo, &common)?,
-            shallow: repo.history_boundaries(&common, limits)?,
+            shallow,
+            grafts,
             missing: MissingAction::Error,
             missing_commits: Vec::new(),
             nodes: HashMap::new(),
@@ -489,7 +554,7 @@ impl QueryWalk {
                 let parents = if self.shallow.contains(&id) {
                     Vec::new()
                 } else {
-                    commit.parents
+                    self.grafts.remove(&id).unwrap_or(commit.parents)
                 };
                 self.edges += parents.len();
                 if self.edges > self.limits.max_parent_links {
@@ -1321,6 +1386,9 @@ impl Repository {
             return Ok(None);
         }
         let common = self.common_anchor()?;
+        if common.lstat(b"info/grafts")?.is_some_and(|m| m.len > 0) {
+            return Ok(None);
+        }
         let Some(bitmaps) = crate::store::bitmap::BitmapFiles::open(&common.sub(b"objects")?)?
         else {
             return Ok(None);
@@ -1460,7 +1528,7 @@ impl Repository {
         filter: Option<(&mut Filter, bool)>,
     ) -> Result<RevList, Error> {
         let mut filter = filter;
-        let mut walk = QueryWalk::new(self, limits)?;
+        let mut walk = QueryWalk::open(self, limits, options.read_grafts)?;
         if options.paths.is_empty()
             && !options.rewrite_merges()
             && options.cherry == PatchEquivalence::Ignore
@@ -1470,6 +1538,7 @@ impl Repository {
                 .as_ref()
                 .is_none_or(|(_, needs_commit)| !needs_commit)
             && walk.shallow.is_empty()
+            && walk.grafts.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
             && crate::replace::for_reads(&self.inner)?.is_empty()
             && let Ok(objects) = self.common_anchor()?.sub(b"objects")
@@ -1480,7 +1549,7 @@ impl Repository {
             let dates = filter.as_mut().map(|(f, _)| (&mut **f, false));
             match self.rev_list_walk(revisions, options, walk, dates) {
                 Err(Error::Other(err)) if err.is::<StaleGraph>() => {
-                    walk = QueryWalk::new(self, limits)?;
+                    walk = QueryWalk::open(self, limits, options.read_grafts)?;
                 }
                 result => return result,
             }
@@ -1553,26 +1622,32 @@ impl Repository {
 
         for &revision in revisions {
             let raw: &[u8] = revision.as_ref();
-            let range = raw.split(|&byte| byte == b':').next().unwrap_or_default();
+            let range = if raw.windows(3).any(|p| p == b"^{/") {
+                &[][..]
+            } else {
+                raw.split(|&byte| byte == b':').next().unwrap_or_default()
+            };
             if let Some(offset) = range.windows(2).position(|pair| pair == b"..") {
                 let (left, right) = raw.split_at(offset);
-                let left = self.resolve(BStr::new(if left.is_empty() {
-                    b"HEAD".as_slice()
-                } else {
-                    left
-                }))?;
+                let left =
+                    self.resolve(BStr::new(&self.expand_revision(if left.is_empty() {
+                        b"HEAD".as_slice()
+                    } else {
+                        left
+                    })?))?;
                 let symmetric = right.starts_with(b"...");
                 let right = &right[if symmetric { 3 } else { 2 }..];
-                let right = self.resolve(BStr::new(if right.is_empty() {
-                    b"HEAD".as_slice()
-                } else {
-                    right
-                }))?;
+                let right =
+                    self.resolve(BStr::new(&self.expand_revision(if right.is_empty() {
+                        b"HEAD".as_slice()
+                    } else {
+                        right
+                    })?))?;
                 add(left, b"", Side::Left, !symmetric, &mut reader)?;
                 add(right, b"", Side::Right, false, &mut reader)?;
             } else if let Some(exclude) = raw.strip_prefix(b"^") {
                 add(
-                    self.resolve(BStr::new(exclude))?,
+                    self.resolve(BStr::new(&self.expand_revision(exclude)?))?,
                     exclude,
                     Side::Right,
                     true,
@@ -1590,10 +1665,13 @@ impl Repository {
                     && id.kind() == self.object_hash()
                 {
                     id
-                } else if raw.contains(&b':') {
-                    self.resolve(revision)?
                 } else {
-                    self.inner.resolve_with(raw, &mut reader)?.into()
+                    let expr = self.expand_revision(raw)?;
+                    if expr.contains(&b':') {
+                        self.resolve(BStr::new(&expr))?
+                    } else {
+                        self.inner.resolve_with(&expr, &mut reader)?.into()
+                    }
                 };
                 add(id, name, Side::Right, false, &mut reader)?;
             }
@@ -1622,15 +1700,19 @@ impl Repository {
         // A symmetric range excludes the shared ancestors of that pair only.
         for revision in revisions {
             let raw: &[u8] = revision.as_ref();
-            let range = raw.split(|&byte| byte == b':').next().unwrap_or_default();
+            let range = if raw.windows(3).any(|p| p == b"^{/") {
+                &[][..]
+            } else {
+                raw.split(|&byte| byte == b':').next().unwrap_or_default()
+            };
             if let Some(offset) = range.windows(3).position(|part| part == b"...") {
                 let (left, right) = (&raw[..offset], &raw[offset + 3..]);
                 let resolve = |name: &[u8]| {
-                    self.commit_id(BStr::new(if name.is_empty() {
+                    self.commit_id(BStr::new(&self.expand_revision(if name.is_empty() {
                         b"HEAD".as_slice()
                     } else {
                         name
-                    }))
+                    })?))
                 };
                 let left = walk.reachable([resolve(left)?])?;
                 let right = walk.reachable([resolve(right)?])?;
@@ -1844,7 +1926,14 @@ impl Repository {
         if walk.rows != 0 && !matches!(db.covers_graph(&walk.graph, &walk.visited), Ok(true)) {
             return Err(Error::Other(Box::new(StaleGraph)));
         }
+        let mut parents = HashMap::new();
+        if options.include_parents {
+            for entry in &commits {
+                parents.insert(entry.id, walk.parents_of(entry.id, false)?.collect());
+            }
+        }
         Ok(RevList {
+            parents,
             bisect,
             commits,
             objects,

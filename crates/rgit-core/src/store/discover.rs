@@ -354,3 +354,35 @@ fn resolve_path(base: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {
     }
     Ok(base.join(path))
 }
+
+/// Resolve an explicit directory or gitfile without searching its ancestors.
+/// Direct directory arguments retain the caller's relative spelling.
+pub fn resolve_git_dir(directory: &Path, argument: &Path) -> Result<PathBuf, Error> {
+    let path = directory.join(argument);
+    let invalid = || Error::NotRepository(path.clone());
+    let (target, spelling) = if let (Some(parent), Some(file)) = (path.parent(), path.file_name()) {
+        let root = Anchor::open(parent, Root::Worktree)?;
+        let name = file.as_encoded_bytes();
+        match root.lstat(name)?.map(|meta| meta.kind) {
+            Some(Kind::File { .. }) => {
+                let bytes = read_optional(&root, name, POINTER_LIMIT)?.ok_or_else(invalid)?;
+                let target =
+                    resolve_path(parent, bytes.strip_prefix(b"gitdir: ").ok_or_else(invalid)?)?
+                        .canonicalize()?;
+                (target.clone(), target)
+            }
+            Some(Kind::Dir) => (path.clone(), argument.to_owned()),
+            _ => return Err(invalid()),
+        }
+    } else {
+        (path.clone(), argument.to_owned())
+    };
+    let git = Anchor::open(&target, Root::GitDir)?;
+    if git.lstat(b"HEAD")?.is_none()
+        || (git.lstat(b"commondir")?.is_none()
+            && (git.lstat(b"objects")?.is_none() || git.lstat(b"refs")?.is_none()))
+    {
+        return Err(invalid());
+    }
+    Ok(spelling)
+}

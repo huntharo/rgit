@@ -161,9 +161,9 @@ read (repository configuration is).
 `@{u}` and `@{upstream}` resolve the configured upstream of the current or
 named branch. Remote upstreams use the configured fetch refspec. `@{-N}`
 reads checkout messages from the HEAD reflog in either ref store. Checkout,
-switch, merge, branch rename and deletion, and rev-parse accept `-` for the
-previous checkout. C Git accepts `@{-1}` in rev-parse and treats a bare
-`-` there as an option.
+switch, merge, branch rename and deletion accept `-` for the previous
+checkout. As in C Git, `rev-parse` resolves `@{-1}`, passes a bare `-`
+through as an option and rejects `--verify -` without a revision.
 
 Checkout and `commit -a` record pending index or worktree publication in
 the per-worktree Git directory. A subsequent checkout replays a pending
@@ -1653,11 +1653,11 @@ so even a simple query can cost O(V + E) and may reject unrelated corruption in
 that reachable history rather than stopping at the first sufficient answer.
 
 Merge-base accepts two inputs. Octopus and independent/fork-point queries are
-outside this surface. Repositories
-containing replacement refs or grafts are refused for graph queries, including
-when a Git configuration would disable them. A plain merge-base may choose a
-different valid best base than C Git. The independent oracle compares sets, not
-an unspecified traversal order.
+outside this surface. Merge-base refuses repositories with replacement refs
+or grafts even when a Git configuration would disable them. The explicit
+`rev-list` command accepts well-formed `info/grafts` records as described
+below. A plain merge-base may choose a different valid best base than C Git.
+The independent oracle compares sets because traversal order is unspecified.
 
 Roots and shallow boundaries are loaded once per query. There is no claim of an
 atomic snapshot against concurrent repository mutation or object pruning.
@@ -1747,8 +1747,27 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 The commands support SHA-1 and SHA-256. Queries understand files and reftable
 references wherever repository discovery supports those formats. Date-ordered
 history walks cache commit parents and stop at declared shallow boundaries.
-Replacements and grafts are refused for ancestry queries. Tag choice uses
-reachable commit distance and date-ordered discovery within ten candidates.
+For explicit `rev-list` queries, each valid `info/grafts` record replaces the
+listed commit's parents. Shallow boundaries take priority. Malformed records
+fail before output. Other ancestry operations retain their graft restrictions.
+`--parents` displays effective edges. `--objects --no-object-names` emits IDs
+alone. `--pretty` and `--format` use the log formatter with rev-list headers,
+including `--oneline` and headerless templates via `--no-commit-header`.
+
+`rev-parse` and `rev-list` accept checkout and tracking selectors, numbered
+reflogs, absolute ISO dates and message searches rooted at one commit or all
+refs. Message expressions use the bounded extended grep engine. Relative
+natural-language dates are outside this slice. `rev-parse --disambiguate`
+lists matching local objects. A colliding abbreviation can use an object
+kind from `core.disambiguate` or the peel operator. `--prefix` applies to
+paths after `--`. `--resolve-git-dir` accepts a directory or a gitfile.
+`--parseopt` reads option descriptions from stdin without opening a repository
+and supports short and long names, required and optional values,
+`--keep-dashdash`, `--stop-at-non-option` and `--stuck-long`. Help layout
+and abbreviated long option names are outside this slice.
+
+Tag choice uses reachable commit distance and date-ordered discovery
+within ten candidates.
 A configured numeric abbreviation is extended when required for uniqueness.
 
 Ignore and attribute diagnostics use repository-local sources. Global config,
