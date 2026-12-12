@@ -55,7 +55,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit repack [-a\|--geometric=<factor>] [-d] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. Geometric mode folds the smallest overlapping packs and unpacked loose objects into one pack. It retains kept packs and cruft packs. Factors start at 2. Bitmap output in geometric mode requires `--write-midx`. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
 | `rgit maintenance run [--auto] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
-| `rgit fast-export [--all] [<revision>...]`, `rgit fast-import [--force] [--done] [--signed-commits=<mode>]` | Exchange bounded native fast-import streams with C Git. |
+| `rgit fast-export [--all] [--signed-tags=<mode>] [<revision>...]`, `rgit fast-import [--force] [--done] [--signed-commits=<mode>] [--signed-tags=<mode>]` | Exchange bounded native fast-import streams with C Git. |
 | `rgit commit-graph write --reachable [--split[=no-merge\|replace]] [--size-multiple=<n>] [--max-commits=<n>]` | Publish a single commit-graph or a split chain from HEAD and refs, including annotated tags. Graphs carry generation data v2 (GDA2/GDO2) unless `commitGraph.generationVersion=1`. |
 | `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
 | `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. As in C Git, an absent object is missing only when reachable and not promised by an object in a `.promisor` pack; a ref naming an absent object reports `<ref>: invalid sha1 pointer`; an unreadable loose ref (`badRefContent`, status 10) or invalid loose name (`badRefName`, status 8) is reported without dropping the roots of the other refs. Blobs that a tree names `.gitmodules` (in any ASCII case) are checked as described in [upstream matrix batch 2](#upstream-matrix-batch-2-pwr-598). |
@@ -665,6 +665,10 @@ sync, so its guarantees are atomic visibility only. Hooks never run.
 The commit encoder accepts UTF-8. The SSH signature support below applies
 to `commit`, `commit --amend` and annotated tag creation.
 
+With `core.symlinks=false`, checkout projects tracked links as regular files
+containing the target bytes. Staging an edited target preserves mode `120000`.
+An actual symlink is read without following it.
+
 Every refusal below is a capability, format or input check that happens before
 the first object or index write. Lock contention is different: it is detected
 when the lock is taken, after the operation has written the new objects it
@@ -676,8 +680,7 @@ unchanged). This follows the objects-before-names rule.
   at discovery, and `index.version` outside 2 through 4.
   With sparse checkout enabled, add skips paths outside the rules and
   refuses an explicitly named excluded file.
-  With `core.symlinks=false` (the C Git default on Windows), a path that is or
-  is tracked as a symbolic link; in-progress merge, cherry-pick, revert, rebase or
+  rgit refuses in-progress merge, cherry-pick, revert, rebase or
   sequencer state started by another implementation. See [History
   integration](#history-integration-experimental) for rgit's stopped operations.
 - Paths: absolute paths and paths leaving the worktree, pathspecs matching
@@ -1738,8 +1741,8 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `submodule [status] [--cached] [--recursive] [--] [<path>...]` | Report indexed gitlinks as uninitialized, clean, different or unmerged, with paths relative to the current directory. `--cached` reports and describes the recorded commit. Initialized gitdirs must live inside the nested checkout or the parent repository's anchored modules directory. |
 | `submodule init [--] [<path>...]` | Register indexed modules with `active=true` (unless a `submodule.active` pattern selects them), the resolved URL and a copied `update` strategy. Preserve existing repository-local values. |
 | `submodule sync [--recursive] [--] [<path>...]` | Refresh registered URLs and the corresponding absorbed repository's origin. |
-| `submodule add [-b <branch>] [--name <name>] [-f\|--force] [--depth <n>] <remote> [<path>]` | Install a module under `.git/modules/`, publish its checkout, and stage the gitlink and `.gitmodules` together in the index. |
-| `submodule update [--init] [--recursive] [--remote] [-f\|--force] [--checkout\|--merge\|--rebase] [--depth <n>] [--] [<path>...]` | Check out the recorded commit with a detached HEAD, or merge or rebase the module's current branch with it. Flags override `submodule.<name>.update`; `none` skips the module. A fresh clone is always checked out. |
+| `submodule add [-b <branch>] [--name <name>] [-f\|--force] [--depth <n>] [--reference <repo>] [--dissociate] <remote> [<path>]` | Install a module under `.git/modules/`, publish its checkout, and stage the gitlink and `.gitmodules` together in the index. |
+| `submodule update [--init] [--recursive] [--remote] [--no-fetch] [--reference <repo>] [--dissociate] [-f\|--force] [--checkout\|--merge\|--rebase] [--depth <n>] [--] [<path>...]` | Check out the recorded commit with a detached HEAD, or merge or rebase the module's current branch with it. Flags override `submodule.<name>.update`; `none` skips the module. A fresh clone is always checked out. |
 | `submodule deinit [-f\|--force] (--all \| <path>...)` | Clear selected checkouts and remove their local configuration while retaining absorbed repositories. Refuse dirty contents without force. |
 | `submodule [--quiet] foreach [--recursive] <command>` | Run an operator command in each active, populated module, depth first, through the audited CLI launcher. |
 | `sparse-checkout init\|set\|add\|list\|reapply\|disable\|check-rules` | Cone and non-cone rules, stdin for set and add, NUL-framed rule queries, SKIP_WORKTREE and optional cone-mode sparse directories. |
@@ -1779,6 +1782,13 @@ the superproject's object and ref formats. Checkout uses the indexed Gitlink
 even when the remote's default branch has advanced. Submodule-specific
 writes require an absorbed module for an existing checkout, and refuse
 worktree-specific configuration. See [the write lifecycle](decisions/0003-local-write-lifecycle.md#submodule-writes).
+
+For a fresh module, `--reference` uses an existing repository as an object
+alternate. With `--dissociate`, rgit validates the reference and transfers
+the required history directly so the checkout remains independent.
+`update --no-fetch` uses local objects in existing modules. With `--remote`
+it selects the cached remote-tracking branch or `origin/HEAD`. A missing
+checkout can still require an initial clone.
 
 `.gitmodules` is read from the worktree, falling back to the index. The
 library can also read it from a revision. A symlinked or special
@@ -1961,8 +1971,10 @@ by the invoking process. Stream features that choose a filesystem path or
 enable forced ref updates without `--force` are refused.
 
 `fast-export` supports `--all`, `--branches`, `--tags`, `--remotes`,
-named revisions, two-dot ranges and caret exclusions. Signed tags support
-`abort`, `verbatim`, `warn-verbatim` and `strip`. `--reencode=no` keeps
+named revisions, two-dot ranges and caret exclusions. Both directions accept
+`--signed-tags` with `abort`, `verbatim`, `warn-verbatim`, `strip` and
+`warn-strip`. Import preserves signatures by default and export aborts by
+default. These modes operate on signature text without verifying it. `--reencode=no` keeps
 commit encoding headers. `--reencode=yes` recognizes UTF-8 and Latin-1.
 `--no-data` expects blobs to exist at the destination. Full rev-list
 option coverage, commit signature interchange, shallow histories, nested
@@ -2239,6 +2251,14 @@ rgit-only behavior; C Git has no equivalent. See
   publishes files serially.
 
 ## Configuration and client extensions
+
+The CLI checks ownership before reading repository configuration during
+implicit discovery. A foreign checkout, Git directory or shared directory
+requires a protected `safe.directory` entry from system, global or command
+configuration. An absolute path names the checkout root or bare repository.
+A trailing `/*` permits descendants, `*` permits every repository, and an
+empty value clears earlier allowances. The stronger checks for running
+external commands from repositories with gitfiles still apply.
 
 `rgit config` accepts `--system`, `--global`, `--local`, and `--worktree`
 as file selectors. Reads of the hierarchy expand includes by default.

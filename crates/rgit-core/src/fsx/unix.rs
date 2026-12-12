@@ -622,6 +622,16 @@ impl Dir {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn git_entry_owned_by(&self, uid: u32) -> Result<bool, Error> {
+        Ok(
+            rustix::fs::statat(&self.fd, ".git", AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io)?
+                .st_uid
+                == uid,
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn owned_by(&self, uid: u32) -> Result<bool, Error> {
         Ok(rustix::fs::fstat(&self.fd).map_err(io)?.st_uid == uid)
     }

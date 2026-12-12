@@ -154,7 +154,7 @@ fn refuse(refusal: AddRefusal) -> Error {
 #[derive(Clone, Copy)]
 struct AddConfig {
     /// `core.symlinks=false` (the C Git default on Windows) only matters for
-    /// paths that are, or are tracked as, symbolic links; those are refused.
+    /// tracked links represented by plain files containing the target text.
     symlinks: bool,
     filemode: bool,
     ignorecase: bool,
@@ -605,21 +605,17 @@ impl Repository {
                 .get(path)
                 .and_then(|slot| slot.stage0)
                 .map(|position| state.entries[position].mode);
-            if !config.symlinks && (symlink || existing == Some(0o120000)) {
-                // C Git would stage the link-target text of a plain file as a
-                // symlink here; that conversion is not implemented.
-                return Err(Error::UnsupportedCapability(
-                    "core.symlinks=false for a path that is or was a symbolic link",
-                ));
-            }
+            // Link emulation changes the index mode, never the way we
+            // open the on-disk entry. Read plain target text without filters.
+            let link_mode = symlink || (!config.symlinks && existing == Some(0o120000));
             let (data, stat, executable) = read_worktree(wt, path, symlink)?;
-            let mode = if symlink {
+            let mode = if link_mode {
                 0o120000
             } else {
                 file_mode(config, existing, executable)
             };
             let mut attributes = BTreeMap::new();
-            let conversion = if symlink {
+            let conversion = if link_mode {
                 Conversion::IDENTITY
             } else {
                 attributes = metadata.attributes(path)?;

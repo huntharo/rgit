@@ -26,6 +26,7 @@ pub enum SignedTags {
     Verbatim,
     WarnVerbatim,
     Strip,
+    WarnStrip,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -602,14 +603,25 @@ impl Exporter<'_> {
             name
         };
         self.tags.insert(id, full_ref);
-        if let Some(offset) = signature_start(message) {
+        if let Some(offset) = super::signature_start(message) {
             match self.options.signed_tags {
                 SignedTags::Abort => return Err(invalid("fast-export encountered a signed tag")),
-                SignedTags::Strip => message = &message[..offset],
+                SignedTags::Strip | SignedTags::WarnStrip => {
+                    if matches!(self.options.signed_tags, SignedTags::WarnStrip) {
+                        writeln!(
+                            warnings,
+                            "warning: stripping signature from tag {}",
+                            ObjectId::from(id)
+                        )?;
+                    }
+                    message = &message[..offset];
+                }
                 SignedTags::WarnVerbatim => {
-                    warnings.write_all(b"warning: exporting signed tag ")?;
-                    warnings.write_all(name)?;
-                    warnings.write_all(b" verbatim\n")?;
+                    writeln!(
+                        warnings,
+                        "warning: exporting signed tag {}",
+                        ObjectId::from(id)
+                    )?;
                 }
                 SignedTags::Verbatim => {}
             }
@@ -637,24 +649,6 @@ fn tag_target(hash: HashKind, bytes: &[u8]) -> Result<Oid, Error> {
         .and_then(|line| line.strip_prefix(b"object "))
         .ok_or_else(|| invalid("tag without target object"))?;
     oid(hash, line)
-}
-
-fn signature_start(message: &[u8]) -> Option<usize> {
-    let mut offset = 0;
-    for line in message.split_inclusive(|&byte| byte == b'\n') {
-        let line_without_lf = line.strip_suffix(b"\n").unwrap_or(line);
-        if matches!(
-            line_without_lf,
-            b"-----BEGIN PGP SIGNATURE-----"
-                | b"-----BEGIN PGP MESSAGE-----"
-                | b"-----BEGIN SIGNED MESSAGE-----"
-                | b"-----BEGIN SSH SIGNATURE-----"
-        ) {
-            return Some(offset);
-        }
-        offset += line.len();
-    }
-    None
 }
 
 fn write_field(output: &mut impl Write, prefix: &[u8], value: &[u8]) -> Result<(), Error> {
