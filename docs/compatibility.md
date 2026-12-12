@@ -2445,7 +2445,7 @@ prints blob bytes or immediate tree entries. Commit output can select
 or `--name-status`. Combined merge diffs remain outside this surface.
 
 `diff` supports those statistics and name outputs plus `--raw`, `-U<n>`
-(`--unified=<n>`), `-w`, `-b`, `--ignore-space-at-eol`,
+(`--unified=<n>`), `-w`, `-b`, `--ignore-space-at-eol`, `--ignore-cr-at-eol`,
 `--ignore-blank-lines`, `--diff-filter`, `--summary`, `--dirstat`,
 `--word-diff` and `-p` (see
 [PWR-483](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483)).
@@ -2454,6 +2454,18 @@ options. `diff`, `log`, and `show` also accept `-C`,
 `--find-copies[=<n>]`, `--find-copies-harder` and
 `--break-rewrites[=<n>[/<m>]]` (`-B`). Similarity candidate work is bounded,
 so ambiguous or low-overlap pairs can differ from C Git.
+
+For patch output, `diff` refuses `diff.external` and `GIT_EXTERNAL_DIFF`
+before running any external command. Use `--no-ext-diff` to request the built-in
+renderer. Quiet and name-only comparisons stay internal.
+
+In a working repository, ordinary two-sided patches use the path's `diff`
+attribute to select repository-local `diff.<driver>.funcname` (basic) or
+`diff.<driver>.xfuncname` (extended) expressions. The last setting wins.
+The bounded grep engine selects the matched text and honors leading
+exclusion expressions. Capture-group extraction and built-in language
+patterns are outside this surface. `--ignore-cr-at-eol` ignores one CR before
+LF and preserves other whitespace and unterminated lines.
 
 `diff` selects line alignment with `--diff-algorithm` (`myers`,
 `minimal`, `patience`, or `histogram`), the aliases `--minimal`,
@@ -2464,7 +2476,9 @@ added conflict markers and whitespace errors under `core.whitespace` and the
 `whitespace` attribute. `--color-moved[=<mode>]` colors moved lines (see
 [PWR-508](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508)).
 It sets exit-status bit 2. `--exit-code` and `--no-index` set bit 1 when
-differences are found.
+differences are found. A repository diff with only `--summary --exit-code`
+prints metadata changes and exits 0. Adding `-p`, statistics or `--quiet`
+restores change reporting.
 
 `diff --no-index <pathA> <pathB>` works without a repository. It opens the
 explicit paths relative to `-C`, holds directory anchors for traversal and

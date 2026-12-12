@@ -5323,6 +5323,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::filtered_blob_respects_driver_trust"
     },
+    "REQ-PARITY-900": {
+      "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::range_diff_reworded_series"
+    },
+    "REQ-PARITY-901": {
+      "statement": "Copy detection reuses an unchanged source and assigns the rename to the final destination when the source disappears.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::three_destinations_share_one_source"
+    },
+    "REQ-PARITY-902": {
+      "statement": "Binary patches, statistics and change status match Git for small binary replacements in SHA-1 and SHA-256 repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::binary_literal_and_summary"
+    },
+    "REQ-PARITY-903": {
+      "statement": "Ignoring CR at end of line treats CRLF and LF alike but preserves trailing spaces and a final unterminated CR.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::ignore_cr_is_narrower_than_ignore_eol"
+    },
+    "REQ-PARITY-904": {
+      "statement": "Repository diff driver patterns select the function heading for patches on matching paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::attribute_function_heading"
+    },
+    "REQ-PARITY-905": {
+      "statement": "Patch output refuses a configured diff.external without running it. Explicit --no-ext-diff and quiet comparisons remain internal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::external_diff_requires_explicit_opt_out"
+    },
+    "REQ-PARITY-906": {
+      "statement": "Patience alignment retains a unique anchor across repeated lines and an explicit algorithm overrides repository configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::patience_aligns_unique_anchors"
+    },
+    "REQ-PARITY-907": {
+      "statement": "Full and dense combined diffs show both sides of a manually resolved conflict before staging and after committing the merge.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_p1_batch1.rs::combined_merge_resolution"
+    },
     "REQ-ANNEAL-965": {
       "statement": "Only the HTTP, HTTPS and SSH tags permit a push. The Git daemon and unknown tags are read-only.",
       "tier": "anneal_mir",

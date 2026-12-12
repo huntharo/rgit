@@ -8,6 +8,7 @@ use similar::{DiffOp, DiffTag, group_diff_ops};
 use crate::{Error, log_show::FileStat};
 
 pub(crate) mod alignment;
+pub(crate) mod heading;
 pub mod moved;
 
 /// Line alignment shared with combined diffs.
@@ -47,6 +48,8 @@ pub enum Whitespace {
     Exact,
     /// `--ignore-space-at-eol`: trailing whitespace, including CR, is ignored.
     AtEol,
+    /// Ignore a single CR immediately before LF, preserving the line terminator.
+    CrAtEol,
     Change,
     All,
 }
@@ -326,7 +329,13 @@ impl<'a> TextChanges<'a> {
         }
     }
 
-    pub(crate) fn write_patch(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+    pub(crate) fn write_patch(
+        &self,
+        out: &mut Vec<u8>,
+        pattern: Option<&heading::Heading>,
+    ) -> Result<(), Error> {
+        let mut states = Vec::new();
+        let mut budget = 512 * 1024 * 1024;
         let mut scanned = 0;
         let mut heading = None;
         for hunk in &self.hunks {
@@ -344,11 +353,15 @@ impl<'a> TextChanges<'a> {
             // Reuse the last identifier-like line across hunks so a
             // long file with no section headings is scanned only once.
             for &line in &self.old[scanned..old.start] {
-                if line
-                    .first()
-                    .is_some_and(|byte| byte.is_ascii_alphabetic() || b"_$".contains(byte))
-                {
-                    heading = Some(line.trim_ascii_end());
+                let matches = match pattern {
+                    Some(pattern) => pattern.select(line, &mut states, &mut budget)?,
+                    None => line
+                        .first()
+                        .is_some_and(|byte| byte.is_ascii_alphabetic() || b"_$".contains(byte))
+                        .then_some(line),
+                };
+                if let Some(title) = matches {
+                    heading = Some(title.trim_ascii_end());
                 }
             }
             scanned = old.start;
@@ -444,6 +457,12 @@ impl<'a> TextChanges<'a> {
 }
 
 fn normalized(line: &[u8], mode: Whitespace) -> Vec<u8> {
+    if mode == Whitespace::CrAtEol {
+        return match line.strip_suffix(b"\r\n") {
+            Some(body) => [body, b"\n"].concat(),
+            None => line.to_vec(),
+        };
+    }
     if mode == Whitespace::AtEol {
         return line.trim_ascii_end().to_vec();
     }
