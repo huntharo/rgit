@@ -1323,7 +1323,12 @@ pub fn clone_with(
             promisor::prepare_checkout(&Repository::discover_history(&path)?, head, options)?;
         }
         let revision = head.to_string().into_bytes();
-        let populated = write::checkout_gitlink_clone(&Repository::discover_history(&path)?, head)?;
+        let fresh = Repository::discover_history(&path)?;
+        let populated = if filter.is_none() && matches!(clone.ref_format, RefFormat::Files) {
+            LocalRepository::discover(&path)?.checkout_fresh_clone(&fresh, head)?
+        } else {
+            write::checkout_gitlink_clone(&fresh, head)?
+        };
         match clone.ref_format {
             _ if populated => {}
             RefFormat::Files => {
@@ -1590,7 +1595,7 @@ fn copy_pack<'a>(
 ) -> Result<Option<(Quarantine<'a>, rgit_kernel::oid::Oid)>, Error> {
     let quarantine = Quarantine::new(root)?;
     let mut file = quarantine.create_pack()?;
-    let mut reader = input.take(super::wire::MAX_PACK as u64 + 1);
+    let mut reader = input.take(super::wire::MAX_STREAM_PACK + 1);
     let mut buffer = vec![0; 64 * 1024];
     loop {
         cancel.check()?;

@@ -4381,6 +4381,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::native_apfs_diff_live_and_final_unmap"
     },
+    "REQ-PERF-970": {
+      "statement": "A malformed loose copy takes precedence over a valid packed object with a multi-pack index in either object format.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::loose_copy_precedes_pack_and_midx"
+    },
+    "REQ-PERF-971": {
+      "statement": "An absent loose shard adds no file opens per packed commit as a history grows, while a present shard is probed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::absent_shards_add_no_opens_per_commit"
+    },
+    "REQ-PERF-972": {
+      "statement": "A multi-pack index hit loads only the selected pack index and checks its checksum on first use.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::midx_hit_only_loads_the_selected_index"
+    },
+    "REQ-PERF-973": {
+      "statement": "Reads reject damaged index, multi-pack index and pack checksums for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::corrupted_pack_index_and_midx_are_fatal"
+    },
+    "REQ-PERF-974": {
+      "statement": "Pack indexes and multi-pack indexes larger than 512 MiB are refused before allocation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::index_limits_reject_sparse_oversize_inputs"
+    },
+    "REQ-PERF-975": {
+      "statement": "A sparse 64 GiB pack reaches header validation and larger packs are rejected before local copy or hardlink publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::pack_limits_use_u64_before_copy_or_link"
+    },
+    "REQ-PERF-976": {
+      "statement": "Packed repositories with a commit-graph and multi-pack index match C Git for counts, worktree diffs and porcelain status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::packed_history_and_diff_match_git"
+    },
+    "REQ-PERF-977": {
+      "statement": "Physical local clone copies multiple pack and index pairs byte-for-byte and passes strict C Git fsck.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::physical_clone_preserves_multiple_verified_packs"
+    },
+    "REQ-PERF-978": {
+      "statement": "A depth-one file clone streams the tip snapshot with a valid shallow boundary in both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::shallow_clone_streams_a_closed_snapshot"
+    },
+    "REQ-PERF-979": {
+      "statement": "Local clone rejects a pack with a bad trailer without publishing the destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::malformed_pack_never_publishes_a_clone"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",

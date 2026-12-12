@@ -22,7 +22,7 @@ use super::{
 pub(crate) const GRAPH: &[u8] = b"info/commit-graph";
 pub(crate) const CHAIN_DIR: &[u8] = b"info/commit-graphs";
 pub(crate) const CHAIN: &[u8] = b"info/commit-graphs/commit-graph-chain";
-pub(crate) const MAX_FILE: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_FILE: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_LAYERS: usize = 64;
 const MAX_COMMITS: usize = 1_000_000;
 const NONE: u32 = 0x7000_0000;

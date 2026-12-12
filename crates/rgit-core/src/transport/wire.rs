@@ -21,6 +21,8 @@ pub(super) const MAX_REFS: usize = 65_536;
 pub(super) const AGENT: &[u8] = concat!("rgit/", env!("CARGO_PKG_VERSION")).as_bytes();
 const MAX_CONTROL_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const FILTER_ERR: &[u8] = b"ERR malformed or unavailable partial clone filter\n";
+pub(super) use crate::store::pack::MAX_STREAM_PACK;
+// push and receive still materialize complete packs in memory.
 pub(super) const MAX_PACK: usize = 512 * 1024 * 1024;
 
 pub(super) enum Packet<'a> {
@@ -915,14 +917,14 @@ fn sideband_pack(
     loop {
         match reader.packet(input)? {
             Packet::Data(data) => {
-                wire_bytes += data.len() + 4;
-                if wire_bytes > MAX_PACK + MAX_CONTROL_BYTES {
+                wire_bytes += data.len() as u64 + 4;
+                if wire_bytes > MAX_STREAM_PACK + MAX_CONTROL_BYTES as u64 {
                     return Err(Error::Protocol("fetch response exceeds size limit"));
                 }
                 match data {
                     [1, bytes @ ..] => {
-                        total += bytes.len();
-                        if total > MAX_PACK {
+                        total += bytes.len() as u64;
+                        if total > MAX_STREAM_PACK {
                             return Err(Error::Protocol("fetched pack exceeds size limit"));
                         }
                         out.write_all(bytes)?;

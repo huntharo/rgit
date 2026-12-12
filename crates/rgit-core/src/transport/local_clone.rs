@@ -1,10 +1,6 @@
 //! Transfer a complete, physical object store into an unpublished clone.
 
-use std::{
-    collections::BTreeMap,
-    io,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::{collections::BTreeMap, io, sync::Mutex};
 
 use crate::{
     ObjectId, Repository,
@@ -109,10 +105,16 @@ pub(super) fn transfer(
         let target = root.sub(b"pack")?;
         for (id, [data, index]) in &pairs {
             cancel.check()?;
-            install(pack, data, &target, hardlinks, super::wire::MAX_PACK as u64)?;
+            install(pack, data, &target, hardlinks, super::wire::MAX_STREAM_PACK)?;
             check_pack_trailer(&target, data, id.oid())?;
             failpoint("transport.pack-before-index")?;
-            install(pack, index, &target, hardlinks, 32 * 1024 * 1024)?;
+            install(
+                pack,
+                index,
+                &target,
+                hardlinks,
+                crate::store::odb::PACK_INDEX_LIMIT as u64,
+            )?;
         }
         target.sync()?;
     }
@@ -137,9 +139,12 @@ pub(super) fn transfer(
         if pairs.len() == 1
             && loose_ids.is_empty()
             && let Some((id, [pack, index])) = pairs.first_key_value()
+            // Each parallel worker verifies the file digest. Avoid
+            // multiplying that I/O on large packs.
+            && root.sub(b"pack")?.lstat(pack)?.is_some_and(|meta| meta.len <= 512 * 1024 * 1024)
         {
-            let edge_count = AtomicUsize::new(0);
-            let summaries = ReadSession::<&crate::store::odb::ObjectDatabase>::inspect_local_pack(
+            let sink = Mutex::new(&mut *visit);
+            ReadSession::<&crate::store::odb::ObjectDatabase>::inspect_local_pack(
                 &root.sub(b"pack")?,
                 hash,
                 pack,
@@ -147,32 +152,18 @@ pub(super) fn transfer(
                 id.oid(),
                 |id, object| {
                     cancel.check()?;
-                    let links = links(hash, object)?;
-                    if edge_count.fetch_add(links.len(), Ordering::Relaxed) + links.len()
-                        > 4_000_000
-                    {
-                        return Err(Error::Protocol("pack connectivity exceeds link limit"));
-                    }
-                    Ok((id, object.kind, links))
+                    let edges = links(hash, object)?;
+                    let mut insert = sink
+                        .lock()
+                        .map_err(|_| Error::Protocol("cloned pack worker failed"))?;
+                    insert(id, object.kind, edges)
                 },
             )?;
-            for (id, kind, links) in summaries.into_iter().flatten() {
-                visit(id, kind, links)?;
-            }
         } else {
-            let mut error = None;
-            ReadSession::new(&db).pack_inventory_visiting(true, |id, object| {
-                if error.is_none() {
-                    error = (|| {
-                        cancel.check()?;
-                        visit(id, object.kind, links(hash, object)?)
-                    })()
-                    .err();
-                }
+            ReadSession::new(&db).visit_cloned_packs(|id, object| {
+                cancel.check()?;
+                visit(id, object.kind, links(hash, object)?)
             })?;
-            if let Some(error) = error {
-                return Err(error);
-            }
         }
         for (id, _, _) in &loose_ids {
             cancel.check()?;

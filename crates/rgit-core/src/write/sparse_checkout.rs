@@ -19,7 +19,7 @@ const JOURNAL: &[u8] = b"rgit-sparse-checkout";
 const OPERATION: &[u8] = b"rgit-sparse-checkout-operation";
 const INDEX: &[u8] = b"index";
 const LIMIT: usize = 8 * 1024 * 1024;
-const INDEX_LIMIT: usize = 128 * 1024 * 1024;
+const INDEX_LIMIT: usize = 512 * 1024 * 1024;
 const ROOT_RULES: &[u8] = b"/*\n!/*/\n";
 
 #[derive(Clone, Copy)]

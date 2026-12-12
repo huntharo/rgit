@@ -154,7 +154,7 @@ pub(crate) fn read_optional(
     if meta.len > limit as u64 {
         return Err(Error::Limit("repository file size"));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(meta.len as usize);
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(Error::Limit("repository file size"));

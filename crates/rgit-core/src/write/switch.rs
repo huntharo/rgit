@@ -21,7 +21,7 @@ use crate::{
     fsx::{Anchor, Kind, Meta},
     store::{
         attributes::{Attribute, AttributeRules, from_compiled_snapshot},
-        odb::ObjectDatabase,
+        odb::{ObjectDatabase, ReadSession},
     },
 };
 
@@ -35,7 +35,7 @@ use super::{
     object::unique_suffix,
 };
 
-const INDEX_LIMIT: usize = 128 * 1024 * 1024;
+const INDEX_LIMIT: usize = 512 * 1024 * 1024;
 const DATA_LIMIT: usize = 512 * 1024 * 1024;
 
 impl LocalRepository {
@@ -58,21 +58,35 @@ impl LocalRepository {
     }
 
     pub(super) fn flatten_tree(&self, db: &ObjectDatabase, root: Oid) -> Result<Tree, Error> {
+        self.walk_checkout_tree(&mut ReadSession::new(db), root, false)
+    }
+
+    fn walk_checkout_tree(
+        &self,
+        reader: &mut ReadSession<&ObjectDatabase>,
+        root: Oid,
+        fresh: bool,
+    ) -> Result<Tree, Error> {
         let mut leaves = BTreeMap::new();
         let mut pending = vec![(Vec::new(), root, 0)];
         let mut count = 0;
+        let mut path_bytes = 0usize;
         while let Some((prefix, oid, depth)) = pending.pop() {
-            if depth >= 128 || count >= 1_000_000 {
+            if depth >= 128 || (!fresh && count >= 1_000_000) {
                 return Err(WorkflowError::Limit("checkout tree").into());
             }
             self.sync_object(oid)?;
-            let object = db.read(oid).map_err(boxed)?;
+            let object = reader.read(oid).map_err(boxed)?;
             if object.kind != ObjectKind::Tree {
                 return Err(WorkflowError::Malformed("tree type").into());
             }
             for entry in tree::decode(&object.data, self.hash())? {
                 count += 1;
                 let path = join(&prefix, entry.name);
+                path_bytes = path_bytes.saturating_add(path.len());
+                if fresh && (count > 4_000_000 || path_bytes > INDEX_LIMIT) {
+                    return Err(WorkflowError::Limit("clone tree").into());
+                }
                 let mode = match entry.mode {
                     TreeMode::Tree => {
                         pending.push((path, entry.oid, depth + 1));
@@ -81,6 +95,7 @@ impl LocalRepository {
                     TreeMode::File => 0o100644,
                     TreeMode::Executable => 0o100755,
                     TreeMode::Symlink => 0o120000,
+                    TreeMode::Gitlink if fresh => 0o160000,
                     TreeMode::Gitlink => {
                         return Err(Error::UnsupportedCapability("gitlink checkout"));
                     }
@@ -94,8 +109,130 @@ impl LocalRepository {
                 );
             }
         }
-        validate_names(self, leaves.keys().map(Vec::as_slice))?;
+        if !fresh {
+            validate_names(self, leaves.keys().map(Vec::as_slice))?;
+        }
         Ok(leaves)
+    }
+
+    /// Only for the private, unpublished destination of an unfiltered files
+    /// clone. Use the tree walk that checks for gitlinks to plan large clones
+    /// once. Existing worktrees still need a single preflight across all edits.
+    pub(crate) fn checkout_fresh_clone(
+        &self,
+        repo: &crate::Repository,
+        id: crate::ObjectId,
+    ) -> Result<bool, Error> {
+        const BATCH: usize = 2048;
+        self.preflight()?;
+        let db = self.store.object_database().map_err(boxed)?;
+        let mut reader = ReadSession::new(&db);
+        let commit = reader.read(id.oid()).map_err(boxed)?;
+        if commit.kind != ObjectKind::Commit {
+            return Err(WorkflowError::Malformed("clone commit type").into());
+        }
+        let mut header = headers(&commit.data, b"tree ");
+        let root = parse_oid(
+            self.hash(),
+            header
+                .next()
+                .ok_or(WorkflowError::Malformed("commit tree"))?,
+        )?;
+        if header.next().is_some() {
+            return Err(WorkflowError::Malformed("duplicate commit tree").into());
+        }
+        let target = self.walk_checkout_tree(&mut reader, root, true)?;
+        if target.values().any(|leaf| leaf.mode == 0o160000) {
+            return super::checkout_gitlink_clone(repo, id);
+        }
+        if target.len() <= BATCH
+            || super::sparse_checkout::SparseWorking::for_local(self)?.is_some()
+        {
+            return Ok(false);
+        }
+        let breaks =
+            validate_checkout_names(self, target.keys().map(Vec::as_slice), Some(&target))?;
+        let wt = self.workdir()?;
+        let head = self.head()?;
+        let snapshot = IndexSnapshot::read(&self.git)?;
+        if snapshot.bytes().is_some() {
+            return Err(WorkflowError::Conflict(b"index".to_vec()).into());
+        }
+        let donors = Donors::discover(self, wt, true, &target)?;
+        self.sync_object(id.oid())?;
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.store,
+            &self.git,
+            None,
+            tree_index(self, None, &target)?,
+            crate::SplitRequest::Config,
+            crate::UntrackedRequest::Config,
+        )?;
+        if bytes.len() > INDEX_LIMIT {
+            return Err(WorkflowError::Limit("clone index").into());
+        }
+        let mut lock = super::LockFile::acquire_at(&self.git, b"index")?;
+        snapshot.confirm(&self.git)?;
+        self.check_head(&head, Some(id.oid()))?;
+        lock.write_all(&bytes)?;
+        lock.sync_content()?;
+        drop(bytes);
+        failpoint("reset.before-worktree")?;
+        let empty = Tree::new();
+        let mut remaining = target.iter().peekable();
+        while remaining.peek().is_some() {
+            let mut paths = BTreeSet::new();
+            let mut blobs = BTreeMap::new();
+            let mut loaded = 0;
+            while let Some(&(path, &leaf)) = remaining.peek() {
+                if paths.len() == BATCH || (!paths.is_empty() && breaks.contains(path.as_slice())) {
+                    break;
+                }
+                remaining.next();
+                let object = reader.read(leaf.oid).map_err(boxed)?;
+                let change = checked_content(object, leaf, &mut loaded)?;
+                self.sync_object(leaf.oid)?;
+                paths.insert(path.clone());
+                blobs.insert(leaf.oid, change.data);
+                if loaded >= 32 * 1024 * 1024 {
+                    break;
+                }
+            }
+            // A parent attribute file can belong to an earlier batch. Read
+            // it through the same verified catalog as the batch payloads.
+            let mut dirs = BTreeSet::from([b"".as_slice()]);
+            dirs.extend(paths.iter().flat_map(|path| parents(path)));
+            for dir in dirs {
+                if let Some(&leaf) = target.get(&join(dir, b".gitattributes"))
+                    && let std::collections::btree_map::Entry::Vacant(entry) = blobs.entry(leaf.oid)
+                {
+                    let object = reader.read(leaf.oid).map_err(boxed)?;
+                    entry.insert(checked_content(object, leaf, &mut loaded)?.data);
+                }
+            }
+            let plan = Checkout::plan(
+                self,
+                Some(wt),
+                &empty,
+                &target,
+                &paths,
+                false,
+                (&db, Some(&blobs)),
+                None,
+                true,
+                false,
+            )?;
+            plan.refuse_untracked_overwrites(&empty)?;
+            lock.confirm_ownership()?;
+            plan.apply(wt, donors.as_ref())?;
+            failpoint("clone.after-checkout-batch")?;
+        }
+        failpoint("reset.after-worktree")?;
+        self.check_head(&head, Some(id.oid()))?;
+        snapshot.confirm(&self.git)?;
+        lock.publish_synced()?;
+        failpoint("reset.after-index")?;
+        Ok(true)
     }
 }
 
@@ -124,7 +261,7 @@ impl IndexSnapshot {
             return Err(WorkflowError::Limit("repository metadata").into());
         }
         let modified = file.metadata()?.modified()?;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(meta.len as usize);
         file.take(INDEX_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
         if bytes.len() > INDEX_LIMIT {
             return Err(WorkflowError::Limit("repository metadata").into());
@@ -365,6 +502,19 @@ pub(super) fn validate_names<'a>(
     repo: &LocalRepository,
     names: impl Iterator<Item = &'a [u8]>,
 ) -> Result<(), Error> {
+    validate_checkout_names(repo, names, None).map(drop)
+}
+
+// Only a private, empty clone may share an on-disk directory between two
+// spellings. Preserve both path byte strings in the index. Split before
+// the second spelling so it observes the already-created parent normally.
+// Never alias a leaf, a file and directory, or distinct attribute scopes.
+fn validate_checkout_names<'a>(
+    repo: &LocalRepository,
+    names: impl Iterator<Item = &'a [u8]>,
+    fresh: Option<&Tree>,
+) -> Result<BTreeSet<&'a [u8]>, Error> {
+    let mut breaks = BTreeSet::new();
     let mut files = BTreeSet::new();
     let mut directories = BTreeSet::new();
     let mut spellings = BTreeMap::new();
@@ -376,11 +526,20 @@ pub(super) fn validate_names<'a>(
         };
         for part in parents(path).chain(std::iter::once(path)) {
             if (repo.store.settings().ignore_case || cfg!(windows))
-                && spellings
-                    .insert(fold(part), part)
-                    .is_some_and(|other| other != part)
+                && let Some(other) = spellings.insert(fold(part), part)
+                && other != part
             {
-                return Err(WorkflowError::ChangedPath(part.to_vec()).into());
+                if part == path
+                    || files.contains(other)
+                    || fresh.is_none_or(|tree| {
+                        [part, other]
+                            .iter()
+                            .any(|dir| tree.contains_key(&join(dir, b".gitattributes")))
+                    })
+                {
+                    return Err(WorkflowError::ChangedPath(part.to_vec()).into());
+                }
+                breaks.insert(path);
             }
             if part != path {
                 directories.insert(part);
@@ -391,7 +550,7 @@ pub(super) fn validate_names<'a>(
     if let Some(path) = files.intersection(&directories).next() {
         return Err(WorkflowError::ChangedPath(path.to_vec()).into());
     }
-    Ok(())
+    Ok(breaks)
 }
 
 struct Change {
@@ -456,6 +615,7 @@ impl Checkout {
             objects,
             None,
             true,
+            objects.1.is_some(),
         )
     }
 
@@ -478,6 +638,7 @@ impl Checkout {
             objects,
             before,
             false,
+            false,
         )
     }
 
@@ -492,6 +653,7 @@ impl Checkout {
         objects: CheckoutObjects<'_>,
         before_recovery: Option<&Tree>,
         convert: bool,
+        merging: bool,
     ) -> Result<Self, Error> {
         let (db, blobs) = objects;
         let config = repo.store.config();
@@ -517,7 +679,6 @@ impl Checkout {
         {
             return Err(Error::UnsupportedCapability("checkout symbolic links"));
         }
-        let merging = blobs.is_some() && convert;
         let allow_filter = convert && filter::enabled();
         let (input_attrs, output_attrs) = if convert {
             checkout_attributes(
@@ -1259,6 +1420,14 @@ fn prepare_clean(
 
 fn content(db: &ObjectDatabase, leaf: Leaf, loaded: &mut usize) -> Result<Change, Error> {
     let object = db.read(leaf.oid).map_err(boxed)?;
+    checked_content(object, leaf, loaded)
+}
+
+fn checked_content(
+    object: crate::store::odb::Object,
+    leaf: Leaf,
+    loaded: &mut usize,
+) -> Result<Change, Error> {
     if object.kind != ObjectKind::Blob {
         return Err(WorkflowError::Malformed("checkout blob type").into());
     }

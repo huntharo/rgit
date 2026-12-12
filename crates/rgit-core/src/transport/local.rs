@@ -126,7 +126,7 @@ impl<'a> Peer<'a> {
         Ok(repo
             .inner
             .local_object_database()?
-            .single_pack(wire::MAX_PACK as u64)?)
+            .single_pack(wire::MAX_STREAM_PACK)?)
     }
 
     pub(super) fn fetch(
@@ -151,6 +151,26 @@ impl<'a> Peer<'a> {
                 }
                 let boundaries =
                     select_boundaries(repo, plan.wants, plan.previous, plan.depth, cancel)?;
+                if plan.filter.is_none()
+                    && plan.haves.is_empty()
+                    && !super::promisor::configured(&repo.inner)
+                    && let Some(selected) = SelectedPack::select(
+                        repo,
+                        plan.wants,
+                        plan.haves,
+                        &boundaries,
+                        tags,
+                        true,
+                        cancel,
+                    )?
+                {
+                    let (hash, entries) = selected.write(out, cancel)?;
+                    let index = store::pack::transfer::encode_index(hash, &entries)?;
+                    return Ok(FetchedPack {
+                        boundaries,
+                        index: Some(index),
+                    });
+                }
                 let (pack, hash, entries) = super::push::build_pack(
                     repo,
                     plan.wants.iter().copied(),
@@ -173,6 +193,144 @@ impl<'a> Peer<'a> {
                 })
             }
         }
+    }
+}
+
+/// A closed selection gives the count before writing the header. Keep
+/// object IDs and offsets in memory, and stream records directly to the
+/// quarantine file or upload response. Filtered and incremental walks
+/// without bitmap coverage still use the bounded negotiating encoder.
+pub(super) struct SelectedPack {
+    reader: ReadSession<store::odb::ObjectDatabase>,
+    ids: BTreeSet<Oid>,
+    blobs: BTreeSet<Oid>,
+    hash: HashKind,
+    ofs_delta: bool,
+}
+
+impl SelectedPack {
+    pub(super) fn select(
+        repo: &Repository,
+        wants: &BTreeSet<Oid>,
+        known: &BTreeSet<Oid>,
+        boundaries: &Boundaries,
+        tags: &[&RemoteRef],
+        ofs_delta: bool,
+        cancel: &Cancellation,
+    ) -> Result<Option<Self>, Error> {
+        let hash = repo.object_hash();
+        let db = repo.inner.local_object_database()?;
+        let bitmap = if boundaries.is_empty()
+            && tags.is_empty()
+            && repo.config_bool("pack.usebitmaps")? != Some(false)
+        {
+            store::bitmap::objects(
+                &repo.inner.shared().sub(b"objects")?,
+                &db,
+                hash,
+                &wants.iter().copied().collect::<Vec<_>>(),
+                &known.iter().copied().collect::<Vec<_>>(),
+                store::bitmap::Query::Transfer,
+            )?
+        } else {
+            None
+        };
+        let mut reader = ReadSession::new(db);
+        let mut ids = BTreeSet::new();
+        let mut blobs = BTreeSet::new();
+        if let Some(rows) = bitmap {
+            ids.extend(rows.into_iter().map(|(_, id)| id));
+        } else if known.is_empty() {
+            let mut annotated = BTreeMap::<_, Vec<_>>::new();
+            for tag in tags {
+                if let (Some(id), Some(target)) = (tag.id, tag.peeled) {
+                    annotated.entry(target.oid()).or_default().push(id.oid());
+                }
+            }
+            let mut todo: Vec<_> = wants.iter().map(|&id| (id, None)).collect();
+            let mut edges = 0;
+            let mut remaining = wire::MAX_STREAM_PACK;
+            while let Some((id, kind)) = todo.pop() {
+                cancel.check()?;
+                if !ids.insert(id) {
+                    continue;
+                }
+                if ids.len() > store::pack::MAX_PACK_OBJECTS {
+                    return Err(Error::Protocol("transfer pack exceeds object count limit"));
+                }
+                if let Some(tags) = annotated.remove(&id) {
+                    todo.extend(tags.into_iter().map(|id| (id, None)));
+                }
+                // Blobs have no outgoing edges. Verify the type hint when
+                // encoding so a malformed tree cannot truncate the walk.
+                if kind == Some(ObjectKind::Blob) {
+                    blobs.insert(id);
+                    continue;
+                }
+                let object = reader.read(id)?;
+                remaining = remaining
+                    .checked_sub(object.data.len() as u64)
+                    .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
+                let links = scoped_links(hash, id, &object, boundaries)?;
+                edges += links.len();
+                if edges > store::pack::MAX_PACK_LINKS {
+                    return Err(Error::Protocol("transfer pack exceeds object link limit"));
+                }
+                todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
+            }
+        } else {
+            return Ok(None);
+        }
+        if ids.len() > store::pack::MAX_PACK_OBJECTS {
+            return Err(Error::Protocol("transfer pack exceeds object count limit"));
+        }
+        Ok(Some(Self {
+            reader,
+            ids,
+            blobs,
+            hash,
+            ofs_delta,
+        }))
+    }
+
+    pub(super) fn write(
+        self,
+        out: &mut impl Write,
+        cancel: &Cancellation,
+    ) -> Result<(Oid, store::pack::write::Entries), Error> {
+        use store::pack::{PackStream, write::PackWriter};
+        let Self {
+            mut reader,
+            ids,
+            blobs,
+            hash,
+            ofs_delta,
+        } = self;
+        let sink = std::io::BufWriter::with_capacity(64 * 1024, out);
+        let stream = PackStream::start(sink, hash, ids.len())?;
+        let mut writer = PackWriter::new(stream, wire::MAX_STREAM_PACK - hash.byte_len() as u64);
+        if !ofs_delta {
+            writer = writer.without_deltas();
+        }
+        let mut remaining = wire::MAX_STREAM_PACK;
+        let mut account = |id, object: &store::odb::Object| {
+            cancel.check()?;
+            if object.kind != ObjectKind::Blob && blobs.contains(&id) {
+                return Err(Error::Protocol("transfer expected a blob"));
+            }
+            remaining = remaining
+                .checked_sub(object.data.len() as u64)
+                .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
+            Ok::<_, Error>(())
+        };
+        let reused = reader.reuse_selected(&ids, &mut writer, ofs_delta, &mut account)?;
+        for &id in ids.difference(&reused) {
+            let object = reader.read(id)?;
+            account(id, &object)?;
+            writer.add(id, object)?;
+        }
+        let (stream, _, entries) = writer.finish()?;
+        Ok((stream.finish()?, entries))
     }
 }
 
@@ -322,7 +480,7 @@ fn parents(
     budget: &mut WalkBudget,
 ) -> Result<Vec<Oid>, Error> {
     budget.commits += 1;
-    if budget.commits > 262_144 {
+    if budget.commits > store::pack::MAX_PACK_OBJECTS {
         return Err(Error::Protocol("shallow walk exceeds commit count limit"));
     }
     let commit = reader.read(id)?;
@@ -331,7 +489,7 @@ fn parents(
     }
     let parents = crate::graph::commit_parents(&commit.data, hash)?;
     budget.edges += parents.len();
-    if budget.edges > 4_000_000 {
+    if budget.edges > store::pack::MAX_PACK_LINKS {
         return Err(Error::Protocol("shallow walk exceeds link limit"));
     }
     Ok(parents.into_iter().map(ObjectId::oid).collect())

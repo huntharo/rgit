@@ -17,6 +17,7 @@ use crate::{
         self, loose, midx,
         odb::{Object, ObjectDatabase, ReadSession},
         pack::{
+            MAX_PACK_OBJECTS, MAX_STREAM_PACK, StreamIndex, index_stream,
             transfer::{
                 IndexedPack, encode_index, index_ids, index_pack, index_pack_from, verify_pack,
             },
@@ -27,10 +28,9 @@ use crate::{
     write::{LockFile, failpoint, object::check_object_store},
 };
 
-use super::{MAX_METADATA, Storage, boxed, changed, check_file, lower_hex};
+use super::{Storage, boxed, changed, check_file, lower_hex};
 
-const MAX_PACK: u64 = 512 * 1024 * 1024;
-const MAX_PACK_OBJECTS: usize = 262_144;
+const MAX_BUFFERED_PACK: u64 = 512 * 1024 * 1024;
 const MIDX: &[u8] = b"multi-pack-index";
 
 /// Options for `multi-pack-index write`.
@@ -198,7 +198,13 @@ impl Repository {
                 file.write_all(&bytes)?;
                 file.sync_all()?;
                 validate_pack(&result, Some(self), strict)?;
-                (&thickened, result)
+                (
+                    &thickened,
+                    StreamIndex {
+                        hash: result.hash,
+                        index: result.index,
+                    },
+                )
             }
             None => {
                 let result = decode_pack(received.open_pack().map_err(boxed)?, Some(self), strict)?;
@@ -262,7 +268,15 @@ impl Repository {
             return Ok(None);
         }
         let mut bytes = Vec::new();
-        stage.open_pack().map_err(boxed)?.read_to_end(&mut bytes)?;
+        if stage
+            .open_pack()
+            .map_err(boxed)?
+            .take(MAX_BUFFERED_PACK + 1)
+            .read_to_end(&mut bytes)? as u64
+            > MAX_BUFFERED_PACK
+        {
+            return Err(store::Error::Limit("pack size").into());
+        }
         bytes.truncate(bytes.len().saturating_sub(hash.byte_len()));
         let count = bytes
             .get(8..12)
@@ -276,7 +290,7 @@ impl Repository {
             let object = reader.read(id)?;
             store::pack::transfer::full_object_header(&mut bytes, object.kind, object.data.len());
             crate::write::object::compress_object(&mut bytes, b"", &object.data)?;
-            if bytes.len() as u64 > MAX_PACK {
+            if bytes.len() as u64 > MAX_BUFFERED_PACK {
                 return Err(store::Error::Limit("pack size").into());
             }
         }
@@ -312,7 +326,8 @@ impl Repository {
         let mut reader = ReadSession::new(&storage.db);
         if dry_run {
             let mut bytes = Vec::new();
-            if input.take(MAX_PACK + 1).read_to_end(&mut bytes)? as u64 > MAX_PACK {
+            if input.take(MAX_BUFFERED_PACK + 1).read_to_end(&mut bytes)? as u64 > MAX_BUFFERED_PACK
+            {
                 return Err(store::Error::Limit("pack size").into());
             }
             let len = bytes.len() as u64;
@@ -350,7 +365,7 @@ impl Repository {
         let storage = Storage::open(self)?;
         let mut reader = ReadSession::new(&storage.db);
         let mut bytes = Vec::new();
-        if input.take(MAX_PACK + 1).read_to_end(&mut bytes)? as u64 > MAX_PACK {
+        if input.take(MAX_BUFFERED_PACK + 1).read_to_end(&mut bytes)? as u64 > MAX_BUFFERED_PACK {
             return Err(store::Error::Limit("pack size").into());
         }
         let len = bytes.len() as u64;
@@ -427,7 +442,7 @@ impl Repository {
         let mut read = ReadSession::new(&db);
         let mut data = HEADER.to_vec();
         data.extend_from_slice(&(ids.len() as u32).to_be_bytes());
-        let mut writer = PackWriter::new(data, MAX_PACK);
+        let mut writer = PackWriter::new(data, MAX_BUFFERED_PACK);
         if options.thin && !excluded.is_empty() {
             let mut bases = Vec::new();
             let mut bytes = 0usize;
@@ -687,7 +702,7 @@ pub fn verify_pack_file(path: &Path, hash: HashKind) -> Result<Vec<VerifiedRecor
     let pack = path.with_extension("pack");
     let index = path.with_extension("idx");
     let (dir, name) = explicit(&index)?;
-    let raw = store::read_optional(&dir, name, MAX_METADATA)?
+    let raw = store::read_optional(&dir, name, store::odb::PACK_INDEX_LIMIT)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pack index"))?;
     Ok(verify_pack(open(&pack)?, raw, hash)?
         .into_iter()
@@ -728,14 +743,20 @@ pub fn index_pack_file(
     Ok(result.hash.into())
 }
 
-fn decode_pack(file: File, repo: Option<&Repository>, strict: bool) -> Result<IndexedPack, Error> {
-    if file.metadata()?.len() > MAX_PACK {
+fn decode_pack(file: File, repo: Option<&Repository>, strict: bool) -> Result<StreamIndex, Error> {
+    if file.metadata()?.len() > MAX_STREAM_PACK {
         return Err(store::Error::Limit("pack size").into());
     }
     let hash = repo.map_or(HashKind::Sha1, Repository::object_hash);
+    if !strict {
+        return Ok(index_stream(file, hash, || Ok(()))?);
+    }
     let indexed = index_pack(file, hash, || Ok(()))?;
     validate_pack(&indexed, repo, strict)?;
-    Ok(indexed)
+    Ok(StreamIndex {
+        hash: indexed.hash,
+        index: indexed.index,
+    })
 }
 
 fn validate_pack(
@@ -803,7 +824,7 @@ fn preflight(storage: &Storage<'_>) -> Result<(), Error> {
 
 fn ingest(stage: &Quarantine<'_>, input: impl Read) -> Result<(), Error> {
     let mut file = stage.create_pack().map_err(boxed)?;
-    if io::copy(&mut input.take(MAX_PACK + 1), &mut file)? > MAX_PACK {
+    if io::copy(&mut input.take(MAX_STREAM_PACK + 1), &mut file)? > MAX_STREAM_PACK {
         return Err(store::Error::Limit("pack size").into());
     }
     file.sync_all()?;
@@ -935,7 +956,7 @@ fn count_packs(
             && matches!(files.get(&pack), Some(Kind::File { .. }))
             && matches!(files.get(&index), Some(Kind::File { .. }));
         if valid && ext == b".idx" {
-            let raw = store::read_optional(&dir, &index, MAX_METADATA)?
+            let raw = store::read_optional(&dir, &index, store::odb::PACK_INDEX_LIMIT)?
                 .ok_or_else(|| changed("pack index"))?;
             let ids = index_ids(storage.hash, raw)?;
             counts.packs += 1;
