@@ -10,7 +10,7 @@ Gates:
   rust-tests  Skip only when every changed path is documentation (`docs/**` or
               a top-level `*.md`). No Rust test reads those files. Only pull
               requests are classified; every other event runs the tests.
-  anneal      Classify pull requests and pushes to `main`:
+  anneal      Classify pull requests:
               - full: a change to Anneal infrastructure (`formal/anneal/**`,
                 `.cargo/**`, the workflow, the workspace manifest or lockfile,
                 the toolchain file, this script), the kernel manifest or crate
@@ -23,7 +23,7 @@ Gates:
                 import them;
               - skipped: nothing that feeds Anneal changed (for example kernel
                 tests or an unverified kernel module).
-              `schedule` and `workflow_dispatch` always run in full.
+              All other events, including pushes to main, run in full.
 
 Writes `run=true|false` to `$GITHUB_OUTPUT` (and, for `anneal`,
 `mutation_sources=` with comma-separated kernel sources, empty for a full
@@ -38,7 +38,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = "crates/rgit-kernel/"
@@ -58,7 +57,6 @@ ANNEAL_FILES = (
 )
 # The crate root defines the shared error and buffer helpers every module uses.
 KERNEL_ROOT = "src/lib.rs"
-ZERO = "0" * 40
 
 
 def is_docs_only(path):
@@ -166,35 +164,10 @@ def pull_request_paths():
     return diff_paths("HEAD^1")
 
 
-def push_paths():
-    """Diff a push to `main` against the commit it replaced.
-
-    Uses the event's `before` commit only when the push is a fast-forward that
-    the shallow checkout contains; anything else raises, so the gate runs.
-    """
-    event_path = os.environ.get("GITHUB_EVENT_PATH")
-    if not event_path:
-        raise ValueError("GITHUB_EVENT_PATH is not set")
-    with open(event_path, encoding="utf-8") as handle:
-        event = json.load(handle)
-    before = event.get("before") or ""
-    if event.get("forced") or not re.fullmatch(r"[0-9a-f]{40}", before) or before == ZERO:
-        raise ValueError("the push is forced, creates the branch or has no previous commit")
-    head = git("rev-parse", "HEAD").decode().strip()
-    if event.get("after") and event["after"] != head:
-        raise ValueError("HEAD is not the pushed commit")
-    parent = git("rev-parse", "--verify", "--quiet", "HEAD^1^{commit}").decode().strip()
-    if before != parent:
-        raise ValueError("the push contains more than one commit")
-    return diff_paths(before)
-
-
 def classify(gate):
     event = os.environ.get("GITHUB_EVENT_NAME", "")
     if event == "pull_request":
         collect = pull_request_paths
-    elif event == "push" and gate == "anneal":
-        collect = push_paths
     else:
         return True, f"`{event or 'local'}` events always run the full gate", [], []
     try:
@@ -276,28 +249,13 @@ def self_test():
                 failures += 1
                 print(f"FAIL {gate} {paths}: expected {expected}, got {(run, sources)}", file=sys.stderr)
     for gate in ("rust-tests", "anneal"):
-        for event in ("schedule", "workflow_dispatch", ""):
+        for event in ("push", "schedule", "workflow_dispatch", ""):
             os.environ["GITHUB_EVENT_NAME"] = event
             run, _, _, sources = classify(gate)
             if (run, sources) != full:
                 failures += 1
                 print(f"FAIL {gate} `{event}` event: expected a full run", file=sys.stderr)
             cases.append((gate, event, full))
-    # Pushes that cannot be diffed safely run in full.
-    os.environ["GITHUB_EVENT_NAME"] = "push"
-    with tempfile.TemporaryDirectory() as temporary:
-        for payload in ({"forced": True, "before": "1" * 40}, {"before": ZERO}, {"before": "short"}, None):
-            event_path = Path(temporary) / "event.json"
-            if payload is None:
-                os.environ.pop("GITHUB_EVENT_PATH", None)
-            else:
-                event_path.write_text(json.dumps(payload), encoding="utf-8")
-                os.environ["GITHUB_EVENT_PATH"] = str(event_path)
-            run, _, _, sources = classify("anneal")
-            if (run, sources) != full:
-                failures += 1
-                print(f"FAIL anneal push {payload}: expected a full run", file=sys.stderr)
-            cases.append(("anneal", payload, full))
     # Every mutation source must be a verified source, or scoping would drop it.
     if not kernel.mutation_sources <= kernel.sources:
         failures += 1

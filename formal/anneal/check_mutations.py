@@ -49,6 +49,12 @@ MUTATIONS = (
      "oid-hex-digit-mutant.json"),
     ("src/oid.rs", "39 * (low >= 10)", "40 * (low >= 10)",
      "oid-hex-byte-mutant.json"),
+    ("src/pack.rs", "if base >= HEADER_LEN", "if base > HEADER_LEN",
+     "pack-delta-base-mutant.json"),
+    ("src/pack.rs", "distance > 0 && ", "",
+     "pack-delta-self-mutant.json"),
+    ("src/pack.rs", " && distance <= offset", "",
+     "pack-delta-wrap-mutant.json"),
     ("src/pack.rs", "shift < 64\n}", "shift < 63\n}",
      "pack-valid-size-shift-mutant.json"),
     ("src/pack.rs", "(byte >> 4) & 7", "(byte >> 4) & 3",
@@ -168,16 +174,15 @@ def main():
         parser.error("--jobs must be positive")
     here = Path(__file__).resolve().parent
     request = json.loads((here / "request.json").read_text())
-    check_structure(here, request)
+    diagnostics = check_structure(here, request)
+    obligations = check_mutation_coverage(here, request, diagnostics)
     try:
         selected = select_mutations(request, args.only_sources)
     except ValueError as error:
         parser.error(str(error))
     index, total = args.shard
     shard = select_shard(selected, index, total)
-    if args.dry_run:
-        check_shard_partition()
-        check_mutation_coverage(here, request)
+    check_shard_partition()
     if not shard:
         print(f"No kernel mutants assigned to shard {index}/{total}.")
         return
@@ -207,7 +212,7 @@ def main():
 
     failed = False
     with ThreadPoolExecutor(max_workers=min(args.jobs, len(mutations))) as pool:
-        futures = [pool.submit(check_mutation, *mutation) for mutation in mutations]
+        futures = [pool.submit(check_mutation, *mutation, obligations[mutation[:2]]) for mutation in mutations]
         for (_, _, _, receipt), future in zip(mutations, futures):
             try:
                 print(future.result())
@@ -240,9 +245,10 @@ def select_mutations(request, only_sources):
     return selected
 
 
-def check_mutation_coverage(here, request):
+def check_mutation_coverage(here, request, diagnostics):
     """Check each rustfmt-formatted top-level root has its own mutation site."""
     kernel = here / request["compilation"]["source_root"]
+    obligations = {}
     for root in request["scope"]["roots"]:
         module, function = root.split("::")
         source = f"src/{module}.rs"
@@ -250,8 +256,18 @@ def check_mutation_coverage(here, request):
         body = re.search(rf"^(?:pub )?(?:const )?fn {function}\(.*?^}}", rust, re.M | re.S)
         if not body:
             raise SystemExit(f"Cannot find kernel root {root}")
-        if not any(path == source and site in body[0] for path, site, _, _ in MUTATIONS):
-            raise SystemExit(f"Anneal root without a mutant: {root}")
+        sites = [(path, site) for path, site, _, _ in MUTATIONS if path == source and site in body[0]]
+        if not sites or any(rust.count(site) != 1 for _, site in sites):
+            raise SystemExit(f"Expected unambiguous mutation sites for {root}")
+        for site in sites:
+            if site in obligations:
+                raise SystemExit(f"Ambiguous root for {site}")
+            obligations[site] = diagnostics[root]
+    if len({name for _, _, _, name in MUTATIONS}) != len(MUTATIONS):
+        raise SystemExit("Mutation receipt names must be unique")
+    if len(obligations) != len(MUTATIONS):
+        raise SystemExit("Every mutation must have a unique site within a selected root")
+    return obligations
 
 
 def check_structure(here, request):
@@ -263,19 +279,50 @@ def check_structure(here, request):
     if missing := sorted(root_sources - mutation_sources):
         raise SystemExit(f"Anneal root modules without a mutant: {', '.join(missing)}")
     spec = (here / "Specs.lean").read_text()
-    identities = re.findall(r'returnsByteFunction p "rust-path-v1::([^"]+)" (\w+)', spec)
-    if [identity for identity, _ in identities] != roots:
+    identities = re.findall(r'(returnsByteFunction|returnsDeltaBase) p "rust-path-v1::([^"]+)"(?: (\w+))?', spec)
+    if [identity for _, identity, _ in identities] != roots:
         raise SystemExit("Anneal request and specification root orders differ")
     proof = (here / "Proof.lean").read_text()
-    for index, (_, value) in enumerate(identities):
-        pattern = rf"Captured\.body_{index} q\).*?Captured\.program {index}\) q \(Specs\.{value} n\)"
-        if not re.search(pattern, proof, re.S):
-            raise SystemExit(f"Missing proof for body {index}: {value}")
+    diagnostics = {}
+    for index, (kind, root, value) in enumerate(identities):
+        if kind == "returnsDeltaBase":
+            if root != "pack::checked_delta_base":
+                raise SystemExit("Unexpected delta-base root")
+            diagnostic = f"checkDeltaBoundary Captured.body_{index}"
+            pattern = rf"{re.escape(diagnostic)} = true := by rfl"
+        else:
+            diagnostic = f"checkBytes Specs.{value}"
+            pattern = (rf"Captured\.body_{index} q\) :(?:(?!private theorem).)+?"
+                       rf"Captured\.program {index}\) q \(Specs\.{value} n\) :="
+                       rf"\s*byteFunction [^\n]+\(by rfl\)")
+        match = re.search(pattern, proof, re.S)
+        if not match:
+            raise SystemExit(f"Missing certificate for body {index}: {root}")
+        diagnostics[root] = (diagnostic, proof.count("\n", 0, match.end()) + 1)
     if f"| _ + {len(roots)}, hFound" not in proof:
         raise SystemExit("Anneal proof dispatch has the wrong number of bodies")
+    return diagnostics
 
 
-def check_mutation(filename, original, replacement, receipt_path):
+def validate_failure(receipt, obligation):
+    diagnostic, line = obligation
+    if (not isinstance(receipt, dict) or receipt.get("schema_version") != 3
+            or receipt.get("phase") != "audit" or receipt.get("status") != "proof_failed"
+            or receipt.get("reason") or receipt.get("taint_reasons") != []):
+        raise RuntimeError("Mutation did not yield an untainted v3 audit failure")
+    for raw in receipt.get("detail", "").splitlines():
+        if not raw.startswith("{"):
+            continue
+        error = json.loads(raw)
+        if (error.get("severity") == "error" and error.get("fileName", "").endswith("/Proof.lean")
+                and error.get("pos", {}).get("line") == line
+                and re.match(r"Tactic `rfl` failed: The left-hand side\s+" +
+                             re.escape(diagnostic) + r"\b", error.get("data", ""))):
+            return
+    raise RuntimeError(f"Expected a failed {diagnostic} certificate at Proof.lean:{line}")
+
+
+def check_mutation(filename, original, replacement, receipt_path, obligation):
     here = Path(__file__).resolve().parent
     request = json.loads((here / "request.json").read_text())
     source = (here / request["compilation"]["source_root"]).resolve()
@@ -328,12 +375,7 @@ def check_mutation(filename, original, replacement, receipt_path):
             receipt = json.loads(receipt_path.read_text())
         except (OSError, ValueError) as error:
             raise RuntimeError(f"Cannot read mutation receipt: {error}\n{result.stdout}{result.stderr}") from error
-        if (not isinstance(receipt, dict)
-                or receipt.get("schema_version") != 3
-                or receipt.get("status") != "proof_failed"
-                or receipt.get("reason")
-                or receipt.get("taint_reasons")):
-            raise RuntimeError(f"Mutation did not yield a clean proof rejection: {receipt}")
+        validate_failure(receipt, obligation)
     return f"Anneal rejected {receipt_path.name} with an untainted Receipt v3 proof failure."
 
 

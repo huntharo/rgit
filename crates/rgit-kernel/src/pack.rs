@@ -45,11 +45,23 @@ pub fn append_offset_digit(distance: u64, byte: u8) -> Result<u64, KernelError> 
         .ok_or(KernelError::InvalidPackOffset)
 }
 
+/// Resolve an OFS_DELTA distance. Zero is outside the record area and
+/// represents rejection at the scalar boundary. Compare before subtracting.
+fn checked_delta_base(offset: u64, distance: u64) -> u64 {
+    if distance > 0 && distance <= offset {
+        let base = offset - distance;
+        if base >= HEADER_LEN {
+            return base;
+        }
+    }
+    0
+}
+
 pub fn delta_base(offset: u64, distance: u64) -> Result<u64, KernelError> {
-    offset
-        .checked_sub(distance)
-        .filter(|&base| distance != 0 && base >= HEADER_LEN)
-        .ok_or(KernelError::InvalidPackOffset)
+    match checked_delta_base(offset, distance) {
+        0 => Err(KernelError::InvalidPackOffset),
+        base => Ok(base),
+    }
 }
 
 #[cfg(test)]
