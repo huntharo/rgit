@@ -8,7 +8,7 @@ use crate::log_show::Commit;
 use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::TreeMode;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RevListOptions {
     pub all: bool,
     pub branches: bool,
@@ -35,6 +35,9 @@ pub struct RevListOptions {
     pub objects_edge: bool,
     pub filter: Option<ObjectFilter>,
     pub missing: MissingAction,
+    pub bisect: Option<BisectMode>,
+    /// Include the bad tip and exclude good tips of an active bisection.
+    pub bisect_refs: bool,
     /// Lower bound on parent count (`--min-parents`); `merges` implies 2.
     pub min_parents: Option<usize>,
     /// Upper bound on parent count (`--max-parents`); `no_merges` implies 1.
@@ -280,6 +283,8 @@ pub(crate) fn load_sparse_rules(
 pub enum MissingAction {
     #[default]
     Error,
+    /// Permit only links from locally marked promisor packs.
+    AllowPromisor,
     /// Skip absent objects silently.
     AllowAny,
     /// Skip absent objects and report them.
@@ -353,7 +358,23 @@ pub struct ListedObject {
     pub name: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum BisectMode {
+    Midpoint,
+    All,
+}
+
+pub struct BisectResult {
+    pub revision: ObjectId,
+    pub total: usize,
+    pub reachable: usize,
+    pub steps: usize,
+    pub distances: HashMap<ObjectId, usize>,
+    pub decorations: HashMap<ObjectId, Vec<Vec<u8>>>,
+}
+
 pub struct RevList {
+    pub bisect: Option<BisectResult>,
     pub commits: Vec<ListedCommit>,
     pub objects: Vec<ListedObject>,
     /// Unlisted parents of listed commits (`--boundary`), in the order C Git
@@ -388,6 +409,8 @@ thread_local! {
 pub(crate) struct QueryWalk {
     objects: InspectionObjects,
     shallow: HashSet<ObjectId>,
+    missing: MissingAction,
+    missing_commits: Vec<ObjectId>,
     pub(crate) nodes: HashMap<ObjectId, CommitNode>,
     edges: usize,
     limits: GraphLimits,
@@ -400,6 +423,8 @@ impl QueryWalk {
         Ok(Self {
             objects: InspectionObjects::new(repo, &common)?,
             shallow: repo.history_boundaries(&common, limits)?,
+            missing: MissingAction::Error,
+            missing_commits: Vec::new(),
             nodes: HashMap::new(),
             edges: 0,
             limits,
@@ -503,6 +528,10 @@ impl QueryWalk {
         let mut serial = 0usize;
         let mut insert = |walk: &mut Self, pending: &mut Pending, id, side| {
             if !excluded.contains(&id) && seen.insert(id) {
+                if walk.missing != MissingAction::Error && !walk.present(id)? {
+                    walk.missing_commits.push(id);
+                    return Ok(());
+                }
                 pending.push((walk.node(id)?.time, Reverse(serial), id, side));
                 serial += 1;
             }
@@ -780,6 +809,97 @@ impl QueryWalk {
             .collect())
     }
 
+    // Like write::bisect's midpoint, count each reachable candidate once.
+    // Linear chains reuse the parent weight. Only merges need a union walk.
+    fn bisect(
+        &mut self,
+        commits: &mut Vec<ListedCommit>,
+        mode: BisectMode,
+        first_parent: bool,
+    ) -> Result<Option<BisectResult>, Error> {
+        let total = commits.len();
+        if total == 0 {
+            return Ok(None);
+        }
+        let order = self.sort_order(std::mem::take(commits), Order::Date, first_parent)?;
+        let mut weights = HashMap::with_capacity(total);
+        let mut distances = HashMap::with_capacity(total);
+        let mut visited = HashSet::new();
+        let mut stack = Vec::new();
+        let mut work = 0usize;
+        let mut best = None;
+        for entry in order.iter().rev() {
+            let id = entry.id;
+            let mut parents = self.parents_of(id, first_parent)?;
+            parents.retain(|p| weights.contains_key(p));
+            let weight = match parents.as_slice() {
+                [] => 1,
+                [parent] => weights[parent] + 1,
+                _ => {
+                    visited.clear();
+                    stack.extend_from_slice(&parents);
+                    while let Some(node) = stack.pop() {
+                        work += 1;
+                        if work > 64_000_000 {
+                            return Err(Error::UnsupportedHistory(
+                                "bisect merge reachability exceeds limits",
+                            ));
+                        }
+                        if visited.insert(node) {
+                            stack.extend(
+                                self.nodes[&node]
+                                    .parents
+                                    .iter()
+                                    .filter(|p| weights.contains_key(*p)),
+                            );
+                        }
+                    }
+                    visited.len() + 1
+                }
+            };
+            weights.insert(id, weight);
+            let distance = weight.min(total - weight);
+            distances.insert(id, distance);
+            // Prefer a halving merge, then a halving non-root. Equal
+            // candidates retain the reverse traversal order.
+            let priority = if (2 * weight).abs_diff(total) <= 1 {
+                parents.len().min(2)
+            } else {
+                0
+            };
+            let key = (priority, distance);
+            if best.is_none_or(|(old, _)| key > old) {
+                best = Some((key, id));
+            }
+        }
+        *commits = order;
+        match mode {
+            BisectMode::Midpoint => {
+                let (_, id) = best.ok_or(Error::GraphCycle)?;
+                commits.retain(|entry| entry.id == id);
+            }
+            BisectMode::All => {
+                commits.sort_unstable_by_key(|entry| (Reverse(distances[&entry.id]), entry.id))
+            }
+        }
+        let revision = commits[0].id;
+        let power = total.ilog2() as usize;
+        // Git rounds up at four thirds of the lower power of two.
+        let steps = if total * 3 > (4 << power) {
+            power
+        } else {
+            power.saturating_sub(1)
+        };
+        Ok(Some(BisectResult {
+            revision,
+            total,
+            reachable: weights[&revision],
+            steps,
+            distances,
+            decorations: HashMap::new(),
+        }))
+    }
+
     /// Whether an object is present without consulting a promisor remote.
     fn present(&mut self, id: ObjectId) -> Result<bool, Error> {
         self.objects.contains_local(id)
@@ -828,7 +948,7 @@ impl QueryWalk {
                 });
             }
             if missing != MissingAction::Error && !self.present(item.id)? {
-                if seen.insert(item.id) && missing == MissingAction::Print {
+                if seen.insert(item.id) && missing != MissingAction::AllowAny {
                     absent.push(item.id);
                 }
                 continue;
@@ -1010,6 +1130,8 @@ impl Repository {
             || options.max_parents.is_some()
             || options.objects_edge
             || options.filter.is_some()
+            || options.bisect_refs
+            || options.bisect.is_some()
             || options.missing != MissingAction::Error
         {
             return Ok(None);
@@ -1095,6 +1217,57 @@ impl Repository {
         )
     }
 
+    // A promise belongs to an object ID, even when the walk first
+    // encounters it through a loose tree. Scan the marked packs only on
+    // demand and retain just the missing IDs still awaiting evidence.
+    fn check_promised(&self, absent: &[ObjectId], limits: GraphLimits) -> Result<(), Error> {
+        if absent.is_empty() {
+            return Ok(());
+        }
+        let mut unknown: HashSet<_> = absent.iter().copied().collect();
+        if crate::transport::promisor::configured(&self.inner) {
+            let objects = self.common_anchor()?.sub(b"objects")?;
+            let db = self.inner.local_object_database()?;
+            let mut reader = crate::store::odb::ReadSession::new(&db);
+            let mut work = 0usize;
+            for (name, rows) in reader.pack_inventory(false)? {
+                let Some(stem) = name.strip_suffix(b".idx") else {
+                    continue;
+                };
+                if objects
+                    .lstat(&[b"pack/".as_slice(), stem, b".promisor"].concat())?
+                    .is_none()
+                {
+                    continue;
+                }
+                for &id in rows.keys() {
+                    let object = reader.read_packed_local(id)?;
+                    let links = crate::transport::object_links(self.object_hash(), &object)
+                        .map_err(|err| Error::Other(Box::new(err)))?;
+                    work = work.saturating_add(1 + links.len());
+                    if work > limits.max_parent_links {
+                        return Err(Error::GraphLimit {
+                            resource: "promisor pack links",
+                            limit: limits.max_parent_links,
+                        });
+                    }
+                    for (target, _) in links {
+                        unknown.remove(&ObjectId::from(target));
+                    }
+                    if unknown.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Some(id) = absent.iter().find(|id| unknown.contains(*id)) {
+            return Err(Error::Other(Box::new(RevisionError(format!(
+                "unexpected missing object '{id}'"
+            )))));
+        }
+        Ok(())
+    }
+
     fn rev_list_impl(
         &self,
         revisions: &[&BStr],
@@ -1103,13 +1276,21 @@ impl Repository {
         filter: Option<(&mut Filter, bool)>,
     ) -> Result<RevList, Error> {
         let mut walk = QueryWalk::new(self, limits)?;
+        walk.missing = options.missing;
         let mut tips = Vec::new();
         let mut objects = Vec::new();
         let mut negative_objects = Vec::new();
         let mut exclusions = Vec::new();
         let db = self.inner.object_database()?;
         let mut reader = crate::store::odb::ReadSession::new(&db);
-        let mut add = |id: ObjectId, name: &[u8], side, negative| {
+        let mut missing = Vec::new();
+        let mut add = |id: ObjectId, name: &[u8], side, negative: bool| {
+            if options.missing != MissingAction::Error && !reader.contains_local(id.oid())? {
+                if !negative && options.missing == MissingAction::Print {
+                    missing.push(id);
+                }
+                return Ok(());
+            }
             let (oid, object) = reader.peel(id.oid(), None)?;
             if object.kind == ObjectKind::Commit.kernel() {
                 if negative {
@@ -1168,11 +1349,36 @@ impl Repository {
                     .iter()
                     .position(|&byte| byte == b':')
                     .map_or(&[][..], |offset| &raw[offset + 1..]);
-                add(self.resolve(revision)?, name, Side::Right, false)?;
+                // Resolving a full object name normally opens it, potentially
+                // triggering a lazy fetch before the missing policy runs.
+                let id = if options.missing != MissingAction::Error
+                    && let Ok(id) = ObjectId::from_hex(raw)
+                    && id.kind() == self.object_hash()
+                {
+                    id
+                } else {
+                    self.resolve(revision)?
+                };
+                add(id, name, Side::Right, false)?;
             }
         }
         for (id, name) in self.history_refs(options)? {
             add(id, &name, Side::Right, false)?;
+        }
+
+        if options.bisect_refs {
+            let refs = self.inner.query_refs(
+                |name| name == b"refs/bisect/bad" || name.starts_with(b"refs/bisect/good-"),
+                true,
+            )?;
+            for reference in refs {
+                add(
+                    reference.oid.into(),
+                    b"",
+                    Side::Right,
+                    reference.name != b"refs/bisect/bad",
+                )?;
+            }
         }
 
         // A symmetric range excludes the shared ancestors of that pair only.
@@ -1262,16 +1468,56 @@ impl Repository {
                 }
             }
         }
-        let commits = if reordered {
+        let unlimited;
+        let selection = if options.bisect.is_some() {
+            unlimited = RevListOptions {
+                max_count: None,
+                skip: 0,
+                reverse: false,
+                ..options.clone()
+            };
+            &unlimited
+        } else {
+            options
+        };
+        let mut commits = if reordered {
             let ordered = if options.order == Order::Default {
                 candidates
             } else {
                 walk.sort_order(candidates, options.order, options.first_parent)?
             };
-            walk.finish(ordered, options, filter, &equivalent)?
+            walk.finish(ordered, selection, filter, &equivalent)?
         } else {
-            walk.select(&tips, &excluded, options, filter, &equivalent)?
+            walk.select(&tips, &excluded, selection, filter, &equivalent)?
         };
+        let mut bisect = None;
+        if let Some(mode) = options.bisect {
+            bisect = walk.bisect(&mut commits, mode, options.first_parent)?;
+            if mode == BisectMode::All
+                && let Some(result) = &mut bisect
+            {
+                result.decorations = self.log_decorations(crate::log_show::Decorate::Short)?;
+                for reference in self
+                    .inner
+                    .query_refs(|name| name.starts_with(b"refs/bisect/"), true)?
+                    .into_iter()
+                    .rev()
+                {
+                    result
+                        .decorations
+                        .entry(reference.oid.into())
+                        .or_default()
+                        .push(reference.name);
+                }
+            }
+            commits.drain(..options.skip.min(commits.len()));
+            if let Some(limit) = options.max_count {
+                commits.truncate(limit);
+            }
+            if options.reverse {
+                commits.reverse();
+            }
+        }
         // Boundary commits follow the listing in its forward order; a
         // reversed listing prints them first, reversed.
         let boundary = if options.boundary {
@@ -1284,7 +1530,7 @@ impl Repository {
         } else {
             Vec::new()
         };
-        let mut missing = Vec::new();
+        missing.append(&mut walk.missing_commits);
         let objects = if options.objects {
             let mut seen = excluded.clone();
             let mut negative: Vec<_> = negative_objects
@@ -1327,10 +1573,23 @@ impl Repository {
         } else {
             Vec::new()
         };
+        match options.missing {
+            MissingAction::AllowPromisor => {
+                self.check_promised(&missing, limits)?;
+                missing.clear();
+            }
+            MissingAction::AllowAny => missing.clear(),
+            MissingAction::Print => {
+                let mut seen = HashSet::new();
+                missing.retain(|id| seen.insert(*id));
+            }
+            MissingAction::Error => {}
+        }
         if !options.objects_edge {
             edges.clear();
         }
         Ok(RevList {
+            bisect,
             commits,
             objects,
             boundary,

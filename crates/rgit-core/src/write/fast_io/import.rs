@@ -39,6 +39,7 @@ pub struct ImportOptions<'a> {
     pub force: bool,
     pub require_done: bool,
     pub import_marks: Option<&'a Path>,
+    pub import_marks_if_exists: Option<&'a Path>,
     pub export_marks: Option<&'a Path>,
 }
 
@@ -69,14 +70,28 @@ impl Repository {
             ));
         }
         let db = self.inner.local_object_database()?;
+        let marks = match (options.import_marks, options.import_marks_if_exists) {
+            (Some(_), Some(_)) => return Err(invalid("conflicting import marks options")),
+            (None, Some(path)) => match load_marks(Some(path), hash) {
+                Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Marks::new(),
+                result => result?,
+            },
+            (path, None) => load_marks(path, hash)?,
+        };
+        let mut read = ReadSession::new(&db);
+        for &id in marks.values() {
+            if !read.contains_local(id)? {
+                return Err(Error::MissingObject(id.into()));
+            }
+        }
         let mut importer = Importer {
             repo: self,
             db: &db,
-            read: ReadSession::new(&db),
+            read,
             objects: &objects,
             stage: None,
             staged: BTreeMap::new(),
-            marks: load_marks(options.import_marks, hash)?,
+            marks,
             refs: BTreeMap::new(),
             bytes: 0,
             commands: 0,
@@ -362,6 +377,7 @@ impl Importer<'_> {
             let tree_id = commit_tree(self.hash(), &parent.data)?;
             self.expand(tree_id, Vec::new(), &mut tree, &mut path_bytes)?;
         }
+        let mut notes = false;
         while let Some(field) = command.as_deref() {
             if field == b"" {
                 command = None;
@@ -369,6 +385,10 @@ impl Importer<'_> {
             }
             if field == b"deleteall" {
                 tree.clear();
+                notes = false;
+            } else if let Some(spec) = field.strip_prefix(b"N ") {
+                self.note(input, &mut tree, spec, &mut path_bytes)?;
+                notes = true;
             } else if let Some(pathname) = field.strip_prefix(b"D ") {
                 remove(&mut tree, &path(pathname, true)?.0);
             } else if let Some(spec) = field.strip_prefix(b"M ") {
@@ -393,6 +413,9 @@ impl Importer<'_> {
                 break;
             }
             command = next(input, &mut self.commands)?;
+        }
+        if notes {
+            balance_notes(&mut tree, self.hash())?;
         }
         let tree_entries: Vec<_> = tree
             .iter()
@@ -420,6 +443,62 @@ impl Importer<'_> {
         Ok(command)
     }
 
+    fn inline_blob(&mut self, input: &mut impl BufRead) -> Result<Oid, Error> {
+        let header = required(input, &mut self.commands)?;
+        let payload = header
+            .strip_prefix(b"data ")
+            .ok_or_else(|| invalid("inline blob requires data"))?;
+        self.stage(ObjectKind::Blob, &data(input, payload)?)
+    }
+
+    fn note(
+        &mut self,
+        input: &mut impl BufRead,
+        tree: &mut Tree,
+        spec: &[u8],
+        path_bytes: &mut usize,
+    ) -> Result<(), Error> {
+        let (dataref, target) =
+            split_once(spec, b' ').ok_or_else(|| invalid("missing fast-import note target"))?;
+        let target = self.reference(target)?;
+        if self.staged.get(&target) != Some(&ObjectKind::Commit) {
+            self.require(target, ObjectKind::Commit)?;
+        }
+        // The parent may already be fanned out. Look up each possible split
+        // directly so a batch of N commands never rescans the whole tree.
+        let key = target.to_hex()?;
+        let mut path = key.clone();
+        for level in 0..self.hash().byte_len() {
+            tree.remove(&path);
+            if level + 1 == self.hash().byte_len() {
+                break;
+            }
+            path.insert(3 * level + 2, b'/');
+            let prefix = &path[..3 * (level + 1)];
+            if tree
+                .range(prefix.to_vec()..)
+                .next()
+                .is_none_or(|(p, _)| !p.starts_with(prefix))
+            {
+                break;
+            }
+        }
+        if dataref.len() == key.len() && dataref.iter().all(|&b| b == b'0') {
+            return Ok(());
+        }
+        let blob = if dataref == b"inline" {
+            self.inline_blob(input)?
+        } else if dataref.starts_with(b":") {
+            self.reference(dataref)?
+        } else {
+            oid(self.hash(), dataref)?
+        };
+        if self.staged.get(&blob) != Some(&ObjectKind::Blob) {
+            self.require(blob, ObjectKind::Blob)?;
+        }
+        insert(tree, key, (0o100644, blob), path_bytes)
+    }
+
     fn modify(
         &mut self,
         input: &mut impl BufRead,
@@ -445,11 +524,7 @@ impl Importer<'_> {
             path(name, true)?.0
         };
         let id = if reference == b"inline" && kind == Some(ObjectKind::Blob) {
-            let header = required(input, &mut self.commands)?;
-            let payload = header
-                .strip_prefix(b"data ")
-                .ok_or_else(|| invalid("inline blob requires data"))?;
-            self.stage(ObjectKind::Blob, &data(input, payload)?)?
+            self.inline_blob(input)?
         } else {
             self.reference(reference)?
         };
@@ -620,7 +695,7 @@ impl Importer<'_> {
         }
         for edit in &edits {
             if let RefAction::Set(new) = edit.action {
-                if edit.name.starts_with(b"refs/heads/") {
+                if edit.name.starts_with(b"refs/heads/") || edit.name.starts_with(b"refs/notes/") {
                     self.require(new.oid(), ObjectKind::Commit)?;
                     if !options.force
                         && let RefExpectation::MustEqual(old) = edit.expected
@@ -676,6 +751,7 @@ impl Importer<'_> {
                 Ok(())
             })
             .map_err(transport_error)?;
+        failpoint("fast-import.refs-published")?;
         self.stats.objects += self.staged.len();
         self.stats.refs += edits.len();
         self.staged.clear();
@@ -747,7 +823,7 @@ fn required(input: &mut impl BufRead, commands: &mut usize) -> Result<Vec<u8>, E
     next(input, commands)?.ok_or_else(|| invalid("unexpected end of fast-import stream"))
 }
 
-fn signature(value: &[u8]) -> Result<(), Error> {
+pub(super) fn signature(value: &[u8]) -> Result<(), Error> {
     let end = value
         .iter()
         .rposition(|&byte| byte == b'>')
@@ -789,6 +865,36 @@ fn join_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
     } else {
         [dir, b"/", name].concat()
     }
+}
+
+// Git adds a two-hex-digit directory level for each factor of 256.
+// Count notes only, preserving unrelated files in the same tree.
+fn balance_notes(tree: &mut Tree, hash: HashKind) -> Result<(), Error> {
+    let is_note = |path: &[u8]| {
+        let mut tail = path;
+        let mut digits = 0;
+        while tail.len() > 3 && tail[2] == b'/' && tail[..2].iter().all(u8::is_ascii_hexdigit) {
+            digits += 2;
+            tail = &tail[3..];
+        }
+        digits + tail.len() == 2 * hash.byte_len() && tail.iter().all(u8::is_ascii_hexdigit)
+    };
+    let count = tree.keys().filter(|path| is_note(path)).count();
+    let levels = count.checked_ilog(256).unwrap_or(0) as usize;
+    let mut bytes = 0;
+    for (mut path, entry) in std::mem::take(tree) {
+        if is_note(&path) {
+            path.retain(|&byte| byte != b'/');
+            for level in 0..levels {
+                path.insert(3 * level + 2, b'/');
+            }
+        }
+        charge(&path, &mut bytes)?;
+        if tree.insert(path, entry).is_some() {
+            return Err(invalid("duplicate fast-import note target"));
+        }
+    }
+    Ok(())
 }
 
 fn charge(name: &[u8], budget: &mut usize) -> Result<(), Error> {

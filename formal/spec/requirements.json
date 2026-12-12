@@ -4080,6 +4080,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::empty_mode_arguments_match_git"
+    },
+    "REQ-DAG-920": {
+      "statement": "Fast-import N commands accept marked, raw and inline data, rebalance at 256 notes and match Git after replacement and removal.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::notes_fanout_matches_git"
+    },
+    "REQ-DAG-921": {
+      "statement": "Invalid fast-import note references and incomplete inline notes leave refs and public packs unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::invalid_notes_preserve_objects_and_refs"
+    },
+    "REQ-DAG-922": {
+      "statement": "Optional import marks accept absent files and reuse valid marks while rejecting malformed or unavailable entries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::optional_marks_validate_and_reuse"
+    },
+    "REQ-DAG-923": {
+      "statement": "Interrupted notes imports preserve objects before names and foreign locks and recover through a new process.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::notes_recover_at_publication_cuts"
+    },
+    "REQ-DAG-924": {
+      "statement": "Native APFS live and final-unmap writes survive a notes import with the tracked blob unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::native_apfs_live_and_final_unmap_notes"
+    },
+    "REQ-DAG-925": {
+      "statement": "Anonymized fast-export streams use consistent pseudonyms and round-trip through both Git and rgit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::anonymized_stream_round_trips"
+    },
+    "REQ-DAG-926": {
+      "statement": "Rev-list selects the Git bisect midpoint and emits matching shell variables across linear range sizes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::bisect_linear_and_variables_match_git"
+    },
+    "REQ-DAG-927": {
+      "statement": "Rev-list bisect distances, decorations and first-parent selection on merge histories match Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::bisect_merge_distances_match_git"
+    },
+    "REQ-DAG-928": {
+      "statement": "Rev-list allow-promisor permits links from configured promisor packs and rejects unrelated absent blobs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::promisor_gaps_require_marked_pack_links"
+    },
+    "REQ-DAG-929": {
+      "statement": "Rev-list missing policies handle absent parents and explicit missing object IDs like Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/fast_io_notes_anonymize_revlist.rs::missing_commit_and_explicit_oid_match_git"
     }
   }
 }
