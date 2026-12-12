@@ -4699,6 +4699,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/mega_repo_scale.rs::malformed_pack_never_publishes_a_clone"
     },
+    "REQ-PERF-980": {
+      "statement": "Large fresh depth-one clones reproduce the source tree ID, pass strict fsck and have a clean C Git diff with SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::deep_checkout_matches_git_across_batches"
+    },
+    "REQ-PERF-981": {
+      "statement": "Nested attribute rules project CRLF and LF bytes like C Git beyond the batch that read the attributes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::deep_checkout_matches_git_across_batches"
+    },
+    "REQ-PERF-982": {
+      "statement": "Private clone checkout preserves Unix executable and regular file modes and the symbolic link target.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::executable_symlink_and_donor_isolation"
+    },
+    "REQ-PERF-983": {
+      "statement": "Writing an eligible executable in the new clone leaves its local donor unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::executable_symlink_and_donor_isolation"
+    },
+    "REQ-PERF-984": {
+      "statement": "Folded leaf aliases and file-directory conflicts prevent clone publication on case-insensitive filesystems, while distinct case-sensitive paths survive.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::folded_leaf_and_directory_conflicts"
+    },
+    "REQ-PERF-985": {
+      "statement": "Replacing an active parent with a symlink during clone checkout prevents publication and leaves the outside directory untouched.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::rejects_raced_parent_and_existing_leaf"
+    },
+    "REQ-PERF-986": {
+      "statement": "An existing symlink at the next clone leaf prevents publication without changing its target.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::rejects_raced_parent_and_existing_leaf"
+    },
+    "REQ-PERF-987": {
+      "statement": "An injected error after a private checkout batch discards staging, leaves no destination and permits a clean retry.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::interrupted_batch_discards_staging_and_retries"
+    },
+    "REQ-PERF-988": {
+      "statement": "A Unix clone with 96 nested levels and 132 sibling directories completes under an 80-descriptor process limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::deep_and_wide_checkout_under_descriptor_limit"
+    },
+    "REQ-PERF-989": {
+      "statement": "A depth-one clone of 2100 siblings under six ancestors uses fewer than 1000 anchored lstat calls across both batches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::directory_checks_do_not_scale_with_siblings"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",

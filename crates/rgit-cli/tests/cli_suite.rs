@@ -75,6 +75,7 @@ mod patch_conflict_status;
 mod patch_grep_notes_plumbing;
 mod pathspec_magic;
 mod perf_bitmap_clone_diff;
+mod perf_mega_clone_checkout;
 mod perf_pack_reuse_and_apfs_diff;
 mod perf_parallel_diff_and_walk;
 mod perf_rev_list_commit_graph;
