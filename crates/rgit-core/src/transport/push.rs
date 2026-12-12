@@ -414,15 +414,14 @@ fn push_raw(
         }
         for short in &deletions {
             let name = destination(&remote, short)?;
+            // Short names must resolve against the advertisement. A fully
+            // qualified deletion can instead test absence with a lease.
+            if !remote.contains_key(&name) {
+                return Err(Error::Rejected("remote ref does not exist"));
+            }
             if specs.insert(name, null).is_some() {
                 return Err(Error::Protocol("duplicate push destination"));
             }
-        }
-        if specs
-            .iter()
-            .any(|(name, id)| id.is_null() && !remote.contains_key(name))
-        {
-            return Err(Error::Rejected("remote ref does not exist"));
         }
         let mut leases = BTreeMap::new();
         let mut exact = BTreeSet::new();

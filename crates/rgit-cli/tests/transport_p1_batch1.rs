@@ -523,7 +523,8 @@ fn push_bad_source_and_absent_delete_fail_without_publication() -> Result {
     let src = fixture("sha1")?;
     let p = Pair::receivers(src.path())?;
     p.check(&["push", "origin", "missing:main"], false)?;
-    p.check(&["push", "origin", "--delete", "missing"], false)
+    p.check(&["push", "origin", "--delete", "missing"], false)?;
+    p.check(&["push", "origin", ":refs/heads/missing"], true)
 }
 
 // upstream=t5530
