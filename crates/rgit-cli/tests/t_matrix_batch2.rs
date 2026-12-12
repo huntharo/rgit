@@ -777,37 +777,21 @@ fn criss_cross_merges_list_both_bases_and_refuse_before_writing() -> Result {
         commit_as(root, "Test", "2026-01-05T00:00:00Z", "A2")?;
         Ok(())
     })?;
-    let args = ["merge-base", "--all", "main", "b"];
-    let want = run(Tool::Git, expected.path(), &args)?;
-    let got = run(Tool::Rgit, actual.path(), &args)?;
-    assert_eq!(stdout(&want).lines().count(), 2, "{}", text(&want));
-    // C Git lists the bases newest first; rgit sorts them by object ID
-    // (documented), so the sets are compared.
-    let sorted = |output: &Output| {
-        let mut lines: Vec<_> = stdout(output).lines().map(str::to_owned).collect();
-        lines.sort();
-        lines
-    };
-    assert!(got.status.success(), "{}", text(&got));
-    assert_eq!(sorted(&got), sorted(&want));
-    // C Git merges through a virtual base. rgit refuses multiple best bases
-    // before writing anything.
-    let before = snapshot(actual.path())?;
-    for args in [
-        &["merge", "b"][..],
+    let (expected, actual) = (expected.path(), actual.path());
+    let bases = same_output(expected, actual, &["merge-base", "--all", "main", "b"])?;
+    assert!(bases.status.success(), "{}", text(&bases));
+    assert_eq!(stdout(&bases).lines().count(), 2);
+    let before = snapshot(actual)?;
+    let tree = same_output(
+        expected,
+        actual,
         &["merge-tree", "--write-tree", "main", "b"],
-    ] {
-        let output = run(Tool::Rgit, actual.path(), args)?;
-        assert!(!output.status.success(), "{args:?}: {}", text(&output));
-        assert!(stderr(&output).contains("merge"), "{}", text(&output));
-        assert_eq!(snapshot(actual.path())?, before);
-    }
-    let merged = run(
-        Tool::Git,
-        expected.path(),
-        &["merge", "-q", "--no-edit", "b"],
     )?;
+    assert!(tree.status.success(), "{}", text(&tree));
+    assert_eq!(snapshot(actual)?, before);
+    let (merged, _) = same_outcome(expected, actual, &["merge", "-m", "combine", "b"])?;
     assert!(merged.status.success(), "{}", text(&merged));
+    assert_eq!(rev(actual, "HEAD^{tree}")?, stdout(&tree).trim());
     Ok(())
 }
 
@@ -944,23 +928,18 @@ fn staged_and_unstaged_changes_around_a_merge_are_protected() -> Result {
                 }
                 Ok(())
             })?;
-            let want = run(Tool::Git, expected.path(), &["merge", "b"])?;
             let before = snapshot(actual.path())?;
-            let got = run(Tool::Rgit, actual.path(), &["merge", "b"])?;
+            let (want, got) = same_outcome(expected.path(), actual.path(), &["merge", "b"])?;
             let label = format!("ff={fast_forward} {path} staged={stage}");
-            // rgit requires an index matching HEAD (documented), so it also
-            // refuses the fast-forward C Git makes over an unrelated staged
-            // change. Every refusal leaves the index and worktree intact.
-            assert!(!got.status.success(), "{label}: {}", text(&got));
-            assert_eq!(snapshot(actual.path())?, before, "{label}");
+            let succeeds = fast_forward && path == "unrelated";
+            assert_eq!(want.status.success(), succeeds, "{label}: {}", text(&want));
             assert_eq!(fs::read_to_string(actual.path().join(path))?, contents);
-            if !(fast_forward && path == "unrelated") {
-                assert!(!want.status.success(), "{label}: {}", text(&want));
-                assert_eq!(
-                    snapshot(actual.path())?,
-                    snapshot(expected.path())?,
-                    "{label}"
-                );
+            if succeeds {
+                assert_eq!(rev(actual.path(), "HEAD")?, rev(actual.path(), "b")?);
+                assert_eq!(git_out(actual.path(), &["show", ":unrelated"])?, contents);
+            } else {
+                assert!(!got.status.success(), "{label}: {}", text(&got));
+                assert_eq!(snapshot(actual.path())?, before, "{label}");
             }
         }
     }

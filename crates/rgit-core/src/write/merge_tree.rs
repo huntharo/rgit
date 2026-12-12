@@ -321,7 +321,7 @@ impl Repository {
             original_base,
             original_left,
             original_right,
-            |entry| blob(&mut objects, entry.id),
+            |entry| pending_blob(objects, &plan.blobs, entry.id),
         )?;
         for movement in moves {
             if plan.tree.contains_key(&movement.to) || plan.conflicts.contains_key(&movement.from) {

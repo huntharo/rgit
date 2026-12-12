@@ -2922,11 +2922,27 @@ impl<'a> History<'a> {
         if let Some(tree) = planned {
             source.extend(self.local.flatten_tree(&self.db, tree)?);
         }
+        // Before and after index publication, entries outside the
+        // fast-forward delta still hold the original staged state. Never
+        // check out those paths on abort (they may also have unstaged edits).
+        let restore = if state.fast_forward && !state.squash {
+            let incoming = self.local.tree(Some(state.todo[0]))?;
+            let delta = changed_paths(&target, &incoming);
+            let mut staged = self.indexed(&snapshot)?;
+            apply_delta(&mut staged, &target, &delta);
+            target = staged;
+            Some(delta)
+        } else {
+            None
+        };
         let mut conflicts = BTreeSet::new();
         // Like `git reset --merge`, aborting a merge, pick or revert keeps
         // unstaged edits to paths whose index entry already matches the
         // restored tree. A rebase abort restores every path.
-        let keep_unstaged = state.kind != HistoryKind::Rebase;
+        // During an interrupted fast-forward checkout the index can still
+        // match HEAD even though some incoming files were already written.
+        let keep_unstaged = state.kind != HistoryKind::Rebase
+            && !(restore.is_some() && matches!(state.phase, Phase::Applying(_)));
         let mut unchanged = BTreeSet::new();
         let mut touched = Tree::new();
         for entry in self.decode(&snapshot)?.entries {
@@ -2951,19 +2967,6 @@ impl<'a> History<'a> {
                 },
             );
         }
-        // Before and after index publication, entries outside the
-        // fast-forward delta still hold the original staged state. Never
-        // check out those paths on abort (they may also have unstaged edits).
-        let restore = if state.fast_forward && !state.squash {
-            let incoming = self.local.tree(Some(state.todo[0]))?;
-            let delta = changed_paths(&target, &incoming);
-            let mut staged = self.indexed(&snapshot)?;
-            apply_delta(&mut staged, &target, &delta);
-            target = staged;
-            Some(delta)
-        } else {
-            None
-        };
         let paths: BTreeSet<_> = source.keys().chain(target.keys()).cloned().collect();
         let visibility = SparsePaths::classify(self.sparse.as_ref(), wt, &paths)?;
         let paths = restore
