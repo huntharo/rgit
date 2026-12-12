@@ -90,7 +90,7 @@ pub use lock::{
     RenameOutcomeUncertainError,
 };
 pub use merge::{
-    EmptyMode, HistoryAction, HistoryKind, HistoryOutcome, MainlineError, MergePolicy,
+    EmptyMode, HistoryAction, HistoryEdit, HistoryKind, HistoryOutcome, MainlineError, MergePolicy,
     MergeSettings, MergeStrategy, RebaseOptions, ReplayOptions, StrategyOptions,
 };
 pub use merge_tree::{MergeTree, MergeTreeMessage};

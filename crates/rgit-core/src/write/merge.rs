@@ -20,7 +20,7 @@ use super::{
     failpoint,
     object::{check_object_store, hash_object},
     rebase::interactive::{self, Control, Interactive, Pause, Runner, Step},
-    rebase::{JOURNAL, LIMIT, Phase, ReplayAction, State, linear_commits, single_parent},
+    rebase::{JOURNAL, LIMIT, Phase, ReplayAction, State, merge_plan, replay_graph, single_parent},
     refs::{create_ref_dirs, format_signature},
     sparse_checkout::{SparsePaths, SparseWorking},
     switch::{
@@ -31,7 +31,10 @@ use super::{
 
 type Blobs = BTreeMap<Oid, Vec<u8>>;
 pub(super) mod directory;
+#[path = "rebase/history.rs"]
+mod history;
 mod patience;
+pub use history::HistoryEdit;
 const ORIG: &[u8] = b"ORIG_HEAD";
 const MESSAGE: &[u8] = b"MERGE_MSG";
 pub(super) const SQUASH_MSG: &[u8] = b"SQUASH_MSG";
@@ -314,6 +317,12 @@ pub struct RebaseOptions<'a> {
     pub branch: Option<&'a [u8]>,
     pub root: bool,
     pub autosquash: bool,
+    pub autostash: bool,
+    pub rebase_merges: bool,
+    pub force: bool,
+    pub trailers: Vec<Vec<u8>>,
+    pub subtree: Option<Vec<u8>>,
+    pub signing: crate::signing::Signing<'a>,
     pub keep_empty: bool,
     pub update_refs: bool,
     pub strategy: StrategyOptions,
@@ -637,10 +646,20 @@ impl Repository {
                 "rebase requires --root or an upstream",
             ));
         }
-        let mut history = History::open_projected(self, request)?;
+        let mut history = History::open_for_commit(self, request)?;
+        history.enable_sparse()?;
         history.hooks = hooks;
         history.sequence = sequence;
-        let (previous, previous_tip) = history.start()?;
+        history.signer = crate::signing::Signer::new(
+            &self.inner,
+            options.signing,
+            self.config_bool("commit.gpgSign")?.unwrap_or(false),
+        )?;
+        let (previous, previous_tip) = if options.autostash {
+            history.start_head()?
+        } else {
+            history.start()?
+        };
         let branch = options
             .branch
             .map(|name| name.strip_prefix(b"refs/heads/").unwrap_or(name));
@@ -679,12 +698,26 @@ impl Repository {
         let root_replay = options.root && onto.is_none();
         let mut todo = Vec::new();
         let mut actions = Vec::new();
-        let mut up_to_date = base.is_some() && onto == base;
+        let force = options.force || !options.trailers.is_empty();
+        let mut up_to_date = base.is_some() && onto == base && !force;
+        let mut topology = None;
         let comparable_upstream = upstream.filter(|&id| Some(id) != base && Some(old) != base);
         if !up_to_date || options.autosquash || comparable_upstream.is_some() || sequence.is_some()
         {
-            let mut commits = linear_commits(&history.db, old, base)?;
-            if let Some(upstream) = comparable_upstream
+            let graph = replay_graph(self, &history.db, old, base)?;
+            let mut commits: Vec<_> = graph
+                .iter()
+                .filter(|(_, parents)| parents.len() < 2)
+                .map(|(id, _)| *id)
+                .collect();
+            let preserve = options.rebase_merges && commits.len() != graph.len();
+            if preserve && (options.autosquash || options.update_refs) {
+                return Err(Error::UnsupportedHistory(
+                    "combined merge reconstruction and autosquash or update-refs",
+                ));
+            }
+            if !preserve
+                && let Some(upstream) = comparable_upstream
                 && !commits.is_empty()
             {
                 let equivalent: BTreeSet<_> = self
@@ -721,9 +754,13 @@ impl Repository {
             } else {
                 todo.extend(commits);
             }
-            let start = usize::from(!root_replay);
-            for &commit in &todo[start..] {
+            for &commit in &todo[usize::from(!root_replay)..] {
                 replay_change(&history.db, HistoryKind::Rebase, commit, None)?;
+            }
+            if preserve {
+                let (steps, plan) = merge_plan(&graph, base, start, root_replay)?;
+                todo = steps;
+                topology = Some(plan);
             }
         }
         let mut state = State::new(HistoryKind::Rebase, head, old, todo);
@@ -731,6 +768,18 @@ impl Repository {
         state.rewrites = Some(Vec::new());
         state.root_replay = root_replay;
         state.keep_empty = options.keep_empty;
+        state.no_fast_forward = force;
+        state.interactive = topology;
+        state.rebase.signed = history.signer.is_some();
+        if let Some(prefix) = options.subtree {
+            validate_names(&history.local, std::iter::once(prefix.as_slice()))?;
+            if prefix.contains(&b'\n') {
+                return Err(WorkflowError::Malformed("subtree prefix").into());
+            }
+            state.rebase.subtree = prefix;
+        }
+        state.rebase.trailers = options.trailers;
+        history.trailer_config = history.prepare_trailers(&state)?;
         state.actions = actions;
         state.strategy = options.strategy;
         state.empty = options.empty;
@@ -745,20 +794,56 @@ impl Repository {
             history.replace_todo(&mut state, usize::from(!root_replay), &edited)?;
             up_to_date = false;
         }
-        if state.original_head != previous
-            && let Some(short) = branch
-        {
+        if options.autostash && (!up_to_date || state.original_head != previous) {
             if !up_to_date {
                 history.preflight_state(&state)?;
             }
-            history
+            state.rebase.autostash = history
                 .local
-                .checkout(SwitchTarget::Existing(short), false)?;
+                .save_stash(
+                    Some(b"autostash"),
+                    super::StashFiles::Tracked,
+                    false,
+                    &request.author,
+                    &request.committer,
+                    &[],
+                )?
+                .map(|(id, _)| id);
+            history.local.check_head(&previous, Some(previous_tip))?;
         }
-        if up_to_date {
-            return Ok(HistoryOutcome::UpToDate);
+        let result = (|| {
+            if state.original_head != previous
+                && let Some(short) = branch
+            {
+                if !up_to_date {
+                    history.preflight_state(&state)?;
+                }
+                history
+                    .local
+                    .checkout(SwitchTarget::Existing(short), false)?;
+            }
+            if up_to_date {
+                return Ok(HistoryOutcome::UpToDate);
+            }
+            history.begin(&mut state)
+        })();
+        if state.rebase.autostash.is_some() && history.local.git.lstat(JOURNAL)?.is_none() {
+            history.restore_autostash(&state)?;
         }
-        history.begin(&mut state)
+        result
+    }
+
+    /// Forget a stopped rebase without restoring HEAD, the index or files.
+    pub fn quit_rebase(&self, request: &CommitRequest) -> Result<(), Error> {
+        let history = History::open_for_commit(self, request)?;
+        let _guard = history.local.worktrees_lock()?;
+        let state = State::load(&history.local.git, history.local.hash())?
+            .filter(|s| {
+                s.kind == HistoryKind::Rebase
+                    && matches!(s.phase, Phase::Stopped(_) | Phase::Paused(_))
+            })
+            .ok_or(Error::UnsupportedCapability("no stopped rgit rebase"))?;
+        history.forget_sequence(&state)
     }
 
     /// Forget a stopped merge without changing HEAD, the index or the checkout.
@@ -837,7 +922,30 @@ impl Repository {
         hooks: Option<CommitHooks<'_>>,
         sequence: Option<&dyn Runner>,
     ) -> Result<HistoryOutcome, Error> {
-        let mut history = if matches!(kind, HistoryKind::Merge | HistoryKind::Rebase) {
+        self.recover_history_signed(
+            kind,
+            action,
+            request,
+            hooks,
+            sequence,
+            crate::signing::Signing::Config,
+        )
+    }
+
+    pub fn recover_history_signed(
+        &self,
+        kind: HistoryKind,
+        action: HistoryAction,
+        request: &CommitRequest,
+        hooks: Option<CommitHooks<'_>>,
+        sequence: Option<&dyn Runner>,
+        signing: crate::signing::Signing,
+    ) -> Result<HistoryOutcome, Error> {
+        let mut history = if kind == HistoryKind::Rebase {
+            let mut h = History::open_for_commit(self, request)?;
+            h.enable_sparse()?;
+            h
+        } else if kind == HistoryKind::Merge {
             History::open_projected(self, request)?
         } else {
             History::open(self, request)?
@@ -850,10 +958,32 @@ impl Repository {
             .ok_or(Error::UnsupportedCapability(
                 "no matching rgit integration in progress",
             ))?;
+        if kind == HistoryKind::Rebase {
+            if matches!(state.phase, Phase::Stopped(_) | Phase::Paused(_)) {
+                let dir = history.local.git.sub(REBASE)?;
+                if read(&dir, b"orig-head", LIMIT)? != Some(direct(state.original)?) {
+                    return Err(WorkflowError::Conflict(b"rebase-merge/orig-head".to_vec()).into());
+                }
+            }
+            if !matches!(action, HistoryAction::Abort) {
+                history.trailer_config = history.prepare_trailers(&state)?;
+                if state.rebase.signed {
+                    history.signer = Some(
+                        crate::signing::Signer::new(&self.inner, signing, true)?.ok_or(
+                            Error::UnsupportedCapability(
+                                "signed rebase requires --gpg-sign to resume",
+                            ),
+                        )?,
+                    );
+                }
+            }
+        }
         let outcome = match action {
             HistoryAction::Abort => {
                 history.adopt_edit(&mut state)?;
                 history.abort(&state)?;
+                drop(guard);
+                history.restore_autostash(&state)?;
                 return Ok(HistoryOutcome::Complete);
             }
             HistoryAction::Skip if kind != HistoryKind::Merge => {
@@ -918,6 +1048,7 @@ impl Repository {
         };
         drop(guard);
         if matches!(outcome, HistoryOutcome::Complete) {
+            history.restore_autostash(&state)?;
             history.notify_completion(&state)?;
         }
         Ok(outcome)
@@ -1047,6 +1178,7 @@ impl State {
             root_replay: false,
             keep_empty: false,
             updates: BTreeMap::new(),
+            rebase: Default::default(),
             rewrites: None,
             position: 0,
             phase: Phase::Ready,
@@ -1119,6 +1251,8 @@ struct History<'a> {
     request: &'a CommitRequest,
     hooks: Option<CommitHooks<'a>>,
     sparse: Option<SparseWorking<'a>>,
+    signer: Option<crate::signing::Signer<'a>>,
+    trailer_config: Option<crate::trailers::Config>,
     sequence: Option<&'a dyn Runner>,
     // These choices apply only to initial planning. A stopped merge already
     // records the merged tree and can resume through normal conflict recovery.
@@ -1127,6 +1261,23 @@ struct History<'a> {
 }
 
 impl<'a> History<'a> {
+    fn restore_autostash(&self, state: &State) -> Result<(), Error> {
+        if let Some(id) = state.rebase.autostash {
+            self.local.apply_checked_stash(0, true, false, Some(id))?;
+        }
+        Ok(())
+    }
+
+    fn prepare_trailers(&self, state: &State) -> Result<Option<crate::trailers::Config>, Error> {
+        if !state.rebase.trailers.is_empty() {
+            let config = crate::trailers::Config::load(Some(self.repo), self.repo.git_dir(), &[])?;
+            // Validate additions and reject external trailer commands before checkout.
+            state.rebase.decorate(b"subject\n", &config)?;
+            return Ok(Some(config));
+        }
+        Ok(None)
+    }
+
     fn runner(&self) -> Result<&dyn Runner, Error> {
         self.sequence.ok_or(Error::UnsupportedCapability(
             "interactive rebase requires a runner",
@@ -1323,10 +1474,16 @@ impl<'a> History<'a> {
             return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
         };
         if id != state.current {
-            let old = read_commit(&self.db, state.current)?;
-            let amended = read_commit(&self.db, id)?;
-            if !headers(&old.data, b"parent ").eq(headers(&amended.data, b"parent ")) {
-                return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+            let parent = single_parent(&self.db, state.current)?;
+            let mut next = Some(id);
+            let mut remaining = 10_000;
+            while next != parent {
+                let commit = next.ok_or_else(|| WorkflowError::Conflict(HEAD.to_vec()))?;
+                if remaining == 0 || Some(id) == parent {
+                    return Err(WorkflowError::Conflict(HEAD.to_vec()).into());
+                }
+                remaining -= 1;
+                next = single_parent(&self.db, commit)?;
             }
             let slot = state
                 .rewrites
@@ -1430,6 +1587,8 @@ impl<'a> History<'a> {
             request,
             hooks: None,
             sparse: None,
+            signer: None,
+            trailer_config: None,
             sequence: None,
             stop_before_commit: false,
             allow_unrelated: false,
@@ -1755,7 +1914,20 @@ impl<'a> History<'a> {
             Some(Control::Reset(label) | Control::Merge { label, .. }) => state.label_id(label)?,
             _ => state.todo[state.position],
         };
+        let reuse_pick = state.kind == HistoryKind::Rebase
+            && !state.no_fast_forward
+            && state.control().is_none()
+            && (state.position != 0 || state.root_replay)
+            && matches!(
+                state.action(state.position),
+                ReplayAction::Pick | ReplayAction::Edit
+            )
+            && (state.replaying_root() || single_parent(&self.db, target)? == Some(state.current))
+            && (state.keep_empty
+                || state.replaying_root()
+                || tree_id(&self.db, target)? != tree_id(&self.db, state.current)?);
         let moving = state.fast_forward
+            || reuse_pick
             || (state.kind == HistoryKind::Rebase && state.position == 0)
             || matches!(state.control(), Some(Control::Reset(_)));
         let (plan, request, second) = if state.kind == HistoryKind::Merge && state.ours_strategy {
@@ -1777,7 +1949,7 @@ impl<'a> History<'a> {
         } else if moving {
             (
                 IntegrationPlan::clean(self.local.tree(Some(target))?),
-                if state.replaying_root() {
+                if state.replaying_root() && !reuse_pick {
                     let change = replay_change(&self.db, state.kind, target, state.mainline)?;
                     Some(self.replay_request(state, change)?)
                 } else {
@@ -1828,6 +2000,17 @@ impl<'a> History<'a> {
                 (self.local.tree(base)?, label, Blobs::new())
             };
             let theirs = self.local.tree(theirs)?;
+            let (base, theirs) = if !state.rebase.subtree.is_empty() && second.is_none() {
+                let prefix = &state.rebase.subtree;
+                let shift = |tree: Tree| -> Tree {
+                    tree.into_iter()
+                        .map(|(name, leaf)| (join(prefix, &name), leaf))
+                        .collect()
+                };
+                (shift(base), shift(theirs))
+            } else {
+                (base, theirs)
+            };
             let theirs_label = if state.kind == HistoryKind::Merge {
                 state.label.clone()
             } else if let Some(Control::Merge { label, .. }) = state.control() {
@@ -1990,6 +2173,11 @@ impl<'a> History<'a> {
             if request.message.len() > LIMIT {
                 return Err(WorkflowError::Limit("autosquash message").into());
             }
+        }
+        if !action.folds()
+            && let Some(config) = &self.trailer_config
+        {
+            request.message = state.rebase.decorate(&request.message, config)?;
         }
         if !matches!(state.phase, Phase::Stopped(_))
             && (action == ReplayAction::Reword
@@ -2518,6 +2706,9 @@ impl<'a> History<'a> {
         data.extend_from_slice(&format_signature(&request.committer));
         data.extend_from_slice(b"\n\n");
         data.extend_from_slice(&request.message);
+        if let Some(signer) = &self.signer {
+            signer.sign_commit(self.local.hash(), &mut data)?;
+        }
         Ok((data, parent))
     }
 
@@ -2973,6 +3164,11 @@ impl<'a> History<'a> {
 
     fn clear_state(&self, state: &State) -> Result<(), Error> {
         self.clear_stop(state.kind)?;
+        self.forget_sequence(state)
+    }
+
+    // Unlike abort, quit leaves the current patch and conflict message.
+    fn forget_sequence(&self, state: &State) -> Result<(), Error> {
         let git = &self.local.git;
         if state.squash {
             remove_file(git, SQUASH_MSG)?;

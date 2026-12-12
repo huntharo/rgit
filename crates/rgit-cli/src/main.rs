@@ -276,7 +276,9 @@ enum WorkflowCommand {
     CherryPick(Box<ReplayArgs>),
     /// Reverse commits in the order given.
     Revert(Box<ReplayArgs>),
-    /// Replay a linear range of commits onto another base.
+    /// Edit one commit and replay its linear descendants.
+    History(Box<HistoryEditArgs>),
+    /// Replay commits onto another base.
     Rebase(Box<RebaseArgs>),
     /// Create an empty repository (experimental; never reinitializes).
     Init(Box<InitArgs>),
@@ -474,7 +476,18 @@ struct CommitArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("rebase_recovery").args(["resume", "skip", "abort", "edit_todo"])))]
+struct HistoryEditArgs {
+    operation: Option<String>,
+    revision: Option<OsString>,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, value_parser = ["head"])]
+    update_refs: Option<String>,
+    path: Option<OsString>,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("rebase_recovery").args(["resume", "skip", "abort", "quit", "edit_todo"])))]
 struct RebaseArgs {
     #[command(flatten)]
     recovery: RecoveryArgs,
@@ -483,11 +496,62 @@ struct RebaseArgs {
     #[arg(short, long, conflicts_with = "rebase_recovery")]
     interactive: bool,
     #[arg(long)]
+    quit: bool,
+    #[arg(short = 'm', long, conflicts_with = "rebase_recovery")]
+    merge: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    apply: bool,
+    #[arg(
+        short = 'f',
+        long,
+        alias = "no-ff",
+        overrides_with = "ff",
+        conflicts_with = "rebase_recovery"
+    )]
+    force_rebase: bool,
+    #[arg(long, alias = "no-force-rebase", conflicts_with = "rebase_recovery")]
+    ff: bool,
+    #[arg(
+        long,
+        overrides_with = "no_signoff",
+        conflicts_with = "rebase_recovery"
+    )]
+    signoff: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    no_signoff: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    trailer: Vec<OsString>,
+    #[arg(
+        long,
+        overrides_with = "no_autostash",
+        conflicts_with = "rebase_recovery"
+    )]
+    autostash: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    no_autostash: bool,
+    #[arg(
+        short = 'r',
+        long,
+        overrides_with = "no_rebase_merges",
+        conflicts_with = "rebase_recovery"
+    )]
+    rebase_merges: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    no_rebase_merges: bool,
+    #[command(flatten)]
+    signing: signing_cli::CommitSigning,
+    #[arg(long)]
     edit_todo: bool,
     #[arg(long, conflicts_with = "rebase_recovery")]
     onto: Option<OsString>,
     #[arg(long, conflicts_with = "rebase_recovery")]
     autosquash: bool,
+    #[arg(
+        long,
+        overrides_with = "autosquash",
+        conflicts_with = "rebase_recovery"
+    )]
+    no_autosquash: bool,
     #[arg(long, conflicts_with = "rebase_recovery")]
     root: bool,
     #[arg(
@@ -522,7 +586,7 @@ struct RebaseArgs {
         conflicts_with = "rebase_recovery"
     )]
     no_update_refs: bool,
-    #[arg(required_unless_present_any = ["root", "resume", "skip", "abort", "edit_todo", "interactive"], conflicts_with = "rebase_recovery", value_name = "UPSTREAM")]
+    #[arg(required_unless_present_any = ["root", "resume", "skip", "abort", "quit", "edit_todo", "interactive"], conflicts_with = "rebase_recovery", value_name = "UPSTREAM")]
     upstream_or_branch: Option<OsString>,
     #[arg(conflicts_with_all = ["root", "rebase_recovery"])]
     branch: Option<OsString>,
@@ -1463,6 +1527,7 @@ fn run_command(
         | Command::Workflow(WorkflowCommand::CherryPick(_))
         | Command::Workflow(WorkflowCommand::Revert(_))
         | Command::Workflow(WorkflowCommand::Rebase(_))
+        | Command::Workflow(WorkflowCommand::History(_))
         | Command::Workflow(WorkflowCommand::Add(_))
         | Command::Workflow(WorkflowCommand::Commit(_)) => {
             Repository::discover_integration(&directory)?
@@ -1677,8 +1742,91 @@ fn run_command(
         Command::Workflow(WorkflowCommand::Revert(args)) => {
             return run_replay(out, &repo, HistoryKind::Revert, *args);
         }
+        Command::Workflow(WorkflowCommand::History(args)) => {
+            use rgit_core::write::HistoryEdit;
+            let edit = match (args.operation.as_deref(), args.path.as_deref()) {
+                (None, _) => {
+                    writeln!(err, "error: need a subcommand")?;
+                    return Ok(129);
+                }
+                (Some(other), _) if !matches!(other, "reword" | "drop" | "split" | "fixup") => {
+                    writeln!(err, "error: unknown subcommand: `{other}'")?;
+                    return Ok(129);
+                }
+                (Some("drop"), None) => HistoryEdit::Drop,
+                (Some("fixup"), None) => HistoryEdit::Fixup,
+                (Some("reword"), None) => HistoryEdit::Reword,
+                (Some("split"), Some(path)) => {
+                    write!(
+                        err,
+                        "Split out {} as a separate commit [y/N]? ",
+                        path.to_string_lossy()
+                    )?;
+                    err.flush()?;
+                    let mut answer = String::new();
+                    io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim(), "y" | "Y" | "a") {
+                        return Ok(255);
+                    }
+                    HistoryEdit::Split(os_bytes(path)?.as_ref())
+                }
+                _ => {
+                    writeln!(
+                        err,
+                        "usage: rgit history (drop|fixup|reword) <commit> | split <commit> -- <path>"
+                    )?;
+                    return Ok(129);
+                }
+            };
+            let revision = args
+                .revision
+                .as_deref()
+                .ok_or("history requires a commit")?;
+            let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+            let launcher = external_git::RebaseLauncher {
+                repo: &repo,
+                settings: &settings,
+                overrides,
+            };
+            let request = integration_request(&repo, &[])?;
+            let (name, new, old) = repo.edit_history(
+                os_bytes(revision)?.as_ref(),
+                edit,
+                &request,
+                &launcher,
+                args.dry_run,
+            )?;
+            if args.dry_run {
+                out.write_all(b"update ")?;
+                out.write_all(&name)?;
+                writeln!(out, " {new} {old}")?;
+            }
+            return Ok(0);
+        }
         Command::Workflow(WorkflowCommand::Rebase(args)) => {
             let request = integration_request(&repo, &[])?;
+            if args.quit {
+                repo.quit_rebase(&request)?;
+                return Ok(0);
+            }
+            if args.apply {
+                let reason = if args.rebase_merges {
+                    "--rebase-merges requires the merge backend"
+                } else if args.update_refs {
+                    "--update-refs requires the merge backend"
+                } else if args.merge
+                    || args.interactive
+                    || args.autosquash
+                    || args.empty.is_some()
+                    || !args.strategy.values.is_empty()
+                {
+                    "apply options and merge options cannot be used together"
+                } else {
+                    "the apply rebase backend is unsupported"
+                };
+                eprintln!("fatal: {reason}");
+                return Ok(128);
+            }
             let action = args.recovery.action();
             let settings = if action.is_none()
                 || args.edit_todo
@@ -1713,13 +1861,19 @@ fn run_command(
                     no_verify: false,
                 }
             });
+            let gpg = external_git::GpgLauncher {
+                repo: &repo,
+                settings: &settings,
+            };
+            let signing = signing_cli::configured(args.signing.mode()?, &gpg, b"commit", false)?;
             let result = if let Some(action) = action {
-                repo.recover_history_with_runner(
+                repo.recover_history_signed(
                     HistoryKind::Rebase,
                     action,
                     &request,
                     hooks,
                     Some(&launcher),
+                    signing,
                 )?
             } else {
                 fn arg(arg: &Option<OsString>) -> Result<Option<&[u8]>> {
@@ -1762,16 +1916,61 @@ fn run_command(
                         .transpose()?
                         .unwrap_or(false)
                 };
+                let configured = |key| -> Result<bool> {
+                    Ok(external_git::setting(&settings, b"rebase", None, key)
+                        .map(|s| s.entry.boolean())
+                        .transpose()?
+                        .unwrap_or(false))
+                };
+                let mut trailers = Vec::new();
+                if args.signoff {
+                    let who = &request.committer;
+                    trailers.push(
+                        [
+                            b"Signed-off-by: ".as_slice(),
+                            &who.name,
+                            b" <",
+                            &who.email,
+                            b">",
+                        ]
+                        .concat(),
+                    );
+                }
+                for value in &args.trailer {
+                    let bytes: &[u8] = os_bytes(value)?.as_ref();
+                    trailers.push(bytes.to_vec());
+                }
+                let mut subtree = None;
+                let mut strategy = Vec::new();
+                for value in &args.strategy.values {
+                    let bytes: &[u8] = os_bytes(value)?.as_ref();
+                    if let Some(prefix) = bytes.strip_prefix(b"subtree=") {
+                        subtree = Some(prefix.to_vec());
+                    } else {
+                        strategy.push(bytes);
+                    }
+                }
                 repo.rebase_with_runner(
                     RebaseOptions {
                         upstream,
                         branch,
                         onto: arg(&args.onto)?,
                         root: args.root,
-                        autosquash: args.autosquash,
+                        autosquash: args.autosquash
+                            || args.interactive
+                                && !args.no_autosquash
+                                && configured(b"autosquash")?,
+                        force: args.force_rebase,
+                        autostash: args.autostash
+                            || !args.no_autostash && configured(b"autostash")?,
+                        rebase_merges: args.rebase_merges
+                            || !args.no_rebase_merges && configured(b"rebasemerges")?,
+                        trailers,
+                        signing,
                         keep_empty: !args.no_keep_empty,
                         update_refs,
-                        strategy: args.strategy.parse()?,
+                        subtree,
+                        strategy: rgit_core::write::StrategyOptions::parse(strategy)?,
                         empty,
                     },
                     &request,
