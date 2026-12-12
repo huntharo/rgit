@@ -1695,6 +1695,263 @@ fn encode_atomic_packed(
     Ok(bytes)
 }
 
+impl Repository {
+    /// Check the reference database independently of object reachability.
+    pub fn verify_refs(&self, verbose: bool) -> Result<(bool, Vec<String>), Error> {
+        use super::branch::read;
+
+        let anchors = RefAnchors::open(self)?;
+        let mut messages = Vec::new();
+        let mut valid = true;
+        if verbose {
+            messages.push("Checking references consistency".into());
+        }
+        if let Some(stack) = self.inner.transport_reftable()? {
+            if let Some(snapshot) = stack.snapshot().map_err(super::branch::boxed)? {
+                for entry in snapshot.refs {
+                    if verbose {
+                        messages.push(format!("Checking {}", BStr::new(&entry.key)));
+                    }
+                    if !valid_ref_name(&entry.key)
+                        && !is_verifiable_root_ref(&entry.key)
+                        && !matches!(entry.key.as_slice(), b"MERGE_HEAD" | b"FETCH_HEAD")
+                    {
+                        valid = false;
+                        messages.push(format!(
+                            "error: {}: badRefName: invalid refname format",
+                            BStr::new(&entry.key)
+                        ));
+                    }
+                    if let crate::reftable::Record::Ref {
+                        value: crate::reftable::RefValue::Symbolic(target),
+                        ..
+                    } = &entry.record
+                        && (!target.starts_with(b"refs/") || !valid_ref_name(target))
+                    {
+                        valid = false;
+                        messages.push(format!(
+                            "error: {}: badReferentName: points to invalid refname '{}'",
+                            BStr::new(&entry.key),
+                            BStr::new(target)
+                        ));
+                    }
+                }
+            }
+            return Ok((valid, messages));
+        }
+
+        let hash = self.object_hash();
+        let mut pending = vec![(&anchors.common, b"refs".to_vec())];
+        if anchors.git.id()? != anchors.common.id()? {
+            for name in [
+                b"refs/bisect".as_slice(),
+                b"refs/rewritten",
+                b"refs/worktree",
+            ] {
+                pending.push((&anchors.git, name.to_vec()));
+            }
+        }
+        while let Some((root, name)) = pending.pop() {
+            match root.lstat(&name)?.map(|meta| meta.kind) {
+                Some(Kind::Dir) => {
+                    let mut children = root.read_dir_types(&name)?;
+                    children.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+                    for (child, _) in children {
+                        if !child.ends_with(b".lock") {
+                            pending.push((root, [&name, b"/".as_slice(), &child].concat()));
+                        }
+                    }
+                }
+                Some(_) => valid &= verify_loose_file(root, &name, hash, verbose, &mut messages),
+                None => {}
+            }
+        }
+        let mut root_refs = anchors.git.read_dir_types(b"")?;
+        root_refs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for (name, kind) in root_refs {
+            if kind != Kind::Dir && is_verifiable_root_ref(&name) {
+                valid &= verify_loose_file(&anchors.git, &name, hash, verbose, &mut messages);
+            }
+        }
+        if verbose {
+            messages.push("Checking packed-refs file .git/packed-refs".into());
+        }
+        match read(&anchors.common, b"packed-refs", 32 * 1024 * 1024) {
+            Ok(Some(bytes)) => valid &= verify_packed_refs(&bytes, hash, &mut messages),
+            Ok(None) => {}
+            Err(error) => {
+                valid = false;
+                messages.push(format!("error: packed-refs: badPackedRefEntry: {error}"));
+            }
+        }
+        Ok((valid, messages))
+    }
+}
+
+fn is_verifiable_root_ref(name: &[u8]) -> bool {
+    match name {
+        b"MERGE_HEAD" | b"FETCH_HEAD" => false,
+        b"HEAD"
+        | b"AUTO_MERGE"
+        | b"BISECT_EXPECTED_REV"
+        | b"MERGE_AUTOSTASH"
+        | b"NOTES_MERGE_PARTIAL"
+        | b"NOTES_MERGE_REF" => true,
+        _ => {
+            name.ends_with(b"_HEAD")
+                && name
+                    .iter()
+                    .all(|byte| byte.is_ascii_uppercase() || matches!(byte, b'-' | b'_'))
+        }
+    }
+}
+
+fn verify_packed_refs(bytes: &[u8], hash: HashKind, messages: &mut Vec<String>) -> bool {
+    let mut valid = true;
+    let mut sorted = false;
+    let mut previous: Option<&[u8]> = None;
+    let mut may_peel = false;
+    let width = hash.byte_len() * 2;
+    let is_hex_oid = |bytes: &[u8]| bytes.len() == width && bytes.iter().all(u8::is_ascii_hexdigit);
+    for (index, record) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        let location = index + 1;
+        let Some(line) = record.strip_suffix(b"\n") else {
+            valid = false;
+            messages.push(format!("error: packed-refs line {location}: packedRefEntryNotTerminated: '{}' is not terminated with a newline", BStr::new(record)));
+            break;
+        };
+        if index == 0 && line.starts_with(b"#") {
+            if let Some(features) = line.strip_prefix(b"# pack-refs with: ") {
+                sorted = features
+                    .split(|byte| *byte == b' ')
+                    .any(|flag| flag == b"sorted");
+            } else {
+                valid = false;
+                messages.push(format!("error: packed-refs.header: badPackedRefHeader: '{}' does not start with '# pack-refs with: '", BStr::new(line)));
+            }
+            continue;
+        }
+        let problem = if may_peel && line.starts_with(b"^") {
+            may_peel = false;
+            (!is_hex_oid(&line[1..])).then(|| {
+                format!(
+                    "badPackedRefEntry: '{}' has invalid peeled oid",
+                    BStr::new(&line[1..])
+                )
+            })
+        } else if !line.get(..width).is_some_and(is_hex_oid) {
+            may_peel = false;
+            Some(format!(
+                "badPackedRefEntry: '{}' has invalid oid",
+                BStr::new(line)
+            ))
+        } else if !line.get(width).is_some_and(u8::is_ascii_whitespace) {
+            may_peel = false;
+            Some(format!(
+                "badPackedRefEntry: has no space after oid '{}' but with '{}'",
+                BStr::new(&line[..width]),
+                BStr::new(&line[width..])
+            ))
+        } else {
+            may_peel = true;
+            let name = &line[width + 1..];
+            let invalid_name = !name.starts_with(b"refs/") || !valid_ref_name(name);
+            let out_of_order = previous.filter(|before| sorted && name < *before);
+            previous = Some(name);
+            if invalid_name {
+                Some(format!("badRefName: has bad refname '{}'", BStr::new(name)))
+            } else {
+                out_of_order.map(|before| {
+                    format!(
+                        "packedRefUnsorted: refname '{}' is less than previous refname '{}'",
+                        BStr::new(name),
+                        BStr::new(before)
+                    )
+                })
+            }
+        };
+        if let Some(problem) = problem {
+            valid = false;
+            messages.push(format!("error: packed-refs line {location}: {problem}"));
+        }
+    }
+    valid
+}
+
+fn verify_loose_file(
+    root: &Anchor,
+    name: &[u8],
+    hash: HashKind,
+    verbose: bool,
+    messages: &mut Vec<String>,
+) -> bool {
+    let shown = BStr::new(name);
+    if verbose {
+        messages.push(format!("Checking {shown}"));
+    }
+    if !valid_ref_name(name) && !is_verifiable_root_ref(name) {
+        messages.push(format!(
+            "error: {shown}: badRefName: invalid refname format"
+        ));
+        return false;
+    }
+    let bytes = match super::branch::read(root, name, 64 * 1024) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return true,
+        Err(error) => {
+            messages.push(format!("error: {shown}: badRefContent: {error}"));
+            return false;
+        }
+    };
+    let content = bytes.trim_ascii_end();
+    if let Some(target) = content.strip_prefix(b"ref:") {
+        let target = target.trim_ascii_start();
+        if !target.starts_with(b"refs/") || !valid_ref_name(target) {
+            messages.push(format!(
+                "error: {shown}: badReferentName: points to invalid refname '{}'",
+                BStr::new(target)
+            ));
+            return false;
+        }
+        if bytes.ends_with(b"\n") && bytes.len() != content.len() + 1 {
+            messages.push(format!(
+                "warning: {shown}: trailingRefContent: has trailing whitespaces or newlines"
+            ));
+        }
+    } else {
+        let width = hash.byte_len() * 2;
+        let Some(id) = bytes
+            .get(..width)
+            .and_then(|hex| ObjectId::from_hex(&hex.to_ascii_lowercase()).ok())
+        else {
+            messages.push(format!(
+                "error: {shown}: badRefContent: {}",
+                BStr::new(content)
+            ));
+            return false;
+        };
+        if id.is_null() {
+            messages.push(format!(
+                "error: {shown}: badRefOid: points to invalid object ID '{id}'"
+            ));
+            return false;
+        }
+        let tail = &bytes[width..];
+        if !tail.is_empty() && tail != b"\n" {
+            messages.push(format!(
+                "warning: {shown}: trailingRefContent: has trailing garbage: '{}'",
+                BStr::new(tail)
+            ));
+        }
+    }
+    if !bytes.ends_with(b"\n") {
+        messages.push(format!(
+            "warning: {shown}: refMissingNewline: misses LF at the end"
+        ));
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

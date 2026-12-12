@@ -852,3 +852,513 @@ fn worktree_entry(
         intent_to_add: previous.is_none_or(|row| row.intent_to_add),
     }
 }
+
+#[derive(Clone, Copy, Default)]
+pub enum CheckoutIndexStage {
+    #[default]
+    Merged,
+    Conflict(u8),
+    All,
+}
+
+#[derive(Default)]
+pub struct CheckoutIndexOptions<'a> {
+    pub all: bool,
+    pub force: bool,
+    pub refresh: bool,
+    pub no_create: bool,
+    pub temporary: bool,
+    pub stage: CheckoutIndexStage,
+    pub prefix: &'a [u8],
+    pub cwd: &'a [u8],
+}
+
+#[derive(Default)]
+pub struct CheckoutIndexOutcome {
+    pub issues: Vec<String>,
+    pub temporary: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+}
+
+struct CheckoutIndexFile<'a> {
+    row: &'a StoredEntry,
+    dest: Vec<u8>,
+    before: Option<crate::fsx::Meta>,
+    data: Vec<u8>,
+    rule: Option<super::switch::ConversionRule>,
+}
+
+impl Repository {
+    pub fn checkout_index(
+        &self,
+        paths: &[Vec<u8>],
+        options: CheckoutIndexOptions<'_>,
+    ) -> Result<CheckoutIndexOutcome, Error> {
+        use crate::fsx::Kind;
+
+        self.inspection_execution_policy()?;
+        let anchors = RefAnchors::open(self)?;
+        check_object_store(&anchors.common)?;
+        let local = local(self, &anchors)?;
+        let wt = local.workdir()?;
+        let (snapshot, mut state) = snapshot(self, &anchors.git)?;
+        let temporary = options.temporary || matches!(options.stage, CheckoutIndexStage::All);
+        let refresh = options.refresh && options.prefix.is_empty() && !temporary;
+        let index_policy = refresh
+            .then(|| crate::index_ext::policy::IndexPolicy::read(&self.inner))
+            .transpose()?;
+
+        let cwd = if options.cwd.is_empty() {
+            wt.clone()
+        } else {
+            wt.sub(options.cwd)?
+        };
+        let (root, prefix) =
+            checkout_index_prefix(cwd, if temporary { b"" } else { options.prefix })?;
+        let mut outcome = CheckoutIndexOutcome::default();
+        let groups = checkout_index_rows(&state.entries, paths, &options, &mut outcome);
+        let tree = stage_zero(state.entries.iter());
+        let projected_paths = groups
+            .iter()
+            .flatten()
+            .map(|row| row.path.clone())
+            .collect();
+        let db = self.inner.object_database()?;
+        let projection = super::switch::Projection::read(
+            &local,
+            wt,
+            &tree,
+            &tree,
+            &projected_paths,
+            (&db, None),
+            false,
+        )?;
+        let symlinks = local.store.settings().symlinks && !cfg!(windows);
+        let trust_mode = self.config_bool("core.filemode")?.unwrap_or(!cfg!(windows));
+        let mut files = Vec::new();
+        let mut objects = InspectionObjects::new(self, &anchors.common)?;
+        let mut bytes = 0usize;
+        for row in groups.into_iter().flatten() {
+            if row.mode == 0o160000 && temporary {
+                continue;
+            }
+            let shown = checkout_relative(&row.path, options.cwd);
+            let (dest, before) = if temporary {
+                (Vec::new(), None)
+            } else {
+                let path = if options.prefix.is_empty() {
+                    // Explicit names may address a sibling of the current directory.
+                    row.path.clone()
+                } else {
+                    let mut path = Vec::new();
+                    for component in [prefix, shown].concat().split(|byte| *byte == b'/') {
+                        if !matches!(component, b"" | b".") {
+                            if !path.is_empty() {
+                                path.push(b'/');
+                            }
+                            path.extend_from_slice(component);
+                        }
+                    }
+                    path
+                };
+                validate_path(&path)?;
+                let target_root = if options.prefix.is_empty() { wt } else { &root };
+                let meta = checkout_index_preflight(target_root, &path)?;
+                if meta.is_none() && options.no_create {
+                    continue;
+                }
+                (path, meta)
+            };
+            let (data, rule) = if row.mode == 0o160000 {
+                (Vec::new(), None)
+            } else {
+                let (kind, mut data) = objects.read(row.id)?;
+                if kind != ObjectKind::Blob {
+                    return Err(WorkflowError::Malformed("checkout-index expected a blob").into());
+                }
+                if row.mode == 0o120000 {
+                    if !temporary && symlinks && (data.is_empty() || data.contains(&0)) {
+                        return Err(WorkflowError::Malformed(
+                            "checkout-index symbolic link target",
+                        )
+                        .into());
+                    }
+                    (data, None)
+                } else {
+                    let rule = projection.for_path(&row.path)?;
+                    if rule.builtin.active() {
+                        data = rule.builtin.checkout(data)?;
+                    }
+                    (data, Some(rule))
+                }
+            };
+            bytes = bytes.saturating_add(data.len());
+            if bytes > CHECKOUT_INDEX_LIMIT {
+                return Err(WorkflowError::Limit("checkout-index bytes").into());
+            }
+            files.push(CheckoutIndexFile {
+                row,
+                dest,
+                before,
+                data,
+                rule,
+            });
+        }
+        // Filter batches key results by path, so each conflict stage has its
+        // own batch when several entries share one name.
+        for stage in 0..=3 {
+            let requests = files
+                .iter()
+                .filter(|file| file.row.stage == stage)
+                .filter_map(|file| {
+                    let rule = file.rule.as_ref()?;
+                    let crate::store::attributes::Attribute::Value(driver) =
+                        rule.filter.as_ref()?
+                    else {
+                        return None;
+                    };
+                    Some(crate::filter::Smudge {
+                        path: &file.row.path,
+                        driver: driver.clone(),
+                        input: &file.data,
+                        retry_input: rule.builtin.checkout_bom(),
+                    })
+                });
+            let mut projected =
+                crate::filter::smudge_batch(&local.store, requests, CHECKOUT_INDEX_LIMIT - bytes)?
+                    .into_iter()
+                    .map(|(path, data)| (path.to_vec(), data))
+                    .collect::<BTreeMap<_, _>>();
+            for file in files.iter_mut().filter(|file| file.row.stage == stage) {
+                if let Some(data) = projected.remove(&file.row.path) {
+                    bytes = bytes - file.data.len() + data.len();
+                    file.data = data;
+                }
+            }
+        }
+        if files.is_empty() {
+            return Ok(outcome);
+        }
+        let mut lock = if refresh {
+            Some(LockFile::acquire_at(&anchors.git, b"index")?)
+        } else {
+            None
+        };
+        snapshot.confirm(&anchors.git)?;
+        failpoint("checkout-index.prepared")?;
+        let mut stats = BTreeMap::new();
+        for file in files {
+            let row = file.row;
+            let shown = checkout_relative(&row.path, options.cwd);
+            if temporary {
+                let name = checkout_index_temporary(&root, &file)?;
+                let is_all = matches!(options.stage, CheckoutIndexStage::All);
+                if is_all {
+                    if outcome
+                        .temporary
+                        .last()
+                        .is_none_or(|(path, _)| path != shown)
+                    {
+                        outcome
+                            .temporary
+                            .push((shown.to_vec(), vec![b".".to_vec(); 3]));
+                    }
+                    if let Some((_, names)) = outcome.temporary.last_mut() {
+                        names[usize::from(row.stage - 1)] = name;
+                    }
+                } else {
+                    outcome.temporary.push((shown.to_vec(), vec![name]));
+                }
+                continue;
+            }
+            let target_root = if options.prefix.is_empty() { wt } else { &root };
+            if checkout_index_preflight(target_root, &file.dest)? != file.before {
+                return Err(WorkflowError::ChangedPath(file.dest).into());
+            }
+            let link = row.mode == 0o120000 && symlinks;
+            let same = checkout_index_matches(target_root, &file, file.before, link, trust_mode)?;
+            if !same {
+                if file.before.is_some()
+                    && (!options.force
+                        || matches!(
+                            file.before.map(|meta| meta.kind),
+                            Some(Kind::Dir | Kind::Other)
+                        ))
+                {
+                    outcome
+                        .issues
+                        .push(format!("{} already exists, no checkout", BStr::new(shown)));
+                    continue;
+                }
+                checkout_index_publish(target_root, &file, link)?;
+                failpoint("checkout-index.worktree-published")?;
+            }
+            if refresh {
+                let (meta, stat) = checkout_index_stat(target_root, &file.dest, link)?;
+                if !checkout_index_matches(target_root, &file, Some(meta), link, trust_mode)?
+                    || target_root.lstat(&file.dest)? != Some(meta)
+                {
+                    return Err(WorkflowError::ChangedPath(file.dest).into());
+                }
+                stats.insert((row.path.clone(), row.stage), stat);
+            }
+        }
+        if let Some(mut lock) = lock.take()
+            && let Some(policy) = index_policy
+            && !stats.is_empty()
+        {
+            super::index::smudge_racy_entries(&mut state, snapshot.bytes().is_some());
+            for row in &mut state.entries {
+                if let Some(stat) = stats.remove(&(row.path.clone(), row.stage)) {
+                    row.stat = stat;
+                }
+            }
+            let bytes = super::index::encode_index(&state)?;
+            let bytes = crate::index_ext::policy::finish(
+                &anchors.git,
+                self.object_hash(),
+                &policy,
+                snapshot.bytes(),
+                bytes,
+            )?;
+            lock.write_all(&bytes)?;
+            lock.sync_content()?;
+            snapshot.confirm(&anchors.git)?;
+            failpoint("checkout-index.before-index")?;
+            lock.publish_synced()?;
+        }
+        Ok(outcome)
+    }
+}
+
+const CHECKOUT_INDEX_LIMIT: usize = 512 * 1024 * 1024;
+
+#[cfg(windows)]
+fn checkout_index_prefix(cwd: Anchor, prefix: &[u8]) -> Result<(Anchor, &[u8]), Error> {
+    if prefix.get(1..3) == Some(b":/") && prefix[0].is_ascii_alphabetic() {
+        let volume =
+            std::str::from_utf8(&prefix[..3]).map_err(|_| Error::InvalidPath(prefix.to_vec()))?;
+        Ok((
+            Anchor::open(std::path::Path::new(volume), crate::fsx::Root::Worktree)?,
+            &prefix[3..],
+        ))
+    } else if prefix.starts_with(b"/") {
+        Err(Error::InvalidPath(prefix.to_vec()))
+    } else {
+        Ok((cwd, prefix))
+    }
+}
+
+#[cfg(not(windows))]
+fn checkout_index_prefix(cwd: Anchor, prefix: &[u8]) -> Result<(Anchor, &[u8]), Error> {
+    if let Some(relative) = prefix.strip_prefix(b"/") {
+        let root = Anchor::open(std::path::Path::new("/"), crate::fsx::Root::Worktree)?;
+        Ok((root, relative))
+    } else {
+        Ok((cwd, prefix))
+    }
+}
+
+fn checkout_relative<'a>(path: &'a [u8], cwd: &[u8]) -> &'a [u8] {
+    path.strip_prefix(cwd)
+        .and_then(|tail| tail.strip_prefix(b"/"))
+        .unwrap_or(path)
+}
+
+fn checkout_index_rows<'a>(
+    rows: &'a [StoredEntry],
+    paths: &[Vec<u8>],
+    options: &CheckoutIndexOptions<'_>,
+    outcome: &mut CheckoutIndexOutcome,
+) -> Vec<Vec<&'a StoredEntry>> {
+    let stage = |row: &&StoredEntry| match options.stage {
+        CheckoutIndexStage::Merged => row.stage == 0,
+        CheckoutIndexStage::Conflict(stage) => row.stage == stage,
+        CheckoutIndexStage::All => row.stage != 0,
+    };
+    if options.all {
+        return rows
+            .chunk_by(|a, b| a.path == b.path)
+            .filter(|group| {
+                options.cwd.is_empty()
+                    || checkout_relative(&group[0].path, options.cwd) != group[0].path
+            })
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(stage)
+                    .filter(|row| !row.skip_worktree)
+                    .collect()
+            })
+            .collect();
+    }
+    let mut seen = BTreeSet::new();
+    paths.iter().filter(|path| seen.insert(*path)).map(|path| {
+        let first = rows.partition_point(|row| row.path < *path);
+        let group = &rows[first..];
+        let group = &group[..group.partition_point(|row| row.path == *path)];
+        let selected: Vec<_> = group.iter().filter(stage).filter(|row| !row.skip_worktree).collect();
+        let shown = BStr::new(checkout_relative(path, options.cwd));
+        if group.is_empty() {
+            outcome.issues.push(format!("git checkout-index: {shown} is not in the cache"));
+        } else if group.iter().any(|row| row.skip_worktree) {
+            outcome.issues.push(format!("git checkout-index: {shown} has skip-worktree enabled; use '--ignore-skip-worktree-bits' to checkout"));
+        } else if selected.is_empty() {
+            match options.stage {
+                CheckoutIndexStage::Merged => outcome.issues.push(format!("git checkout-index: {shown} is unmerged")),
+                CheckoutIndexStage::Conflict(stage) => outcome.issues.push(format!("git checkout-index: {shown} does not exist at stage {stage}")),
+                CheckoutIndexStage::All => {}
+            }
+        }
+        selected
+    }).collect()
+}
+
+fn checkout_index_preflight(root: &Anchor, path: &[u8]) -> Result<Option<crate::fsx::Meta>, Error> {
+    for parent in super::branch::parents(path) {
+        match root.lstat(parent)? {
+            Some(meta) if meta.kind == crate::fsx::Kind::Dir => {}
+            Some(_) => return Err(WorkflowError::ChangedPath(parent.to_vec()).into()),
+            None => return Ok(None),
+        }
+    }
+    root.lstat(path)
+}
+
+fn checkout_index_temporary(root: &Anchor, file: &CheckoutIndexFile<'_>) -> Result<Vec<u8>, Error> {
+    let prefix = if file.row.mode == 0o120000 {
+        ".merge_link_"
+    } else {
+        ".merge_file_"
+    };
+    let name = format!("{prefix}{}", super::object::unique_suffix()).into_bytes();
+    checkout_index_write(root, &name, &file.data, 0o600)?;
+    root.sync()?;
+    Ok(name)
+}
+
+fn checkout_index_write(root: &Anchor, name: &[u8], data: &[u8], mode: u32) -> Result<(), Error> {
+    use std::io::Write;
+    let mut handle = root.create_new(name, mode)?;
+    let result = handle.write_all(data).and_then(|()| handle.sync_all());
+    drop(handle);
+    if result.is_err() {
+        let _ = root.unlink(name);
+    }
+    result.map_err(Into::into)
+}
+
+fn checkout_index_publish(
+    root: &Anchor,
+    file: &CheckoutIndexFile<'_>,
+    link: bool,
+) -> Result<(), Error> {
+    let (parent, leaf) = match file.dest.iter().rposition(|&byte| byte == b'/') {
+        Some(slash) => {
+            super::refs::create_ref_dirs(root, &file.dest)?;
+            (root.sub(&file.dest[..slash])?, &file.dest[slash + 1..])
+        }
+        None => (root.clone(), file.dest.as_slice()),
+    };
+    if file.row.mode == 0o160000 {
+        super::switch::require_identity(&parent, leaf, file.before)?;
+        if file.before.is_some() {
+            return Err(WorkflowError::ChangedPath(file.dest.clone()).into());
+        }
+        parent.mkdir(leaf)?;
+        return parent.sync();
+    }
+    let name = format!(".rgit-checkout-{}", super::object::unique_suffix());
+    let name = name.as_bytes();
+    if link {
+        parent.symlink(&file.data, name)?;
+    } else {
+        let mode = if file.row.mode == 0o100755 {
+            0o777
+        } else {
+            0o666
+        };
+        checkout_index_write(&parent, name, &file.data, mode)?;
+    }
+    let result = (|| {
+        failpoint("checkout-index.before-worktree")?;
+        super::switch::require_identity(&parent, leaf, file.before)?;
+        if file.before.is_some() {
+            parent.replace_worktree(name, leaf)?;
+        } else {
+            parent.rename_noreplace(name, leaf)?;
+        }
+        parent.sync()
+    })();
+    if result.is_err() {
+        let _ = parent.unlink(name);
+    }
+    result
+}
+
+fn checkout_index_matches(
+    root: &Anchor,
+    file: &CheckoutIndexFile<'_>,
+    meta: Option<crate::fsx::Meta>,
+    link: bool,
+    trust_mode: bool,
+) -> Result<bool, Error> {
+    use crate::fsx::Kind;
+    use std::io::Read;
+    match meta.map(|meta| meta.kind) {
+        Some(Kind::File { executable }) if !link && file.row.mode != 0o160000 => {
+            if trust_mode && executable != (file.row.mode == 0o100755) {
+                return Ok(false);
+            }
+            let mut actual = Vec::new();
+            root.open_read(&file.dest)?
+                .0
+                .take(file.data.len() as u64 + 1)
+                .read_to_end(&mut actual)?;
+            Ok(actual == file.data)
+        }
+        Some(Kind::Symlink) if link => Ok(root.read_link(&file.dest)? == file.data),
+        Some(Kind::Dir) => Ok(file.row.mode == 0o160000),
+        _ => Ok(false),
+    }
+}
+
+fn checkout_index_stat(
+    root: &Anchor,
+    name: &[u8],
+    link: bool,
+) -> Result<(crate::fsx::Meta, crate::inspection::Stat), Error> {
+    use crate::inspection::{Stat, Time};
+    let meta = root
+        .lstat(name)?
+        .ok_or_else(|| WorkflowError::ChangedPath(name.to_vec()))?;
+    let time = |(secs, nsecs)| Time {
+        secs: secs as u32,
+        nsecs,
+    };
+    let stat = Stat {
+        mtime: time(meta.mtime),
+        ctime: time(meta.ctime),
+        size: meta.len as u32,
+        ..Stat::default()
+    };
+    #[cfg(unix)]
+    let stat = {
+        use std::os::unix::fs::MetadataExt;
+        let (uid, gid) = if !link && matches!(meta.kind, crate::fsx::Kind::File { .. }) {
+            let metadata = root.open_read(name)?.0.metadata()?;
+            (metadata.uid(), metadata.gid())
+        } else {
+            (0, 0)
+        };
+        Stat {
+            dev: meta.id.volume as u32,
+            ino: meta.id.index as u32,
+            uid,
+            gid,
+            ..stat
+        }
+    };
+    #[cfg(not(unix))]
+    let _ = link;
+    Ok((meta, stat))
+}

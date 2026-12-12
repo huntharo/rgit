@@ -31,6 +31,8 @@ pub(crate) enum MaintenanceCommand {
 pub(crate) struct Repack {
     #[arg(short)]
     all: bool,
+    #[arg(short = 'g', long, conflicts_with = "all", value_parser = clap::value_parser!(u64).range(2..))]
+    geometric: Option<u64>,
     #[arg(short)]
     delete: bool,
     #[arg(long)]
@@ -288,13 +290,18 @@ pub(crate) fn run(
     };
     let code = match action {
         MaintenanceCommand::Repack(args) => {
-            repo.repack(RepackOptions {
+            let options = RepackOptions {
                 all: args.all,
                 delete: args.delete,
                 write_midx: args.write_midx,
                 write_bitmap: args.write_bitmap,
                 local: args.local,
-            })?;
+            };
+            if let Some(factor) = args.geometric {
+                repo.repack_geometric(options, factor)?;
+            } else {
+                repo.repack(options)?;
+            }
             0
         }
         MaintenanceCommand::Gc(args) => {

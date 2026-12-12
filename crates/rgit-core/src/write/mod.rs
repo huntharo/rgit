@@ -78,7 +78,10 @@ pub use branch::{LocalBranch, LocalRepository, ReftableBranches, Transfer as Bra
 pub use checkout::{CheckoutStage, SwitchTarget};
 pub use commit::{AmendRequest, CommitHooks, CommitOutcome, CommitRequest, Signature};
 pub use index::{AddOptions, AddOutcome, AddRefusal};
-pub use index_plumbing::{IndexEdit, ReadTreeMode, RefreshIssue, UpdateIndexOptions};
+pub use index_plumbing::{
+    CheckoutIndexOptions, CheckoutIndexOutcome, CheckoutIndexStage, IndexEdit, ReadTreeMode,
+    RefreshIssue, UpdateIndexOptions,
+};
 pub use init::{
     InitOptions, InitPublishedError, ObjectFormat, RefFormat, init, init_with_ref_format,
 };
@@ -100,7 +103,7 @@ pub use remote::RemoteUrls;
 pub use rerere::{RerereAction, with_rerere_session};
 pub use reset::ResetMode;
 pub use stash::{SavedStash, StashPathspecNoMatch};
-pub use update_ref::{RefAction, RefEdit};
+pub use update_ref::{RefAction, RefCommand, RefEdit, SymbolicEdit};
 pub use worktree::{
     PrunedWorktree, ReshareItem, ReshareReport, ReshareSkip, Worktree, WorktreeTarget,
 };
