@@ -84,6 +84,7 @@ mod partial_clone_bundle_uri;
 mod patch_conflict_status;
 mod patch_grep_notes_plumbing;
 mod pathspec_magic;
+mod pathspec_p1_matrix;
 mod perf_bitmap_clone_diff;
 mod perf_mega_clone_checkout;
 mod perf_pack_reuse_and_apfs_diff;

@@ -85,6 +85,14 @@ struct CliOptions {
     no_pager: bool,
     #[arg(long, global = true)]
     no_replace_objects: bool,
+    #[arg(long)]
+    glob_pathspecs: bool,
+    #[arg(long)]
+    noglob_pathspecs: bool,
+    #[arg(long)]
+    literal_pathspecs: bool,
+    #[arg(long)]
+    icase_pathspecs: bool,
 }
 
 const CLI_SIZE_BUDGET: usize = if cfg!(windows) { 112 } else { 104 };
@@ -460,6 +468,10 @@ struct SwitchArgs {
 #[derive(Args)]
 #[command(group(ArgGroup::new("reset_mode").args(["soft", "mixed", "hard", "keep"])))]
 struct ResetArgs {
+    #[arg(short, long)]
+    quiet: bool,
+    #[command(flatten)]
+    file: PathspecFile,
     #[arg(short, long, conflicts_with = "reset_mode")]
     patch: bool,
     #[arg(long)]
@@ -473,12 +485,23 @@ struct ResetArgs {
     keep: bool,
     #[arg(default_value = "HEAD")]
     revision: OsString,
-    #[arg(last = true, requires = "patch")]
+    #[arg(last = true)]
     paths: Vec<OsString>,
 }
 
 #[derive(Args)]
 struct CommitArgs {
+    #[command(flatten)]
+    file: PathspecFile,
+    #[arg(short = 'i', long, conflicts_with = "only")]
+    include: bool,
+    #[arg(short = 'o', long)]
+    only: bool,
+    #[arg(short = 'p', long)]
+    patch: bool,
+    #[arg(long)]
+    interactive: bool,
+    paths: Vec<OsString>,
     #[arg(short = 'n', long)]
     no_verify: bool,
     #[command(flatten)]
@@ -1254,6 +1277,9 @@ fn dispatch() -> Result<u8> {
             return run_with_pager(cli, &subcommand);
         };
         let (name, rest) = args.split_first().ok_or("missing external command")?;
+        if name == "replay" {
+            return Err("git replay is not supported".into());
+        }
         let key = os_bytes(name)?;
         if key.eq_ignore_ascii_case(b"filter-branch") {
             return Err("filter-branch is unsupported: shell filters are disabled".into());
@@ -1319,6 +1345,16 @@ fn dispatch() -> Result<u8> {
         if cli.options.no_replace_objects {
             argv.push("--no-replace-objects".into());
         }
+        for (enabled, name) in [
+            (cli.options.glob_pathspecs, "--glob-pathspecs"),
+            (cli.options.noglob_pathspecs, "--noglob-pathspecs"),
+            (cli.options.literal_pathspecs, "--literal-pathspecs"),
+            (cli.options.icase_pathspecs, "--icase-pathspecs"),
+        ] {
+            if enabled {
+                argv.push(name.into());
+            }
+        }
         for value in cli.options.config_overrides.drain(..) {
             argv.extend(["-c".into(), value]);
         }
@@ -1368,6 +1404,12 @@ fn run_with_pager(cli: Cli, name: &str) -> Result<u8> {
 }
 
 fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
+    let _ = PATH_FLAGS.set(rgit_core::pathspec::Defaults {
+        glob: cli.options.glob_pathspecs,
+        noglob: cli.options.noglob_pathspecs,
+        literal: cli.options.literal_pathspecs,
+        icase: cli.options.icase_pathspecs,
+    });
     let autoupdate = rerere_autoupdate_setting(&cli)?;
     let (result, notices) = rgit_core::write::with_rerere_session(autoupdate, || {
         if cli.options.no_replace_objects {
@@ -1384,6 +1426,22 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
 fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
     // Canonicalize the explicit start directory, never process-global cwd.
     let directory = dunce::canonicalize(&cli.options.directory)?;
+    if matches!(
+        cli.command,
+        Command::Listing(_)
+            | Command::Reset(_)
+            | Command::Diff(_)
+            | Command::Status(_)
+            | Command::TreePlumbing(_)
+            | Command::History(history_cli::HistoryCommand::Log(_))
+            | Command::Daily(daily::DailyCommand::Show(_))
+    ) && let Ok(repo) = Repository::discover_history(&directory)
+    {
+        let settings = repo.config_stack(&directory, None, true, &cli.options.config_overrides)?;
+        if let Some(value) = external_git::setting(&settings, b"core", None, b"quotepath") {
+            let _ = QUOTE_HIGH.set(value.entry.boolean()?);
+        }
+    }
     let start = directory.clone();
     let overrides = cli.options.config_overrides.clone();
     transport::with_promisor_options(
@@ -2124,39 +2182,15 @@ fn run_command(
                 force,
                 renormalize,
                 patch,
-                pathspec_from_file,
-                pathspec_file_nul,
+                file,
+                dry_run,
             } = *args;
-            if pathspec_file_nul && pathspec_from_file.is_none() {
-                return Err(
-                    "the option '--pathspec-file-nul' requires '--pathspec-from-file'".into(),
-                );
-            }
-            let paths = match pathspec_from_file {
-                None => paths,
-                Some(_) if patch => {
-                    return Err("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together".into());
-                }
-                Some(_) if !paths.is_empty() => {
-                    return Err(
-                        "'--pathspec-from-file' and pathspec arguments cannot be used together"
-                            .into(),
-                    );
-                }
-                Some(file) => {
-                    let specs = pathspec_file(&directory, &file, pathspec_file_nul)?;
-                    if specs.is_empty() && !update && !all {
-                        eprintln!("Nothing specified, nothing added.");
-                        eprintln!("hint: Maybe you wanted to say 'git add .'?");
-                        eprintln!(
-                            "hint: Disable this message with \"git config set advice.addEmptyPathspec false\""
-                        );
-                        return Ok(0);
-                    }
-                    specs
-                }
-            };
-            if renormalize && paths.is_empty() && !update && !all {
+            let paths = file.read(&directory, &paths, patch.then_some("--interactive/--patch"))?;
+            if (renormalize || file.pathspec_from_file.is_some())
+                && paths.is_empty()
+                && !update
+                && !all
+            {
                 eprintln!("Nothing specified, nothing added.");
                 eprintln!("hint: Maybe you wanted to say 'git add .'?");
                 eprintln!(
@@ -2182,6 +2216,26 @@ fn run_command(
             let magic = paths.iter().any(|path| {
                 path.starts_with(b":") || path.iter().any(|byte| b"*?[\\".contains(byte))
             });
+            if dry_run {
+                let specs: Vec<&BStr> = paths.iter().map(BStr::new).collect();
+                let preview = repo.preview_add(
+                    &specs,
+                    rgit_core::write::AddOptions {
+                        update,
+                        all,
+                        force,
+                        renormalize,
+                    },
+                )?;
+                for (verb, names) in [("remove", preview.removed), ("add", preview.staged)] {
+                    for name in names {
+                        write!(out, "{verb} '")?;
+                        out.write_all(&name)?;
+                        writeln!(out, "'")?;
+                    }
+                }
+                return Ok(0);
+            }
             if magic {
                 let specs: Vec<&BStr> = paths.iter().map(BStr::new).collect();
                 let result = repo.add_with_options(
@@ -2274,6 +2328,12 @@ fn run_command(
         }
         Command::Workflow(WorkflowCommand::Commit(args)) => {
             let CommitArgs {
+                file,
+                paths,
+                include,
+                only,
+                patch,
+                interactive,
                 signing,
                 no_verify,
                 all,
@@ -2286,7 +2346,33 @@ fn run_command(
                 allow_empty,
                 quiet,
             } = *args;
-            if all && repo.recover_commit_all()? {
+            let conflict = if all {
+                Some("-a")
+            } else if patch || interactive {
+                Some("--interactive/--patch")
+            } else {
+                None
+            };
+            let paths = file.read(&directory, &paths, conflict)?;
+            if interactive || patch {
+                return Err("interactive commit is unsupported".into());
+            }
+            if all && (include || only || !paths.is_empty()) {
+                return Err("cannot combine -a with paths, --include or --only".into());
+            }
+            if paths.is_empty() && (include || (only && !amend)) {
+                return Err("No paths with --include/--only does not make sense.".into());
+            }
+            let specs = if paths.is_empty() && only && amend {
+                // --only --amend without operands reuses HEAD's tree. A
+                // negative match-all selects no worktree paths.
+                vec![b":(exclude).".to_vec()]
+            } else if paths.is_empty() {
+                Vec::new()
+            } else {
+                pathspec_arguments(&repo, &worktree_prefix(&repo, &directory)?, &paths)?
+            };
+            if (all || !specs.is_empty()) && repo.recover_commit_all()? {
                 return Ok(0);
             }
             // Resolve every input before the library writes anything.
@@ -2343,30 +2429,48 @@ fn run_command(
                 runner: &runner,
                 no_verify,
             });
-            let (outcome, message) = if amend {
-                repo.amend_with_hooks(
+            let selection = rgit_core::write::CommitSelection {
+                all,
+                paths: &specs,
+                include,
+            };
+            let result = if amend {
+                repo.amend_selected(
                     &AmendRequest {
                         message: (edit || !messages.is_empty()).then_some(message),
                         author: reset_author.then(|| identity("AUTHOR")).transpose()?,
                         committer,
                     },
-                    all,
+                    selection,
                     signing,
                     hooks,
-                )?
+                )
             } else {
-                repo.commit_with_hooks(
+                repo.commit_selected(
                     &CommitRequest {
                         message,
                         author: identity("AUTHOR")?,
                         committer,
                         allow_empty,
                     },
-                    all,
+                    selection,
                     signing,
                     hooks,
-                )?
+                )
             };
+            if let Err(rgit_core::Error::Other(inner)) = &result
+                && let Some(rgit_core::write::AddRefusal::PathspecNoMatch(item)) =
+                    inner.downcast_ref()
+            {
+                let error = rgit_core::Error::Other(Box::new(rgit_core::write::PathspecNoMatch(
+                    item.clone(),
+                )));
+                return Err(pathspec_no_match(error, &specs, &paths, false));
+            }
+            if !specs.is_empty() && matches!(result, Err(rgit_core::Error::NothingToCommit)) {
+                return Ok(1);
+            }
+            let (outcome, message) = result?;
             if !quiet {
                 let reference = outcome.reference.as_slice();
                 let branch = reference
@@ -2623,6 +2727,10 @@ fn run_local(
         }
         Command::Workflow(WorkflowCommand::Checkout(args)) => {
             let repo = Repository::discover_history(directory)?;
+            let paths = args.read_paths(directory)?;
+            if args.empty_path_file(&paths) {
+                return Ok(Some(0));
+            }
             if args.patch {
                 if args.operands.len() > 1 {
                     return Err("only one tree expected".into());
@@ -2642,7 +2750,7 @@ fn run_local(
                 return Ok(Some(0));
             }
             let hook = CheckoutHook::new(&repo, directory, overrides)?;
-            let branch = ergonomics_cli::checkout(args, directory, &repo)?;
+            let branch = ergonomics_cli::checkout(args, directory, &repo, &paths)?;
             return hook.finish(&repo, branch).map(Some);
         }
         Command::Switch(args) => {
@@ -2703,6 +2811,38 @@ fn run_local(
             return hook.finish(&discovered, true).map(Some);
         }
         Command::Reset(args) => {
+            let raw = args
+                .file
+                .read(directory, &args.paths, args.patch.then_some("--patch"))?;
+            if !args.patch && !raw.is_empty() {
+                let mode = if args.soft {
+                    Some("soft")
+                } else if args.hard {
+                    Some("hard")
+                } else if args.keep {
+                    Some("keep")
+                } else {
+                    None
+                };
+                if let Some(mode) = mode {
+                    return Err(format!("Cannot do {mode} reset with paths.").into());
+                }
+                let repo = Repository::discover_history(directory)?;
+                let paths = pathspec_arguments(&repo, &worktree_prefix(&repo, directory)?, &raw)?;
+                LocalRepository::discover_ergonomics(directory)?
+                    .reset_paths(&paths, os_bytes(&args.revision)?)?;
+                if !args.quiet {
+                    let changes = repo.diff_entries(false)?;
+                    if !changes.is_empty() {
+                        writeln!(out, "Unstaged changes after reset:")?;
+                    }
+                    for change in changes {
+                        out.write_all(&[change.code, b'\t'])?;
+                        write_entry_path(out, &change.path, false, false)?;
+                    }
+                }
+                return Ok(Some(0));
+            }
             if args.patch {
                 let repo = Repository::discover_history(directory)?;
                 let source = if args.revision == "HEAD" {
@@ -2803,7 +2943,11 @@ fn worktree_prefix(repo: &Repository, directory: &Path) -> Result<Vec<u8>> {
     Ok(prefix)
 }
 
-/// Read `GIT_{LITERAL,GLOB,NOGLOB,ICASE}_PATHSPECS` as Git booleans.
+// A CLI invocation resolves these once, after alias expansion. Never change
+// the process environment to pass defaults to pathspec consumers.
+static PATH_FLAGS: std::sync::OnceLock<rgit_core::pathspec::Defaults> = std::sync::OnceLock::new();
+static QUOTE_HIGH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn pathspec_defaults() -> Result<rgit_core::pathspec::Defaults> {
     let flag = |name: &str| -> Result<bool> {
         let Some(value) = std::env::var_os(name) else {
@@ -2818,11 +2962,12 @@ fn pathspec_defaults() -> Result<rgit_core::pathspec::Defaults> {
             }),
         }
     };
+    let flags = PATH_FLAGS.get().copied().unwrap_or_default();
     let defaults = rgit_core::pathspec::Defaults {
-        literal: flag("GIT_LITERAL_PATHSPECS")?,
-        glob: flag("GIT_GLOB_PATHSPECS")?,
-        noglob: flag("GIT_NOGLOB_PATHSPECS")?,
-        icase: flag("GIT_ICASE_PATHSPECS")?,
+        literal: flags.literal || flag("GIT_LITERAL_PATHSPECS")?,
+        glob: flags.glob || flag("GIT_GLOB_PATHSPECS")?,
+        noglob: flags.noglob || flag("GIT_NOGLOB_PATHSPECS")?,
+        icase: flags.icase || flag("GIT_ICASE_PATHSPECS")?,
     };
     defaults.validate()?;
     Ok(defaults)
@@ -2844,10 +2989,10 @@ fn parse_pathspec(
     }
     rgit_core::pathspec::Pathspec::parse(raw, prefix, defaults).map_err(|error| {
         if error.outside {
-            let root = repo
-                .work_dir()
-                .map(|root| root.display().to_string())
-                .unwrap_or_default();
+            let root = repo.work_dir().map_or_else(
+                || format!("{}/.", repo.git_dir().display()),
+                |root| root.display().to_string(),
+            );
             format!("{raw}: '{raw}' is outside repository at '{root}'").into()
         } else {
             error.into()
@@ -3163,8 +3308,14 @@ fn write_quoted_path(
         out.write_all(path)?;
         return Ok(());
     }
+    let quote_high = QUOTE_HIGH.get().copied().unwrap_or(true);
     let quote = path.iter().any(|&byte| {
-        !(32..127).contains(&byte) || byte == b'"' || byte == b'\\' || (quote_space && byte == b' ')
+        byte < 32
+            || byte == 127
+            || (quote_high && byte >= 128)
+            || byte == b'"'
+            || byte == b'\\'
+            || (quote_space && byte == b' ')
     });
     if quote {
         out.write_all(b"\"")?;
@@ -3182,6 +3333,7 @@ fn write_quoted_path(
                 out.write_all(b"\\")?;
                 out.write_all(&[byte])?;
             }
+            128..=255 if !quote_high => out.write_all(&[byte])?,
             0..=31 | 127..=255 => write!(out, "\\{byte:03o}")?,
             _ => out.write_all(&[byte])?,
         }
@@ -3190,6 +3342,46 @@ fn write_quoted_path(
         out.write_all(b"\"")?;
     }
     Ok(())
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct PathspecFile {
+    /// Read one pathspec per line from a file or standard input (-).
+    #[arg(long, value_name = "file")]
+    pathspec_from_file: Option<OsString>,
+    #[arg(long)]
+    pathspec_file_nul: bool,
+}
+
+impl PathspecFile {
+    fn read<'a>(
+        &self,
+        directory: &Path,
+        paths: &'a [OsString],
+        conflict: Option<&str>,
+    ) -> Result<std::borrow::Cow<'a, [OsString]>> {
+        let Some(file) = &self.pathspec_from_file else {
+            if self.pathspec_file_nul {
+                return Err(
+                    "the option '--pathspec-file-nul' requires '--pathspec-from-file'".into(),
+                );
+            }
+            return Ok(paths.into());
+        };
+        if let Some(flag) = conflict {
+            return Err(format!(
+                "options '--pathspec-from-file' and '{flag}' cannot be used together"
+            )
+            .into());
+        }
+        if !paths.is_empty() {
+            return Err(
+                "'--pathspec-from-file' and pathspec arguments cannot be used together".into(),
+            );
+        }
+        Ok(pathspec_file(directory, file, self.pathspec_file_nul)?.into())
+    }
 }
 
 /// Pathspecs read from `file` (relative to `directory`, or `-` for standard
