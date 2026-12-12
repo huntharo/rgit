@@ -1355,6 +1355,10 @@ fn readonly_inspection_confines_concurrent_path_swaps() -> Result {
 
     for hash in Hash::ALL {
         let mut fx = Fixture::new(hash)?;
+        // Keep the whole-repository snapshot strict. Even the status and
+        // diff controls can otherwise publish an optional APFS sidecar.
+        #[cfg(target_os = "macos")]
+        git(&fx.repo(), &["config", "rgit.apfsGenCache", "never"])?;
         fx.s.model.write(0, b"dir/sub/file", b"real v2\n")?;
         // An unconfined status would miss the tracked change and report the
         // invented file. An unconfined diff would compare the wrong content.
