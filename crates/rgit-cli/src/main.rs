@@ -772,6 +772,8 @@ impl RecoveryArgs {
 
 #[derive(Subcommand)]
 enum RefsCommand {
+    /// Pack loose references or compact the reftable stack.
+    Optimize(Box<maintenance::PackRefs>),
     /// Verify the reference database.
     Verify {
         #[arg(long = "strict")]
@@ -913,6 +915,14 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                                 format!("{long}={score}").into()
                             };
                         }
+                    }
+                }
+                Some(ref name) if matches!(name.as_str(), "log" | "reflog") => {
+                    if let Some(n) = text.strip_prefix('-')
+                        && !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        arg = format!("--max-count={n}").into();
                     }
                 }
                 Some(ref name) if name == "show-ref" => {
@@ -1410,6 +1420,10 @@ fn run_command(
     }
     if let Command::Workflow(WorkflowCommand::Refs { action }) = &cli.command {
         match action {
+            RefsCommand::Optimize(args) => {
+                let repo = Repository::discover_history(&directory)?;
+                return args.run(&repo, &directory, overrides);
+            }
             RefsCommand::Verify { verbose, .. } => {
                 let result = Repository::discover_scripting(&directory)
                     .and_then(|repo| repo.verify_refs(*verbose));

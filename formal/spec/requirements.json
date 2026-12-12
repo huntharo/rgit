@@ -3336,6 +3336,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/wave20b_audit.rs::gc_from_a_linked_worktree_keeps_every_root_c_git_keeps"
     },
+    "REQ-REFTABLE-910": {
+      "statement": "Conflicting parent and child updates leave files and reftable references intact before and after packing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::prefix_conflicts_preserve_packed_and_loose_names"
+    },
+    "REQ-REFTABLE-911": {
+      "statement": "Reference optimization preserves symbolic and excluded loose values, and C Git observes the selected packed values and pruning policy.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::packing_selects_refs_and_preserves_loose_overrides"
+    },
+    "REQ-REFTABLE-912": {
+      "statement": "Invalid block size and restart interval bounds fail before changing the reftable stack list.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::reftable_write_options_are_checked_before_publication"
+    },
+    "REQ-REFTABLE-913": {
+      "statement": "Symbolic reference queries distinguish immediate edges, terminal names, missing targets, cycles and quiet direct refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::symbolic_chains_dangling_targets_and_cycles"
+    },
+    "REQ-REFTABLE-914": {
+      "statement": "Refname normalization, branch and refspec validation and rejected updates agree with C Git on both backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::reference_syntax_and_invalid_updates"
+    },
+    "REQ-REFTABLE-915": {
+      "statement": "Ordinal deletion, dry runs, old ID rewriting, direct tip updates and expiration retain the same reflog history as C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::delete_rewrite_and_expire_reflogs"
+    },
+    "REQ-REFTABLE-916": {
+      "statement": "Reflog walks preserve non-monotonic and repeated tips, selector ordinals and recorded messages.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::reflog_walk_keeps_repeated_tips_and_selector_offsets"
+    },
+    "REQ-REFTABLE-917": {
+      "statement": "Packed and loose listings peel nested annotated tags outside refs/tags and leave lightweight and tree refs unpeeled.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::peel_tags_outside_tag_namespace_before_and_after_packing"
+    },
+    "REQ-REFTABLE-918": {
+      "statement": "Reference format failures have C Git exit status and malformed loose refs cannot hide valid listing rows.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::formatting_errors_and_broken_refs"
+    },
+    "REQ-REFTABLE-919": {
+      "statement": "Reflog deletion preserves foreign locks and the prior log before publication, and supports retry after an interrupted writer exits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/refs_p0_matrix.rs::foreign_locks_and_interrupted_deletion_keep_the_old_snapshot"
+    },
     "REQ-FS-896": {
       "statement": "Grep context, heading, break, revision and tree-glob output matches C Git, platform-dependent regex escapes are refused, and word-retry work stays linear.",
       "tier": "os_oracle",
