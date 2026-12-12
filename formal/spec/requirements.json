@@ -3250,14 +3250,74 @@
     "REQ-APFS-979": {
       "statement": "Default status and diff may skip tracked APFS content only when the evidence binds the current filesystem object and write generation to previously verified bytes.",
       "tier": "os_oracle",
-      "status": "specified",
-      "notes": "The Git index has no generation captured with verified bytes. A trusted baseline and native publication and recovery oracles are required before enabling the shortcut. Default inspection currently hashes content."
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
     },
     "REQ-APFS-980": {
       "statement": "Fetch, FETCH_HEAD, set-head and set-branches publish correctly while a worktree file is changed through live and finally unmapped APFS mappings, without staging it.",
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::native_apfs_live_and_final_unmap_fetch_head_and_set_head"
+    },
+    "REQ-APFS-985": {
+      "statement": "Darwin bulk metadata for a regular APFS file agrees with descriptor metadata and the descriptor write generation. Symlink entries keep their own type.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::bulk_observations_match_held_file_metadata"
+    },
+    "REQ-APFS-986": {
+      "statement": "Default status and index-to-worktree and HEAD-to-worktree diff reuse a verified baseline without opening tracked leaves in both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::both_hash_formats_reuse_per_worktree_baselines_without_leaf_opens"
+    },
+    "REQ-APFS-987": {
+      "statement": "A verified APFS baseline requires a stable nonzero generation and stable file metadata around the same descriptor's content read and hash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::generation_sandwich_rejects_a_file_changed_during_the_read"
+    },
+    "REQ-APFS-988": {
+      "statement": "Live writable MAP_SHARED edits with closed mapper descriptors are detected even when size, mtime and ctime stay unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
+    },
+    "REQ-APFS-989": {
+      "statement": "An unchanged O_RDONLY shared mapping preserves the fast path. An O_RDWR mapping with PROT_READ requires content verification.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
+    },
+    "REQ-APFS-990": {
+      "statement": "A restored nonzero generation after final unmap cannot hide a dirty mapped edit from default status and worktree diff.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
+    },
+    "REQ-APFS-991": {
+      "statement": "The explicit status stat-trust opt-in checks live APFS write generations even for a C Git index without a baseline.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::native_readonly_and_writable_maps_use_the_correct_paths"
+    },
+    "REQ-APFS-992": {
+      "statement": "Malformed, truncated, stale and locked cache observations fall back to content. Inspection succeeds with an unwritable Git directory.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::corrupt_stale_locked_and_readonly_cache_fall_back"
+    },
+    "REQ-APFS-993": {
+      "statement": "Cache publication compares the previous image under the cache lock and preserves a concurrent winner.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::concurrent_publication_cannot_overwrite_the_winner"
+    },
+    "REQ-APFS-994": {
+      "statement": "An APFS cache publication crash leaves the old or complete new image and preserves the C Git index. Fresh inspection respects an interrupted writer's lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/apfs_generation_cache.rs::publication_crashes_leave_old_or_complete_images_and_preserve_index"
     },
     "REQ-OBJ-940": {
       "statement": "Commit-graph writes with generation data v2 (GDA2/GDO2), single or split with merge, no-merge and replace strategies, are byte-identical to C Git and cross-verify on SHA-1 and SHA-256.",

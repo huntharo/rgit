@@ -67,19 +67,20 @@ fn names(root: &Path, cached: bool) -> Result<Vec<DiffEntry>> {
     Ok(entries)
 }
 
+// Compare Git storage and lock files. APFS inspection can publish its sidecar.
 fn snapshot(root: &Path) -> Result<BTreeMap<std::path::PathBuf, Vec<u8>>> {
     let mut files = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for item in fs::read_dir(dir)? {
             let item = item?;
-            if item.file_type()?.is_dir() {
-                dirs.push(item.path());
-            } else {
-                files.insert(
-                    item.path().strip_prefix(root)?.to_path_buf(),
-                    fs::read(item.path())?,
-                );
+            let path = item.path();
+            let relative = path.strip_prefix(root)?;
+            let kind = item.file_type()?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if relative != Path::new("rgit-apfs-gen") || !kind.is_file() {
+                files.insert(relative.to_path_buf(), fs::read(path)?);
             }
         }
     }

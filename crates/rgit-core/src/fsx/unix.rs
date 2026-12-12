@@ -229,6 +229,11 @@ impl Dir {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
     pub(crate) fn meta(&self) -> Result<Meta, Error> {
         Ok(meta_of(&rustix::fs::fstat(&self.fd).map_err(io)?))
     }

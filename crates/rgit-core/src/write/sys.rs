@@ -2,6 +2,7 @@
 //! replace an existing entry and never follow or block on a swapped leaf.
 //! Only safe APIs are used (std and `rustix`); this crate forbids `unsafe`.
 
+#[cfg(any(all(test, unix), not(any(unix, windows))))]
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
@@ -49,8 +50,8 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> Result<(), Error> {
 /// symlink and without blocking on a FIFO. The caller must still validate the
 /// opened descriptor (`File::metadata`) against its earlier `lstat`; parent
 /// directories are resolved normally (no directory anchoring).
-// Used by the legacy path backend; the anchored Unix backend does not.
-#[cfg_attr(unix, allow(dead_code))]
+// Used by the legacy path backend and exercised by the Unix tests.
+#[cfg(any(all(test, unix), not(any(unix, windows))))]
 pub(crate) fn open_leaf_nofollow(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -59,13 +60,6 @@ pub(crate) fn open_leaf_nofollow(path: &Path) -> std::io::Result<File> {
         use rustix::fs::OFlags;
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Open a reparse point (symlink/junction) itself instead of its target.
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     options.open(path)
 }

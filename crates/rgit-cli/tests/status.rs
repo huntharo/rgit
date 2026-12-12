@@ -68,28 +68,30 @@ fn input(root: &Path, args: &[&str], bytes: &[u8]) -> Result<Output> {
     Ok(output)
 }
 
-// Snapshot every repository file, including index extensions, refs and reflogs.
-// C Git refreshes a disposable copy of the index, never the fixture's index.
+// Snapshot Git storage and lock files, including index extensions, refs and
+// reflogs. APFS inspection can publish its sidecar. C Git refreshes a
+// disposable copy of the fixture's index.
 fn snapshot(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     fn visit(base: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
+            let path = entry.path();
+            let relative = path.strip_prefix(base)?;
             if kind.is_dir() {
-                visit(base, &entry.path(), files)?;
-            } else {
+                visit(base, &path, files)?;
+            } else if relative != Path::new("rgit-apfs-gen") || !kind.is_file() {
                 let bytes = if kind.is_file() {
-                    fs::read(entry.path())
-                        .map_err(|error| format!("snapshot {:?}: {error}", entry.path()))?
+                    fs::read(&path).map_err(|error| format!("snapshot {path:?}: {error}"))?
                 } else if kind.is_symlink() {
-                    fs::read_link(entry.path())?
+                    fs::read_link(&path)?
                         .as_os_str()
                         .as_encoded_bytes()
                         .to_vec()
                 } else {
                     b"<special file>".to_vec()
                 };
-                files.insert(entry.path().strip_prefix(base)?.to_owned(), bytes);
+                files.insert(relative.to_owned(), bytes);
             }
         }
         Ok(())

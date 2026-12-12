@@ -525,15 +525,15 @@ Status, diff and listing never refresh or write an index, store a Git blob, or
 acquire an index lock. Tests snapshot repository and worktree bytes around inspection;
 those snapshots do not detect same-byte rewrites or metadata-only touches.
 
-By default, status deliberately compares tracked file content even when stat
-metadata and fsmonitor flags claim a file is unchanged. Explicit
-assume-unchanged and skip-worktree flags remain user opt-outs. Native APFS
-tests use closed file descriptors and writable shared mappings: one
-inspection occurs with the mapping live, another in a fresh process after
-final unmap. This establishes the initial read-only detection behavior; it
-does not establish a future write-enabled command's transaction or
-durability contract, crash recovery or multi-mapper interleavings. Content
-scanning costs more I/O than trusting the stat cache.
+By default, status and worktree diff verify tracked content. On APFS they
+can reuse a positive write generation bound to previously verified bytes.
+The per-worktree `rgit-apfs-gen` sidecar uses lock-then-rename publication,
+with the C Git index left intact. A missing baseline, an unavailable or
+changed generation, or an ambiguous observation falls back to the content
+read. `rgit.apfsGenCache=never` disables the sidecar. Native tests cover
+closed-descriptor writable shared mappings, including final unmap.
+Explicit assume-unchanged and skip-worktree flags remain user opt-outs.
+[ADR-0010](decisions/0010-apfs-mmap-detection.md) describes the baseline.
 
 The repository-local setting `rgit.trustStatCache=true` opts in to C Git's
 trade-off ([ADR-0008](decisions/0008-opt-in-status-stat-trust.md)).
@@ -544,9 +544,10 @@ monitor-valid rows that the monitor did not report. In normal mode without
 `--ignored`, it reuses the `UNTR` untracked cache when its identity,
 exclude sources and directory list still match. It rescans directories
 that are reported or whose stat data changed. A changed `.gitignore` falls
-back to the full walk. Under this setting, a shared-mapping write that
-preserves size, times and inode is not seen, as in C Git. Status never
-refreshes the index or its extensions; C Git keeps them current. rgit
+back to the full walk. On APFS a live writable shared mapping forces a
+content read even under this setting. On other filesystems, a mapping
+that preserves size, times and inode can escape the opt-in stat check.
+Status leaves the index and its extensions intact. rgit
 connects to the builtin monitor daemon by the socket's absolute path. When
 `.git/fsmonitor--daemon.ipc` is longer than the platform's Unix socket path
 limit (104 bytes on macOS), rgit cannot connect. It then declines the
@@ -598,7 +599,7 @@ symlinked tracked parents, special tracked leaves and symlink/special metadata
 files. Status conservatively scans directory entries, including ignored
 directories, without following symlinks or descending into nested repositories.
 It refuses more than 33,554,432 entries or metadata files over 8 MiB. This may
-refuse a repository that Git accepts. `-uno` lists no directories. With
+refuse a repository that Git accepts. `-uno` skips the walk for untracked paths. With
 `--ignored`, a directory whose entries are all ignored is listed file by file;
 C Git collapses it to the directory. Porcelain v2 sorts unmerged rows with
 the other tracked rows by path; C Git lists them after the changed rows.
@@ -2385,8 +2386,8 @@ names. Pack maintenance, fsck, and push transfer the original object bytes.
 
 `status` and worktree `diff` use filesystem monitor paths to validate the
 metadata of reported dirty paths during refresh. Clean and unreported
-paths are still read through the anchored worktree scan, unless
-`rgit.trustStatCache` is set (see [Index, status and
+paths are read through the anchored worktree scan when no verified APFS
+baseline or opt-in stat shortcut applies (see [Index, status and
 diffs](#index-status-and-diffs)). The builtin daemon closes its connection
 after replying. On macOS the client tolerates the resulting `EINVAL` when it
 re-arms its read deadline. Built-in mode

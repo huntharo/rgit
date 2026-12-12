@@ -4,10 +4,11 @@ Status: experimental. [PWR-471](https://linear.app/pwrdrvr/issue/PWR-471).
 
 ## Context
 
-By default `rgit status` hashes every tracked file. A writable shared
-mapping can change a file's bytes without changing any field that `lstat`
-reports, and the native APFS live and final-unmap gates rely on content
-verification to see that write. On an 824,191-file worktree (the
+By default `rgit status` reads tracked content unless an
+[APFS generation baseline](0010-apfs-mmap-detection.md) verifies it. A
+writable shared mapping can change bytes while preserving every field
+that `lstat` reports. The native APFS live and final-unmap gates exercise
+content verification to see that write. On an 824,191-file worktree (the
 `winget-pkgs` [murder test case](../mega-repo-testing.md)) full content
 verification costs minutes. Before this change, status refused that
 worktree at a fixed walk limit of 1,000,000 entries.
@@ -18,12 +19,9 @@ enabled.
 
 ## Decision
 
-The default stays strict. Status reads tracked content unless the
-repository-local setting `rgit.trustStatCache` is true. The native APFS
-gates run against the default.
-
-[ADR-0010](0010-apfs-mmap-detection.md) records the Darwin write-generation
-probe and the evidence a default APFS shortcut would require.
+Default status requires verified content. The native APFS gates run
+against this default. [ADR-0010](0010-apfs-mmap-detection.md) records the
+evidence required to reuse verified content on APFS.
 
 With `rgit.trustStatCache=true`, status may skip work in three ways.
 Each shortcut proves its result from recorded data or declines, and status
@@ -48,7 +46,8 @@ then falls back to reading.
    late or untrusted. The bitmap marks rows that the last writer did not
    consider monitor-valid. A monitor-valid row whose path, and every
    directory above it, are absent from the reply is unchanged without a
-   `stat`.
+   `stat` on Linux and Windows. On macOS, regular files require the
+   generation guard described below.
 3. **Untracked cache.** In normal mode without `--ignored`, status reuses
    the `UNTR` extension when all of these hold:
    - Its identity matches this worktree's canonical path and operating
@@ -75,10 +74,9 @@ Black-box tests showed this. The comparison accepts either spelling of
 the current bytes, because a trailing newline never changes the parsed
 rules.
 
-Status never writes the index. It refreshes no stat data, advances no
-monitor token and updates no cache. A later C Git or rgit writer maintains
-them. Monitor and cache data that cannot be proven current never hide a
-change. They only skip work that the recorded data shows is unnecessary.
+Status leaves the index, its stat data and its monitor token intact. A
+later Git writer maintains those fields. The independent APFS generation
+sidecar follows [ADR-0010](0010-apfs-mmap-detection.md).
 
 The following changes apply regardless of `rgit.trustStatCache` because
 they are exact.
@@ -88,16 +86,19 @@ they are exact.
   plain stage-zero rows below it. Without a usable `TREE` extension, status
   hashes the index's trees in memory, as `write-tree` would, and reads
   HEAD's trees only where the IDs differ. Replaced trees are always read.
-- **`-uno`.** Status lists no directories when untracked files are hidden.
+- **`-uno`.** Status skips the walk for untracked paths.
 - **Walk limit.** The untracked walk limit is 33,554,432 entries.
 
 ## Consequences
 
-The opt-in accepts C Git's trade-off. Stat data cannot reveal a write
-through a shared mapping, or another edit that leaves size, times and
-inode unchanged. A monitor that misses an event hides that change. Both
-cases match C Git's answer for the same index. The default remains strict,
-and the APFS gates pass unchanged.
+The opt-in accepts C Git's stat and monitor trade-off. Edits that preserve
+size, times and inode can escape a stat check. On APFS, rgit checks the
+live write generation before accepting a stat or monitor shortcut for a
+regular file. Zero or unavailable generations force content verification
+even on a C Git index without a sidecar. Where a verified baseline
+exists, rgit requires its generation and metadata to match. A positive
+generation with no baseline leaves the opt-in subject to its original
+metadata and monitor assumptions after final unmap.
 
 The racy check compares whole seconds, so an edit in the same second as
 the index write is always read. Black-box tests showed that C Git does not

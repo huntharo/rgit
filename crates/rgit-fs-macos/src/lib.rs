@@ -1,6 +1,9 @@
 //! Darwin filesystem observations over held descriptors.
 #![cfg(target_os = "macos")]
 
+mod bulk;
+pub use bulk::{DirectoryEntry, read_directory};
+
 use std::io;
 use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
