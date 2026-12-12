@@ -143,6 +143,7 @@ fn count_change_differs_from_line_match() -> Result {
 fn commit_encoding_and_output_encoding_are_independent() -> Result {
     let r = init("sha1")?;
     let p = r.path();
+    let message = b"caf\xe9\n\ncr\xe8me\n";
     stdin_git(
         p,
         &[
@@ -154,8 +155,10 @@ fn commit_encoding_and_output_encoding_are_independent() -> Result {
             "-F",
             "-",
         ],
-        b"caf\xe9\n\ncr\xe8me\n",
+        message,
     )?;
+    let stored = git(p, &["cat-file", "commit", "HEAD"])?.stdout;
+    assert!(stored.ends_with(message));
     for flag in [
         "--encoding=UTF-8",
         "--encoding=ISO-8859-1",

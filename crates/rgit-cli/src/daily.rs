@@ -60,6 +60,25 @@ struct LogOrder {
     author_date_order: bool,
 }
 
+// Keep this builder alongside PrettyArgs and WalkArgs. Generating these
+// flags in Log itself overflows the 256 KiB x86_64 debug parser stack.
+#[derive(Args)]
+#[group(skip)]
+struct LogSearch {
+    #[arg(short = 'S', conflicts_with = "pickaxe_lines")]
+    pickaxe: Option<OsString>,
+    #[arg(short = 'G')]
+    pickaxe_lines: Option<OsString>,
+    #[arg(long, requires = "pickaxe")]
+    pickaxe_regex: bool,
+    #[arg(short = 'L', value_name = "START,END:FILE")]
+    line_trace: Option<OsString>,
+    #[arg(long)]
+    pickaxe_all: bool,
+    #[arg(long)]
+    follow: bool,
+}
+
 #[derive(Args)]
 pub struct Log {
     #[arg(short = 'g', long)]
@@ -92,18 +111,8 @@ pub struct Log {
     name_status: bool,
     #[command(flatten)]
     similarity: crate::diff_cli::SimilarityArgs,
-    #[arg(short = 'S', conflicts_with = "pickaxe_lines")]
-    pickaxe: Option<OsString>,
-    #[arg(short = 'G')]
-    pickaxe_lines: Option<OsString>,
-    #[arg(long, requires = "pickaxe")]
-    pickaxe_regex: bool,
-    #[arg(short = 'L', value_name = "START,END:FILE")]
-    line_trace: Option<OsString>,
-    #[arg(long)]
-    pickaxe_all: bool,
-    #[arg(long)]
-    follow: bool,
+    #[command(flatten)]
+    search: Box<LogSearch>,
     #[command(flatten)]
     decoration: DecorationArgs,
     #[arg(long)]
@@ -375,6 +384,7 @@ pub fn run(
     };
     match command {
         Command::History(HistoryCommand::Log(args)) => {
+            let search = &args.search;
             let repo = Repository::discover_history(directory)?;
             let mut format = args.pretty.format(
                 &repo,
@@ -386,14 +396,14 @@ pub fn run(
                 if args.revisions.len() > 1
                     || !args.paths.is_empty()
                     || args.graph
-                    || args.follow
+                    || search.follow
                     || args.stat
                     || args.patch
                     || args.name_only
                     || args.name_status
-                    || args.line_trace.is_some()
-                    || args.pickaxe.is_some()
-                    || args.pickaxe_lines.is_some()
+                    || search.line_trace.is_some()
+                    || search.pickaxe.is_some()
+                    || search.pickaxe_lines.is_some()
                     || args.filters.active()
                     || args.show_signature
                 {
@@ -414,7 +424,7 @@ pub fn run(
                 return Ok(Some(0));
             }
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
-            let (revisions, path_args) = if args.follow && args.paths.is_empty() {
+            let (revisions, path_args) = if search.follow && args.paths.is_empty() {
                 let (path, revisions) = args
                     .revisions
                     .split_last()
@@ -425,12 +435,12 @@ pub fn run(
             };
             let paths = if path_args.is_empty() {
                 Vec::new()
-            } else if args.follow {
+            } else if search.follow {
                 relative(path_args)?
             } else {
                 pathspecs(path_args)?
             };
-            let line_trace = args
+            let line_trace = search
                 .line_trace
                 .as_deref()
                 .map(|input| -> Result<LineTrace> {
@@ -496,22 +506,22 @@ pub fn run(
                     similarity: args.similarity.options()?,
                     graph: args.graph,
                     show_pulls: args.selection.show_pulls,
-                    pickaxe: args
+                    pickaxe: search
                         .pickaxe
                         .as_deref()
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
-                    pickaxe_regex: args.pickaxe_regex,
-                    pickaxe_lines: args
+                    pickaxe_regex: search.pickaxe_regex,
+                    pickaxe_lines: search
                         .pickaxe_lines
                         .as_deref()
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
                     line_trace: line_trace.as_ref(),
-                    pickaxe_all: args.pickaxe_all,
-                    follow: args.follow,
+                    pickaxe_all: search.pickaxe_all,
+                    follow: search.follow,
                     decorate,
                     abbreviation: args.pretty.abbrev,
                 },

@@ -513,12 +513,12 @@ fn metadata(
     selector: Option<&Selector<'_>>,
 ) -> Result<()> {
     let mut commit = Commit::parse(&entry.data, entry.id.kind())?;
-    let output =
-        if format.encoding == Encoding::None && matches!(format.layout, Layout::Template { .. }) {
-            Encoding::Utf8
-        } else {
-            format.encoding
-        };
+    // Git for Windows preserves stored bytes for --encoding=none even
+    // in templates. Unix Git expands template fields from UTF-8 instead.
+    let output = match (format.encoding, format.layout) {
+        (Encoding::None, Layout::Template { .. }) if !cfg!(windows) => Encoding::Utf8,
+        (encoding, _) => encoding,
+    };
     let data = output.convert(commit.encoding, &entry.data);
     if let std::borrow::Cow::Owned(bytes) = &data {
         commit = Commit::parse(bytes, entry.id.kind())?;

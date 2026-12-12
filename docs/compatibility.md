@@ -222,7 +222,10 @@ override indented message output. Column counts use Unicode scalar values
 and can differ for wide or combining characters. `--encoding` accepts
 UTF-8, ISO-8859-1 and none. The default follows `i18n.logOutputEncoding`,
 then `i18n.commitEncoding`, then UTF-8. Unconvertible input retains its
-original bytes. `%e` reports the stored encoding. `%al` and `%cl` display
+original bytes. With `--encoding=none`, template fields preserve stored
+bytes on Windows and use UTF-8 on Unix, matching the respective Git
+implementations. Raw output preserves stored bytes on both platforms.
+`%e` reports the stored encoding. `%al` and `%cl` display
 stored email local parts and `%aL` and `%cL` use canonical addresses.
 Strict ISO dates use `Z` for UTC.
 
