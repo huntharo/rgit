@@ -53,6 +53,8 @@ pub struct FetchOptions<'a> {
     pub filter: Option<&'a [u8]>,
     pub prune: bool,
     pub tags: bool,
+    /// Suppress automatic tag following for this fetch.
+    pub no_tags: bool,
     pub depth: Option<NonZeroU32>,
     pub deepen: Option<NonZeroU32>,
     pub cut: shallow::ShallowCut<'a>,
@@ -85,6 +87,15 @@ pub fn prune(
     remote: &[u8],
     options: &Options,
 ) -> Result<Vec<Vec<u8>>, Error> {
+    prune_with_preview(repo, remote, options, false)
+}
+
+pub fn prune_with_preview(
+    repo: &super::TransportRepository,
+    remote: &[u8],
+    options: &Options,
+    dry_run: bool,
+) -> Result<Vec<Vec<u8>>, Error> {
     let super::Approved {
         url,
         executable,
@@ -101,8 +112,10 @@ pub fn prune(
     let mut edits = BTreeMap::new();
     plan_prune(&local_refs(&repo.0)?, &announced, &specs, &mut edits, false);
     let edits: Vec<_> = edits.into_values().collect();
-    repo.0
-        .publish_transport_refs(&edits, false, || options.cancellation.check())?;
+    if !dry_run {
+        repo.0
+            .publish_transport_refs(&edits, false, || options.cancellation.check())?;
+    }
     Ok(edits.into_iter().map(|edit| edit.name).collect())
 }
 
@@ -308,7 +321,7 @@ fn fetch_with_heads(
                 if !local.contains_key(&reference.name) {
                     updates.insert(reference.name.clone(), tag_edit(reference, new));
                 }
-            } else if !local.contains_key(&reference.name) {
+            } else if !fetch.no_tags && !local.contains_key(&reference.name) {
                 optional_tags.push(reference);
             }
         }
@@ -831,8 +844,42 @@ pub fn pull_with_hooks(
     options: &Options,
     hooks: Option<crate::write::CommitHooks<'_>>,
 ) -> Result<crate::write::HistoryOutcome, Error> {
+    pull_checked(
+        repo,
+        remote,
+        branch,
+        policy,
+        request,
+        options,
+        PullChecks {
+            hooks,
+            verifier: None,
+        },
+    )
+}
+
+pub struct PullChecks<'a, 'v> {
+    pub hooks: Option<crate::write::CommitHooks<'a>>,
+    pub verifier: Option<&'a mut crate::signing::Verifier<'v>>,
+}
+
+pub fn pull_checked(
+    repo: &super::TransportRepository,
+    remote: Option<&[u8]>,
+    branch: Option<&[u8]>,
+    policy: PullPolicy,
+    request: &crate::write::CommitRequest,
+    options: &Options,
+    checks: PullChecks<'_, '_>,
+) -> Result<crate::write::HistoryOutcome, Error> {
     use crate::write::MergePolicy;
 
+    let PullChecks { hooks, verifier } = checks;
+    if policy == PullPolicy::Rebase && verifier.is_some() {
+        return Err(Error::Protocol(
+            "signature verification requires a merge-based pull",
+        ));
+    }
     repo.0.preflight_integration(request)?;
     let local = repo.0.integration_branch()?;
     let setting = |key| {
@@ -870,16 +917,18 @@ pub fn pull_with_hooks(
         .ok_or(Error::Protocol("remote branch not advertised"))?
         .to_string();
     let result = match policy {
-        PullPolicy::FastForwardOnly => repo.0.merge_with_hooks(
-            target.as_bytes(),
-            MergePolicy::FastForwardOnly,
+        PullPolicy::FastForwardOnly | PullPolicy::Merge => repo.0.merge_heads_with_settings(
+            &[target.as_bytes()],
+            if policy == PullPolicy::FastForwardOnly {
+                MergePolicy::FastForwardOnly
+            } else {
+                MergePolicy::FastForward
+            },
             request,
             hooks,
+            verifier,
+            &crate::write::MergeSettings::default(),
         ),
-        PullPolicy::Merge => {
-            repo.0
-                .merge_with_hooks(target.as_bytes(), MergePolicy::FastForward, request, hooks)
-        }
         PullPolicy::Rebase => repo.0.rebase_with_hooks(
             crate::write::RebaseOptions {
                 upstream: Some(target.as_bytes()),
@@ -1040,6 +1089,23 @@ pub fn clone_with(
     clone: CloneOptions<'_>,
     options: &Options,
 ) -> Result<Repository, Error> {
+    clone_with_mode(remote, destination, clone, CloneMode::default(), options)
+}
+
+/// Explicit overrides for clone defaults inferred from the source and depth.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CloneMode {
+    pub local: Option<bool>,
+    pub single_branch: Option<bool>,
+}
+
+pub fn clone_with_mode(
+    remote: &[u8],
+    destination: &Path,
+    clone: CloneOptions<'_>,
+    mode: CloneMode,
+    options: &Options,
+) -> Result<Repository, Error> {
     refuse_incoming_object_checks(None, options)?;
     let filter = clone.filter.map(Filter::parse).transpose()?;
     let explicit_bundle = clone.bundle_uri.map(bundle_uri::validate).transpose()?;
@@ -1047,16 +1113,22 @@ pub fn clone_with(
         url, executable, ..
     } = approve(None, remote, super::SshService::Upload, options)?;
     let depth = depth_request(clone.depth, None, clone.cut, false)?;
-    let single = clone.single_branch || depth != Depth::Keep;
-    let copy_local_pack =
-        (!single && filter.is_none() && clone.references.is_empty() && !clone.dissociate)
-            .then_some(if url.starts_with(b"file:") {
-                CopyPack::Wanted
-            } else {
-                CopyPack::Local {
-                    hardlinks: !clone.no_hardlinks,
-                }
-            });
+    let single = mode
+        .single_branch
+        .unwrap_or(clone.single_branch || depth != Depth::Keep);
+    let copy_local_pack = (mode.local != Some(false)
+        && depth == Depth::Keep
+        && !single
+        && filter.is_none()
+        && clone.references.is_empty()
+        && !clone.dissociate)
+        .then_some(if url.starts_with(b"file:") {
+            CopyPack::Wanted
+        } else {
+            CopyPack::Local {
+                hardlinks: !clone.no_hardlinks,
+            }
+        });
     let destination = std::path::absolute(destination)?;
     let parent = destination
         .parent()
@@ -1263,7 +1335,9 @@ pub fn clone_with(
             }
             refs.push(reference);
         } else if reference.name.starts_with(b"refs/tags/") {
-            if !single || selected.is_some_and(|selected| std::ptr::eq(reference, selected)) {
+            if (!single && depth == Depth::Keep)
+                || selected.is_some_and(|selected| std::ptr::eq(reference, selected))
+            {
                 set(reference.name.clone(), new);
                 refs.push(reference);
             } else {

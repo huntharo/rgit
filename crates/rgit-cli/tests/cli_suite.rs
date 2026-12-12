@@ -70,6 +70,8 @@ mod operational_parity;
 mod orphan_apply3way_empty;
 mod pack_plumbing;
 mod pack_write;
+
+mod p0_transport_matrix;
 mod partial_clone_bundle_uri;
 mod patch_conflict_status;
 mod patch_grep_notes_plumbing;
