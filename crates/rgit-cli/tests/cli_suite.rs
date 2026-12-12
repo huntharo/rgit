@@ -62,6 +62,7 @@ mod lifecycle_failpoints;
 mod lifecycle_write_gates;
 mod ls_files_mainline_graph;
 mod maintenance;
+mod mega_repo_scale;
 mod merge_strategies_and_power_cmds;
 mod metadata_porcelain;
 mod notes_replace;

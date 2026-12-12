@@ -16,8 +16,8 @@ use super::{
 };
 
 pub(super) const OBJECT_LIMIT: usize = 64 * 1024 * 1024;
-const PACK_INDEX_LIMIT: usize = 32 * 1024 * 1024;
-const INDEX_BUDGET: usize = 64 * 1024 * 1024;
+pub(crate) const PACK_INDEX_LIMIT: usize = 512 * 1024 * 1024;
+const INDEX_BUDGET: usize = 2048 * 1024 * 1024;
 const DELTA_BUDGET: usize = 64 * 1024 * 1024;
 const PACK_LIMIT: usize = 96;
 const PACK_CATALOG_RELOADS: usize = 2;
@@ -94,6 +94,10 @@ impl ObjectDatabase {
 
     pub fn read(&self, oid: Oid) -> Result<Object, Error> {
         let mut session = ReadSession::new(self);
+        // A one-shot read cannot amortize a directory listing. In particular,
+        // write workflows repeatedly open a fresh ODB as new shards appear.
+        // Probe this one path directly, as for a non-listable directory.
+        session.loose_shards = Some(LooseShards([u64::MAX; 4]));
         session.read(oid)
     }
 
@@ -174,7 +178,43 @@ pub(crate) struct LoosePrefixes {
     fanouts: BTreeMap<[u8; 2], Vec<(Vec<u8>, Kind)>>,
 }
 
+/// Snapshot names, including symlinks and non-directories, so malformed
+/// shards still go through the anchored loose reader. Accept uppercase
+/// aliases on case-insensitive filesystems.
+#[derive(Clone, Copy, Default)]
+struct LooseShards([u64; 4]);
+
+impl LooseShards {
+    fn scan(objects: &Anchor) -> Self {
+        let Ok(entries) = objects.read_dir_types(b"") else {
+            // A searchable directory need not be listable.
+            return Self([u64::MAX; 4]);
+        };
+        let mut shards = Self::default();
+        for (name, _) in entries {
+            if name.len() == 2
+                && name.iter().all(u8::is_ascii_hexdigit)
+                && let Ok(hex) = std::str::from_utf8(&name)
+                && let Ok(index) = u8::from_str_radix(hex, 16)
+            {
+                shards.mark(index);
+            }
+        }
+        shards
+    }
+
+    fn mark(&mut self, index: u8) {
+        self.0[usize::from(index / 64)] |= 1 << (index % 64);
+    }
+
+    fn contains(self, oid: Oid) -> bool {
+        let index = oid.as_bytes()[0];
+        self.0[usize::from(index / 64)] & (1 << (index % 64)) != 0
+    }
+}
+
 pub(crate) struct ReadSession<D> {
+    loose_shards: Option<LooseShards>,
     db: D,
     catalog: Option<Option<Catalog>>,
     alternates: Vec<ReadSession<Arc<ObjectDatabase>>>,
@@ -253,9 +293,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Self {
             db,
             catalog: None,
+            loose_shards: None,
             alternates,
             object_limit,
         }
+    }
+
+    fn shards(&mut self) -> LooseShards {
+        *self
+            .loose_shards
+            .get_or_insert_with(|| LooseShards::scan(&self.db.borrow().objects))
     }
 
     /// Read `oid` from the first alternate object directory holding it.
@@ -280,10 +327,27 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if oid.kind() != db.kind {
             return Err(Error::Malformed("object ID for this repository"));
         }
-        if let Some(object) = loose::read_bounded(&db.objects, oid, self.object_limit)? {
+        let present = self.shards().contains(oid);
+        if present
+            && let Some(object) =
+                loose::read_bounded(&self.db.borrow().objects, oid, self.object_limit)?
+        {
             return Ok(object);
         }
-        self.read_packed(oid)
+        let result = self.read_packed(oid);
+        // A fetch can materialize a new shard during a session. Only a
+        // packed miss needs to recheck the previously absent directory.
+        if !present && matches!(&result, Err(Error::MissingObject(id)) if *id == oid) {
+            let first = oid.as_bytes()[0];
+            let objects = &self.db.borrow().objects;
+            if objects.lstat(&rgit_kernel::oid::hex_byte(first))?.is_some() {
+                self.loose_shards.get_or_insert_default().mark(first);
+                if let Some(object) = loose::read_bounded(objects, oid, self.object_limit)? {
+                    return Ok(object);
+                }
+            }
+        }
+        result
     }
 
     pub(crate) fn read_packed(&mut self, oid: Oid) -> Result<Object, Error> {
@@ -311,6 +375,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         }
         // Another process may already have installed a promised pack.
         self.catalog = None;
+        self.loose_shards = None;
         let mut missing = BTreeSet::new();
         for oid in ids {
             if !self.contains_local(oid)? {
@@ -321,6 +386,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             crate::transport::promisor::fetch_missing(repo, missing)?;
         }
         self.catalog = None;
+        self.loose_shards = None;
         Ok(())
     }
 
@@ -329,7 +395,9 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if oid.kind() != db.kind {
             return Err(Error::Malformed("object ID for this repository"));
         }
-        if db.objects.lstat(&loose_path(oid)?)?.is_some() {
+        if self.shards().contains(oid)
+            && self.db.borrow().objects.lstat(&loose_path(oid)?)?.is_some()
+        {
             return Ok(true);
         }
         if self.with_catalog(|_, catalog| {
@@ -356,7 +424,8 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         if oid.kind() != db.kind {
             return Err(Error::Malformed("object ID for this repository"));
         }
-        if let Some(meta) = db.objects.lstat(&loose_path(oid)?)?
+        if self.shards().contains(oid)
+            && let Some(meta) = self.db.borrow().objects.lstat(&loose_path(oid)?)?
             && matches!(meta.kind, Kind::File { .. })
         {
             return Ok(Some(meta.len));
@@ -420,6 +489,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 // Restart the whole lookup so indexes, MIDX offsets, and
                 // delta slots are all from the same refreshed catalog.
                 self.catalog = None;
+                self.loose_shards = None;
                 if reloads > 0 {
                     reloads -= 1;
                     continue;
@@ -648,12 +718,6 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(result)
     }
 
-    pub(crate) fn has_indexed_pack(&mut self) -> Result<bool, Error> {
-        self.with_catalog(|_, catalog| {
-            Ok(catalog.is_some_and(|c| c.slots.iter().any(|slot| slot.has_index)))
-        })
-    }
-
     /// Reuse records from the same opened catalog whose physical entries
     /// were verified by pack_inventory. A base must already be in the output
     /// so a record can never introduce an external or forward dependency.
@@ -674,6 +738,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
     /// pack can restart catalog discovery without duplicating output. MIDX
     /// offsets alone cannot establish a CRC or an exact record boundary.
     fn reuse_plan(&mut self, selected: &BTreeSet<Oid>) -> Result<Vec<(usize, Entry)>, Error> {
+        let shards = self.shards();
         self.with_catalog(|db, catalog| {
             let mut plan = Vec::new();
             let Some(catalog) = catalog else {
@@ -682,30 +747,16 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             if !db.replacements.is_empty() || catalog.slots.is_empty() {
                 return Ok(plan);
             }
-            // Preserve loose precedence, but check an absent fanout only
-            // once per prefix in the sorted selection.
-            let mut fanout = None;
             for &id in selected {
-                if !catalog.verified {
-                    let first = id.as_bytes()[0];
-                    if fanout.is_none_or(|(prefix, _)| prefix != first) {
-                        let path = format!("{first:02x}");
-                        let present = db
-                            .objects
-                            .lstat(path.as_bytes())
-                            .map_err(Error::from)?
-                            .is_some();
-                        fanout = Some((first, present));
-                    }
-                    if matches!(fanout, Some((_, true)))
-                        && db
-                            .objects
-                            .lstat(&loose_path(id)?)
-                            .map_err(Error::from)?
-                            .is_some()
-                    {
-                        continue;
-                    }
+                if !catalog.verified
+                    && shards.contains(id)
+                    && db
+                        .objects
+                        .lstat(&loose_path(id)?)
+                        .map_err(Error::from)?
+                        .is_some()
+                {
+                    continue;
                 }
                 if let Some((slot, entry)) = catalog.lookup(id)?
                     && catalog.index(slot)?.is_some()
@@ -815,121 +866,67 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         (slot.idx_name == name && canonical.as_bytes() == name).then_some((hash, index.as_bytes()))
     }
 
-    /// Verify a private pack against its index, keeping only bounded
-    /// delta bases in memory. An index never grants trust in an object's ID.
-    pub(crate) fn inspect_indexed_pack<E: From<Error>>(
-        anchor: &Anchor,
-        hash: HashKind,
-        index: Vec<u8>,
-        visit: impl FnMut(Oid, &Object) -> Result<(), E>,
-    ) -> Result<(Oid, Vec<u8>), E> {
-        let index = Arc::new(Index::parse(hash, index)?);
-        let pack_hash = index.pack_hash();
-        let mut catalog = Catalog::indexed_transfer(anchor, b"pack", hash, index)?;
-        let entries = catalog.pack_order(0).map_err(Error::from)?;
-        if entries.len() > pack::transfer::MAX_OBJECTS {
-            return Err(Error::Limit("indexed transfer pack object count").into());
-        }
-        Self::inspect_pack_range(&mut catalog, &entries, visit)?;
-        let index = catalog.slots[0]
-            .index
-            .take()
-            .ok_or(Error::Malformed("missing local pack index"))?;
-        let index =
-            Arc::try_unwrap(index).map_err(|_| Error::Malformed("shared transfer index"))?;
-        Ok((pack_hash, index.into_bytes()))
-    }
-
-    /// Validate a cloned single pack by physical record ranges. Each worker
-    /// has a bounded inflater and delta cache. The index is shared, and only
-    /// summaries produced by the caller cross the worker boundary.
-    pub(crate) fn inspect_local_pack<T: Send, E: From<Error> + Send>(
-        anchor: &Anchor,
-        hash: HashKind,
-        name: &[u8],
-        index_name: &[u8],
-        expected: Oid,
-        inspect: impl Fn(Oid, &Object) -> Result<T, E> + Sync,
-    ) -> Result<Vec<Vec<T>>, E> {
-        let raw = read_optional(anchor, index_name, PACK_INDEX_LIMIT)?
-            .ok_or(Error::Malformed("missing cloned index"))?;
-        let index = Arc::new(Index::parse(hash, raw)?);
-        if index.pack_hash() != expected {
-            return Err(Error::Checksum("cloned pack index name").into());
-        }
-        let entries = index
-            .entries_in_pack_order()
-            .collect::<Result<Vec<_>, _>>()?;
-        if entries.len() > pack::transfer::MAX_OBJECTS {
-            return Err(Error::Limit("indexed transfer pack object count").into());
-        }
-        let scan = |entries: &[Entry]| -> Result<(Vec<T>, usize), E> {
-            let mut catalog = Catalog::indexed_transfer(anchor, name, hash, index.clone())?;
-            let mut summaries = Vec::with_capacity(entries.len());
-            let bytes = Self::inspect_pack_range(&mut catalog, entries, |id, object| {
-                summaries.push(inspect(id, object)?);
-                Ok::<_, E>(())
-            })?;
-            Ok((summaries, bytes))
-        };
-        let workers = if entries.len() >= 512 {
-            std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
-        } else {
-            1
-        };
-        let results = if workers == 1 {
-            vec![scan(&entries)?]
-        } else {
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                let mut results = Vec::new();
-                for chunk in entries.chunks(entries.len().div_ceil(workers)) {
-                    match std::thread::Builder::new().spawn_scoped(scope, || scan(chunk)) {
-                        Ok(worker) => handles.push(worker),
-                        Err(_) => results.push(scan(chunk)?),
-                    }
-                }
-                for worker in handles {
-                    results.push(
-                        worker
-                            .join()
-                            .map_err(|_| Error::Malformed("cloned pack worker failed"))??,
-                    );
-                }
-                Ok::<_, E>(results)
-            })?
-        };
-        if results.iter().map(|(_, bytes)| bytes).sum::<usize>() > pack::transfer::MAX_INFLATED {
-            return Err(Error::Limit("indexed transfer pack inflated size").into());
-        }
-        Ok(results
-            .into_iter()
-            .map(|(summaries, _)| summaries)
-            .collect())
-    }
-
-    fn inspect_pack_range<E: From<Error>>(
-        catalog: &mut Catalog,
-        entries: &[Entry],
+    /// Visit staged physical records without constructing a second inventory
+    /// of every OID or retaining a pack's worth of decoded connectivity.
+    pub(crate) fn visit_cloned_packs<E: From<Error>>(
+        &self,
         mut visit: impl FnMut(Oid, &Object) -> Result<(), E>,
-    ) -> Result<usize, E> {
-        let mut bytes = 0usize;
-        let mut bases = catalog.delta_cache(0, entries).map_err(Error::from)?;
-        for &entry in entries {
+    ) -> Result<(), E> {
+        let db = self.db.borrow();
+        let Some(mut catalog) = Catalog::open(&db.objects, db.kind)? else {
+            return Err(Error::Malformed("missing cloned pack directory").into());
+        };
+        for slot in 0..catalog.slots.len() {
+            catalog.index(slot).map_err(Error::from)?;
+            let index = catalog.slots[slot]
+                .index
+                .clone()
+                .ok_or(Error::Malformed("missing cloned index"))?;
+            let name = &catalog.slots[slot].idx_name;
+            let spelled = oid_from_hex(db.kind, &name[b"pack-".len()..name.len() - b".idx".len()])?;
+            if index.pack_hash() != spelled {
+                return Err(Error::Checksum("cloned pack index name").into());
+            }
+            catalog.open_pack(slot).map_err(Error::from)?;
+            Self::visit_index(
+                Some(db),
+                &mut catalog,
+                slot,
+                index.entries_in_pack_order(),
+                &mut visit,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn visit_index<E: From<Error>>(
+        db: Option<&ObjectDatabase>,
+        catalog: &mut Catalog,
+        slot: usize,
+        entries: impl ExactSizeIterator<Item = Result<Entry, Error>>,
+        mut visit: impl FnMut(Oid, &Object) -> Result<(), E>,
+    ) -> Result<u64, E> {
+        if entries.len() > pack::MAX_PACK_OBJECTS {
+            return Err(Error::Limit("indexed transfer pack object count").into());
+        }
+        let mut bytes = 0u64;
+        let mut bases = ResolvedBases::default();
+        for entry in entries {
+            let entry = entry?;
             let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
             let verified = Self::resolve_entry(
-                None,
+                db,
                 catalog,
-                0,
+                slot,
                 entry,
                 Some(&mut bases),
                 None,
                 OBJECT_LIMIT,
             )
             .map_err(Error::from)?;
-            bytes = bytes.saturating_add(verified.object.data.len());
+            bytes += verified.object.data.len() as u64;
             if verified.depth > usize::from(pack::transfer::MAX_DEPTH)
-                || bytes > pack::transfer::MAX_INFLATED
+                || bytes > pack::MAX_STREAM_PACK
             {
                 return Err(
                     Error::Limit("indexed transfer pack delta depth or inflated size").into(),
@@ -938,6 +935,83 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
             visit(id, &verified.object)?;
         }
         Ok(bytes)
+    }
+
+    /// Verify a private pack against its index, keeping only bounded
+    /// delta bases in memory. An index never grants trust in an object's ID.
+    pub(crate) fn inspect_indexed_pack<E: From<Error>>(
+        anchor: &Anchor,
+        hash: HashKind,
+        index: Vec<u8>,
+        visit: impl FnMut(Oid, &Object) -> Result<(), E>,
+    ) -> Result<(Oid, Vec<u8>), E> {
+        if index.len() > PACK_INDEX_LIMIT {
+            return Err(Error::Limit("pack index size").into());
+        }
+        let index = Arc::new(Index::parse(hash, index)?);
+        let pack_hash = index.pack_hash();
+        let mut catalog = Catalog::indexed_transfer(anchor, b"pack", hash, index.clone())?;
+        Self::visit_index(None, &mut catalog, 0, index.entries_in_pack_order(), visit)?;
+        drop(catalog);
+        let index =
+            Arc::try_unwrap(index).map_err(|_| Error::Malformed("shared transfer index"))?;
+        Ok((pack_hash, index.into_bytes()))
+    }
+
+    /// Validate a small single pack in parallel, sharing the immutable
+    /// index. Each worker keeps only a bounded cache of verified bases.
+    pub(crate) fn inspect_local_pack<E: From<Error> + Send>(
+        anchor: &Anchor,
+        hash: HashKind,
+        name: &[u8],
+        index_name: &[u8],
+        expected: Oid,
+        inspect: impl Fn(Oid, &Object) -> Result<(), E> + Sync,
+    ) -> Result<(), E> {
+        let raw = read_optional(anchor, index_name, PACK_INDEX_LIMIT)?
+            .ok_or(Error::Malformed("missing cloned index"))?;
+        let index = Arc::new(Index::parse(hash, raw)?);
+        if index.pack_hash() != expected {
+            return Err(Error::Checksum("cloned pack index name").into());
+        }
+        let count = index.entries_in_pack_order().len();
+        if count > pack::MAX_PACK_OBJECTS {
+            return Err(Error::Limit("indexed transfer pack object count").into());
+        }
+        let scan = |start, len| {
+            let mut catalog = Catalog::indexed_transfer(anchor, name, hash, index.clone())?;
+            let entries = index.entries_in_pack_order().skip(start).take(len);
+            Self::visit_index(None, &mut catalog, 0, entries, &inspect)
+        };
+        let workers = if count >= 512 {
+            std::thread::available_parallelism().map_or(1, |count| count.get().min(4))
+        } else {
+            1
+        };
+        if workers == 1 {
+            return scan(0, count).map(drop);
+        }
+        let bytes = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            let mut bytes = 0;
+            let len = count.div_ceil(workers);
+            for start in (0..count).step_by(len) {
+                match std::thread::Builder::new().spawn_scoped(scope, move || scan(start, len)) {
+                    Ok(worker) => handles.push(worker),
+                    Err(_) => bytes += scan(start, len)?,
+                }
+            }
+            for worker in handles {
+                bytes += worker
+                    .join()
+                    .map_err(|_| Error::Malformed("cloned pack worker failed"))??;
+            }
+            Ok::<_, E>(bytes)
+        })?;
+        if bytes > pack::MAX_STREAM_PACK {
+            return Err(Error::Limit("indexed transfer pack inflated size").into());
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve_prefix(&mut self, hex: &[u8]) -> Result<Option<Oid>, Error> {
@@ -1319,7 +1393,9 @@ impl Catalog {
     }
 
     fn lookup(&mut self, oid: Oid) -> Result<Option<(usize, Entry)>, CatalogError> {
-        if let Some((slot, offset)) = self.midx.as_ref().and_then(|midx| midx.find(oid)) {
+        if let Some(midx) = &self.midx
+            && let Some((slot, offset)) = midx.find(oid)?
+        {
             return Ok(Some((slot, self.at(slot, offset, Some(oid))?)));
         }
         for slot in 0..self.slots.len() {
@@ -1382,6 +1458,24 @@ mod tests {
     use std::{path::Path, process::Command};
 
     use super::*;
+
+    #[test]
+    fn loose_shards_cover_every_byte_and_word_boundary() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for first in 0..=u8::MAX {
+            if first % 3 == 0 || first % 64 == 0 {
+                std::fs::create_dir(dir.path().join(format!("{first:02X}")))?;
+            }
+        }
+        let root = Anchor::open(dir.path(), crate::fsx::Root::CommonDir)?;
+        let shards = LooseShards::scan(&root);
+        for first in 0..=u8::MAX {
+            for id in [Oid::Sha1([first; 20]), Oid::Sha256([first; 32])] {
+                assert_eq!(shards.contains(id), first % 3 == 0 || first % 64 == 0);
+            }
+        }
+        Ok(())
+    }
 
     fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut command = Command::new("git");
@@ -1531,7 +1625,7 @@ mod tests {
             let db = Repository::discover(root)?.object_database()?;
             let catalog = Catalog::open(&db.objects, db.kind)?.ok_or("missing catalog")?;
             let midx = catalog.midx.ok_or("missing MIDX")?;
-            let (slot, _) = midx.find(oid).ok_or("commit absent from MIDX")?;
+            let (slot, _) = midx.find(oid)?.ok_or("commit absent from MIDX")?;
             let name = pack_name(&catalog.slots[slot].idx_name)?;
             let pack = root
                 .join(".git/objects/pack")

@@ -22,7 +22,8 @@ pub(crate) struct Midx {
     raw: Vec<u8>,
     fanout: Range<usize>,
     oids: Range<usize>,
-    locations: Vec<(usize, u64)>,
+    locations: Range<usize>,
+    large: Option<Range<usize>>,
     reverse: Option<Range<usize>>,
     bitmap_ranges: Option<Range<usize>>,
     pub(super) names: Vec<Vec<u8>>,
@@ -100,7 +101,8 @@ impl Midx {
         let oids = require(*b"OIDL")?;
         let count = object_count(&body[fanout.clone()])?;
         validate_oids(&body[fanout.clone()], &body[oids.clone()], kind.byte_len())?;
-        let offsets = &body[require(*b"OOFF")?];
+        let locations = require(*b"OOFF")?;
+        let offsets = &body[locations.clone()];
         if Some(offsets.len()) != count.checked_mul(8) {
             return Err(Error::Malformed("multi-pack-index OOFF size"));
         }
@@ -111,7 +113,6 @@ impl Midx {
             return Err(Error::Malformed("multi-pack-index LOFF size"));
         }
         let mut used_large = vec![false; large.map_or(0, |data| data.len() / 8)];
-        let mut locations = Vec::with_capacity(count);
         for record in offsets.chunks_exact(8) {
             let pack = word(record, 0)? as usize;
             let offset = word(record, 4)?;
@@ -132,7 +133,6 @@ impl Midx {
             if pack >= packs || offset < PACK_HEADER {
                 return Err(Error::Malformed("multi-pack-index object location"));
             }
-            locations.push((pack, offset));
         }
         if used_large.contains(&false) {
             return Err(Error::Malformed("unused multi-pack-index large offset"));
@@ -144,6 +144,7 @@ impl Midx {
             fanout,
             oids,
             locations,
+            large: chunks.get(&u32::from_be_bytes(*b"LOFF")).cloned(),
             reverse,
             bitmap_ranges,
             names,
@@ -161,7 +162,9 @@ impl Midx {
             &self.raw[range.clone()]
         } else {
             let name = format!("multi-pack-index-{}.rev", crate::ObjectId::from(checksum));
-            let Some(raw) = super::read_optional(pack, name.as_bytes(), 32 * 1024 * 1024)? else {
+            let Some(raw) =
+                super::read_optional(pack, name.as_bytes(), super::odb::PACK_INDEX_LIMIT)?
+            else {
                 return Ok(None);
             };
             external = raw;
@@ -181,10 +184,10 @@ impl Midx {
             }
             &body[..end]
         };
-        if reverse.len() != self.locations.len() * 4 {
+        if reverse.len() != self.locations.len() / 8 * 4 {
             return Err(Error::Malformed("MIDX reverse index length"));
         }
-        let mut seen = vec![false; self.locations.len()];
+        let mut seen = vec![false; self.locations.len() / 8];
         let mut order = Vec::with_capacity(seen.len());
         let mut ranges = vec![(0, 0); self.names.len()];
         let mut previous = None;
@@ -196,7 +199,7 @@ impl Midx {
             if std::mem::replace(slot, true) {
                 return Err(Error::Malformed("duplicate MIDX reverse index position"));
             }
-            let (pack, offset) = self.locations[row];
+            let (pack, offset) = self.location(row)?;
             let (start, count) = &mut ranges[pack];
             if *count == 0 {
                 *start = order.len();
@@ -237,13 +240,29 @@ impl Midx {
         oids_with_prefix(hash, &self.raw[self.oids.clone()], prefix, digits)
     }
 
-    pub(super) fn find(&self, oid: Oid) -> Option<(usize, u64)> {
+    // The complete OOFF and LOFF chunks were checked at parse time.
+    // Reuse the immutable bytes instead of expanding every pair to 16 bytes.
+    fn location(&self, row: usize) -> Result<(usize, u64), Error> {
+        let offsets = &self.raw[self.locations.clone()];
+        let slot = word(offsets, row * 8)? as usize;
+        let value = word(offsets, row * 8 + 4)?;
+        let offset = if let Some(range) = &self.large
+            && value & LARGE != 0
+        {
+            wide(&self.raw[range.clone()], (value & !LARGE) as usize * 8)?
+        } else {
+            u64::from(value)
+        };
+        Ok((slot, offset))
+    }
+
+    pub(super) fn find(&self, oid: Oid) -> Result<Option<(usize, u64)>, Error> {
         let row = find_oid(
             &self.raw[self.fanout.clone()],
             &self.raw[self.oids.clone()],
             oid,
-        )?;
-        self.locations.get(row).copied()
+        );
+        row.map(|row| self.location(row)).transpose()
     }
 
     pub(super) fn validate_inventory(
@@ -253,7 +272,8 @@ impl Midx {
     ) -> Result<(), Error> {
         let mut indexed_ids = BTreeSet::new();
         let selected = self.raw[self.oids.clone()].chunks_exact(hash.byte_len());
-        for (id, &(slot, offset)) in selected.zip(&self.locations) {
+        for (row, id) in selected.enumerate() {
+            let (slot, offset) = self.location(row)?;
             let id = Oid::from_bytes(hash, id)?;
             if packs.get(&self.names[slot]).and_then(|rows| rows.get(&id)) != Some(&offset) {
                 return Err(Error::Malformed("MIDX disagrees with pack index"));
@@ -411,7 +431,7 @@ fn encode_version(
     ];
     out.extend_from_slice(&(packs.len() as u32).to_be_bytes());
     append_chunks(&mut out, &chunks);
-    if out.len() + hash.byte_len() > 32 * 1024 * 1024 {
+    if out.len() + hash.byte_len() > super::odb::PACK_INDEX_LIMIT {
         return Err(Error::Limit("multi-pack-index size"));
     }
     let checksum = super::loose::checksum(hash, out.as_slice())?;
@@ -434,7 +454,7 @@ mod tests {
             let raw = encode(hash, &inventory)?;
             let midx = Midx::parse(hash, raw, 96)?;
             for (id, offset) in offsets {
-                assert_eq!(midx.find(id), Some((0, offset)));
+                assert_eq!(midx.find(id)?, Some((0, offset)));
             }
         }
         Ok(())

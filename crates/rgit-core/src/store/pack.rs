@@ -3,7 +3,7 @@ pub(crate) mod transfer;
 pub(crate) mod write;
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     ops::Range,
 };
 
@@ -18,8 +18,52 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 
 pub(super) const PACK_HEADER: u64 = codec::HEADER_LEN;
 pub(super) const LARGE: u32 = 1 << 31;
+/// File-backed streams only. In-memory encoders keep their smaller bound.
+pub(crate) const MAX_STREAM_PACK: u64 = 64 * 1024 * 1024 * 1024;
+pub(crate) const MAX_PACK_OBJECTS: usize = 16_777_216;
+// A full winget-pkgs history has over 6 GiB of decoded trees. A link
+// takes at least 29 bytes on disk and four bytes in the connectivity graph.
+pub(crate) const MAX_PACK_LINKS: usize = 256_000_000;
 const FANOUT_SIZE: usize = 256 * 4;
 const COMPRESSED_LIMIT: usize = OBJECT_LIMIT + 1024 * 1024;
+
+/// Hash exactly the pack bytes accepted by the sink, excluding the trailer.
+pub(crate) struct PackStream<W> {
+    sink: W,
+    digest: super::loose::Checksum,
+}
+
+impl<W: std::io::Write> PackStream<W> {
+    pub(crate) fn start(sink: W, hash: HashKind, count: usize) -> std::io::Result<Self> {
+        use std::io::Write;
+        let mut stream = Self {
+            sink,
+            digest: super::loose::Checksum::new(hash),
+        };
+        stream.write_all(write::HEADER)?;
+        stream.write_all(&(count as u32).to_be_bytes())?;
+        Ok(stream)
+    }
+
+    pub(crate) fn finish(mut self) -> Result<Oid, Error> {
+        let id = self.digest.finish()?;
+        self.sink.write_all(id.as_bytes())?;
+        self.sink.flush()?;
+        Ok(id)
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for PackStream<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let written = self.sink.write(data)?;
+        self.digest.update(&data[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sink.flush()
+    }
+}
 
 pub(crate) fn check_pack_trailer(pack: &Anchor, name: &[u8], oid: Oid) -> Result<(), Error> {
     let (mut file, meta) = pack.open_read(name)?;
@@ -160,7 +204,7 @@ pub(super) struct Index {
     oids: Range<usize>,
     crc: usize,
     offsets: Vec<u64>,
-    by_offset: Vec<usize>,
+    by_offset: Vec<u32>,
     pack_hash: Oid,
 }
 
@@ -248,14 +292,15 @@ impl Index {
         if used_large.contains(&false) {
             return Err(Error::Malformed("unused pack index large offset"));
         }
-        let mut by_offset: Vec<_> = (0..count).collect();
-        by_offset.sort_unstable_by_key(|&row| offsets[row]);
+        // Fanout counts are u32 on disk, including on 64-bit hosts.
+        let mut by_offset: Vec<_> = (0..count as u32).collect();
+        by_offset.sort_unstable_by_key(|&row| offsets[row as usize]);
         if by_offset
             .first()
-            .is_some_and(|&row| offsets[row] != PACK_HEADER)
+            .is_some_and(|&row| offsets[row as usize] != PACK_HEADER)
             || by_offset
                 .windows(2)
-                .any(|pair| offsets[pair[0]] == offsets[pair[1]])
+                .any(|pair| offsets[pair[0] as usize] == offsets[pair[1] as usize])
         {
             return Err(Error::Malformed("pack index offsets"));
         }
@@ -311,24 +356,29 @@ impl Index {
     pub(super) fn at(&self, offset: u64) -> Result<Entry, Error> {
         let order = self
             .by_offset
-            .binary_search_by_key(&offset, |&row| self.offsets[row])
+            .binary_search_by_key(&offset, |&row| self.offsets[row as usize])
             .map_err(|_| Error::Malformed("pack offset outside index"))?;
         self.entry_at(order)
     }
 
-    pub(super) fn entries_in_pack_order(&self) -> impl Iterator<Item = Result<Entry, Error>> + '_ {
+    pub(super) fn entries_in_pack_order(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Result<Entry, Error>> + '_ {
         (0..self.by_offset.len()).map(|order| self.entry_at(order))
     }
 
     fn entry_at(&self, order: usize) -> Result<Entry, Error> {
-        let row = self.by_offset[order];
+        let row = self.by_offset[order] as usize;
         let offset = self.offsets[row];
         let width = self.kind.byte_len();
         let oid = Oid::from_bytes(
             self.kind,
             &self.raw[self.oids.start + row * width..][..width],
         )?;
-        let end = self.by_offset.get(order + 1).map(|&row| self.offsets[row]);
+        let end = self
+            .by_offset
+            .get(order + 1)
+            .map(|&row| self.offsets[row as usize]);
         let crc = word(&self.raw, self.crc + row * 4)?;
         Ok(Entry {
             oid: Some(oid),
@@ -439,6 +489,9 @@ impl Pack {
         index: Option<&Index>,
     ) -> Result<Self, Error> {
         let (mut file, meta) = anchor.open_read(name)?;
+        if meta.len > MAX_STREAM_PACK {
+            return Err(Error::Limit("pack size"));
+        }
         let width = hash.byte_len() as u64;
         let end = meta
             .len
@@ -451,10 +504,9 @@ impl Pack {
         }
         if let Some(index) = index
             && (count != index.offsets.len()
-                || index
-                    .by_offset
-                    .last()
-                    .map_or(end != PACK_HEADER, |&row| index.offsets[row] >= end))
+                || index.by_offset.last().map_or(end != PACK_HEADER, |&row| {
+                    index.offsets[row as usize] >= end
+                }))
         {
             return Err(Error::Malformed("pack count or bounds"));
         }
@@ -613,6 +665,211 @@ impl Pack {
     }
 }
 
+/// The self-contained, seekable case only. Unlike the recovery and thin
+/// decoders this path never needs to return an inventory of object bodies.
+pub(crate) struct StreamIndex {
+    pub hash: Oid,
+    pub index: Vec<u8>,
+}
+
+struct Scan {
+    input: BufReader<File>,
+    digest: super::loose::Checksum,
+    crc: crc32fast::Hasher,
+}
+
+impl Read for Scan {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.fill_buf()?.read(out)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for Scan {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.input.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        let bytes = &self.input.buffer()[..n];
+        self.digest.update(bytes);
+        self.crc.update(bytes);
+        self.input.consume(n);
+    }
+}
+
+struct ScannedRecord {
+    offset: u64,
+    crc: u32,
+    kind: Kind,
+    resolved: bool,
+}
+
+pub(crate) fn index_stream(
+    file: File,
+    hash: HashKind,
+    mut check: impl FnMut() -> std::io::Result<()>,
+) -> Result<StreamIndex, Error> {
+    let len = file.metadata()?.len();
+    if len > MAX_STREAM_PACK {
+        return Err(Error::Limit("pack size"));
+    }
+    let end = len
+        .checked_sub(hash.byte_len() as u64)
+        .filter(|&n| n >= PACK_HEADER)
+        .ok_or(Error::Malformed("pack trailer"))?;
+    let mut scan = Scan {
+        input: BufReader::new(file),
+        digest: super::loose::Checksum::new(hash),
+        crc: crc32fast::Hasher::new(),
+    };
+    let count = read_pack_header(&mut scan)?;
+    if count > MAX_PACK_OBJECTS || count as u64 > (end - PACK_HEADER) / 9 {
+        return Err(Error::Limit("pack object count"));
+    }
+    let mut rows = Vec::new();
+    let mut entries = write::Entries::new();
+    let mut pending = Vec::new();
+    let mut offset = PACK_HEADER;
+    let mut remaining = MAX_STREAM_PACK;
+    let mut stream = Inflate::new(true, 15);
+    let mut scratch = [0; 32 * 1024];
+    for row in 0..count {
+        check()?;
+        scan.crc.reset();
+        let limit = (end - offset).min(COMPRESSED_LIMIT as u64);
+        let mut record = (&mut scan).take(limit);
+        let (kind, size) = read_header(&mut record, offset, hash)?;
+        stream.reset(true);
+        let data = inflate_buffered(&mut record, size, &mut stream, &mut scratch)?;
+        if data.len() != size {
+            return Err(Error::Malformed("pack object size"));
+        }
+        let next = offset + (limit - record.limit());
+        let crc = std::mem::take(&mut scan.crc).finalize();
+        if let Kind::Object(kind) = kind {
+            remaining = remaining
+                .checked_sub(size as u64)
+                .ok_or(Error::Limit("inflated pack size"))?;
+            let id = super::loose::object_id(hash, kind, &data)?;
+            if entries.insert(id, (offset, crc)).is_some() {
+                return Err(Error::Malformed("duplicate object in pack"));
+            }
+        } else {
+            pending.push(row);
+        }
+        rows.push(ScannedRecord {
+            offset,
+            crc,
+            kind,
+            resolved: matches!(kind, Kind::Object(_)),
+        });
+        offset = next;
+    }
+    if offset != end {
+        return Err(Error::Malformed("unconsumed pack bytes"));
+    }
+    let digest = scan.digest.finish()?;
+    let mut trailer = [0; 32];
+    scan.input.read_exact(&mut trailer[..hash.byte_len()])?;
+    if digest.as_bytes() != &trailer[..hash.byte_len()] || scan.input.read(&mut [0])? != 0 {
+        return Err(Error::Checksum("received pack"));
+    }
+    let mut pack = Pack {
+        file: scan.input,
+        position: None,
+        end,
+        hash,
+    };
+    let mut decode = DecodeBuffers::default();
+    // Resolve forward REF_DELTA dependencies in bounded passes. Walk
+    // metadata to the base first, then replay in reverse, retaining just
+    // one reconstructed object and the current instruction stream.
+    let mut chain = Vec::new();
+    for _ in 0..transfer::MAX_DEPTH {
+        if pending.is_empty() {
+            break;
+        }
+        let before = pending.len();
+        let mut retry = Vec::new();
+        'record: for row in pending {
+            check()?;
+            chain.clear();
+            let mut at = row;
+            let base_kind = loop {
+                chain.push(at);
+                if chain.len() > usize::from(transfer::MAX_DEPTH) + 1 {
+                    return Err(Error::Limit("pack delta depth"));
+                }
+                let base = match rows[at].kind {
+                    Kind::Object(kind) => break kind,
+                    Kind::Offset(offset) => offset,
+                    Kind::Reference(id) => match entries.get(&id) {
+                        Some(&(offset, _)) => offset,
+                        None => {
+                            retry.push(row);
+                            continue 'record;
+                        }
+                    },
+                };
+                at = rows
+                    .binary_search_by_key(&base, |record| record.offset)
+                    .map_err(|_| Error::Malformed("delta base offset"))?;
+                if !rows[at].resolved {
+                    retry.push(row);
+                    continue 'record;
+                }
+            };
+            let mut object = Vec::new();
+            let mut instructions = OBJECT_LIMIT;
+            for &pos in chain.iter().rev() {
+                let frame = &rows[pos];
+                let entry = Entry {
+                    offset: frame.offset,
+                    end: rows.get(pos + 1).map(|next| next.offset),
+                    crc: Some(frame.crc),
+                    oid: None,
+                };
+                let (kind, data) = pack.read(entry, &mut decode, OBJECT_LIMIT)?;
+                object = if matches!(kind, Kind::Object(_)) {
+                    data
+                } else {
+                    instructions = instructions
+                        .checked_sub(data.len())
+                        .ok_or(Error::Limit("delta chain instructions"))?;
+                    apply_delta(&object, &data)?
+                };
+            }
+            remaining = remaining
+                .checked_sub(object.len() as u64)
+                .ok_or(Error::Limit("inflated pack size"))?;
+            let id = super::loose::object_id(hash, base_kind, &object)?;
+            let frame = &mut rows[row];
+            if entries.insert(id, (frame.offset, frame.crc)).is_some() {
+                return Err(Error::Malformed("duplicate object in pack"));
+            }
+            frame.resolved = true;
+        }
+        if retry.len() == before {
+            return Err(Error::Malformed("cyclic or missing pack delta base"));
+        }
+        pending = retry;
+    }
+    if !pending.is_empty() {
+        return Err(Error::Limit("pack delta resolution"));
+    }
+    drop(rows);
+    let index = transfer::encode_index(digest, &entries)?;
+    if index.len() > super::odb::PACK_INDEX_LIMIT {
+        return Err(Error::Limit("pack index size"));
+    }
+    Ok(StreamIndex {
+        hash: digest,
+        index,
+    })
+}
+
 fn read_pack_header(input: &mut impl Read) -> Result<usize, Error> {
     let mut header = [0; PACK_HEADER as usize];
     input.read_exact(&mut header)?;
@@ -758,6 +1015,32 @@ fn copy_operand(bytes: &mut &[u8], flags: u8, count: u32) -> Result<usize, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_indexes_reject_reordered_or_duplicate_oids() -> Result<(), Error> {
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let width = hash.byte_len();
+            let first = Oid::from_bytes(hash, &[0x80; 32][..width])?;
+            let mut bytes = [0x80; 32];
+            bytes[width - 1] += 1;
+            let next = Oid::from_bytes(hash, &bytes[..width])?;
+            let entries = write::Entries::from([(first, (12, 0)), (next, (22, 0))]);
+            let original = transfer::encode_index(first, &entries)?;
+            for duplicate in [false, true] {
+                let mut raw = original.clone();
+                let start = 8 + FANOUT_SIZE;
+                raw[start + width - 1] = if duplicate { 0x81 } else { 0x82 };
+                let split = raw.len() - width;
+                let digest = checksum(hash, &raw[..split])?;
+                raw[split..].copy_from_slice(digest.as_bytes());
+                assert!(matches!(
+                    Index::parse(hash, raw),
+                    Err(Error::Malformed("object index OID ordering"))
+                ));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn reused_indexed_decoder_checks_size_and_stream_end() -> Result<(), Error> {

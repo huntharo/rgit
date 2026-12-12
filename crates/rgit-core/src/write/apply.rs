@@ -30,7 +30,7 @@ use crate::{
 const STATE: &[u8] = b"rgit-apply";
 const PRIVATE_HEADER: &[u8] = b"rgit apply 2\n";
 const GUARD: &[u8] = b"rgit-apply-operation";
-const INDEX_LIMIT: usize = 128 * 1024 * 1024;
+const INDEX_LIMIT: usize = 512 * 1024 * 1024;
 const DATA_LIMIT: usize = 128 * 1024 * 1024;
 pub(super) const JOURNAL_LIMIT: usize = INDEX_LIMIT * 2 + DATA_LIMIT;
 

@@ -308,7 +308,7 @@ fn serve_v2(
                     output.write_all(b"0001")?;
                 }
                 line(output, b"packfile\n")?;
-                sideband(output, 1, &pack.bytes, packet_line_limit())?;
+                pack.send(output, Some(packet_line_limit()), cancel)?;
             } else {
                 line(output, b"acknowledgments\n")?;
                 let known = common(repo, &request.haves, cancel)?;
@@ -522,7 +522,7 @@ fn authorize(
         let shallow = crate::transport::shallow::read(repo, repo.inner.shared())?;
         let mut pending: Vec<_> = advertised.into_iter().collect();
         let mut seen = BTreeSet::new();
-        let mut budget = 4_000_000usize;
+        let mut budget = store::pack::MAX_PACK_LINKS;
         while let Some(id) = pending.pop() {
             cancel.check()?;
             if !seen.insert(id) {
@@ -583,8 +583,51 @@ fn common(
 }
 
 struct Pack {
-    bytes: Vec<u8>,
+    data: PackData,
     boundaries: Boundaries,
+}
+
+enum PackData {
+    Buffered(Vec<u8>),
+    Selected(Box<local::SelectedPack>),
+}
+
+struct Response<'a, W> {
+    output: &'a mut W,
+    band: Option<usize>,
+}
+
+impl<W: Write> Write for Response<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Some(limit) = self.band {
+            sideband(self.output, 1, bytes, limit).map_err(std::io::Error::other)?;
+        } else {
+            self.output.write_all(bytes)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()
+    }
+}
+
+impl Pack {
+    fn send(
+        self,
+        output: &mut impl Write,
+        band: Option<usize>,
+        cancel: &Cancellation,
+    ) -> Result<(), Error> {
+        let mut response = Response { output, band };
+        match self.data {
+            PackData::Buffered(bytes) => response.write_all(&bytes)?,
+            PackData::Selected(selected) => {
+                selected.write(&mut response, cancel)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn boundaries(
@@ -619,14 +662,22 @@ fn prepare(
     if request.shallow != boundaries {
         known.clear();
     }
-    if tags.is_empty()
-        && request.filter.is_none()
-        && request.shallow.is_empty()
-        && boundaries.is_empty()
+    if request.filter.is_none()
         && !crate::transport::promisor::configured(&repo.inner)
-        && let Some(bytes) = reuse_upload(repo, request, &known, cancel)?
+        && let Some(selected) = local::SelectedPack::select(
+            repo,
+            &request.wants,
+            &known,
+            &boundaries,
+            &tags,
+            request.ofs_delta,
+            cancel,
+        )?
     {
-        return Ok(Pack { bytes, boundaries });
+        return Ok(Pack {
+            data: PackData::Selected(Box::new(selected)),
+            boundaries,
+        });
     }
     let bytes = push::encode_pack(
         repo,
@@ -642,101 +693,10 @@ fn prepare(
         },
         cancel,
     )?;
-    Ok(Pack { bytes, boundaries })
-}
-
-/// An unfiltered clone or a covered bitmap subtraction has a closed
-/// selection before encoding. Keep the negotiated walker for shallow,
-/// filtered, tagged and non-bitmap incremental transfers.
-fn reuse_upload(
-    repo: &Repository,
-    request: &Request,
-    known: &BTreeSet<Oid>,
-    cancel: &Cancellation,
-) -> Result<Option<Vec<u8>>, Error> {
-    use store::pack::write::{HEADER, PackWriter};
-    const MAX_OBJECTS: usize = 262_144;
-    let hash = repo.object_hash();
-    let db = repo.inner.local_object_database()?;
-    let mut reader = ReadSession::new(&db);
-    let bitmap = if repo.config_bool("pack.usebitmaps")? != Some(false) {
-        store::bitmap::objects(
-            &repo.inner.shared().sub(b"objects")?,
-            &db,
-            hash,
-            &request.wants.iter().copied().collect::<Vec<_>>(),
-            &known.iter().copied().collect::<Vec<_>>(),
-            store::bitmap::Query::Transfer,
-        )?
-    } else {
-        None
-    };
-    let mut ids = BTreeSet::new();
-    let mut blobs = BTreeSet::new();
-    if let Some(rows) = bitmap {
-        ids.extend(rows.into_iter().map(|(_, id)| id));
-    } else if known.is_empty() && reader.has_indexed_pack()? {
-        let mut todo: Vec<_> = request.wants.iter().map(|&id| (id, None)).collect();
-        let mut edges = 0;
-        let mut remaining = wire::MAX_PACK;
-        while let Some((id, kind)) = todo.pop() {
-            cancel.check()?;
-            if !ids.insert(id) {
-                continue;
-            }
-            if ids.len() > MAX_OBJECTS {
-                return Err(Error::Protocol("transfer pack exceeds object count limit"));
-            }
-            // Blobs have no outgoing edges. Verify the type hint when
-            // encoding so a malformed tree cannot truncate the walk.
-            if kind == Some(ObjectKind::Blob) {
-                blobs.insert(id);
-                continue;
-            }
-            let object = reader.read(id)?;
-            remaining = remaining
-                .checked_sub(object.data.len())
-                .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
-            let links = crate::transport::quarantine::links(hash, &object)?;
-            edges += links.len();
-            if edges > 4_000_000 {
-                return Err(Error::Protocol("transfer pack exceeds object link limit"));
-            }
-            todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
-        }
-    } else {
-        return Ok(None);
-    }
-    if ids.len() > MAX_OBJECTS {
-        return Err(Error::Protocol("transfer pack exceeds object count limit"));
-    }
-    let mut pack = HEADER.to_vec();
-    pack.extend_from_slice(&(ids.len() as u32).to_be_bytes());
-    let mut writer = PackWriter::new(pack, (wire::MAX_PACK - hash.byte_len()) as u64);
-    if !request.ofs_delta {
-        writer = writer.without_deltas();
-    }
-    let mut remaining = wire::MAX_PACK;
-    let mut account = |id, object: &store::odb::Object| {
-        cancel.check()?;
-        if object.kind != ObjectKind::Blob && blobs.contains(&id) {
-            return Err(Error::Protocol("transfer expected a blob"));
-        }
-        remaining = remaining
-            .checked_sub(object.data.len())
-            .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
-        Ok::<_, Error>(())
-    };
-    let reused = reader.reuse_selected(&ids, &mut writer, true, &mut account)?;
-    for &id in ids.difference(&reused) {
-        let object = reader.read(id)?;
-        account(id, &object)?;
-        writer.add(id, object)?;
-    }
-    let (mut bytes, _, _) = writer.finish()?;
-    let digest = store::loose::checksum(hash, bytes.as_slice())?;
-    bytes.extend_from_slice(digest.as_bytes());
-    Ok(Some(bytes))
+    Ok(Pack {
+        data: PackData::Buffered(bytes),
+        boundaries,
+    })
 }
 
 fn write_shallows(out: &mut impl Write, old: &Boundaries, new: &Boundaries) -> Result<(), Error> {
@@ -861,11 +821,10 @@ fn serve_legacy(
     } else {
         line(output, b"NAK\n")?;
     }
-    if let Some(limit) = band {
-        sideband(output, 1, &pack.bytes, limit)?;
+    pack.send(output, band, cancel)?;
+    if band.is_some() {
         finish(output)?;
     } else {
-        output.write_all(&pack.bytes)?;
         output.flush()?;
     }
     Ok(())
