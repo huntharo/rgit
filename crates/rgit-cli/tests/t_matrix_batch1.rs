@@ -1620,9 +1620,10 @@ fn interactive_rebase_invalid_todo_and_edit_stop() -> Result {
 
 // upstream=t3505
 /// Cherry-picking a change already in `HEAD`: `--empty=drop` keeps the tip
-/// and leaves no state, as in C Git. `--empty=keep|stop` are refused before
-/// any write, a bad value is a usage error and `revert` has no `--empty`.
-/// rgit's default drops such a pick (documented); C Git stops.
+/// and leaves no state, `--empty=keep` records an empty commit and
+/// `--empty=stop` stops, as in C Git. A bad value is a usage error and
+/// `revert` has no `--empty`. rgit's default drops such a pick
+/// (documented); C Git stops.
 #[test]
 fn cherry_pick_empty_modes_match_or_refuse_before_writing() -> Result {
     let build = |root: &Path| -> Result {
@@ -1658,12 +1659,29 @@ fn cherry_pick_empty_modes_match_or_refuse_before_writing() -> Result {
     assert_eq!(b.status.code(), a.status.code(), "{}", text(&b));
     assert_eq!(state(actual.path())?, state(expected.path())?);
     assert_eq!(state(actual.path())?, before);
-    for args in [
-        &["cherry-pick", "--empty=keep", &pick][..],
-        &["cherry-pick", "--empty=stop", &pick],
+    for (args, code) in [
+        (&["cherry-pick", "--empty=keep", &pick][..], 0),
+        (&["cherry-pick", "--empty=stop", &pick], 1),
     ] {
+        let a = run(Tool::Git, expected.path(), args)?;
         let b = run(Tool::Rgit, actual.path(), args)?;
-        assert_eq!(b.status.code(), Some(128), "{args:?}: {}", text(&b));
+        assert_eq!(a.status.code(), Some(code), "{args:?}: {}", text(&a));
+        assert_eq!(b.status.code(), Some(code), "{args:?}: {}", text(&b));
+        assert_eq!(
+            git_out(actual.path(), &["log", "--format=%T %s"])?,
+            git_out(expected.path(), &["log", "--format=%T %s"])?,
+            "{args:?}"
+        );
+        assert_eq!(state(actual.path())?.1, state(expected.path())?.1);
+        assert_eq!(state(actual.path())?.3, state(expected.path())?.3);
+        for (tool, root) in [(Tool::Git, expected.path()), (Tool::Rgit, actual.path())] {
+            if code == 1 {
+                let abort = run(tool, root, &["cherry-pick", "--abort"])?;
+                assert!(abort.status.success(), "{tool:?}: {}", text(&abort));
+            } else {
+                git(root, &["reset", "-q", "--hard", "HEAD~1"])?;
+            }
+        }
         assert_eq!(state(actual.path())?, before, "{args:?}");
     }
     for args in [

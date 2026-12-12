@@ -1,11 +1,8 @@
 //! Mailbox replay with a durable pending commit and an independent checkout journal.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use rgit_kernel::{
-    merge::{self, BlobPlan, EntryPlan, MergeLabels, Stages},
-    oid::Oid,
-};
+use rgit_kernel::merge::MergeLabels;
 
 use crate::{
     Error, ObjectId, ObjectKind, Repository,
@@ -16,11 +13,11 @@ use crate::{
 
 use super::{
     ApplyTarget, CommitRequest, LockFile, RefAction, RefEdit, RefExpectation, RefLog, Signature,
-    apply::{HeadUpdate, PatchPlan, field, put_field, read_image, recover},
+    apply::{HeadUpdate, PatchPlan, ThreeWay, field, put_field, read_image, recover, three_way},
     branch::{Head, LocalRepository, WorkflowError, read},
     hooks::{self, Hook, HookCall, HookRunner},
-    object::{hash_object, install_object, unique_suffix},
-    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed, validate_names},
+    object::{install_object, unique_suffix},
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, indexed},
 };
 
 const DIR: &[u8] = b"rebase-apply";
@@ -527,184 +524,25 @@ impl Session<'_> {
     /// Rebuild the patch's preimage from the blobs named on its `index`
     /// lines, apply the patch to it, and merge that result into `ours`.
     fn three_way(&self, mail: &Mail, ours: &Tree) -> Result<ThreeWay, Error> {
-        let local = self.local;
-        let hash = local.hash();
-        let db = local.store.object_database()?;
-        let mut session = crate::store::odb::ReadSession::new(&db);
-        let mut blobs = BTreeMap::<Oid, Vec<u8>>::new();
-        let load = |oid: Oid, blobs: &mut BTreeMap<Oid, Vec<u8>>| -> Result<Vec<u8>, Error> {
-            if let Some(data) = blobs.get(&oid) {
-                return Ok(data.clone());
-            }
-            let object = db.read(oid)?;
-            if object.kind != crate::store::ObjectKind::Blob {
-                return Err(Error::UnexpectedKind {
-                    expected: ObjectKind::Blob,
-                    actual: object.kind.into(),
-                });
-            }
-            blobs.insert(oid, object.data.clone());
-            Ok(object.data)
-        };
-        let mut base = Tree::new();
-        for patch in &mail.files {
-            let Some(path) = &patch.old else {
-                continue;
-            };
-            let (old, _) = patch.ids.as_ref().ok_or(Error::UnsupportedCapability(
-                "three-way am needs index lines",
-            ))?;
-            let oid = session
-                .resolve_prefix(old)?
-                .ok_or(Error::UnsupportedCapability(
-                    "three-way am preimage blob is missing",
-                ))?;
-            base.insert(
-                path.clone(),
-                Leaf {
-                    oid,
-                    mode: patch.old_mode.unwrap_or(0o100644),
-                },
-            );
-        }
-        let mut theirs = base.clone();
-        for patch in &mail.files {
-            let old = match &patch.old {
-                Some(path) => Some(theirs.remove(path).ok_or_else(|| changed(path))?),
-                None => None,
-            };
-            let name = patch
-                .new
-                .as_deref()
-                .or(patch.old.as_deref())
-                .ok_or_else(invalid)?;
-            let input = match old {
-                Some(leaf) => load(leaf.oid, &mut blobs)?,
-                None => Vec::new(),
-            };
-            let old_id = old.map_or(ObjectId::null(hash), |leaf| leaf.oid.into());
-            let data = patch.edit_blob(&input, name, old_id)?;
-            if let Some(path) = &patch.new {
-                let mode = patch
-                    .new_mode
-                    .or(old.map(|leaf| leaf.mode))
-                    .unwrap_or(0o100644);
-                let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
-                blobs.insert(oid, data);
-                theirs.insert(path.clone(), Leaf { oid, mode });
-            }
-        }
-        let style = self.repo.conflict_style()?;
         let subject = mail
             .message
             .split(|&byte| byte == b'\n')
             .next()
             .unwrap_or_default()
             .to_vec();
-        let labels = MergeLabels {
-            ours: b"HEAD",
-            base: b"constructed fake ancestor",
-            theirs: &subject,
-        };
-        let paths: BTreeSet<&Vec<u8>> = base
-            .keys()
-            .chain(ours.keys())
-            .chain(theirs.keys())
-            .collect();
-        let mut worktree = Tree::new();
-        let mut staged = Vec::<(Vec<u8>, Leaf, u8)>::new();
-        let mut conflicts = Vec::new();
-        for path in paths {
-            let stages = Stages {
-                base: base.get(path).copied(),
-                ours: ours.get(path).copied(),
-                theirs: theirs.get(path).copied(),
-            };
-            let mut conflict = |stages: Stages, staged: &mut Vec<(Vec<u8>, Leaf, u8)>| {
-                for (stage, leaf) in [(1, stages.base), (2, stages.ours), (3, stages.theirs)] {
-                    if let Some(leaf) = leaf {
-                        staged.push((path.clone(), leaf, stage));
-                    }
-                }
-                conflicts.push(path.clone());
-            };
-            match merge::resolve_entry(stages) {
-                EntryPlan::Resolved(leaf) => {
-                    if let Some(leaf) = leaf {
-                        worktree.insert(path.clone(), leaf);
-                        staged.push((path.clone(), leaf, 0));
-                    }
-                }
-                EntryPlan::Unmerged(stages) => {
-                    conflict(stages, &mut staged);
-                    if let Some(leaf) = stages.ours.or(stages.theirs) {
-                        worktree.insert(path.clone(), leaf);
-                    }
-                }
-                EntryPlan::MergeBlob { mode, stages } => {
-                    let side = |leaf: Option<Leaf>, blobs: &mut BTreeMap<Oid, Vec<u8>>| {
-                        leaf.map_or(Ok(Vec::new()), |leaf| load(leaf.oid, blobs))
-                    };
-                    let old = side(stages.base, &mut blobs)?;
-                    let left = side(stages.ours, &mut blobs)?;
-                    let right = side(stages.theirs, &mut blobs)?;
-                    let outcome = merge::merge_blob_styled(&old, &left, &right, labels, style, 7)
-                        .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
-                    match outcome {
-                        BlobPlan::Clean(data) => {
-                            let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
-                            blobs.insert(oid, data);
-                            let leaf = Leaf { oid, mode };
-                            worktree.insert(path.clone(), leaf);
-                            staged.push((path.clone(), leaf, 0));
-                        }
-                        BlobPlan::Conflict(data) => {
-                            let oid = hash_object(hash, ObjectKind::Blob, &data)?.oid();
-                            blobs.insert(oid, data);
-                            worktree.insert(path.clone(), Leaf { oid, mode });
-                            conflict(stages, &mut staged);
-                        }
-                        BlobPlan::BinaryConflict => {
-                            if let Some(leaf) = stages.ours {
-                                worktree.insert(path.clone(), leaf);
-                            }
-                            conflict(stages, &mut staged);
-                        }
-                    }
-                }
-            }
-        }
-        validate_names(local, worktree.keys().map(Vec::as_slice))?;
-        // Objects before names: every blob the checkout or index names.
-        let needed: BTreeSet<Oid> = worktree
-            .values()
-            .chain(staged.iter().map(|(_, leaf, _)| leaf))
-            .map(|leaf| leaf.oid)
-            .collect();
-        for oid in needed {
-            if let Some(data) = blobs.get(&oid)
-                && install_object(&local.common, hash, ObjectKind::Blob, data)?.oid() != oid
-            {
-                return Err(store_corrupt("am blob hash mismatch"));
-            }
-        }
-        let mut plan = PatchPlan::checkout(local, ours.clone(), worktree)?;
-        if !conflicts.is_empty() {
-            staged.sort_by(|left, right| (&left.0, left.2).cmp(&(&right.0, right.2)));
-            let entries = staged
-                .iter()
-                .map(|(path, leaf, stage)| {
-                    let mut entry = entry(path, *leaf);
-                    entry.stage = *stage;
-                    entry
-                })
-                .collect::<Vec<_>>();
-            let (current, _) = plan.index.take().ok_or_else(invalid)?;
-            let version = local.index_version(current.as_deref())?;
-            let bytes = encode_index(hash, version, &entries)?;
-            plan.index = Some((current, bytes));
-        }
-        Ok(ThreeWay { plan, conflicts })
+        three_way(
+            self.repo,
+            self.local,
+            &mail.files,
+            ours,
+            MergeLabels {
+                ours: b"HEAD",
+                base: b"constructed fake ancestor",
+                theirs: &subject,
+            },
+            false,
+            false,
+        )
     }
 
     fn move_head(
@@ -795,11 +633,6 @@ impl Session<'_> {
         self.local.git.rmdir(retired.as_bytes())?;
         self.local.git.sync()
     }
-}
-
-struct ThreeWay {
-    plan: PatchPlan,
-    conflicts: Vec<Vec<u8>>,
 }
 
 fn empty() -> Error {

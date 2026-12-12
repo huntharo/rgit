@@ -119,7 +119,7 @@ fn unsupported_commands_options_and_missing_objects_fail() -> Result {
     let root = fixture("sha1")?;
     for args in [
         vec!["fetch", "ext::anything"],
-        vec!["checkout", "--orphan", "new-branch"],
+        vec!["switch", "--orphan", "new-branch", "HEAD"],
         vec!["add", ":(foo)x"],
         vec!["commit", "--interactive", "-m", "x"],
         vec!["show-ref", "--unknown"],

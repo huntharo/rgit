@@ -33,9 +33,32 @@ mod journal;
 
 pub enum SwitchTarget<'a> {
     Existing(&'a [u8]),
-    New { name: &'a [u8], start: &'a [u8] },
-    Reset { name: &'a [u8], start: &'a [u8] },
+    New {
+        name: &'a [u8],
+        start: &'a [u8],
+    },
+    Reset {
+        name: &'a [u8],
+        start: &'a [u8],
+    },
     Detached(&'a [u8]),
+    /// `checkout --orphan <name> [<start>]`: project `start` like a detached
+    /// checkout (or keep the index and worktree when it is absent), then point
+    /// HEAD at the unborn branch `name` so the next commit is a root commit.
+    Orphan {
+        name: &'a [u8],
+        start: Option<&'a [u8]>,
+    },
+    /// `switch --orphan <name>`: remove the tracked files and index entries
+    /// that HEAD records, keep untracked files, then point HEAD at the unborn
+    /// branch `name`.
+    OrphanEmpty(&'a [u8]),
+}
+
+impl SwitchTarget<'_> {
+    fn is_orphan(&self) -> bool {
+        matches!(self, Self::Orphan { .. } | Self::OrphanEmpty(_))
+    }
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -50,7 +73,10 @@ pub enum CheckoutStage {
 
 struct Destination {
     head: Head,
-    id: Oid,
+    /// HEAD's object after the checkout; None for an unborn orphan branch.
+    id: Option<Oid>,
+    /// The commit whose tree is projected; None projects the empty tree.
+    tree: Option<Oid>,
     // Some means the branch will be written, with this expected prior tip.
     write_branch: Option<Option<Oid>>,
     tracking: Option<Tracking>,
@@ -101,7 +127,20 @@ impl Repository {
 
 impl LocalRepository {
     pub fn switch(&self, request: SwitchTarget<'_>) -> Result<(), Error> {
-        self.switch_checkout(request, false, false, None)
+        self.switch_with(request, false)
+    }
+
+    /// `switch` with `--discard-changes`. An orphan switch is journaled like
+    /// `checkout`, so an interrupted projection is recovered first.
+    pub fn switch_with(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
+        if !request.is_orphan() {
+            return self.switch_checkout(request, force, false, None);
+        }
+        let _operation = LockFile::acquire_at(&self.git, journal::GUARD)?;
+        if journal::recover(self)? {
+            return Ok(());
+        }
+        self.switch_checkout(request, force, false, None)
     }
 
     pub fn checkout(&self, request: SwitchTarget<'_>, force: bool) -> Result<(), Error> {
@@ -138,7 +177,8 @@ impl LocalRepository {
                     if let Some(id) = self.direct_ref(&full)? {
                         return Ok(Destination {
                             head: Head::Branch(full),
-                            id,
+                            id: Some(id),
+                            tree: Some(id),
                             write_branch: None,
                             tracking: None,
                             label: short.to_vec(),
@@ -148,9 +188,11 @@ impl LocalRepository {
                         && let Some((upstream, dest)) = self.guessed_tracking(short)?
                     {
                         tracking = Some(upstream);
+                        let id = self.resolve_commit(&dest)?;
                         return Ok(Destination {
                             head: Head::Branch(full),
-                            id: self.resolve_commit(&dest)?,
+                            id: Some(id),
+                            tree: Some(id),
                             write_branch: Some(None),
                             tracking,
                             label: short.to_vec(),
@@ -185,10 +227,35 @@ impl LocalRepository {
                 let id = self.resolve_commit(revision)?;
                 (Head::Detached(id), id, None, revision.to_vec())
             }
+            SwitchTarget::Orphan { name, .. } | SwitchTarget::OrphanEmpty(name) => {
+                // Validate and refuse an existing branch before any write.
+                let full = branch_name(name)?;
+                if self.direct_ref(&full)?.is_some() {
+                    return Err(WorkflowError::Conflict(full).into());
+                }
+                let tree = match request {
+                    SwitchTarget::Orphan {
+                        start: Some(start), ..
+                    } => Some(self.resolve_commit(start)?),
+                    // Without a start point the index and worktree stay as
+                    // they are: project HEAD onto itself.
+                    SwitchTarget::Orphan { start: None, .. } => self.head_oid(&self.head()?)?,
+                    _ => None,
+                };
+                return Ok(Destination {
+                    head: Head::Branch(full),
+                    id: None,
+                    tree,
+                    write_branch: None,
+                    tracking: None,
+                    label: name.to_vec(),
+                });
+            }
         };
         Ok(Destination {
             head,
-            id,
+            id: Some(id),
+            tree: Some(id),
             write_branch,
             tracking,
             label,
@@ -228,6 +295,8 @@ impl LocalRepository {
         {
             return self.checkout_unborn(&old, name, stack.as_ref());
         }
+        let orphan = request.is_orphan();
+        let journaled = allow_revision || orphan;
         let destination = self.destination(request, allow_revision)?;
         let detached_same = matches!(
             (&old, &destination.head),
@@ -236,7 +305,6 @@ impl LocalRepository {
         if detached_same && !force {
             return Ok(());
         }
-        let id = destination.id;
         if let Head::Branch(name) = &destination.head {
             if destination.write_branch == Some(None) && stack.is_none() {
                 self.preflight_new_branch(name)?;
@@ -247,7 +315,7 @@ impl LocalRepository {
         let snapshot = IndexSnapshot::read(&self.git)?;
         let input = snapshot.decode_for_projection(self, sparse.is_some())?;
         let old_tree = self.tree(old_id)?;
-        let target = self.tree(Some(id))?;
+        let target = self.tree(destination.tree)?;
         let mut source = Tree::new();
         for entry in input
             .entries
@@ -318,7 +386,9 @@ impl LocalRepository {
         }
         checkout.refuse_untracked_overwrites(&source)?;
         let donors = super::cow::Donors::discover(self, wt, true, &target)?;
-        self.sync_object(id)?;
+        if let Some(id) = destination.tree {
+            self.sync_object(id)?;
+        }
 
         let old_label = match &old {
             Head::Branch(branch) => crate::branch_query::short_ref(branch).to_vec(),
@@ -345,7 +415,7 @@ impl LocalRepository {
             guard.confirm_ownership()?;
             snapshot.confirm(&self.git)?;
             index_lock.confirm_ownership()?;
-            if allow_revision {
+            if journaled {
                 checkout.confirm(wt)?;
                 journal::save(
                     self,
@@ -373,7 +443,7 @@ impl LocalRepository {
             };
             self.publish_tracking(&destination, publish)?;
         }
-        if allow_revision {
+        if journaled {
             journal::clear(self)?;
         }
         Ok(())
@@ -458,12 +528,19 @@ impl LocalRepository {
         let mut head_lock = LockFile::acquire_at(&self.git, HEAD)?;
         self.check_head(old, old_id)?;
         let mut branch_lock = match &new.head {
+            Head::Branch(name) if new.id.is_none() => {
+                // An orphan branch stays unborn: no lock (its directories
+                // may not exist), only the absence check under HEAD's lock.
+                self.require_unused(name, *old == new.head)?;
+                self.check_branch(name, None)?;
+                None
+            }
             Head::Branch(name) => {
                 self.require_unused(name, *old == new.head)?;
                 if new.write_branch == Some(None) {
                     self.prepare_branch(name)?;
                 }
-                Some(self.lock_branch(name, new.write_branch.unwrap_or(Some(new.id)))?)
+                Some(self.lock_branch(name, new.write_branch.unwrap_or(new.id))?)
             }
             Head::Detached(_) => None,
         };
@@ -477,22 +554,22 @@ impl LocalRepository {
         head_lock.write_all(&new.head.encode()?)?;
         head_lock.sync_content()?;
         create_ref_dirs(&self.git, b"logs/HEAD")?;
-        if let (Some(_), Some(lock)) = (new.write_branch, &mut branch_lock) {
-            lock.write_all(&direct(new.id)?)?;
+        if let (Some(_), Some(lock), Some(id)) = (new.write_branch, &mut branch_lock, new.id) {
+            lock.write_all(&direct(id)?)?;
             lock.sync_content()?;
         }
         self.check_head(old, old_id)?;
         head_lock.confirm_ownership()?;
         packed_lock.confirm_ownership()?;
         if let Head::Branch(name) = &new.head {
-            self.check_branch(name, new.write_branch.unwrap_or(Some(new.id)))?;
+            self.check_branch(name, new.write_branch.unwrap_or(new.id))?;
         }
         super::branch::confirm(&branch_lock)?;
         super::branch::confirm(&source_lock)?;
         apply()?;
         head_lock.confirm_ownership()?;
-        if let (Some(expected), Head::Branch(name), Some(lock)) =
-            (new.write_branch, &new.head, branch_lock)
+        if let (Some(expected), Head::Branch(name), Some(lock), Some(id)) =
+            (new.write_branch, &new.head, branch_lock, new.id)
         {
             lock.confirm_ownership()?;
             create_ref_dirs(&self.common, &join(b"logs", name))?;
@@ -500,13 +577,20 @@ impl LocalRepository {
                 &self.common,
                 name,
                 expected,
-                new.id,
+                id,
                 &signature,
                 b"branch: checkout",
             )?;
             publish_logged(lock)?;
         }
-        self.append_log(&self.git, HEAD, old_id, new.id, &signature, message)?;
+        let Some(id) = new.id else {
+            // Like C Git, pointing HEAD at an unborn branch logs nothing.
+            if let Head::Branch(name) = &new.head {
+                self.check_branch(name, None)?;
+            }
+            return head_lock.commit();
+        };
+        self.append_log(&self.git, HEAD, old_id, id, &signature, message)?;
         publish_logged(head_lock)
     }
 
@@ -535,21 +619,24 @@ impl LocalRepository {
         if let Some(id) = old_id {
             log.old = bytes(id);
         }
-        log.new = bytes(new.id);
-        let mut logs = vec![LogChange {
-            name: HEAD.to_vec(),
-            value: Some(log.clone()),
-        }];
+        let mut logs = Vec::new();
+        if let Some(id) = new.id {
+            log.new = bytes(id);
+            logs.push(LogChange {
+                name: HEAD.to_vec(),
+                value: Some(log.clone()),
+            });
+        }
         if let Head::Branch(name) = old {
             checks.push((name.clone(), old_id.map(direct)));
         }
         if let Head::Branch(name) = &new.head {
             self.require_unused(name, *old == new.head)?;
-            if let Some(expected) = new.write_branch {
+            if let (Some(expected), Some(id)) = (new.write_branch, new.id) {
                 changes.push(Change {
                     name: name.clone(),
                     expected: expected.map(direct),
-                    value: direct(new.id),
+                    value: direct(id),
                 });
                 log.old = expected.map_or_else(|| vec![0; self.hash().byte_len()], bytes);
                 log.message = b"branch: checkout".to_vec();
@@ -558,7 +645,7 @@ impl LocalRepository {
                     value: Some(log),
                 });
             } else {
-                checks.push((name.clone(), Some(direct(new.id))));
+                checks.push((name.clone(), new.id.map(direct)));
             }
         }
         stack

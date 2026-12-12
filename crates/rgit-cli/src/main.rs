@@ -15,9 +15,9 @@ use rgit_core::transport::{
     PushRef, PushStatus, SshCredential, TagDifference,
 };
 use rgit_core::write::{
-    AmendRequest, CommitRequest, HistoryAction, HistoryKind, HistoryOutcome, InitOptions,
-    LocalRepository, MergePolicy, ObjectFormat, RebaseOptions, RefFormat, ResetMode, Signature,
-    SwitchTarget,
+    AmendRequest, CommitRequest, EmptyMode, HistoryAction, HistoryKind, HistoryOutcome,
+    InitOptions, LocalRepository, MergePolicy, ObjectFormat, RebaseOptions, RefFormat, ResetMode,
+    Signature, SwitchTarget,
 };
 use rgit_core::{BStr, GraphLimits, Repository};
 
@@ -405,6 +405,12 @@ struct SwitchArgs {
     create: Option<OsString>,
     #[arg(long)]
     detach: bool,
+    /// Switch to a new unborn branch, removing the tracked files.
+    #[arg(long, value_name = "new-branch", conflicts_with_all = ["create", "detach"])]
+    orphan: Option<OsString>,
+    /// Discard local changes to tracked files.
+    #[arg(short = 'f', long = "discard-changes", visible_alias = "force")]
+    discard_changes: bool,
     target: Option<OsString>,
 }
 
@@ -480,6 +486,14 @@ struct RebaseArgs {
         conflicts_with = "rebase_recovery"
     )]
     no_keep_empty: bool,
+    /// What to do with a commit that becomes empty: drop, keep or stop
+    /// (`ask` is a deprecated synonym of stop).
+    #[arg(
+        long,
+        value_name = "drop|keep|stop",
+        conflicts_with = "rebase_recovery"
+    )]
+    empty: Option<OsString>,
     #[arg(
         long,
         overrides_with = "no_update_refs",
@@ -677,8 +691,8 @@ struct ReplayArgs {
     /// Update the index and worktree without committing.
     #[arg(short = 'n', long, conflicts_with_all = ["resume", "skip", "abort"])]
     no_commit: bool,
-    /// What to do with a cherry-pick whose change is already in `HEAD`.
-    /// Only `drop`, rgit's behavior for such a pick, is supported.
+    /// What to do with a cherry-pick whose change is already in `HEAD`:
+    /// drop it, keep it as an empty commit, or stop.
     #[arg(long, value_name = "drop|keep|stop")]
     empty: Option<OsString>,
     revisions: Vec<OsString>,
@@ -1492,7 +1506,7 @@ fn run_in_directory(
                     hooks,
                 )?
             };
-            return print_history(out, result);
+            return print_history(out, result, "merge");
         }
         Command::Workflow(WorkflowCommand::CherryPick(args)) => {
             return run_replay(out, &repo, HistoryKind::CherryPick, *args);
@@ -1557,6 +1571,26 @@ fn run_in_directory(
                         arg(&args.branch)?,
                     )
                 };
+                let empty = match args.empty.as_ref().map(|value| value.as_encoded_bytes()) {
+                    // C Git: -i implies --empty=stop.
+                    None => args.interactive.then_some(EmptyMode::Stop),
+                    Some(b"drop") => Some(EmptyMode::Drop),
+                    Some(b"keep") => Some(EmptyMode::Keep),
+                    Some(b"stop") => Some(EmptyMode::Stop),
+                    Some(b"ask") => {
+                        eprintln!(
+                            "warning: --empty=ask is deprecated; use '--empty=stop' instead."
+                        );
+                        Some(EmptyMode::Stop)
+                    }
+                    Some(other) => {
+                        eprintln!(
+                            "fatal: unrecognized empty type '{}'; valid values are \"drop\", \"keep\", and \"stop\".",
+                            String::from_utf8_lossy(other)
+                        );
+                        return Ok(128);
+                    }
+                };
                 let update_refs = if args.update_refs || args.no_update_refs {
                     args.update_refs
                 } else {
@@ -1575,6 +1609,7 @@ fn run_in_directory(
                         keep_empty: !args.no_keep_empty,
                         update_refs,
                         strategy: args.strategy.parse()?,
+                        empty,
                     },
                     &request,
                     hooks,
@@ -1582,7 +1617,7 @@ fn run_in_directory(
                         .then_some(&launcher as &dyn rgit_core::write::RebaseRunner),
                 )?
             };
-            return print_history(out, result);
+            return print_history(out, result, "rebase");
         }
         Command::Workflow(WorkflowCommand::Add(args)) => {
             let ergonomics_cli::AddArgs {
@@ -1938,9 +1973,10 @@ fn run_replay(
     kind: HistoryKind,
     args: ReplayArgs,
 ) -> Result<u8> {
+    let mut mode = None;
     if let Some(empty) = &args.empty {
         // C Git's revert has no --empty, and an unknown value is a usage
-        // error; keep and stop would need a stopped empty pick.
+        // error.
         if kind == HistoryKind::Revert {
             eprintln!("error: unknown option `empty'");
             return Ok(129);
@@ -1956,14 +1992,10 @@ fn run_replay(
         {
             return Err(format!("cherry-pick: --empty cannot be used with --{action}").into());
         }
-        match empty.as_encoded_bytes() {
-            b"drop" => {}
-            b"keep" | b"stop" => {
-                return Err(rgit_core::Error::UnsupportedCapability(
-                    "cherry-pick --empty=keep or --empty=stop",
-                )
-                .into());
-            }
+        mode = Some(match empty.as_encoded_bytes() {
+            b"drop" => EmptyMode::Drop,
+            b"keep" => EmptyMode::Keep,
+            b"stop" => EmptyMode::Stop,
             other => {
                 eprintln!(
                     "error: invalid value for '--empty': '{}'",
@@ -1971,7 +2003,7 @@ fn run_replay(
                 );
                 return Ok(129);
             }
-        }
+        });
     }
     let request = integration_request(repo, &[])?;
     let result = if let Some(action) = args.recovery.action() {
@@ -1986,6 +2018,7 @@ fn run_replay(
             mainline: args.mainline,
             no_commit: args.no_commit,
             strategy: args.strategy.parse()?,
+            empty: mode,
         };
         match repo.replay_with_options(kind, &revisions, &request, options) {
             Err(rgit_core::Error::Other(error))
@@ -2007,11 +2040,28 @@ fn run_replay(
             result => result?,
         }
     };
-    print_history(out, result)
+    print_history(
+        out,
+        result,
+        if kind == HistoryKind::Revert {
+            "revert"
+        } else {
+            "cherry-pick"
+        },
+    )
 }
 
-fn print_history(out: &mut impl Write, outcome: HistoryOutcome) -> Result<u8> {
+fn print_history(out: &mut impl Write, outcome: HistoryOutcome, command: &str) -> Result<u8> {
     let code = match outcome {
+        HistoryOutcome::StoppedEmpty => {
+            eprintln!(
+                "The previous cherry-pick is now empty, possibly due to conflict resolution.\n\
+                 If you wish to commit it anyway, use:\n\n    \
+                 git commit --allow-empty\n\n\
+                 Otherwise, please use 'git {command} --skip'"
+            );
+            1
+        }
         HistoryOutcome::Complete => 0,
         HistoryOutcome::Paused => {
             writeln!(out, "Rebase paused. Run rgit rebase --continue when ready.")?;
@@ -2096,11 +2146,19 @@ fn run_local(
             let SwitchArgs {
                 create,
                 detach,
+                orphan,
+                discard_changes,
                 target,
             } = args.as_ref();
             let repo = LocalRepository::discover_ergonomics(directory)?;
             let target = bytes(target)?.map(AsRef::as_ref);
-            let request = if let Some(branch) = bytes(create)? {
+            let request = if let Some(branch) = bytes(orphan)? {
+                if target.is_some() {
+                    eprintln!("fatal: '--orphan' cannot take <start-point>");
+                    return Ok(Some(128));
+                }
+                SwitchTarget::OrphanEmpty(branch)
+            } else if let Some(branch) = bytes(create)? {
                 SwitchTarget::New {
                     name: branch,
                     start: target.unwrap_or(b"HEAD"),
@@ -2112,7 +2170,10 @@ fn run_local(
             };
             let discovered = Repository::discover_history(directory)?;
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
-            repo.switch(request)?;
+            repo.switch_with(request, *discard_changes)?;
+            if let Some(branch) = orphan {
+                eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
+            }
             return hook.finish(&discovered, true).map(Some);
         }
         Command::Reset(args) => {
@@ -2998,7 +3059,7 @@ fn run_transport(
                 },
                 hooks,
             )?;
-            return print_history(out, result).map(Some);
+            return print_history(out, result, "pull").map(Some);
         }
         Command::Transport(TransportCommand::Push(args)) => {
             let PushArgs {

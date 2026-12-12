@@ -8,7 +8,7 @@ use crate::{Error, fsx::Anchor, store::odb::ObjectDatabase};
 
 use super::{
     branch::{Head, WorkflowError, headers, parse_oid, read, read_commit},
-    merge::{HistoryKind, StrategyOptions},
+    merge::{EmptyMode, HistoryKind, StrategyOptions},
 };
 
 pub mod interactive;
@@ -129,6 +129,8 @@ pub(super) struct State {
     pub no_commit: bool,
     /// With `no_commit`, the tree staged by the completed steps.
     pub staged: Option<Oid>,
+    /// `--empty` for cherry-pick and rebase; None is rgit's default.
+    pub empty: Option<EmptyMode>,
 }
 
 impl State {
@@ -189,6 +191,12 @@ impl State {
         }
         if self.squash {
             tokens.push(b"squash");
+        }
+        if let Some(mode) = self.empty {
+            if !matches!(self.kind, HistoryKind::CherryPick | HistoryKind::Rebase) {
+                return Err(WorkflowError::Malformed("empty mode journal").into());
+            }
+            tokens.push(mode.token());
         }
         if !tokens.is_empty() {
             raw.pop();
@@ -329,8 +337,8 @@ impl State {
             Some(at) => (&header[..at], Some(&header[at + 9..])),
             None => (header, None),
         };
-        let (mut strategy, mut ours_strategy, mut squash) =
-            (StrategyOptions::default(), false, false);
+        let (mut strategy, mut ours_strategy, mut squash, mut empty) =
+            (StrategyOptions::default(), false, false, None);
         for token in suffix
             .into_iter()
             .flat_map(|list| list.split(|&byte| byte == b','))
@@ -338,6 +346,9 @@ impl State {
             match token {
                 b"strategy-ours" if !ours_strategy => ours_strategy = true,
                 b"squash" if !squash => squash = true,
+                token if empty.is_none() && EmptyMode::decode_token(token).is_some() => {
+                    empty = EmptyMode::decode_token(token);
+                }
                 token => strategy.decode_token(token).ok_or_else(invalid)?,
             }
         }
@@ -566,6 +577,7 @@ impl State {
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
         if ((ours_strategy || squash) && kind != HistoryKind::Merge)
+            || (empty.is_some() && !matches!(kind, HistoryKind::CherryPick | HistoryKind::Rebase))
             || (kind == HistoryKind::Rebase) != onto.is_some()
             || (kind == HistoryKind::Rebase && (count == 0 || Some(todo[0]) != onto))
             || (kind == HistoryKind::Merge
@@ -606,6 +618,7 @@ impl State {
             mainline,
             no_commit,
             staged,
+            empty,
         })
     }
 }
@@ -685,6 +698,7 @@ mod tests {
             actions: Vec::new(),
             root_replay: false,
             keep_empty: false,
+            empty: None,
             updates: BTreeMap::new(),
             rewrites: None,
             position: 0,
@@ -780,6 +794,7 @@ mod tests {
                 actions: Vec::new(),
                 root_replay: false,
                 keep_empty: false,
+                empty: None,
                 updates: BTreeMap::new(),
                 rewrites: None,
                 label: Vec::new(),
@@ -854,6 +869,7 @@ mod tests {
                         actions: Vec::new(),
                         root_replay: false,
                         keep_empty: false,
+                        empty: None,
                         updates: BTreeMap::new(),
                         rewrites: None,
                         label: Vec::new(),
@@ -909,6 +925,7 @@ mod tests {
                 actions: Vec::new(),
                 root_replay: false,
                 keep_empty: false,
+                empty: None,
                 updates: BTreeMap::new(),
                 rewrites: None,
                 label: Vec::new(),

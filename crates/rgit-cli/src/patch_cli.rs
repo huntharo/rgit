@@ -10,7 +10,7 @@ use rgit_core::{
     BStr, Repository,
     log_show::{Commit, CommitDiff},
     patch_exchange::{self, FilePatch, MailPatch},
-    write::{AmAction, ApplyTarget, publish_interchange_file},
+    write::{AmAction, ApplyTarget, PatchMode, ThreeWayApply, publish_interchange_file},
 };
 
 use crate::{Command, Result, os_bytes, pretty, worktree_prefix, write_entry_path};
@@ -64,6 +64,12 @@ pub struct Apply {
     cached: bool,
     #[arg(short = 'R', long)]
     reverse: bool,
+    /// Merge with the preimage blobs named on `index` lines; implies
+    /// `--index` unless `--cached` is given.
+    #[arg(short = '3', long = "3way", overrides_with = "no_three_way")]
+    three_way: bool,
+    #[arg(long = "no-3way", overrides_with = "three_way")]
+    no_three_way: bool,
     #[arg(short = 'p', default_value_t = 1)]
     strip: usize,
     files: Vec<PathBuf>,
@@ -164,7 +170,7 @@ pub fn run(
         return Ok(None);
     };
     match action {
-        PatchCommand::Apply(args) => apply(directory, args, out)?,
+        PatchCommand::Apply(args) => return apply(directory, args, out).map(Some),
         PatchCommand::FormatPatch(args) => format_patch(directory, args, overrides, out)?,
         PatchCommand::Am(args) => am(directory, args, overrides)?,
     }
@@ -194,7 +200,7 @@ fn sources(directory: &Path, files: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
     Ok(sources)
 }
 
-fn apply(directory: &Path, args: &Apply, out: &mut impl Write) -> Result<()> {
+fn apply(directory: &Path, args: &Apply, out: &mut impl Write) -> Result<u8> {
     let report = args.stat || args.numstat;
     let repo = if report && !args.check {
         None
@@ -205,7 +211,7 @@ fn apply(directory: &Path, args: &Apply, out: &mut impl Write) -> Result<()> {
         && !args.check
         && repo.recover_apply()?
     {
-        return Ok(());
+        return Ok(0);
     }
     let mut patches = Vec::new();
     let inputs = sources(directory, &args.files)?;
@@ -237,12 +243,48 @@ fn apply(directory: &Path, args: &Apply, out: &mut impl Write) -> Result<()> {
         }
         let target = if args.cached {
             ApplyTarget::Index
-        } else if args.index {
+        } else if args.index || args.three_way {
             ApplyTarget::Both
         } else {
             ApplyTarget::Worktree
         };
-        repo.apply_patches(&patches, target, args.check)?;
+        if args.three_way {
+            match repo.apply_three_way(&patches, args.cached, args.check)? {
+                ThreeWayApply::Recovered => return Ok(0),
+                ThreeWayApply::Merged { conflicts, modes } => {
+                    let mut err = io::stderr().lock();
+                    for (patch, mode) in patches.iter().zip(modes) {
+                        if mode == PatchMode::MissingBlob {
+                            err.write_all(
+                                b"error: repository lacks the necessary blob to perform 3-way merge.\n",
+                            )?;
+                        }
+                        if mode != PatchMode::Merged {
+                            err.write_all(b"Falling back to direct application...\n")?;
+                            continue;
+                        }
+                        let path = display_path(patch);
+                        err.write_all(b"Applied patch to '")?;
+                        err.write_all(&path)?;
+                        err.write_all(if conflicts.contains(&path) {
+                            b"' with conflicts.\n".as_slice()
+                        } else {
+                            b"' cleanly.\n"
+                        })?;
+                    }
+                    if !args.check && !conflicts.is_empty() {
+                        for path in &conflicts {
+                            err.write_all(b"U ")?;
+                            err.write_all(path)?;
+                            err.write_all(b"\n")?;
+                        }
+                        return Ok(1);
+                    }
+                }
+            }
+        } else {
+            repo.apply_patches(&patches, target, args.check)?;
+        }
     }
     if args.numstat {
         for patch in &patches {
@@ -274,7 +316,7 @@ fn apply(directory: &Path, args: &Apply, out: &mut impl Write) -> Result<()> {
         };
         pretty::diff(out, &changes)?;
     }
-    Ok(())
+    Ok(0)
 }
 
 fn display_path(patch: &FilePatch) -> Vec<u8> {

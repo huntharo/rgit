@@ -36,7 +36,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> merge [--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [-m <message>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` | Commit the resolved index or restore the original tip and checkout. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
-| `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--update-refs] <upstream> [<branch>]` | Replay the selected branch's linear commits. `--root [<branch>]` includes the root commit. Accepts `--continue`, `--skip`, and `--abort`. |
+| `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--empty=(drop\|keep\|stop)] [--update-refs] <upstream> [<branch>]` | Replay the selected branch's linear commits. `--root [<branch>]` includes the root commit. Accepts `--continue`, `--skip`, and `--abort`. See [empty replays](#empty-replays-pwr-599). |
 | `rgit -C <directory> pull --ff-only\|--no-rebase\|--rebase [<remote-or-url> [<branch>]]` | Fetch the advertised remote branch using the connected transport and integrate its exact fetched commit under the requested policy. |
 | `rgit log [-n <count>] [--oneline\|--format=<format>] [--stat\|--name-only\|--name-status\|-p] [--graph] [<revisions>...] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. See [history search](#history-search-and-patch-equivalence). |
 | `rgit show [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>]` | Display one commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
@@ -116,11 +116,47 @@ mailmap options and the quoting modes `--shell`, `--perl`, `--python` and
 | Invocation | Contract |
 | --- | --- |
 | `checkout <branch>`, `checkout -b <name> [<start>]`, `checkout -B <name> [<start>]`, `checkout --detach [<revision>]` | Switch between branches and detached commits. A unique remote fetch mapping can create a local tracking branch. Refuse conflicting edits unless forced. Untracked obstructions are preserved even with force. |
+| `checkout --orphan <new-branch> [<start-point>]`, `switch --orphan <new-branch>`, `switch -f\|--discard-changes` | Point HEAD at an unborn branch. See [orphan branches](#orphan-branches-pwr-599). |
 | `checkout [<revision>] -- <paths>...`, `checkout --ours\|--theirs -- <paths>...` | Restore the selected worktree paths from the index, a conflict stage, or a tree. Explicit tree checkout stages the selected entries. Conflict-side checkout preserves the index stages. |
 | `branch [-a\|-r] [-v\|-vv] [--list] [-i] [--format=<format>] [--sort=<key>...] [--merged [<commit>]] [--no-merged [<commit>]] [--contains [<commit>]] [--no-contains [<commit>]] [--points-at <object>] [<pattern>...]` | List matching branches with optional upstream status and bounded ancestry filters. `--format`, `--sort`, `--points-at`, `--no-contains`, `-i` and combined filters use the [reference format](#reference-formats) engine; a detached HEAD row always comes first. `-v` and `-vv` combine with every filter and sort: the engine selects and orders the rows and the verbose renderer aligns them, adds `[ahead N, behind M]` or `[gone]` (with the upstream name under `-vv`) and the subject, as C Git does. Colored verbose names are padded inside the color span; the upstream name is blue. `color.branch.<slot>` overrides are not read. `--show-current` prints the attached branch name. |
 | `branch -u <upstream> [<branch>]`, `branch --unset-upstream [<branch>]` | Replace or remove the repository-local tracking configuration through one `config.lock` publication. |
 | `branch -c\|-C\|--copy [<old>] <new>`, `branch -m\|-M [<old>] <new>` | Copy or rename a branch with its reflog and `branch.<old>.*` settings. See [branch copies](#config-queries-branch-copies-worktree-extensions-and-diff-checks-pwr-508). |
 | `branch --edit-description [<branch>]` | Edit `branch.<name>.description` in the configured editor. |
+
+### Orphan branches (PWR-599)
+
+`checkout --orphan <name> [<start-point>]` points HEAD at the unborn branch
+`refs/heads/<name>`. Without a start point the index and worktree are left
+exactly as they are; with one, the start point is projected like a detached
+checkout (local changes carry over unless they conflict). `switch --orphan
+<name>` removes the tracked files and index entries that HEAD records, keeps
+untracked files and staged new files, and refuses local changes it would lose
+unless `-f`/`--discard-changes` is given; it takes no start point. Both refuse
+an existing or invalid branch name before any write, write no reflog entry
+(the branch has no object yet), print C Git's `Switched to a new branch` line
+and support files and reftable. Both publish through the checkout journal, so
+an interrupted projection is completed by the next `checkout` or orphan
+`switch`. Like other rgit checkouts, a refused overwrite exits 128 where C Git
+exits 1, and a directory emptied by the removal is left in place.
+
+### apply --3way (PWR-599)
+
+`apply -3`/`--3way` implies `--index` unless `--cached` is given. For each
+modified file whose `index` line names a preimage blob in the object database,
+rgit applies the patch to that blob and merges the result into the index
+content with `ours`, `base` and `theirs` labels and `merge.conflictStyle`.
+New files and deletions, and files whose preimage blob is missing or whose
+patch has no `index` line, are applied directly, with C Git's `Falling back to
+direct application...` (and `repository lacks the necessary blob`) lines.
+Each merged file reports `Applied patch to '<path>' cleanly.` or `with
+conflicts.`; conflicts record stages 1-3, list `U <path>` and exit 1, and
+`--check` reports without writing the index or worktree. Modified paths must be
+in the index, and with the worktree they must match it. The whole patch is
+planned before the first write; publication uses the apply journal, so an
+interrupted apply is completed by the next `apply`. Differences: a patch that
+cannot be applied exits 128 with rgit's diagnostic, where C Git exits 1 after
+per-hunk `error:` lines; `-c merge.conflictStyle` on the command line is not
+read (repository configuration is).
 
 `@{u}` and `@{upstream}` resolve the configured upstream of the current or
 named branch. Remote upstreams use the configured fetch refspec. `@{-N}`
@@ -278,6 +314,7 @@ from C Git. Each marking invocation accepts one revision.
 
 | Invocation | Contract |
 | --- | --- |
+| `apply -3\|--3way [--index\|--cached] [-R] [--check] [<patch>...]` | Three-way apply. See [apply --3way](#apply---3way-pwr-599). |
 | `apply [--check] [--stat] [--numstat] [--index\|--cached] [-R] [-p<n>] [<patch>...]` | Read unified diffs from files or stdin. Handle text, Git binary literals and deltas, creation, deletion, explicit renames, executable mode, and symlink targets. Preserve path bytes and apply the working-tree conversion rules. Refuse unsafe components, symlinked parents, unsupported conversions, occupied destinations, and unmatched hunks. Refusals exit 128 where C Git exits 1. A path below an untracked symlink is refused for `--index` too, where C Git writes through the link. |
 | `format-patch [-o <dir>\|--stdout] [-<n>] [-n\|-N] [--cover-letter] [-v <n>] [--subject-prefix=<p>] [--rfc] [--in-reply-to=<id>] [--thread[=shallow\|deep]\|--no-thread] [-s] [--base=<commit>] [--zero-commit] [--no-stat] [--[no-]signature[=<s>]] [<base>..<tip>\|<revision>]` | Emit UTF-8 patch mail for linear history (see [patch mail series](#patch-mail-series)). By default, a single revision is the excluded base and HEAD is the tip. With a count, a single revision is the tip. |
 | `am [-3] [--keep-cr] [--scissors] [-s] [-m] [--empty=(drop\|keep\|stop)] [--continue\|--skip\|--abort\|--allow-empty] [<mbox>...]` | Replay C Git UTF-8 text patch mail while preserving authors and messages, on files refs and reftable, SHA-1 and SHA-256, from a clean starting index and tracked worktree. A stopped patch may be resolved and staged with `add`. See [patch mail series](#patch-mail-series). |
@@ -1351,6 +1388,27 @@ OID and refuses unrelated edits. A rebase that has started moving auxiliary
 refs must finish with `--continue`. Initially empty picks are kept by
 default, and ordinary picks that become empty are dropped.
 
+### Empty replays (PWR-599)
+
+`cherry-pick --empty=<mode>` and `rebase --empty=<mode>` decide what happens
+to a commit whose replayed tree equals `HEAD`. `drop` skips it, `keep` records
+an empty commit with the original message and author, and `stop` (`ask` for
+rebase, with C Git's deprecation warning) stops with `MERGE_MSG` and the usual
+stop markers, prints C Git's "The previous cherry-pick is now empty" text to
+standard error and exits 1. `rebase -i` implies `stop`, as in C Git. For
+rebase, `--empty` only applies to commits that became empty; commits that
+started empty follow `--keep-empty`. An explicit cherry-pick `--empty=drop`
+or `stop` stops on a commit that started empty. The mode is kept in the
+integration journal (`empty-drop`, `empty-keep` or `empty-stop` header
+tokens), so a stopped sequence resumes with it. At an empty stop, `--skip`
+and `--abort` behave as for a conflict. `--continue` with an index equal to
+`HEAD` stops again for cherry-pick (exit 1) and drops the commit for rebase,
+as C Git does. Unknown rebase values exit 128 with C Git's diagnostic.
+Differences: rgit does not print C Git's status block after the empty-stop
+text, nor the `dropping <commit> ... -- patch contents already upstream`
+line, and an empty rebase stop records rgit's rebase stop markers, where C Git
+also writes `CHERRY_PICK_HEAD`.
+
 `rerere [status | diff | remaining | clear | forget <pathspec>... | gc]`
 uses C Git's per-worktree `MERGE_RR` and shared `rr-cache` with the
 repository's object hash. Merge, rebase, cherry-pick and revert record and
@@ -1759,7 +1817,7 @@ boundaries are `update-index.before-publish`,
 | Invocation | Contract |
 | --- | --- |
 | `ls-files [-c] [-o] [-i] [-m] [-d] [-u] [-k] [-s] [-t\|-v] [--exclude-standard] [-x <pattern>]... [-X <file>]... [--directory [--no-empty-directory]] [--full-name] [--abbrev[=<n>]] [-z] [--eol] [<pathspec>...]` | Others, then killed paths, then index rows (cached, deleted, modified). `-t` tags rows `?`, `K`, `H`, `M` (unmerged), `S` (skip-worktree), `R` (deleted) and `C` (modified); `-v` lowercases tags of assume-unchanged entries. Paths display relative to the `-C` directory unless `--full-name`. `-i` needs `-o` or `-c` and an exclude source, with C Git's diagnostics. |
-| `cherry-pick\|revert [-n\|--no-commit] [-m\|--mainline <n>] <commit>...` | A merge needs `-m`; `-m <n>` diffs against parent `n`. A non-merge or root commit accepts only `-m 1`. A missing `-m` or parent reports C Git's `error:`/`fatal: <command> failed` lines and exits 128. `revert -m` of a merge adds C Git's "reversing changes made to <parent>" text. A pick whose result equals `HEAD` is dropped without a commit and exits 0, as rebase does; C Git stops with "The previous cherry-pick is now empty" and exits 1. `cherry-pick --empty=drop` requests that behavior explicitly and matches C Git; `--empty=keep` and `--empty=stop` are refused before any write, an unknown value exits 129, and `revert` has no `--empty`. |
+| `cherry-pick\|revert [-n\|--no-commit] [-m\|--mainline <n>] <commit>...` | A merge needs `-m`; `-m <n>` diffs against parent `n`. A non-merge or root commit accepts only `-m 1`. A missing `-m` or parent reports C Git's `error:`/`fatal: <command> failed` lines and exits 128. `revert -m` of a merge adds C Git's "reversing changes made to <parent>" text. Without `--empty`, a pick whose result equals `HEAD` is dropped without a commit and exits 0, as rebase does; C Git stops with "The previous cherry-pick is now empty" and exits 1. `cherry-pick --empty=drop\|keep\|stop` matches C Git (see [empty replays](#empty-replays-pwr-599)); an unknown value exits 129, and `revert` has no `--empty`. |
 | `merge-base [-a] <commit> <commit>...` | Best common ancestors of the first commit and a hypothetical merge of the others. |
 | `merge-base [-a] --octopus <commit>...`, `--independent <commit>...` | Folded n-way bases; the given commits not reachable from another, in first-seen order. |
 | `merge-base --fork-point <ref> [<commit>]` | Uses the reference's current value and its reflog values on files and reftable backends. Prints a best common ancestor only when it is one of those values, otherwise exits 1. A missing reference prints `No such ref: '<ref>'` and exits 128. |

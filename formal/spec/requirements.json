@@ -3900,6 +3900,66 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/cow.rs::records_round_trip_and_reject_damage"
+    },
+    "REQ-PARITY-980": {
+      "statement": "checkout --orphan keeps or projects the start point's index and worktree and switch --orphan removes tracked files while keeping untracked ones; both leave HEAD on an unborn branch without reflog entries, matching C Git on files and reftable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::orphan_checkout_and_switch_match_git"
+    },
+    "REQ-PARITY-981": {
+      "statement": "Orphan checkout and switch refuse an existing or invalid branch, a start point for switch, and local changes they would overwrite before any write.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::orphan_refuses_existing_invalid_and_dirty_requests_before_writing"
+    },
+    "REQ-PARITY-982": {
+      "statement": "An orphan checkout or switch interrupted at any publication cut is completed from its checkout journal by the next invocation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::orphan_recovers_from_every_publication_cut"
+    },
+    "REQ-PARITY-983": {
+      "statement": "apply --3way merges with the index-line preimage blobs, records conflict stages and merge.conflictStyle markers, falls back to direct application per file, and matches C Git's exit codes, diagnostics and index with and without --cached and -R.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::apply_three_way_matches_git"
+    },
+    "REQ-PARITY-984": {
+      "statement": "An apply --3way interrupted at any publication cut, including a conflicted result, is completed by the next apply invocation.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::apply_three_way_recovers_from_every_publication_cut"
+    },
+    "REQ-PARITY-985": {
+      "statement": "cherry-pick --empty=drop|keep|stop drops, records or stops on commits that become or start empty, with C Git's history, stop diagnostic, MERGE_MSG and --continue, --skip and --abort results.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::cherry_pick_empty_modes_match_git"
+    },
+    "REQ-PARITY-986": {
+      "statement": "rebase --empty=drop|keep|stop|ask, interactive or not, produces C Git's history, stops and --continue, --skip and --abort results, and rejects unknown values with C Git's diagnostic.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::rebase_empty_modes_match_git"
+    },
+    "REQ-PARITY-987": {
+      "statement": "A cherry-pick or rebase under --empty interrupted at a stop, index, reference or empty-drop cut resumes to the uninterrupted result.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::empty_mode_stops_recover_from_every_cut"
+    },
+    "REQ-PARITY-988": {
+      "statement": "Orphan checkout and switch, apply --3way, and cherry-pick and rebase --empty refuse tracked bytes changed through a live or unmapped writable APFS mapping without changing HEAD or the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::native_apfs_orphan_apply_and_empty_modes_refuse_stale_mapped_bytes"
+    },
+    "REQ-PARITY-989": {
+      "statement": "Unknown cherry-pick --empty values and revert --empty exit as C Git does, and --empty with a recovery action is refused, all before any write.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::empty_mode_arguments_match_git"
     }
   }
 }
