@@ -29,8 +29,8 @@ immediate workload-specific primer. Warm read samples follow a primer
 run, and warm mutating samples follow earlier independent copies or
 clones. Both phases share filesystem caches. The harness uses
 `wait4` for peak RSS of each command and the monotonic clock for elapsed
-time. It discards stdout and treats nonzero exit status as a failed
-sample.
+time. It treats nonzero exit status as a failed sample. Timed commands
+discard stdout except for the file and byte counts from `worktree reshare`.
 
 The partial clone and bundle residual fetch use a loopback Smart HTTP
 fixture backed by C Git. A second loopback server offers the same
@@ -329,4 +329,60 @@ python3 scripts/bench_rgit_vs_git.py --repo . --revision cec4a23 \
 python3 scripts/bench_rgit_vs_git.py --repo . --revision 4dbb678 \
   --rgit target/release/rgit --baseline-rgit /path/to/baseline-rgit \
   --operations local-clone --json .local/benchmarks/pwr552-historical-paired.json
+```
+
+## Round 4 — APFS inspection, packing and worktrees (PWR-609)
+
+Release rgit at `baf3791` (Rust 1.94.1) and C Git
+`2.56.1-dev-pwrgit.2` ran on an Apple M5 Max, arm64 macOS 27.2.1, APFS,
+with eight CPU slots reserved on a shared host. Values are medians of three
+warm, fresh-process samples in **milliseconds / MiB of peak RSS**. The
+fixture at the same revision has 467 tracked paths and one 2,891,091-byte
+pack. Host load and fixture changes limit comparisons with round 3.
+
+| Operation | rgit | C Git |
+| --- | ---: | ---: |
+| Clean `status --porcelain` | 34.5 / 12.2 | 21.4 / 8.7 |
+| Clean `diff` | 43.0 / 11.2 | 19.9 / 7.9 |
+| Local `clone --no-checkout` | 203.8 / 29.8 | 36.3 / 8.2 |
+| `pack-objects` with bitmap | 601.5 / 37.8 | 8.1 / 10.8 |
+| `pack-objects` with full walk | 1,071.5 / 39.3 | 14.7 / 12.4 |
+| `worktree add --detach` | 4,320.9 / 23.6 | 718.3 / 12.9 |
+| Live `worktree reshare` | 3,543.9 / 14.2 | No equivalent |
+
+Bitmap selection reduced rgit wall time by 44%. Both modes ran
+`pack-objects --stdout --revs --all` against the same copy repacked with
+`git repack -adbq`. The timings include pack generation. C Git was faster
+on every shared operation. Worktree creation varied most, ranging from
+3.52 to 4.93 s for rgit with `rgit.cowCheckout=always` and 0.15 to 0.73 s
+for C Git. Each reshare replaced 465 files (8,795,070 logical bytes) in
+a fresh pair of worktrees created by C Git. C Git checked the linked
+worktree for changes after each add and reshare.
+
+### Warm inspection with 50,000 tracked files
+
+The synthetic worktree had staged, modified and untracked paths. Its
+4,578,089-byte index crosses the [slab reader](decisions/0009-slab-index-reader.md)
+threshold for concurrent checksum verification. Both rgit configurations
+use that reader. The default primes a 4,949,939-byte APFS generation
+sidecar and checks directory entries with `getattrlistbulk`. The second
+run sets `rgit.apfsGenCache=never`, leaving the sidecar unused. Primer
+output matched C Git byte for byte in both configurations.
+
+| Operation (ms / MiB) | rgit default | rgit cache disabled | C Git alongside default | C Git alongside disabled |
+| --- | ---: | ---: | ---: | ---: |
+| `status --porcelain=v1` | 935.4 / 61.3 | 2,874.3 / 30.5 | 261.6 / 19.1 | 286.6 / 19.1 |
+| `diff --name-only` | 1,783.0 / 48.7 | 3,578.7 / 17.4 | 43.1 / 19.2 | 42.6 / 19.2 |
+
+The warm generation cache sped up status by 3.1× and diff by 2.0× at a
+cost of about 31 MiB additional peak RSS per command. C Git uses its stat
+cache in both runs. The two C Git columns show run-to-run variation.
+
+```sh
+python3 scripts/bench_rgit_vs_git.py --repo . --revision baf3791 \
+  --operations status diff local-clone pack-bitmap pack-walk worktree-add reshare \
+  --samples 3 --json .local/benchmarks/pwr609-round4.json
+python3 scripts/bench_rgit_vs_git.py --synthetic-files 50000 \
+  --synthetic-configs stock no-gen --status-variants status diff \
+  --require-same-output --samples 3 --json .local/benchmarks/pwr609-slab.json
 ```

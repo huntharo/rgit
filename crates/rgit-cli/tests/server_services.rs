@@ -120,6 +120,7 @@ esac
     Ok(path)
 }
 
+// upstream=t5702
 #[test]
 fn git_and_rgit_clients_transfer_across_versions_hashes_and_ref_backends() -> Result {
     let root = tempfile::tempdir()?;

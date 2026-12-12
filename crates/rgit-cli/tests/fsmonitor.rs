@@ -35,6 +35,7 @@ fn check(repo: &Path, args: &[&str], want: &[u8]) -> Result {
     Ok(())
 }
 
+// upstream=t7527
 #[test]
 fn daemon_framing_timeouts_and_unavailability_keep_status_and_diff_complete() -> Result {
     let fixture = fixture()?;

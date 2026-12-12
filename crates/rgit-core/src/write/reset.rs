@@ -211,8 +211,24 @@ impl LocalRepository {
         self.preflight()?;
         let head = self.head()?;
         let old = self.head_oid(&head)?;
-        let id = self.resolve_commit(revision)?;
-        self.sync_object(id)?;
+        // Like Git, resetting an unborn HEAD targets the empty tree and
+        // leaves the branch unborn; a soft reset has nothing to change.
+        if old.is_none() && mode == ResetMode::Keep {
+            return Err(Error::UnsupportedCapability(
+                "reset --keep requires a valid HEAD",
+            ));
+        }
+        let unborn = old.is_none() && revision == HEAD;
+        if unborn && mode == ResetMode::Soft {
+            return Ok(());
+        }
+        let id = if unborn {
+            None
+        } else {
+            let id = self.resolve_commit(revision)?;
+            self.sync_object(id)?;
+            Some(id)
+        };
         let wt = if mode == ResetMode::Soft {
             None
         } else {
@@ -239,10 +255,11 @@ impl LocalRepository {
         let snapshot = wt.map(|_| IndexSnapshot::read(&self.git)).transpose()?;
         let checkout = if let (Some(snapshot), Some(wt)) = (&snapshot, wt) {
             let db = self.store.object_database().map_err(boxed)?;
-            let target = if matches!(mode, ResetMode::Hard | ResetMode::Keep) {
-                self.reset_tree(&db, id)?
-            } else {
-                self.tree(Some(id))?
+            let target = match (mode, id) {
+                (ResetMode::Hard | ResetMode::Keep, Some(commit)) => {
+                    self.reset_tree(&db, commit)?
+                }
+                _ => self.tree(id)?,
             };
             let input = snapshot.decode_for_projection(self, sparse.is_some())?;
             let entries = input.entries;
@@ -321,27 +338,37 @@ impl LocalRepository {
         } else {
             None
         };
+        let publish_index = || -> Result<(), Error> {
+            let Some((bytes, plan)) = &checkout else {
+                return Ok(());
+            };
+            let mut lock = LockFile::acquire_at(&self.git, b"index")?;
+            let snapshot = snapshot
+                .as_ref()
+                .ok_or(WorkflowError::Malformed("missing reset index snapshot"))?;
+            snapshot.confirm(&self.git)?;
+            lock.write_all(bytes)?;
+            lock.sync_content()?;
+            failpoint("reset.before-worktree")?;
+            lock.confirm_ownership()?;
+            if let (Some(wt), Some(plan)) = (wt, plan) {
+                plan.apply(wt)?;
+            }
+            failpoint("reset.after-worktree")?;
+            lock.publish_synced()?;
+            failpoint("reset.after-index")
+        };
+        let Some(id) = id else {
+            // HEAD is held, but never written, so it stays unborn.
+            let guard = self.worktrees_lock()?;
+            let head_lock = LockFile::acquire_at(&self.git, HEAD)?;
+            self.check_head(&head, None)?;
+            guard.confirm_ownership()?;
+            head_lock.confirm_ownership()?;
+            return publish_index();
+        };
         if let Some(stack) = self.store.transport_reftable()? {
-            return self.reset_reftable(&stack, &head, old, id, || {
-                let Some((bytes, plan)) = &checkout else {
-                    return Ok(());
-                };
-                let mut lock = LockFile::acquire_at(&self.git, b"index")?;
-                let snapshot = snapshot
-                    .as_ref()
-                    .ok_or(WorkflowError::Malformed("missing reset index snapshot"))?;
-                snapshot.confirm(&self.git)?;
-                lock.write_all(bytes)?;
-                lock.sync_content()?;
-                failpoint("reset.before-worktree")?;
-                lock.confirm_ownership()?;
-                if let (Some(wt), Some(plan)) = (wt, plan) {
-                    plan.apply(wt)?;
-                }
-                failpoint("reset.after-worktree")?;
-                lock.publish_synced()?;
-                failpoint("reset.after-index")
-            });
+            return self.reset_reftable(&stack, &head, old, id, publish_index);
         }
         let signature = self.log_identity()?;
         let orig = read(&self.git, b"ORIG_HEAD", 4096)?;

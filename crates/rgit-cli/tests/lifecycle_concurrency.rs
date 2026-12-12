@@ -90,6 +90,7 @@ enum HeadShape {
     Detached,
 }
 
+// upstream=t7516
 fn preexisting_ref_lock_refuses_commit(driver: Driver) -> Result {
     if driver::lacks(driver, &["commit"], "preexisting_ref_lock_refuses_commit") {
         return Ok(());
@@ -176,6 +177,7 @@ both_drivers!(
 // ---------------------------------------------------------------------------
 // Live competing rgit writers (failpoint pause; rgit only).
 
+// upstream=t7516
 /// Two commits race on one branch: the first holds the ref lock (paused at
 /// `commit.ref-locked`); the second is refused with exit 128, never reaches
 /// the pause, and leaves the ref and the first writer's lock untouched.

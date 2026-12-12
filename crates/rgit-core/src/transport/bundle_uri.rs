@@ -698,6 +698,7 @@ mod tests {
         assert!(validate("https://[::1]:4400/seed%2Ebundle").is_ok());
     }
 
+    // upstream=t5750
     #[test]
     fn list_validates_every_uri_before_selection_and_orders_tokens() -> Result<(), Error> {
         let list = |records: &[&str]| {
