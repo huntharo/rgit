@@ -9,7 +9,7 @@ use std::{
 
 use super::{
     Error, HashKind, ObjectKind, Oid,
-    loose::{checksum, inflate, inflate_buffered, inflate_stream},
+    loose::{checksum, inflate_buffered, inflate_stream},
     odb::OBJECT_LIMIT,
 };
 use crate::fsx::Anchor;
@@ -364,8 +364,14 @@ impl Default for DecodeBuffers {
 
 impl DecodeBuffers {
     fn inflate(&mut self, start: usize, size: usize) -> Result<Vec<u8>, Error> {
+        let compressed = std::mem::take(&mut self.compressed);
+        let result = self.inflate_bytes(&compressed[start..], size);
+        self.compressed = compressed;
+        result
+    }
+
+    fn inflate_bytes(&mut self, mut input: &[u8], size: usize) -> Result<Vec<u8>, Error> {
         self.stream.reset(true);
-        let mut input = &self.compressed[start..];
         let data = if size <= 128 * 1024 {
             // Small indexed records have a bounded declared size. Give zlib
             // the final buffer plus one byte to detect excess output.
@@ -398,24 +404,21 @@ impl DecodeBuffers {
     }
 }
 
-pub(crate) struct CompressedRecord {
+pub(crate) struct CompressedRecord<'a> {
+    offset: u64,
     pub(super) kind: Kind,
     pub(super) size: usize,
-    bytes: Vec<u8>,
+    bytes: &'a [u8],
     data_offset: usize,
 }
 
-impl CompressedRecord {
-    pub(super) fn inflate(&self) -> Result<(Kind, Vec<u8>), Error> {
-        let data = inflate(self.data(), self.size)?;
-        if data.len() != self.size {
-            return Err(Error::Malformed("pack entry size"));
-        }
-        Ok((self.kind, data))
+impl CompressedRecord<'_> {
+    pub(super) fn inflate(&self, decode: &mut DecodeBuffers) -> Result<(Kind, Vec<u8>), Error> {
+        Ok((self.kind, decode.inflate_bytes(self.data(), self.size)?))
     }
 
     pub(super) fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes
     }
 
     pub(super) fn data(&self) -> &[u8] {
@@ -527,10 +530,14 @@ impl Pack {
         Ok((kind, data))
     }
 
-    pub(super) fn read_compressed(&mut self, entry: Entry) -> Result<CompressedRecord, Error> {
-        let mut bytes = Vec::new();
-        let (kind, size, data_offset) = self.read_record(entry, &mut bytes)?;
+    pub(super) fn read_compressed<'a>(
+        &mut self,
+        entry: Entry,
+        bytes: &'a mut Vec<u8>,
+    ) -> Result<CompressedRecord<'a>, Error> {
+        let (kind, size, data_offset) = self.read_record(entry, bytes)?;
         Ok(CompressedRecord {
+            offset: entry.offset,
             kind,
             size,
             bytes,

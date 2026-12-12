@@ -3961,6 +3961,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/perf_bitmap_clone_diff.rs::parallel_indexed_clone_preserves_all_pack_records"
     },
+    "REQ-PERF-960": {
+      "statement": "Full SHA-1 and SHA-256 pack selections preserve the original verified compressed entries and pass C Git strict indexing and full fsck with and without bitmap selection.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::verbatim_full_selection_and_upload"
+    },
+    "REQ-PERF-961": {
+      "statement": "A repack with additional loose objects preserves the original compressed records of a closed indexed pack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::verbatim_full_selection_and_upload"
+    },
+    "REQ-PERF-962": {
+      "statement": "An unfiltered upload of a packed history with ofs-delta negotiated preserves the selected source pack bytes for OFS and REF deltas.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::verbatim_full_selection_and_upload"
+    },
+    "REQ-PERF-963": {
+      "statement": "Partial packs adjust delta base distances and materialize a blob if its base was excluded. Disabling delta or object reuse bypasses the corresponding source records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::partial_selection_and_reuse_controls"
+    },
+    "REQ-PERF-964": {
+      "statement": "A thin pack using a negative revision can reference a receiver blob and passes C Git strict repair and full fsck in both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::thin_pack_uses_an_excluded_base_and_round_trips"
+    },
+    "REQ-PERF-965": {
+      "statement": "Damaged source indexes and packs fail before pack-objects emits a stream in bitmap and full-walk modes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::corrupt_source_fails_before_output"
+    },
+    "REQ-PERF-966": {
+      "statement": "A valid index checksum alone cannot authorize reuse of a record with an incorrect CRC or object ID.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/store/odb.rs::reuse_checks_crc_and_identity_even_with_a_valid_index_digest"
+    },
+    "REQ-PERF-967": {
+      "statement": "Worktree patches and NUL-delimited names against the index and HEAD match C Git for clean, staged, modified, deleted, type-changed, CRLF and ident-converted files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::worktree_diff_matches_git"
+    },
+    "REQ-PERF-968": {
+      "statement": "Worktree diff preserves C Git output after applying the configured clean filter to tracked bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::clean_filter_diff_matches_git"
+    },
+    "REQ-PERF-969": {
+      "statement": "Warm APFS index and HEAD diffs skip clean tracked file opens, detect same-size edits with zero live write generation and after final unmap, and leave the index and verified baseline intact.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_pack_reuse_and_apfs_diff.rs::native_apfs_diff_live_and_final_unmap"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",

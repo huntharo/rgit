@@ -505,16 +505,24 @@ impl Repository {
             old = baseline?;
             if matches!(source, IndexToWorktree | TreeToWorktree(_)) {
                 let anchor = self.worktree_anchor()?;
-                let mut worktree = WorktreeRead::new_rows(
+                // Share status's held-directory metadata walk. Opening each
+                // ancestor from the root for every leaf directory dominated
+                // warm APFS diffs even when no tracked file was opened.
+                let mut worktree = WorktreeRead::new_lazy(
                     self,
                     &anchor,
                     &common,
-                    view.iter(),
-                    std::iter::empty(),
+                    view.iter()
+                        .filter(|entry| entry.path.ends_with(b".gitattributes"))
+                        .map(EntryRef::to_index_entry),
                 )?;
                 worktree.enable_diff_warnings();
                 worktree.set_monitor(crate::fsmonitor::refresh(self, &git, view.fsmonitor()));
                 let from_index = matches!(source, IndexToWorktree);
+                // Merge sorted baseline paths with borrowed index rows.
+                // Elide clean pairs on both sides, retaining copy sources
+                // when requested and all rows needing gitlink inspection.
+                let mut baseline = std::mem::take(&mut old).into_iter().peekable();
                 let mut working = Vec::new();
                 let mut unstaged = Vec::new();
                 #[cfg(target_os = "macos")]
@@ -527,6 +535,13 @@ impl Repository {
                     .enumerate()
                     .filter(|(_, entry)| selected(entry.path))
                 {
+                    while baseline
+                        .peek()
+                        .is_some_and(|row| row.path.as_slice() < entry.path)
+                    {
+                        old.extend(baseline.next());
+                    }
+                    let before = baseline.next_if(|row| row.path == entry.path);
                     let observed =
                         if entry.stage == 0 && entry.mode == GITLINK && !entry.intent_to_add {
                             let ignore = gitlink_ignore(
@@ -538,6 +553,7 @@ impl Repository {
                             if ignore == IgnoreSubmodules::All {
                                 if !from_index {
                                     working.push(entry.to_index_entry());
+                                    old.extend(before);
                                 }
                                 continue;
                             }
@@ -572,6 +588,18 @@ impl Repository {
                             }
                         }
                     };
+                    if change.is_none()
+                        && entry.stage == 0
+                        && !entry.intent_to_add
+                        && entry.mode != GITLINK
+                        && !request.similarity.copies_harder
+                        && before
+                            .as_ref()
+                            .is_some_and(|row| row.mode == entry.mode && row.id == entry.id)
+                    {
+                        continue;
+                    }
+                    old.extend(before);
                     if entry.stage != 0 && matches!(source, TreeToWorktree(_)) {
                         // Against a tree, Git compares an unmerged path's
                         // worktree file like any other; a missing file is a
@@ -627,6 +655,7 @@ impl Repository {
                         working.push(entry.to_index_entry());
                     }
                 }
+                old.extend(baseline);
                 if from_index {
                     if request.similarity.copies_harder
                         && unstaged.iter().any(|(_, code)| *code == b'A')
@@ -1726,6 +1755,13 @@ impl<'a> WorktreeRead<'a> {
     fn is_raw(&mut self, path: &[u8]) -> Result<bool, Error> {
         crate::inspection::validate_path(path)?;
         self.ensure_metadata(path)?;
+        // A missing tracked parent has no metadata to consult. Let the
+        // ordinary anchored read classify the deletion.
+        if let Some(end) = path.iter().rposition(|&byte| byte == b'/')
+            && !self.snapshot.is_scanned(&path[..end])
+        {
+            return Ok(false);
+        }
         let attrs = self.snapshot.attributes(path)?;
         Ok(!matches!(
             attrs.get(b"filter".as_slice()),

@@ -544,6 +544,15 @@ fn prepare(
     if request.shallow != boundaries {
         known.clear();
     }
+    if tags.is_empty()
+        && request.filter.is_none()
+        && request.shallow.is_empty()
+        && boundaries.is_empty()
+        && !crate::transport::promisor::configured(&repo.inner)
+        && let Some(bytes) = reuse_upload(repo, request, &known, cancel)?
+    {
+        return Ok(Pack { bytes, boundaries });
+    }
     let bytes = push::encode_pack(
         repo,
         request.wants.iter().copied(),
@@ -559,6 +568,100 @@ fn prepare(
         cancel,
     )?;
     Ok(Pack { bytes, boundaries })
+}
+
+/// An unfiltered clone or a covered bitmap subtraction has a closed
+/// selection before encoding. Keep the negotiated walker for shallow,
+/// filtered, tagged and non-bitmap incremental transfers.
+fn reuse_upload(
+    repo: &Repository,
+    request: &Request,
+    known: &BTreeSet<Oid>,
+    cancel: &Cancellation,
+) -> Result<Option<Vec<u8>>, Error> {
+    use store::pack::write::{HEADER, PackWriter};
+    const MAX_OBJECTS: usize = 262_144;
+    let hash = repo.object_hash();
+    let db = repo.inner.local_object_database()?;
+    let mut reader = ReadSession::new(&db);
+    let bitmap = if repo.config_bool("pack.usebitmaps")? != Some(false) {
+        store::bitmap::objects(
+            &repo.inner.shared().sub(b"objects")?,
+            &db,
+            hash,
+            &request.wants.iter().copied().collect::<Vec<_>>(),
+            &known.iter().copied().collect::<Vec<_>>(),
+            store::bitmap::Query::Transfer,
+        )?
+    } else {
+        None
+    };
+    let mut ids = BTreeSet::new();
+    let mut blobs = BTreeSet::new();
+    if let Some(rows) = bitmap {
+        ids.extend(rows.into_iter().map(|(_, id)| id));
+    } else if known.is_empty() && reader.has_indexed_pack()? {
+        let mut todo: Vec<_> = request.wants.iter().map(|&id| (id, None)).collect();
+        let mut edges = 0;
+        let mut remaining = wire::MAX_PACK;
+        while let Some((id, kind)) = todo.pop() {
+            cancel.check()?;
+            if !ids.insert(id) {
+                continue;
+            }
+            if ids.len() > MAX_OBJECTS {
+                return Err(Error::Protocol("transfer pack exceeds object count limit"));
+            }
+            // Blobs have no outgoing edges. Verify the type hint when
+            // encoding so a malformed tree cannot truncate the walk.
+            if kind == Some(ObjectKind::Blob) {
+                blobs.insert(id);
+                continue;
+            }
+            let object = reader.read(id)?;
+            remaining = remaining
+                .checked_sub(object.data.len())
+                .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
+            let links = crate::transport::quarantine::links(hash, &object)?;
+            edges += links.len();
+            if edges > 4_000_000 {
+                return Err(Error::Protocol("transfer pack exceeds object link limit"));
+            }
+            todo.extend(links.into_iter().map(|(id, kind)| (id, Some(kind))));
+        }
+    } else {
+        return Ok(None);
+    }
+    if ids.len() > MAX_OBJECTS {
+        return Err(Error::Protocol("transfer pack exceeds object count limit"));
+    }
+    let mut pack = HEADER.to_vec();
+    pack.extend_from_slice(&(ids.len() as u32).to_be_bytes());
+    let mut writer = PackWriter::new(pack, (wire::MAX_PACK - hash.byte_len()) as u64);
+    if !request.ofs_delta {
+        writer = writer.without_deltas();
+    }
+    let mut remaining = wire::MAX_PACK;
+    let mut account = |id, object: &store::odb::Object| {
+        cancel.check()?;
+        if object.kind != ObjectKind::Blob && blobs.contains(&id) {
+            return Err(Error::Protocol("transfer expected a blob"));
+        }
+        remaining = remaining
+            .checked_sub(object.data.len())
+            .ok_or(Error::Protocol("transfer pack exceeds inflated size limit"))?;
+        Ok::<_, Error>(())
+    };
+    let reused = reader.reuse_selected(&ids, &mut writer, true, &mut account)?;
+    for &id in ids.difference(&reused) {
+        let object = reader.read(id)?;
+        account(id, &object)?;
+        writer.add(id, object)?;
+    }
+    let (mut bytes, _, _) = writer.finish()?;
+    let digest = store::loose::checksum(hash, bytes.as_slice())?;
+    bytes.extend_from_slice(digest.as_bytes());
+    Ok(Some(bytes))
 }
 
 fn write_shallows(out: &mut impl Write, old: &Boundaries, new: &Boundaries) -> Result<(), Error> {

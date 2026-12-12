@@ -1330,7 +1330,7 @@ redirects, crash visibility, and pack and ref limits.
 | `verify-pack [-v \| -s] <idx-or-pack>...` | Decode pack v2 and verify its trailer, object IDs and each index v2 CRC. Verbose output includes physical record sizes and delta bases. Both report modes include a chain-depth histogram and perform full verification. |
 | `index-pack [--stdin [--fix-thin]] [-v] [-o <idx>] [--strict] [<pack>]` | Validate and index a self-contained pack. Stdin is spooled to private storage. Without an explicit pack path, stdin publishes a content-addressed pack under `objects/pack`. `--fix-thin` reads missing REF_DELTA bases from the object database and appends them as full objects, so the published pack is self-contained. `-v` is accepted; no progress is printed. Standalone file indexing defaults to SHA-1. An existing read-only pack index can be atomically replaced on supported Windows filesystems. |
 | `unpack-objects [-n] [-q] [-r] [--strict]` | Check stdin and resolve both delta forms before writing loose objects. REF_DELTA bases can come from the existing object database. Dry-run validates without writing. `-r` writes every object that decodes, skipping damaged records and unresolvable deltas, then still exits 128 for a damaged pack. |
-| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--thin] [--delta-base-offset] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
+| `pack-objects (--stdout \| <base-name>) [--revs] [--all] [--thin] [--delta-base-offset] [--no-reuse-delta] [--no-reuse-object] [-q]` | Read object IDs or revision lines from stdin. Revision mode selects the reachable objects, with `--all` including refs. Write a pack v2 stream or a named pack and index v2 pair. `--delta-base-offset` enables bounded OFS_DELTA selection. `--thin` (with `--stdout --revs`) may emit REF_DELTA records against blobs and trees of each excluded `^` commit without sending those bases. |
 | `multi-pack-index write [--[no-]bitmap] [--preferred-pack=<pack>]\|verify` | Write a standalone MIDX from physical pack indexes or check its mappings against the packs and indexes. Without a bitmap or preferred pack the MIDX is v2, which Git 2.54 or later can verify. `--bitmap` writes a v1 MIDX with an embedded reverse index (RIDX) and a `multi-pack-index-<checksum>.bitmap` that C Git reads. |
 | `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
 
@@ -1343,6 +1343,17 @@ publication uses a synced pack before an index becomes visible. Loose object
 publication is immutable and can be retried with the same stream after an
 interruption. See [Git's pack format](https://git-scm.com/docs/gitformat-pack)
 and [decision 0003](decisions/0003-local-write-lifecycle.md).
+
+`pack-objects`, ordinary repacks and unfiltered uploads can copy compressed
+records from a local v2 index and pack. The reader checks both file digests,
+the exact record CRC, the zlib stream and the reconstructed object ID.
+A reused delta needs a base in the source pack and earlier in the output.
+The writer updates relative offsets or uses a base ID when the receiver
+does not accept offsets. Records without a usable index or base follow
+ordinary object encoding. `--no-reuse-delta` restricts copying to full
+objects and `--no-reuse-object` disables both forms. Upload reuse covers
+full clones and bitmap selections without shallow boundaries, filtering,
+extra annotated tags or promisor objects.
 
 `rev-list --objects` lists commits and their reachable objects. `--count`
 includes those objects in the total. For symmetric ranges, `--left-right`

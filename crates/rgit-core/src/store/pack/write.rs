@@ -110,6 +110,7 @@ impl<W: Write> PackWriter<W> {
 
     pub(crate) fn without_deltas(mut self) -> Self {
         self.delta = false;
+        self.offset_deltas = false;
         self
     }
 
@@ -149,7 +150,7 @@ impl<W: Write> PackWriter<W> {
     pub(in crate::store) fn reuse_record(
         &mut self,
         id: Oid,
-        record: &CompressedRecord,
+        record: &CompressedRecord<'_>,
         base: Option<(Oid, u8)>,
     ) -> Result<Option<u8>, Error> {
         if self.entries.contains_key(&id) {
@@ -165,12 +166,23 @@ impl<W: Write> PackWriter<W> {
         let Some(&(offset, _)) = self.entries.get(&base) else {
             return Ok(None);
         };
-        if matches!(record.kind, Kind::Reference(_)) {
+        if matches!(record.kind, Kind::Reference(_))
+            || self.offset_deltas
+                && matches!(record.kind, Kind::Offset(source)
+                if record.offset - source == self.offset - offset)
+        {
             self.write_record(id, record.bytes())?;
         } else {
             let mut bytes = Vec::with_capacity(record.bytes().len());
-            object_header(&mut bytes, 6, record.size);
-            offset_bytes(&mut bytes, self.offset - offset);
+            // OFS distances are relative to this output, and peers
+            // without ofs-delta must receive a base ID instead.
+            if self.offset_deltas {
+                object_header(&mut bytes, 6, record.size);
+                offset_bytes(&mut bytes, self.offset - offset);
+            } else {
+                object_header(&mut bytes, 7, record.size);
+                bytes.extend_from_slice(base.as_bytes());
+            }
             bytes.extend_from_slice(record.data());
             self.write_record(id, &bytes)?;
         }

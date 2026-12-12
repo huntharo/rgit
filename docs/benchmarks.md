@@ -386,3 +386,49 @@ python3 scripts/bench_rgit_vs_git.py --synthetic-files 50000 \
   --synthetic-configs stock no-gen --status-variants status diff \
   --require-same-output --samples 3 --json .local/benchmarks/pwr609-slab.json
 ```
+
+## Round 4b — verified pack reuse and APFS diff (PWR-614)
+
+Release builds of `18c6912` and the PWR-614 changes ran against the same
+fixtures on an Apple M5 Max using arm64 macOS 27.2.1, APFS, Rust 1.94.1
+and C Git `2.56.1-dev-pwrgit.2`. Eight CPU slots were reserved on the
+shared host. Each cell is the median of five warm, fresh-process samples
+in **milliseconds / MiB of peak RSS**. The change column compares elapsed
+time with the paired baseline.
+
+| Operation | Before | After | C Git | Elapsed change |
+| --- | ---: | ---: | ---: | ---: |
+| Pack with bitmap | 686.4 / 38.8 | 469.8 / 26.6 | 8.9 / 10.9 | −31.6% |
+| Pack with full walk | 1,176.7 / 39.9 | 968.4 / 26.8 | 16.1 / 12.4 | −17.7% |
+| 50,000-file status | 871.5 / 62.7 | 909.6 / 53.5 | 228.0 / 19.1 | +4.4% |
+| 50,000-file diff | 1,428.3 / 49.0 | 617.4 / 41.2 | 39.9 / 19.2 | −56.8% |
+
+Both pack modes ran `pack-objects --stdout --revs --all` on a copy of
+`18c6912` repacked by C Git with `repack -adbq`. Reuse avoids recompression.
+The reader still inflates records, reconstructs deltas and verifies each
+object ID in addition to checking the pack digest and record CRCs.
+Full traversal also pays for revision enumeration. C Git remained faster
+in both modes. The CLI tests check emitted streams with C Git's strict
+indexer and full fsck and compare complete pack bytes when the original
+encoding and order can be retained.
+
+The synthetic fixture had a 4,578,089-byte index and a 4,949,939-byte
+generation cache. For both builds, the primer output of
+`status --porcelain=v1` and `diff --name-only` matched C Git byte for byte.
+Diff was 2.31× faster after switching directory metadata reads to the
+held-parent walk used by status. Both commands now borrow cached paths
+from the sidecar image. Status used 9.2 MiB less peak RSS and had a slower
+median. Its samples ranged from 858 to 1,017 ms before and 672 to 1,091 ms
+after on this shared host.
+
+With the baseline binary saved as `.local/pwr614/before`, the commands were
+
+```sh
+python3 scripts/bench_rgit_vs_git.py --repo . --revision 18c6912 \
+  --operations pack-bitmap pack-walk --baseline-rgit .local/pwr614/before \
+  --samples 5 --require-same-output --json .local/pwr614/pack.json
+python3 scripts/bench_rgit_vs_git.py --synthetic-files 50000 \
+  --synthetic-configs stock --status-variants status diff \
+  --baseline-rgit .local/pwr614/before --samples 5 --require-same-output \
+  --json .local/pwr614/slab.json
+```

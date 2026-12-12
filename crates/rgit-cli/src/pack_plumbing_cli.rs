@@ -88,6 +88,10 @@ pub(crate) struct PackObjects {
     all: bool,
     #[arg(long)]
     delta_base_offset: bool,
+    #[arg(long)]
+    no_reuse_delta: bool,
+    #[arg(long)]
+    no_reuse_object: bool,
     #[arg(long, requires_all = ["stdout", "revs"])]
     thin: bool,
     #[arg(long, overrides_with = "no_use_bitmap_index")]
@@ -187,6 +191,8 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                     revisions: args.revs,
                     all: args.all,
                     delta_base_offset: args.delta_base_offset,
+                    no_reuse_delta: args.no_reuse_delta,
+                    no_reuse_object: args.no_reuse_object,
                     thin: args.thin,
                     no_bitmap: args.no_use_bitmap_index
                         || (!args.use_bitmap_index

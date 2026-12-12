@@ -69,6 +69,8 @@ pub struct PackOptions {
     pub revisions: bool,
     pub all: bool,
     pub delta_base_offset: bool,
+    pub no_reuse_delta: bool,
+    pub no_reuse_object: bool,
     /// Delta against objects of excluded (`^`) revisions without sending them.
     pub thin: bool,
     /// Force revision enumeration through the ordinary walk.
@@ -460,7 +462,14 @@ impl Repository {
         } else if !options.delta_base_offset {
             writer = writer.without_deltas();
         }
-        for id in ids {
+        let reused = if options.no_reuse_object {
+            BTreeSet::new()
+        } else {
+            read.reuse_selected(&ids, &mut writer, !options.no_reuse_delta, |_, _| {
+                Ok::<_, Error>(())
+            })?
+        };
+        for &id in ids.difference(&reused) {
             writer.add(id, read.read(id)?)?;
         }
         let (mut data, _, entries) = writer.finish()?;

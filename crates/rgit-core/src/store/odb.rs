@@ -435,7 +435,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         mut slot: usize,
         mut entry: Entry,
         mut cache: Option<&mut ResolvedBases>,
-        mut first_record: Option<&CompressedRecord>,
+        mut first_record: Option<&CompressedRecord<'_>>,
         limit: usize,
     ) -> Result<Resolved, CatalogError> {
         let mut visited = BTreeSet::new();
@@ -459,7 +459,7 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
                 return Err(Error::DeltaCycle.into());
             }
             let (kind, data) = match record {
-                Some(record) => record.inflate()?,
+                Some(record) => record.inflate(catalog.decode.get_or_insert_default())?,
                 None => catalog.read(
                     slot,
                     entry,
@@ -648,6 +648,12 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(result)
     }
 
+    pub(crate) fn has_indexed_pack(&mut self) -> Result<bool, Error> {
+        self.with_catalog(|_, catalog| {
+            Ok(catalog.is_some_and(|c| c.slots.iter().any(|slot| slot.has_index)))
+        })
+    }
+
     /// Reuse records from the same opened catalog whose physical entries
     /// were verified by pack_inventory. A base must already be in the output
     /// so a record can never introduce an external or forward dependency.
@@ -656,46 +662,137 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         selected: &BTreeSet<Oid>,
         writer: &mut pack::write::PackWriter<W>,
     ) -> Result<BTreeSet<Oid>, crate::Error> {
-        let mut reused = BTreeMap::new();
+        if let Some(Some(catalog)) = &self.catalog
+            && !catalog.verified
+        {
+            return Err(Error::Malformed("pack catalog was not verified").into());
+        }
+        self.reuse_selected(selected, writer, true, |_, _| Ok(()))
+    }
+
+    /// Plan in physical order before emitting anything, so a disappearing
+    /// pack can restart catalog discovery without duplicating output. MIDX
+    /// offsets alone cannot establish a CRC or an exact record boundary.
+    fn reuse_plan(&mut self, selected: &BTreeSet<Oid>) -> Result<Vec<(usize, Entry)>, Error> {
+        self.with_catalog(|db, catalog| {
+            let mut plan = Vec::new();
+            let Some(catalog) = catalog else {
+                return Ok(plan);
+            };
+            if !db.replacements.is_empty() || catalog.slots.is_empty() {
+                return Ok(plan);
+            }
+            // Preserve loose precedence, but check an absent fanout only
+            // once per prefix in the sorted selection.
+            let mut fanout = None;
+            for &id in selected {
+                if !catalog.verified {
+                    let first = id.as_bytes()[0];
+                    if fanout.is_none_or(|(prefix, _)| prefix != first) {
+                        let path = format!("{first:02x}");
+                        let present = db
+                            .objects
+                            .lstat(path.as_bytes())
+                            .map_err(Error::from)?
+                            .is_some();
+                        fanout = Some((first, present));
+                    }
+                    if matches!(fanout, Some((_, true)))
+                        && db
+                            .objects
+                            .lstat(&loose_path(id)?)
+                            .map_err(Error::from)?
+                            .is_some()
+                    {
+                        continue;
+                    }
+                }
+                if let Some((slot, entry)) = catalog.lookup(id)?
+                    && catalog.index(slot)?.is_some()
+                {
+                    catalog.open_pack(slot)?;
+                    plan.push((slot, entry));
+                }
+            }
+            plan.sort_unstable_by_key(|(slot, entry)| (*slot, entry.offset));
+            Ok(plan)
+        })
+    }
+
+    /// Share the checked compressed bytes between verification and output.
+    /// A pack/index digest and CRC protect framing, but even a self-consistent
+    /// index must not be trusted to assign an object ID. Reconstruct and hash
+    /// each candidate with the bounded base cache, without recompressing it.
+    pub(crate) fn reuse_selected<W: std::io::Write, E: From<Error> + From<crate::Error>>(
+        &mut self,
+        selected: &BTreeSet<Oid>,
+        writer: &mut pack::write::PackWriter<W>,
+        deltas: bool,
+        mut account: impl FnMut(Oid, &Object) -> Result<(), E>,
+    ) -> Result<BTreeSet<Oid>, E> {
+        let mut plan = self.reuse_plan(selected)?;
         let Some(Some(catalog)) = self.catalog.as_mut() else {
             return Ok(BTreeSet::new());
         };
-        if !catalog.verified {
-            return Err(Error::Malformed("pack catalog was not verified").into());
-        }
+        let mut reused = BTreeMap::new();
         let mut cache = ResolvedBases::default();
-        for slot in 0..catalog.slots.len() {
-            for entry in catalog.pack_order(slot).map_err(Error::from)? {
-                let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
-                if !selected.contains(&id) || reused.contains_key(&id) {
-                    continue;
+        // A REF_DELTA can precede its base. Defer it and its descendants
+        // until the base is emitted. Depth and verification bound retries.
+        let mut pending = BTreeMap::<Oid, Vec<(usize, Entry)>>::new();
+        let mut compressed = Vec::new();
+        plan.reverse();
+        while let Some((slot, entry)) = plan.pop() {
+            let id = entry.oid.ok_or(Error::Malformed("missing indexed ID"))?;
+            let record = catalog
+                .open_pack(slot)
+                .map_err(Error::from)?
+                .read_compressed(entry, &mut compressed)?;
+            let base = match record.kind {
+                pack::Kind::Object(_) => None,
+                _ if !deltas => continue,
+                pack::Kind::Offset(offset) => {
+                    catalog.at(slot, offset, None).map_err(Error::from)?.oid
                 }
-                let record = catalog
-                    .open_pack(slot)
-                    .map_err(Error::from)?
-                    .read_compressed(entry)?;
-                let base = match record.kind {
-                    pack::Kind::Object(_) => None,
-                    pack::Kind::Offset(offset) => {
-                        catalog.at(slot, offset, None).map_err(Error::from)?.oid
+                pack::Kind::Reference(base) => {
+                    if catalog
+                        .index(slot)
+                        .map_err(Error::from)?
+                        .map(|index| index.find(base))
+                        .transpose()?
+                        .flatten()
+                        .is_none()
+                    {
+                        continue;
                     }
-                    pack::Kind::Reference(base) => Some(base),
-                };
-                let base = base.and_then(|id| reused.get(&id).map(|&depth| (id, depth)));
-                if base.is_some() || matches!(record.kind, pack::Kind::Object(_)) {
-                    Self::resolve_entry(
-                        Some(self.db.borrow()),
-                        catalog,
-                        slot,
-                        entry,
-                        Some(&mut cache),
-                        Some(&record),
-                        OBJECT_LIMIT,
-                    )
-                    .map_err(Error::from)?;
+                    Some(base)
                 }
-                if let Some(depth) = writer.reuse_record(id, &record, base)? {
-                    reused.insert(id, depth);
+            };
+            let dependency = if let Some(base) = base {
+                let Some(&depth) = reused.get(&base) else {
+                    if selected.contains(&base) {
+                        pending.entry(base).or_default().push((slot, entry));
+                    }
+                    continue;
+                };
+                Some((base, depth))
+            } else {
+                None
+            };
+            let verified = Self::resolve_entry(
+                Some(self.db.borrow()),
+                catalog,
+                slot,
+                entry,
+                Some(&mut cache),
+                Some(&record),
+                self.object_limit,
+            )
+            .map_err(Error::from)?;
+            if let Some(depth) = writer.reuse_record(id, &record, dependency)? {
+                account(id, &verified.object)?;
+                reused.insert(id, depth);
+                if let Some(waiting) = pending.remove(&id) {
+                    plan.extend(waiting);
                 }
             }
         }
@@ -1318,6 +1415,64 @@ mod tests {
         Ok(String::from_utf8(git(root, &["rev-parse", "HEAD"])?)?
             .trim_end()
             .to_owned())
+    }
+
+    #[test]
+    fn reuse_checks_crc_and_identity_even_with_a_valid_index_digest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for hash in ["sha1", "sha256"] {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path();
+            let commit = packed_commit(root, hash)?;
+            let db = Repository::discover(root)?.object_database()?;
+            let width = db.kind.byte_len();
+            let oid = Oid::from_hex(commit.as_bytes()).map_err(Error::from)?;
+            for bad_crc in [true, false] {
+                let mut catalog = Catalog::open(&db.objects, db.kind)?.ok_or("catalog")?;
+                let index = catalog.index(0).map_err(Error::from)?.ok_or("index")?;
+                let mut raw = index.as_bytes().to_vec();
+                let names = 8 + 256 * 4;
+                let count = index.rows().count();
+                let row = raw[names..names + count * width]
+                    .chunks_exact(width)
+                    .position(|name| name == oid.as_bytes())
+                    .ok_or("commit")?;
+                let start = names + row * width;
+                let byte = if bad_crc {
+                    names + count * width + row * 4
+                } else {
+                    start + width - 1
+                };
+                raw[byte] ^= 1;
+                let selected =
+                    Oid::from_bytes(db.kind, &raw[start..start + width]).map_err(Error::from)?;
+                let end = raw.len() - width;
+                let checksum = loose::checksum(db.kind, &raw[..end])?;
+                raw[end..].copy_from_slice(checksum.as_bytes());
+                catalog.slots[0].index = Some(Arc::new(Index::parse(db.kind, raw)?));
+                let mut reader = ReadSession::new(&db);
+                reader.catalog = Some(Some(catalog));
+                let mut writer = pack::write::PackWriter::new(Vec::new(), u64::MAX);
+                let Err(err) = reader.reuse_selected(
+                    &BTreeSet::from([selected]),
+                    &mut writer,
+                    true,
+                    |_, _| Ok::<_, crate::Error>(()),
+                ) else {
+                    return Err("corrupt index accepted".into());
+                };
+                let crate::Error::Store(error) = err else {
+                    return Err(err.into());
+                };
+                if bad_crc {
+                    assert!(matches!(*error, Error::Checksum("pack entry")));
+                } else {
+                    assert!(matches!(*error, Error::HashMismatch(id) if id == selected));
+                }
+                assert!(writer.finish()?.0.is_empty());
+            }
+        }
+        Ok(())
     }
 
     #[test]
