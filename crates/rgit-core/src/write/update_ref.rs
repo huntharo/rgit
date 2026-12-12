@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     LockFile, RefExpectation, RefLog,
-    branch::{Packed, boxed, join, preflight_path, read, sync_parent},
+    branch::{Packed, WorkflowError, boxed, join, preflight_path, read, sync_parent},
     failpoint,
     refs::{Loose, RefAnchors, append_reflog, create_ref_dirs, read_loose, reflog_line},
 };
@@ -26,6 +26,75 @@ pub struct RefEdit {
     pub name: Vec<u8>,
     pub action: RefAction,
     pub expected: RefExpectation,
+}
+
+/// A scripting edit can address the literal reference or follow its target.
+pub struct RefCommand {
+    pub edit: RefEdit,
+    pub no_deref: bool,
+    pub symbolic: Option<SymbolicEdit>,
+}
+
+/// A symbolic target to publish, compare, or both. A deletion or verification
+/// with no expected target still requires a symbolic ref (or absence).
+pub struct SymbolicEdit {
+    pub target: Option<Vec<u8>>,
+    pub expected_target: Option<Vec<u8>>,
+}
+
+impl From<RefEdit> for RefCommand {
+    fn from(edit: RefEdit) -> Self {
+        Self {
+            edit,
+            no_deref: false,
+            symbolic: None,
+        }
+    }
+}
+
+impl RefCommand {
+    fn new_target(&self) -> Option<&[u8]> {
+        self.symbolic.as_ref()?.target.as_deref()
+    }
+
+    fn changes_value(&self) -> bool {
+        self.new_target().is_some() || matches!(self.edit.action, RefAction::Set(_))
+    }
+
+    fn delete(&self) -> bool {
+        matches!(self.edit.action, RefAction::Delete)
+    }
+
+    fn validate_current(
+        &self,
+        name: &[u8],
+        actual: Option<ObjectId>,
+        target: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        if let Some(sym) = &self.symbolic {
+            if let Some(expected) = &sym.expected_target {
+                if target != Some(expected) {
+                    return Err(symbolic_conflict(name));
+                }
+            } else if sym.target.is_none() && actual.is_some() {
+                return Err(symbolic_conflict(name));
+            }
+        }
+        if target.is_some() && matches!(self.edit.expected, RefExpectation::MustNotExist) {
+            return Err(symbolic_conflict(name));
+        }
+        check(name, self.edit.expected, actual)
+    }
+}
+
+fn symbolic_conflict(name: &[u8]) -> Error {
+    Error::Other(
+        format!(
+            "symbolic reference '{}' does not match its expected value",
+            BStr::new(name)
+        )
+        .into(),
+    )
 }
 
 const HEAD: &[u8] = b"HEAD";
@@ -54,7 +123,17 @@ impl Repository {
         log: &RefLog,
         decide: impl FnOnce() -> Result<bool, Error>,
     ) -> Result<bool, Error> {
-        self.edit_refs_inner(edits, log, None, decide)
+        let commands: Vec<_> = edits.iter().cloned().map(RefCommand::from).collect();
+        self.transact_refs(&commands, log, decide)
+    }
+
+    pub fn transact_refs(
+        &self,
+        commands: &[RefCommand],
+        log: &RefLog,
+        decide: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        self.edit_refs_inner(commands, log, None, decide)
     }
 
     pub(super) fn edit_refs_on_head(
@@ -64,12 +143,12 @@ impl Repository {
         branch: &[u8],
         decide: impl FnOnce() -> Result<bool, Error>,
     ) -> Result<bool, Error> {
-        self.edit_refs_inner(&[edit], log, Some(branch), decide)
+        self.edit_refs_inner(&[edit.into()], log, Some(branch), decide)
     }
 
     fn edit_refs_inner(
         &self,
-        edits: &[RefEdit],
+        edits: &[RefCommand],
         log: &RefLog,
         expected_head: Option<&[u8]>,
         decide: impl FnOnce() -> Result<bool, Error>,
@@ -82,8 +161,17 @@ impl Repository {
             committer: log.committer.clone(),
             message: super::refs::normalize_reflog_message(&log.message),
         };
-        for edit in edits {
+        for command in edits {
+            let edit = &command.edit;
             self.ref_location(&edit.name)?;
+            if let Some(sym) = &command.symbolic {
+                for target in sym.target.iter().chain(sym.expected_target.iter()) {
+                    self.ref_location(target)?;
+                    if !target.starts_with(b"refs/") {
+                        return Err(Error::InvalidRefName(target.clone()));
+                    }
+                }
+            }
             if let RefExpectation::MustEqual(id) = edit.expected
                 && id.kind() != self.object_hash()
             {
@@ -93,11 +181,7 @@ impl Repository {
                 if id.is_null() || id.kind() != self.object_hash() {
                     return Err(Error::MissingObject(id));
                 }
-                if edit.name == HEAD || edit.name.starts_with(b"refs/heads/") {
-                    self.require_kind(&anchors, id, ObjectKind::Commit)?;
-                } else {
-                    self.require_present(&anchors, id)?;
-                }
+                self.require_present(&anchors, id)?;
                 self.sync_loose_object(&anchors, id)?;
             }
         }
@@ -115,16 +199,69 @@ impl Repository {
             _ => None,
         };
         if let Some(stack) = self.inner.transport_reftable()? {
-            self.edit_table(&stack, edits, log, logging, expected_head, decide)
+            self.edit_table(&anchors, &stack, edits, log, logging, expected_head, decide)
         } else {
             self.edit_files(&anchors, edits, log, logging, expected_head, decide)
         }
     }
 
+    fn edit_reflog_ids(
+        &self,
+        name: &[u8],
+        edit: &RefCommand,
+        actual: Option<ObjectId>,
+        target: Option<&[u8]>,
+    ) -> Result<Option<(ObjectId, ObjectId)>, Error> {
+        let read_id = |name: &[u8]| match self.inner.resolve(name) {
+            Ok(oid) => Ok(Some(oid.into())),
+            Err(crate::store::Error::MissingRef(_) | crate::store::Error::RefCycle) => Ok(None),
+            Err(error) => Err(Error::from(error)),
+        };
+        let new = if let Some(target) = edit.new_target() {
+            if target == name {
+                None
+            } else {
+                read_id(target)?
+            }
+        } else if let RefAction::Set(new) = edit.edit.action {
+            Some(new)
+        } else {
+            None
+        };
+        let Some(new) = new else {
+            return Ok(None);
+        };
+        let old = if let Some(target) = target {
+            read_id(target)?
+        } else {
+            actual
+        };
+        Ok(Some((
+            old.unwrap_or(ObjectId::null(self.object_hash())),
+            new,
+        )))
+    }
+
+    fn check_branch_target(
+        &self,
+        anchors: &RefAnchors,
+        name: &[u8],
+        action: RefAction,
+    ) -> Result<(), Error> {
+        if let RefAction::Set(id) = action
+            && (name == HEAD || name.starts_with(b"refs/heads/"))
+        {
+            self.require_kind(anchors, id, ObjectKind::Commit)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn edit_table(
         &self,
+        anchors: &RefAnchors,
         stack: &Stack,
-        edits: &[RefEdit],
+        edits: &[RefCommand],
         log: &RefLog,
         logging: Option<bool>,
         expected_head: Option<&[u8]>,
@@ -132,30 +269,35 @@ impl Repository {
     ) -> Result<bool, Error> {
         let mut existing = BTreeMap::new();
         let mut existing_logs = BTreeSet::new();
-        if let Some(snapshot) = stack.snapshot().map_err(boxed)? {
-            for entry in snapshot.refs {
-                if let Record::Ref { value, .. } = entry.record
-                    && value != RefValue::Deletion
+        let snapshot = stack.snapshot().map_err(boxed)?;
+        if let Some(snapshot) = &snapshot {
+            for entry in &snapshot.refs {
+                if let Record::Ref { value, .. } = &entry.record
+                    && *value != RefValue::Deletion
                 {
-                    existing.insert(entry.key, value);
+                    existing.insert(entry.key.clone(), value.clone());
                 }
             }
-            for entry in snapshot.logs {
-                if let Record::Log(Some(_)) = entry.record {
+            for entry in &snapshot.logs {
+                if let Record::Log(Some(_)) = &entry.record {
                     let (name, _) = crate::reftable::split_log_key(&entry.key).map_err(boxed)?;
                     existing_logs.insert(name.to_vec());
                 }
             }
         }
-        let input = edits;
-        let (edits, head_target) = normalize(edits, |name| {
+        let Normalized {
+            edits,
+            head: head_target,
+            links,
+            names,
+        } = normalize(edits, |name| {
             Ok(match existing.get(name) {
                 Some(RefValue::Symbolic(target)) => Some(target.clone()),
                 _ => None,
             })
         })?;
         check_name_availability(
-            &ordered_names(input, head_target.as_deref()),
+            &names.iter().map(Vec::as_slice).collect::<Vec<_>>(),
             |name| Ok(existing.contains_key(name).then_some(false)),
             |dir| {
                 Ok(existing
@@ -175,62 +317,71 @@ impl Repository {
             ));
         }
         let mut changes = Vec::with_capacity(edits.len());
-        let mut checks = Vec::new();
+        let mut checks: Vec<_> = links
+            .into_iter()
+            .map(|(name, target)| (name, Some(RefValue::Symbolic(target))))
+            .collect();
         let mut logs = Vec::new();
-        let null = ObjectId::null(self.object_hash());
         for (name, edit) in &edits {
             let expected = existing.get(name).cloned();
             let actual = match &expected {
                 Some(RefValue::Direct(id) | RefValue::Peeled(id, _)) => {
                     Some(rgit_kernel::oid::Oid::from_bytes(self.object_hash(), id)?.into())
                 }
-                Some(RefValue::Symbolic(_)) => {
-                    return Err(Error::UnsupportedCapability(
-                        "symbolic ref changed during preparation",
-                    ));
-                }
-                Some(RefValue::Deletion) | None => None,
+                Some(RefValue::Symbolic(_)) | Some(RefValue::Deletion) | None => None,
             };
-            check(name, edit.expected, actual)?;
-            let value = match edit.action {
-                RefAction::Set(new) => {
-                    let db = self.inner.object_database()?;
-                    let peeled = db.peel_tags(new.oid())?.0;
-                    for log_name in std::iter::once(name.as_slice())
-                        .chain((head_target.as_ref() == Some(name)).then_some(HEAD))
-                    {
-                        if existing_logs.contains(log_name) || should_log(logging, log_name) {
-                            let sig = &log.committer;
-                            let offset = sig.offset_minutes;
-                            logs.push(LogChange {
-                                name: log_name.to_vec(),
-                                value: Some(LogUpdate {
-                                    old: actual.unwrap_or(null).as_bytes().to_vec(),
-                                    new: new.as_bytes().to_vec(),
-                                    name: sig.name.clone(),
-                                    email: sig.email.clone(),
-                                    seconds: u64::try_from(sig.seconds).map_err(boxed)?,
-                                    offset_hhmm: (offset / 60 * 100 + offset % 60) as i16,
-                                    message: log.message.clone(),
-                                }),
-                            });
+            let target = match &expected {
+                Some(RefValue::Symbolic(target)) => Some(target.as_slice()),
+                _ => None,
+            };
+            if target.is_some() && !edit.no_deref && edit.symbolic.is_none() {
+                return Err(symbolic_conflict(name));
+            }
+            edit.validate_current(name, actual, target)?;
+            self.check_branch_target(anchors, name, edit.edit.action)?;
+            let value = if let Some(target) = edit.new_target() {
+                RefValue::Symbolic(target.to_vec())
+            } else {
+                match edit.edit.action {
+                    RefAction::Set(new) => {
+                        let db = self.inner.object_database()?;
+                        let peeled = db.peel_tags(new.oid())?.0;
+                        if peeled == new.oid() {
+                            RefValue::Direct(new.as_bytes().to_vec())
+                        } else {
+                            RefValue::Peeled(new.as_bytes().to_vec(), peeled.as_bytes().to_vec())
                         }
                     }
-                    if peeled == new.oid() {
-                        RefValue::Direct(new.as_bytes().to_vec())
-                    } else {
-                        RefValue::Peeled(new.as_bytes().to_vec(), peeled.as_bytes().to_vec())
+                    RefAction::Delete => RefValue::Deletion,
+                    RefAction::Verify => {
+                        checks.push((name.clone(), expected));
+                        continue;
                     }
                 }
-                RefAction::Delete if name == HEAD => {
-                    return Err(Error::UnsupportedCapability("deleting detached HEAD"));
-                }
-                RefAction::Delete => RefValue::Deletion,
-                RefAction::Verify => {
-                    checks.push((name.clone(), expected));
-                    continue;
-                }
             };
+            if let Some((old, new)) = self.edit_reflog_ids(name, edit, actual, target)? {
+                self.sync_loose_object(anchors, new)?;
+                for log_name in std::iter::once(name.as_slice())
+                    .chain((head_target.as_ref() == Some(name)).then_some(HEAD))
+                {
+                    if existing_logs.contains(log_name) || should_log(logging, log_name) {
+                        let sig = &log.committer;
+                        let offset = sig.offset_minutes;
+                        logs.push(LogChange {
+                            name: log_name.to_vec(),
+                            value: Some(LogUpdate {
+                                old: old.as_bytes().to_vec(),
+                                new: new.as_bytes().to_vec(),
+                                name: sig.name.clone(),
+                                email: sig.email.clone(),
+                                seconds: u64::try_from(sig.seconds).map_err(boxed)?,
+                                offset_hhmm: (offset / 60 * 100 + offset % 60) as i16,
+                                message: log.message.clone(),
+                            }),
+                        });
+                    }
+                }
+            }
             changes.push(Change {
                 name: name.clone(),
                 expected,
@@ -252,6 +403,9 @@ impl Repository {
                     Error::UnsupportedCapability("reference batch cancelled"),
                 ));
             }
+            if stack.snapshot()? != snapshot {
+                return Err(crate::reftable::Error::Conflict(b"tables.list".to_vec()));
+            }
             Ok(())
         };
         let result = stack.update_scripting(
@@ -271,7 +425,7 @@ impl Repository {
     fn edit_files(
         &self,
         anchors: &RefAnchors,
-        edits: &[RefEdit],
+        edits: &[RefCommand],
         log: &RefLog,
         logging: Option<bool>,
         expected_head: Option<&[u8]>,
@@ -293,9 +447,13 @@ impl Repository {
                 &anchors.common
             }
         };
-        let head_lock = LockFile::acquire_at(&anchors.git, HEAD)?;
-        let input = edits;
-        let (edits, head_target) = normalize(edits, |name| {
+        let head_before = read_loose(&anchors.git, HEAD, hash)?;
+        let Normalized {
+            edits,
+            head: head_target,
+            links,
+            names,
+        } = normalize(edits, |name| {
             // A directory or a file parent is a name conflict, reported by
             // the availability check below rather than as an I/O failure.
             if matches!(loose_kind(root(name), name)?, None | Some(Kind::Dir)) {
@@ -320,7 +478,7 @@ impl Repository {
         )?;
         let shared = |name: &[u8]| std::ptr::eq(root(name), &anchors.common);
         check_name_availability(
-            &ordered_names(input, head_target.as_deref()),
+            &names.iter().map(Vec::as_slice).collect::<Vec<_>>(),
             |name| {
                 Ok(match loose_kind(root(name), name)? {
                     Some(kind) if kind != Kind::Dir => Some(true),
@@ -344,24 +502,34 @@ impl Repository {
         for (name, edit) in &edits {
             preflight_path(root(name), name)?;
             preflight_path(root(name), &join(b"logs", name))?;
-            if name == HEAD && matches!(edit.action, RefAction::Delete) {
-                return Err(Error::UnsupportedCapability("deleting detached HEAD"));
-            }
-            if matches!(edit.action, RefAction::Set(_)) {
+            self.check_branch_target(anchors, name, edit.edit.action)?;
+            if edit.changes_value() && !edit.no_deref && edit.symbolic.is_none() {
                 self.preflight_ref(anchors, name, false)?;
             }
         }
+        let head_lock = LockFile::acquire_at(&anchors.git, HEAD)?;
+        if read_loose(&anchors.git, HEAD, hash)? != head_before {
+            return Err(symbolic_conflict(HEAD));
+        }
+        let mut alias_locks = Vec::new();
+        for (name, expected) in &links {
+            if name != HEAD {
+                alias_locks.push(LockFile::acquire_at(root(name), name)?);
+            }
+            if !matches!(read_loose(root(name), name, hash)?, Some(Loose::Symbolic(target)) if target == *expected)
+            {
+                return Err(symbolic_conflict(name));
+            }
+        }
         let mut packed_lock = LockFile::acquire_at(&anchors.common, PACKED)?;
-        let packed = Packed::parse(
-            read(&anchors.common, PACKED, 64 * 1024 * 1024)?.unwrap_or_default(),
-            hash,
-        )?;
+        let packed_before = read(&anchors.common, PACKED, 64 * 1024 * 1024)?;
+        let packed = Packed::parse(packed_before.clone().unwrap_or_default(), hash)?;
         let mut staged = Vec::new();
         let mut head_lock = Some(head_lock);
         let mut deletes = BTreeSet::new();
         for (name, edit) in &edits {
             let anchor = root(name);
-            if matches!(edit.action, RefAction::Set(_)) {
+            if edit.changes_value() {
                 create_ref_dirs(anchor, name)?;
             }
             let lock = if name == HEAD {
@@ -374,39 +542,49 @@ impl Repository {
                 Some(LockFile::acquire_at(anchor, name)?)
             };
             let loose = read_loose(anchor, name, hash)?;
-            let actual = match loose {
-                Some(Loose::Direct(id)) => Some(id),
+            let actual = match &loose {
+                Some(Loose::Direct(id)) => Some(*id),
                 None if std::ptr::eq(anchor, &anchors.common) => {
                     packed.value(name).map(ObjectId::from)
                 }
-                None => None,
-                Some(Loose::Symbolic(_)) => {
-                    return Err(Error::UnsupportedCapability(
-                        "symbolic ref changed during preparation",
-                    ));
-                }
+                None | Some(Loose::Symbolic(_)) => None,
             };
-            check(name, edit.expected, actual)?;
+            let target = match &loose {
+                Some(Loose::Symbolic(target)) if edit.no_deref || edit.symbolic.is_some() => {
+                    Some(target.as_slice())
+                }
+                Some(Loose::Symbolic(_)) => return Err(symbolic_conflict(name)),
+                _ => None,
+            };
+            edit.validate_current(name, actual, target)?;
+            let ids = self.edit_reflog_ids(name, edit, actual, target)?;
+            if let Some((_, new)) = ids {
+                self.sync_loose_object(anchors, new)?;
+            }
             let mut lock = lock.ok_or(Error::UnsupportedCapability("duplicate HEAD edit"))?;
-            if let RefAction::Set(id) = edit.action {
+            if let Some(target) = edit.new_target() {
+                lock.write_all(&[b"ref: ".as_slice(), target, b"\n"].concat())?;
+                lock.sync_content()?;
+            } else if let RefAction::Set(id) = edit.edit.action {
                 lock.write_all(format!("{id}\n").as_bytes())?;
                 lock.sync_content()?;
             }
-            if matches!(edit.action, RefAction::Delete) && std::ptr::eq(anchor, &anchors.common) {
+            if edit.delete() && std::ptr::eq(anchor, &anchors.common) {
                 deletes.insert(name.as_slice());
             }
             let log_path = join(b"logs", name);
             let previous_log = anchor.lstat(&log_path)?;
-            let log_lock = if matches!(edit.action, RefAction::Delete) && previous_log.is_some() {
+            let log_lock = if edit.delete() && previous_log.is_some() {
                 Some(LockFile::acquire_at(anchor, &log_path)?)
             } else {
                 None
             };
             staged.push((
                 name,
-                edit.action,
-                actual,
+                edit,
+                ids,
                 lock,
+                loose,
                 anchor.lstat(name)?,
                 log_lock,
                 previous_log,
@@ -430,13 +608,29 @@ impl Repository {
         packed_lock.confirm_ownership()?;
         if let Some(lock) = &head_lock {
             lock.confirm_ownership()?;
+            if read_loose(&anchors.git, HEAD, hash)? != head_before {
+                return Err(symbolic_conflict(HEAD));
+            }
         }
-        for (name, _, _, lock, meta, log_lock, log_meta) in &staged {
+        for alias in &alias_locks {
+            alias.confirm_ownership()?;
+        }
+        for (name, expected) in &links {
+            if !matches!(read_loose(root(name), name, hash)?, Some(Loose::Symbolic(target)) if target == *expected)
+            {
+                return Err(symbolic_conflict(name));
+            }
+        }
+        if read(&anchors.common, PACKED, 64 * 1024 * 1024)? != packed_before {
+            return Err(WorkflowError::Conflict(PACKED.to_vec()).into());
+        }
+        for (name, _, _, lock, before, meta, log_lock, log_meta) in &staged {
             lock.confirm_ownership()?;
             if let Some(lock) = log_lock {
                 lock.confirm_ownership()?;
             }
-            if root(name).lstat(name)? != *meta
+            if read_loose(root(name), name, hash)? != *before
+                || root(name).lstat(name)? != *meta
                 || root(name).lstat(&join(b"logs", name))? != *log_meta
             {
                 return Err(Error::RefConflict {
@@ -446,51 +640,45 @@ impl Repository {
                 });
             }
         }
-        for (name, action, old, _, _, _, previous_log) in &staged {
-            if let RefAction::Set(id) = action {
+        for (name, _, ids, _, _, _, _, previous_log) in &staged {
+            if let Some((old, new)) = ids {
                 if previous_log.is_some() || should_log(logging, name) {
                     create_ref_dirs(root(name), &join(b"logs", name))?;
                     append_reflog(
                         root(name),
                         &join(b"logs", name),
-                        &reflog_line(old.unwrap_or(ObjectId::null(hash)), *id, log),
+                        &reflog_line(*old, *new, log),
                     )?;
                 }
                 if head_target.as_ref() == Some(*name)
                     && (should_log(logging, HEAD) || anchors.git.lstat(b"logs/HEAD")?.is_some())
                 {
                     create_ref_dirs(&anchors.git, b"logs/HEAD")?;
-                    append_reflog(
-                        &anchors.git,
-                        b"logs/HEAD",
-                        &reflog_line(old.unwrap_or(ObjectId::null(hash)), *id, log),
-                    )?;
+                    append_reflog(&anchors.git, b"logs/HEAD", &reflog_line(*old, *new, log))?;
                 }
             }
         }
         if packed_bytes.is_some() {
             packed_lock.publish_synced()?;
         }
-        for (name, action, _, lock, meta, log_lock, log_meta) in staged {
+        for (name, edit, _, lock, _, meta, log_lock, log_meta) in staged {
             let anchor = root(name);
-            match action {
-                RefAction::Set(_) => lock.publish_synced()?,
-                RefAction::Delete => {
-                    lock.confirm_ownership()?;
-                    if meta.is_some() {
-                        anchor.unlink(name)?;
-                        sync_parent(anchor, name)?;
-                    }
-                    if let Some(log_lock) = log_lock
-                        && log_meta.is_some()
-                    {
-                        log_lock.confirm_ownership()?;
-                        let path = join(b"logs", name);
-                        anchor.unlink(&path)?;
-                        sync_parent(anchor, &path)?;
-                    }
+            if edit.changes_value() {
+                lock.publish_synced()?;
+            } else if edit.delete() {
+                lock.confirm_ownership()?;
+                if meta.is_some() {
+                    anchor.unlink(name)?;
+                    sync_parent(anchor, name)?;
                 }
-                RefAction::Verify => {}
+                if let Some(log_lock) = log_lock
+                    && log_meta.is_some()
+                {
+                    log_lock.confirm_ownership()?;
+                    let path = join(b"logs", name);
+                    anchor.unlink(&path)?;
+                    sync_parent(anchor, &path)?;
+                }
             }
         }
         Ok(true)
@@ -545,17 +733,6 @@ impl std::fmt::Display for RefNameUnavailable {
 }
 
 impl std::error::Error for RefNameUnavailable {}
-
-/// Each edit's name in input order, with a symbolic `HEAD` resolved.
-fn ordered_names<'a>(edits: &'a [RefEdit], head_target: Option<&'a [u8]>) -> Vec<&'a [u8]> {
-    edits
-        .iter()
-        .map(|edit| match head_target {
-            Some(target) if edit.name == HEAD => target,
-            _ => edit.name.as_slice(),
-        })
-        .collect()
-}
 
 /// The leading directories of `name` below `refs/`, shortest first.
 fn name_parents(name: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -673,36 +850,63 @@ fn check(name: &[u8], expected: RefExpectation, actual: Option<ObjectId>) -> Res
     Ok(())
 }
 
-type NormalizedEdits<'a> = (BTreeMap<Vec<u8>, &'a RefEdit>, Option<Vec<u8>>);
+struct Normalized<'a> {
+    edits: BTreeMap<Vec<u8>, &'a RefCommand>,
+    head: Option<Vec<u8>>,
+    links: BTreeMap<Vec<u8>, Vec<u8>>,
+    names: Vec<Vec<u8>>,
+}
 
 fn normalize(
-    edits: &[RefEdit],
+    commands: &[RefCommand],
     symbolic: impl Fn(&[u8]) -> Result<Option<Vec<u8>>, Error>,
-) -> Result<NormalizedEdits<'_>, Error> {
+) -> Result<Normalized<'_>, Error> {
     let head = symbolic(HEAD)?;
-    let mut map = BTreeMap::new();
-    for edit in edits {
-        let mut name = edit.name.clone();
-        if name == HEAD
-            && let Some(target) = &head
-        {
-            if !target.starts_with(b"refs/heads/") {
-                return Err(Error::UnsupportedCapability(
-                    "HEAD outside branch namespace",
-                ));
+    let mut result = Normalized {
+        edits: BTreeMap::new(),
+        head,
+        links: BTreeMap::new(),
+        names: Vec::new(),
+    };
+    let mut dependencies = Vec::new();
+    for command in commands {
+        let mut name = command.edit.name.clone();
+        if !command.no_deref {
+            let mut resolved = name.clone();
+            let mut seen = BTreeSet::new();
+            while let Some(target) = symbolic(&resolved)? {
+                if seen.len() == 64 || !seen.insert(resolved.clone()) {
+                    return Err(symbolic_conflict(&resolved));
+                }
+                result.links.insert(resolved, target.clone());
+                resolved = target;
             }
-            name.clone_from(target);
+            if command.symbolic.is_none() {
+                name = resolved;
+            } else {
+                // A symbolic edit publishes at the original name and locks
+                // the links it walked. Its terminal target cannot be edited
+                // independently within the same dereferencing batch.
+                result.links.remove(&name);
+                if resolved != name {
+                    dependencies.push(resolved);
+                }
+            }
         }
-        if symbolic(&name)?.is_some() {
-            return Err(Error::UnsupportedCapability("symbolic reference target"));
-        }
-        if map.insert(name.clone(), edit).is_some() {
-            return Err(Error::RefConflict {
-                name,
-                expected: None,
-                actual: None,
-            });
+        result.names.push(name.clone());
+        if result.edits.insert(name.clone(), command).is_some() {
+            return Err(symbolic_conflict(&name));
         }
     }
-    Ok((map, head))
+    // An edit of an alias that another edit followed would invalidate the
+    // transaction's own preimage.
+    if let Some(name) = result
+        .links
+        .keys()
+        .chain(&dependencies)
+        .find(|name| result.edits.contains_key(*name))
+    {
+        return Err(symbolic_conflict(name));
+    }
+    Ok(result)
 }
