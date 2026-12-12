@@ -1214,6 +1214,7 @@ fn reset_on_an_unborn_branch_empties_the_index_and_keeps_it_unborn() -> Result {
             &["reset", "--soft"],
             &["reset", "--mixed"],
             &["reset", "--hard"],
+            &["reset", "--keep"],
         ] {
             let (expected, actual) = twins(|root| {
                 init_with(root, &[&format!("--ref-format={backend}")])?;
@@ -1224,8 +1225,17 @@ fn reset_on_an_unborn_branch_empties_the_index_and_keeps_it_unborn() -> Result {
             })?;
             let want = run(Tool::Git, expected.path(), mode)?;
             let got = run(Tool::Rgit, actual.path(), mode)?;
-            assert!(
-                want.status.success() && got.status.success(),
+            // Keep needs an existing HEAD to identify changed paths.
+            let should_succeed = mode != ["reset", "--keep"];
+            assert_eq!(
+                want.status.success(),
+                should_succeed,
+                "{backend} {mode:?}: {}",
+                text(&want)
+            );
+            assert_eq!(
+                got.status.code(),
+                want.status.code(),
                 "{backend} {mode:?}: {}",
                 text(&got)
             );
@@ -1335,7 +1345,7 @@ fn interrupted_unborn_resets_keep_head_unborn_and_converge_on_retry() -> Result 
 
 // upstream=t7112
 #[test]
-fn resets_across_gitlink_changes_are_refused_before_writing() -> Result {
+fn resets_across_gitlink_changes_match_c_git() -> Result {
     let source = submodule_source()?;
     let (expected, actual) = twins(|root| {
         init(root)?;
@@ -1346,26 +1356,31 @@ fn resets_across_gitlink_changes_are_refused_before_writing() -> Result {
         git(root, &["add", "sub"])?;
         git(root, &["commit", "-q", "-m", "move"]).map(drop)
     })?;
-    let want = run(Tool::Git, expected.path(), &["reset", "--hard", "HEAD~1"])?;
-    assert!(want.status.success(), "{}", text(&want));
-    // Gitlink resets and --keep are not provided; each is refused with the
-    // superproject and the submodule checkout unchanged.
+    let nested = actual.path().join("sub");
+    let before = (rev(&nested, "HEAD")?, tree_bytes(&nested)?);
+    // Mixed reset still refuses gitlinks before any publication.
+    let original = snapshot(actual.path())?;
+    let mixed = run(Tool::Rgit, actual.path(), &["reset", "--mixed", "HEAD~1"])?;
+    assert!(!mixed.status.success(), "{}", text(&mixed));
+    assert_eq!(snapshot(actual.path())?, original);
+
+    // Move the index forward to the second module commit and back to the
+    // first. Neither nonrecursive reset should move the module checkout.
+    let start = rev(expected.path(), "HEAD")?;
     for args in [
-        &["reset", "--hard", "HEAD~1"][..],
-        &["reset", "--mixed", "HEAD~1"],
-        &["reset", "--keep", "HEAD~1"],
+        ["reset", "--keep", "HEAD~1"],
+        ["reset", "--hard", start.as_str()],
     ] {
-        let before = (
+        let want = run(Tool::Git, expected.path(), &args)?;
+        let got = run(Tool::Rgit, actual.path(), &args)?;
+        assert!(want.status.success(), "{args:?}: {}", text(&want));
+        assert!(got.status.success(), "{args:?}: {}", text(&got));
+        assert_eq!(
             snapshot(actual.path())?,
-            rev(&actual.path().join("sub"), "HEAD")?,
+            snapshot(expected.path())?,
+            "{args:?}"
         );
-        let got = run(Tool::Rgit, actual.path(), args)?;
-        assert!(!got.status.success(), "{args:?}: {}", text(&got));
-        let after = (
-            snapshot(actual.path())?,
-            rev(&actual.path().join("sub"), "HEAD")?,
-        );
-        assert_eq!(after, before, "{args:?}");
+        assert_eq!((rev(&nested, "HEAD")?, tree_bytes(&nested)?), before);
     }
     Ok(())
 }
@@ -1799,19 +1814,23 @@ fn blame_boundaries_and_unusual_requests_match_c_git() -> Result {
     ] {
         same_output(expected.path(), actual.path(), args)?;
     }
-    // A revision range bounding the walk is not provided.
-    let output = run(
-        Tool::Rgit,
+    let range = "HEAD~2..HEAD~1";
+    let human = same_output(expected.path(), actual.path(), &["blame", range, "--", "f"])?;
+    assert!(human.status.success() && stdout(&human).lines().any(|line| line.starts_with('^')));
+    let porcelain = same_output(
+        expected.path(),
         actual.path(),
-        &["blame", "HEAD~2..HEAD~1", "--", "f"],
+        &["blame", "--porcelain", range, "--", "f"],
     )?;
-    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        porcelain.status.success() && stdout(&porcelain).lines().any(|line| line == "boundary")
+    );
     Ok(())
 }
 
 // upstream=t8004
 #[test]
-fn blame_with_unmerged_index_entries_is_refused() -> Result {
+fn blame_with_unmerged_index_entries_matches_c_git() -> Result {
     let (expected, actual) = twins(|root| {
         init(root)?;
         commit_file(root, "f", "1\n2\n3\n4\n5\n", "base")?;
@@ -1828,8 +1847,11 @@ fn blame_with_unmerged_index_entries_is_refused() -> Result {
     let want = run(Tool::Git, expected.path(), &["blame", "--porcelain", "f"])?;
     assert!(want.status.success(), "{}", text(&want));
     assert!(stdout(&want).contains(&rev(expected.path(), "b")?));
-    let got = run(Tool::Rgit, actual.path(), &["blame", "f"])?;
-    assert!(!got.status.success(), "{}", text(&got));
+    assert!(stdout(&want).contains(&rev(expected.path(), "HEAD")?));
+    assert!(stdout(&want).contains("author Not Committed Yet"));
+    // Compare each line's commit without the clock-dependent synthetic date.
+    let lines = same_output(expected.path(), actual.path(), &["blame", "-s", "--", "f"])?;
+    assert!(lines.status.success(), "{}", text(&lines));
     // A committed revision still blames normally.
     same_output(
         expected.path(),
@@ -1841,7 +1863,7 @@ fn blame_with_unmerged_index_entries_is_refused() -> Result {
 
 // upstream=t8006 upstream=t8007 upstream=t8010
 #[test]
-fn text_conversion_and_filter_projections_are_refused_or_skipped() -> Result {
+fn cat_file_filters_match_c_git_without_running_textconv() -> Result {
     let (expected, actual) = twins(|root| {
         init(root)?;
         write(root, ".gitattributes", "*.bin diff=up\n")?;
@@ -1863,12 +1885,21 @@ fn text_conversion_and_filter_projections_are_refused_or_skipped() -> Result {
     for args in [
         &["blame", "x.bin"][..],
         &["cat-file", "--textconv", "HEAD:x.bin"],
-        &["cat-file", "--filters", "HEAD:x.bin"],
     ] {
         let got = run(Tool::Rgit, actual.path(), args)?;
         assert!(!got.status.success(), "{args:?}: {}", text(&got));
         assert!(got.stdout.is_empty(), "{args:?}");
     }
+    for root in [expected.path(), actual.path()] {
+        write(root, ".gitattributes", "*.bin diff=up text eol=crlf\n")?;
+    }
+    let filtered = same_output(
+        expected.path(),
+        actual.path(),
+        &["cat-file", "--filters", "HEAD:x.bin"],
+    )?;
+    assert!(filtered.status.success(), "{}", text(&filtered));
+    assert_eq!(filtered.stdout, b"hello\r\nthere\r\n");
     Ok(())
 }
 

@@ -415,7 +415,7 @@ struct SwitchArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("reset_mode").args(["soft", "mixed", "hard"])))]
+#[command(group(ArgGroup::new("reset_mode").args(["soft", "mixed", "hard", "keep"])))]
 struct ResetArgs {
     #[arg(short, long, conflicts_with = "reset_mode")]
     patch: bool,
@@ -425,6 +425,9 @@ struct ResetArgs {
     mixed: bool,
     #[arg(long)]
     hard: bool,
+    /// Reset the index, preserving local edits on unchanged paths.
+    #[arg(long)]
+    keep: bool,
     #[arg(default_value = "HEAD")]
     revision: OsString,
     #[arg(last = true, requires = "patch")]
@@ -2246,6 +2249,7 @@ fn run_local(
             let ResetArgs {
                 soft,
                 hard,
+                keep,
                 revision,
                 ..
             } = args.as_ref();
@@ -2254,6 +2258,8 @@ fn run_local(
                 ResetMode::Soft
             } else if *hard {
                 ResetMode::Hard
+            } else if *keep {
+                ResetMode::Keep
             } else {
                 ResetMode::Mixed
             };

@@ -4321,6 +4321,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/orphan_apply3way_empty.rs::empty_mode_arguments_match_git"
     },
+    "REQ-PARITY-990": {
+      "statement": "reset --keep replaces the index and moves HEAD while preserving worktree edits on unchanged paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::keep_preserves_unrelated_edits"
+    },
+    "REQ-PARITY-991": {
+      "statement": "reset --keep refuses overlapping staged changes, modified or deleted files and untracked obstructions without changing repository bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::keep_refuses_overlap_before_writes"
+    },
+    "REQ-PARITY-992": {
+      "statement": "Nonrecursive hard and keep resets change gitlink entries like Git and preserve populated repositories and local edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::reset_gitlinks_leave_nested_repositories_intact"
+    },
+    "REQ-PARITY-993": {
+      "statement": "After each reset worktree and index interruption, fresh observers see complete files, stale locks block writers and hard reset recovers the intended gitlinks and files.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::reset_recovers_at_publication_cuts"
+    },
+    "REQ-PARITY-994": {
+      "statement": "Live writable APFS mappings and final unmap both expose local edits to reset --keep before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::native_apfs_keep_refuses_mapped_edits"
+    },
+    "REQ-PARITY-995": {
+      "statement": "Bounded blame stops at excluded ancestry on linear and diverging histories and marks explicit boundaries even with --root.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::blame_range_stops_at_excluded_ancestry"
+    },
+    "REQ-PARITY-996": {
+      "statement": "Blame passes unmerged worktree lines to HEAD and MERGE_HEAD histories and attributes conflict markers and local lines to Not Committed Yet.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::blame_unmerged_attributes_both_sides_and_markers"
+    },
+    "REQ-PARITY-997": {
+      "statement": "cat-file --filters applies path attributes including ident, EOL and encoding to blobs addressed by revision and path or explicit object and --path.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::cat_file_checkout_conversions_match_git"
+    },
+    "REQ-PARITY-998": {
+      "statement": "Filtered cat-file batch requests split path bytes from the object and preserve stored object sizes and batch-check metadata.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::filtered_batch_preserves_stored_sizes_and_rest"
+    },
+    "REQ-PARITY-999": {
+      "statement": "cat-file --filters invokes the trusted smudge driver with a literal pathname and rejects execution from an untrusted repository pointer.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/reset_keep_blame_filters.rs::filtered_blob_respects_driver_trust"
+    },
     "REQ-ANNEAL-965": {
       "statement": "Only the HTTP, HTTPS and SSH tags permit a push. The Git daemon and unknown tags are read-only.",
       "tier": "anneal_mir",

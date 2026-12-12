@@ -301,7 +301,7 @@ enum Layout {
 }
 
 fn boundary(origin: &Origin, display: &Display<'_>) -> bool {
-    origin.boundary && !(display.show_root && origin.commit.is_some())
+    origin.range_boundary || (origin.boundary && !display.show_root)
 }
 
 /// The synthetic identity of uncommitted lines.

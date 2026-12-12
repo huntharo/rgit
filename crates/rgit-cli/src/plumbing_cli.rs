@@ -162,6 +162,11 @@ pub struct ForEachRef {
 
 #[derive(Args)]
 pub struct CatFile {
+    /// Apply checkout conversions to blob contents.
+    #[arg(long, conflicts_with_all = ["object_type", "size", "pretty", "batch_command", "batch_all_objects"])]
+    filters: bool,
+    #[arg(long, requires = "filters", conflicts_with_all = ["batch", "batch_check"])]
+    path: Option<OsString>,
     #[arg(short = 't', group = "object_mode")]
     object_type: bool,
     #[arg(short = 's', group = "object_mode")]
@@ -368,7 +373,19 @@ pub fn run(
             writeln!(out, "{}", repo.commit_tree(tree, &parents, &request)?)?;
         }
         ObjectCommand::CatFile(args) => {
-            cat_file(&Repository::discover_scripting(directory)?, args, out)?
+            let repo = Repository::discover_scripting(directory)?;
+            if args.filters {
+                rgit_core::filter::with_launcher(
+                    directory.to_owned(),
+                    overrides.to_vec(),
+                    crate::external_git::FilterLauncher {
+                        overrides: overrides.to_vec(),
+                    },
+                    || cat_file(&repo, args, out),
+                )?;
+            } else {
+                cat_file(&repo, args, out)?;
+            }
         }
         ObjectCommand::ForEachRef(args) => crate::ref_format::run(
             &Repository::discover_scripting(directory)?,
@@ -676,7 +693,10 @@ fn batch_format(text: &str) -> Result<Vec<BatchPiece>> {
     Ok(pieces)
 }
 
+type BlobFilter<'a> = dyn FnMut(&[u8], Vec<u8>) -> std::result::Result<Vec<u8>, Error> + 'a;
+
 struct Batch<'a> {
+    filter: Option<&'a mut BlobFilter<'a>>,
     reader: ObjectReader<'a>,
     pieces: Vec<BatchPiece>,
     splits_rest: bool,
@@ -687,7 +707,7 @@ struct Batch<'a> {
 impl Batch<'_> {
     fn write(
         &mut self,
-        object: &rgit_core::plumbing::Object,
+        object: rgit_core::plumbing::Object,
         rest: &[u8],
         contents: bool,
         out: &mut impl Write,
@@ -708,7 +728,18 @@ impl Batch<'_> {
         }
         out.write_all(&[self.delimiter])?;
         if contents {
-            out.write_all(&object.data)?;
+            // The header always describes the stored blob, even when
+            // conversion changes the length of its emitted contents.
+            if let Some(filter) = &mut self.filter
+                && object.kind == ObjectKind::Blob
+            {
+                if rest.is_empty() {
+                    return Err(format!("missing path for '{}'", object.id).into());
+                }
+                out.write_all(&filter(rest, object.data)?)?;
+            } else {
+                out.write_all(&object.data)?;
+            }
             out.write_all(&[self.delimiter])?;
         }
         Ok(())
@@ -725,9 +756,9 @@ impl Batch<'_> {
             (request, &[][..])
         };
         if let Some(object) = self.reader.get(BStr::new(name))? {
-            self.write(&object, rest, contents, out)?;
+            self.write(object, rest, contents, out)?;
         } else {
-            out.write_all(request)?;
+            out.write_all(if self.filter.is_some() { name } else { request })?;
             out.write_all(b" missing")?;
             out.write_all(&[self.delimiter])?;
         }
@@ -790,8 +821,11 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
         }
         let pieces = batch_format(format)?;
         // Commands take the whole argument as the object name.
-        let splits_rest = !commands && pieces.iter().any(|piece| matches!(piece, BatchPiece::Rest));
+        let splits_rest = args.filters
+            || (!commands && pieces.iter().any(|piece| matches!(piece, BatchPiece::Rest)));
+        let mut filter = repo.checkout_filter();
         let mut batch = Batch {
+            filter: args.filters.then_some(&mut filter),
             reader: ObjectReader::new(repo)?,
             pieces,
             splits_rest,
@@ -801,7 +835,7 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
         if args.batch_all_objects {
             for id in repo.all_object_ids(args.unordered)? {
                 let object = batch.reader.by_id(id)?;
-                batch.write(&object, b"", contents, out)?;
+                batch.write(object, b"", contents, out)?;
             }
             out.flush()?;
             return Ok(());
@@ -860,7 +894,35 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
             .as_deref()
             .ok_or("cat-file requires an object")?,
     )?;
-    if args.object_type || args.size || args.pretty {
+    if args.filters {
+        if args.object.is_some() {
+            return Err("cat-file --filters requires a single object".into());
+        }
+        let raw: &[u8] = first.as_ref();
+        let spec = raw
+            .iter()
+            .position(|&b| b == b':')
+            .map(|at| (&raw[..at], &raw[at + 1..]));
+        let path = match &args.path {
+            Some(path) => os_bytes(path)?.as_ref(),
+            None => {
+                spec.ok_or("cat-file --filters requires <object>:<path> or --path")?
+                    .1
+            }
+        };
+        let object = ObjectReader::new(repo)?.by_id(repo.resolve(first)?)?;
+        let regular = match spec {
+            Some((base, name)) if object.kind == ObjectKind::Blob => {
+                repo.checkout_regular_blob(BStr::new(base), name)?
+            }
+            _ => object.kind == ObjectKind::Blob,
+        };
+        if regular {
+            out.write_all(&repo.checkout_filter()(path, object.data)?)?;
+        } else {
+            out.write_all(&object.data)?;
+        }
+    } else if args.object_type || args.size || args.pretty {
         if args.object.is_some() {
             return Err("cat-file takes one object with -t, -s or -p".into());
         }

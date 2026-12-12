@@ -3,26 +3,35 @@
 //! After clearing only the interrupted writer's stale locks, retry hard reset
 //! to the intended commit to converge the affected paths, index and ref. For
 //! soft or mixed reset, retry the same mode against the intended commit.
+//! After interrupted --keep, save unrelated local edits before hard recovery.
+//! Never recurse into gitlinks: their objects belong to another repository.
 //! Hard reset refuses untracked obstructions except an already-materialized
 //! leaf whose bytes and mode match the intended target.
 
 use std::collections::BTreeSet;
 
+use rgit_kernel::{
+    oid::{ObjectKind, Oid},
+    tree::{self, TreeMode},
+};
+
 use crate::{
     Error,
+    fsx::{Anchor, FileId, Kind},
     reftable::{Change, LogChange, RefValue, Stack},
+    store::odb::ObjectDatabase,
 };
 
 use super::{
     LockFile,
     branch::{
-        HEAD, Head, LocalRepository, WorkflowError, boxed, direct, join, preflight_path,
-        publish_logged, read,
+        HEAD, Head, LocalRepository, WorkflowError, boxed, direct, headers, join, parents,
+        parse_oid, preflight_path, publish_logged, read, read_commit, sync_parent,
     },
     failpoint,
     refs::create_ref_dirs,
     sparse_checkout::{SparsePaths, SparseWorking},
-    switch::{Checkout, IndexSnapshot, Leaf, encode_index_with, entry},
+    switch::{Checkout, IndexSnapshot, Leaf, Tree, encode_index_with, entry, validate_names},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +39,44 @@ pub enum ResetMode {
     Soft,
     Mixed,
     Hard,
+    Keep,
+}
+
+const GITLINK: u32 = 0o160000;
+
+struct ResetCheckout {
+    files: Checkout,
+    donors: Option<super::cow::Donors>,
+    create: Vec<Vec<u8>>,
+    remove: Vec<(Vec<u8>, FileId)>,
+}
+
+impl ResetCheckout {
+    fn apply(&self, wt: &Anchor) -> Result<(), Error> {
+        self.files.apply(wt, self.donors.as_ref())?;
+        for (path, id) in &self.remove {
+            if wt.lstat(path)?.is_none_or(|meta| meta.id != *id) {
+                return Err(WorkflowError::ChangedPath(path.clone()).into());
+            }
+            // Only empty placeholders qualify. rmdir cannot remove a
+            // repository populated after the preflight.
+            wt.rmdir(path)?;
+            sync_parent(wt, path)?;
+        }
+        for path in &self.create {
+            let mut parent = wt.clone();
+            for component in path.split(|&b| b == b'/') {
+                if parent.mkdir(component)? {
+                    parent.sync()?;
+                }
+                parent = parent.sub(component)?;
+                if parent.lstat(b".git")?.is_some() {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl LocalRepository {
@@ -39,12 +86,138 @@ impl LocalRepository {
         super::merge::clear_squash_messages(&self.git)
     }
 
+    // The ordinary switch walker refuses gitlinks. Retain their OIDs
+    // here while syncing the superproject trees before index publication.
+    fn reset_tree(&self, db: &ObjectDatabase, id: Oid) -> Result<Tree, Error> {
+        let commit = read_commit(db, id)?;
+        let mut trees = headers(&commit.data, b"tree ");
+        let root = parse_oid(
+            self.hash(),
+            trees
+                .next()
+                .ok_or(WorkflowError::Malformed("commit tree"))?,
+        )?;
+        if trees.next().is_some() {
+            return Err(WorkflowError::Malformed("duplicate commit tree").into());
+        }
+        let mut pending = vec![(Vec::new(), root, 0)];
+        let mut leaves = Tree::new();
+        let mut count = 0;
+        while let Some((prefix, oid, depth)) = pending.pop() {
+            self.sync_object(oid)?;
+            let object = db.read(oid).map_err(boxed)?;
+            if object.kind != ObjectKind::Tree {
+                return Err(WorkflowError::Malformed("reset tree type").into());
+            }
+            for row in tree::decode(&object.data, self.hash())? {
+                count += 1;
+                if depth >= 128 || count > 1_000_000 {
+                    return Err(WorkflowError::Limit("reset tree").into());
+                }
+                let path = join(&prefix, row.name);
+                if row.mode == TreeMode::Tree {
+                    pending.push((path, row.oid, depth + 1));
+                } else {
+                    leaves.insert(
+                        path,
+                        Leaf {
+                            mode: crate::inspection::tree_mode_bits(row.mode),
+                            oid: row.oid,
+                        },
+                    );
+                }
+            }
+        }
+        validate_names(self, leaves.keys().map(Vec::as_slice))?;
+        Ok(leaves)
+    }
+
+    fn reset_checkout(
+        &self,
+        wt: &Anchor,
+        db: &ObjectDatabase,
+        source: &Tree,
+        target: &Tree,
+        paths: BTreeSet<Vec<u8>>,
+        keep: bool,
+    ) -> Result<ResetCheckout, Error> {
+        let mut create = Vec::new();
+        let mut remove = Vec::new();
+        let mut files = BTreeSet::new();
+        for path in paths {
+            let before = source.get(&path);
+            let after = target.get(&path);
+            let was_link = before.is_some_and(|leaf| leaf.mode == GITLINK);
+            let is_link = after.is_some_and(|leaf| leaf.mode == GITLINK);
+            if !was_link && !is_link {
+                files.insert(path);
+                continue;
+            }
+            if (!was_link && before.is_some()) || (!is_link && after.is_some()) {
+                return Err(Error::UnsupportedCapability(
+                    "reset between gitlink and file",
+                ));
+            }
+            for parent in parents(&path) {
+                if wt.lstat(parent)?.is_none() {
+                    break;
+                }
+                if wt.lstat(&join(parent, b".git"))?.is_some() {
+                    return Err(WorkflowError::ChangedPath(parent.to_vec()).into());
+                }
+            }
+            match wt.lstat(&path)? {
+                Some(meta) if meta.kind != Kind::Dir => {
+                    return Err(WorkflowError::ChangedPath(path).into());
+                }
+                Some(meta) if !is_link => {
+                    // A directory can become an ordinary tracked subtree.
+                    // Keep its root when the file plan will populate it.
+                    let prefix = join(&path, b"");
+                    if !target
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_some_and(|(name, _)| name.starts_with(&prefix))
+                        && wt.read_dir(&path)?.is_empty()
+                    {
+                        remove.push((path, meta.id));
+                    }
+                }
+                None if is_link => create.push(path),
+                _ => {}
+            }
+        }
+        let checkout = Checkout::new(self, Some(wt), source, target, &files, keep, db)?;
+        if keep {
+            // Switch permits missing tracked leaves. For keep, check after
+            // conversions and observation so a deletion cannot be mistaken
+            // for a clean path. Checkout rechecks identity under the locks.
+            for path in &files {
+                if source.contains_key(path) && wt.lstat(path)?.is_none() {
+                    return Err(WorkflowError::ChangedPath(path.clone()).into());
+                }
+            }
+        }
+        let donors = super::cow::Donors::discover(self, wt, true, target)?;
+        Ok(ResetCheckout {
+            files: checkout,
+            donors,
+            create,
+            remove,
+        })
+    }
+
     fn reset_published(&self, mode: ResetMode, revision: &[u8]) -> Result<(), Error> {
         self.preflight()?;
         let head = self.head()?;
         let old = self.head_oid(&head)?;
         // Like Git, resetting an unborn HEAD targets the empty tree and
         // leaves the branch unborn; a soft reset has nothing to change.
+        if old.is_none() && mode == ResetMode::Keep {
+            return Err(Error::UnsupportedCapability(
+                "reset --keep requires a valid HEAD",
+            ));
+        }
         let unborn = old.is_none() && revision == HEAD;
         if unborn && mode == ResetMode::Soft {
             return Ok(());
@@ -61,6 +234,19 @@ impl LocalRepository {
         } else {
             Some(self.workdir()?)
         };
+        let keep = mode == ResetMode::Keep;
+        if keep {
+            for config in [Some(self.store.config()), self.store.worktree_config()]
+                .into_iter()
+                .flatten()
+            {
+                if config.boolean(b"core", b"sparsecheckout").map_err(boxed)? == Some(true) {
+                    return Err(Error::UnsupportedCapability(
+                        "reset --keep with sparse checkout",
+                    ));
+                }
+            }
+        }
         let sparse = if wt.is_some() {
             SparseWorking::for_local(self)?
         } else {
@@ -68,15 +254,21 @@ impl LocalRepository {
         };
         let snapshot = wt.map(|_| IndexSnapshot::read(&self.git)).transpose()?;
         let checkout = if let (Some(snapshot), Some(wt)) = (&snapshot, wt) {
-            let target = self.tree(id)?;
             let db = self.store.object_database().map_err(boxed)?;
+            let target = match (mode, id) {
+                (ResetMode::Hard | ResetMode::Keep, Some(commit)) => {
+                    self.reset_tree(&db, commit)?
+                }
+                _ => self.tree(id)?,
+            };
             let input = snapshot.decode_for_projection(self, sparse.is_some())?;
             let entries = input.entries;
             let mut source = std::collections::BTreeMap::new();
             for entry in entries {
                 if (entry.skip_worktree && sparse.is_none())
                     || entry.assume_valid
-                    || entry.mode == 0o160000
+                    || (entry.mode == GITLINK && mode == ResetMode::Mixed)
+                    || (keep && (entry.stage != 0 || entry.intent_to_add))
                 {
                     return Err(Error::UnsupportedCapability("special index entries"));
                 }
@@ -88,7 +280,20 @@ impl LocalRepository {
                     },
                 );
             }
-            let paths: BTreeSet<_> = source.keys().chain(target.keys()).cloned().collect();
+            let mut paths: BTreeSet<_> = source.keys().chain(target.keys()).cloned().collect();
+            if keep {
+                let head_tree = old
+                    .map(|oid| self.reset_tree(&db, oid))
+                    .transpose()?
+                    .unwrap_or_default();
+                paths.extend(head_tree.keys().cloned());
+                paths.retain(|path| head_tree.get(path) != target.get(path));
+                for path in &paths {
+                    if source.get(path) != head_tree.get(path) {
+                        return Err(WorkflowError::ChangedPath(path.clone()).into());
+                    }
+                }
+            }
             let visibility = SparsePaths::classify(sparse.as_ref(), wt, &paths)?;
             let rows: Vec<_> = target
                 .iter()
@@ -101,10 +306,25 @@ impl LocalRepository {
             // Like Git, a mixed reset keeps resolve-undo records and records
             // the conflict stages it drops; a hard reset discards them
             // (PWR-504).
-            let records = if mode == ResetMode::Hard {
+            let records = if matches!(mode, ResetMode::Hard | ResetMode::Keep) {
                 Vec::new()
             } else {
                 input.resolve_undo.after_entries(&rows)
+            };
+            // Finish can publish a split-index base. Validate every
+            // overlapping local edit and obstruction before that first write.
+            let plan = if matches!(mode, ResetMode::Hard | ResetMode::Keep) {
+                paths.retain(|path| !visibility.outside.contains(path));
+                Some(self.reset_checkout(wt, &db, &source, &target, paths, keep)?)
+            } else {
+                for leaf in target.values() {
+                    let object = db.read(leaf.oid).map_err(boxed)?;
+                    if object.kind != ObjectKind::Blob {
+                        return Err(WorkflowError::Malformed("reset blob type").into());
+                    }
+                    self.sync_object(leaf.oid)?;
+                }
+                None
             };
             let bytes = crate::index_ext::policy::finish_with(
                 &self.store,
@@ -114,20 +334,6 @@ impl LocalRepository {
                 crate::SplitRequest::Config,
                 crate::UntrackedRequest::Config,
             )?;
-            let plan = if mode == ResetMode::Hard {
-                let paths = paths.difference(&visibility.outside).cloned().collect();
-                let plan = Checkout::new(self, Some(wt), &source, &target, &paths, false, &db)?;
-                Some((plan, super::cow::Donors::discover(self, wt, true, &target)?))
-            } else {
-                for leaf in target.values() {
-                    let object = db.read(leaf.oid).map_err(boxed)?;
-                    if object.kind != rgit_kernel::oid::ObjectKind::Blob {
-                        return Err(WorkflowError::Malformed("reset blob type").into());
-                    }
-                    self.sync_object(leaf.oid)?;
-                }
-                None
-            };
             Some((bytes, plan))
         } else {
             None
@@ -145,8 +351,8 @@ impl LocalRepository {
             lock.sync_content()?;
             failpoint("reset.before-worktree")?;
             lock.confirm_ownership()?;
-            if let (Some(wt), Some((plan, donors))) = (wt, plan) {
-                plan.apply(wt, donors.as_ref())?;
+            if let (Some(wt), Some(plan)) = (wt, plan) {
+                plan.apply(wt)?;
             }
             failpoint("reset.after-worktree")?;
             lock.publish_synced()?;
@@ -228,8 +434,8 @@ impl LocalRepository {
             lock.confirm_ownership()?;
         }
 
-        if let (Some(wt), Some((_, Some((plan, donors))))) = (wt, &checkout) {
-            plan.apply(wt, donors.as_ref())?;
+        if let (Some(wt), Some((_, Some(plan)))) = (wt, &checkout) {
+            plan.apply(wt)?;
         }
         let finish = || {
             failpoint("reset.after-worktree")?;
@@ -321,5 +527,39 @@ impl LocalRepository {
                 before_publish().map_err(Into::into)
             })
             .map_err(boxed)
+    }
+}
+
+impl crate::Repository {
+    /// Build a read-only checkout projection for cat-file. A batch shares
+    /// a cache of worktree and info attributes. Git does not fall back to
+    /// the index for a missing .gitattributes in this plumbing mode.
+    pub fn checkout_filter(&self) -> impl FnMut(&[u8], Vec<u8>) -> Result<Vec<u8>, Error> + '_ {
+        let mut attributes = crate::store::attributes::AttributeCache::default();
+        move |path, bytes| {
+            crate::inspection::validate_path(path)?;
+            let (attrs, _) = attributes.query(&self.inner, path, false, |_| Ok(None))?;
+            let config = crate::conversion::Config::read(&self.inner)?;
+            let data = crate::conversion::Conversion::new(config, &attrs)?.checkout(bytes)?;
+            let filtered = crate::filter::convert(
+                &self.inner,
+                attrs.get(b"filter".as_slice()),
+                crate::filter::Direction::Smudge,
+                path,
+                &data,
+            )?;
+            Ok(filtered.unwrap_or(data))
+        }
+    }
+
+    /// A symlink stores the link target verbatim even if attributes match.
+    pub fn checkout_regular_blob(&self, treeish: &crate::BStr, path: &[u8]) -> Result<bool, Error> {
+        crate::inspection::validate_path(path)?;
+        let id = self.resolve(treeish)?;
+        let mut objects = crate::inspection::InspectionObjects::new(self, &self.common_anchor()?)?;
+        let tree = objects.tree_id(id, self.object_hash())?;
+        let (mode, _) = crate::inspection::find_tree_entry(&mut objects, tree, path)?
+            .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+        Ok(matches!(mode, TreeMode::File | TreeMode::Executable))
     }
 }
