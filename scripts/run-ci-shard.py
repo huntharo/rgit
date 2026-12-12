@@ -15,6 +15,8 @@ SUITE = [*CARGO, "test", "-p", "rgit-cli", "--test", "cli_suite", "--locked", "-
 EXACT = [*SUITE, "--exact", "--nocapture"]
 # Leave headroom for Cargo replacing its prefix with the path to the test binary.
 MAX_UNITS = 7800
+# Took 724 s on Windows in CI run 48911177256, about a whole shard.
+LONG_TEST = "merge_strategies_and_power_cmds::merge_strategies_and_options_match_c_git"
 
 
 def output(command):
@@ -32,8 +34,18 @@ def parse_list(listing):
 
 
 def partition(names, k, n):
-    # Sorting by module spreads adjacent cases from large suites across runners.
-    return sorted(names)[k - 1::n]
+    ordered = sorted(names)
+    if n == 4 and LONG_TEST in ordered:
+        # Libtest schedules in name order regardless of filter order. Start the
+        # long test immediately on shard 4, filling its other threads with one
+        # round-robin batch of later names. No second batch waits behind it.
+        last = next(chunks(ordered[ordered.index(LONG_TEST)::n]))
+        if k == n:
+            return last
+        reserved = set(last)
+        ordered = [name for name in ordered if name not in reserved]
+        n -= 1
+    return ordered[k - 1::n]
 
 
 def command_units(command):
@@ -122,6 +134,13 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(list(chunks([])), [])
         with self.assertRaises(ValueError):
             list(chunks(["x" * MAX_UNITS]))
+
+    def test_long_test_starts_first(self):
+        names = ["a::first", LONG_TEST] + [f"z::{i}_" + "x" * 100 for i in range(600)]
+        parts = [partition(names, k, 4) for k in range(1, 5)]
+        self.assertEqual(parts[-1][0], LONG_TEST)
+        self.assertEqual(len(list(chunks(parts[-1]))), 1)
+        self.assertCountEqual([name for part in parts for name in part], names)
 
     @patch("builtins.print")
     @patch("subprocess.run")
