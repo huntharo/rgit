@@ -3901,6 +3901,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-core/src/write/cow.rs::records_round_trip_and_reject_damage"
     },
+    "REQ-WRITE-986": {
+      "statement": "Checkout-index selects explicit, stdin and all paths, projects working-tree content, honors skip-worktree and no-create, and refreshes the selected index stats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::checkout_index_converts_refreshes_and_selects_paths"
+    },
+    "REQ-WRITE-987": {
+      "statement": "Checkout-index materializes individual conflict stages and emits a temporary filename or a three-stage mapping without changing the index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::checkout_index_temporary_and_conflict_stages_match_git"
+    },
+    "REQ-WRITE-988": {
+      "statement": "Checkout-index refuses symlinked destination parents before publishing worktree files or index metadata.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::checkout_index_refuses_leading_symlinks_before_any_publication"
+    },
+    "REQ-WRITE-989": {
+      "statement": "Interrupted checkout-index preserves the index and can be retried after either side of worktree publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::checkout_index_recovers_before_and_after_worktree_publication"
+    },
+    "REQ-WRITE-990": {
+      "statement": "Reference scripting compares old OIDs and symbolic targets, supports literal and dereferenced updates and transaction decisions, and refuses overlapping names on both backends.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::ref_transactions_match_git_and_reject_stale_or_overlapping_edits"
+    },
+    "REQ-WRITE-991": {
+      "statement": "Reference verification recognizes malformed loose references, packed references and reftable stacks without traversing object reachability.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::refs_verify_reports_corrupt_loose_packed_and_table_bytes"
+    },
+    "REQ-WRITE-992": {
+      "statement": "Interrupted reference preparation preserves visible refs and never removes foreign files or reftable locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::ref_transaction_interruption_leaves_old_refs_and_preserves_foreign_locks"
+    },
+    "REQ-WRITE-993": {
+      "statement": "Geometric repack consolidates the smallest pack prefix needed to restore the progression and retains larger and kept packs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::geometric_repack_rolls_up_small_packs_and_keeps_large_and_marked_packs"
+    },
+    "REQ-WRITE-994": {
+      "statement": "Geometric repack preserves object availability through pack, MIDX and retirement interruptions and can be retried.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::geometric_repack_interruption_keeps_all_objects_readable"
+    },
+    "REQ-WRITE-995": {
+      "statement": "Native APFS gates cover mapped changes after the mapper descriptor closes and after final unmap for checkout-index, reference transactions and verification, and geometric repack.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/checkout_index_refs_geometric.rs::native_apfs_live_and_final_unmap_gates"
+    },
     "REQ-PARITY-980": {
       "statement": "checkout --orphan keeps or projects the start point's index and worktree and switch --orphan removes tracked files while keeping untracked ones; both leave HEAD on an unborn branch without reflog entries, matching C Git on files and reftable.",
       "tier": "os_oracle",

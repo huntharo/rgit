@@ -9,7 +9,9 @@ use clap::{Args, Subcommand, ValueEnum};
 use rgit_core::{
     BStr, Error, ObjectId, ObjectKind, Repository,
     plumbing::{ObjectReader, hash_input, parse_kind},
-    write::{NoteEdit, NotesMerge, RefAction, RefEdit, RefExpectation, RefLog},
+    write::{
+        NoteEdit, NotesMerge, RefAction, RefCommand, RefEdit, RefExpectation, RefLog, SymbolicEdit,
+    },
 };
 
 use crate::{
@@ -27,6 +29,7 @@ pub(crate) enum ObjectCommand {
     MkTree(Box<MkTree>),
     CommitTree(Box<CommitTree>),
     UpdateRef(Box<UpdateRef>),
+    CheckoutIndex(Box<CheckoutIndex>),
     ForEachRef(Box<ForEachRef>),
     Grep(Box<Grep>),
     Notes(Box<Notes>),
@@ -103,9 +106,36 @@ pub struct CommitTree {
 }
 
 #[derive(Args)]
+pub struct CheckoutIndex {
+    #[arg(short, long, conflicts_with_all = ["stdin", "paths"])]
+    all: bool,
+    #[arg(short, long)]
+    force: bool,
+    #[arg(short = 'u', long)]
+    index: bool,
+    #[arg(short, long)]
+    quiet: bool,
+    #[arg(short = 'n', long)]
+    no_create: bool,
+    #[arg(long)]
+    prefix: Option<OsString>,
+    #[arg(long, conflicts_with = "paths")]
+    stdin: bool,
+    #[arg(short = 'z')]
+    nul: bool,
+    #[arg(long, value_parser = ["1", "2", "3", "all"])]
+    stage: Option<String>,
+    #[arg(long)]
+    temp: bool,
+    paths: Vec<OsString>,
+}
+
+#[derive(Args)]
 pub struct UpdateRef {
-    #[arg(short = 'm')]
+    #[arg(short = 'm', long = "message")]
     reason: Option<OsString>,
+    #[arg(long)]
+    no_deref: bool,
     #[arg(short = 'd', conflicts_with = "stdin")]
     delete: bool,
     #[arg(long)]
@@ -309,6 +339,7 @@ pub fn run(
     directory: &Path,
     overrides: &[OsString],
     out: &mut impl Write,
+    err: &mut impl Write,
 ) -> Result<Option<u8>> {
     let Command::Object(command) = command else {
         return Ok(None);
@@ -353,6 +384,9 @@ pub fn run(
             },
             out,
         )?,
+        ObjectCommand::CheckoutIndex(args) => {
+            return checkout_index(directory, args, out, err).map(Some);
+        }
         ObjectCommand::UpdateRef(args) => {
             update_ref(&Repository::discover_scripting(directory)?, args, out)?
         }
@@ -381,6 +415,92 @@ pub fn run(
         }
     }
     Ok(Some(0))
+}
+
+fn checkout_index(
+    directory: &Path,
+    args: &CheckoutIndex,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8> {
+    use rgit_core::write::{CheckoutIndexOptions, CheckoutIndexStage};
+
+    let repo = Repository::discover_scripting(directory)?;
+    let cwd = worktree_prefix(&repo, directory)?;
+    let mut paths = bytes(&args.paths)?;
+    if args.stdin {
+        let delimiter = if args.nul { 0 } else { b'\n' };
+        let mut input = io::stdin().lock();
+        loop {
+            let mut line = Vec::new();
+            if input.read_until(delimiter, &mut line)? == 0 {
+                break;
+            }
+            if line.last() == Some(&delimiter) {
+                line.pop();
+            }
+            if !args.nul && line.starts_with(b"\"") {
+                let (value, tail) = rgit_core::plumbing::quoted_path(&line)?;
+                if !tail.is_empty() {
+                    return Err("trailing bytes after quoted checkout-index path".into());
+                }
+                line = value;
+            }
+            paths.push(line);
+        }
+    }
+    let paths = paths
+        .iter()
+        .map(|path| {
+            if path.starts_with(b":") {
+                // checkout-index accepts literal filenames, including a
+                // leading colon on filesystems which allow that byte.
+                return crate::repo_relative(&cwd, BStr::new(&[b"./".as_slice(), path].concat()));
+            }
+            crate::repo_relative(&cwd, BStr::new(path))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let stage = match args.stage.as_deref() {
+        None => CheckoutIndexStage::Merged,
+        Some("all") => CheckoutIndexStage::All,
+        Some(value) => CheckoutIndexStage::Conflict(value.parse()?),
+    };
+    let prefix = args
+        .prefix
+        .as_deref()
+        .map(Path::new)
+        .map(crate::git_path_bytes)
+        .transpose()?
+        .unwrap_or_default();
+    let result = repo.checkout_index(
+        &paths,
+        CheckoutIndexOptions {
+            all: args.all,
+            force: args.force,
+            refresh: args.index,
+            no_create: args.no_create,
+            temporary: args.temp,
+            stage,
+            prefix: prefix.as_ref(),
+            cwd: &cwd,
+        },
+    )?;
+    for (path, names) in result.temporary {
+        for (index, name) in names.iter().enumerate() {
+            if index != 0 {
+                out.write_all(b" ")?;
+            }
+            out.write_all(name)?;
+        }
+        out.write_all(b"\t")?;
+        write_entry_path(out, &path, args.nul, false)?;
+    }
+    if !args.quiet {
+        for issue in &result.issues {
+            writeln!(err, "{issue}")?;
+        }
+    }
+    Ok(u8::from(!result.issues.is_empty()))
 }
 
 /// Exit with the conflict count (at most 127), 255 when an input cannot be
@@ -1232,7 +1352,7 @@ fn ref_committer(repo: &Repository) -> Result<rgit_core::write::Signature> {
     )
 }
 
-fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Result<()> {
+pub(crate) fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Result<()> {
     let committer = ref_committer(repo)?;
     let log = RefLog {
         committer,
@@ -1244,7 +1364,7 @@ fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Resu
             .map_or_else(Vec::new, |b| b.to_vec()),
     };
     if args.stdin {
-        update_stream(repo, &log, args.nul, io::stdin().lock(), out)
+        update_stream(repo, &log, args.nul, args.no_deref, io::stdin().lock(), out)
     } else {
         let mut fields = bytes(&args.operands)?;
         if args.delete {
@@ -1252,8 +1372,8 @@ fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Resu
         } else {
             fields.insert(0, b"update".to_vec());
         }
-        let edit = ref_edit(repo, &fields, false)?;
-        match repo.edit_refs(&[edit], &log, || Ok(true)) {
+        let edit = ref_edit(repo, &fields, false, args.no_deref)?;
+        match repo.transact_refs(&[edit], &log, || Ok(true)) {
             // C Git reports a refused single deletion as an error, exit 1.
             Err(error) if args.delete => Err(crate::PathspecReport {
                 message: format!("error: {error}"),
@@ -1265,7 +1385,12 @@ fn update_ref(repo: &Repository, args: &UpdateRef, out: &mut impl Write) -> Resu
     }
 }
 
-fn ref_edit(repo: &Repository, fields: &[Vec<u8>], nul: bool) -> Result<RefEdit> {
+fn ref_edit(
+    repo: &Repository,
+    fields: &[Vec<u8>],
+    nul: bool,
+    no_deref: bool,
+) -> Result<RefCommand> {
     let invalid = || "invalid update-ref command";
     let [verb, name, args @ ..] = fields else {
         return Err(invalid().into());
@@ -1285,6 +1410,7 @@ fn ref_edit(repo: &Repository, fields: &[Vec<u8>], nul: bool) -> Result<RefEdit>
             }
         }
     };
+    let mut symbolic = None;
     let (action, expected) = match (verb.as_slice(), args) {
         (b"update", [new, old @ ..]) if old.len() <= 1 => {
             let new = if nul && new.is_empty() {
@@ -1307,13 +1433,70 @@ fn ref_edit(repo: &Repository, fields: &[Vec<u8>], nul: bool) -> Result<RefEdit>
                 expect(old.first())?
             },
         ),
+        (b"symref-create", [new]) => {
+            symbolic = Some(SymbolicEdit {
+                target: Some(new.clone()),
+                expected_target: None,
+            });
+            (RefAction::Verify, RefExpectation::MustNotExist)
+        }
+        (b"symref-update", [new, old @ ..]) => {
+            let (target, expected) = match old {
+                [] => (None, RefExpectation::Any),
+                [kind, value] if kind == b"ref" => (Some(value.clone()), RefExpectation::Any),
+                [kind, value] if kind == b"oid" => (None, expect(Some(value))?),
+                _ => return Err(invalid().into()),
+            };
+            symbolic = Some(SymbolicEdit {
+                target: Some(new.clone()),
+                expected_target: target,
+            });
+            (RefAction::Verify, expected)
+        }
+        (b"symref-delete" | b"symref-verify", old) if no_deref && old.len() <= 1 => {
+            symbolic = Some(SymbolicEdit {
+                target: None,
+                expected_target: old.first().cloned(),
+            });
+            if verb == b"symref-delete" {
+                (RefAction::Delete, RefExpectation::Any)
+            } else {
+                let expected = if old.is_empty() {
+                    RefExpectation::MustNotExist
+                } else {
+                    RefExpectation::Any
+                };
+                (RefAction::Verify, expected)
+            }
+        }
+        (b"symref-delete" | b"symref-verify", _) if !no_deref => {
+            return Err(format!("{}: cannot operate with deref mode", BStr::new(verb)).into());
+        }
         _ => return Err(invalid().into()),
     };
-    Ok(RefEdit {
-        name: name.clone(),
-        action,
-        expected,
+    Ok(RefCommand {
+        edit: RefEdit {
+            name: name.clone(),
+            action,
+            expected,
+        },
+        no_deref,
+        symbolic,
     })
+}
+
+fn read_field(input: &mut impl BufRead, delimiter: u8) -> io::Result<Option<Vec<u8>>> {
+    let mut field = Vec::new();
+    if input.read_until(delimiter, &mut field)? == 0 {
+        return Ok(None);
+    }
+    if field.pop() != Some(delimiter) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unterminated input record",
+        ));
+    }
+    Ok(Some(field))
 }
 
 fn record(input: &mut impl BufRead, nul: bool) -> io::Result<Option<Vec<Vec<u8>>>> {
@@ -1332,23 +1515,32 @@ fn record(input: &mut impl BufRead, nul: bool) -> io::Result<Option<Vec<Vec<u8>>
             .map(<[u8]>::to_vec)
             .collect::<Vec<_>>();
         if parts.len() == 2 {
-            let number = match parts[0].as_slice() {
-                b"update" => 2,
-                b"create" | b"delete" | b"verify" => 1,
-                _ => return Err(invalid()),
-            };
-            for _ in 0..number {
-                let mut value = Vec::new();
-                input.read_until(0, &mut value)?;
-                if value.pop() != Some(0) {
-                    return Err(invalid());
+            let mut field = || read_field(input, 0)?.ok_or_else(invalid);
+            match parts[0].as_slice() {
+                b"update" => {
+                    parts.push(field()?);
+                    let old = field()?;
+                    if !old.is_empty() {
+                        parts.push(old);
+                    }
                 }
-                parts.push(value);
-            }
-            if matches!(parts[0].as_slice(), b"update" | b"delete")
-                && parts.last().is_some_and(Vec::is_empty)
-            {
-                parts.pop();
+                b"create" | b"verify" | b"symref-create" => parts.push(field()?),
+                b"delete" | b"symref-delete" | b"symref-verify" => {
+                    let old = field()?;
+                    if !old.is_empty() {
+                        parts.push(old);
+                    }
+                }
+                b"symref-update" => {
+                    parts.push(field()?);
+                    let kind = field()?;
+                    if !kind.is_empty() {
+                        parts.push(kind);
+                        parts.push(field()?);
+                    }
+                }
+                b"option" => {}
+                _ => return Err(invalid()),
             }
         }
         return Ok(Some(parts));
@@ -1383,20 +1575,33 @@ fn update_stream(
     repo: &Repository,
     log: &RefLog,
     nul: bool,
+    no_deref: bool,
     mut input: impl BufRead,
     out: &mut impl Write,
 ) -> Result<()> {
     let mut edits = Vec::new();
-    let mut started = false;
+    #[derive(PartialEq)]
+    enum Transaction {
+        Implicit,
+        Started,
+        Closed,
+    }
+    let mut state = Transaction::Implicit;
+    let mut literal = no_deref;
     while let Some(fields) = record(&mut input, nul)? {
         let response = match fields.as_slice() {
-            [verb] if verb == b"start" && !started && edits.is_empty() => {
-                started = true;
+            [verb, mode] if verb == b"option" && mode == b"no-deref" => {
+                literal = true;
+                continue;
+            }
+            [verb] if verb == b"start" && state != Transaction::Started => {
+                state = Transaction::Started;
                 "start: ok"
             }
-            [verb] if verb == b"prepare" && started => {
+            _ if state == Transaction::Closed => return Err("transaction is closed".into()),
+            [verb] if verb == b"prepare" => {
                 let mut explicit = true;
-                let committed = repo.edit_refs(&edits, log, || {
+                let committed = repo.transact_refs(&edits, log, || {
                     writeln!(out, "prepare: ok")?;
                     out.flush()?;
                     match record(&mut input, nul)?.as_deref() {
@@ -1412,33 +1617,34 @@ fn update_stream(
                     }
                 })?;
                 edits.clear();
-                started = false;
+                state = Transaction::Closed;
                 if !explicit {
                     return Ok(());
                 }
                 if committed { "commit: ok" } else { "abort: ok" }
             }
-            [verb] if verb == b"commit" && started => {
-                repo.edit_refs(&edits, log, || Ok(true))?;
+            [verb] if verb == b"commit" => {
+                repo.transact_refs(&edits, log, || Ok(true))?;
                 edits.clear();
-                started = false;
+                state = Transaction::Closed;
                 "commit: ok"
             }
-            [verb] if verb == b"abort" && started => {
+            [verb] if verb == b"abort" => {
                 edits.clear();
-                started = false;
+                state = Transaction::Closed;
                 "abort: ok"
             }
             _ => {
-                edits.push(ref_edit(repo, &fields, nul)?);
+                edits.push(ref_edit(repo, &fields, nul, literal)?);
+                literal = no_deref;
                 continue;
             }
         };
         writeln!(out, "{response}")?;
         out.flush()?;
     }
-    if !started && !edits.is_empty() {
-        repo.edit_refs(&edits, log, || Ok(true))?;
+    if state == Transaction::Implicit && !edits.is_empty() {
+        repo.transact_refs(&edits, log, || Ok(true))?;
     }
     Ok(())
 }
