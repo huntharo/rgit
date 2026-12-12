@@ -14,8 +14,7 @@ mod stat_cache;
 mod trust;
 mod untracked_cache;
 
-pub(crate) use stat_cache::DirCache;
-use stat_cache::Verification;
+use stat_cache::{DirCache, Verification};
 use trust::Trust;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -317,7 +316,9 @@ impl Repository {
                 }
             }
         };
-        let mut dirs = DirCache::new(&wt);
+        // Only opt-in stat trust needs its own observations. The content
+        // pass shares WorktreeRead's parent cache with metadata lookups.
+        let mut dirs = trust.as_ref().map(|_| DirCache::new(&wt));
         let mut conflicts = BTreeMap::new();
         let mut working_modes = BTreeMap::new();
         let mut added_versions = BTreeMap::new();
@@ -388,8 +389,8 @@ impl Repository {
             }
             // Gitlinks are never trusted from stat data.
             if row.mode != GITLINK
-                && let Some(trust) = &trust
-                && trust.unchanged(position, &row, &mut dirs)
+                && let (Some(trust), Some(dirs)) = (&trust, &mut dirs)
+                && trust.unchanged(position, &row, dirs)
                 && worktree.stat_trust_safe(row)?
             {
                 continue;

@@ -26,6 +26,8 @@ mod unix;
 use portable as backend;
 #[cfg(unix)]
 use unix as backend;
+#[cfg(unix)]
+pub(crate) use unix::DirCache;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

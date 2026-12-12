@@ -1429,7 +1429,7 @@ impl<'a> WorktreeStats<'a> {
                     // An unstarted worker leaves its rows on the serial path.
                     let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
                         #[cfg(unix)]
-                        let mut dirs = crate::status::DirCache::new(anchor);
+                        let mut dirs = crate::fsx::DirCache::new(anchor);
                         for (offset, meta) in rows.iter_mut().enumerate() {
                             let row = position + chunk * len + offset;
                             *meta = if index.plain(row)
@@ -1462,16 +1462,14 @@ pub(crate) struct WorktreeRead<'a> {
     conversion: crate::conversion::Config,
     warnings: Option<Vec<(Vec<u8>, &'static str)>>,
     read_buffer: Vec<u8>,
-    #[cfg(not(windows))]
-    last_directory: Option<(Vec<u8>, Anchor, crate::fsx::FileId)>,
     monitor: crate::fsmonitor::Dirty,
     pub(crate) ignorecase: bool,
     filemode: bool,
     symlinks: bool,
     sparse: bool,
-    // Only lazy metadata reads hold ancestor handles, and only on Unix.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    dirs: crate::status::DirCache<'a>,
+    // Only read-only status/diff use lazy metadata and retain parents.
+    #[cfg(unix)]
+    dirs: Option<crate::fsx::DirCache<'a>>,
     lazy: Option<LazyMetadata>,
     #[cfg(target_os = "macos")]
     apfs: Option<crate::status::apfs::Inspection>,
@@ -1526,14 +1524,13 @@ impl<'a> WorktreeRead<'a> {
             conversion: crate::conversion::Config::read(&repo.inner)?,
             warnings: None,
             read_buffer: Vec::new(),
-            #[cfg(not(windows))]
-            last_directory: None,
             monitor: crate::fsmonitor::Dirty::default(),
             ignorecase,
             filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
             symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
             sparse: repo.config_bool("core.sparseCheckout")? == Some(true),
-            dirs: crate::status::DirCache::new(anchor),
+            #[cfg(unix)]
+            dirs: Some(crate::fsx::DirCache::new(anchor)),
             #[cfg(target_os = "macos")]
             apfs: None,
             lazy: Some(LazyMetadata {
@@ -1596,14 +1593,17 @@ impl<'a> WorktreeRead<'a> {
         // eager constructor's exact classification; metadata refusals
         // propagate.
         #[cfg(unix)]
-        let held = {
+        let held = if let Some(dirs) = &mut self.dirs {
             let mut held = true;
             for (offset, &byte) in path.iter().enumerate().take(end + 1) {
                 if byte != b'/' {
                     continue;
                 }
                 let ancestor = &path[..offset];
-                let Ok(handle) = self.dirs.get(ancestor).cloned() else {
+                if self.snapshot.is_scanned(ancestor) {
+                    continue;
+                }
+                let Ok(handle) = dirs.get(ancestor) else {
                     held = false;
                     break;
                 };
@@ -1612,6 +1612,8 @@ impl<'a> WorktreeRead<'a> {
                 }
             }
             held
+        } else {
+            false
         };
         // Windows resolves from the root instead of holding ancestor handles.
         #[cfg(not(unix))]
@@ -1699,14 +1701,13 @@ impl<'a> WorktreeRead<'a> {
             conversion: crate::conversion::Config::read(&repo.inner)?,
             warnings: None,
             read_buffer: Vec::new(),
-            #[cfg(not(windows))]
-            last_directory: None,
             monitor: crate::fsmonitor::Dirty::default(),
             ignorecase,
             filemode: repo.config_bool("core.filemode")?.unwrap_or(true),
             symlinks: repo.config_bool("core.symlinks")?.unwrap_or(true),
             sparse: repo.config_bool("core.sparseCheckout")? == Some(true),
-            dirs: crate::status::DirCache::new(anchor),
+            #[cfg(unix)]
+            dirs: None,
             #[cfg(target_os = "macos")]
             apfs: None,
             lazy: None,
@@ -1746,6 +1747,7 @@ impl<'a> WorktreeRead<'a> {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn finish_apfs_cache(&mut self) {
+        self.dirs = None;
         if let Some(inspection) = &mut self.apfs {
             inspection.finish();
         }
@@ -2035,19 +2037,16 @@ impl<'a> WorktreeRead<'a> {
     #[cfg(not(windows))]
     fn tracked_directory(&mut self, path: &[u8], end: usize) -> Result<Option<Anchor>, Error> {
         let parent = &path[..end];
-        if let Some((name, directory, id)) = &self.last_directory
-            && name == parent
-            && matches!(self.anchor.lstat(parent), Ok(Some(meta)) if meta.kind == Kind::Dir && meta.id == *id)
-        {
-            return Ok(Some(directory.clone()));
-        }
-        match self.anchor.sub(parent) {
-            Ok(directory) => {
-                self.last_directory = Some((parent.to_vec(), directory.clone(), directory.id()?));
-                Ok(Some(directory))
-            }
+        #[cfg(unix)]
+        let resolved = match &mut self.dirs {
+            Some(dirs) => dirs.get(parent),
+            None => self.anchor.sub(parent),
+        };
+        #[cfg(not(unix))]
+        let resolved = self.anchor.sub(parent);
+        match resolved {
+            Ok(directory) => Ok(Some(directory)),
             Err(error) => {
-                self.last_directory = None;
                 // Disambiguate a missing/replaced directory from an unsafe ancestor.
                 if crate::status::tracked_parents(self.anchor, path, |_| Ok(()))? {
                     return Err(error);
@@ -2073,11 +2072,11 @@ impl<'a> WorktreeRead<'a> {
             &data,
         )?;
         let data = conversion.encoding.decode(filtered.unwrap_or(data))?;
-        let keep = conversion.automatic_crlf(&data)
-            && !entry.intent_to_add
-            && entry.mode != 0o120000
-            && crate::conversion::has_crlf(&diff_blob_row(&mut self.objects, entry)?.data);
-        conversion.clean(data, keep, self.warnings.is_some())
+        conversion.clean_for_diff(data, self.warnings.is_some(), || {
+            Ok(!entry.intent_to_add
+                && entry.mode != 0o120000
+                && crate::conversion::has_crlf(&diff_blob_row(&mut self.objects, entry)?.data))
+        })
     }
 }
 

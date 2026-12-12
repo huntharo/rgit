@@ -3253,6 +3253,54 @@
       "rust_symbol": "crates/rgit-cli/tests/real_world_parity.rs::fixture_sha1_reftable_matches_git",
       "notes": "Known diff --stat differences are recorded in docs/compatibility.md and fail the test once fixed."
     },
+    "REQ-IDX-982": {
+      "statement": "Unix inspection opens each shared directory prefix once for sorted sibling paths within the cache depth, reusing the same parent for stat and open.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/fsx/unix.rs::cached_descents_scale_with_directories"
+    },
+    "REQ-IDX-983": {
+      "statement": "A Unix worktree read retains a bounded prefix and resolves deeper suffixes without accepting empty, dot, parent or NUL components.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/fsx/unix.rs::cache_bounds_deep_paths_and_rejects_invalid_components"
+    },
+    "REQ-IDX-984": {
+      "statement": "A replaced cached Unix ancestor is rechecked relative to its held parent. Symlinks cannot redirect directory or regular-file opens.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/fsx/unix.rs::cached_ancestors_reject_symlink_swaps_and_reopen_replacements"
+    },
+    "REQ-IDX-985": {
+      "statement": "Automatic and forced cleaning preserve binary classification, normalized bytes and safecrlf outcomes across word boundaries, mixed endings and ident collapse.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/conversion.rs::clean_matches_scalar_oracle_for_binary_and_mixed_endings"
+    },
+    "REQ-IDX-986": {
+      "statement": "Unchanged clean input retains its buffer and automatic inspection only consults the index blob for text with CRLF.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/conversion.rs::clean_reuses_unmodified_input_and_skips_index_lookup"
+    },
+    "REQ-IDX-987": {
+      "statement": "Worktree diff and status agree with C Git on nested tracked siblings with ident, line ending changes and deletion for both hashes and ref stores.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_worktree_fd_cache_and_clean.rs::nested_siblings_match_git_across_hashes_and_ref_stores"
+    },
+    "REQ-IDX-988": {
+      "statement": "Automatic line ending conversion during inspection agrees with C Git on binary controls and NULs before, at and after byte offset 8000.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_worktree_fd_cache_and_clean.rs::automatic_clean_matches_git_at_nul_and_control_boundaries"
+    },
+    "REQ-IDX-989": {
+      "statement": "Unix worktree diff and status reject tracked paths behind a symlinked parent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_worktree_fd_cache_and_clean.rs::worktree_inspection_rejects_symlinked_parents"
+    },
     "REQ-FS-940": {
       "statement": "Config pattern, URL-match, typed, default, NUL-terminated, file and blob queries agree with C Git, including key-pattern case folding and URL precedence, across both hashes and ref backends.",
       "tier": "os_oracle",

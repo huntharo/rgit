@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use bstr::ByteSlice;
+
 use crate::{
     Error, ObjectKind,
     store::{self, HashKind, attributes::Attribute},
@@ -312,11 +314,39 @@ impl Conversion {
     }
 
     pub(crate) fn automatic_crlf(self, data: &[u8]) -> bool {
-        self.text == Text::Auto && has_crlf(data) && looks_like_text(data)
+        self.text == Text::Auto && TextStats::scan(data).automatic_crlf()
+    }
+
+    /// The index guard is based on the original decoded bytes, before
+    /// ident collapse. Reuse that scan unless collapse changes the bytes.
+    pub(crate) fn clean_for_diff(
+        self,
+        mut decoded: Vec<u8>,
+        check_round_trip: bool,
+        index_has_crlf: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
+        if self.text != Text::Auto {
+            return self.clean(decoded, false, check_round_trip);
+        }
+        let stats = TextStats::scan(&decoded);
+        let keep = stats.automatic_crlf() && index_has_crlf()?;
+        let len = decoded.len();
+        if self.ident.is_some() {
+            decoded = collapse_ident(decoded);
+        }
+        if keep {
+            return Ok((decoded, None));
+        }
+        let stats = if decoded.len() == len {
+            stats
+        } else {
+            TextStats::scan(&decoded)
+        };
+        self.normalize(decoded, stats, check_round_trip)
     }
 
     /// Convert decoded working-tree bytes to canonical blob bytes. Check-in
-    /// collapses `ident` keywords before normalizing line endings.
+    /// collapses ident keywords before normalizing line endings.
     pub(crate) fn clean(
         self,
         mut decoded: Vec<u8>,
@@ -326,16 +356,27 @@ impl Conversion {
         if self.ident.is_some() {
             decoded = collapse_ident(decoded);
         }
-        if self.text == Text::Binary
-            || self.text == Text::Auto && (keep_index_crlf || !looks_like_text(&decoded))
-        {
+        if self.text == Text::Binary || self.text == Text::Auto && keep_index_crlf {
+            return Ok((decoded, None));
+        }
+        let stats = TextStats::scan(&decoded);
+        self.normalize(decoded, stats, check_round_trip)
+    }
+
+    fn normalize(
+        self,
+        decoded: Vec<u8>,
+        stats: TextStats,
+        check_round_trip: bool,
+    ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
+        if self.text == Text::Auto && !stats.text {
             return Ok((decoded, None));
         }
         let mut warning = None;
         if check_round_trip && self.safe != Safe::Off {
             warning = match self.eol {
-                Eol::Lf if has_crlf(&decoded) => Some("CRLF will be replaced by LF"),
-                Eol::Crlf if has_lone_lf(&decoded) => Some("LF will be replaced by CRLF"),
+                Eol::Lf if stats.first_crlf.is_some() => Some("CRLF will be replaced by LF"),
+                Eol::Crlf if stats.lone_lf => Some("LF will be replaced by CRLF"),
                 _ => None,
             };
             if self.safe == Safe::Reject
@@ -344,16 +385,17 @@ impl Conversion {
                 return Err(Error::UnsupportedCapability(reason));
             }
         }
-        if !has_crlf(&decoded) {
+        let Some(first) = stats.first_crlf else {
             return Ok((decoded, warning));
+        };
+        let mut normalized = Vec::with_capacity(decoded.len() - 1);
+        normalized.extend_from_slice(&decoded[..first]);
+        let mut rest = &decoded[first + 1..];
+        while let Some(pos) = next_crlf(rest) {
+            normalized.extend_from_slice(&rest[..pos]);
+            rest = &rest[pos + 1..];
         }
-        let normalized = decoded
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &byte)| {
-                (byte != b'\r' || decoded.get(index + 1) != Some(&b'\n')).then_some(byte)
-            })
-            .collect();
+        normalized.extend_from_slice(rest);
         Ok((normalized, warning))
     }
 
@@ -369,11 +411,10 @@ impl Conversion {
             ),
             _ => None,
         };
-        if self.eol == Eol::Crlf
-            && self.text != Text::Binary
-            && has_lone_lf(&bytes)
-            && (self.text == Text::Force || looks_like_text(&bytes) && !has_crlf(&bytes))
-        {
+        if self.eol == Eol::Crlf && self.text != Text::Binary && {
+            let stats = TextStats::scan(&bytes);
+            stats.lone_lf && (self.text == Text::Force || stats.text && stats.first_crlf.is_none())
+        } {
             let mut expanded = Vec::with_capacity(bytes.len());
             for (index, &byte) in bytes.iter().enumerate() {
                 if byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r') {
@@ -396,9 +437,7 @@ impl Conversion {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    haystack.find(needle).is_some()
 }
 
 /// Length of a `$Id:<value>$` keyword at the start of `data`, where the value
@@ -412,22 +451,30 @@ fn expanded_keyword(data: &[u8]) -> Option<usize> {
 }
 
 /// Check-in: replace each single-line `$Id:<value>$` with `$Id$`.
-pub(crate) fn collapse_ident(data: Vec<u8>) -> Vec<u8> {
-    if !contains(&data, b"$Id:") {
-        return data;
-    }
-    let mut output = Vec::with_capacity(data.len());
-    let mut index = 0;
-    while index < data.len() {
-        if let Some(length) = expanded_keyword(&data[index..]) {
-            output.extend_from_slice(b"$Id$");
-            index += length;
+pub(crate) fn collapse_ident(mut data: Vec<u8>) -> Vec<u8> {
+    // Every expansion is longer than its replacement, so the write
+    // cursor stays behind the unread input. Leave untouched runs in place.
+    let (mut start, mut written, mut search) = (0, 0, 0);
+    while let Some(offset) = data[search..].find(b"$Id:") {
+        let pos = search + offset;
+        if let Some(length) = expanded_keyword(&data[pos..]) {
+            if written != start {
+                data.copy_within(start..pos, written);
+            }
+            written += pos - start;
+            data[written..written + 4].copy_from_slice(b"$Id$");
+            written += 4;
+            start = pos + length;
+            search = start;
         } else {
-            output.push(data[index]);
-            index += 1;
+            search = pos + 4;
         }
     }
-    output
+    if written != start {
+        data.copy_within(start.., written);
+        data.truncate(written + data.len() - start);
+    }
+    data
 }
 
 /// Checkout: replace each `$Id$` and single-line `$Id:<value>$` with
@@ -456,35 +503,221 @@ fn expand_ident(data: &[u8], blob: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn has_crlf(data: &[u8]) -> bool {
-    data.windows(2).any(|pair| pair == b"\r\n")
+    next_crlf(data).is_some()
 }
 
-fn has_lone_lf(data: &[u8]) -> bool {
-    data.first() == Some(&b'\n')
-        || data
-            .windows(2)
-            .any(|pair| pair[1] == b'\n' && pair[0] != b'\r')
-}
-
-fn looks_like_text(data: &[u8]) -> bool {
-    let mut printable = 0usize;
-    let mut nonprintable = 0usize;
-    for (index, &byte) in data.iter().enumerate() {
-        match byte {
-            0 => return false,
-            b'\r' if data.get(index + 1) != Some(&b'\n') => return false,
-            b'\r' | b'\n' => {}
-            8 | 9 | 12 | 27 | 32..=126 | 128..=255 => printable += 1,
-            26 if index + 1 == data.len() => {}
-            _ => nonprintable += 1,
+fn next_crlf(data: &[u8]) -> Option<usize> {
+    let mut start = 0;
+    while let Some(offset) = data[start..].find_byte(b'\r') {
+        let cr = start + offset;
+        if data.get(cr + 1) == Some(&b'\n') {
+            return Some(cr);
         }
+        start = cr + 1;
     }
-    (printable >> 7) >= nonprintable
+    None
+}
+
+struct TextStats {
+    text: bool,
+    first_crlf: Option<usize>,
+    lone_lf: bool,
+}
+
+impl TextStats {
+    fn automatic_crlf(&self) -> bool {
+        self.text && self.first_crlf.is_some()
+    }
+
+    fn scan(data: &[u8]) -> Self {
+        let mut stats = Self {
+            text: true,
+            first_crlf: None,
+            lone_lf: false,
+        };
+        let mut printable = data.len();
+        let mut nonprintable = 0;
+        // Ordinary bytes are printable. Visit only ASCII controls and DEL.
+        // Load little-endian so the lowest matching lane is always first.
+        let mut control = |i: usize| {
+            match data[i] {
+                8 | 9 | 12 | 27 => return,
+                0 => stats.text = false,
+                b'\r' if data.get(i + 1) == Some(&b'\n') => {
+                    stats.first_crlf.get_or_insert(i);
+                }
+                b'\r' => stats.text = false,
+                b'\n' => stats.lone_lf |= i == 0 || data[i - 1] != b'\r',
+                26 if i + 1 == data.len() => {}
+                _ => nonprintable += 1,
+            }
+            printable -= 1;
+        };
+        let (words, tail) = data.as_chunks::<8>();
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        for (i, word) in words.iter().enumerate() {
+            let bytes = u64::from_le_bytes(*word);
+            let low = bytes & !HIGH;
+            // No carries between lanes. Adding 96 sets the high bit for
+            // values >= 32, adding 1 sets it only for 127. Exclude bytes
+            // whose high bit was already set (including non-ASCII text).
+            let mut mask =
+                HIGH & !bytes & (!(low + 0x6060_6060_6060_6060) | (low + 0x0101_0101_0101_0101));
+            while mask != 0 {
+                control(i * 8 + mask.trailing_zeros() as usize / 8);
+                mask &= mask - 1;
+            }
+        }
+        for (i, &b) in tail.iter().enumerate() {
+            if b < 32 || b == 127 {
+                control(words.len() * 8 + i);
+            }
+        }
+        stats.text &= (printable >> 7) >= nonprintable;
+        stats
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Deliberately scalar, independently count each class and remove CRs
+    // one byte at a time. The expected input has already had ident applied.
+    fn check_clean(input: &[u8], collapsed: &[u8], ident: bool) {
+        let mut printable = 0;
+        let mut other = 0;
+        let mut binary = false;
+        let mut lone_lf = false;
+        let mut normalized = Vec::new();
+        for (i, &b) in collapsed.iter().enumerate() {
+            match b {
+                b'\r' if collapsed.get(i + 1) == Some(&b'\n') => continue,
+                b'\r' | 0 => binary = true,
+                b'\n' => lone_lf |= i == 0 || collapsed[i - 1] != b'\r',
+                8 | 9 | 12 | 27 | 32..=126 | 128..=255 => printable += 1,
+                26 if i + 1 == collapsed.len() => {}
+                _ => other += 1,
+            }
+            normalized.push(b);
+        }
+        binary |= other > printable / 128;
+        let crlf = normalized.len() != collapsed.len();
+        for text in [Text::Auto, Text::Force] {
+            for eol in [Eol::Lf, Eol::Crlf] {
+                for safe in [Safe::Off, Safe::Warn, Safe::Reject] {
+                    let rule = Conversion {
+                        text,
+                        eol,
+                        safe,
+                        ident: ident.then_some(HashKind::Sha1),
+                        ..Conversion::IDENTITY
+                    };
+                    let skip = binary && text == Text::Auto;
+                    let warning = match eol {
+                        _ if skip || safe == Safe::Off => None,
+                        Eol::Lf if crlf => Some("CRLF will be replaced by LF"),
+                        Eol::Crlf if lone_lf => Some("LF will be replaced by CRLF"),
+                        _ => None,
+                    };
+                    for result in [
+                        rule.clean(input.to_vec(), false, true),
+                        rule.clean_for_diff(input.to_vec(), true, || Ok(false)),
+                    ] {
+                        match (safe, warning, result) {
+                            (
+                                Safe::Reject,
+                                Some(reason),
+                                Err(Error::UnsupportedCapability(actual)),
+                            ) => assert_eq!(actual, reason),
+                            (Safe::Reject, Some(_), _) | (_, _, Err(_)) => {
+                                panic!("unexpected clean result for {input:?}")
+                            }
+                            (_, _, Ok((bytes, observed))) => {
+                                assert_eq!(observed, warning, "{input:?}");
+                                assert_eq!(bytes, if skip { collapsed } else { &normalized });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clean_matches_scalar_oracle_for_binary_and_mixed_endings() {
+        // Exhaust all pairs at a word boundary, including every possible
+        // predecessor/successor of CR and LF and all high-bit bytes.
+        for a in 0..=255 {
+            for b in 0..=255 {
+                let mut data = *b"abcdefg..\r\n";
+                data[7] = a;
+                data[8] = b;
+                let stats = TextStats::scan(&data);
+                assert_eq!(stats.first_crlf, data.windows(2).position(|w| w == b"\r\n"));
+                assert_eq!(
+                    stats.lone_lf,
+                    data.windows(2).any(|w| w[0] != b'\r' && w[1] == b'\n')
+                );
+            }
+        }
+        for offset in 0..16 {
+            for b in 0..=255 {
+                let mut data = *b"abcdefghijklmnop\r\n";
+                data[offset] = b;
+                check_clean(&data, &data, false);
+            }
+        }
+        let mut seed = 629u32;
+        for len in 0..256 {
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            check_clean(&data, &data, false);
+        }
+        for len in [127, 128, 129, 7999, 8000, 8001] {
+            for b in [0, 1, 127, b'\r', b'\n'] {
+                let mut data = vec![b'x'; len];
+                data.extend_from_slice(&[b, b'\r', b'\n', 26]);
+                check_clean(&data, &data, false);
+            }
+        }
+        check_clean(b"$Id: a $\r\n$Id$\n", b"$Id$\r\n$Id$\n", true);
+        check_clean(b"$Id: \0 $\r\n", b"$Id$\r\n", true);
+    }
+
+    #[test]
+    fn clean_reuses_unmodified_input_and_skips_index_lookup() -> Result<(), Error> {
+        let rule = Conversion {
+            text: Text::Auto,
+            eol: Eol::Crlf,
+            safe: Safe::Warn,
+            ..Conversion::IDENTITY
+        };
+        for input in [b"abc\n".as_slice(), b"\0\r\n", b"\r", b"$Id$"] {
+            let data = input.to_vec();
+            let addr = data.as_ptr();
+            let (out, _) = rule.clean_for_diff(data, true, || panic!("unnecessary index read"))?;
+            assert_eq!(out.as_ptr(), addr);
+            assert_eq!(out, input);
+        }
+        let data = b"$Id: keyword $ and $Id: unfinished".to_vec();
+        let addr = data.as_ptr();
+        let ident = Conversion {
+            ident: Some(HashKind::Sha1),
+            ..rule
+        };
+        let (out, _) = ident.clean(data, false, false)?;
+        assert_eq!(out.as_ptr(), addr);
+        assert_eq!(out, b"$Id$ and $Id: unfinished");
+        let (out, warning) = rule.clean_for_diff(b"a\n\r\n".to_vec(), true, || Ok(true))?;
+        assert_eq!(out, b"a\n\r\n");
+        assert!(warning.is_none());
+        Ok(())
+    }
 
     #[test]
     fn declared_utf_encodings_round_trip_canonical_text() -> Result<(), Error> {
