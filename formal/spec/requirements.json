@@ -3883,6 +3883,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/p0_transport_matrix.rs::local_copy_and_negotiated_clone_have_distinct_object_sets"
     },
+    "REQ-TRANSPORT-910": {
+      "statement": "Static server advertisements include peeled annotated tags and indexed local packs in Git format and preserve foreign locks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch1.rs::server_info_matches_peeled_tags_and_pack_inventory"
+    },
+    "REQ-TRANSPORT-911": {
+      "statement": "An interrupted server information refresh exposes only complete advertisements, and retry converges after the abandoned locks are removed.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch1.rs::server_info_crash_exposes_only_complete_files_and_retries"
+    },
+    "REQ-TRANSPORT-912": {
+      "statement": "Send-pack combines positional and newline-delimited refspecs and rejects incompatible mirror requests before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch1.rs::send_pack_stdin_combines_lines_and_arguments"
+    },
+    "REQ-TRANSPORT-913": {
+      "statement": "Fetch expands positive refspecs, excludes negative matches and rejects malformed wildcard and negative destinations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch1.rs::glob_negative_and_forced_refspecs_select_exact_destinations"
+    },
+    "REQ-TRANSPORT-914": {
+      "statement": "Explicit tag selection overrides the named remote tag policy in either direction.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch1.rs::tagopt_defers_to_command_line_in_both_directions"
+    },
+    "REQ-TRANSPORT-915": {
+      "statement": "Configured push defaults select the current, upstream or matching branches and refuse disallowed implicit pushes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch1.rs::push_default_resolves_current_upstream_and_matching"
+    },
+    "REQ-TRANSPORT-916": {
+      "statement": "Force-if-includes checks tracking leases against the local branch history and does not override a caller-supplied expected object ID.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch1.rs::tracking_lease_requires_inclusion_but_explicit_expectation_does_not"
+    },
+    "REQ-TRANSPORT-917": {
+      "statement": "A merge-based pull with a shortlog names the fetched branch and source and lists the incoming commit subjects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch1.rs::pull_log_describes_fetched_branch_and_incoming_subjects"
+    },
     "REQ-WRITE-980": {
       "statement": "FETCH_HEAD is published only after the pack and the tracking refs it names are visible.",
       "tier": "lean_spec",
