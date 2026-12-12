@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{FileId, Kind, Meta};
+use super::{Anchor, FileId, Kind, Meta};
 use crate::Error;
 
 /// This backend anchors every operation (decision 0004).
@@ -29,6 +29,84 @@ pub(crate) const HARDENING: super::Hardening = super::Hardening::Anchored;
 pub(crate) struct Dir {
     fd: OwnedFd,
     path: PathBuf,
+}
+
+/// A single read pass over sorted worktree paths. Keep only the current
+/// prefix. Even with four concurrent stat workers and the serial reader
+/// we retain at most 60 descriptors. Longer suffixes use Dir::descend.
+pub(crate) struct DirCache<'a> {
+    root: &'a Anchor,
+    held: Vec<(Vec<u8>, Anchor, FileId)>,
+}
+
+impl<'a> DirCache<'a> {
+    const LIMIT: usize = 12;
+
+    pub(crate) fn new(root: &'a Anchor) -> Self {
+        Self {
+            root,
+            held: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get(&mut self, directory: &[u8]) -> Result<Anchor, Error> {
+        let result = self.resolve(directory);
+        if let Err(Error::Io(error)) = &result
+            && error.raw_os_error() == Some(Errno::MFILE.raw_os_error())
+        {
+            // Make room under tight process limits. The retry still walks
+            // from the held root with the same no-follow policy.
+            self.held.clear();
+            return self.root.sub(directory);
+        }
+        result
+    }
+
+    fn resolve(&mut self, directory: &[u8]) -> Result<Anchor, Error> {
+        let mut start = 0;
+        let mut used = 0;
+        for (depth, name) in directory.split(|&b| b == b'/').enumerate() {
+            let parent = self.held[..depth]
+                .last()
+                .map_or(self.root, |entry| &entry.1);
+            if depth == Self::LIMIT {
+                return parent.sub(&directory[start..]);
+            }
+            let end = start + name.len();
+            // An open directory may have been renamed away. Check every
+            // edge relative to its verified parent, never stat a multi-part
+            // name through an unchecked intermediate symlink.
+            let hit = if let Some((path, _, id)) = self.held.get(depth) {
+                path == name
+                    && matches!(parent.lstat(name)?, Some(meta) if meta.kind == Kind::Dir && meta.id == *id)
+            } else {
+                false
+            };
+            if !hit {
+                let next = parent.sub(name)?;
+                let id = next.id()?;
+                self.held.truncate(depth);
+                self.held.push((name.to_vec(), next, id));
+            }
+
+            used = depth + 1;
+            start = end + 1;
+        }
+        self.held.truncate(used);
+        Ok(self.held.last().map_or(self.root, |entry| &entry.1).clone())
+    }
+
+    pub(crate) fn lstat(&mut self, path: &[u8]) -> Result<Option<Meta>, Error> {
+        match path.iter().rposition(|&b| b == b'/') {
+            Some(end) => self.get(&path[..end])?.lstat(&path[end + 1..]),
+            None => self.root.lstat(path),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DESCENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -167,6 +245,8 @@ impl Dir {
 
     /// Open the validated relative ancestry without following a symlink.
     fn descend(&self, parts: &[&[u8]]) -> Result<Option<OwnedFd>, Error> {
+        #[cfg(test)]
+        DESCENTS.set(DESCENTS.get() + 1);
         #[cfg(target_os = "linux")]
         if !parts.is_empty() {
             let name = parts.join(&b'/');
@@ -705,6 +785,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    #[test]
+    fn cached_descents_scale_with_directories() -> Result<(), Error> {
+        let tmp = tempfile::tempdir()?;
+        let root = Anchor::open(tmp.path(), super::super::Root::Worktree)?;
+        for branch in ["one", "two"] {
+            let dir = tmp.path().join("a/b").join(branch);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("file"), b"data")?;
+        }
+        for siblings in [10, 20, 40, 100] {
+            let mut cache = DirCache::new(&root);
+            DESCENTS.set(0);
+            for branch in [b"a/b/one", b"a/b/two"] {
+                for _ in 0..siblings {
+                    let parent = cache.get(branch)?;
+                    let stat = parent.lstat(b"file")?;
+                    assert_eq!(stat, Some(parent.open_read(b"file")?.1));
+                }
+            }
+            assert_eq!(DESCENTS.get(), 4);
+            DESCENTS.set(0);
+            for _ in 0..siblings {
+                root.lstat(b"a/b/one/file")?;
+                root.open_read(b"a/b/one/file")?;
+            }
+            assert_eq!(DESCENTS.get(), 2 * siblings);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_bounds_deep_paths_and_rejects_invalid_components() -> Result<(), Error> {
+        let tmp = tempfile::tempdir()?;
+        let root = Anchor::open(tmp.path(), super::super::Root::Worktree)?;
+        let mut cache = DirCache::new(&root);
+        let path = "d/".repeat(DirCache::LIMIT + 4);
+        std::fs::create_dir_all(tmp.path().join(&path))?;
+        let deep = path.trim_end_matches('/').as_bytes();
+        assert_eq!(cache.get(deep)?.id()?, root.sub(deep)?.id()?);
+        assert_eq!(cache.held.len(), DirCache::LIMIT);
+        for invalid in ["d/..", "d/.", "d//d", "/d", "d/", "d/\0"] {
+            assert!(matches!(
+                cache.get(invalid.as_bytes()),
+                Err(Error::InvalidPath(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_ancestors_reject_symlink_swaps_and_reopen_replacements() -> Result<(), Error> {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        std::fs::create_dir_all(tmp.path().join("a/b"))?;
+        std::fs::create_dir(outside.path().join("b"))?;
+        std::fs::write(outside.path().join("b/file"), b"outside")?;
+        let root = Anchor::open(tmp.path(), super::super::Root::Worktree)?;
+        let mut cache = DirCache::new(&root);
+        let held = cache.get(b"a/b")?;
+        let a = tmp.path().join("a");
+        std::fs::rename(&a, tmp.path().join("moved"))?;
+        symlink(outside.path(), &a)?;
+        assert!(cache.lstat(b"a/b/file").is_err());
+        assert!(cache.get(b"a/b").is_err());
+        assert!(held.lstat(b"file")?.is_none());
+        std::fs::remove_file(&a)?;
+        std::fs::create_dir_all(a.join("b"))?;
+        assert_ne!(cache.get(b"a/b")?.id()?, held.id()?);
+        symlink(outside.path().join("b/file"), a.join("b/file"))?;
+        assert_eq!(
+            cache.lstat(b"a/b/file")?.map(|m| m.kind),
+            Some(Kind::Symlink)
+        );
+        assert!(cache.get(b"a/b")?.open_read(b"file").is_err());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
