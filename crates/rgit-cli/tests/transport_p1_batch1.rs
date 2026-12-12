@@ -304,6 +304,32 @@ fn receive_pack_advertises_heads_and_rejects_malformed_commands() -> Result {
     Ok(())
 }
 
+#[test]
+fn pack_services_resolve_dot_from_equivalent_c_directories() -> Result {
+    let src = fixture("sha1")?;
+    let root = src.path();
+    // Keep the native canonical form (verbatim on Windows) alongside the
+    // original TEMP spelling, which may contain a short directory name.
+    let canonical = root.canonicalize()?;
+    let nested = root.join("nested");
+    fs::create_dir(&nested)?;
+    let alias = nested.join("..");
+    let tip = git(root, &["rev-parse", "HEAD"])?.stdout;
+    let main = format!("{} refs/heads/main", String::from_utf8(tip)?.trim());
+    for service in ["receive-pack", "upload-pack"] {
+        let args = [service, "--advertise-refs", "."];
+        for directory in [root, canonical.as_path(), alias.as_path()] {
+            let out = rgit(directory, &args)?;
+            assert!(out.status.success(), "{service} {directory:?} {out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(&main),
+                "{out:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // upstream=t5501
 #[test]
 fn alternate_objects_support_fetch_and_push() -> Result {

@@ -2462,10 +2462,15 @@ impl CheckoutHook {
 
 /// The `-C` directory relative to the worktree root, as `/`-separated bytes.
 fn worktree_prefix(repo: &Repository, directory: &Path) -> Result<Vec<u8>> {
-    let root = dunce::canonicalize(
-        repo.work_dir()
-            .ok_or("this operation must be run in a work tree")?,
-    )?;
+    let root = repo
+        .work_dir()
+        .ok_or("this operation must be run in a work tree")?
+        .canonicalize()?;
+    // On Windows the CLI simplifies -C, while receive-pack passes the
+    // transport's verbatim worktree path. Compare native canonical paths
+    // so aliases and the verbatim prefix agree on both sides.
+    #[cfg(windows)]
+    let directory = directory.canonicalize()?;
     let relative = directory
         .strip_prefix(&root)
         .map_err(|_| "the -C directory is outside the work tree")?;
