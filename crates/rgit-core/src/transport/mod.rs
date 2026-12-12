@@ -24,7 +24,8 @@ pub(crate) mod quarantine;
 pub mod server;
 mod shallow;
 pub use push::{
-    Lease, PushOptions, PushOutcome, PushRef, PushStatus, PushSubmodules, push, push_with,
+    Lease, PushOptions, PushOutcome, PushRef, PushStatus, PushSubmodules, push, push_group,
+    push_with,
 };
 pub(crate) use quarantine::links as object_links;
 pub use shallow::ShallowCut;
@@ -34,10 +35,10 @@ pub(crate) fn approve_submodule_remote(repo: &Repository, url: &[u8]) -> Result<
 }
 pub(crate) use local::path as submodule_remote_path;
 pub use transfer::{
-    CloneMode, CloneOptions, CloneReference, FetchHeadEntry, FetchOptions, FetchOutcome,
-    PullChecks, PullPolicy, TagDifference, clone, clone_with, clone_with_mode, fetch, fetch_with,
-    format_fetch_head, prune, prune_with_preview, pull, pull_checked, pull_with_hooks,
-    remote_names,
+    CloneMode, CloneOptions, CloneReference, FetchChange, FetchChangeKind, FetchHeadEntry,
+    FetchOptions, FetchOutcome, PullChecks, PullPolicy, TagDifference, clone, clone_with,
+    clone_with_mode, fetch, fetch_with, format_fetch_head, prune, prune_with_preview, pull,
+    pull_checked, pull_with_hooks, remote_names,
 };
 pub(crate) use transfer::{ModuleSelection, clone_submodule, fetch_submodule, prefetch};
 mod ssh;
@@ -233,6 +234,8 @@ pub struct Options {
     pub pre_push: Option<Box<dyn PrePush>>,
     pub skip_pre_push: bool,
     pub pull_log: Option<usize>,
+    /// Record a single explicitly fetched branch as the current branch's upstream.
+    pub set_upstream: bool,
     /// Reflog message prefix for fetched refs, such as `fetch origin`.
     pub reflog_action: Option<Vec<u8>>,
 }
@@ -409,15 +412,9 @@ fn pack_setting(entry: &crate::store::config::Entry) -> bool {
         && matches!(entry.name.as_slice(), b"uploadpack" | b"receivepack")
 }
 
-fn approve(
-    repo: Option<&Repository>,
-    remote: &[u8],
-    service: SshService,
-    options: &Options,
-) -> Result<Approved, Error> {
-    let push = service == SshService::Receive;
-    if options.server_options.len() > 256
-        || options.server_options.iter().any(|option| {
+fn validate_server_options(values: &[Vec<u8>]) -> Result<(), Error> {
+    if values.len() > 256
+        || values.iter().any(|option| {
             option.len() > 4096
                 || !option
                     .iter()
@@ -427,6 +424,17 @@ fn approve(
     {
         return Err(Error::Protocol("invalid Git server option"));
     }
+    Ok(())
+}
+
+fn approve(
+    repo: Option<&Repository>,
+    remote: &[u8],
+    service: SshService,
+    options: &Options,
+) -> Result<Approved, Error> {
+    let push = service == SshService::Receive;
+    validate_server_options(&options.server_options)?;
     let stack = config_stack(repo, options)?;
     let entries: Vec<_> = match &stack {
         Some(stack) => stack.iter().map(|setting| &setting.entry).collect(),

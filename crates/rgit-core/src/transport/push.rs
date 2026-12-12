@@ -117,6 +117,46 @@ pub fn push(
     )
 }
 
+/// Resolve a group to configured remote names only. A misspelled member
+/// must never turn into an implicit filesystem destination.
+pub fn push_group(
+    repo: &super::TransportRepository,
+    name: &[u8],
+    options: &Options,
+) -> Result<Vec<Vec<u8>>, Error> {
+    let stack = super::config_stack(Some(&repo.0), options)?;
+    let entries: Vec<_> = match &stack {
+        Some(stack) => stack.iter().map(|s| &s.entry).collect(),
+        None => super::configuration(&repo.0).collect(),
+    };
+    let mut members = Vec::new();
+    for entry in entries.iter().filter(|e| {
+        e.section.as_ref() == b"remotes"
+            && e.subsection.is_none()
+            && e.name.eq_ignore_ascii_case(name)
+    }) {
+        let value = entry.value.as_deref().unwrap_or_default();
+        for member in value
+            .split(u8::is_ascii_whitespace)
+            .filter(|v| !v.is_empty())
+        {
+            if members.len() >= 256 {
+                return Err(Error::Protocol("too many push group members"));
+            }
+            members.push(member.to_vec());
+        }
+    }
+    for member in &members {
+        if approve(Some(&repo.0), member, super::SshService::Receive, options)?
+            .named
+            .is_none()
+        {
+            return Err(Error::Protocol("unknown push group member"));
+        }
+    }
+    Ok(members)
+}
+
 pub fn push_with(
     repo: &super::TransportRepository,
     remote: Option<&[u8]>,
@@ -156,6 +196,30 @@ fn push_raw(
     let config = |section: &[u8], subsection: Option<&[u8]>, key: &[u8]| {
         setting(section, subsection, key)?.value.as_deref()
     };
+    // Explicit push options replace the configured list. An empty config
+    // value clears earlier entries, including those from lower scopes.
+    let mut configured_options = Vec::new();
+    if !push.send_pack && options.server_options.is_empty() {
+        for entry in entries.iter().filter(|e| {
+            e.section.as_ref() == b"push" && e.subsection.is_none() && e.name == b"pushoption"
+        }) {
+            let value = entry
+                .value
+                .as_deref()
+                .ok_or(Error::Protocol("push.pushOption requires a value"))?;
+            if value.is_empty() {
+                configured_options.clear();
+            } else {
+                configured_options.push(value.to_vec());
+            }
+        }
+        super::validate_server_options(&configured_options)?;
+    }
+    let push_options = if options.server_options.is_empty() {
+        &configured_options
+    } else {
+        &options.server_options
+    };
     let includes = match push.force_if_includes {
         Some(value) => value,
         None => setting(b"push", None, b"useforceifincludes")
@@ -181,6 +245,14 @@ fn push_raw(
         .or_else(|| config(b"remote", None, b"pushdefault"))
         .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"remote")))
         .unwrap_or(b"origin");
+    if !push.send_pack
+        && setting(b"remote", Some(remote), b"mirror")
+            .map(crate::store::config::boolean)
+            .transpose()?
+            .unwrap_or(false)
+    {
+        return Err(Error::Protocol("mirror pushes are unsupported"));
+    }
     let remote_name = remote;
     let super::Approved {
         url,
@@ -599,18 +671,22 @@ fn push_raw(
         ))
     };
     let transfer = match Peer::open(&url, executable, options, Some(repo))? {
-        Peer::Network(mut connection, ..) => {
-            wire::push(&mut connection, &boundaries, push.atomic, |remote| {
+        Peer::Network(mut connection, ..) => wire::push(
+            &mut connection,
+            &boundaries,
+            push_options,
+            push.atomic,
+            |remote| {
                 let (updates, outcomes) = prepare(remote)?;
                 let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, options)?;
                 Ok((updates, pack, outcomes))
-            })
-        }
+            },
+        ),
         Peer::Local(destination, _) => {
             check_receiver(&destination)?;
-            if !options.server_options.is_empty()
+            if !push_options.is_empty()
                 && !destination
-                    .config_bool("receive.advertisePushOptions")?
+                    .config_bool("receive.advertisepushoptions")?
                     .unwrap_or(false)
             {
                 return Err(Error::Protocol("remote does not support push options"));
@@ -1008,6 +1084,13 @@ fn check_receiver(repo: &Repository) -> Result<(), Error> {
         ],
     )?;
     for entry in super::configuration(repo) {
+        if entry.section.as_ref() == b"receive"
+            && entry.subsection.is_none()
+            && entry.name == b"advertisepushoptions"
+        {
+            crate::store::config::boolean(entry)?;
+            continue;
+        }
         if matches!(entry.section.as_ref(), b"receive" | b"transfer") {
             return Err(Error::Protocol(
                 "local receive configuration is unsupported",

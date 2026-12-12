@@ -24,7 +24,7 @@ pub struct UploadArgs {
     timeout: u32,
     #[arg(long)]
     stateless_rpc: bool,
-    #[arg(long)]
+    #[arg(long, alias = "http-backend-info-refs")]
     advertise_refs: bool,
     repository: PathBuf,
 }
@@ -33,7 +33,7 @@ pub struct UploadArgs {
 pub struct ReceiveArgs {
     #[arg(long)]
     stateless_rpc: bool,
-    #[arg(long)]
+    #[arg(long, alias = "http-backend-info-refs")]
     advertise_refs: bool,
     repository: PathBuf,
 }

@@ -3933,6 +3933,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::service_overrides_are_scoped_literal_words"
     },
+    "REQ-TRANSPORT-700": {
+      "statement": "A configured push option requires receiver support, an empty value resets prior options, and advertised local push options permit publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::push_option_precedence_and_capability_check"
+    },
+    "REQ-TRANSPORT-701": {
+      "statement": "Fetch and pull with --set-upstream record one explicit source branch for the checked-out branch and leave tracking unchanged on ambiguous or detached fetches.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::fetch_and_pull_set_only_the_current_branch_upstream"
+    },
+    "REQ-TRANSPORT-702": {
+      "statement": "Fetch porcelain reports the same ref transitions during preview and publication for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::porcelain_reports_prunes_fast_forwards_and_creations"
+    },
+    "REQ-TRANSPORT-703": {
+      "statement": "An explicit wildcard prune deletes stale mapped refs while preserving excluded source names.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::explicit_prune_respects_negative_source_and_destination_namespace"
+    },
+    "REQ-TRANSPORT-704": {
+      "statement": "A noop legacy fetch requests the new tip without offering its previous tracking tip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::noop_sends_wants_without_haves"
+    },
+    "REQ-TRANSPORT-705": {
+      "statement": "Push --branches selects local heads and refuses incompatible tags, delete and mirror modes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::branches_alias_pushes_only_heads_and_rejects_conflicts"
+    },
+    "REQ-TRANSPORT-706": {
+      "statement": "Pushing a refspec to a configured group updates both independent receivers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::push_group_updates_each_named_receiver"
+    },
+    "REQ-TRANSPORT-707": {
+      "statement": "With zero retries an HTTP 429 ends discovery after one request.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_p1_batch2.rs::zero_retries_stops_after_first_rate_limit"
+    },
     "REQ-TRANSPORT-900": {
       "statement": "Fetch follows ordinary object links and skips gitlinks. Incomplete history cannot replace tracking refs or FETCH_HEAD.",
       "tier": "os_oracle",
