@@ -154,7 +154,239 @@ pub(super) fn ref_name(name: &[u8]) -> Result<(), Error> {
     }
 }
 
+// gitprotocol-v2 encodes separators, percent and non-graphic bytes. Keep
+// names and URLs as bytes, including during knownUrl comparison.
+fn encode_field(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in value {
+        if b.is_ascii_graphic() && !matches!(b, b',' | b';' | b'%') {
+            out.push(b);
+        } else {
+            const HEX: &[u8] = b"0123456789abcdef";
+            out.extend_from_slice(&[b'%', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
+        }
+    }
+    out
+}
+
+fn decode_field(mut value: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some((&b, tail)) = value.split_first() {
+        value = tail;
+        let byte = if b == b'%' {
+            let (digits, rest) = tail.split_at_checked(2)?;
+            value = rest;
+            if !digits.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?
+        } else if b.is_ascii_graphic() {
+            b
+        } else {
+            return None;
+        };
+        if byte.is_ascii_control() {
+            return None;
+        }
+        out.push(byte);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[derive(Default)]
+struct Promisor<'a> {
+    enabled: bool,
+    position: Option<usize>,
+    url: Option<&'a [u8]>,
+    filter: Option<&'a [u8]>,
+    token: Option<&'a [u8]>,
+}
+
+fn configured_promisors<'a>(
+    entries: impl Iterator<Item = &'a crate::store::config::Entry>,
+) -> Result<BTreeMap<&'a [u8], Promisor<'a>>, Error> {
+    let mut remotes = BTreeMap::<_, Promisor>::new();
+    let mut partial = None;
+    for (position, entry) in entries.enumerate() {
+        let value = entry.value.as_deref().filter(|v| !v.is_empty());
+        if entry.section.as_ref() == b"extensions"
+            && entry.name == b"partialclone"
+            && entry.subsection.is_none()
+        {
+            partial = value;
+        }
+        if entry.section.as_ref() != b"remote" {
+            continue;
+        }
+        let Some(name) = entry.subsection.as_deref() else {
+            continue;
+        };
+        let remote = remotes.entry(name).or_default();
+        match entry.name.as_slice() {
+            b"promisor" => remote.enabled = entry.boolean()?,
+            b"url" => remote.url = value,
+            b"partialclonefilter" => remote.filter = value,
+            b"token" => remote.token = value,
+            _ => {}
+        }
+        if remote.enabled || remote.filter.is_some() {
+            remote.position.get_or_insert(position);
+        }
+    }
+    remotes.retain(|&name, r| {
+        (r.enabled || r.filter.is_some() || partial == Some(name))
+            && r.url.is_some()
+            && validate_refname(&[b"refs/remotes/".as_slice(), name, b"/HEAD"].concat()).is_ok()
+    });
+    if let Some(name) = partial
+        && let Some(remote) = remotes.get_mut(name)
+    {
+        remote.position = Some(usize::MAX);
+    }
+    Ok(remotes)
+}
+
+#[derive(Default)]
+pub(super) struct AdvertisedPromisors {
+    pub names: BTreeSet<Vec<u8>>,
+    pub fields: Vec<u8>,
+}
+
+pub(super) fn advertise_promisors(repo: &super::Repository) -> Result<AdvertisedPromisors, Error> {
+    let mut records = AdvertisedPromisors::default();
+    let enabled = match repo.config_bool("uploadpack.advertisepromisorremote")? {
+        Some(value) => value,
+        None => repo.config_bool("promisor.advertise")?.unwrap_or(false),
+    };
+    if !enabled {
+        return Ok(records);
+    }
+    let fields = repo
+        .config_value("promisor.advertisefields")
+        .or_else(|| repo.config_value("promisor.sendfields"))
+        .unwrap_or_default();
+    // Preserve the order in which remotes were marked as promisors,
+    // with the partial clone's default remote last.
+    let mut remotes: Vec<_> = configured_promisors(super::configuration(repo))?
+        .into_iter()
+        .collect();
+    remotes.sort_by_key(|(_, r)| r.position);
+    for (name, remote) in remotes {
+        let name = encode_field(name);
+        let mut record = [
+            b"name=".as_slice(),
+            &name,
+            b",url=",
+            &encode_field(remote.url.unwrap_or_default()),
+        ]
+        .concat();
+        for (field, value) in [
+            (b"partialCloneFilter".as_slice(), remote.filter),
+            (b"token", remote.token),
+        ] {
+            if let Some(value) = value
+                && fields
+                    .split(|b| b.is_ascii_whitespace() || *b == b',')
+                    .any(|f| f.eq_ignore_ascii_case(field))
+            {
+                record.extend_from_slice(&[b",", field, b"=", &encode_field(value)].concat());
+            }
+        }
+        if !records.fields.is_empty() {
+            records.fields.push(b';');
+        }
+        records.fields.extend(record);
+        records.names.insert(name);
+    }
+    Ok(records)
+}
+
+#[derive(Default)]
+pub(super) enum PromisorPolicy {
+    #[default]
+    None,
+    Known {
+        urls: BTreeMap<Vec<u8>, Vec<u8>>,
+        check_url: bool,
+    },
+    All,
+}
+
+impl PromisorPolicy {
+    pub(super) fn load(
+        repo: Option<&super::Repository>,
+        options: &super::Options,
+    ) -> Result<Self, Error> {
+        let stack = super::config_stack(repo, options)?;
+        let entries: Vec<_> = match &stack {
+            Some(stack) => stack.iter().map(|s| &s.entry).collect(),
+            None => repo.into_iter().flat_map(super::configuration).collect(),
+        };
+        let mode = entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.section.as_ref() == b"promisor"
+                    && e.subsection.is_none()
+                    && e.name == b"acceptfromserver"
+            })
+            .and_then(|e| e.value.as_deref())
+            .unwrap_or_default();
+        match mode.to_ascii_lowercase().as_slice() {
+            b"all" => Ok(Self::All),
+            b"knownname" | b"knownurl" => Ok(Self::Known {
+                urls: configured_promisors(entries.into_iter())?
+                    .into_iter()
+                    .filter_map(|(name, r)| Some((name.to_vec(), r.url?.to_vec())))
+                    .collect(),
+                check_url: mode.eq_ignore_ascii_case(b"knownurl"),
+            }),
+            _ => Ok(Self::None),
+        }
+    }
+
+    // Only echo names. The peer never supplies local endpoints or config.
+    fn accepted(&self, records: &[u8]) -> Option<Vec<u8>> {
+        if matches!(self, Self::None) {
+            return None;
+        }
+        let mut names = BTreeSet::new();
+        let mut accepted = Vec::new();
+        for record in records.split(|&b| b == b';') {
+            let mut fields = record.split(|&b| b == b',');
+            let name = decode_field(fields.next()?.strip_prefix(b"name=")?)?;
+            let url = decode_field(fields.next()?.strip_prefix(b"url=")?)?;
+            validate_refname(&[b"refs/remotes/".as_slice(), &name, b"/HEAD"].concat()).ok()?;
+            if !names.insert(name.clone()) {
+                return None;
+            }
+            let mut keys = BTreeSet::from([b"name".as_slice(), b"url"]);
+            for field in fields {
+                let mut parts = field.splitn(2, |&b| b == b'=');
+                let key = parts.next()?;
+                if key.is_empty() || !keys.insert(key) {
+                    return None;
+                }
+                decode_field(parts.next()?)?;
+            }
+            let trust = match self {
+                Self::None => false,
+                Self::Known { urls, check_url } => urls
+                    .get(&name)
+                    .is_some_and(|local| !check_url || *local == url),
+                Self::All => true,
+            };
+            if trust {
+                accepted.push(encode_field(&name));
+            }
+        }
+        (!accepted.is_empty()).then(|| accepted.join(&b';'))
+    }
+}
+
 struct Capabilities {
+    ref_in_want: bool,
+    accepted: Option<Vec<u8>>,
     hash: HashKind,
     advertise_hash: bool,
     agent: bool,
@@ -169,6 +401,7 @@ struct Capabilities {
 }
 
 fn capabilities(
+    policy: &PromisorPolicy,
     read: &mut Reader<'_>,
     input: &mut (impl Read + ?Sized),
     http: bool,
@@ -177,14 +410,16 @@ fn capabilities(
     if http && lines.as_slice() == [b"# service=git-upload-pack".to_vec()] {
         lines = read.lines(input)?;
     }
-    v2_capabilities(&lines)
+    v2_capabilities(&lines, policy)
 }
 
-fn v2_capabilities(lines: &[Vec<u8>]) -> Result<Capabilities, Error> {
+fn v2_capabilities(lines: &[Vec<u8>], policy: &PromisorPolicy) -> Result<Capabilities, Error> {
     if lines.first().map(Vec::as_slice) != Some(b"version 2") {
         return Err(Error::Protocol("server did not offer Git protocol v2"));
     }
     let mut result = Capabilities {
+        ref_in_want: false,
+        accepted: None,
         hash: HashKind::Sha1,
         advertise_hash: false,
         agent: false,
@@ -215,6 +450,9 @@ fn v2_capabilities(lines: &[Vec<u8>]) -> Result<Capabilities, Error> {
             }
             b"fetch" => {
                 result.fetch = true;
+                result.ref_in_want = value
+                    .split(|&b| b == b' ')
+                    .any(|item| item == b"ref-in-want");
                 result.shallow = value.split(|&b| b == b' ').any(|item| item == b"shallow");
                 result.filter = value.split(|&b| b == b' ').any(|item| item == b"filter");
                 result.wait_for_done = value
@@ -223,6 +461,7 @@ fn v2_capabilities(lines: &[Vec<u8>]) -> Result<Capabilities, Error> {
             }
             b"agent" => result.agent = true,
             b"server-option" => result.server_option = true,
+            b"promisor-remote" => result.accepted = policy.accepted(value),
             b"bundle-uri" => result.bundle_uri = true,
             b"object-format" => {
                 result.hash = hash_kind(value)?;
@@ -248,6 +487,12 @@ fn command(cap: &Capabilities, name: &[u8], options: &[Vec<u8>]) -> Result<Vec<u
     }
     if cap.agent {
         pktline::append(&mut request, &[b"agent=", AGENT, b"\n"].concat())?;
+    }
+    if let Some(names) = &cap.accepted {
+        pktline::append(
+            &mut request,
+            &[b"promisor-remote=".as_slice(), names, b"\n"].concat(),
+        )?;
     }
     for value in options {
         pktline::append(
@@ -276,12 +521,21 @@ fn ls_request(cap: &Capabilities, filter: bool, options: &[Vec<u8>]) -> Result<V
     Ok(request)
 }
 
-pub(super) fn ls_refs(conn: &mut Connection<'_>, filter: bool) -> Result<RemoteRefs, Error> {
+pub(super) fn ls_refs(
+    conn: &mut Connection<'_>,
+    filter: bool,
+    policy: &PromisorPolicy,
+) -> Result<RemoteRefs, Error> {
     let mut reader = Reader::new(conn.cancel());
     let options = conn.server_options();
     let (cap, lines) = match conn {
         Connection::Http(http) => {
-            let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
+            let cap = capabilities(
+                policy,
+                &mut reader,
+                &mut http.request(Service::Upload, None)?,
+                true,
+            )?;
             let request = ls_request(&cap, filter, options)?;
             let mut response = http.request(Service::Upload, Some(&request))?;
             let lines = reader.lines(&mut response)?;
@@ -289,7 +543,7 @@ pub(super) fn ls_refs(conn: &mut Connection<'_>, filter: bool) -> Result<RemoteR
             (cap, lines)
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
-            let cap = capabilities(&mut reader, stream, false)?;
+            let cap = capabilities(policy, &mut reader, stream, false)?;
             stream.write_all(&ls_request(&cap, filter, options)?)?;
             let lines = reader.lines(stream)?;
             stream.write_all(b"0000")?;
@@ -297,7 +551,7 @@ pub(super) fn ls_refs(conn: &mut Connection<'_>, filter: bool) -> Result<RemoteR
         })?,
         Connection::Daemon(daemon) => {
             match daemon.session(Service::Upload, |stream| {
-                match daemon_advertisement(&mut reader, stream)? {
+                match daemon_advertisement(policy, &mut reader, stream)? {
                     Advertisement::V2(cap) => {
                         stream.write_all(&ls_request(&cap, filter, options)?)?;
                         let lines = reader.lines(stream)?;
@@ -375,7 +629,10 @@ fn parse_ls_refs(cap: &Capabilities, lines: &[Vec<u8>]) -> Result<RemoteRefs, Er
     })
 }
 
-pub(super) fn bundle_uris(conn: &mut Connection<'_>) -> Result<Vec<Vec<u8>>, Error> {
+pub(super) fn bundle_uris(
+    conn: &mut Connection<'_>,
+    policy: &PromisorPolicy,
+) -> Result<Vec<Vec<u8>>, Error> {
     let mut reader = Reader::new(conn.cancel());
     let options = conn.server_options();
     let request = |cap: &Capabilities| -> Result<Option<Vec<u8>>, Error> {
@@ -388,7 +645,12 @@ pub(super) fn bundle_uris(conn: &mut Connection<'_>) -> Result<Vec<Vec<u8>>, Err
     };
     match conn {
         Connection::Http(http) => {
-            let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
+            let cap = capabilities(
+                policy,
+                &mut reader,
+                &mut http.request(Service::Upload, None)?,
+                true,
+            )?;
             let Some(request) = request(&cap)? else {
                 return Ok(Vec::new());
             };
@@ -398,7 +660,7 @@ pub(super) fn bundle_uris(conn: &mut Connection<'_>) -> Result<Vec<Vec<u8>>, Err
             Ok(lines)
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
-            let cap = capabilities(&mut reader, stream, false)?;
+            let cap = capabilities(policy, &mut reader, stream, false)?;
             let Some(request) = request(&cap)? else {
                 stream.write_all(b"0000")?;
                 return Ok(Vec::new());
@@ -409,7 +671,7 @@ pub(super) fn bundle_uris(conn: &mut Connection<'_>) -> Result<Vec<Vec<u8>>, Err
             Ok(lines)
         }),
         Connection::Daemon(daemon) => daemon.session(Service::Upload, |stream| {
-            let Advertisement::V2(cap) = daemon_advertisement(&mut reader, stream)? else {
+            let Advertisement::V2(cap) = daemon_advertisement(policy, &mut reader, stream)? else {
                 stream.write_all(b"0000")?;
                 return Ok(Vec::new());
             };
@@ -425,6 +687,14 @@ pub(super) fn bundle_uris(conn: &mut Connection<'_>) -> Result<Vec<Vec<u8>>, Err
     }
 }
 
+fn named_wants<'a>(cap: &Capabilities, plan: &FetchRequest<'a>) -> BTreeMap<&'a [u8], Oid> {
+    plan.named
+        .iter()
+        .filter(|_| cap.ref_in_want)
+        .filter_map(|r| Some((r.name.as_slice(), r.id?.oid())))
+        .collect()
+}
+
 fn fetch_request(
     cap: &Capabilities,
     plan: &FetchRequest<'_>,
@@ -432,6 +702,7 @@ fn fetch_request(
     options: &[Vec<u8>],
 ) -> Result<Vec<u8>, Error> {
     let FetchRequest {
+        named: _,
         hash,
         wants,
         previous,
@@ -494,7 +765,16 @@ fn fetch_request(
         let hex = oid.to_hex().map_err(crate::Error::from)?;
         pktline::append(&mut request, &[b"have ", hex.as_slice(), b"\n"].concat())?;
     }
-    for oid in wants {
+    let named = named_wants(cap, plan);
+    for name in named.keys() {
+        ref_name(name)?;
+        pktline::append(
+            &mut request,
+            &[b"want-ref ".as_slice(), *name, b"\n"].concat(),
+        )?;
+    }
+    let covered = named.into_values().collect::<BTreeSet<_>>();
+    for oid in wants.difference(&covered) {
         let hex = oid.to_hex().map_err(crate::Error::from)?;
         pktline::append(&mut request, &[b"want ", hex.as_slice(), b"\n"].concat())?;
     }
@@ -505,6 +785,7 @@ fn fetch_request(
 
 pub(super) fn fetch(
     conn: &mut Connection<'_>,
+    policy: &PromisorPolicy,
     plan: &FetchRequest<'_>,
     include_tag: bool,
     out: &mut impl Write,
@@ -513,25 +794,30 @@ pub(super) fn fetch(
     let options = conn.server_options();
     match conn {
         Connection::Http(http) => {
-            let cap = capabilities(&mut reader, &mut http.request(Service::Upload, None)?, true)?;
+            let cap = capabilities(
+                policy,
+                &mut reader,
+                &mut http.request(Service::Upload, None)?,
+                true,
+            )?;
             let request = fetch_request(&cap, plan, include_tag, options)?;
             let mut response = http.request(Service::Upload, Some(&request))?;
-            let next = fetch_response(&mut reader, &mut response, out, &cap, plan.previous)?;
+            let next = fetch_response(&mut reader, &mut response, out, &cap, plan)?;
             http_end(&mut response)?;
             Ok(next)
         }
         Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
-            let cap = capabilities(&mut reader, stream, false)?;
+            let cap = capabilities(policy, &mut reader, stream, false)?;
             stream.write_all(&fetch_request(&cap, plan, include_tag, options)?)?;
-            let next = fetch_response(&mut reader, stream, out, &cap, plan.previous)?;
+            let next = fetch_response(&mut reader, stream, out, &cap, plan)?;
             stream.write_all(b"0000")?;
             Ok(next)
         }),
         Connection::Daemon(daemon) => daemon.session(Service::Upload, |stream| {
-            match daemon_advertisement(&mut reader, stream)? {
+            match daemon_advertisement(policy, &mut reader, stream)? {
                 Advertisement::V2(cap) => {
                     stream.write_all(&fetch_request(&cap, plan, include_tag, options)?)?;
-                    let next = fetch_response(&mut reader, stream, out, &cap, plan.previous)?;
+                    let next = fetch_response(&mut reader, stream, out, &cap, plan)?;
                     stream.write_all(b"0000")?;
                     Ok(next)
                 }
@@ -557,9 +843,9 @@ fn fetch_response(
     input: &mut (impl Read + ?Sized),
     out: &mut impl Write,
     cap: &Capabilities,
-    previous: &Boundaries,
+    plan: &FetchRequest<'_>,
 ) -> Result<Boundaries, Error> {
-    let mut next = previous.clone();
+    let mut next = plan.previous.clone();
     let mut section = reader.packet(input)?;
     if matches!(section, Packet::Data(b"shallow-info\n" | b"shallow-info")) && cap.shallow {
         let mut seen = BTreeSet::new();
@@ -586,6 +872,27 @@ fn fetch_response(
             }
             if add {
                 next.insert(oid);
+            }
+        }
+        section = reader.packet(input)?;
+    }
+    let mut expected = named_wants(cap, plan);
+    if !expected.is_empty() {
+        if !matches!(section, Packet::Data(b"wanted-refs\n" | b"wanted-refs")) {
+            return Err(Error::Protocol("missing wanted-refs section"));
+        }
+        loop {
+            let data = match reader.packet(input)? {
+                Packet::Delimiter if expected.is_empty() => break,
+                Packet::Data(data) => data.strip_suffix(b"\n").unwrap_or(data),
+                _ => return Err(Error::Protocol("incomplete wanted-refs section")),
+            };
+            // The update plan and connectivity checks are pinned to ls-refs.
+            // Never publish a stale plan when another replica serves the pack.
+            let mut parts = data.splitn(2, |&b| b == b' ');
+            let oid = id(cap.hash, parts.next().unwrap_or_default())?;
+            if parts.next().and_then(|name| expected.remove(name)) != Some(oid) {
+                return Err(Error::Protocol("unexpected or changed wanted ref"));
             }
         }
         section = reader.packet(input)?;
@@ -923,12 +1230,13 @@ struct Legacy {
 }
 
 fn daemon_advertisement(
+    policy: &PromisorPolicy,
     reader: &mut Reader<'_>,
     input: &mut (impl Read + ?Sized),
 ) -> Result<Advertisement, Error> {
     let lines = reader.lines(input)?;
     if lines.first().map(Vec::as_slice) == Some(b"version 2") {
-        return v2_capabilities(&lines).map(Advertisement::V2);
+        return v2_capabilities(&lines, policy).map(Advertisement::V2);
     }
     legacy_advertisement(&lines).map(Advertisement::V0)
 }
@@ -1134,10 +1442,67 @@ mod tests {
         Ok(bytes)
     }
 
+    // upstream=t5703
+    #[test]
+    fn wanted_refs_must_match_the_discovery_snapshot() -> Result<(), Error> {
+        let cancel = Cancellation::default();
+        let cap = v2_capabilities(
+            &[b"version 2".to_vec(), b"fetch=ref-in-want".to_vec()],
+            &PromisorPolicy::None,
+        )?;
+        let hex = "1".repeat(40);
+        let oid = id(cap.hash, hex.as_bytes())?;
+        let reference = RemoteRef {
+            name: b"refs/heads/main".to_vec(),
+            id: Some(oid.into()),
+            symref_target: None,
+            peeled: None,
+        };
+        let plan = FetchRequest {
+            named: &[&reference],
+            hash: cap.hash,
+            previous: &BTreeSet::new(),
+            wants: &BTreeSet::from([oid]),
+            depth: Depth::Keep,
+            filter: None,
+            haves: &BTreeSet::new(),
+        };
+        let row = format!("{hex} refs/heads/main\n");
+        for (rows, valid) in [
+            (vec![row.clone()], true),
+            (vec![], false),
+            (vec![row.replace("main", "other")], false),
+            (vec![row.replace('1', "2")], false),
+            (vec![row.clone(), row], false),
+        ] {
+            let mut bytes = Vec::new();
+            pktline::append(&mut bytes, b"wanted-refs\n")?;
+            for record in rows {
+                pktline::append(&mut bytes, record.as_bytes())?;
+            }
+            bytes.extend_from_slice(b"0001");
+            pktline::append(&mut bytes, b"packfile\n")?;
+            pktline::append(&mut bytes, b"\x01PACK")?;
+            bytes.extend_from_slice(b"0000");
+            let mut out = Vec::new();
+            let result = fetch_response(
+                &mut Reader::new(&cancel),
+                &mut bytes.as_slice(),
+                &mut out,
+                &cap,
+                &plan,
+            );
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(out.is_empty(), !valid);
+        }
+        Ok(())
+    }
+
     #[test]
     fn fetch_capabilities_compose_with_hash_options_filter_and_shallow_cut() -> Result<(), Error> {
         let cancel = Cancellation::default();
         let mut reader = Reader::new(&cancel);
+        let policy = &PromisorPolicy::None;
         let caps = advertisement(&[
             b"agent=git/fixture\n",
             b"ls-refs\n",
@@ -1145,9 +1510,10 @@ mod tests {
             b"object-format=sha256\n",
             b"server-option\n",
         ])?;
-        let cap = capabilities(&mut reader, &mut caps.as_slice(), false)?;
+        let cap = capabilities(policy, &mut reader, &mut caps.as_slice(), false)?;
         let empty = BTreeSet::new();
         let plan = FetchRequest {
+            named: &[],
             hash: HashKind::Sha256,
             previous: &empty,
             wants: &empty,
@@ -1197,14 +1563,14 @@ mod tests {
         assert!(fetch_request(&cap, &wrong, false, &options).is_err());
 
         let bare = advertisement(&[b"ls-refs\n", b"fetch\n"])?;
-        let cap = capabilities(&mut reader, &mut bare.as_slice(), false)?;
+        let cap = capabilities(policy, &mut reader, &mut bare.as_slice(), false)?;
         assert!(ls_request(&cap, false, &options).is_err());
         options.clear();
         let request = ls_request(&cap, false, &options)?;
         assert!(!request.windows(6).any(|window| window == b"agent="));
 
         let malformed = advertisement(&[b"bad key\n"])?;
-        assert!(capabilities(&mut reader, &mut malformed.as_slice(), false).is_err());
+        assert!(capabilities(policy, &mut reader, &mut malformed.as_slice(), false).is_err());
         Ok(())
     }
 }

@@ -128,6 +128,12 @@ pub struct GraphArgs {
 #[derive(Args)]
 #[group(skip)]
 pub struct ParentArgs {
+    #[arg(long)]
+    full_history: bool,
+    #[arg(long)]
+    simplify_merges: bool,
+    #[arg(long)]
+    simplify_by_decoration: bool,
     #[arg(long, value_name = "N", overrides_with_all = ["merges", "no_min_parents"])]
     min_parents: Option<usize>,
     #[arg(long, value_name = "N", overrides_with_all = ["no_merges", "no_max_parents"])]
@@ -141,6 +147,9 @@ pub struct ParentArgs {
 impl ParentArgs {
     /// Apply after `merges`/`no_merges` have been copied into `options`.
     pub fn apply(&self, options: &mut RevListOptions) {
+        options.full_history = self.full_history;
+        options.simplify_merges = self.simplify_merges;
+        options.simplify_by_decoration = self.simplify_by_decoration;
         if self.no_min_parents {
             options.merges = false;
         }
@@ -290,6 +299,7 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
         Command::RevList(args) if args.filters.active() => {
             query_cli::rev_list(
                 &Repository::discover_queries(directory)?,
+                directory,
                 out,
                 args,
                 Some(&args.filters.options()?),

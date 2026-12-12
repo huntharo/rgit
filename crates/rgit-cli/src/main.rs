@@ -650,9 +650,13 @@ struct FetchArgs {
 struct PushArgs {
     #[arg(short = 'o', long = "push-option", visible_alias = "server-option")]
     push_options: Vec<OsString>,
-    #[arg(short = 'n', long)]
-    no_verify: bool,
     #[arg(long)]
+    no_verify: bool,
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    #[arg(long)]
+    porcelain: bool,
+    #[arg(short = 'f', long)]
     force: bool,
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
     force_with_lease: Vec<OsString>,
@@ -3113,6 +3117,8 @@ fn run_transport(
                 force,
                 force_with_lease,
                 push_options,
+                dry_run,
+                porcelain,
                 delete,
                 tags,
                 atomic,
@@ -3185,25 +3191,33 @@ fn run_transport(
                     tags: *tags,
                     leases: &leases,
                     atomic: *atomic,
+                    dry_run: *dry_run,
+                    porcelain: *porcelain,
                 },
                 &options,
             )?;
             let mut failed = false;
-            for (name, status) in result.refs {
-                match status {
-                    PushStatus::UpToDate => write_transport_line(out, b"up to date ", &name, b"")?,
-                    PushStatus::Accepted => write_transport_line(out, b"ok ", &name, b"")?,
-                    PushStatus::Rejected(reason) => {
-                        failed = true;
-                        write_transport_line(out, b"rejected ", &name, &reason)?;
-                    }
-                    PushStatus::Unacknowledged => {
-                        failed = true;
-                        write_transport_line(out, b"unacknowledged ", &name, b"")?;
+            if *porcelain {
+                failed = write_push_porcelain(out, &result)?;
+            } else {
+                for (name, status) in result.refs {
+                    match status {
+                        PushStatus::UpToDate => {
+                            write_transport_line(out, b"up to date ", &name, b"")?
+                        }
+                        PushStatus::Accepted => write_transport_line(out, b"ok ", &name, b"")?,
+                        PushStatus::Rejected(reason) => {
+                            failed = true;
+                            write_transport_line(out, b"rejected ", &name, &reason)?;
+                        }
+                        PushStatus::Unacknowledged => {
+                            failed = true;
+                            write_transport_line(out, b"unacknowledged ", &name, b"")?;
+                        }
                     }
                 }
+                write_tag_differences(out, &result.tags)?;
             }
-            write_tag_differences(out, &result.tags)?;
             if let Some(error) = result.tracking_error {
                 failed = true;
                 eprintln!(
@@ -3216,6 +3230,59 @@ fn run_transport(
     };
     out.flush()?;
     Ok(Some(code))
+}
+
+fn write_push_porcelain(out: &mut impl Write, result: &transport::PushOutcome) -> io::Result<bool> {
+    let mut failed = false;
+    if !result.reports.is_empty() {
+        out.write_all(b"To ")?;
+        out.write_all(&result.url)?;
+        writeln!(out)?;
+    }
+    for report in &result.reports {
+        let (flag, summary): (u8, Vec<u8>) = match &result.refs[&report.destination] {
+            PushStatus::UpToDate => (b'=', b"[up to date]".to_vec()),
+            PushStatus::Accepted => match (&report.old, &report.new) {
+                (Some(old), Some(new)) if report.forced => {
+                    (b'+', format!("{old}...{new} (forced update)").into_bytes())
+                }
+                (Some(old), Some(new)) => (b' ', format!("{old}..{new}").into_bytes()),
+                _ if report.source.is_empty() => (b'-', b"[deleted]".to_vec()),
+                _ if report.destination.starts_with(b"refs/tags/") => (b'*', b"[new tag]".to_vec()),
+                _ => (b'*', b"[new branch]".to_vec()),
+            },
+            PushStatus::Rejected(reason) => {
+                failed = true;
+                let label = if report.remote_rejection {
+                    b"[remote rejected]".as_slice()
+                } else {
+                    b"[rejected]"
+                };
+                let reason = match reason.as_slice() {
+                    b"tag already exists" => b"already exists".as_slice(),
+                    b"fetch first (remote tip is unavailable)" => b"fetch first",
+                    other => other,
+                };
+                (b'!', [label, b" (", reason, b")"].concat())
+            }
+            PushStatus::Unacknowledged => {
+                failed = true;
+                (
+                    b'!',
+                    b"[remote failure] (remote failed to report status)".to_vec(),
+                )
+            }
+        };
+        out.write_all(&[flag, b'\t'])?;
+        out.write_all(&report.source)?;
+        out.write_all(b":")?;
+        out.write_all(&report.destination)?;
+        out.write_all(b"\t")?;
+        out.write_all(&summary)?;
+        writeln!(out)?;
+    }
+    writeln!(out, "Done")?;
+    Ok(failed)
 }
 
 fn ls_remote(
