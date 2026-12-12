@@ -14,9 +14,104 @@ pub struct ReflogEntry {
     pub old: ObjectId,
     pub new: ObjectId,
     pub message: Vec<u8>,
+    pub identity: Vec<u8>,
+}
+
+pub struct ReflogCommit {
+    pub ordinal: usize,
+    pub row: ReflogEntry,
+    pub entry: crate::log_show::HistoryEntry,
+}
+
+pub struct ReflogWalk {
+    pub name: Vec<u8>,
+    pub short: Vec<u8>,
+    pub entries: Vec<ReflogCommit>,
 }
 
 impl Repository {
+    /// Walk recorded tips, preserving duplicates and the original ordinal
+    /// even after filtering. Parent links describe the commit, not the walk.
+    pub fn walk_reflog(
+        &self,
+        name: &BStr,
+        start: usize,
+        options: &crate::rev_list::RevListOptions,
+        abbrev: Option<usize>,
+    ) -> Result<ReflogWalk, Error> {
+        use crate::log_show::{Commit, HistoryEntry};
+        if options.reverse || options.has_ref_selectors() || options.uses_graph_selection() {
+            return Err(Error::UnsupportedCapability(
+                "graph selection on reflog walks",
+            ));
+        }
+        let (name, mut rows) = self.reflog(name, usize::MAX)?;
+        // When HEAD has no history of its own, Git walks the current
+        // branch's log but retains HEAD in the displayed selector.
+        if rows.is_empty()
+            && name == b"HEAD"
+            && let Some(target) = self.inner.symbolic_reference(b"HEAD", true)?
+            && let Some(branch) = self.inner.read_reflog(&target, usize::MAX)?
+        {
+            rows = branch;
+        }
+        let short = self.inner.shorten_reference(&name)?;
+        let db = self.inner.object_database()?;
+        let mut objects = crate::store::odb::ReadSession::new(&db);
+        let mut ids = self.abbreviations(abbrev)?;
+        let mut entries = Vec::new();
+        let mut skip = options.skip;
+        let mut bytes = 0usize;
+        for (ordinal, row) in rows.into_iter().enumerate().skip(start) {
+            if options.max_count == Some(entries.len()) {
+                break;
+            }
+            if row.new.is_null() {
+                continue;
+            }
+            let (oid, object) = objects.peel(row.new.oid(), None)?;
+            if object.kind != crate::store::ObjectKind::Commit {
+                continue;
+            }
+            let parents = Commit::parse(&object.data, self.object_hash())?.parents;
+            if !options.selects_parent_count(parents.len()) {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            bytes = bytes.saturating_add(object.data.len());
+            if bytes > 128 * 1024 * 1024 {
+                return Err(crate::store::Error::Limit("reflog walk").into());
+            }
+            let id = ObjectId::from(oid);
+            let entry = HistoryEntry {
+                id,
+                abbreviation: ids.abbreviate(id)?,
+                data: object.data,
+                source: name.clone(),
+                display_parents: parents,
+                shallow: false,
+                decorations: Vec::new(),
+                files: Vec::new(),
+                name_status: false,
+                diff: Default::default(),
+                mark: None,
+            };
+            entries.push(ReflogCommit {
+                ordinal,
+                row,
+                entry,
+            });
+        }
+        Ok(ReflogWalk {
+            name,
+            short,
+            entries,
+        })
+    }
+
     /// Return newest-first entries and the name used in reflog selectors.
     pub fn reflog(&self, name: &BStr, limit: usize) -> Result<(Vec<u8>, Vec<ReflogEntry>), Error> {
         let name: &[u8] = name.as_ref();
@@ -62,6 +157,14 @@ impl crate::store::Repository {
                                 found = true;
                                 if records.len() < limit {
                                     records.push(ReflogEntry {
+                                        identity: [
+                                            log.name.as_slice(),
+                                            b" <",
+                                            &log.email,
+                                            format!("> {} {:+05}", log.seconds, log.offset_hhmm)
+                                                .as_bytes(),
+                                        ]
+                                        .concat(),
                                         old: Oid::from_bytes(hash, &log.old)?.into(),
                                         new: Oid::from_bytes(hash, &log.new)?.into(),
                                         message: log
@@ -112,6 +215,7 @@ impl crate::store::Repository {
                             old,
                             new,
                             message: message.to_vec(),
+                            identity: identity.to_vec(),
                         });
                     }
                     return Ok(Some(records));

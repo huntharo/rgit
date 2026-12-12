@@ -27,7 +27,7 @@ use crate::{
     write_entry_path, write_quoted_path,
 };
 
-#[derive(Args)]
+#[derive(Args, Default)]
 #[group(skip)]
 pub(crate) struct PrettyArgs {
     #[arg(long, conflicts_with = "format")]
@@ -78,6 +78,14 @@ pub(crate) struct Format<'a> {
 }
 
 impl PrettyArgs {
+    pub(crate) fn for_reflog(format: Option<String>) -> Self {
+        Self {
+            oneline: format.is_none(),
+            format,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn format<'a>(
         &'a self,
         repo: &'a Repository,
@@ -347,7 +355,7 @@ pub(crate) fn history(
             out.write_all(b"\n")?;
         }
         let mut message = Vec::new();
-        metadata(&mut message, entry, format, verifier)?;
+        metadata(&mut message, entry, format, verifier, None)?;
         if let Some(notes) = &format.notes
             && !matches!(format.layout, Layout::Template { .. })
             && notes
@@ -415,11 +423,60 @@ pub(crate) fn history(
     Ok(())
 }
 
+struct Selector<'a> {
+    full: Vec<u8>,
+    short: Vec<u8>,
+    person: Person<'a>,
+    message: &'a [u8],
+}
+
+pub(crate) fn reflog(
+    out: &mut impl Write,
+    format: &Format<'_>,
+    name: &rgit_core::BStr,
+    options: &rgit_core::rev_list::RevListOptions,
+) -> Result<()> {
+    let (name, start) = crate::investigation::reflog_selector(name).unwrap_or((name, 0));
+    let walk = format
+        .repo
+        .walk_reflog(name, start, options, format.abbreviation)?;
+    for (index, record) in walk.entries.iter().enumerate() {
+        if index != 0
+            && (format.separates()
+                || matches!(
+                    format.layout,
+                    Layout::Template {
+                        terminator: false,
+                        ..
+                    }
+                ))
+        {
+            writeln!(out)?;
+        }
+        let person = Person::parse(&record.row.identity)?;
+        let key = if format.date_selected {
+            format.date.render(&person)
+        } else {
+            record.ordinal.to_string()
+        };
+        let suffix = format!("@{{{key}}}");
+        let selector = Selector {
+            full: [walk.name.as_slice(), suffix.as_bytes()].concat(),
+            short: [walk.short.as_slice(), suffix.as_bytes()].concat(),
+            person,
+            message: &record.row.message,
+        };
+        metadata(out, &record.entry, format, &mut None, Some(&selector))?;
+    }
+    Ok(())
+}
+
 fn metadata(
     out: &mut impl Write,
     entry: &HistoryEntry,
     format: &Format<'_>,
     verifier: &mut Option<Verifier<'_>>,
+    selector: Option<&Selector<'_>>,
 ) -> Result<()> {
     let commit = Commit::parse(&entry.data, entry.id.kind())?;
     let subject = subject(commit.message);
@@ -435,6 +492,13 @@ fn metadata(
             }
             decorate(out, entry, true)?;
             out.write_all(b" ")?;
+            if let Some(selector) = selector {
+                out.write_all(&selector.full)?;
+                out.write_all(b": ")?;
+                out.write_all(selector.message)?;
+                writeln!(out)?;
+                return Ok(());
+            }
             let mut signature = Vec::new();
             signing_cli::show(&mut signature, verifier, ObjectKind::Commit, &entry.data)?;
             out.write_all(&signature)?;
@@ -456,7 +520,7 @@ fn metadata(
         }
         Layout::Template { text, terminator } => {
             signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
-            template(out, text, entry, &commit, &subject, format)?;
+            template(out, text, entry, &commit, &subject, format, selector)?;
             if terminator {
                 out.write_all(b"\n")?;
             }
@@ -470,6 +534,17 @@ fn metadata(
             decorate(out, entry, true)?;
             out.write_all(b"\n")?;
             signing_cli::show(out, verifier, ObjectKind::Commit, &entry.data)?;
+            if let Some(selector) = selector {
+                out.write_all(b"Reflog: ")?;
+                out.write_all(&selector.full)?;
+                out.write_all(b" (")?;
+                out.write_all(selector.person.name)?;
+                out.write_all(b" <")?;
+                out.write_all(selector.person.email)?;
+                out.write_all(b">)\nReflog message: ")?;
+                out.write_all(selector.message)?;
+                writeln!(out)?;
+            }
             if matches!(other, Layout::Raw) {
                 out.write_all(split_message(&entry.data)?.0)?;
             } else {
@@ -543,12 +618,25 @@ fn template(
     commit: &Commit<'_>,
     subject: &[u8],
     format: &Format<'_>,
+    selector: Option<&Selector<'_>>,
 ) -> Result<()> {
     let mut automatic = false;
     while let Some(position) = text.iter().position(|&byte| byte == b'%') {
         out.write_all(&text[..position])?;
         let token = &text[position + 1..];
         let length = match token {
+            [b'g', field @ (b'd' | b'D' | b's' | b'n' | b'e'), ..] => {
+                if let Some(selector) = selector {
+                    out.write_all(match field {
+                        b'd' => &selector.short,
+                        b'D' => &selector.full,
+                        b'n' => selector.person.name,
+                        b'e' => selector.person.email,
+                        _ => selector.message,
+                    })?;
+                }
+                2
+            }
             [b'N', ..] if format.notes.is_some() => {
                 if let Some(notes) = &format.notes {
                     notes.write(out, entry.id, false)?;

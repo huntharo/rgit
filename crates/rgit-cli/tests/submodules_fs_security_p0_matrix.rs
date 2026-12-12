@@ -430,11 +430,16 @@ fn executable_and_symlink_index_modes() -> Result {
         fs::write(dir.join("link"), "changed-target")?;
         run(&dir, native, &["add", "link"])?;
         modes.push(git(&dir, &["ls-files", "-s"])?.stdout);
+        // Exercise the streaming path with an emulated link as well.
+        git(&dir, &["config", "core.bigFileThreshold", "1"])?;
+        fs::write(dir.join("link"), "streamed-target")?;
+        run(&dir, native, &["add", "link"])?;
+        modes.push(git(&dir, &["ls-files", "-s"])?.stdout);
         git(&dir, &["commit", "-qm", "snapshot"])?;
         fs::remove_file(dir.join("link"))?;
         run(&dir, native, &["reset", "--hard", "HEAD"])?;
         assert!(dir.join("link").symlink_metadata()?.is_file());
-        assert_eq!(fs::read(dir.join("link"))?, b"changed-target");
+        assert_eq!(fs::read(dir.join("link"))?, b"streamed-target");
         assert!(run(&dir, native, &["status", "--porcelain"])?.is_empty());
         states.push(modes);
     }
