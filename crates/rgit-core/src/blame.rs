@@ -27,6 +27,8 @@ pub struct Origin {
     pub path: Vec<u8>,
     pub commit: Option<Vec<u8>>,
     pub boundary: bool,
+    /// An explicit range boundary is still shown with --root.
+    pub range_boundary: bool,
     pub previous: Option<(ObjectId, Vec<u8>)>,
     /// For the synthetic uncommitted origin, the `--contents` source label.
     /// `None` means the tracked worktree file.
@@ -481,45 +483,115 @@ impl Repository {
         let limits = GraphLimits::default();
         let shallow = self.history_boundaries(&common, limits)?;
         let mut objects = InspectionObjects::new(self, &common)?;
-        let tip = self.commit_id(revision.unwrap_or(BStr::new(b"HEAD")))?;
-        let root = read_commit(&mut objects, tip, &shallow)?;
-        let committed = find_tree_entry(&mut objects, root.tree, path)?
-            .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
-        let committed_id = regular_file(committed)?;
+        let name: &[u8] = revision.map_or(b"HEAD".as_slice(), AsRef::as_ref);
+        let (tip, excluded, use_worktree) =
+            if let Some(at) = name.windows(2).position(|pair| pair == b"..") {
+                let endpoint = |part: &[u8]| {
+                    self.commit_id(BStr::new(if part.is_empty() {
+                        b"HEAD".as_slice()
+                    } else {
+                        part
+                    }))
+                };
+                let start = endpoint(&name[..at])?;
+                let tip = endpoint(&name[at + 2..])?;
+                // Stop on every edge entering A's ancestry, including a side
+                // branch that forked from an ancestor of A.
+                let excluded = crate::rev_list::QueryWalk::new(self, limits)?.reachable([start])?;
+                // When both ends resolve to the same commit there is no
+                // positive revision left. Git uses the normal worktree tip.
+                if start == tip {
+                    (self.commit_id(BStr::new(b"HEAD"))?, excluded, true)
+                } else {
+                    (tip, excluded, false)
+                }
+            } else {
+                (
+                    self.commit_id(BStr::new(name))?,
+                    HashSet::new(),
+                    revision.is_none(),
+                )
+            };
         let mut blame = Blame {
             origins: Vec::new(),
             lines: Vec::new(),
         };
-        let mut revisions = HashMap::from([(tip, root)]);
-        let mut cached_files: HashMap<ObjectId, Arc<File>> = HashMap::new();
-        let mut byte_count = 0;
+        let mut revisions = HashMap::new();
+        let mut cached_files = HashMap::new();
+        let mut byte_count = 0usize;
         let mut link_count = 0usize;
-        let committed = read_file(
-            &mut objects,
-            &mut cached_files,
-            committed_id,
-            &mut byte_count,
-        )?;
-        let tip_file = if let Some(contents) = &options.contents {
+        let mut parents = vec![tip];
+        let working = if let Some(contents) = &options.contents {
             let id =
                 crate::write::hash_object(self.object_hash(), ObjectKind::Blob, &contents.data)?;
-            Arc::new(File::new(id, contents.data.clone())?)
-        } else if revision.is_none() && self.work_dir().is_some() {
+            Some(Arc::new(File::new(id, contents.data.clone())?))
+        } else if use_worktree && self.work_dir().is_some() {
             let entries = self.index_entries()?;
             let entry = entries
                 .iter()
-                .find(|entry| entry.stage == 0 && entry.path == path)
+                .filter(|entry| entry.path == path)
+                .min_by_key(|entry| match entry.stage {
+                    0 | 2 => 0,
+                    3 => 1,
+                    _ => 2,
+                })
                 .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
+            // A conflict stage supplies mode and path for the anchored
+            // worktree read. Only actual commits can supply blame origins.
+            if entry.stage != 0
+                && let Some(heads) =
+                    crate::store::read_optional(&self.git_dir_anchor()?, b"MERGE_HEAD", 64 * 1024)?
+            {
+                for line in heads.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+                    let id = ObjectId::from_hex(line)?;
+                    if id.kind() != self.object_hash() || parents.len() >= 128 {
+                        return Err(store_corrupt("Invalid blame merge parents"));
+                    }
+                    if !parents.contains(&id) {
+                        parents.push(id);
+                    }
+                }
+            }
             let anchor = self.worktree_anchor()?;
             let mut reader =
                 WorktreeRead::new(self, &anchor, &common, &entries, std::iter::empty())?;
             let version = reader
                 .blame_version(entry)?
                 .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
-            Arc::new(File::new(version.id, version.data)?)
+            Some(Arc::new(File::new(version.id, version.data)?))
         } else {
-            Arc::clone(&committed)
+            None
         };
+        let mut sources = Vec::new();
+        for commit in parents {
+            let parent = read_commit(&mut objects, commit, &shallow)?;
+            byte_count = byte_count.saturating_add(parent.data.len());
+            if byte_count > 512 * 1024 * 1024 {
+                return Err(store_corrupt("Blame history limit exceeded"));
+            }
+            if let Some(entry) = find_tree_entry(&mut objects, parent.tree, path)? {
+                let file = read_file(
+                    &mut objects,
+                    &mut cached_files,
+                    regular_file(entry)?,
+                    &mut byte_count,
+                )?;
+                sources.push((
+                    Source {
+                        commit,
+                        path: path.to_vec(),
+                    },
+                    file,
+                ));
+                revisions.insert(commit, parent);
+            }
+        }
+        if sources.is_empty() && options.contents.is_some() {
+            return Err(Error::InvalidPath(path.to_vec()));
+        }
+        let tip_file = working
+            .or_else(|| sources.first().map(|(_, file)| Arc::clone(file)))
+            .ok_or_else(|| Error::InvalidPath(path.to_vec()))?;
         let slice = if let Some(range) = options.range.clone() {
             let (first, last) = range.into_inner();
             if first < 1 || first > last || last > tip_file.lines.len() {
@@ -537,15 +609,30 @@ impl Repository {
         };
         let mut owners = vec![None; slice.len()];
         let mut claims: Vec<_> = slice.clone().map(|i| (i, i)).collect();
-        if options.contents.is_some() || tip_file.id != committed.id {
-            let passed = walk.pass(&committed, &tip_file, &mut claims)?;
+        let mut pending = Vec::new();
+        let previous = sources
+            .first()
+            .map(|(source, _)| (source.commit, source.path.clone()));
+        for (source, file) in sources {
+            if claims.is_empty() {
+                break;
+            }
+            let passed = if tip_file.id == file.id {
+                std::mem::take(&mut claims)
+            } else {
+                walk.pass(&file, &tip_file, &mut claims)?
+            };
+            pending.push((source, file, passed));
+        }
+        if !claims.is_empty() {
             let origin = blame.origins.len();
             blame.origins.push(Origin {
                 id: ObjectId::null(self.object_hash()),
                 path: path.to_vec(),
                 commit: None,
                 boundary: false,
-                previous: Some((tip, path.to_vec())),
+                range_boundary: false,
+                previous,
                 contents: options
                     .contents
                     .as_ref()
@@ -554,17 +641,7 @@ impl Repository {
             for (source, destination) in claims {
                 owners[destination - slice.start] = Some((origin, source));
             }
-            claims = passed;
         }
-
-        let mut pending = vec![(
-            Source {
-                commit: tip,
-                path: path.to_vec(),
-            },
-            committed,
-            claims,
-        )];
         let mut origins = HashMap::new();
         let mut tree_paths = HashMap::new();
         let mut steps = 0usize;
@@ -578,7 +655,12 @@ impl Repository {
             }
             let revision = &revisions[&source.commit];
             let tree = revision.tree;
-            let parents = revision.parents.clone();
+            let range_boundary = excluded.contains(&source.commit);
+            let parents = if range_boundary {
+                Vec::new()
+            } else {
+                revision.parents.clone()
+            };
             let mut candidates = Vec::new();
             let mut parent_trees = Vec::new();
             for parent in &parents {
@@ -694,6 +776,7 @@ impl Repository {
                         path: source.path,
                         commit: Some(revisions[&source.commit].data.clone()),
                         boundary: parents.is_empty(),
+                        range_boundary,
                         previous: candidates
                             .first()
                             .map(|(source, _)| (source.commit, source.path.clone())),
