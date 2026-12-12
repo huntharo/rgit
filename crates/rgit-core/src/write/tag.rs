@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-    LockFile, Signature,
+    Signature,
     branch::{
         LocalRepository, WorkflowError, boxed, confirm, direct, is_parent, join, optional_lock,
         preflight_path,
@@ -173,8 +173,8 @@ impl LocalRepository {
                 .map_err(boxed)?;
         } else {
             create_ref_dirs(&self.common, &name)?;
-            let mut lock = LockFile::acquire_at(&self.common, &name)?;
-            let packed = LockFile::acquire_at(&self.common, PACKED)?;
+            let mut lock = self.store.lock_ref(&self.common, &name)?;
+            let packed = self.store.lock_ref(&self.common, PACKED)?;
             if self.direct_ref(&name)?.map(direct_value) != expected {
                 return Err(WorkflowError::Conflict(name).into());
             }
@@ -235,9 +235,9 @@ impl LocalRepository {
             .ok_or_else(|| WorkflowError::Conflict(name.to_vec()))?;
         let log = join(b"logs", name);
         preflight_path(&self.common, &log)?;
-        let lock = optional_lock(&self.common, name)?;
-        let log_guard = optional_lock(&self.common, &log)?;
-        let packed = LockFile::acquire_at(&self.common, PACKED)?;
+        let lock = optional_lock(&self.store, &self.common, name)?;
+        let log_guard = optional_lock(&self.store, &self.common, &log)?;
+        let packed = self.store.lock_ref(&self.common, PACKED)?;
         let snapshot = self.packed()?;
         self.check_branch(name, Some(expected))?;
         failpoint(point)?;

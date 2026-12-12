@@ -402,7 +402,7 @@ impl LocalRepository {
         name: &[u8],
         expected: Option<Oid>,
     ) -> Result<LockFile<'_>, Error> {
-        let lock = LockFile::acquire_at(&self.common, name)?;
+        let lock = self.store.lock_ref(&self.common, name)?;
         self.check_branch(name, expected)?;
         Ok(lock)
     }
@@ -431,10 +431,10 @@ impl LocalRepository {
         preflight_path(&self.common, &join(b"logs", &name))?;
         let signature = self.log_identity()?;
         let guard = self.worktrees_lock()?;
-        let head_guard = LockFile::acquire_at(&self.git, HEAD)?;
+        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
         self.prepare_branch(&name)?;
         let mut lock = self.lock_branch(&name, None)?;
-        let packed_guard = LockFile::acquire_at(&self.common, PACKED)?;
+        let packed_guard = self.store.lock_ref(&self.common, PACKED)?;
         self.check_branch(&name, None)?;
         lock.write_all(&direct(id)?)?;
         lock.sync_content()?;
@@ -474,14 +474,14 @@ impl LocalRepository {
             }
         }
         let guard = self.worktrees_lock()?;
-        let head_guard = LockFile::acquire_at(&self.git, HEAD)?;
+        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
         self.check_head(&head, head_id)?;
         self.require_unused(&name, false)?;
         let log_name = join(b"logs", &name);
         preflight_path(&self.common, &log_name)?;
-        let log_guard = optional_lock(&self.common, &log_name)?;
-        let lock = optional_lock(&self.common, &name)?;
-        let packed_lock = LockFile::acquire_at(&self.common, PACKED)?;
+        let log_guard = optional_lock(&self.store, &self.common, &log_name)?;
+        let lock = optional_lock(&self.store, &self.common, &name)?;
+        let packed_lock = self.store.lock_ref(&self.common, PACKED)?;
         self.check_branch(&name, Some(id))?;
         let packed = self.packed()?;
         failpoint("branch.before-delete")?;
@@ -550,7 +550,7 @@ impl LocalRepository {
             preflight_path(&self.git, b"logs/HEAD")?;
         }
         let guard = self.worktrees_lock()?;
-        let mut head_lock = LockFile::acquire_at(&self.git, HEAD)?;
+        let mut head_lock = self.store.lock_ref(&self.git, HEAD)?;
         self.check_head(&head, head_id)?;
         self.require_unused(&old, current)?;
         if replaced.is_some() {
@@ -561,10 +561,10 @@ impl LocalRepository {
             self.prepare_branch(&new)?;
         }
         let old_log = join(b"logs", &old);
-        let old_log_guard = optional_lock(&self.common, &old_log)?;
-        let old_lock = optional_lock(&self.common, &old)?;
+        let old_log_guard = optional_lock(&self.store, &self.common, &old_log)?;
+        let old_lock = optional_lock(&self.store, &self.common, &old)?;
         let mut new_lock = self.lock_branch(&new, replaced)?;
-        let packed_lock = LockFile::acquire_at(&self.common, PACKED)?;
+        let packed_lock = self.store.lock_ref(&self.common, PACKED)?;
         self.check_branch(&old, Some(id))?;
         self.check_branch(&new, replaced)?;
         let packed = self.packed()?;
@@ -766,10 +766,11 @@ pub(super) fn sync_parent(root: &Anchor, path: &[u8]) -> Result<(), Error> {
 }
 
 pub(super) fn optional_lock<'a>(
+    store: &store::Repository,
     root: &'a Anchor,
     path: &[u8],
 ) -> Result<Option<LockFile<'a>>, Error> {
-    match LockFile::acquire_at(root, path) {
+    match store.lock_ref(root, path) {
         Ok(lock) => Ok(Some(lock)),
         Err(error) if missing(&error) => Ok(None),
         Err(error) => Err(error),

@@ -236,9 +236,9 @@ impl Repository {
         if target.is_some() {
             create_ref_dirs(root, name)?;
         }
-        let mut lock = LockFile::acquire_at(root, name)?;
+        let mut lock = self.inner.lock_ref(root, name)?;
         let mut packed = if location.shared || name == HEAD {
-            Some(LockFile::acquire_at(&anchors.common, b"packed-refs")?)
+            Some(self.inner.lock_ref(&anchors.common, b"packed-refs")?)
         } else {
             None
         };

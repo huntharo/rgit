@@ -1951,10 +1951,14 @@ impl<'a> History<'a> {
             None
         };
         let mut index_lock = LockFile::acquire_at(&self.local.git, b"index")?;
-        let head_lock = LockFile::acquire_at(&self.local.git, HEAD)?;
+        let head_lock = self.local.store.lock_ref(&self.local.git, HEAD)?;
         let expected = state.head();
         let packed_guard = (!self.local.store.format().reftable)
-            .then(|| LockFile::acquire_at(&self.local.common, b"packed-refs"))
+            .then(|| {
+                self.local
+                    .store
+                    .lock_ref(&self.local.common, b"packed-refs")
+            })
             .transpose()?;
         let branch_lock = match &expected {
             Head::Branch(name) if !self.local.store.format().reftable => {
@@ -2471,7 +2475,7 @@ impl<'a> History<'a> {
         self.local.sync_object(new)?;
         let git = &self.local.git;
         let common = &self.local.common;
-        let mut head_lock = LockFile::acquire_at(git, HEAD)?;
+        let mut head_lock = self.local.store.lock_ref(git, HEAD)?;
         self.local.check_head(expected, Some(old))?;
         let signature = &self.request.committer;
         let message = b"rgit history integration";
@@ -2523,7 +2527,7 @@ impl<'a> History<'a> {
             return Ok(());
         }
 
-        let packed = LockFile::acquire_at(common, b"packed-refs")?;
+        let packed = self.local.store.lock_ref(common, b"packed-refs")?;
         create_ref_dirs(git, b"logs/HEAD")?;
         let mut branch_lock = if let Some(name) = branch {
             create_ref_dirs(common, name)?;
@@ -3016,7 +3020,7 @@ impl<'a> History<'a> {
         )?;
         let head = self.local.head()?;
         let old = self.local.head_oid(&head)?;
-        let head_lock = LockFile::acquire_at(git, HEAD)?;
+        let head_lock = self.local.store.lock_ref(git, HEAD)?;
         let mut lock = LockFile::acquire_at(git, b"index")?;
         snapshot.confirm(git)?;
         self.local.check_head(&head, old)?;

@@ -583,7 +583,7 @@ impl LocalRepository {
             &log_message,
         )?);
 
-        let head_lock = LockFile::acquire_at(&self.git, b"HEAD")?;
+        let head_lock = self.store.lock_ref(&self.git, b"HEAD")?;
         let index_lock = prepare_stash_index(
             self,
             &snapshot,
@@ -650,9 +650,9 @@ impl LocalRepository {
             };
             create_ref_dirs(&self.common, REF)?;
             create_ref_dirs(&self.common, LOG)?;
-            let mut ref_lock = LockFile::acquire_at(&self.common, REF)?;
+            let mut ref_lock = self.store.lock_ref(&self.common, REF)?;
             let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
-            let packed = LockFile::acquire_at(&self.common, b"packed-refs")?;
+            let packed = self.store.lock_ref(&self.common, b"packed-refs")?;
             ref_lock.write_all(&direct(id)?)?;
             ref_lock.sync_content()?;
             log_lock.write_all(&updated_log)?;
@@ -1008,9 +1008,9 @@ impl LocalRepository {
                 })
                 .map_err(boxed);
         }
-        let mut ref_lock = LockFile::acquire_at(&self.common, REF)?;
+        let mut ref_lock = self.store.lock_ref(&self.common, REF)?;
         let mut log_lock = LockFile::acquire_at(&self.common, LOG)?;
-        let packed = LockFile::acquire_at(&self.common, b"packed-refs")?;
+        let packed = self.store.lock_ref(&self.common, b"packed-refs")?;
         stack.confirm(self)?;
         let mut tip = None;
         if let Some(selected) = selected {

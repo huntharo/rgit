@@ -1438,9 +1438,9 @@ impl Bisect<'_> {
         {
             return Err(malformed());
         }
-        let mut head_lock = LockFile::acquire_at(git, HEAD)?;
+        let mut head_lock = local.store.lock_ref(git, HEAD)?;
         let mut index_lock = LockFile::acquire_at(git, b"index")?;
-        let _packed = LockFile::acquire_at(&local.common, b"packed-refs")?;
+        let _packed = local.store.lock_ref(&local.common, b"packed-refs")?;
         let mut branch_guards = Vec::new();
         let branches: BTreeSet<_> = [&plan.old, &plan.target]
             .into_iter()
@@ -1451,7 +1451,7 @@ impl Bisect<'_> {
             .collect();
         if stack.is_none() {
             for branch in branches {
-                branch_guards.push(LockFile::acquire_at(&local.common, branch)?);
+                branch_guards.push(local.store.lock_ref(&local.common, branch)?);
             }
         }
         let mut busy = BTreeMap::new();

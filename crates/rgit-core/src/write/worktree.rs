@@ -334,7 +334,7 @@ impl LocalRepository {
         let signature = self.log_identity()?;
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;
-        let head_guard = LockFile::acquire_at(&self.git, HEAD)?;
+        let head_guard = self.store.lock_ref(&self.git, HEAD)?;
         let mut branch_guard = match (&head, create) {
             _ if shared_stack.is_some() || orphan => None,
             (Head::Branch(name), true) => {
@@ -346,7 +346,7 @@ impl LocalRepository {
         };
         let packed_guard = shared_stack
             .is_none()
-            .then(|| LockFile::acquire_at(&self.common, b"packed-refs"))
+            .then(|| self.store.lock_ref(&self.common, b"packed-refs"))
             .transpose()?;
         if self.common.mkdir(WORKTREES)? {
             self.common.sync()?;
@@ -570,7 +570,7 @@ impl LocalRepository {
         {
             self.require_clean_worktree(wt, &index, &head, data)?;
         }
-        let head_lock = LockFile::acquire_at(admin, HEAD)?;
+        let head_lock = self.store.lock_ref(admin, HEAD)?;
         let index_lock = LockFile::acquire_at(admin, b"index")?;
         let locked_lock = LockFile::acquire_at(admin, LOCKED)?;
         let table_lock = self

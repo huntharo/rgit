@@ -60,7 +60,7 @@ impl LocalRepository {
         let _head = if self.store.format().reftable {
             None
         } else {
-            Some(super::LockFile::acquire_at(&self.git, HEAD)?)
+            Some(self.store.lock_ref(&self.git, HEAD)?)
         };
         let self_tracking = std::cell::Cell::new(false);
         let tracking = self.edit_config_with(

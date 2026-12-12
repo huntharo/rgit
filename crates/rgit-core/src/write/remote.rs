@@ -11,7 +11,6 @@ use crate::{
 };
 
 use super::{
-    LockFile,
     branch::{
         LocalRepository, WorkflowError, boxed, direct, join, preflight_path, read, sync_parent,
     },
@@ -591,9 +590,9 @@ impl FilesTracking {
         paths.extend(destinations.keys().cloned());
         for path in paths {
             create_ref_dirs(&repo.common, &path)?;
-            guards.insert(path.clone(), LockFile::acquire_at(&repo.common, &path)?);
+            guards.insert(path.clone(), repo.store.lock_ref(&repo.common, &path)?);
         }
-        let mut packed = LockFile::acquire_at(&repo.common, b"packed-refs")?;
+        let mut packed = repo.store.lock_ref(&repo.common, b"packed-refs")?;
         let table = repo.packed()?;
         for entry in &self.refs {
             let value = read_loose(&repo.common, &entry.old, repo.hash())?

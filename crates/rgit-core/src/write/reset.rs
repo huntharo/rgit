@@ -361,7 +361,7 @@ impl LocalRepository {
         let Some(id) = id else {
             // HEAD is held, but never written, so it stays unborn.
             let guard = self.worktrees_lock()?;
-            let head_lock = LockFile::acquire_at(&self.git, HEAD)?;
+            let head_lock = self.store.lock_ref(&self.git, HEAD)?;
             self.check_head(&head, None)?;
             guard.confirm_ownership()?;
             head_lock.confirm_ownership()?;
@@ -379,7 +379,7 @@ impl LocalRepository {
         }
 
         let guard = self.worktrees_lock()?;
-        let mut head_lock = LockFile::acquire_at(&self.git, HEAD)?;
+        let mut head_lock = self.store.lock_ref(&self.git, HEAD)?;
         let mut branch_lock = match &head {
             Head::Branch(name) => {
                 create_ref_dirs(&self.common, name)?;
@@ -387,7 +387,7 @@ impl LocalRepository {
             }
             Head::Detached(_) => None,
         };
-        let packed_guard = LockFile::acquire_at(&self.common, b"packed-refs")?;
+        let packed_guard = self.store.lock_ref(&self.common, b"packed-refs")?;
         let mut orig_lock = old
             .map(|_| LockFile::acquire_at(&self.git, b"ORIG_HEAD"))
             .transpose()?;
@@ -510,7 +510,7 @@ impl LocalRepository {
             value: direct(new),
         }];
         let guard = self.worktrees_lock()?;
-        let head_lock = LockFile::acquire_at(&self.git, HEAD)?;
+        let head_lock = self.store.lock_ref(&self.git, HEAD)?;
         self.check_head(head, old)?;
         if let Some(old) = old {
             changes.push(Change {

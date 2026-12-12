@@ -480,7 +480,7 @@ impl LocalRepository {
                 .map_err(boxed)
         } else {
             self.preflight_new_branch(&target)?;
-            let mut lock = LockFile::acquire_at(&self.git, HEAD)?;
+            let mut lock = self.store.lock_ref(&self.git, HEAD)?;
             self.check_head(old, None)?;
             self.preflight_new_branch(&target)?;
             lock.write_all(&Head::Branch(target).encode()?)?;
@@ -520,7 +520,7 @@ impl LocalRepository {
     ) -> Result<(), Error> {
         preflight_path(&self.git, b"logs/HEAD")?;
         let signature = self.log_identity()?;
-        let mut head_lock = LockFile::acquire_at(&self.git, HEAD)?;
+        let mut head_lock = self.store.lock_ref(&self.git, HEAD)?;
         self.check_head(old, old_id)?;
         let mut branch_lock = match &new.head {
             Head::Branch(name) if new.id.is_none() => {
@@ -545,7 +545,7 @@ impl LocalRepository {
             }
             _ => None,
         };
-        let packed_lock = LockFile::acquire_at(&self.common, b"packed-refs")?;
+        let packed_lock = self.store.lock_ref(&self.common, b"packed-refs")?;
         head_lock.write_all(&new.head.encode()?)?;
         head_lock.sync_content()?;
         create_ref_dirs(&self.git, b"logs/HEAD")?;

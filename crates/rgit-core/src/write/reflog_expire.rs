@@ -311,7 +311,7 @@ impl Repository {
         }
         for (index, name, path, before, after, tip, new_tip) in plans {
             let root = &roots[index];
-            let mut reference = LockFile::acquire_at(root, &name)?;
+            let mut reference = self.inner.lock_ref(root, &name)?;
             let mut log = LockFile::acquire_at(root, &path)?;
             let confirm = || {
                 if self.files_tip(root, &name)? != tip

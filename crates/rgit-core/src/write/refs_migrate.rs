@@ -75,8 +75,8 @@ impl Repository {
         }
 
         let mut config_lock = LockFile::acquire_at(git, b"config")?;
-        let mut head_lock = LockFile::acquire_at(git, b"HEAD")?;
-        let source_lock = LockFile::acquire_at(
+        let mut head_lock = self.inner.lock_ref(git, b"HEAD")?;
+        let source_lock = self.inner.lock_ref(
             git,
             match current {
                 RefFormat::Files => b"packed-refs",

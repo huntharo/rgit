@@ -1401,7 +1401,7 @@ fn project(
             )
             .map_err(boxed)?;
     } else {
-        let mut lock = LockFile::acquire_at(git, HEAD)?;
+        let mut lock = local.store.lock_ref(git, HEAD)?;
         if local.head()? != head {
             return Err(changed(HEAD));
         }

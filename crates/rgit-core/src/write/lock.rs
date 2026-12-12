@@ -108,6 +108,59 @@ impl Held<'_> {
     }
 }
 
+impl crate::store::Repository {
+    /// Apply the files backend's retry policy only to ref locks. Never
+    /// inspect or remove a contending lock. Every retry uses the same root
+    /// and the caller still validates the expected ref after acquisition.
+    pub(crate) fn lock_ref<'a>(
+        &self,
+        anchor: &'a Anchor,
+        name: &[u8],
+    ) -> Result<LockFile<'a>, Error> {
+        use std::time::{Duration, Instant};
+
+        let (key, default_ms): (&[u8], i32) = match name {
+            b"packed-refs" => (b"packedrefstimeout", 1000),
+            _ if name == b"HEAD" || name.starts_with(b"refs/") => (b"filesreflocktimeout", 100),
+            _ => return LockFile::acquire_at(anchor, name),
+        };
+        let timeout = match self
+            .worktree_config()
+            .and_then(|config| config.get(b"core", None, key))
+            .or_else(|| self.config().get(b"core", None, key))
+        {
+            Some(entry) => entry
+                .value
+                .as_deref()
+                .and_then(crate::store::config::integer)
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|&v| v >= -1)
+                .ok_or(crate::store::Error::Malformed("ref lock timeout"))?,
+            None => default_ms,
+        };
+        let limit = if timeout == -1 {
+            Duration::MAX
+        } else {
+            Duration::from_millis(timeout as u64)
+        };
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(1);
+        loop {
+            match LockFile::acquire_at(anchor, name) {
+                Err(error @ Error::Locked(_)) => {
+                    let remaining = limit.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    std::thread::sleep(delay.min(remaining));
+                    delay = (delay * 2).min(Duration::from_millis(32));
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 impl<'a> LockFile<'a> {
     /// Anchored form (decision 0004): exclusively create
     /// `<rel>.lock` inside `anchor` without following symlinks (an existing
