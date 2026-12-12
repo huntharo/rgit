@@ -26,8 +26,8 @@ use crate::{
 };
 
 use super::{
-    MAX_DATA, MAX_LINE, MAX_OBJECTS, MAX_PATH, MAX_TREE_PATH_BYTES, Marks, Tree, data, invalid,
-    line, load_marks, mark, oid, path, write_marks,
+    MAX_DATA, MAX_LINE, MAX_OBJECTS, MAX_PATH, MAX_TREE_PATH_BYTES, Marks, SignedTags, Tree, data,
+    invalid, line, load_marks, mark, oid, path, write_marks,
 };
 
 const MAX_COMMANDS: usize = 10_000_000;
@@ -43,6 +43,8 @@ pub struct ImportOptions<'a> {
     pub export_marks: Option<&'a Path>,
     /// How commit signatures in the stream are handled.
     pub signed_commits: SignedCommits,
+    /// Import defaults to verbatim, unlike export which defaults to abort.
+    pub signed_tags: Option<SignedTags>,
 }
 
 /// `fast-import --signed-commits=<mode>`.
@@ -63,7 +65,7 @@ pub struct ImportStats {
     pub quiet: bool,
     pub show_stats: bool,
     /// Warnings Git prints while importing, in stream order.
-    pub warnings: Vec<&'static str>,
+    pub warnings: Vec<Vec<u8>>,
 }
 
 impl Repository {
@@ -112,6 +114,7 @@ impl Repository {
             commands: 0,
             stats: ImportStats::default(),
             signed_commits: options.signed_commits,
+            signed_tags: options.signed_tags.unwrap_or(SignedTags::Verbatim),
         };
         let mut require_done = options.require_done;
         let mut pending = None;
@@ -160,6 +163,7 @@ impl Repository {
 }
 
 struct Importer<'a> {
+    signed_tags: SignedTags,
     signed_commits: SignedCommits,
     repo: &'a Repository,
     db: &'a ObjectDatabase,
@@ -350,7 +354,28 @@ impl Importer<'_> {
             field_bytes(&mut bytes, b"tagger ", &tagger)?;
         }
         bytes.push(b'\n');
-        bytes.extend_from_slice(&header.data);
+        let mut message = header.data.as_slice();
+        if let Some(offset) = super::signature_start(message) {
+            let warning = match self.signed_tags {
+                SignedTags::Abort => {
+                    return Err(invalid(
+                        "encountered signed tag; use --signed-tags=<mode> to handle it",
+                    ));
+                }
+                SignedTags::WarnStrip => Some(b"stripping a tag signature".as_slice()),
+                SignedTags::WarnVerbatim => Some(b"importing a tag signature verbatim".as_slice()),
+                SignedTags::Strip | SignedTags::Verbatim => None,
+            };
+            if let Some(prefix) = warning {
+                self.stats
+                    .warnings
+                    .push([prefix, b" for tag '", name, b"'"].concat());
+            }
+            if matches!(self.signed_tags, SignedTags::Strip | SignedTags::WarnStrip) {
+                message = &message[..offset];
+            }
+        }
+        bytes.extend_from_slice(message);
         let id = self.stage(ObjectKind::Tag, &bytes)?;
         self.record_mark(key, id)?;
         self.ref_state(&reference)?.current = Some(id);
@@ -679,7 +704,9 @@ impl Importer<'_> {
             SignedCommits::WarnVerbatim => Some("importing a commit signature verbatim"),
             SignedCommits::WarnStrip => Some("stripping a commit signature"),
         };
-        self.stats.warnings.extend(warning);
+        self.stats
+            .warnings
+            .extend(warning.map(|msg| msg.as_bytes().to_vec()));
         if matches!(
             self.signed_commits,
             SignedCommits::Strip | SignedCommits::WarnStrip
@@ -708,11 +735,15 @@ impl Importer<'_> {
         let payload = data(input, size)?;
         match header.signatures.entry(rank) {
             Entry::Occupied(_) => {
-                self.stats.warnings.push(if rank == 0 {
-                    "multiple SHA-1 signatures found, ignoring additional signature"
-                } else {
-                    "multiple SHA-256 signatures found, ignoring additional signature"
-                });
+                self.stats.warnings.push(
+                    if rank == 0 {
+                        "multiple SHA-1 signatures found, ignoring additional signature"
+                    } else {
+                        "multiple SHA-256 signatures found, ignoring additional signature"
+                    }
+                    .as_bytes()
+                    .to_vec(),
+                );
             }
             Entry::Vacant(slot) => {
                 slot.insert((name.to_vec(), payload));

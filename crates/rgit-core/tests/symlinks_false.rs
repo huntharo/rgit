@@ -1,13 +1,9 @@
-//! `core.symlinks=false` (the C Git default on Windows): regular paths stage
-//! exactly as C Git stages them, while any path that is, or is tracked as, a
-//! symbolic link refuses the whole `add` before an object or the index is
-//! written. Fixtures are built with C Git; the comparison is C Git's own index.
-
+//! With core.symlinks=false, both real symlinks and target-text files
+//! tracked as symlinks retain mode 120000. Compare C Git index entries.
 use crate::common;
 
-use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use common::{Result, fsck, git, git_command};
 use rgit_core::{BStr, Error, Repository};
@@ -39,36 +35,6 @@ fn staged(root: &Path) -> Result<Vec<u8>> {
     Ok(git(root, &["ls-files", "-s"])?.stdout)
 }
 
-/// Index bytes (absent = `None`) and the set of loose object files.
-fn snapshot(root: &Path) -> Result<(Option<Vec<u8>>, BTreeSet<PathBuf>)> {
-    let index = match fs::read(root.join(".git/index")) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    let mut objects = BTreeSet::new();
-    for fanout in fs::read_dir(root.join(".git/objects"))? {
-        let fanout = fanout?.path();
-        let name = fanout.file_name().map(|n| n.to_string_lossy().into_owned());
-        if matches!(name.as_deref(), Some("info" | "pack")) {
-            continue;
-        }
-        for object in fs::read_dir(&fanout)? {
-            objects.insert(object?.path());
-        }
-    }
-    Ok((index, objects))
-}
-
-fn refused(result: std::result::Result<(), Error>) -> Result {
-    match result {
-        Err(Error::UnsupportedCapability(reason)) if reason.contains("core.symlinks=false") => {
-            Ok(())
-        }
-        other => Err(format!("expected a core.symlinks=false refusal, got {other:?}").into()),
-    }
-}
-
 #[test]
 fn regular_paths_stage_like_c_git() -> Result {
     for hash in HASHES {
@@ -89,7 +55,7 @@ fn regular_paths_stage_like_c_git() -> Result {
 }
 
 #[test]
-fn a_path_tracked_as_a_symlink_refuses_before_any_write() -> Result {
+fn tracked_link_stages_edited_target_text() -> Result {
     for hash in HASHES {
         let root = repo(hash)?;
         let path = root.path();
@@ -121,19 +87,19 @@ fn a_path_tracked_as_a_symlink_refuses_before_any_write() -> Result {
                 &format!("120000,{blob},link"),
             ],
         )?;
-        // A regular sibling proves the refusal covers the whole operation.
         fs::write(path.join("sibling.txt"), b"sibling\n")?;
         // Edit the link text so a successful add would have to write a blob.
         fs::write(path.join("link"), b"other-target.txt")?;
 
-        let before = snapshot(path)?;
-        refused(add(path, &["sibling.txt", "link"]))?;
-        assert_eq!(snapshot(path)?, before, "{hash}: refusal wrote something");
-        refused(add(path, &["."]))?;
-        assert_eq!(snapshot(path)?, before, "{hash}: refusal wrote something");
-        assert!(
-            String::from_utf8(staged(path)?)?.starts_with("120000 "),
-            "{hash}: symlink entry changed"
+        let index = fs::read(path.join(".git/index"))?;
+        add(path, &["sibling.txt", "link"])?;
+        let actual = staged(path)?;
+        fs::write(path.join(".git/index"), index)?;
+        git(path, &["add", "sibling.txt", "link"])?;
+        assert_eq!(actual, staged(path)?, "{hash}");
+        assert_eq!(
+            git(path, &["cat-file", "blob", ":link"])?.stdout,
+            b"other-target.txt"
         );
         fsck(path)?;
     }
@@ -142,7 +108,7 @@ fn a_path_tracked_as_a_symlink_refuses_before_any_write() -> Result {
 
 #[cfg(unix)]
 #[test]
-fn an_actual_symlink_refuses_before_any_write() -> Result {
+fn actual_link_stages_target_without_following() -> Result {
     for hash in HASHES {
         let root = repo(hash)?;
         let path = root.path();
@@ -150,19 +116,14 @@ fn an_actual_symlink_refuses_before_any_write() -> Result {
         fs::write(path.join("sibling.txt"), b"sibling\n")?;
         std::os::unix::fs::symlink("target.txt", path.join("link"))?;
 
-        let before = snapshot(path)?;
-        refused(add(path, &["sibling.txt", "link"]))?;
-        assert_eq!(snapshot(path)?, before, "{hash}: refusal wrote something");
-        refused(add(path, &["."]))?;
-        assert_eq!(snapshot(path)?, before, "{hash}: refusal wrote something");
-        assert!(before.0.is_none() && before.1.is_empty(), "{hash}");
-
-        // The sibling alone still stages, matching C Git.
-        add(path, &["sibling.txt"])?;
+        add(path, &["."])?;
+        let actual = staged(path)?;
+        fs::remove_file(path.join(".git/index"))?;
+        git(path, &["add", "."])?;
+        assert_eq!(actual, staged(path)?, "{hash}");
         assert_eq!(
-            String::from_utf8(staged(path)?)?.lines().count(),
-            1,
-            "{hash}"
+            git(path, &["cat-file", "blob", ":link"])?.stdout,
+            b"target.txt"
         );
         fsck(path)?;
     }

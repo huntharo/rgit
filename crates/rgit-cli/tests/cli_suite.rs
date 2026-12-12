@@ -105,6 +105,7 @@ mod status;
 mod status_trust;
 mod submodule_zip_bundle;
 mod submodules;
+mod submodules_fs_security_p0_matrix;
 mod t_matrix_batch1;
 mod t_matrix_batch2;
 mod t_matrix_batch3;

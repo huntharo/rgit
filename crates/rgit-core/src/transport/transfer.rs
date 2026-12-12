@@ -977,6 +977,32 @@ struct Borrowed {
     tips: BTreeSet<rgit_kernel::oid::Oid>,
 }
 
+/// Install alternates only in a private clone, before receiving objects.
+fn install_references(
+    repo: &Repository,
+    borrowed: Vec<Borrowed>,
+) -> Result<BTreeSet<rgit_kernel::oid::Oid>, Error> {
+    let mut reference_haves = BTreeSet::new();
+    if !borrowed.is_empty() {
+        // The clone is still private, so the alternates file needs no lock
+        // against other writers; it is synced before any object depends on it.
+        let mut contents = Vec::new();
+        for opened in borrowed {
+            contents.extend(crate::store::alternates::quote(&opened.objects));
+            contents.push(b'\n');
+            reference_haves.extend(opened.tips);
+        }
+        let objects = repo.inner.shared().sub(b"objects")?;
+        if objects.mkdir(b"info")? {
+            objects.sync()?;
+        }
+        let mut file = LockFile::acquire_at(&objects, b"info/alternates")?;
+        file.write_all(&contents)?;
+        file.commit()?;
+    }
+    Ok(reference_haves)
+}
+
 /// Why a `--reference` repository could not be used, with its cause.
 #[derive(Debug)]
 struct ReferenceError {
@@ -1286,24 +1312,7 @@ pub fn clone_with_mode(
     drop(repo);
     let repo = Repository::discover_history(&path)?;
     let borrows = !borrowed.is_empty();
-    let mut reference_haves = BTreeSet::new();
-    if borrows {
-        // The clone is still private, so the alternates file needs no lock
-        // against other writers; it is synced before any object depends on it.
-        let mut contents = Vec::new();
-        for opened in borrowed {
-            contents.extend(crate::store::alternates::quote(&opened.objects));
-            contents.push(b'\n');
-            reference_haves.extend(opened.tips);
-        }
-        let objects = repo.inner.shared().sub(b"objects")?;
-        if objects.mkdir(b"info")? {
-            objects.sync()?;
-        }
-        let mut file = LockFile::acquire_at(&objects, b"info/alternates")?;
-        file.write_all(&contents)?;
-        file.commit()?;
-    }
+    let reference_haves = install_references(&repo, borrowed)?;
     let root = preflight(&repo)?;
     let mut haves = bundle_uri::seed(&repo, &root, bundles, options, Some(b"origin"))?;
     haves.extend(reference_haves);
@@ -1773,6 +1782,8 @@ pub(crate) struct ModuleSelection<'a> {
     pub(crate) branch: Option<&'a [u8]>,
     pub(crate) target: Option<ObjectId>,
     pub(crate) depth: Option<NonZeroU32>,
+    pub(crate) reference: Option<&'a Path>,
+    pub(crate) dissociate: bool,
 }
 
 pub(crate) fn clone_submodule(
@@ -1787,6 +1798,7 @@ pub(crate) fn clone_submodule(
         branch,
         target,
         depth,
+        ..
     } = selection;
     let super::Approved {
         url: approved,
@@ -1801,6 +1813,19 @@ pub(crate) fn clone_submodule(
             "submodule object format differs from superproject",
         ));
     }
+    let reference = selection
+        .reference
+        .map(|path| {
+            open_reference(
+                &CloneReference {
+                    path,
+                    required: true,
+                },
+                refs.object_format,
+                options,
+            )
+        })
+        .transpose()?;
     let selected = submodule_tip(&refs, branch)?;
     let initial = selected
         .symref_target
@@ -1819,6 +1844,13 @@ pub(crate) fn clone_submodule(
     )?;
     let repo = Repository {
         inner: crate::store::Repository::open_submodule(git, worktree)?,
+    };
+    // A dissociated module may check out an unadvertised gitlink. Fetch
+    // its complete closure directly, including objects outside advertised refs.
+    let haves = if selection.dissociate {
+        BTreeSet::new()
+    } else {
+        install_references(&repo, reference.into_iter().collect())?
     };
     let mut updates = BTreeMap::new();
     let mut required = Vec::new();
@@ -1881,7 +1913,7 @@ pub(crate) fn clone_submodule(
             depth: depth.map_or(Depth::Keep, Depth::Limit),
             update_shallow: true,
             filter: None,
-            haves: BTreeSet::new(),
+            haves,
             copy_local_pack: None,
             log: None,
         },
@@ -1911,6 +1943,7 @@ pub(crate) fn fetch_submodule(
         branch,
         target,
         depth,
+        ..
     } = selection;
     let super::Approved {
         url,
