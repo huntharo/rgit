@@ -1,0 +1,341 @@
+use super::*;
+use rgit_core::diff_options::{WhitespaceError, WhitespaceRules};
+
+pub(super) fn run_apply(
+    directory: &Path,
+    args: &Apply,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<u8> {
+    if args.reject && args.three_way {
+        return Err("options '--reject' and '--3way' cannot be used together".into());
+    }
+    let report = args.stat || args.numstat || args.summary;
+    let write = args.apply || (!args.check && !report);
+    let repo = if write || args.check {
+        Some(Repository::discover_scripting(directory)?)
+    } else {
+        None
+    };
+    let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
+    let config = |section: &[u8], key: &[u8]| {
+        crate::external_git::setting(&settings, section, None, key)
+            .and_then(|setting| setting.entry.value.as_deref())
+    };
+    let ignore_space = if args.no_ignore_whitespace {
+        false
+    } else if args.ignore_whitespace {
+        true
+    } else {
+        match config(b"apply", b"ignorewhitespace")
+            .map(<[u8]>::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some(b"change") => true,
+            None | Some(b"no" | b"false" | b"never" | b"none") => false,
+            _ => return Err("invalid apply.ignoreWhitespace".into()),
+        }
+    };
+    let mode = args
+        .whitespace
+        .as_deref()
+        .map(str::as_bytes)
+        .or_else(|| config(b"apply", b"whitespace"))
+        .unwrap_or(if write { b"warn" } else { b"nowarn" });
+    let fix = matches!(mode, b"strip" | b"fix");
+    let error = matches!(mode, b"error" | b"error-all");
+    if !fix && !error && !matches!(mode, b"warn" | b"nowarn") {
+        return Err("invalid whitespace option".into());
+    }
+    let rules = WhitespaceRules::parse(config(b"core", b"whitespace").unwrap_or_default())?;
+    if let Some(repo) = &repo
+        && write
+        && repo.recover_apply()?
+    {
+        return Ok(0);
+    }
+    let mut patches = Vec::new();
+    for input in sources(directory, &args.files)? {
+        patches.extend(patch_exchange::parse_with(
+            &input,
+            args.strip,
+            args.reverse,
+            patch_exchange::ParseOptions {
+                ignore_space,
+                allow_empty: args.allow_empty,
+                recount: args.recount,
+                inaccurate_eof: args.inaccurate_eof,
+                anchor: true,
+            },
+        )?);
+    }
+    if let Some(prefix) = &args.patch_directory {
+        let prefix = os_bytes(prefix)?;
+        if prefix.starts_with(b"/") {
+            return Err("absolute patch directory".into());
+        }
+        for patch in &mut patches {
+            patch.prepend_directory(prefix)?;
+        }
+    }
+    if let Some(repo) = &repo
+        && repo.work_dir().is_some()
+    {
+        let root = worktree_prefix(repo, directory)?;
+        if !root.is_empty() {
+            let contains = |path: &[u8]| {
+                path.strip_prefix(root.as_slice())
+                    .is_some_and(|rest| rest.starts_with(b"/"))
+            };
+            patches.retain(|p| p.old.as_deref().or(p.new.as_deref()).is_some_and(contains));
+            if patches
+                .iter()
+                .any(|p| p.new.as_deref().is_some_and(|p| !contains(p)))
+            {
+                return Err("patch destination leaves the current directory".into());
+            }
+        }
+    }
+    let mut issues = 0;
+    if mode != b"nowarn" {
+        for patch in &mut patches {
+            for issue in patch.whitespace(rules, fix)? {
+                issues += 1;
+                if issues <= 5 || mode == b"error-all" {
+                    let file = args
+                        .files
+                        .first()
+                        .filter(|p| p.as_path() != Path::new("-"))
+                        .map(|p| p.to_string_lossy())
+                        .unwrap_or_else(|| "<stdin>".into());
+                    diagnostic(&file, &issue)?;
+                }
+            }
+        }
+    }
+    if (!error || issues == 0)
+        && let Some(repo) = &repo
+        && !patches.is_empty()
+    {
+        let code = publish(repo, &patches, args, !write)?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    if args.stat {
+        stat(out, &patches)?;
+    }
+    if args.numstat {
+        for patch in &patches {
+            let stat = patch.stat();
+            if stat.binary {
+                out.write_all(b"-\t-\t")?;
+            } else {
+                write!(out, "{}\t{}\t", stat.added, stat.removed)?;
+            }
+            write_entry_path(out, &display_path(patch), args.nul, false)?;
+        }
+    }
+    if args.summary {
+        for patch in &patches {
+            summary_line(out, patch)?;
+        }
+    }
+    if issues > 0 {
+        let label = if error { "error" } else { "warning" };
+        let noun = if issues == 1 { "line" } else { "lines" };
+        let verb = if fix && write {
+            "applied after fixing"
+        } else if issues == 1 {
+            "adds"
+        } else {
+            "add"
+        };
+        eprintln!("{label}: {issues} {noun} {verb} whitespace errors.");
+        if error {
+            return Ok(128);
+        }
+    }
+    Ok(0)
+}
+
+fn diagnostic(file: &str, issue: &patch_exchange::WhitespaceIssue) -> Result<()> {
+    let mut err = io::stderr().lock();
+    let descriptions = issue
+        .errors
+        .iter()
+        .map(|error| match error {
+            WhitespaceError::Trailing => "trailing whitespace",
+            WhitespaceError::Indent => "space before tab in indent",
+            WhitespaceError::IndentWithSpaces => "indent with spaces",
+            WhitespaceError::TabInIndent => "tab in indent",
+            WhitespaceError::BlankEof => "new blank line at EOF",
+            WhitespaceError::Conflict => "leftover conflict marker",
+        })
+        .collect::<Vec<_>>();
+    writeln!(err, "{file}:{}: {}.", issue.number, descriptions.join(", "))?;
+    if issue.errors.contains(&WhitespaceError::BlankEof) {
+        err.write_all(b"+")?;
+    }
+    err.write_all(&issue.content)?;
+    err.write_all(b"\n")?;
+    Ok(())
+}
+
+fn summary_line(out: &mut impl Write, patch: &FilePatch) -> Result<()> {
+    match (&patch.old, &patch.new) {
+        (Some(from), Some(to)) => {
+            if from != to {
+                out.write_all(b" rename ")?;
+                out.write_all(&rgit_core::rename_stat_path(from, to))?;
+                writeln!(out, " ({}%)", patch.similarity.unwrap_or(0))?;
+            }
+            if let (Some(old), Some(new)) = (patch.old_mode, patch.new_mode)
+                && old != new
+            {
+                write!(out, " mode change {old:o} => {new:o} ")?;
+                out.write_all(to)?;
+                out.write_all(b"\n")?;
+            }
+        }
+        _ => {
+            let (action, mode) = if patch.old.is_none() {
+                ("create", patch.new_mode)
+            } else {
+                ("delete", patch.old_mode)
+            };
+            write!(out, " {action} ")?;
+            if let Some(mode) = mode {
+                write!(out, "mode {mode:o} ")?;
+            }
+            out.write_all(&display_path(patch))?;
+            out.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn stat(out: &mut impl Write, patches: &[FilePatch]) -> Result<()> {
+    let stats = patches
+        .iter()
+        .map(|patch| {
+            let stat = patch.stat();
+            let mut path = Vec::new();
+            crate::write_quoted_path(&mut path, &display_path(patch), false, false)?;
+            Ok(rgit_core::log_show::FileStat {
+                path,
+                insertions: stat.added,
+                deletions: stat.removed,
+                binary_sizes: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let width = stats
+        .iter()
+        .map(|s| s.path.len())
+        .max()
+        .unwrap_or(0)
+        .min(50);
+    let max = stats
+        .iter()
+        .map(|s| s.insertions + s.deletions)
+        .max()
+        .unwrap_or(0);
+    let available = 70 - width;
+    for (patch, row) in patches.iter().zip(&stats) {
+        out.write_all(b" ")?;
+        let path = &row.path;
+        if path.len() > width {
+            out.write_all(b"...")?;
+            out.write_all(&path[path.len() - width + 3..])?;
+        } else {
+            out.write_all(path)?;
+            write!(out, "{:padding$}", "", padding = width - path.len())?;
+        }
+        if patch.stat().binary {
+            writeln!(out, " |  Bin")?;
+        } else {
+            let scale = |n: usize| {
+                if max <= available || n == 0 {
+                    n
+                } else {
+                    1 + n * (available - 1) / max
+                }
+            };
+            writeln!(
+                out,
+                " | {:4} {}{}",
+                row.insertions + row.deletions,
+                "+".repeat(scale(row.insertions)),
+                "-".repeat(scale(row.deletions))
+            )?;
+        }
+    }
+    pretty::shortstat(out, &stats)
+}
+
+fn publish(repo: &Repository, patches: &[FilePatch], args: &Apply, check: bool) -> Result<u8> {
+    let target = if args.cached {
+        ApplyTarget::Index
+    } else if args.index || args.three_way {
+        ApplyTarget::Both
+    } else if args.intent_to_add {
+        ApplyTarget::Intent
+    } else {
+        ApplyTarget::Worktree
+    };
+    if args.three_way {
+        match repo.apply_three_way(patches, args.cached, check)? {
+            ThreeWayApply::Recovered => return Ok(0),
+            ThreeWayApply::Merged { conflicts, modes } => {
+                let mut err = io::stderr().lock();
+                for (patch, mode) in patches.iter().zip(modes) {
+                    if mode == PatchMode::MissingBlob {
+                        err.write_all(
+                            b"error: repository lacks the necessary blob to perform 3-way merge.\n",
+                        )?;
+                    }
+                    if mode != PatchMode::Merged {
+                        err.write_all(b"Falling back to direct application...\n")?;
+                        continue;
+                    }
+                    let path = display_path(patch);
+                    err.write_all(b"Applied patch to '")?;
+                    err.write_all(&path)?;
+                    err.write_all(if conflicts.contains(&path) {
+                        b"' with conflicts.\n".as_slice()
+                    } else {
+                        b"' cleanly.\n"
+                    })?;
+                }
+                if !check && !conflicts.is_empty() {
+                    for path in &conflicts {
+                        err.write_all(b"U ")?;
+                        err.write_all(path)?;
+                        err.write_all(b"\n")?;
+                    }
+                    return Ok(1);
+                }
+            }
+        }
+    } else {
+        match repo.apply_with_rejects(patches, target, check, args.reject) {
+            Ok(rejected) if !rejected.is_empty() => {
+                for path in rejected {
+                    eprintln!(
+                        "Rejected hunks written to {}",
+                        String::from_utf8_lossy(&path)
+                    );
+                }
+                return Ok(1);
+            }
+            Ok(_) => {}
+            Err(rgit_core::Error::Other(error)) if error.is::<patch_exchange::PatchMismatch>() => {
+                eprintln!("error: {error}");
+                return Ok(1);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(0)
+}

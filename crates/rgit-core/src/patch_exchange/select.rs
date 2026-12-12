@@ -221,6 +221,8 @@ fn split(hunk: &Hunk) -> Vec<Hunk> {
     for end in boundaries {
         let lines = &hunk.lines[start..end];
         parts.push(Hunk {
+            header: Vec::new(),
+            number: 0,
             old,
             new,
             lines: lines.to_vec(),
