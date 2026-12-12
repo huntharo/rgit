@@ -2532,7 +2532,16 @@ rgit-only behavior; C Git has no equivalent. See
   and timestamps are the same as an ordinary checkout.
 - `rgit.cowCheckout`: `auto` (default) or `true`; `always`, which refuses
   before the first write when the destination cannot clone; `never` or
-  `false`. Any other value is an error.
+  `false`. Any other value is an error. When unset, `checkout.reflink`
+  accepts `true`, `auto` or `false`.
+- PWR-667 tries main worktrees first and searches linked worktrees by
+  administrative ID on a miss, including failed byte verification. It admits
+  up to four same-volume donors in total with 256 MiB for their index views.
+  Donors needing split or sparse index expansion are skipped.
+- `worktree add --reflink-source=<path-or-id>` pins one donor and records its
+  administrative ID for later checkouts. This option overrides
+  `checkout.reflinkSource`, which overrides the recipient's `reflink-source`
+  marker. Off-volume or unverified pins yield ordinary writes.
 - `rgit worktree reshare [-n|--dry-run] [-v|--verbose]` replaces clean
   tracked files that are byte-identical across worktrees on one volume with
   clones of one canonical copy. Each replacement uses an atomic name exchange

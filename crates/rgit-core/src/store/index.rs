@@ -273,7 +273,7 @@ impl IndexView {
         scope: Option<&'scope std::thread::Scope<'scope, 'env>>,
         analyze: F,
     ) -> Result<Loaded<A, F>, Error> {
-        let parts = match Self::decode_parts(&data, hash) {
+        let parts = match Self::decode_parts(&data, hash, usize::MAX) {
             Ok(parts) => parts,
             Err(error) => {
                 verify_checksum(&data, hash)?;
@@ -327,11 +327,29 @@ impl IndexView {
         hash: HashKind,
         modified: SystemTime,
     ) -> Result<Decoded, Error> {
-        let parts = Self::decode_parts(&data, hash)?;
+        let parts = Self::decode_parts(&data, hash, usize::MAX)?;
         Ok(parts.finish(data, hash, modified))
     }
 
-    fn decode_parts(data: &[u8], hash: HashKind) -> Result<Parts, Error> {
+    /// Donor lookups need only plain rows. Bound the allocations before
+    /// decoding and avoid copying monitor state or expanding split indexes.
+    pub(crate) fn donor(
+        data: Vec<u8>,
+        hash: HashKind,
+        budget: usize,
+    ) -> Result<Option<Self>, Error> {
+        verify_checksum(&data, hash)?;
+        let remaining = budget
+            .checked_sub(data.capacity())
+            .ok_or_else(|| store_corrupt("donor index budget"))?;
+        let parts = Self::decode_parts(&data, hash, remaining)?;
+        if parts.sparse {
+            return Ok(None);
+        }
+        Ok(Some(parts.view(data, hash, SystemTime::UNIX_EPOCH, None)))
+    }
+
+    fn decode_parts(data: &[u8], hash: HashKind, budget: usize) -> Result<Parts, Error> {
         let width = hash.byte_len();
         let end = data
             .len()
@@ -355,6 +373,9 @@ impl IndexView {
         if count > (body.len() - HEADER) / (STAT_LEN + width + 3) {
             return Err(KernelError::Truncated.into());
         }
+        let paths_limit = budget
+            .checked_sub(count.saturating_mul(size_of::<Row>()))
+            .ok_or_else(|| store_corrupt("donor index row budget"))?;
         let mut rows = Vec::with_capacity(count);
         let mut v4_paths = Vec::new();
         let mut cursor = HEADER;
@@ -402,6 +423,17 @@ impl IndexView {
             }
             let path = if version == 4 {
                 let start = v4_paths.len();
+                if budget != usize::MAX && start.saturating_add(path_len) > v4_paths.capacity() {
+                    // Grow geometrically without letting Vec double past the cap.
+                    let needed = start
+                        .checked_add(path_len)
+                        .filter(|&n| n <= paths_limit)
+                        .ok_or_else(|| store_corrupt("donor index path budget"))?;
+                    let capacity = needed
+                        .max(v4_paths.capacity().saturating_mul(2))
+                        .min(paths_limit);
+                    v4_paths.reserve_exact(capacity - start);
+                }
                 if let Some(previous) = rows.last() {
                     let from = previous.path as usize;
                     v4_paths.extend_from_within(from..from + keep);
@@ -502,7 +534,6 @@ impl IndexView {
     }
 
     /// Heap bytes held by the view (file bytes, path slab and rows).
-    #[cfg(test)]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.data.capacity()
             + self.v4_paths.capacity()
@@ -685,7 +716,17 @@ impl Parts {
             data.get(self.extensions.0..self.extensions.1)
                 .unwrap_or_default(),
         );
-        Decoded::View(IndexView {
+        Decoded::View(self.view(data, hash, modified, fsmonitor))
+    }
+
+    fn view(
+        self,
+        data: Vec<u8>,
+        hash: HashKind,
+        modified: SystemTime,
+        fsmonitor: Option<crate::fsmonitor::Token>,
+    ) -> IndexView {
+        IndexView {
             hash,
             version: self.version,
             modified,
@@ -694,7 +735,7 @@ impl Parts {
             rows: self.rows,
             extensions: self.extensions,
             fsmonitor,
-        })
+        }
     }
 
     fn path<'a>(&'a self, data: &'a [u8], row: Row) -> &'a [u8] {

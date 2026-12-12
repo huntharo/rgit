@@ -1324,17 +1324,15 @@ impl Checkout {
             let (parent, leaf) = parents.open(wt, path)?;
             if change.is_symlink() {
                 parent.symlink(&change.data, leaf)?;
-            } else {
-                let donor = donors
-                    .map(|donors| donors.candidate(path, change.leaf, change.data.len()))
-                    .transpose()?
-                    .flatten();
-                let clone = donors.zip(donor.as_ref());
-                if write_file(parent, leaf, change, clone, Publication::PrivateClone)?
-                    && let Some((donors, donor)) = clone
-                {
-                    donors.record(parent, leaf, donor);
-                }
+            } else if let Some(donor) = write_file(
+                parent,
+                leaf,
+                change,
+                donors.map(|d| (d, path.as_slice())),
+                Publication::PrivateClone,
+            )? && let Some(donors) = donors
+            {
+                donors.record(parent, leaf, &donor);
             }
             failpoint("checkout.after-leaf")?;
         }
@@ -1415,15 +1413,16 @@ impl Checkout {
                 .filter(|meta| meta.kind != Kind::Dir);
             require_identity(parent, leaf, expected)?;
             self.confirm_leaf(path, parent, leaf)?;
-            let donor = donors
-                .map(|donors| donors.candidate(path, change.leaf, change.data.len()))
-                .transpose()?
-                .flatten();
-            let clone = donors.zip(donor.as_ref());
-            if publish_file(parent, leaf, change, expected, clone, None)?
-                && let Some((donors, donor)) = clone
+            if let Some(donor) = publish_file(
+                parent,
+                leaf,
+                change,
+                expected,
+                donors.map(|d| (d, path.as_slice())),
+                None,
+            )? && let Some(donors) = donors
             {
-                donors.record(parent, leaf, donor);
+                donors.record(parent, leaf, &donor);
             }
             failpoint("checkout.after-leaf")?;
         }
@@ -1881,21 +1880,21 @@ pub(super) fn replace_regular(
     .map(|_| ())
 }
 
-/// Publish one leaf through a private temporary entry; true when the entry
-/// was a verified clone of the donor.
+/// Publish one leaf through a private temporary entry; return the verified
+/// donor only after successful publication.
 fn publish_file(
     parent: &Anchor,
     leaf: &[u8],
     change: &Change,
     expected: Option<Meta>,
-    clone: Option<(&Donors, &DonorFile)>,
+    clone: Option<(&Donors, &[u8])>,
     previous: Option<&[u8]>,
-) -> Result<bool, Error> {
+) -> Result<Option<DonorFile>, Error> {
     let temp = format!(".rgit-checkout-{}", unique_suffix());
     let temp = temp.as_bytes();
     let cloned = if change.is_symlink() {
         parent.symlink(&change.data, temp)?;
-        false
+        None
     } else {
         write_file(parent, temp, change, clone, Publication::Temporary)?
     };
@@ -1929,14 +1928,15 @@ fn write_file(
     parent: &Anchor,
     name: &[u8],
     change: &Change,
-    clone: Option<(&Donors, &DonorFile)>,
+    clone: Option<(&Donors, &[u8])>,
     publication: Publication,
-) -> Result<bool, Error> {
+) -> Result<Option<DonorFile>, Error> {
     let sync = !matches!(publication, Publication::PrivateClone);
-    if let Some((donors, donor)) = clone
-        && donors.materialize(parent, name, &change.data, change.leaf.mode, donor, sync)?
+    if let Some((donors, path)) = clone
+        && let Some(donor) =
+            donors.materialize(parent, name, path, change.leaf, &change.data, sync)?
     {
-        return Ok(true);
+        return Ok(Some(donor));
     }
     let mode = if change.leaf.mode == 0o100755 {
         0o777
@@ -1946,7 +1946,7 @@ fn write_file(
     let mut file = parent.create_new(name, mode)?;
     if !sync {
         file.write_all(&change.data)?;
-        return Ok(false);
+        return Ok(None);
     }
     let result = (|| {
         file.write_all(&change.data)?;
@@ -1956,5 +1956,5 @@ fn write_file(
         drop(file);
         let _ = parent.unlink(name);
     }
-    result.map(|()| false)
+    result.map(|()| None)
 }

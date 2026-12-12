@@ -111,7 +111,7 @@ pub(crate) struct Anchor {
 // Debug integration tests count actual anchored operations in a fresh CLI
 // process, including the width of each directory scan. Never emit paths.
 #[cfg(all(feature = "failpoints", debug_assertions))]
-fn observe_io(operation: &str, work: usize) {
+pub(crate) fn observe_io(operation: &str, work: usize) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_COUNT_IO").is_some()) {
         eprintln!("rgit-test-io {operation} {work}");

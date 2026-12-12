@@ -34,6 +34,7 @@ const GITDIR: &[u8] = b"gitdir";
 const DOTGIT: &[u8] = b".git";
 const LOCKED: &[u8] = b"locked";
 
+pub(super) mod donors;
 mod lifecycle;
 pub use lifecycle::PrunedWorktree;
 mod reshare;
@@ -114,7 +115,7 @@ impl LocalRepository {
         }
     }
 
-    fn main_worktree(&self) -> Result<Worktree, Error> {
+    fn main_path(&self) -> Result<(PathBuf, bool), Error> {
         let bare = self
             .store
             .config()
@@ -134,6 +135,11 @@ impl LocalRepository {
         } else {
             return Err(Error::UnsupportedCapability("separate main Git directory"));
         };
+        Ok((path, bare))
+    }
+
+    fn main_worktree(&self) -> Result<Worktree, Error> {
+        let (path, bare) = self.main_path()?;
         let head = self.worktree_head(&self.common)?;
         self.describe(path, head, bare, None, false)
     }
@@ -268,7 +274,19 @@ impl LocalRepository {
         target: WorktreeTarget<'_>,
         lock: Option<&[u8]>,
     ) -> Result<(), Error> {
+        self.add_worktree_from(path, target, lock, None)
+    }
+
+    /// Pin an explicit reflink source for creation and later checkouts.
+    pub fn add_worktree_from(
+        &self,
+        path: &Path,
+        target: WorktreeTarget<'_>,
+        lock: Option<&[u8]>,
+        source: Option<&Path>,
+    ) -> Result<(), Error> {
         self.preflight()?;
+        let marker = source.map(|path| donors::marker(self, path)).transpose()?;
         if lock.is_some_and(|reason| reason.contains(&0) || reason.len() >= 4096) {
             return Err(WorkflowError::Malformed("worktree lock reason").into());
         }
@@ -358,7 +376,8 @@ impl LocalRepository {
         let db = self.store.object_database().map_err(boxed)?;
         let paths = target.keys().cloned().collect::<BTreeSet<_>>();
         let plan = Checkout::new(self, None, &Default::default(), &target, &paths, false, &db)?;
-        let donors = super::cow::Donors::discover(self, &parent, false, &target)?;
+        let donors =
+            super::cow::Donors::discover_from(self, &parent, false, &target, marker.as_deref())?;
         let signature = self.log_identity()?;
         let backlink = pointer_bytes(&path.join(".git"))?;
         let guard = self.worktrees_lock()?;
@@ -398,6 +417,9 @@ impl LocalRepository {
             put(admin, b"gitdir", &[backlink.as_slice(), b"\n"].concat())?;
             put(admin, b"commondir", b"../..\n")?;
             put(admin, b"index", &index)?;
+            if let Some(marker) = &marker {
+                put(admin, donors::MARKER, &[marker.as_slice(), b"\n"].concat())?;
+            }
             if let Some(reason) = lock {
                 let reason: &[u8] = if reason.is_empty() {
                     b"added with --lock"

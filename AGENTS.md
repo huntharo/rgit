@@ -16,7 +16,8 @@
 Before local `cargo build`, `cargo check`, `cargo clippy`, `cargo test`, `cargo mutants`, or benchmarks, reserve CPUs via PwrAgent Resources and cap Cargo parallelism as [`docs/local-cpu-checkout.md`](docs/local-cpu-checkout.md) specifies:
 - Call `resource_checkout_discover`, request `units` (**4** for focused single-crate/single-test checks; up to **`min(8, capacity - 2)`** for full-workspace builds/tests on a shared multi-project host; full `capacity` only for exclusive benchmarks), wait via `resource_checkout_wait` if queued (never sleep/poll), and always `release` on exit (even on failure). In Code Mode, prefer `resource_checkout_acquire` with `try`/`finally` `releaseAction`.
 - Enforce the granted count `N` directly in the command environment: `RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N cargo ...` (or `4` if checkout tools are unavailable). Leave `codegen-units` and `RUSTFLAGS` untouched so Cargo fingerprints stay warm.
-- Reuse existing warm worktrees (via `move_thread_workspace`) instead of creating fresh worktrees that recompile all 149 packages from scratch. Squash-merge warm-worktree PRs **without `--delete-branch`** to preserve their `target/` cache, and prune stale `target/` bloat when idle between waves.
+- Reuse existing warm worktrees (via `move_thread_workspace`) instead of creating fresh worktrees that recompile all 149 packages from scratch. Squash-merge warm-worktree PRs **without `--delete-branch`**.
+- After pushing or merging a PR, skip extra local build/test loops and delete the worktree’s `target/` and `.local/` caches once idle.
 
 ## Dependency changes
 

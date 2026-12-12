@@ -39,6 +39,8 @@ mod config_branch_worktree_diff;
 mod config_execution;
 mod conformance;
 #[cfg(unix)]
+mod cow_multivolume_donors;
+#[cfg(unix)]
 mod cow_reflink_worktree;
 mod daily_workflows;
 mod diff;
