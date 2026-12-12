@@ -220,6 +220,13 @@ fn fsck(repo: &Repository, args: &Fsck, out: &mut impl Write) -> Result<u8> {
             report.checked.len()
         )?;
     }
+    for (kind, id, problem) in &report.gitmodules {
+        let mut err = std::io::stderr().lock();
+        let severity = if problem.error { "error" } else { "warning" };
+        write!(err, "{severity} in {kind} {id}: {}: ", problem.id)?;
+        err.write_all(&problem.message)?;
+        writeln!(err)?;
+    }
     for error in &report.errors {
         eprintln!("error: {error}");
     }

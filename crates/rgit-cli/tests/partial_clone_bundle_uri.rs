@@ -110,6 +110,7 @@ fn pack_counts(repo: &Path) -> Result<(usize, usize, usize)> {
     Ok(counts)
 }
 
+// upstream=t5616
 #[test]
 fn partial_clones_interoperate_with_git_across_hashes_and_ref_backends() -> Result {
     for hash in ["sha1", "sha256"] {
@@ -221,6 +222,7 @@ fn partial_clones_interoperate_with_git_across_hashes_and_ref_backends() -> Resu
     Ok(())
 }
 
+// upstream=t5616
 #[test]
 fn filtered_fetch_updates_tracking_and_checkout_batches_blobs() -> Result {
     let temp = tempfile::tempdir()?;

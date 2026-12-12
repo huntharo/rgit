@@ -15,6 +15,7 @@ use rgit_core::{
     Repository,
     blame::{Blame, BlameOptions, Contents, DEFAULT_COPY_SCORE, DEFAULT_MOVE_SCORE, Line, Origin},
     date_format::Date,
+    diff_options::DiffAlgorithm,
     log_show::{Commit, Person},
     mailmap::Mailmap,
     store::config_stack::{self, Setting},
@@ -78,6 +79,12 @@ pub struct BlameArgs {
     date: Option<String>,
     #[arg(short = 'c')]
     compat: bool,
+    #[arg(long, value_name = "ALGORITHM")]
+    diff_algorithm: Option<OsString>,
+    #[arg(long)]
+    minimal: bool,
+    #[arg(long)]
+    no_textconv: bool,
     #[arg(num_args = 0..=2)]
     operands: Vec<OsString>,
     #[arg(last = true)]
@@ -144,9 +151,22 @@ pub fn blame(
     let normalized = paths(&repo, directory, std::slice::from_ref(path))?;
     let settings = repo.config_stack(directory, None, true, overrides)?;
 
+    // `--diff-algorithm`, then `--minimal`, then `diff.algorithm`.
+    let diff_algorithm = match (&args.diff_algorithm, args.minimal) {
+        (Some(name), _) => DiffAlgorithm::parse(os_bytes(name)?)?,
+        (None, true) => DiffAlgorithm::Minimal,
+        (None, false) => match setting(&settings, "diff.algorithm") {
+            Some(setting) => {
+                DiffAlgorithm::parse(setting.entry.value.as_deref().unwrap_or_default())?
+            }
+            None => DiffAlgorithm::Myers,
+        },
+    };
     let mut options = BlameOptions {
         range: args.range.clone(),
         ignore_whitespace: args.ignore_whitespace,
+        diff_algorithm,
+        no_textconv: args.no_textconv,
         ..BlameOptions::default()
     };
     // Configured lists come first. An empty name, from either source,
@@ -258,7 +278,16 @@ pub fn blame(
             )),
             _ => Some(None),
         };
-        human(&mut output, &repo, &blame, &mailmap, &display, args, abbrev)?;
+        let path = &normalized[0];
+        human(
+            &mut output,
+            &repo,
+            &blame,
+            &mailmap,
+            &display,
+            args,
+            (path, abbrev),
+        )?;
     }
     out.write_all(&output)?;
     Ok(0)
@@ -464,7 +493,7 @@ fn human(
     mailmap: &Mailmap,
     display: &Display<'_>,
     args: &BlameArgs,
-    abbrev: Option<Option<usize>>,
+    (path, abbrev): (&[u8], Option<Option<usize>>),
 ) -> Result<()> {
     let used: Vec<bool> = {
         let mut used = vec![false; blame.origins.len()];
@@ -534,13 +563,11 @@ fn human(
         .map(|line| blame.origins[line.origin].path.len())
         .max()
         .unwrap_or(0);
+    // As in Git, a line that came from another path shows every name.
     let show_path = args.show_name
         || lines
             .iter()
-            .map(|line| &blame.origins[line.origin].path)
-            .collect::<HashSet<_>>()
-            .len()
-            > 1;
+            .any(|line| blame.origins[line.origin].path != path);
     for line in lines {
         let origin = &blame.origins[line.origin];
         let (author, date) = &identities[line.origin];

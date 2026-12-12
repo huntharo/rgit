@@ -30,7 +30,7 @@ use super::{
 };
 
 type Blobs = BTreeMap<Oid, Vec<u8>>;
-mod directory;
+pub(super) mod directory;
 const ORIG: &[u8] = b"ORIG_HEAD";
 const MESSAGE: &[u8] = b"MERGE_MSG";
 pub(super) const SQUASH_MSG: &[u8] = b"SQUASH_MSG";
@@ -2740,9 +2740,25 @@ impl<'a> History<'a> {
             source.extend(self.local.flatten_tree(&self.db, tree)?);
         }
         let mut conflicts = BTreeSet::new();
+        // Like `git reset --merge`, aborting a merge, pick or revert keeps
+        // unstaged edits to paths whose index entry already matches the
+        // restored tree. A rebase abort restores every path.
+        let keep_unstaged = state.kind != HistoryKind::Rebase;
+        let mut unchanged = BTreeSet::new();
+        let mut touched = Tree::new();
         for entry in self.decode(&snapshot)?.entries {
+            let leaf = Leaf {
+                mode: entry.mode,
+                oid: entry.id.oid(),
+            };
             if entry.stage != 0 {
                 conflicts.insert(entry.path.clone());
+            } else if keep_unstaged {
+                if target.get(entry.path.as_slice()) == Some(&leaf) {
+                    unchanged.insert(entry.path.to_vec());
+                } else {
+                    touched.insert(entry.path.to_vec(), leaf);
+                }
             }
             source.insert(
                 entry.path.to_vec(),
@@ -2757,8 +2773,24 @@ impl<'a> History<'a> {
         let paths = paths
             .difference(&visibility.outside)
             .chain(conflicts.intersection(&visibility.outside))
+            .filter(|path| conflicts.contains(*path) || !unchanged.contains(*path))
             .cloned()
             .collect();
+        // As with `git reset --merge`, an unstaged edit to a path the
+        // operation changed refuses the abort before anything is written.
+        touched.retain(|path, _| !conflicts.contains(path) && !visibility.outside.contains(path));
+        if !touched.is_empty() {
+            Checkout::new(
+                &self.local,
+                None,
+                &touched,
+                &touched,
+                &BTreeSet::new(),
+                false,
+                &self.db,
+            )?
+            .require_clean_tree(&self.local, wt, &touched, &self.db)?;
+        }
         let checkout = Checkout::new(
             &self.local,
             Some(wt),

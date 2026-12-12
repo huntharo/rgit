@@ -16,7 +16,7 @@ Statuses:
 - `deferred`: the capability is not implemented yet. rgit refuses it
   explicitly.
 
-Unless noted otherwise, new tests are in
+Unless a batch says otherwise, new tests are in
 `crates/rgit-cli/tests/t_matrix_batch1.rs`. Other paths are relative to
 `crates/rgit-cli/tests/`.
 
@@ -96,3 +96,85 @@ Unless noted otherwise, new tests are in
 | 48 | `t5324` | added | `split_commit_graph_with_a_missing_layer_fails_verification` | |
 | 49 | `t5330` | deferred | — | The case counts lazy-fetch invocations through trace output. rgit emits no trace2 events, and promisor packs are outside maintenance's write boundary (see [compatibility](compatibility.md)). |
 | 50 | `t7705` | covered | `maintenance.rs::maintenance_round_trips_both_hashes_and_ref_backends`, `gdat_midx_bitmap_fsck.rs::midx_bitmaps_round_trip_and_answer_rev_list_like_c_git` | `repack --geometric` is deferred. |
+
+## Batch 2 (cases 51–100, PWR-598)
+
+Unless noted otherwise, new tests are in
+`crates/rgit-cli/tests/t_matrix_batch2.rs`. Behavior changes and recorded
+differences are summarized in
+[compatibility](compatibility.md#upstream-matrix-batch-2-pwr-598).
+
+### Transport and protocol
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 51 | `t5516` | fixed+added | `push_refspec_forms_update_receiver_refs_and_reflogs_like_c_git` | Plain, forced, renamed, deleted, tag and non-fast-forward refspecs leave the same receiver refs. A local push wrote no receiver reflogs; it now records Git's `push` line for each update. `push --porcelain` is not provided. |
+| 52 | `t5537` | covered | `transport_local.rs::local_shallow_transport_matches_c_git`, `alternates_atomic_push_shallow.rs::extended_shallow_fetch_matches_git_over_the_wire` | |
+| 53 | `t5538` | added | `shallow_client_pushes_to_full_and_empty_receivers_like_c_git` | Both tools push across the shallow boundary to a full receiver, and both refuse an empty receiver without writing refs or `shallow`. The refusal printed the missing object ID as escaped raw bytes; it now prints hexadecimal. |
+| 54 | `t5543` | added | `atomic_push_rejection_keeps_valid_siblings_unchanged_like_c_git`, `alternates_atomic_push_shallow.rs::push_atomic_is_all_or_nothing_against_every_receiver` | A rejected update withholds the valid fast-forward and the new branch; without `--atomic` both tools publish them. |
+| 55 | `t5616` | covered | `partial_clone_bundle_uri.rs::partial_clones_interoperate_with_git_across_hashes_and_ref_backends`, `partial_clone_bundle_uri.rs::filtered_fetch_updates_tracking_and_checkout_batches_blobs` | |
+| 56 | `t5702` | added | `protocol_v2_commands_capabilities_and_malformed_records_match_c_git`, `transport_http.rs::smart_http_c_git_oracle`, `server_services.rs::git_and_rgit_clients_transfer_across_versions_hashes_and_ref_backends` | `ls-refs` responses are byte-identical; `fetch` returns a packfile section. |
+| 57 | `t5703` | deferred | `protocol_v2_commands_capabilities_and_malformed_records_match_c_git` | `upload-pack` never advertises `ref-in-want`, even with `uploadpack.allowRefInWant`, and refuses `want-ref`. Clients fall back to object wants. |
+| 58 | `t5704` | added | `protocol_v2_commands_capabilities_and_malformed_records_match_c_git`, `alternates_atomic_push_shallow.rs::adversarial_service_input_is_refused_without_side_effects` | Bad lengths, unknown commands and arguments, a missing delimiter, a client response-end packet and unknown wants fail before any response. |
+| 59 | `t5710` | deferred | `protocol_v2_commands_capabilities_and_malformed_records_match_c_git` | The `promisor-remote` capability is not implemented. `upload-pack` never advertises it, so it never exposes promisor metadata. |
+| 60 | `t5750` | covered | `rgit-core/src/transport/bundle_uri.rs::list_validates_every_uri_before_selection_and_orders_tokens` | rgit rejects a whole bundle list with a malformed entry, where C Git discards the entry (documented under bundle seeding). |
+
+### Revision walking and merge
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 61 | `t6002` | added | `bisect_start_selects_the_commit_rev_list_bisect_selects` | With distinct commit dates, `bisect start` checks out the commit C Git's `rev-list --bisect` selects. `rev-list --bisect`, `--bisect-all` and `--bisect-vars` are not provided. With equal dates, ties can differ (documented). |
+| 62 | `t6012` | added | `default_history_simplification_keeps_surviving_changes_like_c_git` | Default simplification, `--first-parent` and `--ancestry-path` match. `--full-history`, `--simplify-merges`, `--simplify-by-decoration` and `--show-pulls` are refused. |
+| 63 | `t6112` | fixed+added | `rev_list_object_filters_and_their_composition_match_c_git` | Repeated `--filter` options were refused; they now combine. `object:type=` and `--filter-print-omitted` remain refused. |
+| 64 | `t6401` | deferred | `criss_cross_merges_list_both_bases_and_refuse_before_writing` | `merge-base --all` reports both bases (by object ID; C Git lists the newest first). Merging through a virtual base is not implemented: `merge` and `merge-tree` refuse before writing. |
+| 65 | `t6415` | added | `directory_replaced_by_a_symlink_merges_like_c_git` | Index stages, the `d~HEAD` sibling and the worktree match in both directions; nothing is written through the link. Unix only. |
+| 66 | `t6423` | fixed+added | `directory_rename_merges_follow_the_configured_policy_like_c_git` | `merge-tree` ignored directory renames; it now follows `merge.directoryRenames` (default `conflict`, `true`, `false`) with C Git's tree, stages and messages. |
+| 67 | `t6424` | added | `staged_and_unstaged_changes_around_a_merge_are_protected` | Every refusal keeps the index and worktree. rgit also refuses the fast-forward C Git makes over an unrelated staged change, since merges require an index matching HEAD (documented). |
+| 68 | `t6428` | added | `conflicts_outside_the_sparse_cone_are_materialized_like_c_git` | |
+| 69 | `t6436` | added | `local_files_an_incoming_merge_would_overwrite_are_protected` | Untracked obstructions are refused by both. C Git overwrites an ignored file; rgit refuses (documented). |
+| 70 | `t7602` | added | `octopus_merges_reduce_parents_by_reachability_like_c_git` | Up to 32 heads match, including reduction of an ancestor head. More heads are refused (documented limit). |
+
+### Status, commit, reset and submodule lifecycle
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 71 | `t7063` | added | `untracked_cache_invalidation_matches_a_fresh_scan`, `status_trust.rs::untracked_cache_follows_git_as_it_goes_stale` | |
+| 72 | `t7064` | added | `porcelain_v2_records_match_c_git_for_renames_conflicts_and_submodules` | |
+| 73 | `t7106` | fixed+added | `reset_on_an_unborn_branch_empties_the_index_and_keeps_it_unborn`, `interrupted_unborn_resets_keep_head_unborn_and_converge_on_retry` | Every mode failed with `missing reference`. Mixed and hard resets now empty the index (and tracked files), leaving the branch unborn on both backends; an interruption at any reset failpoint leaves the index wholly old or new and HEAD unborn, and a retry converges. rgit leaves an emptied directory behind, as all its checkout projections do. |
+| 74 | `t7112` | deferred | `resets_across_gitlink_changes_are_refused_before_writing` | Resets across gitlinks and `reset --keep` are not implemented; each is refused with the superproject and submodule unchanged. |
+| 75 | `t7423` | added | `symlinks_in_submodule_and_module_paths_are_refused` | rgit also refuses a symlinked `.git/modules`, which C Git follows. Unix only. |
+| 76 | `t7424` | fixed+added | `superproject_and_submodule_keep_their_own_reference_backends` | rgit refused every command inside a submodule created by C Git (`core.worktree`). It now admits a `core.worktree` that names the checkout discovery entered through. |
+| 77 | `t7450` | fixed+added | `malformed_gitmodules_fail_fsck_and_incoming_object_checks` | fsck did not check `.gitmodules` at all; it now reports Git's `gitmodules*` findings. Fetch, pull and clone silently ignored `fetch.fsckObjects` and `transfer.fsckObjects`; an enabled check is now refused before any write. |
+| 78 | `t7516` | covered | `lifecycle_concurrency.rs::concurrent_commits_one_winner`, `lifecycle_concurrency.rs::preexisting_ref_lock_refuses_commit` | |
+| 79 | `t7527` | covered | `status_trust.rs::precise_monitor_replies_are_trusted_like_git`, `fsmonitor.rs::daemon_framing_timeouts_and_unavailability_keep_status_and_diff_complete` | |
+| 80 | `t7611` | fixed+added | `merge_abort_keeps_unrelated_edits_and_refuses_to_lose_touched_ones` | `merge --abort` discarded unstaged edits to unrelated tracked files and to paths the merge changed. It now keeps the former and refuses the latter before writing, as C Git does. rgit still refuses to start a merge over local changes (documented). |
+
+### Attribution and content projection
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 81 | `t8001` | added | `blame_of_an_older_revision_counts_each_author_like_c_git` | |
+| 82 | `t8002` | added | `blame_boundaries_and_unusual_requests_match_c_git` | A bounding revision range (`A..B`) is refused. |
+| 83 | `t8004` | deferred | `blame_with_unmerged_index_entries_is_refused` | C Git blames a conflicted worktree file against HEAD and MERGE_HEAD; rgit refuses it. |
+| 84 | `t8006` | out-of-scope | `text_conversion_and_filter_projections_are_refused_or_skipped` | rgit never runs textconv programs. `blame --no-textconv` was missing; it now blames raw bytes like C Git. |
+| 85 | `t8007` | out-of-scope | `text_conversion_and_filter_projections_are_refused_or_skipped` | `cat-file --textconv` is not provided. |
+| 86 | `t8008` | added | `line_porcelain_repeats_metadata_that_porcelain_groups` | |
+| 87 | `t8010` | deferred | `text_conversion_and_filter_projections_are_refused_or_skipped` | `cat-file --filters` is not implemented. |
+| 88 | `t8011` | fixed+added | `blame_copy_detection_attributes_split_content_to_its_source` | Attribution matched; the human format omitted the file name column C Git adds when a line came from another path. |
+| 89 | `t8013` | added | `ignored_revisions_reassign_or_mark_lines_like_c_git`, `rerere_and_blame.rs::blame_ignored_revisions_match_c_git` | |
+| 90 | `t8015` | fixed+added | `blame_diff_algorithm_follows_option_then_configuration` | Blame always used Myers and rejected `--diff-algorithm`. It now follows `--diff-algorithm`, `--minimal` and `diff.algorithm` with C Git's precedence. |
+
+### Interchange and import stream integrity
+
+| # | Upstream | Status | rgit tests | Notes |
+| --- | --- | --- | --- | --- |
+| 91 | `t5004` | added | `archives_of_an_empty_tree_and_a_zip64_tree_match_c_git` | An empty tree has no members, a prefix is one directory member, and 65,540 entries use ZIP64 records with the same members and size. |
+| 92 | `t5100` | added | `encoded_mail_headers_and_bodies_are_decoded_like_c_git` | Encoded words, folded subjects and quoted-printable bodies match. Multipart mail is refused before anything is applied (documented). |
+| 93 | `t9300` | fixed+added | `fast_import_publishes_only_accepted_states` | Malformed streams publish only checkpointed refs in both. `from` with the null ID was rejected; it now starts a root commit or deletes a reset branch. |
+| 94 | `t9301` | deferred | `fast_import_note_records_are_refused_before_publication` | The `N` command is not implemented; the stream is refused before any publication. |
+| 95 | `t9302` | added | `fast_import_storage_settings_keep_objects_readable_and_reachable` | Objects stay readable and reachable. rgit always keeps one pack, where C Git unpacks small imports (documented). |
+| 96 | `t9303` | added | `fast_import_storage_settings_keep_objects_readable_and_reachable` | Compression settings leave the objects readable and `fsck --strict` clean. |
+| 97 | `t9304` | added | `fast_import_marks_round_trip_and_malformed_marks_are_refused` | `--import-marks-if-exists` is not provided. |
+| 98 | `t9305` | fixed+added | `fast_import_signed_commit_modes_match_c_git` | `gpgsig` headers were refused and `--signed-commits` was missing. All five modes now match C Git's commits, refs and warnings. |
+| 99 | `t9350` | added | `exported_histories_reimport_to_the_same_refs_across_tools` | Every exporter/importer pairing yields the same refs. rgit always marks annotated tags (documented). |
+| 100 | `t9351` | deferred | `anonymized_export_is_refused` | `fast-export --anonymize` is not implemented. |

@@ -37,14 +37,16 @@ impl Repository {
     }
 }
 
-pub(super) struct Movement {
-    pub(super) from: Vec<u8>,
-    pub(super) to: Vec<u8>,
-    pub(super) ours: bool,
-    pub(super) conflict: bool,
+pub(in crate::write) struct Movement {
+    pub(in crate::write) from: Vec<u8>,
+    pub(in crate::write) to: Vec<u8>,
+    pub(in crate::write) ours: bool,
+    pub(in crate::write) conflict: bool,
 }
 
-pub(super) fn moves(
+/// Plans directory-rename relocations of paths one side added under a
+/// directory the other side renamed, following `merge.directoryRenames`.
+pub(in crate::write) fn moves(
     repo: &Repository,
     base: &Tree,
     left: &Tree,

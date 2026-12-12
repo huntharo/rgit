@@ -379,6 +379,7 @@ fn assert_rgit(path: &Path, args: &[&str]) -> Result {
     Ok(())
 }
 
+// upstream=t5702
 #[test]
 fn smart_http_c_git_oracle() -> Result {
     for hash in ["sha1", "sha256"] {

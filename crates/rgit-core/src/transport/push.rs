@@ -15,7 +15,7 @@ use crate::{
         odb::ReadSession,
         pack::write::{HEADER, PackWriter},
     },
-    write::{RefAction, RefEdit, failpoint},
+    write::{RefAction, RefEdit, TransportLog, failpoint},
 };
 
 use super::{
@@ -614,7 +614,17 @@ fn receive_local(
         // preserving shadowed loose values, publishes the whole batch.
         repo.publish_server_atomic_refs(&edits, publish_objects)?;
     } else {
-        repo.publish_transport_refs(&edits, true, publish_objects)?;
+        // Like Git's receive-pack, record a `push` reflog line for each
+        // updated reference, subject to the receiver's core.logAllRefUpdates.
+        let log = TransportLog {
+            committer: super::transfer::log_identity(repo)?,
+            messages: edits
+                .iter()
+                .filter(|edit| matches!(edit.action, RefAction::Set(_)))
+                .map(|edit| (edit.name.clone(), b"push".to_vec()))
+                .collect(),
+        };
+        repo.publish_transport_refs_logged(&edits, true, Some(&log), publish_objects)?;
     }
     acks.unpacked = true;
     acks.refs

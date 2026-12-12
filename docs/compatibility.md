@@ -55,10 +55,10 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit repack [-a] [-d] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [--quiet]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
 | `rgit maintenance run [--auto] [--task=<task>...]` | Run native GC, commit-graph, loose-object packing, incremental repack, pack-refs, and prefetch tasks. |
-| `rgit fast-export [--all] [<revision>...]`, `rgit fast-import [--force] [--done]` | Exchange bounded native fast-import streams with C Git. |
+| `rgit fast-export [--all] [<revision>...]`, `rgit fast-import [--force] [--done] [--signed-commits=<mode>]` | Exchange bounded native fast-import streams with C Git. |
 | `rgit commit-graph write --reachable [--split[=no-merge\|replace]] [--size-multiple=<n>] [--max-commits=<n>]` | Publish a single commit-graph or a split chain from HEAD and refs, including annotated tags. Graphs carry generation data v2 (GDA2/GDO2) unless `commitGraph.generationVersion=1`. |
 | `rgit commit-graph verify [--shallow]` | Check every graph file's checksum, layout, generation numbers, corrected commit dates and commit metadata. `--shallow` checks only the tip layer of a chain. |
-| `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. As in C Git, an absent object is missing only when reachable and not promised by an object in a `.promisor` pack; a ref naming an absent object reports `<ref>: invalid sha1 pointer`; an unreadable loose ref (`badRefContent`, status 10) or invalid loose name (`badRefName`, status 8) is reported without dropping the roots of the other refs. `refs verify` is not provided. |
+| `rgit fsck [--[no-]dangling] [--unreachable] [--lost-found] [--name-objects] [--cache] [--no-reflogs] [--connectivity-only] [--[no-]full] [--strict] [--verbose] [--tags] [--root]` | Report corrupt, missing, unreachable and dangling objects and validate repository metadata, the commit-graph, the MIDX and reachability bitmaps. Full scans are the default. As in C Git, an absent object is missing only when reachable and not promised by an object in a `.promisor` pack; a ref naming an absent object reports `<ref>: invalid sha1 pointer`; an unreadable loose ref (`badRefContent`, status 10) or invalid loose name (`badRefName`, status 8) is reported without dropping the roots of the other refs. Blobs that a tree names `.gitmodules` (in any ASCII case) are checked as described in [upstream matrix batch 2](#upstream-matrix-batch-2-pwr-598). `refs verify` is not provided. |
 | `rgit clean (-n\|--dry-run\|-f) [-d] [-x\|-X]` | Preview or remove untracked entries with explicit intent. Scope starts at the `-C` directory. |
 | `rgit push [--force] [--force-with-lease[=<ref>[:<expect>]]] [--delete] [--tags] [--atomic] [<remote-or-url> [<refspec>...]]` | Push branch or tag updates with per-ref results. A leading `+` on a refspec forces that destination alone. Rejected or unacknowledged updates exit 1. `--atomic` updates every ref or none. |
 
@@ -224,7 +224,12 @@ otherwise stay with the ignored commit. This heuristic can choose a
 different parent line than C Git. `blame.markIgnoredLines` and
 `blame.markUnblamableLines` add `?` and `*` markers and the porcelain
 `ignored` and `unblamable` lines. `blame.blankBoundary`, `blame.showRoot`,
-`blame.showEmail` and `blame.date` set the matching defaults. Incremental
+`blame.showEmail` and `blame.date` set the matching defaults. Line
+alignment follows `--diff-algorithm`, then `--minimal`, then
+`diff.algorithm`, as in Git; `--patience` and `--histogram` are not blame
+options. The human format adds the file name column when a line came from
+another path. A configured textconv driver is refused, since rgit never runs
+one; `--no-textconv` blames the raw blob bytes. Incremental
 output lists entries in final-line order. Uncommitted lines use the current
 time with a `+0000` offset.
 Blame and shortlog apply mailmap by default and accept `--mailmap` and
@@ -336,7 +341,7 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 
 | Invocation | Contract |
 | --- | --- |
-| `merge-tree --write-tree [--merge-base=<commit>] [--name-only] [--no-messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Loose blobs and trees are the only writes, including in bare repositories. |
+| `merge-tree --write-tree [--merge-base=<commit>] [--name-only] [--no-messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
 | `range-diff (<base> <rev1> <rev2>\|<range1> <range2>\|<rev1>...<rev2>)` | Compare non-merge commits as two patch series. Print corresponding, changed, removed and added commits and byte-preserving inner diffs. |
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
 | `read-tree [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. |
@@ -1335,6 +1340,7 @@ for `%`); the characters ``~`!@#$^&*()[]{}\;'",<>?`` must be encoded, as in
 Git. Empty sub-filters are ignored. C Git shows no trees when two
 `sparse:oid` sub-filters combine; rgit refuses that combination. Bundles accept
 `blob:none`, `blob:limit=<n>`, and `tree:0`.
+Repeated `--filter` options combine, as in Git. `object:type=<type>`,
 `--filter-print-omitted`, `--filter-provided-objects` and
 `--objects-edge-aggressive` are refused.
 
@@ -2577,3 +2583,63 @@ conflicted paths. Recorded options (`-3`, `--keep-cr`, `--scissors`, `-s`,
 replayed branch and checked under the stack lock, like the files backend.
 The session directory includes Git's `applying` marker so C Git reports an am
 session.
+
+## Upstream matrix batch 2 (PWR-598)
+
+These behaviors were found or confirmed by the clean-room audit in
+[upstream-test-matrix.md](upstream-test-matrix.md).
+
+- **Reset on an unborn branch.** `reset`, `--mixed` and `--hard` reset to the
+  empty tree, as in Git: the index is emptied, `--hard` removes the tracked
+  files, and the branch stays unborn with no `ORIG_HEAD`. `--soft` changes
+  nothing. HEAD is held but never written. `reset --keep`, `reset --merge`,
+  path resets and resets across gitlinks are refused.
+- **Checkout projections leave emptied directories.** A reset, switch or
+  checkout that removes every file of a directory leaves the empty
+  directory; C Git removes it.
+- **Discovery inside a submodule.** A Git directory whose `core.worktree`
+  resolves, relative to that directory, to the very checkout discovery
+  entered through is admitted. This is how `git submodule` records a
+  submodule's checkout. Any other `core.worktree` is still refused.
+- **`.gitmodules` checks in fsck.** Errors exit 1 with Git's message IDs:
+  `gitmodulesName` (an empty name or a `..` component under `/` or `\`),
+  `gitmodulesPath` (a path starting with `-`), `gitmodulesUrl` (a URL starting
+  with `-`, or a relative or HTTP(S)/FTP(S) URL that decodes to a line break),
+  `gitmodulesUpdate` (an `update` command starting with `!`),
+  `gitmodulesSymlink` and `gitmodulesBlob`. An unparsable blob is the warning
+  `gitmodulesParse`. NTFS and HFS spellings of `.gitmodules` other than ASCII
+  case variants are not recognized.
+- **Incoming object checks.** rgit does not check fetched objects, so `fetch`,
+  `pull` and `clone` refuse an enabled `fetch.fsckObjects` (or, when that is
+  unset, `transfer.fsckObjects`) before any write. `receive-pack` and local
+  push already refuse `receive.*` and `transfer.*` configuration.
+- **`merge --abort`, `cherry-pick --abort` and `revert --abort`** keep unstaged
+  edits to paths whose index entry already matches the restored tree, as
+  `git reset --merge` does. An unstaged edit to a path the operation changed
+  refuses the abort before anything is written. `rebase --abort` still
+  restores every path.
+- **Local push reflogs.** A local push records Git's `push` reflog line on
+  the receiver for each updated reference, subject to the receiver's
+  `core.logAllRefUpdates`. An atomic multi-reference push on a files
+  receiver does not write them yet.
+- **fast-import.** `from 0000…` starts a commit without a parent, and resets a
+  branch so that it is deleted unless a later commit recreates it.
+  `--signed-commits=verbatim` (the default), `warn-verbatim`, `strip`,
+  `warn-strip` and `abort` handle `gpgsig <hash-algo> <format>` headers as Git
+  does: kept signatures are stored SHA-1 first after any `encoding`, each
+  payload line continued with a space; a repeated algorithm keeps the first
+  signature with Git's warning. Warnings that precede a fatal error are not
+  printed. rgit always keeps imported objects in one pack, where Git unpacks
+  an import below `fastimport.unpackLimit` (100 by default); compression
+  settings do not change the stored objects' readability. The `N`
+  (notemodify) command is refused before any publication.
+- **fast-export** always marks annotated tags, as Git's `--mark-tags` does,
+  so nested tags export; Git without that option refuses them.
+  `--anonymize` and `--signed-commits` are refused.
+- **merge-base `--all`** lists the bases by object ID; Git lists them newest
+  first.
+- **Protocol v2 server.** `upload-pack` never advertises `ref-in-want` or
+  `promisor-remote`, so it never exposes promisor metadata, and refuses
+  `want-ref`. Malformed packet lengths, unknown commands, arguments without a
+  delimiter, unknown arguments, a client response-end packet and unknown
+  wants fail before any response.
