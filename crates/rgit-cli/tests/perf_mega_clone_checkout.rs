@@ -192,8 +192,12 @@ fn interrupted_batch_discards_staging_and_retries() -> Result {
     let out = clone_command(root)?
         .env("RGIT_FAILPOINT", "clone.after-checkout-batch:error")
         .output()?;
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("clone.after-checkout-batch"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "unexpected success: {stderr}");
+    assert!(
+        stderr.contains("clone.after-checkout-batch"),
+        "unexpected stderr: {stderr}"
+    );
     assert!(!root.join("copy").exists());
     assert!(staging(root)?.is_none());
     checked_clone(root)?;
@@ -211,16 +215,23 @@ fn rejects_raced_parent_and_existing_leaf() -> Result {
     let outside = tempfile::tempdir()?;
     let sentinel = outside.path().join("sentinel");
     fs::write(&sentinel, b"outside")?;
-    for parent in [true, false] {
+    enum Swap {
+        ParentLink,
+        ParentDirectory,
+        LeafLink,
+    }
+    for swap in [Swap::ParentLink, Swap::ParentDirectory, Swap::LeafLink] {
         let paused = Paused::spawn(&mut clone_command(root)?, "checkout.after-leaf")?;
         let stage = staging(root)?.ok_or("missing private clone")?;
         let held = stage.join(DEEP);
         assert_eq!(fs::read(held.join("0000.txt"))?, b"line\n");
-        if parent {
+        if matches!(swap, Swap::ParentLink | Swap::ParentDirectory) {
             fs::rename(&held, stage.join("saved"))?;
-            symlink(outside.path(), &held)?;
-        } else {
-            symlink(&sentinel, held.join("0001.txt"))?;
+        }
+        match swap {
+            Swap::ParentLink => symlink(outside.path(), &held)?,
+            Swap::ParentDirectory => fs::create_dir(&held)?,
+            Swap::LeafLink => symlink(&sentinel, held.join("0001.txt"))?,
         }
         let out = paused.release()?;
         assert!(!out.status.success(), "{out:?}");
@@ -271,8 +282,9 @@ fn directory_checks_do_not_scale_with_siblings() -> Result {
     let out = clone_command(root)?
         .env("RGIT_TEST_COUNT_IO", "1")
         .output()?;
-    assert!(out.status.success());
-    let stats = std::str::from_utf8(&out.stderr)?
+    let stderr = std::str::from_utf8(&out.stderr)?;
+    assert!(out.status.success(), "unexpected stderr: {stderr}");
+    let stats = stderr
         .lines()
         .filter(|line| *line == "rgit-test-io lstat 1")
         .count();

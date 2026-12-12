@@ -607,7 +607,14 @@ impl<'a> CloneParents<'a> {
             let (parent, name) = self.stack.back().map_or((root, dir), |(prefix, parent)| {
                 (parent, &dir[prefix.len() + 1..])
             });
-            require_identity(parent, name, Some(held.meta()?))?;
+            // The handle ID is available even on Windows, where meta() is unsupported.
+            let id = held.id()?;
+            if parent
+                .lstat(name)?
+                .is_none_or(|entry| entry.kind != Kind::Dir || entry.id != id)
+            {
+                return Err(WorkflowError::ChangedPath(dir.to_vec()).into());
+            }
         }
         Ok(())
     }
