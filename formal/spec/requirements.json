@@ -4411,6 +4411,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/t_matrix_batch3.rs::config_unset_all_removes_only_matching_duplicates"
     },
+    "REQ-AUDIT-900": {
+      "statement": "After a C Git commit and native clone, both clients read index v2, v3 and v4 on both hash formats and ref backends. Staging preserves checksums and yields matching diffs, status and trees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::index_versions_cross_writers"
+    },
+    "REQ-AUDIT-901": {
+      "statement": "Local, file URL, bare, mirror and shallow clones match Git refs and reachable commits, pass both integrity checks and accept subsequent writes by both clients.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::clone_modes_match_git_and_accept_both_writers"
+    },
+    "REQ-AUDIT-902": {
+      "statement": "C Git and rgit alternate linked worktree, history, stash, repack and GC writes across files and reftable with SHA-1 and SHA-256. Pack, MIDX bitmap and changed-path graph checksums and query results agree.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::porcelain_and_repack_ping_pong"
+    },
+    "REQ-AUDIT-903": {
+      "statement": "A live foreign index, HEAD, loose ref, packed-refs, config or reftable list lock prevents publication without altering the lock bytes or Unix inode.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::rgit_preserves_live_foreign_locks"
+    },
+    "REQ-AUDIT-904": {
+      "statement": "C Git detects paused native writers at each Git lock path, preserves their locks and succeeds after release.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::git_preserves_paused_rgit_locks"
+    },
+    "REQ-AUDIT-905": {
+      "statement": "Files and packed ref writers wait for the configured deadline on contention and succeed when the holder releases in time.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::files_and_packed_ref_timeouts"
+    },
+    "REQ-AUDIT-906": {
+      "statement": "Changed-path Bloom chunks match an independent Git write over the same first-parent paths, including directory prefixes and non-ASCII names.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::changed_path_filters_match_git"
+    },
+    "REQ-AUDIT-907": {
+      "statement": "C Git prepared ref transactions exclude native writers until abort without changing the old tip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cgit_disk_lock_interop.rs::prepared_git_transaction_blocks_rgit"
+    },
     "REQ-PARITY-950": {
       "statement": "Bisect start --no-checkout keeps HEAD, index and worktree untouched, records the candidate in BISECT_HEAD (a file or a reftable pseudo-ref), marks it when no revision is given, tests it under bisect run and removes it on reset.",
       "tier": "os_oracle",
