@@ -1190,7 +1190,8 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
                         | WorkflowCommand::Checkout(_)
                         | WorkflowCommand::Merge(_)
                         | WorkflowCommand::Rebase(_)
-                ) | Command::Switch(_)
+                ) | Command::Transport(TransportCommand::Clone(_))
+                    | Command::Switch(_)
                     | Command::Reset(_)
                     | Command::Daily(daily::DailyCommand::Restore(_))
                     | Command::Status(_)
@@ -1226,6 +1227,29 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
 }
 
 fn run_in_directory(
+    cli: Cli,
+    directory: PathBuf,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<u8> {
+    if matches!(
+        cli.command,
+        Command::Status(_)
+            | Command::Workflow(WorkflowCommand::Add(_))
+            | Command::Metadata(query_cli::MetadataCommand::CheckIgnore(_))
+            | Command::Listing(ergonomics_cli::ListingCommand::LsFiles(_))
+    ) {
+        rgit_core::store::ignore::with_config(
+            directory.clone(),
+            cli.options.config_overrides.clone(),
+            || run_command(cli, directory, out, err),
+        )
+    } else {
+        run_command(cli, directory, out, err)
+    }
+}
+
+fn run_command(
     cli: Cli,
     directory: PathBuf,
     out: &mut impl Write,
@@ -1382,6 +1406,12 @@ fn run_in_directory(
         _ if maintenance::supported(&cli.command) => rgit_core::maintenance::discover(&directory)?,
         _ => Repository::discover(&directory)?,
     };
+    if matches!(
+        cli.command,
+        Command::Status(_) | Command::Workflow(WorkflowCommand::Add(_))
+    ) {
+        repo.prepare_excludes()?;
+    }
     if let Some(code) = maintenance::run(&cli.command, &repo, &directory, overrides, out)? {
         return Ok(code);
     }

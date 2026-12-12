@@ -544,7 +544,7 @@ fn local_update_prune_push_and_lease_match_c_git() -> Result {
 }
 
 #[test]
-fn local_endpoint_policy_refuses_helpers_filters_hooks_and_ancestor_discovery() -> Result {
+fn local_endpoint_policy_refuses_helpers_hooks_and_ancestor_discovery() -> Result {
     let source = support::fixture("sha1")?;
     let root = source.path();
     fs::create_dir(root.join("nested"))?;
@@ -565,15 +565,13 @@ fn local_endpoint_policy_refuses_helpers_filters_hooks_and_ancestor_discovery() 
         );
         assert!(!clone.exists(), "{endpoint}");
     }
-    for (key, value) in [
-        ("core.hooksPath", "../outside"),
-        ("filter.x.smudge", "false"),
-    ] {
-        git(root, &["config", key, value])?;
-        assert!(!rgit(root, &["clone", &url, "rejected"])?.status.success());
-        assert!(!root.join("rejected").exists());
-        git(root, &["config", "--unset", key])?;
-    }
+    git(root, &["config", "core.hooksPath", "../outside"])?;
+    assert!(!rgit(root, &["clone", &url, "rejected"])?.status.success());
+    assert!(!root.join("rejected").exists());
+    git(root, &["config", "--unset", "core.hooksPath"])?;
+    git(root, &["config", "filter.x.smudge", "false"])?;
+    run(root, &["clone", &url, "inert-filter"])?;
+    git(root, &["config", "--unset", "filter.x.smudge"])?;
     init(root, "receiver.git", "sha1", "files", true)?;
     let receiver = root.join("receiver.git");
     fs::write(receiver.join("hooks/pre-receive"), b"exit 99\n")?;

@@ -125,6 +125,23 @@ pub(crate) fn enabled() -> bool {
     FILTERS.with(|slot| slot.borrow().is_some())
 }
 
+/// Retire only the temporary checkout's drivers when its scope ends.
+/// The filter child holds the worktree as its current directory, which
+/// prevents both rename and cleanup on Windows.
+pub(crate) struct TemporaryCheckout<'a>(pub(crate) &'a Path);
+
+impl Drop for TemporaryCheckout<'_> {
+    fn drop(&mut self) {
+        FILTERS.with_borrow_mut(|scope| {
+            if let Some(filters) = scope {
+                filters
+                    .repositories
+                    .retain(|(git_dir, ..), _| git_dir != self.0);
+            }
+        });
+    }
+}
+
 pub(crate) fn clean(
     repo: &store::Repository,
     attr: Option<&Attribute>,

@@ -457,6 +457,9 @@ pub(crate) fn approve(
             match reason {
                 Refusal::ConfigInclude => {}
                 Refusal::Hooks => {}
+                // LFS metadata has no transport action. Only the destination's
+                // conversion layer can select and authorize a driver.
+                Refusal::Filter if entry.section.as_ref() == b"lfs" || setting.protected() => {}
                 Refusal::CredentialHelper if credential => {
                     if !setting.protected()
                         && let Some(repo) = repo
@@ -487,7 +490,7 @@ pub(crate) fn approve(
             }
         }
     } else if let Some(repo) = repo {
-        check_configuration(repo, external_ssh)?;
+        check_repository_config(repo, external_ssh, false)?;
     }
     Ok((endpoint.to_vec(), url.or(push_url).map(|_| remote.to_vec())))
 }
@@ -649,8 +652,15 @@ fn configuration(repo: &Repository) -> impl Iterator<Item = &crate::store::confi
 }
 
 fn check_configuration(repo: &Repository, external_ssh: bool) -> Result<(), Error> {
+    // A local peer serves objects. Its filters are neither inherited by
+    // the destination nor run when reading blobs.
+    check_repository_config(repo, external_ssh, true)
+}
+
+fn check_repository_config(repo: &Repository, external_ssh: bool, peer: bool) -> Result<(), Error> {
     for entry in configuration(repo) {
         if let Some(reason) = config_refusal(entry)
+            && !(reason == Refusal::Filter && (peer || entry.section.as_ref() == b"lfs"))
             && !(reason == Refusal::ExternalSsh && external_ssh && entry.subsection.is_none())
         {
             return Err(reason.into());

@@ -1319,6 +1319,8 @@ pub fn clone_with(
         && !clone.bare
         && let Some(head) = checkout_id
     {
+        // Finish filter processes before publishing or discarding the staging directory.
+        let _filters = crate::filter::TemporaryCheckout(repo.git_dir());
         if filter.is_some() {
             promisor::prepare_checkout(&Repository::discover_history(&path)?, head, options)?;
         }
