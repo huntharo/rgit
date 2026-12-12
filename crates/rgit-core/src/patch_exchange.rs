@@ -12,6 +12,35 @@ use crate::{
 pub(crate) mod binary;
 pub(crate) mod mail;
 mod select;
+mod whitespace;
+pub use whitespace::WhitespaceIssue;
+
+/// Options for patches read by apply. Other consumers keep their own hunk
+/// selection and boundary rules (e.g. interactive staging splits context).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParseOptions {
+    pub allow_empty: bool,
+    pub recount: bool,
+    pub ignore_space: bool,
+    pub inaccurate_eof: bool,
+    pub anchor: bool,
+}
+
+#[derive(Debug)]
+pub struct PatchMismatch(pub Vec<u8>);
+
+impl std::fmt::Display for PatchMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "patch does not apply to {}", self.0.as_bstr())
+    }
+}
+
+impl std::error::Error for PatchMismatch {}
+
+pub(crate) fn mismatch(path: &[u8]) -> Error {
+    Error::Other(Box::new(PatchMismatch(path.to_vec())))
+}
+
 pub use mail::{HeaderKind, encode_header, mail_header};
 pub(crate) use select::select;
 
@@ -26,12 +55,16 @@ pub struct FilePatch {
     /// Abbreviated preimage and postimage blob IDs from the `index` line,
     /// used to reconstruct a base tree for a three-way fallback.
     pub(crate) ids: Option<(Vec<u8>, Vec<u8>)>,
+    options: ParseOptions,
+    pub similarity: Option<u8>,
     hunks: Vec<Hunk>,
     binary: Option<binary::BinaryPatch>,
 }
 
 #[derive(Clone, Debug)]
 struct Hunk {
+    header: Vec<u8>,
+    number: usize,
     old: usize,
     new: usize,
     lines: Vec<Line>,
@@ -52,6 +85,28 @@ pub struct PatchStat<'a> {
 }
 
 impl FilePatch {
+    pub fn prepend_directory(&mut self, directory: &[u8]) -> Result<(), Error> {
+        if directory.starts_with(b"/") {
+            return Err(Error::InvalidPath(directory.to_vec()));
+        }
+        let mut prefix = Vec::new();
+        for part in directory.split(|&b| b == b'/') {
+            if part.is_empty() || part == b"." {
+                continue;
+            }
+            validate_path(part)?;
+            prefix.extend_from_slice(part);
+            prefix.push(b'/');
+        }
+        if !prefix.is_empty() {
+            for path in self.old.iter_mut().chain(self.new.iter_mut()) {
+                *path = [prefix.as_slice(), path].concat();
+                validate_path(path)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn stat(&self) -> PatchStat<'_> {
         let mut stat = PatchStat {
             old: self.old.as_deref(),
@@ -78,12 +133,38 @@ impl FilePatch {
         old: ObjectId,
     ) -> Result<Vec<u8>, Error> {
         match &self.binary {
+            Some(binary) if binary.old != old => Err(mismatch(path)),
             Some(binary) => binary.edit(old, data),
             None => self.edit(data, path),
         }
     }
 
     fn edit_with_work(&self, data: &[u8], path: &[u8]) -> Result<(Vec<u8>, usize), Error> {
+        self.edit_text(data, path, None)
+    }
+
+    pub(crate) fn edit_rejecting(
+        &self,
+        data: &[u8],
+        path: &[u8],
+        old: ObjectId,
+        rejected: &mut Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        if self.binary.is_some() {
+            return self.edit_blob(data, path, old);
+        }
+        Ok(self.edit_text(data, path, Some(rejected))?.0)
+    }
+
+    fn edit_text(
+        &self,
+        data: &[u8],
+        path: &[u8],
+        mut rejected: Option<&mut Vec<u8>>,
+    ) -> Result<(Vec<u8>, usize), Error> {
+        if self.hunks.is_empty() {
+            return Ok((data.to_vec(), 0));
+        }
         if data.contains(&0) {
             return Err(Error::UnsupportedCapability("patching binary content"));
         }
@@ -93,12 +174,10 @@ impl FilePatch {
         let mut offset = 0;
         let limit = 64 * 1024 * 1024usize;
         let mut budget = limit;
-        let context_error = || {
-            Error::Other(Box::new(std::io::Error::other(format!(
-                "patch does not apply to {}",
-                path.as_bstr()
-            ))))
-        };
+        let fuzzy = self.options.ignore_space.then(|| normalized(&source));
+        let keys = fuzzy
+            .as_ref()
+            .map(|lines| lines.iter().map(Vec::as_slice).collect::<Vec<_>>());
         for hunk in &self.hunks {
             let old: Vec<_> = hunk
                 .lines
@@ -107,13 +186,54 @@ impl FilePatch {
                 .map(|line| line.content.as_slice())
                 .collect();
             let expected = hunk.old.saturating_add_signed(offset);
-            let position = find_context(&source, &old, cursor, expected, &mut budget)?
-                .ok_or_else(context_error)?;
+            let normalized_old = keys.as_ref().map(|_| normalized(&old));
+            let pattern = normalized_old
+                .as_ref()
+                .map(|lines| lines.iter().map(Vec::as_slice).collect::<Vec<_>>());
+            let haystack = keys.as_deref().unwrap_or(&source);
+            let needle = pattern.as_deref().unwrap_or(&old);
+            // No trailing context means the preimage must end at EOF.
+            let end = self.options.anchor && hunk.lines.last().is_some_and(|l| l.kind != b' ');
+            let start = self.options.anchor && hunk.old == 0 && cursor == 0 && !old.is_empty();
+            let first = if end {
+                cursor.max(source.len().saturating_sub(old.len()))
+            } else {
+                cursor
+            };
+            let position = find_context(haystack, needle, first, expected, &mut budget)?
+                .filter(|&p| !start || p == 0);
+            let Some(position) = position else {
+                if let Some(output) = rejected.as_deref_mut() {
+                    if output.is_empty() {
+                        output.extend_from_slice(b"diff a/");
+                        output.extend_from_slice(path);
+                        output.extend_from_slice(b" b/");
+                        output.extend_from_slice(path);
+                        output.extend_from_slice(b"\t(rejected hunks)\n");
+                    }
+                    output.extend_from_slice(&hunk.header);
+                    for line in &hunk.lines {
+                        output.push(line.kind);
+                        output.extend_from_slice(&line.content);
+                        if !line.content.ends_with(b"\n") {
+                            output.extend_from_slice(b"\n\\ No newline at end of file\n");
+                        }
+                    }
+                    continue;
+                }
+                return Err(mismatch(path));
+            };
             for line in &source[cursor..position] {
                 output.extend_from_slice(line);
             }
-            for line in hunk.lines.iter().filter(|line| line.kind != b'-') {
-                output.extend_from_slice(&line.content);
+            let mut index = position;
+            for line in &hunk.lines {
+                match line.kind {
+                    b'+' => output.extend_from_slice(&line.content),
+                    b' ' => output.extend_from_slice(source[index]),
+                    _ => {}
+                }
+                index += usize::from(line.kind != b'+');
             }
             offset = position as isize - hunk.old as isize;
             cursor = position + old.len();
@@ -145,6 +265,26 @@ impl FilePatch {
             }
         }
     }
+}
+
+// Keep the prefix matcher linear even for long runs of repeated whitespace.
+fn normalized(lines: &[&[u8]]) -> Vec<Vec<u8>> {
+    lines
+        .iter()
+        .map(|line| {
+            let mut key = Vec::new();
+            for &byte in line.strip_suffix(b"\n").unwrap_or(line) {
+                if matches!(byte, b' ' | b'\t' | b'\r') {
+                    if key.last() != Some(&b' ') {
+                        key.push(b' ');
+                    }
+                } else {
+                    key.push(byte);
+                }
+            }
+            key
+        })
+        .collect()
 }
 
 fn equal_line(left: &[u8], right: &[u8], budget: &mut usize) -> Result<bool, Error> {
@@ -246,11 +386,22 @@ fn find_context(
 }
 
 pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>, Error> {
+    parse_with(input, strip, reverse, ParseOptions::default())
+}
+
+pub fn parse_with(
+    input: &[u8],
+    strip: usize,
+    reverse: bool,
+    options: ParseOptions,
+) -> Result<Vec<FilePatch>, Error> {
     if input.len() > PATCH_LIMIT || input.contains(&0) {
         return Err(Error::UnsupportedCapability("binary or oversized patch"));
     }
     let mut lines = input.split_inclusive(|&byte| byte == b'\n').peekable();
     let mut patches = Vec::new();
+    let mut line_number = 1;
+    let mut counted = 0;
     while let Some(line) = lines.next() {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let git = line.strip_prefix(b"diff --git ");
@@ -269,6 +420,7 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
         let mut headers = false;
         let mut binary = None;
         let mut ids = None;
+        let mut similarity = None;
 
         if git.is_none() {
             (old, new) = labels(line, lines.next(), strip)?;
@@ -329,9 +481,12 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
                     return Err(Error::UnsupportedCapability(
                         "binary notices and copy patches",
                     ));
-                } else if !line.starts_with(b"similarity index ")
-                    && !line.starts_with(b"dissimilarity index ")
-                {
+                } else if let Some(percent) = line.strip_prefix(b"similarity index ") {
+                    similarity = percent
+                        .strip_suffix(b"%")
+                        .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u8>().ok())
+                        .filter(|v| *v <= 100);
+                } else if !line.starts_with(b"dissimilarity index ") {
                     break;
                 }
                 lines.next();
@@ -370,7 +525,33 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
                 return Err(invalid());
             }
             let header = lines.next().ok_or_else(invalid)?;
-            let (mut hunk, old_count, new_count) = hunk_header(header)?;
+            let (mut hunk, mut old_count, mut new_count) = hunk_header(header)?;
+            let offset = header.as_ptr() as usize - input.as_ptr() as usize;
+            line_number += input[counted..offset]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            counted = offset;
+            hunk.number = line_number;
+            if options.recount {
+                old_count = 0;
+                new_count = 0;
+                for raw in lines.clone() {
+                    if raw.starts_with(b"--- ") {
+                        break;
+                    }
+                    match raw.first() {
+                        Some(b' ') => {
+                            old_count += 1;
+                            new_count += 1;
+                        }
+                        Some(b'-') => old_count += 1,
+                        Some(b'+') => new_count += 1,
+                        Some(b'\\') => {}
+                        _ => break,
+                    }
+                }
+            }
             if hunk.old < last.0 || hunk.new < last.1 {
                 return Err(invalid());
             }
@@ -404,6 +585,22 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
                     content: data[..data.len() - usize::from(no_newline)].to_vec(),
                 });
             }
+            if options.inaccurate_eof {
+                let mut strip = [false; 2];
+                for line in hunk.lines.iter_mut().rev() {
+                    let side = usize::from(line.kind == b'+');
+                    if !strip[side] && line.content.ends_with(b"\n") {
+                        line.content.pop();
+                    }
+                    strip[side] = true;
+                    if line.kind == b' ' {
+                        break;
+                    }
+                    if strip == [true, true] {
+                        break;
+                    }
+                }
+            }
             hunks.push(hunk);
         }
         if binary.is_none() && hunks.is_empty() && old == new && old_mode == new_mode {
@@ -423,6 +620,8 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
             old_mode,
             new_mode,
             ids: index_ids,
+            options,
+            similarity,
             hunks,
             binary,
         };
@@ -431,7 +630,7 @@ pub fn parse(input: &[u8], strip: usize, reverse: bool) -> Result<Vec<FilePatch>
         }
         patches.push(patch);
     }
-    if patches.is_empty() {
+    if patches.is_empty() && !options.allow_empty {
         return Err(invalid());
     }
     if reverse {
@@ -558,6 +757,8 @@ fn hunk_header(header: &[u8]) -> Result<(Hunk, usize, usize), Error> {
     }
     Ok((
         Hunk {
+            header: [b"@@ -".as_slice(), header].concat(),
+            number: 0,
             old,
             new,
             lines: Vec::new(),

@@ -364,6 +364,7 @@ pub enum Side {
 }
 
 pub struct ListedCommit {
+    pub time: i64,
     pub id: ObjectId,
     pub side: Side,
     pub equivalent: bool,
@@ -795,6 +796,7 @@ impl QueryWalk {
                     skip -= 1;
                 } else {
                     result.push(ListedCommit {
+                        time,
                         id,
                         side,
                         equivalent,

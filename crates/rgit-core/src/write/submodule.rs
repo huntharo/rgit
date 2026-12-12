@@ -34,6 +34,8 @@ pub struct SubmoduleAdd<'a> {
     pub force: bool,
     /// Create a shallow module history with this many commits.
     pub depth: Option<NonZeroU32>,
+    pub reference: Option<&'a Path>,
+    pub dissociate: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -41,11 +43,14 @@ pub struct SubmoduleUpdate<'a> {
     pub init: bool,
     pub recursive: bool,
     pub remote: bool,
+    pub no_fetch: bool,
     pub force: bool,
     /// Overrides `submodule.<name>.update` for every selected module.
     pub mode: Option<ModuleUpdate>,
     /// Fetch or clone a shallow history with this many commits.
     pub depth: Option<NonZeroU32>,
+    pub reference: Option<&'a Path>,
+    pub dissociate: bool,
     /// Author and committer for merge and rebase inside a module.
     pub request: Option<&'a CommitRequest>,
 }
@@ -411,9 +416,20 @@ impl Repository {
                         }
                         repo.inner.head_id()?.ok_or_else(|| changed(path))?.into()
                     }
-                    None => {
-                        materialize(self, &roots, &module, None, false, options.depth, transport)?
-                    }
+                    None => materialize(
+                        self,
+                        &roots,
+                        &module,
+                        None,
+                        false,
+                        SubmoduleUpdate {
+                            depth: options.depth,
+                            reference: options.reference,
+                            dissociate: options.dissociate,
+                            ..Default::default()
+                        },
+                        transport,
+                    )?,
                 };
                 state
                     .entries
@@ -509,7 +525,7 @@ impl Repository {
             let target = (!options.remote).then_some(module.id);
             let display = [prefix, module.path.as_slice()].concat();
             if let Some(child) = absorbed_child(&roots, module)? {
-                let id = fetch_target(&child, module, target, options.depth, transport)?;
+                let id = fetch_target(&child, module, target, options, transport)?;
                 let current = child.inner.head_id()?.map(ObjectId::from);
                 if current != Some(id) || options.force {
                     failpoint("submodule.update-before-integrate")?;
@@ -533,7 +549,7 @@ impl Repository {
                 }
             } else {
                 // A fresh clone is always checked out, whatever the strategy.
-                let id = materialize(self, &roots, module, target, true, options.depth, transport)?;
+                let id = materialize(self, &roots, module, target, true, options, transport)?;
                 updated.push(SubmoduleUpdated {
                     path: display.clone(),
                     id,
@@ -1081,7 +1097,7 @@ fn materialize(
     module: &Module,
     target: Option<ObjectId>,
     detach: bool,
-    depth: Option<NonZeroU32>,
+    update: SubmoduleUpdate<'_>,
     options: &transport::Options,
 ) -> Result<ObjectId, Error> {
     let (wt_parent, wt_name) = ensure_parent(roots.wt, &module.path)?;
@@ -1111,7 +1127,7 @@ fn materialize(
                 .ok_or_else(|| changed(&module.name))?
                 .into()
         } else {
-            fetch_target(&repo, module, target, depth, options)?
+            fetch_target(&repo, module, target, update, options)?
         };
         (repo, id)
     } else {
@@ -1133,7 +1149,9 @@ fn materialize(
                     None
                 },
                 target,
-                depth,
+                depth: update.depth,
+                reference: update.reference,
+                dissociate: update.dissociate,
             },
             options,
         )
@@ -1237,14 +1255,26 @@ fn fetch_target(
     repo: &Repository,
     module: &Module,
     target: Option<ObjectId>,
-    depth: Option<NonZeroU32>,
+    update: SubmoduleUpdate<'_>,
     options: &transport::Options,
 ) -> Result<ObjectId, Error> {
+    let target = if update.no_fetch && target.is_none() {
+        let branch = module.branch.as_deref().unwrap_or(b"HEAD");
+        let name = [b"refs/remotes/origin/".as_slice(), branch].concat();
+        Some(
+            repo.inner
+                .exact_ref_id(&name)?
+                .ok_or(store::Error::MissingRef(name))?
+                .into(),
+        )
+    } else {
+        target
+    };
     if let Some(id) = target {
         match repo.inner.object_database()?.read(id.oid()) {
             Ok(object) if ObjectKind::from(object.kind) == ObjectKind::Commit => return Ok(id),
             Ok(_) => return Err(store_corrupt("Gitlink target is not a commit")),
-            Err(store::Error::MissingObject(_)) => {}
+            Err(store::Error::MissingObject(_)) if !update.no_fetch => {}
             Err(error) => return Err(error.into()),
         }
     }
@@ -1253,7 +1283,8 @@ fn fetch_target(
         transport::ModuleSelection {
             branch: module.branch.as_deref(),
             target,
-            depth,
+            depth: update.depth,
+            ..Default::default()
         },
         options,
     )
@@ -1401,7 +1432,7 @@ fn project(
             )
             .map_err(boxed)?;
     } else {
-        let mut lock = LockFile::acquire_at(git, HEAD)?;
+        let mut lock = local.store.lock_ref(git, HEAD)?;
         if local.head()? != head {
             return Err(changed(HEAD));
         }

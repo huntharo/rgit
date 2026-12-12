@@ -329,6 +329,16 @@ fn merge_order_paths_and_counts() -> Result {
         &["rev-list", "--count", "--left-right", "HEAD^1...HEAD^2"],
     )?;
     same(p, &["rev-list", "--objects", "--no-object-names", "HEAD"])?;
+    same(
+        p,
+        &[
+            "rev-list",
+            "--timestamp",
+            "--left-right",
+            "--format=%s",
+            "HEAD^1...HEAD^2",
+        ],
+    )?;
     Ok(())
 }
 

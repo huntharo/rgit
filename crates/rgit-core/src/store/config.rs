@@ -282,7 +282,7 @@ fn parse_value(input: &[u8]) -> Option<Vec<u8>> {
     (!quoted).then_some(value)
 }
 
-fn integer(value: &[u8]) -> Option<i64> {
+pub(crate) fn integer(value: &[u8]) -> Option<i64> {
     let (number, multiplier) = match value.last() {
         Some(b'k' | b'K') => (&value[..value.len() - 1], 1024),
         Some(b'm' | b'M') => (&value[..value.len() - 1], 1024 * 1024),

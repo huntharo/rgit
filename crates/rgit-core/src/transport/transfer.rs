@@ -53,6 +53,8 @@ pub struct FetchOptions<'a> {
     pub filter: Option<&'a [u8]>,
     pub prune: bool,
     pub tags: bool,
+    /// Suppress automatic tag following for this fetch.
+    pub no_tags: bool,
     pub depth: Option<NonZeroU32>,
     pub deepen: Option<NonZeroU32>,
     pub cut: shallow::ShallowCut<'a>,
@@ -85,6 +87,15 @@ pub fn prune(
     remote: &[u8],
     options: &Options,
 ) -> Result<Vec<Vec<u8>>, Error> {
+    prune_with_preview(repo, remote, options, false)
+}
+
+pub fn prune_with_preview(
+    repo: &super::TransportRepository,
+    remote: &[u8],
+    options: &Options,
+    dry_run: bool,
+) -> Result<Vec<Vec<u8>>, Error> {
     let super::Approved {
         url,
         executable,
@@ -101,8 +112,10 @@ pub fn prune(
     let mut edits = BTreeMap::new();
     plan_prune(&local_refs(&repo.0)?, &announced, &specs, &mut edits, false);
     let edits: Vec<_> = edits.into_values().collect();
-    repo.0
-        .publish_transport_refs(&edits, false, || options.cancellation.check())?;
+    if !dry_run {
+        repo.0
+            .publish_transport_refs(&edits, false, || options.cancellation.check())?;
+    }
     Ok(edits.into_iter().map(|edit| edit.name).collect())
 }
 
@@ -308,7 +321,7 @@ fn fetch_with_heads(
                 if !local.contains_key(&reference.name) {
                     updates.insert(reference.name.clone(), tag_edit(reference, new));
                 }
-            } else if !local.contains_key(&reference.name) {
+            } else if !fetch.no_tags && !local.contains_key(&reference.name) {
                 optional_tags.push(reference);
             }
         }
@@ -831,8 +844,42 @@ pub fn pull_with_hooks(
     options: &Options,
     hooks: Option<crate::write::CommitHooks<'_>>,
 ) -> Result<crate::write::HistoryOutcome, Error> {
+    pull_checked(
+        repo,
+        remote,
+        branch,
+        policy,
+        request,
+        options,
+        PullChecks {
+            hooks,
+            verifier: None,
+        },
+    )
+}
+
+pub struct PullChecks<'a, 'v> {
+    pub hooks: Option<crate::write::CommitHooks<'a>>,
+    pub verifier: Option<&'a mut crate::signing::Verifier<'v>>,
+}
+
+pub fn pull_checked(
+    repo: &super::TransportRepository,
+    remote: Option<&[u8]>,
+    branch: Option<&[u8]>,
+    policy: PullPolicy,
+    request: &crate::write::CommitRequest,
+    options: &Options,
+    checks: PullChecks<'_, '_>,
+) -> Result<crate::write::HistoryOutcome, Error> {
     use crate::write::MergePolicy;
 
+    let PullChecks { hooks, verifier } = checks;
+    if policy == PullPolicy::Rebase && verifier.is_some() {
+        return Err(Error::Protocol(
+            "signature verification requires a merge-based pull",
+        ));
+    }
     repo.0.preflight_integration(request)?;
     let local = repo.0.integration_branch()?;
     let setting = |key| {
@@ -870,16 +917,18 @@ pub fn pull_with_hooks(
         .ok_or(Error::Protocol("remote branch not advertised"))?
         .to_string();
     let result = match policy {
-        PullPolicy::FastForwardOnly => repo.0.merge_with_hooks(
-            target.as_bytes(),
-            MergePolicy::FastForwardOnly,
+        PullPolicy::FastForwardOnly | PullPolicy::Merge => repo.0.merge_heads_with_settings(
+            &[target.as_bytes()],
+            if policy == PullPolicy::FastForwardOnly {
+                MergePolicy::FastForwardOnly
+            } else {
+                MergePolicy::FastForward
+            },
             request,
             hooks,
+            verifier,
+            &crate::write::MergeSettings::default(),
         ),
-        PullPolicy::Merge => {
-            repo.0
-                .merge_with_hooks(target.as_bytes(), MergePolicy::FastForward, request, hooks)
-        }
         PullPolicy::Rebase => repo.0.rebase_with_hooks(
             crate::write::RebaseOptions {
                 upstream: Some(target.as_bytes()),
@@ -926,6 +975,32 @@ pub struct CloneReference<'a> {
 struct Borrowed {
     objects: Vec<u8>,
     tips: BTreeSet<rgit_kernel::oid::Oid>,
+}
+
+/// Install alternates only in a private clone, before receiving objects.
+fn install_references(
+    repo: &Repository,
+    borrowed: Vec<Borrowed>,
+) -> Result<BTreeSet<rgit_kernel::oid::Oid>, Error> {
+    let mut reference_haves = BTreeSet::new();
+    if !borrowed.is_empty() {
+        // The clone is still private, so the alternates file needs no lock
+        // against other writers; it is synced before any object depends on it.
+        let mut contents = Vec::new();
+        for opened in borrowed {
+            contents.extend(crate::store::alternates::quote(&opened.objects));
+            contents.push(b'\n');
+            reference_haves.extend(opened.tips);
+        }
+        let objects = repo.inner.shared().sub(b"objects")?;
+        if objects.mkdir(b"info")? {
+            objects.sync()?;
+        }
+        let mut file = LockFile::acquire_at(&objects, b"info/alternates")?;
+        file.write_all(&contents)?;
+        file.commit()?;
+    }
+    Ok(reference_haves)
 }
 
 /// Why a `--reference` repository could not be used, with its cause.
@@ -1040,6 +1115,25 @@ pub fn clone_with(
     clone: CloneOptions<'_>,
     options: &Options,
 ) -> Result<Repository, Error> {
+    clone_with_mode(remote, destination, clone, CloneMode::default(), options)
+}
+
+/// Explicit overrides for clone defaults inferred from the source and depth.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CloneMode {
+    /// A bare clone mapping all advertised refs to the same local names.
+    pub mirror: bool,
+    pub local: Option<bool>,
+    pub single_branch: Option<bool>,
+}
+
+pub fn clone_with_mode(
+    remote: &[u8],
+    destination: &Path,
+    clone: CloneOptions<'_>,
+    mode: CloneMode,
+    options: &Options,
+) -> Result<Repository, Error> {
     refuse_incoming_object_checks(None, options)?;
     let filter = clone.filter.map(Filter::parse).transpose()?;
     let explicit_bundle = clone.bundle_uri.map(bundle_uri::validate).transpose()?;
@@ -1047,16 +1141,31 @@ pub fn clone_with(
         url, executable, ..
     } = approve(None, remote, super::SshService::Upload, options)?;
     let depth = depth_request(clone.depth, None, clone.cut, false)?;
-    let single = clone.single_branch || depth != Depth::Keep;
-    let copy_local_pack =
-        (!single && filter.is_none() && clone.references.is_empty() && !clone.dissociate)
-            .then_some(if url.starts_with(b"file:") {
-                CopyPack::Wanted
-            } else {
-                CopyPack::Local {
-                    hardlinks: !clone.no_hardlinks,
-                }
-            });
+    if mode.mirror
+        && (!clone.bare
+            || clone.branch.is_some()
+            || clone.single_branch
+            || mode.single_branch == Some(true))
+    {
+        return Err(Error::Protocol("mirror requires a bare clone of all refs"));
+    }
+    let single = !mode.mirror
+        && mode
+            .single_branch
+            .unwrap_or(clone.single_branch || depth != Depth::Keep);
+    let copy_local_pack = (mode.local != Some(false)
+        && depth == Depth::Keep
+        && !single
+        && filter.is_none()
+        && clone.references.is_empty()
+        && !clone.dissociate)
+        .then_some(if url.starts_with(b"file:") {
+            CopyPack::Wanted
+        } else {
+            CopyPack::Local {
+                hardlinks: !clone.no_hardlinks,
+            }
+        });
     let destination = std::path::absolute(destination)?;
     let parent = destination
         .parent()
@@ -1165,7 +1274,10 @@ pub fn clone_with(
         Ok(())
     };
     append(&mut config_append, b"url", &configured_url)?;
-    if !clone.bare {
+    if mode.mirror {
+        append(&mut config_append, b"fetch", b"+refs/*:refs/*")?;
+        append(&mut config_append, b"mirror", b"true")?;
+    } else if !clone.bare {
         if !single {
             append(
                 &mut config_append,
@@ -1214,24 +1326,7 @@ pub fn clone_with(
     drop(repo);
     let repo = Repository::discover_history(&path)?;
     let borrows = !borrowed.is_empty();
-    let mut reference_haves = BTreeSet::new();
-    if borrows {
-        // The clone is still private, so the alternates file needs no lock
-        // against other writers; it is synced before any object depends on it.
-        let mut contents = Vec::new();
-        for opened in borrowed {
-            contents.extend(crate::store::alternates::quote(&opened.objects));
-            contents.push(b'\n');
-            reference_haves.extend(opened.tips);
-        }
-        let objects = repo.inner.shared().sub(b"objects")?;
-        if objects.mkdir(b"info")? {
-            objects.sync()?;
-        }
-        let mut file = LockFile::acquire_at(&objects, b"info/alternates")?;
-        file.write_all(&contents)?;
-        file.commit()?;
-    }
+    let reference_haves = install_references(&repo, borrowed)?;
     let root = preflight(&repo)?;
     let mut haves = bundle_uri::seed(&repo, &root, bundles, options, Some(b"origin"))?;
     haves.extend(reference_haves);
@@ -1251,7 +1346,10 @@ pub fn clone_with(
     let tracking = tracking_prefix(b"origin")?;
     for reference in &announced.refs {
         let Some(new) = reference.id else { continue };
-        if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
+        if mode.mirror && reference.name.starts_with(b"refs/") {
+            set(reference.name.clone(), new);
+            refs.push(reference);
+        } else if let Some(short) = reference.name.strip_prefix(b"refs/heads/") {
             if single && branch != Some(reference.name.as_slice()) {
                 continue;
             }
@@ -1263,7 +1361,9 @@ pub fn clone_with(
             }
             refs.push(reference);
         } else if reference.name.starts_with(b"refs/tags/") {
-            if !single || selected.is_some_and(|selected| std::ptr::eq(reference, selected)) {
+            if (!single && depth == Depth::Keep)
+                || selected.is_some_and(|selected| std::ptr::eq(reference, selected))
+            {
                 set(reference.name.clone(), new);
                 refs.push(reference);
             } else {
@@ -1699,6 +1799,8 @@ pub(crate) struct ModuleSelection<'a> {
     pub(crate) branch: Option<&'a [u8]>,
     pub(crate) target: Option<ObjectId>,
     pub(crate) depth: Option<NonZeroU32>,
+    pub(crate) reference: Option<&'a Path>,
+    pub(crate) dissociate: bool,
 }
 
 pub(crate) fn clone_submodule(
@@ -1713,6 +1815,7 @@ pub(crate) fn clone_submodule(
         branch,
         target,
         depth,
+        ..
     } = selection;
     let super::Approved {
         url: approved,
@@ -1727,6 +1830,19 @@ pub(crate) fn clone_submodule(
             "submodule object format differs from superproject",
         ));
     }
+    let reference = selection
+        .reference
+        .map(|path| {
+            open_reference(
+                &CloneReference {
+                    path,
+                    required: true,
+                },
+                refs.object_format,
+                options,
+            )
+        })
+        .transpose()?;
     let selected = submodule_tip(&refs, branch)?;
     let initial = selected
         .symref_target
@@ -1745,6 +1861,13 @@ pub(crate) fn clone_submodule(
     )?;
     let repo = Repository {
         inner: crate::store::Repository::open_submodule(git, worktree)?,
+    };
+    // A dissociated module may check out an unadvertised gitlink. Fetch
+    // its complete closure directly, including objects outside advertised refs.
+    let haves = if selection.dissociate {
+        BTreeSet::new()
+    } else {
+        install_references(&repo, reference.into_iter().collect())?
     };
     let mut updates = BTreeMap::new();
     let mut required = Vec::new();
@@ -1807,7 +1930,7 @@ pub(crate) fn clone_submodule(
             depth: depth.map_or(Depth::Keep, Depth::Limit),
             update_shallow: true,
             filter: None,
-            haves: BTreeSet::new(),
+            haves,
             copy_local_pack: None,
             log: None,
         },
@@ -1837,6 +1960,7 @@ pub(crate) fn fetch_submodule(
         branch,
         target,
         depth,
+        ..
     } = selection;
     let super::Approved {
         url,

@@ -394,14 +394,16 @@ pub fn discover(directory: &Path) -> Result<Option<Repository>> {
     }
 }
 
+/// Check repository ownership using protected settings.
 /// Refuse a bare repository found by walking from `directory` when protected
 /// configuration (system, global or command line; never the repository's
 /// own) sets `safe.bareRepository=explicit`, as C Git does. rgit has no
 /// explicit repository selection, so every bare discovery is implicit. A
 /// Git directory named `.git`, or one below `.git/worktrees/` or
 /// `.git/modules/`, belongs to a worktree or submodule and stays admitted.
-pub fn admit_bare_repository(directory: &Path, overrides: &[OsString]) -> Result<()> {
+pub fn admit_repository(directory: &Path, overrides: &[OsString]) -> Result<()> {
     let settings = config_stack::load(directory, None, None, true, overrides)?;
+    store::Repository::check_ownership(directory, &config_stack::safe_directories(&settings)?)?;
     let mut explicit = false;
     for setting in &settings {
         if setting.protected() && config_stack::matches_key(&setting.entry, b"safe.bareRepository")?

@@ -30,9 +30,10 @@ pub(crate) fn approve_submodule_remote(repo: &Repository, url: &[u8]) -> Result<
 }
 pub(crate) use local::path as submodule_remote_path;
 pub use transfer::{
-    CloneOptions, CloneReference, FetchHeadEntry, FetchOptions, FetchOutcome, PullPolicy,
-    TagDifference, clone, clone_with, fetch, fetch_with, format_fetch_head, prune, pull,
-    pull_with_hooks, remote_names,
+    CloneMode, CloneOptions, CloneReference, FetchHeadEntry, FetchOptions, FetchOutcome,
+    PullChecks, PullPolicy, TagDifference, clone, clone_with, clone_with_mode, fetch, fetch_with,
+    format_fetch_head, prune, prune_with_preview, pull, pull_checked, pull_with_hooks,
+    remote_names,
 };
 pub(crate) use transfer::{ModuleSelection, clone_submodule, fetch_submodule, prefetch};
 mod ssh;
@@ -420,7 +421,7 @@ fn approve(
         let name = (entry.section.as_ref(), entry.name.as_slice());
         if name.0 == b"remote" && entry.subsection.as_deref() == Some(remote) {
             match name.1 {
-                b"url" => url = Some(value),
+                b"url" if url.is_none() => url = Some(value),
                 b"pushurl" => push_url = Some(value),
                 _ => {}
             }

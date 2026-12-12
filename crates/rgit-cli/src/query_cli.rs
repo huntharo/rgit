@@ -106,6 +106,10 @@ pub struct RevList {
     #[arg(long)]
     count: bool,
     #[arg(long)]
+    timestamp: bool,
+    #[arg(long)]
+    no_object_names: bool,
+    #[arg(long)]
     objects: bool,
     #[arg(long, conflicts_with = "no_use_bitmap_index")]
     use_bitmap_index: bool,
@@ -135,8 +139,6 @@ pub(crate) struct ListOutput {
     no_commit_header: bool,
     #[arg(long = "parents")]
     show_parents: bool,
-    #[arg(long)]
-    no_object_names: bool,
 }
 
 #[derive(clap::Parser)]
@@ -229,6 +231,10 @@ pub struct OrderedArgs {
 
 #[derive(Args)]
 pub struct SymbolicRef {
+    #[arg(long, overrides_with = "no_recurse")]
+    recurse: bool,
+    #[arg(long)]
+    no_recurse: bool,
     #[arg(short = 'q', long)]
     quiet: bool,
     #[arg(long)]
@@ -366,6 +372,18 @@ fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {
     values.iter().map(|arg| os_bytes(arg)).collect()
 }
 
+pub(crate) fn object_filter(specs: &[String]) -> Result<Option<ObjectFilter>> {
+    Ok(match specs {
+        [] => None,
+        [one] => Some(ObjectFilter::parse_spec(one)?),
+        many => Some(ObjectFilter::Combine(
+            many.iter()
+                .map(|spec| ObjectFilter::parse_spec(spec))
+                .collect::<std::result::Result<_, _>>()?,
+        )),
+    })
+}
+
 pub(crate) fn rev_list(
     repo: &Repository,
     directory: &Path,
@@ -384,23 +402,10 @@ pub(crate) fn rev_list(
     if args.count && (args.left_right || cherry_mark) && objects {
         return Err("marked counting and --objects cannot be used together".into());
     }
-    let filter = match walk.filter.as_slice() {
-        [] => None,
-        specs => {
-            if !objects {
-                return Err("object filtering requires --objects".into());
-            }
-            let mut filters = specs
-                .iter()
-                .map(|spec| ObjectFilter::parse_spec(spec))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Some(if filters.len() == 1 {
-                filters.remove(0)
-            } else {
-                ObjectFilter::Combine(filters)
-            })
-        }
-    };
+    if !objects && !walk.filter.is_empty() {
+        return Err("object filtering requires --objects".into());
+    }
+    let filter = object_filter(&walk.filter)?;
     let missing = match walk.missing.as_deref() {
         None | Some("error") => MissingAction::Error,
         Some("allow-any") => MissingAction::AllowAny,
@@ -496,6 +501,7 @@ pub(crate) fn rev_list(
         return Ok(0);
     }
     if !args.count
+        && !args.timestamp
         && args.objects
         && !options.include_parents
         && args.use_bitmap_index
@@ -584,6 +590,9 @@ pub(crate) fn rev_list(
         .transpose()?;
     let mut header = Vec::new();
     for entry in result.commits {
+        if args.timestamp {
+            write!(out, "{} ", entry.time)?;
+        }
         let mark = if entry.equivalent {
             Some(b'=')
         } else if args.left_right {
@@ -690,7 +699,7 @@ pub(crate) fn rev_list(
         }
     }
     for entry in result.objects {
-        if presentation.no_object_names {
+        if args.no_object_names {
             writeln!(out, "{}", entry.id)?;
             continue;
         }
@@ -927,6 +936,12 @@ fn rev_parse(
                     writeln!(out, ".git")?;
                 } else {
                     write_path(out, &git)?;
+                }
+                false
+            }
+            (true, b"--shared-index-path") => {
+                if let Some(name) = repo.shared_index_name()? {
+                    write_git_path(repo, directory, worktree, path_format, &name, None, out)?;
                 }
                 false
             }
@@ -1510,16 +1525,25 @@ fn symbolic_ref(repo: &Repository, out: &mut impl Write, args: &SymbolicRef) -> 
             .transpose()?;
         repo.edit_symbolic_ref(name, Some(target), log.as_ref())?;
     } else if args.delete {
-        repo.edit_symbolic_ref(name, None, None)?;
-    } else if let Some(target) = repo.symbolic_reference(name, args.short)? {
-        out.write_all(&target)?;
-        writeln!(out)?;
-    } else {
-        if !args.quiet {
-            eprintln!("fatal: ref {name} is not a symbolic ref");
-            return Ok(128);
+        if name == b"HEAD" {
+            return Err("deleting 'HEAD' is not allowed".into());
         }
-        return Ok(1);
+        repo.edit_symbolic_ref(name, None, None)?;
+    } else {
+        match repo.symbolic_reference_with_mode(name, args.short, !args.no_recurse) {
+            Ok(Some(target)) => {
+                out.write_all(&target)?;
+                writeln!(out)?;
+            }
+            Ok(None) if args.quiet => return Ok(1),
+            Ok(None) => return Err(format!("ref {name} is not a symbolic ref").into()),
+            Err(rgit_core::Error::Store(error))
+                if matches!(*error, rgit_core::store::Error::RefCycle) =>
+            {
+                return Err(format!("No such ref: {name}").into());
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(0)
 }

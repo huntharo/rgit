@@ -76,7 +76,7 @@ impl FilterArgs {
         !self.author.is_empty() || !self.committer.is_empty()
     }
 
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         !(self.author.is_empty()
             && self.committer.is_empty()
             && self.grep.is_empty()

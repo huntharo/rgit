@@ -51,6 +51,8 @@ pub struct DecorationArgs {
 
 #[derive(Args)]
 pub struct Log {
+    #[arg(short = 'g', long)]
+    walk_reflogs: bool,
     #[arg(long)]
     show_signature: bool,
     #[command(flatten)]
@@ -295,9 +297,15 @@ pub(crate) enum RemoteCommand {
         new: OsString,
     },
     GetUrl {
+        #[arg(long)]
+        push: bool,
+        #[arg(long)]
+        all: bool,
         name: OsString,
     },
     Prune {
+        #[arg(short = 'n', long)]
+        dry_run: bool,
         name: OsString,
     },
     Update {
@@ -361,6 +369,37 @@ pub fn run(
                 overrides,
                 args.filters.has_identity_pattern(),
             )?;
+            if args.walk_reflogs {
+                if args.revisions.len() > 1
+                    || !args.paths.is_empty()
+                    || args.graph
+                    || args.follow
+                    || args.stat
+                    || args.patch
+                    || args.name_only
+                    || args.name_status
+                    || args.line_trace.is_some()
+                    || args.pickaxe.is_some()
+                    || args.pickaxe_lines.is_some()
+                    || args.filters.active()
+                    || args.show_signature
+                {
+                    return Err("unsupported selection or output for a reflog walk".into());
+                }
+                let name = args
+                    .revisions
+                    .first()
+                    .map(|arg| os_bytes(arg))
+                    .transpose()?
+                    .unwrap_or(rgit_core::BStr::new(b"HEAD"));
+                pretty::reflog(
+                    out,
+                    &format,
+                    name,
+                    &args.walk.options(&args.selection, &args.parents)?,
+                )?;
+                return Ok(Some(0));
+            }
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
             let (revisions, path_args) = if args.follow && args.paths.is_empty() {
                 let (path, revisions) = args
@@ -740,14 +779,27 @@ fn remote(args: &Remote, local: &LocalRepository, out: &mut impl Write) -> Resul
         Some(RemoteCommand::SetUrl { name, url }) => {
             local.set_remote_url(bytes(name)?, bytes(url)?)?
         }
-        Some(RemoteCommand::GetUrl { name }) => {
-            let urls = local.remotes()?;
-            let url = urls
-                .get(bytes(name)?)
-                .and_then(|remote| remote.fetch.first())
-                .ok_or("remote has no fetch URL")?;
-            out.write_all(url)?;
-            out.write_all(b"\n")?;
+        Some(RemoteCommand::GetUrl { name, push, all }) => {
+            let remotes = local.remotes()?;
+            let Some(remote) = remotes.get(bytes(name)?) else {
+                eprintln!("error: No such remote '{}'", bytes(name)?.escape_ascii());
+                return Ok(Some(2));
+            };
+            let urls = if *push && !remote.push.is_empty() {
+                &remote.push
+            } else {
+                &remote.fetch
+            };
+            if urls.is_empty() {
+                return Err("remote has no URL".into());
+            }
+            for url in urls {
+                out.write_all(url)?;
+                out.write_all(b"\n")?;
+                if !all {
+                    break;
+                }
+            }
         }
         Some(RemoteCommand::SetBranches {
             add,

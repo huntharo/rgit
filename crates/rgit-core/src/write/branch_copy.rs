@@ -123,7 +123,7 @@ impl LocalRepository {
         let new_log_name = join(b"logs", new);
         preflight_path(&self.common, &old_log)?;
         let guard = self.worktrees_lock()?;
-        let head_guard = LockFile::acquire_at(&self.git, super::branch::HEAD)?;
+        let head_guard = self.store.lock_ref(&self.git, super::branch::HEAD)?;
         if replaced.is_some() {
             self.require_unused(new, false)?;
             preflight_path(&self.common, &new_log_name)?;
@@ -131,10 +131,10 @@ impl LocalRepository {
         } else {
             self.prepare_branch(new)?;
         }
-        let old_log_guard = optional_lock(&self.common, &old_log)?;
-        let old_lock = optional_lock(&self.common, old)?;
+        let old_log_guard = optional_lock(&self.store, &self.common, &old_log)?;
+        let old_lock = optional_lock(&self.store, &self.common, old)?;
         let mut new_lock = self.lock_branch(new, replaced)?;
-        let packed_lock = LockFile::acquire_at(&self.common, PACKED_REFS)?;
+        let packed_lock = self.store.lock_ref(&self.common, PACKED_REFS)?;
         self.check_branch(old, Some(id))?;
         self.check_branch(new, replaced)?;
         let mut new_log = LockFile::acquire_at(&self.common, &new_log_name)?;

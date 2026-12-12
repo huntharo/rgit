@@ -15,6 +15,7 @@ pub use commit_graph::{CommitGraphOptions, CommitGraphOutcome, SplitStrategy};
 pub use fsck::{FsckOptions, FsckReport};
 pub use gc::{GcOptions, Prune};
 pub use gitmodules::GitmodulesProblem;
+pub use pack_refs::PackRefsOptions;
 pub use prune::{PruneOptions, PruneReport};
 pub use repack::RepackOptions;
 pub use run::{MaintenanceOptions, Task};

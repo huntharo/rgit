@@ -18,6 +18,7 @@ use rgit_kernel::{
 };
 
 use super::{Cancellation, Error, Options, Repository};
+use crate::store::discover::{owned_by_current_user, protected_directory};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -668,7 +669,7 @@ impl Repository {
 fn trusted_repository(
     repo: &Repository,
     safe_directories: &[PathBuf],
-    owned: impl Fn(&crate::fsx::Anchor) -> Result<bool, Error>,
+    owned: impl Fn(&crate::fsx::Anchor) -> Result<bool, crate::Error>,
 ) -> Result<bool, Error> {
     let inner = &repo.inner;
     let root = inner
@@ -689,60 +690,6 @@ fn trusted_repository(
         return Ok(false);
     }
     Ok(owned(inner.git_anchor())? && owned(inner.shared())?)
-}
-
-fn protected_directory(root: &crate::fsx::Anchor, entries: &[PathBuf]) -> bool {
-    use std::path::Path;
-
-    if entries.iter().any(|entry| entry == Path::new("*")) {
-        return true;
-    }
-    let mut entries = entries
-        .iter()
-        .filter(|entry| entry.is_absolute())
-        .peekable();
-    if entries.peek().is_none() {
-        return false;
-    }
-    let Some(canonical) = canonical_root(root) else {
-        return false;
-    };
-    let path = canonical.as_path();
-    entries.any(|entry| safe_directory(entry, path))
-}
-
-fn canonical_root(root: &crate::fsx::Anchor) -> Option<PathBuf> {
-    // Discovery preserves the caller's spelling, which can use a symlink on
-    // Unix or a DOS path on Windows. Canonicalize it like the allowance, then
-    // verify the name still identifies the held directory.
-    let path = root.display_path().canonicalize().ok()?;
-    let reopened = crate::fsx::Anchor::open(&path, crate::fsx::Root::Worktree).ok()?;
-    (reopened.id().ok()? == root.id().ok()?).then_some(path)
-}
-
-fn safe_directory(entry: &std::path::Path, root: &std::path::Path) -> bool {
-    if entry.file_name().is_some_and(|name| name == "*") {
-        return entry
-            .parent()
-            .and_then(|p| p.canonicalize().ok())
-            .is_some_and(|parent| root != parent && root.starts_with(parent));
-    }
-    entry.canonicalize().is_ok_and(|path| path == root)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn owned_by_current_user(anchor: &crate::fsx::Anchor) -> Result<bool, Error> {
-    Ok(anchor.owned_by(crate::fsx::current_owner()?)?)
-}
-
-#[cfg(windows)]
-fn owned_by_current_user(anchor: &crate::fsx::Anchor) -> Result<bool, Error> {
-    Ok(anchor.owned_by_current_user()?)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn owned_by_current_user(_: &crate::fsx::Anchor) -> Result<bool, Error> {
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -794,7 +741,7 @@ mod tests {
         let repo = Repository::discover(&root)?;
         let actual = root.metadata()?.uid();
         let foreign = actual ^ 1;
-        let foreign_process = |anchor: &crate::fsx::Anchor| Ok(anchor.owned_by(foreign)?);
+        let foreign_process = |anchor: &crate::fsx::Anchor| anchor.owned_by(foreign);
         assert!(
             settings(Some(&repo), SshConfig::default())?
                 .command

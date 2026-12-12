@@ -256,7 +256,15 @@ fn inflate(prefix: &[u8], input: &[u8], length: usize) -> Result<(Vec<u8>, usize
 }
 
 pub(super) fn encode(table: &Table) -> Result<Vec<u8>, Error> {
+    encode_with_limit(table, None)
+}
+
+pub(super) fn encode_with_limit(
+    table: &Table,
+    block_size: Option<usize>,
+) -> Result<Vec<u8>, Error> {
     let mut writer = Writer {
+        block_size,
         table,
         bytes: table.header.encode()?,
     };
@@ -282,6 +290,7 @@ pub(super) fn encode(table: &Table) -> Result<Vec<u8>, Error> {
 }
 
 struct Writer<'a> {
+    block_size: Option<usize>,
     table: &'a Table,
     bytes: Vec<u8>,
 }
@@ -297,7 +306,7 @@ impl Writer<'_> {
             } else {
                 0
             };
-            let mut block = BlockBuilder::new(kind, header, first, 4096);
+            let mut block = BlockBuilder::new(kind, header, first, self.block_size.unwrap_or(4096));
             let mut count = 0;
             for entry in entries {
                 if !block.push(entry)? {
@@ -306,6 +315,9 @@ impl Writer<'_> {
                 count += 1;
             }
             if count == 0 {
+                if self.block_size.is_some() {
+                    return Err(Error::EntryTooLarge);
+                }
                 block = BlockBuilder::new(kind, header, first, MAX_BLOCK_SIZE);
                 if !block.push(&entries[0])? {
                     return Err(FormatError::BlockLength.into());

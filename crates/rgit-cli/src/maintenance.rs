@@ -14,6 +14,8 @@ use crate::{Command, Result, os_bytes, worktree_prefix, write_entry_path};
 #[derive(Subcommand)]
 #[command(defer = true)]
 pub(crate) enum MaintenanceCommand {
+    /// Pack loose references or compact the reftable stack.
+    PackRefs(Box<PackRefs>),
     /// Resolve one revision or inspect repository paths.
     Repack(Box<Repack>),
     Gc(Box<Gc>),
@@ -25,6 +27,63 @@ pub(crate) enum MaintenanceCommand {
     },
     Fsck(Box<Fsck>),
     Clean(Box<Clean>),
+}
+
+#[derive(Args)]
+#[command(args_override_self = true)]
+pub(crate) struct PackRefs {
+    #[arg(long, overrides_with = "no_all")]
+    all: bool,
+    #[arg(long)]
+    no_all: bool,
+    #[arg(long, overrides_with = "no_auto")]
+    auto: bool,
+    #[arg(long)]
+    no_auto: bool,
+    #[arg(long, overrides_with = "no_prune")]
+    prune: bool,
+    #[arg(long)]
+    no_prune: bool,
+    #[arg(long, overrides_with = "no_include")]
+    include: Vec<OsString>,
+    #[arg(long)]
+    no_include: bool,
+    #[arg(long, overrides_with = "no_exclude")]
+    exclude: Vec<OsString>,
+    #[arg(long)]
+    no_exclude: bool,
+}
+
+impl PackRefs {
+    pub(crate) fn run(
+        &self,
+        repo: &Repository,
+        directory: &Path,
+        overrides: &[OsString],
+    ) -> Result<u8> {
+        let result = repo.pack_refs(
+            &rgit_core::maintenance::PackRefsOptions {
+                all: self.all,
+                auto: self.auto,
+                no_prune: self.no_prune,
+                include: crate::metadata_cli::bytes(&self.include)?,
+                exclude: crate::metadata_cli::bytes(&self.exclude)?,
+            },
+            directory,
+            overrides,
+        );
+        if let Err(rgit_core::Error::Other(cause)) = &result
+            && matches!(
+                cause.downcast_ref(),
+                Some(rgit_core::reftable::Error::EntryTooLarge)
+            )
+        {
+            eprintln!("error: {cause}");
+            return Ok(255);
+        }
+        result?;
+        Ok(0)
+    }
 }
 
 #[derive(Args)]
@@ -56,13 +115,20 @@ pub(crate) struct Gc {
     no_prune: bool,
     #[arg(long)]
     keep_largest_pack: bool,
-    #[arg(long = "quiet")]
+    #[arg(short = 'q', long = "quiet")]
     _quiet: bool,
+    /// GC already runs in the foreground.
+    #[arg(long = "no-detach")]
+    _no_detach: bool,
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Maintenance {
     Run {
+        #[arg(long = "quiet")]
+        _quiet: bool,
+        #[arg(long = "no-detach")]
+        _no_detach: bool,
         #[arg(long)]
         auto: bool,
         #[arg(long = "task", value_enum)]
@@ -111,6 +177,8 @@ pub(crate) enum CommitGraph {
 pub(crate) struct CommitGraphWrite {
     #[arg(long, required = true)]
     reachable: bool,
+    #[arg(long)]
+    changed_paths: bool,
     /// Write a split chain: merge layers by default, or `no-merge` / `replace`.
     #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "merge")]
     split: Option<SplitArg>,
@@ -289,6 +357,7 @@ pub(crate) fn run(
         return Ok(None);
     };
     let code = match action {
+        MaintenanceCommand::PackRefs(args) => args.run(repo, directory, overrides)?,
         MaintenanceCommand::Repack(args) => {
             let options = RepackOptions {
                 all: args.all,
@@ -318,7 +387,7 @@ pub(crate) fn run(
             })?;
             0
         }
-        MaintenanceCommand::Maintenance(Maintenance::Run { auto, tasks }) => {
+        MaintenanceCommand::Maintenance(Maintenance::Run { auto, tasks, .. }) => {
             let tasks = tasks.iter().copied().map(Task::from).collect::<Vec<_>>();
             let mut transport = crate::transport_options(directory, None)?;
             transport.config_overrides = Some(overrides.to_vec());
@@ -335,6 +404,7 @@ pub(crate) fn run(
             action: CommitGraph::Write(args),
         } => {
             repo.write_commit_graph_with(&CommitGraphOptions {
+                changed_paths: args.changed_paths,
                 split: args.split.map(|split| match split {
                     SplitArg::Merge => SplitStrategy::Merge,
                     SplitArg::NoMerge => SplitStrategy::NoMerge,

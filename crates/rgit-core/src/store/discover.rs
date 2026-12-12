@@ -42,6 +42,58 @@ pub struct Settings {
     pub ignore_case: bool,
 }
 
+pub(crate) fn protected_directory(root: &crate::fsx::Anchor, entries: &[PathBuf]) -> bool {
+    if entries.iter().any(|entry| entry == Path::new("*")) {
+        return true;
+    }
+    let mut entries = entries
+        .iter()
+        .filter(|entry| entry.is_absolute())
+        .peekable();
+    if entries.peek().is_none() {
+        return false;
+    }
+    let Some(canonical) = canonical_root(root) else {
+        return false;
+    };
+    let path = canonical.as_path();
+    entries.any(|entry| safe_directory(entry, path))
+}
+
+fn canonical_root(root: &crate::fsx::Anchor) -> Option<PathBuf> {
+    // Discovery preserves the caller's spelling, which can use a symlink on
+    // Unix or a DOS path on Windows. Canonicalize it like the allowance, then
+    // verify the name still identifies the held directory.
+    let path = root.display_path().canonicalize().ok()?;
+    let reopened = crate::fsx::Anchor::open(&path, crate::fsx::Root::Worktree).ok()?;
+    (reopened.id().ok()? == root.id().ok()?).then_some(path)
+}
+
+fn safe_directory(entry: &std::path::Path, root: &std::path::Path) -> bool {
+    if entry.file_name().is_some_and(|name| name == "*") {
+        return entry
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|parent| root != parent && root.starts_with(parent));
+    }
+    entry.canonicalize().is_ok_and(|path| path == root)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn owned_by_current_user(anchor: &crate::fsx::Anchor) -> Result<bool, crate::Error> {
+    anchor.owned_by(crate::fsx::current_owner()?)
+}
+
+#[cfg(windows)]
+pub(crate) fn owned_by_current_user(anchor: &crate::fsx::Anchor) -> Result<bool, crate::Error> {
+    anchor.owned_by_current_user()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub(crate) fn owned_by_current_user(_: &crate::fsx::Anchor) -> Result<bool, crate::Error> {
+    Ok(false)
+}
+
 impl Repository {
     /// Discover from a directory and its ancestors without reading process
     /// configuration, repository-selection variables, or config includes.
@@ -86,11 +138,57 @@ impl Repository {
     }
 
     fn candidate(path: &Path, transport: bool, entry: Entry) -> Result<Option<Self>, Error> {
+        Self::roots(path, entry)?
+            .map(|(git, worktree)| Self::open(git, worktree, transport, entry))
+            .transpose()
+    }
+
+    /// Check CLI discovery before parsing repository configuration. The
+    /// caller supplies only system, global and command-scope allowances.
+    pub fn check_ownership(start: &Path, safe: &[PathBuf]) -> Result<(), Error> {
+        for path in start.ancestors() {
+            let Some((git, worktree)) = Self::roots(path, Entry::Standard)? else {
+                continue;
+            };
+            let root = worktree.as_ref().unwrap_or(&git);
+            if protected_directory(root, safe) {
+                return Ok(());
+            }
+            let simulated = std::env::var_os("GIT_TEST_ASSUME_DIFFERENT_OWNER").is_some_and(|v| {
+                !matches!(
+                    v.to_ascii_lowercase().as_encoded_bytes(),
+                    b"" | b"0" | b"false" | b"off" | b"no"
+                )
+            });
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let uid = fsx::current_owner()?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let owned = |dir: &Anchor| dir.owned_by(uid);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let owned = owned_by_current_user;
+            if simulated || !owned(&git)? || (worktree.is_some() && !owned(root)?) {
+                return Err(Error::DubiousOwnership(path.to_owned()));
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if worktree.is_some() && !root.git_entry_owned_by(uid)? {
+                return Err(Error::DubiousOwnership(path.to_owned()));
+            }
+            if let Some(shared) = Self::common_root(&git, Entry::Standard)?
+                && !owned(&shared)?
+            {
+                return Err(Error::DubiousOwnership(path.to_owned()));
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn roots(path: &Path, entry: Entry) -> Result<Option<(Anchor, Option<Anchor>)>, Error> {
         let candidate = Anchor::open(path, Root::Worktree)?;
         match candidate.lstat(b".git")?.map(|meta| meta.kind) {
             Some(Kind::Dir) => {
                 let git = candidate.sub(b".git")?;
-                return Self::open(git, Some(candidate), transport, entry).map(Some);
+                return Ok(Some((git, Some(candidate))));
             }
             Some(Kind::File { .. }) => {
                 if entry == Entry::LocalTransport {
@@ -103,7 +201,7 @@ impl Repository {
                     .ok_or(Error::Malformed("gitdir file"))?;
                 let target = resolve_path(path, pointer)?.canonicalize()?;
                 let git = Anchor::open(&target, Root::GitDir)?;
-                return Self::open(git, Some(candidate), transport, entry).map(Some);
+                return Ok(Some((git, Some(candidate))));
             }
             Some(_) => return Err(Error::Unsupported("non-regular .git entry")),
             None => {}
@@ -114,7 +212,7 @@ impl Repository {
                     && (candidate.lstat(b"refs")?.is_some()
                         || candidate.lstat(b"reftable")?.is_some())))
         {
-            return Self::open(candidate, None, transport, entry).map(Some);
+            return Ok(Some((candidate, None)));
         }
         Ok(None)
     }
@@ -129,13 +227,8 @@ impl Repository {
         Self::open(git, None, true, Entry::Submodule)
     }
 
-    fn open(
-        git: Anchor,
-        worktree: Option<Anchor>,
-        transport: bool,
-        entry: Entry,
-    ) -> Result<Self, Error> {
-        let pointer = read_optional(&git, b"commondir", POINTER_LIMIT)?;
+    fn common_root(git: &Anchor, entry: Entry) -> Result<Option<Anchor>, Error> {
+        let pointer = read_optional(git, b"commondir", POINTER_LIMIT)?;
         if pointer.is_some() {
             match entry {
                 Entry::Standard => {}
@@ -147,12 +240,21 @@ impl Repository {
                 }
             }
         }
-        let common = pointer
+        pointer
             .map(|pointer| {
                 let path = resolve_path(git.display_path(), &pointer)?.canonicalize()?;
                 Anchor::open(&path, Root::CommonDir).map_err(Error::from)
             })
-            .transpose()?;
+            .transpose()
+    }
+
+    fn open(
+        git: Anchor,
+        worktree: Option<Anchor>,
+        transport: bool,
+        entry: Entry,
+    ) -> Result<Self, Error> {
+        let common = Self::common_root(&git, entry)?;
         let shared = common.as_ref().unwrap_or(&git);
         let config =
             Config::parse(read_optional(shared, b"config", METADATA_LIMIT)?.unwrap_or_default())?;

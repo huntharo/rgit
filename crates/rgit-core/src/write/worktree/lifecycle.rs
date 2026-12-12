@@ -357,7 +357,7 @@ impl LocalRepository {
         let wt_id = wt.id()?;
         let guard = self.worktrees_lock()?;
         let locked_guard = LockFile::acquire_at(&entry.admin, LOCKED)?;
-        let head_guard = LockFile::acquire_at(&entry.admin, HEAD)?;
+        let head_guard = self.store.lock_ref(&entry.admin, HEAD)?;
         let index_guard = LockFile::acquire_at(&entry.admin, b"index")?;
         let table_guard = self
             .store

@@ -38,7 +38,17 @@ impl Repository {
     }
 
     pub fn symbolic_reference(&self, name: &[u8], short: bool) -> Result<Option<Vec<u8>>, Error> {
-        let target = self.inner.symbolic_reference(name, true)?;
+        self.symbolic_reference_with_mode(name, short, true)
+    }
+
+    /// Read the first symbolic edge or follow the chain to its last target.
+    pub fn symbolic_reference_with_mode(
+        &self,
+        name: &[u8],
+        short: bool,
+        recursive: bool,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let target = self.inner.symbolic_reference(name, recursive)?;
         if short && let Some(target) = target {
             return Ok(Some(self.inner.shorten_reference(&target)?));
         }
@@ -236,9 +246,9 @@ impl Repository {
         if target.is_some() {
             create_ref_dirs(root, name)?;
         }
-        let mut lock = LockFile::acquire_at(root, name)?;
+        let mut lock = self.inner.lock_ref(root, name)?;
         let mut packed = if location.shared || name == HEAD {
-            Some(LockFile::acquire_at(&anchors.common, b"packed-refs")?)
+            Some(self.inner.lock_ref(&anchors.common, b"packed-refs")?)
         } else {
             None
         };

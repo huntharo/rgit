@@ -29,6 +29,24 @@ const MAX_TREE_PATH_BYTES: usize = 32 * 1024 * 1024;
 type Marks = BTreeMap<u32, Oid>;
 type Tree = BTreeMap<Vec<u8>, (u32, Oid)>;
 
+fn signature_start(message: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for line in message.split_inclusive(|&byte| byte == b'\n') {
+        let line_without_lf = line.strip_suffix(b"\n").unwrap_or(line);
+        if matches!(
+            line_without_lf,
+            b"-----BEGIN PGP SIGNATURE-----"
+                | b"-----BEGIN PGP MESSAGE-----"
+                | b"-----BEGIN SIGNED MESSAGE-----"
+                | b"-----BEGIN SSH SIGNATURE-----"
+        ) {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
 fn invalid(message: &'static str) -> Error {
     io::Error::new(io::ErrorKind::InvalidData, message).into()
 }

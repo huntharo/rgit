@@ -141,11 +141,27 @@ impl Repository {
         refs: &[&BStr],
         options: &ExpireOptions,
     ) -> Result<Vec<ExpireDecision>, Error> {
-        self.expire_reflogs_in(refs, options, false)
+        self.expire_reflogs_in(refs, options, false, None)
+    }
+
+    /// Select one entry counted from the newest record in the same snapshot
+    /// used for CAS. Deletion never applies the age or reachability policy.
+    pub fn delete_reflog_entry(
+        &self,
+        name: &BStr,
+        ordinal: usize,
+        options: &ExpireOptions,
+    ) -> Result<Vec<ExpireDecision>, Error> {
+        if options.all || options.stale_fix {
+            return Err(Error::UnsupportedCapability(
+                "reflog delete with expiration policy",
+            ));
+        }
+        self.expire_reflogs_in(&[name], options, false, Some(ordinal))
     }
 
     pub(crate) fn expire_maintenance_reflogs(&self, options: &ExpireOptions) -> Result<(), Error> {
-        self.expire_reflogs_in(&[], options, true).map(|_| ())
+        self.expire_reflogs_in(&[], options, true, None).map(|_| ())
     }
 
     fn expire_reflogs_in(
@@ -153,6 +169,7 @@ impl Repository {
         refs: &[&BStr],
         options: &ExpireOptions,
         allow_shared_reftable_only: bool,
+        delete: Option<usize>,
     ) -> Result<Vec<ExpireDecision>, Error> {
         if refs.is_empty() && !options.all {
             return Ok(Vec::new());
@@ -160,6 +177,7 @@ impl Repository {
         let common = self.common_anchor()?;
         let db = self.inner.object_database()?;
         let mut planner = Planner {
+            delete,
             options,
             hash: self.object_hash(),
             walk: QueryWalk::new(self, GraphLimits::default())?,
@@ -311,7 +329,7 @@ impl Repository {
         }
         for (index, name, path, before, after, tip, new_tip) in plans {
             let root = &roots[index];
-            let mut reference = LockFile::acquire_at(root, &name)?;
+            let mut reference = self.inner.lock_ref(root, &name)?;
             let mut log = LockFile::acquire_at(root, &path)?;
             let confirm = || {
                 if self.files_tip(root, &name)? != tip
@@ -437,6 +455,7 @@ struct Plan {
 }
 
 struct Planner<'a> {
+    delete: Option<usize>,
     options: &'a ExpireOptions,
     hash: HashKind,
     walk: QueryWalk,
@@ -469,11 +488,15 @@ impl Planner<'_> {
             } else {
                 old
             };
-            let prune = expire.includes(log.seconds)
-                || self.options.stale_fix
-                    && (!self.complete_commit(effective_old)? || !self.complete_commit(new)?)
-                || unreachable.includes(log.seconds)
-                    && self.unreachable(name == b"HEAD", &roots, [effective_old, new])?;
+            let prune = if let Some(ordinal) = self.delete {
+                logs.len() - 1 - index == ordinal
+            } else {
+                expire.includes(log.seconds)
+                    || self.options.stale_fix
+                        && (!self.complete_commit(effective_old)? || !self.complete_commit(new)?)
+                    || unreachable.includes(log.seconds)
+                        && self.unreachable(name == b"HEAD", &roots, [effective_old, new])?
+            };
             if self.options.verbose {
                 self.decisions.push(ExpireDecision {
                     message: log

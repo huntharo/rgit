@@ -69,6 +69,10 @@ pub(crate) struct AddModule {
     force: bool,
     #[arg(long)]
     depth: Option<NonZeroU32>,
+    #[arg(long)]
+    reference: Option<PathBuf>,
+    #[arg(long)]
+    dissociate: bool,
     repository: OsString,
     path: Option<OsString>,
 }
@@ -82,6 +86,12 @@ pub(crate) struct UpdateModules {
     recursive: bool,
     #[arg(long)]
     remote: bool,
+    #[arg(short = 'N', long)]
+    no_fetch: bool,
+    #[arg(long)]
+    reference: Option<PathBuf>,
+    #[arg(long)]
+    dissociate: bool,
     #[arg(short, long)]
     force: bool,
     #[arg(long)]
@@ -172,6 +182,8 @@ pub(crate) fn run(
                         .map(AsRef::as_ref),
                     force: add.force,
                     depth: add.depth,
+                    reference: add.reference.as_deref(),
+                    dissociate: add.dissociate,
                 },
                 &crate::transport_options(directory, Some(overrides))?,
             )?;
@@ -198,6 +210,9 @@ pub(crate) fn run(
                     force: update.force,
                     mode,
                     depth: update.depth,
+                    reference: update.reference.as_deref(),
+                    dissociate: update.dissociate,
+                    no_fetch: update.no_fetch,
                     request: request.as_ref(),
                 },
                 &crate::transport_options(directory, Some(overrides))?,
