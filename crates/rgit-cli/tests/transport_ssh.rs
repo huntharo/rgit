@@ -64,7 +64,9 @@ impl ExecStreamHandler for GitService {
     fn claims(&self, command: &str) -> bool {
         matches!(
             command,
-            "git-upload-pack '/server.git'" | "git-receive-pack '/server.git'"
+            "git-upload-pack '/server.git'"
+                | "git-receive-pack '/server.git'"
+                | "legacy-upload '/server.git'"
         )
     }
 
@@ -79,11 +81,14 @@ impl ExecStreamHandler for GitService {
             "git-upload-pack '/server.git'" if env.get("GIT_PROTOCOL") == Some("version=2") => {
                 "upload-pack"
             }
+            "legacy-upload '/server.git'" => "upload-pack",
             "git-receive-pack '/server.git'" => "receive-pack",
             _ => return Err(puressh::Error::Protocol("unexpected test Git service")),
         };
         let mut git = git_command(&self.0);
-        if service == "upload-pack" {
+        if command.starts_with("legacy-upload ") {
+            git.env_remove("GIT_PROTOCOL");
+        } else if service == "upload-pack" {
             git.env("GIT_PROTOCOL", "version=2");
         }
         let mut child = git
@@ -247,6 +252,21 @@ fn ssh_strict_host_verification_and_c_git_transport() -> Result {
             );
             transport::clone(url.as_bytes(), &target, false, true, &options)?;
             git(&target, &["fsck", "--strict"])?;
+            let legacy = source.path().join("ssh-legacy");
+            let legacy_options = Options {
+                ssh_credential: Some(SshCredential {
+                    identity_file: private_key.clone(),
+                    known_hosts: known_hosts.clone(),
+                }),
+                upload_pack: Some(b"legacy-upload".to_vec()),
+                ..Options::default()
+            };
+            transport::clone(url.as_bytes(), &legacy, false, true, &legacy_options)?;
+            git(&legacy, &["fsck", "--strict"])?;
+            assert_eq!(
+                git(&legacy, &["rev-parse", "HEAD"])?.stdout,
+                git(&server_git, &["rev-parse", "HEAD"])?.stdout
+            );
             let partial = source.path().join("ssh-partial");
             let filter = b"combine:sparse:oid=HEAD:patterns+blob:limit=1024";
             let partial_repo = transport::clone_with(

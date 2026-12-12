@@ -85,10 +85,14 @@ pub fn prune(
     remote: &[u8],
     options: &Options,
 ) -> Result<Vec<Vec<u8>>, Error> {
-    let (url, named) = approve(Some(&repo.0), remote, false, options)?;
+    let super::Approved {
+        url,
+        executable,
+        named,
+    } = approve(Some(&repo.0), remote, super::SshService::Upload, options)?;
     let name = named.ok_or(Error::Protocol("prune requires a configured remote"))?;
     let specs = tracking_specs(&repo.0, &name)?;
-    let announced = Peer::open(&url, options, Some(&repo.0))?.list()?;
+    let announced = Peer::open(&url, executable, options, Some(&repo.0))?.list()?;
     if announced.object_format != repo.0.object_hash() {
         return Err(Error::Protocol(
             "remote object format differs from local repository",
@@ -206,7 +210,11 @@ fn fetch_with_heads(
     };
     let prefetch = matches!(destination, FetchDestination::Prefetch);
     refuse_incoming_object_checks(Some(repo), options)?;
-    let (url, remote_name) = approve(Some(repo), remote, false, options)?;
+    let super::Approved {
+        url,
+        executable,
+        named: remote_name,
+    } = approve(Some(repo), remote, super::SshService::Upload, options)?;
     let filter = match (fetch.filter, remote_name.as_deref()) {
         (Some(filter), Some(_)) => Some(Filter::parse(filter)?),
         (Some(filter), None) => {
@@ -226,8 +234,14 @@ fn fetch_with_heads(
         .transpose()?
         .unwrap_or_default();
     let depth = depth_request(fetch.depth, fetch.deepen, fetch.cut, fetch.unshallow)?;
-    let mut peer = Peer::open(&url, options, Some(repo))?;
+    let mut peer = Peer::open(&url, executable, options, Some(repo))?;
     let announced = peer.list_for_fetch(filter.is_some())?;
+    if peer.legacy()
+        && (depth != Depth::Keep || !shallow::read(repo, repo.inner.shared())?.is_empty())
+    {
+        return Err(Error::Protocol("shallow fetch requires Git protocol v2"));
+    }
+    let mut prior_tips = BTreeSet::new();
     let mut refs = Vec::new();
     let mut optional_tags = Vec::new();
     let mut updates = BTreeMap::new();
@@ -266,6 +280,13 @@ fn fetch_with_heads(
                 if let Some(name) = spec.destination(&reference.name) {
                     let name = if prefetch { prefetch_ref(&name) } else { name };
                     let old = local.get(&name).copied();
+                    // Offer only this peer's tracking tips. Quarantine will
+                    // verify the resulting closure against the local database.
+                    if peer.legacy()
+                        && let Some(id) = old
+                    {
+                        prior_tips.insert(id.oid());
+                    }
                     if old != Some(new) {
                         fetch_ref = true;
                         let edit = RefEdit {
@@ -316,7 +337,8 @@ fn fetch_with_heads(
     {
         return Err(Error::Protocol("bundle seeding requires complete history"));
     }
-    let haves = bundle_uri::seed(repo, &root, bundles, options, remote_name.as_deref())?;
+    let mut haves = bundle_uri::seed(repo, &root, bundles, options, remote_name.as_deref())?;
+    haves.extend(prior_tips);
     let tags = tag_differences(&local, &announced.refs);
     let log = (!prefetch)
         .then(|| -> Result<_, Error> {
@@ -1021,7 +1043,9 @@ pub fn clone_with(
     refuse_incoming_object_checks(None, options)?;
     let filter = clone.filter.map(Filter::parse).transpose()?;
     let explicit_bundle = clone.bundle_uri.map(bundle_uri::validate).transpose()?;
-    let (url, _) = approve(None, remote, false, options)?;
+    let super::Approved {
+        url, executable, ..
+    } = approve(None, remote, super::SshService::Upload, options)?;
     let depth = depth_request(clone.depth, None, clone.cut, false)?;
     let single = clone.single_branch || depth != Depth::Keep;
     let copy_local_pack =
@@ -1047,8 +1071,11 @@ pub fn clone_with(
         return Err(crate::Error::AlreadyExists(destination).into());
     }
 
-    let mut peer = Peer::open(&url, options, None)?;
+    let mut peer = Peer::open(&url, executable, options, None)?;
     let announced = peer.list_for_fetch(filter.is_some())?;
+    if peer.legacy() && depth != Depth::Keep {
+        return Err(Error::Protocol("shallow clone requires Git protocol v2"));
+    }
     let mut borrowed = Vec::new();
     for reference in clone.references {
         match open_reference(reference, announced.object_format, options) {
@@ -1687,9 +1714,13 @@ pub(crate) fn clone_submodule(
         target,
         depth,
     } = selection;
-    let (approved, _) = approve(Some(parent), url, false, options)?;
+    let super::Approved {
+        url: approved,
+        executable,
+        ..
+    } = approve(Some(parent), url, super::SshService::Upload, options)?;
     super::submodule_protocol(parent, &approved, options)?;
-    let mut peer = Peer::open(&approved, options, Some(parent))?;
+    let mut peer = Peer::open(&approved, executable, options, Some(parent))?;
     let refs = peer.list()?;
     if refs.object_format != parent.object_hash() {
         return Err(Error::Protocol(
@@ -1807,12 +1838,16 @@ pub(crate) fn fetch_submodule(
         target,
         depth,
     } = selection;
-    let (url, named) = approve(Some(repo), b"origin", false, options)?;
+    let super::Approved {
+        url,
+        executable,
+        named,
+    } = approve(Some(repo), b"origin", super::SshService::Upload, options)?;
     if named.is_none() {
         return Err(Error::Protocol("submodule origin is missing"));
     }
     super::submodule_protocol(repo, &url, options)?;
-    let mut peer = Peer::open(&url, options, Some(repo))?;
+    let mut peer = Peer::open(&url, executable, options, Some(repo))?;
     let announced = peer.list()?;
     if announced.object_format != repo.object_hash() {
         return Err(Error::Protocol("submodule remote changed object format"));

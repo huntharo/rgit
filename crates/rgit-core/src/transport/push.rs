@@ -138,7 +138,11 @@ fn push_raw(
         .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"remote")))
         .unwrap_or(b"origin");
     let remote_name = remote;
-    let (url, named) = approve(Some(repo), remote, true, options)?;
+    let super::Approved {
+        url,
+        executable,
+        named,
+    } = approve(Some(repo), remote, super::SshService::Receive, options)?;
     super::quarantine::check_store(repo)?;
     let tracking = named
         .as_deref()
@@ -382,8 +386,8 @@ fn push_raw(
             ),
         ))
     };
-    let transfer = match Peer::open(&url, options, Some(repo))? {
-        Peer::Network(mut connection, _) => {
+    let transfer = match Peer::open(&url, executable, options, Some(repo))? {
+        Peer::Network(mut connection, ..) => {
             wire::push(&mut connection, &boundaries, push.atomic, |remote| {
                 let (updates, outcomes) = prepare(remote)?;
                 let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, options)?;
