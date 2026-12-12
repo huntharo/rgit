@@ -260,6 +260,8 @@ impl WalkArgs {
 pub struct RevList {
     #[command(flatten)]
     existing: query_cli::RevList,
+    #[arg(skip)]
+    pub(crate) inputs: Vec<Vec<u8>>,
     #[command(flatten)]
     pub(crate) output: query_cli::ListOutput,
     #[command(flatten)]
@@ -272,6 +274,14 @@ pub struct RevList {
     filters: FilterArgs,
 }
 
+impl RevList {
+    pub(crate) fn filters(&self) -> Result<Option<FilterOptions>> {
+        self.filters
+            .active()
+            .then(|| self.filters.options())
+            .transpose()
+    }
+}
 impl Deref for RevList {
     type Target = query_cli::RevList;
 
@@ -301,15 +311,6 @@ pub struct CherryArgs {
 
 pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<Option<u8>> {
     match command {
-        Command::RevList(args) if args.filters.active() => {
-            query_cli::rev_list(
-                &Repository::discover_queries(directory)?,
-                directory,
-                out,
-                args,
-                Some(&args.filters.options()?),
-            )?;
-        }
         Command::History(HistoryCommand::PatchId(args)) => {
             let (hash, configured) = match Repository::discover_history(directory) {
                 Ok(repo) => {

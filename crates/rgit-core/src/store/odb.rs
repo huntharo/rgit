@@ -763,6 +763,56 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(inventory)
     }
 
+    /// Collect IDs in packs with an on-disk keep marker. Check each marker
+    /// once, and include MIDX-only slots with no physical index.
+    pub(crate) fn kept_ids(&mut self) -> Result<Vec<Oid>, Error> {
+        self.with_catalog(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(Vec::new());
+            };
+            let mut ids = Vec::new();
+            let mut unindexed = BTreeSet::new();
+            for slot in 0..catalog.slots.len() {
+                let idx = &catalog.slots[slot].idx_name;
+                let keep = [
+                    idx.strip_suffix(b".idx")
+                        .ok_or(Error::Malformed("pack index name"))?,
+                    b".keep",
+                ]
+                .concat();
+                if catalog
+                    .pack_dir
+                    .lstat(&keep)
+                    .map_err(Error::from)?
+                    .is_none()
+                {
+                    continue;
+                }
+                if let Some(index) = catalog.index(slot)? {
+                    for row in index.rows() {
+                        ids.push(row?.0);
+                    }
+                } else {
+                    unindexed.insert(slot);
+                }
+            }
+            if !unindexed.is_empty()
+                && let Some(midx) = &catalog.midx
+            {
+                for oid in midx.with_prefix(db.kind, b"", 0) {
+                    let oid = oid?;
+                    if midx
+                        .find(oid)?
+                        .is_some_and(|(slot, _)| unindexed.contains(&slot))
+                    {
+                        ids.push(oid);
+                    }
+                }
+            }
+            Ok(ids)
+        })
+    }
+
     pub(crate) fn packed_ids(&mut self) -> Result<Vec<Oid>, Error> {
         self.with_catalog(|db, catalog| {
             let mut ids = BTreeSet::new();

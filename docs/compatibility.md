@@ -1626,7 +1626,8 @@ parent of a selected commit before the commits.
 
 `--filter=blob:none`, `--filter=blob:limit=<n>[kmg]` and
 `--filter=tree:<depth>` require `--objects` and omit reachable objects;
-objects named on the command line are always shown. A tree first seen at or
+explicit objects are shown unless `--filter-provided-objects` is used.
+A tree first seen at or
 beyond the depth limit is expanded again if it is later reached nearer the
 root. `--missing=allow-any` skips absent objects and `--missing=print` lists
 them after the objects as `?<id>`; both check presence without asking a
@@ -1644,9 +1645,9 @@ for `%`); the characters ``~`!@#$^&*()[]{}\;'",<>?`` must be encoded, as in
 Git. Empty sub-filters are ignored. C Git shows no trees when two
 `sparse:oid` sub-filters combine; rgit refuses that combination. Bundles accept
 `blob:none`, `blob:limit=<n>`, and `tree:0`.
-Repeated `--filter` options combine, as in Git. `object:type=<type>`,
-`--filter-print-omitted`, `--filter-provided-objects` and
-`--objects-edge-aggressive` are refused.
+Repeated size and depth filters combine. `rev-list --objects` also accepts
+a top-level `--filter=object:type=<type>` for commits, trees, blobs or tags.
+`--filter-print-omitted` and `--objects-edge-aggressive` are refused.
 
 With `rebase --update-refs` or `rebase.updateRefs=true`, eligible local branches
 follow rewritten commits. Branches checked out in another worktree are
@@ -1968,6 +1969,28 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 The commands support SHA-1 and SHA-256. Queries understand files and reftable
 references wherever repository discovery supports those formats. Date-ordered
 history walks cache commit parents and stop at declared shallow boundaries.
+`rev-list` and `rev-parse` expand `^@`, `^!` and `^-<n>` parent sets.
+`--glob`, `--branches`, `--tags` and `--remotes` accept patterns. Each
+`--exclude` applies to the next ref selection. Branch, tag and remote
+exclusions match names relative to that namespace. `--exclude-hidden` reads
+`transfer.hideRefs` and the selected fetch, receive or uploadpack rules for
+the next `--all` or `--glob`. Only the listing adds HEAD to `--all`.
+`show-branch --merge-base` and `--independent` use the n-way base and
+independent-tip queries. `describe --contains` uses the revision name walk.
+
+`rev-list --stdin` accepts newline-delimited revision operands up to 16 MiB.
+`--maximal-only` selects tips unreachable from another selected tip.
+`--exclude-first-parent-only` limits the walk from excluded commits.
+`--parents` follows rewritten paths through omitted commits. `--in-commit-order`
+prints newly encountered objects after the commit that introduces them.
+`--no-kept-objects` stops at commits in packs with a keep marker.
+`--unpacked` also omits packed objects reached from loose trees.
+`--missing=print-info` includes known paths and types. `--missing-only`
+requires a reporting mode and rejects counts and disk usage.
+Bitmap listings can filter by object type, blob size or tree depth zero.
+Deeper tree filters use the path-aware object walk. Explicit roots survive
+filters unless `--filter-provided-objects` is set.
+
 For explicit `rev-list` queries, each valid `info/grafts` record replaces the
 listed commit's parents. Shallow boundaries take priority. Malformed records
 fail before output. Other ancestry operations retain their graft restrictions.
@@ -2195,7 +2218,7 @@ boundaries are `update-index.before-publish`,
 | `merge-base [-a] --octopus <commit>...`, `--independent <commit>...` | Folded n-way bases; the given commits not reachable from another, in first-seen order. |
 | `merge-base --fork-point <ref> [<commit>]` | Uses the reference's current value and its reflog values on files and reftable backends. Prints a best common ancestor only when it is one of those values, otherwise exits 1. A missing reference prints `No such ref: '<ref>'` and exits 128. |
 | `log`/`rev-list` `--min-parents=<n>`, `--max-parents=<n>`, `--no-min-parents`, `--no-max-parents` | Parent-count bounds; `--merges` and `--no-merges` are the 2-minimum and 1-maximum forms, and the last of each family wins. |
-| `log`/`rev-list` `--ancestry-path[=<commit>]...`, `--left-only`, `--right-only`, `--cherry`, `--cherry-pick`, `--cherry-mark`, `--boundary` | Ancestry paths keep commits that are, descend from, or are ancestors of a named commit (default: the range bottoms). `--boundary` lists every unshown parent of a shown commit: excluded parents newest first, then unshown reachable parents. `log` marks oneline and medium headers with `-`, `<`, `>`, `+` or `=`; templates show no mark. |
+| `log`/`rev-list` `--ancestry-path[=<commit>]...`, `--left-only`, `--right-only`, `--cherry`, `--cherry-pick`, `--cherry-mark`, `--boundary` | Ancestry paths keep commits that are, descend from, or are ancestors of a named commit (default: the range bottoms). `--boundary` lists every unshown parent of a shown commit: in reverse discovery order with children before parents. `log` marks oneline and medium headers with `-`, `<`, `>`, `+` or `=`; templates show no mark. |
 
 Exclusion precedence follows gitignore(5): `--exclude` patterns, then
 per-directory `.gitignore` files, then `--exclude-from` files and

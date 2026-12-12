@@ -117,12 +117,19 @@ pub(crate) fn simplify_history<'a>(
             }
             show |= !same;
             if !rewrite && !walk.full_history && same {
-                edges = vec![parent];
+                edges = if mode.graph
+                    && let Some(step) = decisions.get(&parent)
+                    && !step.show
+                {
+                    step.parents.clone()
+                } else {
+                    vec![parent]
+                };
                 show = false;
                 break;
             }
             let mut target = parent;
-            if rewrite
+            if (rewrite || mode.graph)
                 && let Some(step) = decisions.get(&parent)
                 && !step.show
             {

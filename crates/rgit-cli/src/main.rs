@@ -1115,7 +1115,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         }
                     }
                 }
-                Some(ref name) if matches!(name.as_str(), "log" | "reflog") => {
+                Some(ref name) if matches!(name.as_str(), "log" | "reflog" | "rev-list") => {
                     if let Some(n) = text.strip_prefix('-')
                         && !n.is_empty()
                         && n.bytes().all(|b| b.is_ascii_digit())
@@ -1297,7 +1297,14 @@ fn dispatch() -> Result<u8> {
     loop {
         let mut matches = Cli::command().get_matches_from(&argv);
         let subcommand = matches.subcommand_name().unwrap_or_default().to_owned();
+        let inputs = matches
+            .subcommand_matches("rev-list")
+            .map(query_cli::ordered_inputs)
+            .transpose()?;
         let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        if let (Command::RevList(args), Some(inputs)) = (&mut cli.command, inputs) {
+            args.inputs = inputs;
+        }
         if !matches!(subcommand.as_str(), "init" | "clone" | "version")
             && let Ok(directory) = dunce::canonicalize(&cli.options.directory)
         {
@@ -1443,9 +1450,26 @@ fn run(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Result<u8> {
         literal: cli.options.literal_pathspecs,
         icase: cli.options.icase_pathspecs,
     });
+    let mut no_replace = cli.options.no_replace_objects;
+    if !no_replace
+        && !cli.options.config_overrides.is_empty()
+        && matches!(cli.command, Command::RevList(_) | Command::Metadata(_))
+    {
+        use rgit_core::store::config_stack::{Scope, load};
+        let settings = load(
+            &cli.options.directory,
+            None,
+            Some(Scope::Command),
+            false,
+            &cli.options.config_overrides,
+        )?;
+        if let Some(setting) = external_git::setting(&settings, b"core", None, b"usereplacerefs") {
+            no_replace = !setting.entry.boolean()?;
+        }
+    }
     let autoupdate = rerere_autoupdate_setting(&cli)?;
     let (result, notices) = rgit_core::write::with_rerere_session(autoupdate, || {
-        if cli.options.no_replace_objects {
+        if no_replace {
             rgit_core::without_replace_objects(|| run_configured(cli, out, err))
         } else {
             run_configured(cli, out, err)
