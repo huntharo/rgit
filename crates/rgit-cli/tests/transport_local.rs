@@ -270,6 +270,7 @@ fn native_apfs_packed_clone_refuses_live_and_final_unmapped_corruption() -> Resu
     Ok(())
 }
 
+// upstream=t5537
 #[test]
 fn local_shallow_transport_matches_c_git() -> Result {
     for hash in ["sha1", "sha256"] {

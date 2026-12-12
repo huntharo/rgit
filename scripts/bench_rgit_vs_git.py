@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TLS_FIXTURES = ROOT / "crates/rgit-cli/tests/transport_fixtures"
 OPERATIONS = ("status", "diff", "log", "rev-list", "blame", "repack", "gc",
               "clone", "partial-clone", "bundle-single", "bundle-range")
+PACK_OPERATIONS = ("pack-bitmap", "pack-walk")
+WORKTREE_OPERATIONS = ("worktree-add", "reshare")
 
 
 def executable(name):
@@ -50,10 +52,10 @@ def git(args, env, cwd=None):
     return subprocess.check_output([args[0], *map(str, args[1:])], env=env, cwd=cwd)
 
 
-def measure(argv, env):
+def measure(argv, env, stdout=subprocess.DEVNULL):
     with tempfile.TemporaryFile() as diagnostics:
         started = time.perf_counter()
-        with subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=diagnostics,
+        with subprocess.Popen(argv, env=env, stdout=stdout, stderr=diagnostics,
                               stdin=subprocess.DEVNULL) as child:
             try:
                 _, status, usage = os.wait4(child.pid, 0)
@@ -321,6 +323,13 @@ def operation_args(tool, op, work, path, destination, local, http, https):
              "gc": ["gc", "--quiet"]}
     if op in reads:
         return prefix + reads[op]
+    if op in PACK_OPERATIONS:
+        flag = "--use-bitmap-index" if op == "pack-bitmap" else "--no-use-bitmap-index"
+        return prefix + ["pack-objects", "--stdout", "--revs", "--all", flag]
+    if op == "worktree-add":
+        return prefix + ["worktree", "add", "--detach", str(destination), "HEAD"]
+    if op == "reshare":
+        return prefix + ["worktree", "reshare"]
     if op in ("clone", "local-clone"):
         return prefix + ["clone", "--no-checkout", str(local), str(destination)]
     if op == "partial-clone":
@@ -336,6 +345,29 @@ def medians(samples):
     return result
 
 
+def prepare_worktree(args, env, source, case, operation):
+    work = case / "work"
+    git([args.git, "clone", "--quiet", "--local", "--no-hardlinks", source, work], env)
+    if operation == "worktree-add":
+        git([args.git, "-C", work, "config", "rgit.cowCheckout", "always"], env)
+    else:
+        # Each live reshare needs a fresh unshared worktree.
+        git([args.git, "-C", work, "worktree", "add", "--quiet",
+             "--detach", case / "destination", "HEAD"], env)
+    return work
+
+
+def measure_reshare(argv, env):
+    with tempfile.TemporaryFile() as report:
+        sample = measure(argv, env, stdout=report)
+        report.seek(0)
+        counts = re.search(rb"reshared (\d+) files?, (\d+) bytes", report.read())
+    if not counts or not int(counts[1]):
+        raise RuntimeError("reshare did not replace any files")
+    sample.update(reshared_files=int(counts[1]), reshared_bytes=int(counts[2]))
+    return sample
+
+
 def benchmark(args, root):
     (root / "ca.pem").write_text(pem("CERTIFICATE", (TLS_FIXTURES / "test-ca.der").read_bytes()))
     env = isolated_env(root)
@@ -343,6 +375,14 @@ def benchmark(args, root):
     revision = git([args.git, "-C", source, "rev-parse", "HEAD"], env).decode().strip()
     fixture_packs = {pack.name: pack.stat().st_size
                      for pack in sorted((source / ".git/objects/pack").glob("*.pack"))}
+    # Both selection modes read the same single bitmap-covered pack. Leave
+    # the original source untouched for the local clone and maintenance runs.
+    packed = root / "bitmap"
+    if any(op in PACK_OPERATIONS for op in args.operations):
+        git([args.git, "clone", "--quiet", "--local", "--no-hardlinks", source, packed], env)
+        git([args.git, "-C", packed, "repack", "-adbq"], env)
+        if not list((packed / ".git/objects/pack").glob("*.bitmap")):
+            raise RuntimeError("repack did not create a bitmap")
     bundle, padded = make_transport(args, env, root, source)
     http = serve(root, args, env)
     https = serve(root, args, env, bundle)
@@ -360,12 +400,16 @@ def benchmark(args, root):
     try:
         for operation in args.operations:
             for label, binary in implementations:
+                if operation == "reshare" and label == "git":
+                    continue  # C Git has no reshare command.
                 for phase in ("first", "warm"):
                     trials = []
                     for index in range(args.samples):
                         case = root / f"{operation}-{label}-{phase}-{index}"
                         case.mkdir()
-                        work = source
+                        work = packed if operation in PACK_OPERATIONS else source
+                        if operation in WORKTREE_OPERATIONS:
+                            work = prepare_worktree(args, env, source, case, operation)
                         if operation in ("repack", "gc"):
                             work = case / "work"
                             clone_worktree(work)
@@ -379,10 +423,17 @@ def benchmark(args, root):
                             work = case / "work"
                             clone_worktree(work)
                             args_for_op[2] = str(work)
-                        if phase == "warm" and operation in ("status", "diff", "log", "rev-list", "blame"):
+                        if phase == "warm" and operation in ("status", "diff", "log", "rev-list", "blame",
+                                                              *PACK_OPERATIONS):
                             measure(args_for_op, env)
                         tls.telemetry.reset()
-                        sample = measure(args_for_op, env)
+                        if operation == "reshare":
+                            sample = measure_reshare(args_for_op, env)
+                        else:
+                            sample = measure(args_for_op, env)
+                        if operation in WORKTREE_OPERATIONS:
+                            if git([args.git, "-C", case / "destination", "status", "--porcelain"], env):
+                                raise RuntimeError(f"{label} left a dirty linked worktree")
                         if operation.startswith("bundle-"):
                             sample.update(tls.telemetry.snapshot())
                             if sample["bundle_bytes"] != bundle.stat().st_size:
@@ -417,12 +468,14 @@ def benchmark(args, root):
 
 
 STATUS_VARIANTS = {
+    "diff": ["diff", "--name-only"],
     "status": ["status", "--porcelain=v1"],
     "status-uno": ["status", "--porcelain=v1", "--untracked-files=no"],
     "status-v2-branch": ["status", "--porcelain=v2", "--branch"],
 }
 STATUS_CONFIG = ("core.fsmonitor", "core.untrackedcache", "core.trustctime", "core.checkstat",
-                 "index.version", "index.skiphash", "feature.manyfiles", "rgit.truststatcache")
+                 "index.version", "index.skiphash", "feature.manyfiles", "rgit.truststatcache",
+                 "rgit.apfsgencache")
 
 
 def existing_repo_status(args):
@@ -478,6 +531,7 @@ def existing_repo_status(args):
 
 SYNTHETIC_CONFIGS = {
     "stock": {},
+    "no-gen": {"rgit.apfsGenCache": "never"},
     "trust": {"rgit.trustStatCache": "true", "core.untrackedCache": "true"},
     "monitor": {"rgit.trustStatCache": "true", "core.untrackedCache": "true",
                 "core.fsmonitor": "true"},
@@ -540,6 +594,8 @@ def synthetic_status(args):
                     subprocess.run([args.git, "-C", str(repo), "fsmonitor--daemon", "stop"],
                                    env=env, capture_output=True, check=False)
             data["configuration"] = name
+            sidecar = repo / ".git/rgit-apfs-gen"
+            data["sidecar_bytes"] = sidecar.stat().st_size if sidecar.exists() else 0
             runs.append(data)
     return {"synthetic_files": args.synthetic_files, "runs": runs}
 
@@ -552,7 +608,8 @@ def main():
     parser.add_argument("--baseline-rgit", type=executable,
                         help="also time an earlier rgit binary on the same packed fixture")
     parser.add_argument("--git", type=executable, default="git")
-    parser.add_argument("--operations", nargs="+", choices=(*OPERATIONS, "local-clone"),
+    parser.add_argument("--operations", nargs="+", choices=(*OPERATIONS, "local-clone",
+                                                            *PACK_OPERATIONS, *WORKTREE_OPERATIONS),
                         default=OPERATIONS)
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--quick", action="store_true", help="one trial per phase")
@@ -568,11 +625,11 @@ def main():
     parser.add_argument("--status-variants", nargs="+", choices=tuple(STATUS_VARIANTS),
                         default=("status", "status-uno"))
     parser.add_argument("--require-same-output", action="store_true",
-                        help="fail when rgit and C Git print different status bytes")
+                        help="fail when rgit and C Git print different inspection results")
     parser.add_argument("--synthetic-files", type=int,
                         help="measure status on a generated worktree with this many files")
     parser.add_argument("--synthetic-configs", nargs="+", choices=tuple(SYNTHETIC_CONFIGS),
-                        default=tuple(SYNTHETIC_CONFIGS))
+                        default=("stock", "trust", "monitor"))
     args = parser.parse_args()
     if not hasattr(os, "wait4"):
         parser.error("per-child peak RSS requires Unix wait4")

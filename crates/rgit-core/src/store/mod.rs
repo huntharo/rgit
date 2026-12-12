@@ -86,11 +86,11 @@ impl fmt::Display for Error {
             Self::Limit(resource) => write!(f, "{resource} exceeds the read limit"),
             Self::Checksum(context) => write!(f, "{context} checksum mismatch"),
             Self::HashMismatch(oid) => {
-                write!(f, "object does not match {}", oid.as_bytes().escape_ascii())
+                write!(f, "object does not match {}", crate::ObjectId::from(*oid))
             }
             Self::Collision => f.write_str("SHA-1 collision detected"),
             Self::MissingObject(oid) => {
-                write!(f, "missing object {}", oid.as_bytes().escape_ascii())
+                write!(f, "missing object {}", crate::ObjectId::from(*oid))
             }
             Self::Promisor(oid, source) => write!(
                 f,

@@ -161,6 +161,38 @@ fn prefetch_ref(name: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+/// rgit does not check incoming objects the way `fetch.fsckObjects` and
+/// `transfer.fsckObjects` ask, so an enabled setting is refused before any
+/// write instead of admitting objects it would have rejected.
+fn refuse_incoming_object_checks(
+    repo: Option<&Repository>,
+    options: &Options,
+) -> Result<(), Error> {
+    let entries: Vec<crate::store::config::Entry> = match super::config_stack(repo, options)? {
+        Some(stack) => stack.into_iter().map(|setting| setting.entry).collect(),
+        None => repo
+            .map(|repo| super::configuration(repo).cloned().collect())
+            .unwrap_or_default(),
+    };
+    let setting = |section: &[u8]| {
+        entries
+            .iter()
+            .rfind(|entry| {
+                entry.section.as_ref() == section
+                    && entry.subsection.is_none()
+                    && entry.name == b"fsckobjects"
+            })
+            .map(crate::store::config::boolean)
+            .transpose()
+    };
+    if setting(b"fetch")?.or(setting(b"transfer")?) == Some(true) {
+        return Err(Error::Protocol(
+            "checking incoming objects (fetch.fsckObjects or transfer.fsckObjects) is unsupported",
+        ));
+    }
+    Ok(())
+}
+
 fn fetch_with_heads(
     repo: &Repository,
     remote: &[u8],
@@ -173,6 +205,7 @@ fn fetch_with_heads(
         FetchDestination::Tracking | FetchDestination::Prefetch => (None, false),
     };
     let prefetch = matches!(destination, FetchDestination::Prefetch);
+    refuse_incoming_object_checks(Some(repo), options)?;
     let (url, remote_name) = approve(Some(repo), remote, false, options)?;
     let filter = match (fetch.filter, remote_name.as_deref()) {
         (Some(filter), Some(_)) => Some(Filter::parse(filter)?),
@@ -985,6 +1018,7 @@ pub fn clone_with(
     clone: CloneOptions<'_>,
     options: &Options,
 ) -> Result<Repository, Error> {
+    refuse_incoming_object_checks(None, options)?;
     let filter = clone.filter.map(Filter::parse).transpose()?;
     let explicit_bundle = clone.bundle_uri.map(bundle_uri::validate).transpose()?;
     let (url, _) = approve(None, remote, false, options)?;
