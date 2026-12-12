@@ -96,6 +96,11 @@ pub fn needs_head_lock(flags: u8) -> bool {
     flags & 0b11 != 0
 }
 
+/// Logging alone requires a HEAD sample but does not require a target match.
+fn requires_head_match(flags: u8) -> bool {
+    flags & 0b10 != 0
+}
+
 /// Construct a plan after checking caller-known capabilities and typed inputs.
 /// The executor must pass Preflight before the first mutating effect.
 pub fn plan<'a>(
@@ -170,7 +175,7 @@ pub fn plan<'a>(
         effects.push(Effect::AcquireHeadLock);
         effects.push(Effect::ReadHeadTarget {
             name,
-            require_match: head_match,
+            require_match: requires_head_match(head_flags),
         });
     }
     effects.push(Effect::AcquireTargetLock(target));
@@ -194,4 +199,33 @@ pub fn plan<'a>(
         effects.push(Effect::ReleaseHeadLock);
     }
     Ok(effects)
+}
+
+#[test]
+fn head_target_match_is_independent_of_logging() -> Result<(), KernelError> {
+    for flags in 0..=255 {
+        assert_eq!(requires_head_match(flags), flags % 4 >= 2);
+    }
+    for log in [false, true] {
+        for require_head_target in [false, true] {
+            let name = b"refs/heads/main";
+            let publication = Publication::Ref {
+                name,
+                expected: None,
+                new: Oid::Sha1([1; 20]),
+                log,
+                require_head_target,
+            };
+            let effects = plan(true, HashKind::Sha1, &[], publication)?;
+            let sample = effects.iter().find_map(|effect| match effect {
+                Effect::ReadHeadTarget { require_match, .. } => Some(*require_match),
+                _ => None,
+            });
+            assert_eq!(
+                sample,
+                (log || require_head_target).then_some(require_head_target)
+            );
+        }
+    }
+    Ok(())
 }

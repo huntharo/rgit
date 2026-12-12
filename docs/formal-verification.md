@@ -48,6 +48,13 @@ different claims about the same behavior.
 
 ## Tier 2. Verify the Rust kernel with Anneal
 
+The [selected unit](../formal/anneal/README.md) covers 54 byte functions
+across 19 kernel modules. Each proof checks all 256 inputs, the exact return
+value and preservation of caller memory. The 54 Rust mutations exercise one
+site per root. CI partitions the full run into four shards of 14, 14, 13 and
+13 mutations. A local dry run checks the partition and mutation sites. Only
+the Linux verifier produces evidence of proof acceptance or rejection.
+
 ### Kernel coding rules
 
 - Use `#![no_std]`, `extern crate alloc` and `#![forbid(unsafe_code)]`.

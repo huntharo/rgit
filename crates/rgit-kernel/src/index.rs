@@ -202,6 +202,15 @@ fn decode_entry<'a>(
     Ok(entry)
 }
 
+/// Only uppercase extension signatures may be skipped by a reader.
+#[allow(
+    clippy::manual_range_contains,
+    reason = "Anneal uses scalar MIR comparisons"
+)]
+fn optional_extension(first: u8) -> bool {
+    (first >= b'A') & (first <= b'Z')
+}
+
 /// Decode the index and expose its checksum for external verification.
 /// Optional extensions are framed and retained as bytes. Required extensions
 /// (including split and sparse indexes) are refused.
@@ -230,7 +239,7 @@ pub fn decode(bytes: &[u8], kind: HashKind) -> Result<Index<'_>, KernelError> {
     let extensions = body;
     while !body.is_empty() {
         let signature = take(&mut body, 4)?;
-        if !signature[0].is_ascii_uppercase() {
+        if !optional_extension(signature[0]) {
             return Err(KernelError::UnsupportedIndexExtension);
         }
         let size = word(&mut body)? as usize;
@@ -310,4 +319,22 @@ pub fn encode_body(
         offset += 1;
     }
     Ok(output)
+}
+
+#[test]
+fn extension_signatures_require_an_uppercase_initial() {
+    let mut index = [0u8; 40];
+    index[..8].copy_from_slice(b"DIRC\0\0\0\x02");
+    for first in 0..=255 {
+        index[12] = first;
+        let result = decode(&index, HashKind::Sha1);
+        if first.is_ascii_uppercase() {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(KernelError::UnsupportedIndexExtension)
+            ));
+        }
+    }
 }

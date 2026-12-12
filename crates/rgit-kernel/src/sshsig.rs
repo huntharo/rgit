@@ -52,6 +52,11 @@ fn padding_bits(byte: u8) -> bool {
     byte & 3 == 0
 }
 
+/// Two base64 padding characters leave four unused bits in the second sextet.
+fn double_padding_bits(byte: u8) -> bool {
+    byte & 15 == 0
+}
+
 pub fn string<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     let (len, rest) = input.split_first_chunk::<4>().ok_or(Error::Framing)?;
     let len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| Error::Size)?;
@@ -198,7 +203,7 @@ pub fn unarmor(armor: &[u8]) -> Result<Vec<u8>, Error> {
         let a = digit(group[0])?;
         let b = digit(group[1])?;
         output.push((a << 2) | (b >> 4));
-        if groups.peek().is_none() && group[2..] == *b"==" && b & 15 == 0 {
+        if groups.peek().is_none() && group[2..] == *b"==" && double_padding_bits(b) {
             break;
         }
         let c = digit(group[2])?;
@@ -225,6 +230,19 @@ fn digit(byte: u8) -> Result<u8, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_padding_requires_a_canonical_sextet() {
+        for byte in 0..=255 {
+            assert_eq!(double_padding_bits(byte), byte % 16 == 0);
+        }
+        for (i, &digit) in ALPHABET.iter().enumerate() {
+            let mut armor = ARMOR_BEGIN.to_vec();
+            armor.extend([b'\n', b'A', digit, b'=', b'=', b'\n']);
+            armor.extend_from_slice(ARMOR_END);
+            assert_eq!(unarmor(&armor).is_ok(), [0, 16, 32, 48].contains(&i));
+        }
+    }
 
     #[test]
     fn envelope_admits_only_v1_git_signatures_with_supported_hashes() -> Result<(), Error> {

@@ -299,6 +299,11 @@ pub const fn varint_digit(byte: u8) -> u8 {
     byte & 0x7f
 }
 
+/// A key suffix length shares its low byte with the three-bit value tag.
+fn value_tag(low: u8) -> u8 {
+    low & 7
+}
+
 pub fn put_varint(mut value: u64, output: &mut Vec<u8>) {
     let mut bytes = [0; 10];
     let mut i = bytes.len() - 1;
@@ -778,7 +783,7 @@ impl Block {
                 }
             }
             let suffix = input.varint()?;
-            let tag = (suffix & 7) as u8;
+            let tag = value_tag(suffix as u8);
             let length = usize::try_from(suffix >> 3).map_err(|_| Error::Overflow)?;
             let previous = entries.last().map_or(&[][..], |entry| entry.key.as_slice());
             let suffix = input.take(length)?;
@@ -897,4 +902,12 @@ pub fn geometric_suffix(sizes: &[u64]) -> Option<usize> {
         combined = combined.saturating_add(sizes[start]);
     }
     (start < older.len()).then_some(start)
+}
+
+#[test]
+fn suffix_tags_and_continuations_partition_the_byte() {
+    for byte in 0..=255 {
+        assert_eq!(value_tag(byte), byte % 8);
+        assert_eq!(varint_continues(byte), byte / 128 == 1);
+    }
 }
