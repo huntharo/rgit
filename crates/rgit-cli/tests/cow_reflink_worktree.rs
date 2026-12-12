@@ -69,7 +69,7 @@ fn rgit_failpoint(root: &Path, point: &str, args: &[&str]) -> Result<Output> {
 }
 
 /// Deterministic incompressible payload.
-fn payload(seed: u64, len: usize) -> Vec<u8> {
+pub(super) fn payload(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..len)
         .map(|_| {
@@ -152,13 +152,13 @@ fn shares(a: &Path, b: &Path) -> Option<bool> {
     Some(physical(a)? == physical(b)?)
 }
 
-struct Probe {
-    cow: bool,
+pub(super) struct Probe {
+    pub(super) cow: bool,
     extents: bool,
 }
 
 impl Probe {
-    fn new(dir: &Path) -> Self {
+    pub(super) fn new(dir: &Path) -> Self {
         let cow = cow_volume(dir);
         let sample = dir.join(".probe-extent");
         let extents =
@@ -178,7 +178,7 @@ impl Probe {
     /// Assert that `a` and `b` share extents exactly when `expected` and the
     /// volume clones.
     #[track_caller]
-    fn assert_sharing(&self, a: &Path, b: &Path, expected: bool) {
+    pub(super) fn assert_sharing(&self, a: &Path, b: &Path, expected: bool) {
         if !self.extents {
             return;
         }

@@ -10,7 +10,7 @@
 //! undone. No step unlinks an entry whose identity and bytes were not just
 //! checked, so a concurrent edit is never lost. A crash leaves at most one
 //! private `.rgit-reshare-<suffix>-<digest>` entry per directory; the next
-//! run deletes it only when its bytes still hash to the digest in its name.
+//! run checks the exchange identities and bytes before removing it.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
@@ -217,8 +217,17 @@ impl LocalRepository {
                 .map(|entry| entry.path.clone())
                 .collect();
             let mut dirs = BTreeSet::from([Vec::new()]);
+            let mut tracked_private = BTreeSet::new();
             let mut sources = BTreeMap::new();
             for entry in state.entries {
+                if entry
+                    .path
+                    .rsplit(|b| *b == b'/')
+                    .next()
+                    .is_some_and(|leaf| leaf.starts_with(PREFIX))
+                {
+                    tracked_private.insert(entry.path.clone());
+                }
                 dirs.extend(super::super::branch::parents(&entry.path).map(<[u8]>::to_vec));
                 if entry.stage != 0
                     || conflicted.contains(&entry.path)
@@ -277,11 +286,13 @@ impl LocalRepository {
                     },
                 ));
             }
-            directories.push((tree, dirs));
+            directories.push((tree, dirs, tracked_private));
         }
 
-        // Interrupted runs leave private entries next to their targets.
-        for (tree, dirs) in &directories {
+        // Only index identities when there are private entries to check.
+        // Avoid a scan of all tracked files for every candidate.
+        let peers = std::cell::OnceCell::new();
+        for (tree, dirs, tracked_private) in &directories {
             let root = &trees[*tree];
             for dir in dirs {
                 let Ok(entries) = root.wt.read_dir_types(dir) else {
@@ -293,7 +304,17 @@ impl LocalRepository {
                     }
                     let rel = super::super::branch::join(dir, &name);
                     let shown = shown(root, &rel)?;
-                    if self.redundant(&root.wt, &rel, &name)? {
+                    let peers = peers.get_or_init(|| {
+                        members
+                            .iter()
+                            .map(|(_, m)| ((m.tree, m.meta.id.volume, m.meta.id.index), m))
+                            .collect::<BTreeMap<_, _>>()
+                    });
+                    if !tracked_private.contains(&rel)
+                        && self.redundant(&root.wt, &rel, &name, |volume, inode| {
+                            peers.get(&(*tree, volume, inode)).copied()
+                        })?
+                    {
                         if !dry_run {
                             let (parent, leaf) = split(&root.wt, &rel)?;
                             parent.unlink(&leaf)?;
@@ -481,25 +502,60 @@ impl LocalRepository {
         Ok(report)
     }
 
-    /// Whether a private reshare entry holds exactly the bytes named by its
-    /// digest suffix, so deleting it loses nothing.
-    fn redundant(&self, wt: &Anchor, rel: &[u8], name: &[u8]) -> Result<bool, Error> {
-        if name.starts_with(RECOVERED) {
+    // The same private name can hold the clone before exchange or the
+    // original afterwards. A digest alone proves nothing about ownership.
+    // Keep older, unbound names and replacements with a different inode.
+    fn redundant<'a>(
+        &self,
+        wt: &Anchor,
+        rel: &[u8],
+        name: &[u8],
+        peer: impl FnOnce(u64, u128) -> Option<&'a Member>,
+    ) -> Result<bool, Error> {
+        let Some(fields) = name.strip_prefix(b".rgit-reshare-v2-") else {
             return Ok(false);
-        }
-        let Some(hex) = name.rsplit(|&byte| byte == b'-').next() else {
+        };
+        let mut fields = fields.split(|b| *b == b'-');
+        let (Some(original), Some(clone), Some(hex), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             return Ok(false);
         };
         let Ok(expected) = Oid::from_hex(hex) else {
             return Ok(false);
         };
-        if expected.kind() != self.hash() {
-            return Ok(false);
-        }
         let Ok((file, meta)) = wt.open_read(rel) else {
             return Ok(false);
         };
-        Ok(digest_of(&file, meta.len, self.hash())? == Some(expected))
+        let inode = |bytes: &[u8]| u128::from_str_radix(std::str::from_utf8(bytes).ok()?, 16).ok();
+        let (Some(original), Some(clone)) = (inode(original), inode(clone)) else {
+            return Ok(false);
+        };
+        let other = match meta.id.index {
+            id if id == original => clone,
+            id if id == clone => original,
+            _ => return Ok(false),
+        };
+        let Some(target) = peer(meta.id.volume, other) else {
+            return Ok(false);
+        };
+        if original == clone
+            || expected.kind() != self.hash()
+            || meta.len != target.meta.len
+            || parents_of(rel) != parents_of(&target.path)
+        {
+            return Ok(false);
+        }
+        // A matching private file might be the last copy after a crash.
+        // Require the tracked counterpart to still hold those same bytes.
+        let Ok((live, observed)) = wt.open_read(&target.path) else {
+            return Ok(false);
+        };
+        Ok(same_state(&observed, &target.meta)
+            && digest_of(&file, meta.len, self.hash())? == Some(expected)
+            && digest_of(&live, meta.len, self.hash())? == Some(expected)
+            && wt.lstat(&target.path)? == Some(observed)
+            && wt.lstat(rel)? == Some(meta))
     }
 
     fn replace_with_clone(
@@ -595,6 +651,33 @@ impl LocalRepository {
             }
         };
 
+        // A crash before this rename leaves an unbound private entry,
+        // which recovery conservatively retains. Never replace a namesake.
+        let bound = [
+            format!(
+                ".rgit-reshare-v2-{:x}-{:x}-",
+                target.meta.id.index, clone_id.index
+            )
+            .as_bytes(),
+            &digest.to_hex()?,
+        ]
+        .concat();
+        parent.rename_noreplace(&temp, &bound)?;
+        let temp = bound;
+
+        // Both names are externally visible. A writer may change even the
+        // private file while we verify the target, or after the exchange.
+        let clone_matches = || -> Result<bool, Error> {
+            let Ok((file, meta)) = parent.open_read(&temp) else {
+                return Ok(false);
+            };
+            Ok(meta.id == clone_id
+                && meta.len == target.meta.len
+                && digest_of(&file, meta.len, hash)? == Some(digest)
+                && parent.lstat(&temp)? == Some(meta))
+        };
+        let retained =
+            || Outcome::Retained(super::super::branch::join(parents_of(&target.path), &temp));
         // The target must still be the observed file with the grouped bytes.
         let unchanged = (|| {
             let (file, meta) = parent.open_read(&leaf)?;
@@ -604,11 +687,18 @@ impl LocalRepository {
             )
         })();
         if !matches!(unchanged, Ok(true)) {
+            if !clone_matches()? {
+                unchanged?;
+                return Ok(retained());
+            }
             parent.unlink(&temp)?;
             unchanged?;
             return Ok(Outcome::Skipped("changed during reshare"));
         }
         failpoint("worktree.reshare.before-exchange")?;
+        if !clone_matches()? {
+            return Ok(retained());
+        }
         if !parent.exchange(&temp, &leaf)? {
             parent.unlink(&temp)?;
             return Ok(Outcome::Skipped("atomic exchange unsupported"));
@@ -623,22 +713,18 @@ impl LocalRepository {
                     && meta.len == target.meta.len
                     && meta.mtime == target.meta.mtime
                     && digest_of(file, target.meta.len, hash)? == Some(digest)
+                    && parent.lstat(&temp)? == Some(*meta)
             }
             Err(_) => false,
         };
         if !proven {
             // Undo: the displaced entry returns to the target name.
-            if parent.exchange(&temp, &leaf)?
-                && parent.lstat(&temp)?.is_some_and(|meta| meta.id == clone_id)
-            {
+            if parent.exchange(&temp, &leaf)? && clone_matches()? {
                 parent.unlink(&temp)?;
                 parent.sync()?;
                 return Ok(Outcome::Skipped("changed during reshare"));
             }
-            return Ok(Outcome::Retained(super::super::branch::join(
-                parents_of(&target.path),
-                &temp,
-            )));
+            return Ok(retained());
         }
         let (old, _) = displaced?;
         parent.unlink(&temp)?;

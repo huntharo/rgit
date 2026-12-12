@@ -112,10 +112,19 @@ missing. It then replaces each target as follows:
    time changed during that window (an in-place writer), copy its bytes to
    `.rgit-reshare-recovered-<suffix>` and report that file.
 
-A crash leaves at most one private entry per directory. The next run deletes
-it only if its bytes still hash to the digest in its name. Otherwise it
-keeps the entry and reports it. A crashed run also leaves its ledger lock,
-which is never removed automatically.
+Before exchange, reshare renames the private clone without replacement to
+`.rgit-reshare-v2-<original inode>-<clone inode>-<digest>`. Either inode
+can occupy the private name after an interruption. Recovery skips tracked
+names and checks both identities against the private entry and its tracked
+peer in the same directory. Both must still hold the expected bytes.
+An earlier version accepted any name with a matching digest suffix and
+could remove a user file. Older entries and crashes before the binding
+rename now require manual review. A crashed run can also leave its ledger
+lock, which is never removed automatically.
+
+A writer can modify the published clone while a second writer changes the
+displaced file. Rollback restores the displaced file and retains the clone
+under its private name if the clone no longer matches the verified bytes.
 
 ### Sharing ledger
 
@@ -200,4 +209,7 @@ instead of content digest, with the dirty check removed, fails both phases
 because the dry run offers the edit. The gate depends on content hashing,
 not on metadata.
 
-Outstanding: a model-based oracle over reshare interleavings.
+The PWR-616 tests pause around the exchange, change both names, and
+compare both byte images after rollback and a fresh run. They also abort
+at the clone, exchange and ledger cuts and check protected files, lock
+ownership and physical sharing on retry.

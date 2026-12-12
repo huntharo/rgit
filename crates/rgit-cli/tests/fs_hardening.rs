@@ -1345,6 +1345,61 @@ rgit_only!(
     traversal_pause_points
 );
 
+#[cfg(any(unix, windows))]
+fn inspection_fixture(hash: Hash) -> Result<Fixture> {
+    let fx = Fixture::new(hash)?;
+    // Exercise the anchored leaf reads on every invocation. Disable only
+    // this fixture's optional cache before taking the exact snapshot.
+    #[cfg(target_os = "macos")]
+    git(&fx.repo(), &["config", "rgit.apfsGenCache", "never"])?;
+    Ok(fx)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn readonly_inspection_snapshot_includes_no_lazy_apfs_writes() -> Result {
+    use std::{fs::File, os::fd::AsFd, time::UNIX_EPOCH};
+
+    for hash in Hash::ALL {
+        let fx = inspection_fixture(hash)?;
+        if !rgit_fs_macos::is_apfs(File::open(fx.repo())?.as_fd())? {
+            eprintln!("SKIP generation-cache eligibility requires APFS");
+            return Ok(());
+        }
+        // Force the index row's mtime second below the index's own second.
+        // Waiting before status would not change either recorded timestamp.
+        File::options()
+            .write(true)
+            .open(fx.repo().join("top"))?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_500_000_000))?;
+        git(&fx.repo(), &["add", "top"])?;
+        let sidecar = fx.git_dir().join("rgit-apfs-gen");
+        assert!(!sidecar.exists());
+        let baseline = snapshot(&fx.repo())?;
+        let status = || {
+            lifecycle_support::proc::run(fx.s.driver.command(&fx.repo()).args([
+                "status",
+                "--porcelain",
+                "-uall",
+            ]))
+        };
+        ok(&status()?, "read-only inspection")?;
+        assert_preserved(
+            &fx.repo(),
+            &baseline,
+            &snapshot(&fx.repo())?,
+            Preserve::Exact,
+            "inspection fixture",
+        )?;
+
+        // Positive control on exactly the same worktree and index.
+        git(&fx.repo(), &["config", "rgit.apfsGenCache", "auto"])?;
+        ok(&status()?, "generation cache positive control")?;
+        assert!(sidecar.is_file());
+    }
+    Ok(())
+}
+
 /// REQ-FS-006. Pause the read-only public entry points before a handle-relative
 /// operation, then substitute a symlink (Unix) or a junction (Windows).
 #[cfg(any(unix, windows))]
@@ -1354,11 +1409,7 @@ fn readonly_inspection_confines_concurrent_path_swaps() -> Result {
     assert_eq!(filesystem_hardening(), FilesystemHardening::Anchored);
 
     for hash in Hash::ALL {
-        let mut fx = Fixture::new(hash)?;
-        // Keep the whole-repository snapshot strict. Even the status and
-        // diff controls can otherwise publish an optional APFS sidecar.
-        #[cfg(target_os = "macos")]
-        git(&fx.repo(), &["config", "rgit.apfsGenCache", "never"])?;
+        let mut fx = inspection_fixture(hash)?;
         fx.s.model.write(0, b"dir/sub/file", b"real v2\n")?;
         // An unconfined status would miss the tracked change and report the
         // invented file. An unconfined diff would compare the wrong content.

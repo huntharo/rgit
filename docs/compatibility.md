@@ -2198,8 +2198,10 @@ rgit-only behavior; C Git has no equivalent. See
   nothing. Files already shared, as recorded in the non-authoritative
   `rgit-cow-ledger` in the common directory, are not counted again. A live
   run holds `rgit-cow-ledger.lock`. Interrupted runs leave
-  `.rgit-reshare-<suffix>-<digest>` entries, which the next run deletes only
-  after verifying the digest. Anything unproven is kept and reported.
+  `.rgit-reshare-v2-<original inode>-<clone inode>-<digest>` entries.
+  Recovery requires an untracked private name and a tracked peer with
+  the recorded identities and content. It retains and reports older or
+  unproven entries.
   Cleanliness and duplicate grouping hash file content, so a same-size
   `MAP_SHARED` edit is skipped even when `lstat` is unchanged. Native APFS
   live and final-unmap gates cover this.

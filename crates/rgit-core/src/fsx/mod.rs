@@ -106,6 +106,16 @@ pub(crate) struct Anchor {
     inner: Arc<backend::Dir>,
 }
 
+// Debug integration tests count actual anchored operations in a fresh CLI
+// process, including the width of each directory scan. Never emit paths.
+#[cfg(all(feature = "failpoints", debug_assertions))]
+fn observe_io(operation: &str, work: usize) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("RGIT_TEST_COUNT_IO").is_some()) {
+        eprintln!("rgit-test-io {operation} {work}");
+    }
+}
+
 impl Anchor {
     /// Open `path` as the anchor for `root`. The root path itself is resolved
     /// once (it may legitimately be reached through a symlink, as C Git
@@ -140,6 +150,8 @@ impl Anchor {
     /// Descend to a subdirectory without following symlinks. A missing,
     /// non-directory or symlinked component is an error.
     pub(crate) fn sub(&self, rel: &[u8]) -> Result<Self, Error> {
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        observe_io("sub", 1);
         Ok(Self {
             root: self.root,
             inner: Arc::new(self.inner.sub(rel)?),
@@ -176,6 +188,8 @@ impl Anchor {
     }
 
     pub(crate) fn lstat(&self, rel: &[u8]) -> Result<Option<Meta>, Error> {
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        observe_io("lstat", 1);
         self.inner.lstat(rel)
     }
 
@@ -183,6 +197,8 @@ impl Anchor {
     /// never block, and the returned [`Meta`] describes the opened handle.
     /// Anything but a regular file is refused.
     pub(crate) fn open_read(&self, rel: &[u8]) -> Result<(File, Meta), Error> {
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        observe_io("open_read", 1);
         self.inner.open_read(rel)
     }
 
@@ -192,19 +208,27 @@ impl Anchor {
 
     /// Entries of a directory (excluding `.`/`..`), not following symlinks.
     pub(crate) fn read_dir(&self, rel: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
-        self.inner.read_dir(rel)
+        let entries = self.inner.read_dir(rel)?;
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        observe_io("scan", entries.len() + 1);
+        Ok(entries)
     }
 
     /// Entry names and types, like `read_dir`, but a regular file's
     /// `executable` flag is unspecified: backends that report entry types
     /// avoid a per-entry stat.
     pub(crate) fn read_dir_types(&self, rel: &[u8]) -> Result<Vec<(Vec<u8>, Kind)>, Error> {
-        self.inner.read_dir_types(rel)
+        let entries = self.inner.read_dir_types(rel)?;
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        observe_io("scan", entries.len() + 1);
+        Ok(entries)
     }
 
     /// Create a new file exclusively (fails if anything exists, including a
     /// dangling symlink) with Unix permission bits `mode`.
     pub(crate) fn create_new(&self, rel: &[u8], mode: u32) -> Result<File, Error> {
+        #[cfg(all(feature = "failpoints", debug_assertions))]
+        observe_io("create_new", 1);
         self.inner.create_new(rel, mode)
     }
 
