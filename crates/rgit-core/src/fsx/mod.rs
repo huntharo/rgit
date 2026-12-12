@@ -140,6 +140,11 @@ impl Anchor {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn git_entry_owned_by(&self, uid: u32) -> Result<bool, Error> {
+        self.inner.git_entry_owned_by(uid)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn owned_by(&self, uid: u32) -> Result<bool, Error> {
         self.inner.owned_by(uid)
     }

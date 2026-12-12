@@ -40,6 +40,7 @@ pub enum Error {
     Io(std::io::Error),
     Kernel(rgit_kernel::KernelError),
     NotRepository(PathBuf),
+    DubiousOwnership(PathBuf),
     UnsupportedFormat(i64),
     UnsupportedExtension(Vec<u8>),
     Unsupported(&'static str),
@@ -69,6 +70,11 @@ impl fmt::Display for Error {
             Self::Filesystem(err) => err.fmt(f),
             Self::Io(err) => err.fmt(f),
             Self::Kernel(err) => write!(f, "invalid Git data: {err:?}"),
+            Self::DubiousOwnership(path) => write!(
+                f,
+                "detected dubious ownership in repository at '{}'",
+                path.display()
+            ),
             Self::NotRepository(path) => write!(f, "no repository found from {}", path.display()),
             Self::UnsupportedFormat(version) => {
                 write!(f, "unsupported repository format {version}")
