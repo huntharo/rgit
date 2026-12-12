@@ -31,7 +31,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
-| `rgit add [-u\|-A] [-f] [--renormalize] [--pathspec-from-file=<file> [--pathspec-file-nul]] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. `--renormalize` restages tracked paths through the current clean conversion, including CRLF text that `-u` would keep; like C Git it needs a pathspec unless `-u` is given. `--pathspec-from-file` reads one pathspec per line (C-quoted lines are decoded, a CR before LF is dropped; `-` is standard input) or NUL-separated names with `--pathspec-file-nul`, and refuses pathspec arguments, `-p` and empty entries as C Git does. |
+| `rgit add [-n] [-u\|-A] [-f] [--renormalize] [--pathspec-from-file=<file> [--pathspec-file-nul]] [--] [<pathspec>...]` | Stage files or directories selected by [pathspecs](#pathspecs) relative to `-C`. With no path arguments, `-u` stages tracked changes and `-A` also stages untracked paths throughout the repository. `-f` includes ignored paths. Explicit ignored paths exit 1. `--renormalize` restages tracked paths through the current clean conversion, including CRLF text that `-u` would keep; like C Git it needs a pathspec unless `-u` is given. `--pathspec-from-file` reads one pathspec per line (C-quoted lines are decoded, a CR before LF is dropped; `-` is standard input) or NUL-separated names with `--pathspec-file-nul`, and refuses pathspec arguments, `-p` and empty entries as C Git does. |
 | `rgit commit [-q] [-a/--all] [-m <message>...] [--allow-empty]` | Commit the index on HEAD's branch, an unborn branch or a detached HEAD. `-a` also stages tracked modifications and deletions. Without a message, use the configured editor. Prints `[<branch> (root-commit) <abbrev>] <subject>`. |
 | `rgit -C <directory> merge [--ff\|--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [--no-commit] [--allow-unrelated-histories] [--log[=<n>]] [-m <message>\|-F <file>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` / `merge --quit` | Commit the resolved index, restore the original checkout, or forget a stopped rgit merge while preserving the index and worktree. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
@@ -41,7 +41,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit log [-n <count>] [--oneline\|--format=<format>] [--stat\|--name-only\|--name-status\|-p] [--graph] [<revisions>...] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. See [history search](#history-search-and-patch-equivalence). |
 | `rgit show [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>]` | Display one commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
 | `rgit restore [-S/--staged] [-W/--worktree] [-s/--source <tree-ish>] <paths>...` | Restore selected index entries, worktree leaves, or both. |
-| `rgit rm [--cached] [-r] [-f] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
+| `rgit rm [--cached] [-r] [-f] [-n] [-q] [--sparse] [--ignore-unmatch] <paths>...` | Remove tracked files from the index and, by default, the worktree. |
 | `rgit mv [-f] <source> <destination>` | Move one tracked file or directory and its index entries. |
 | `rgit commit --amend [--reset-author] [-q] (--no-edit\|-m <message>...)` | Replace HEAD using the index and the original commit's parents. |
 | `rgit tag [-l [<pattern>...]]\|[-d <names>...]\|[-f] [-a\|-s\|-u <keyid>] [-m <message>] <name> [<target>]` | List, delete, and write lightweight, annotated, or signed tags on files and reftable refs. Listing also accepts `-i`, `--format`, `--sort`, `--merged`, `--no-merged`, `--contains`, `--no-contains` and `--points-at`; the filters imply `-l`. See [reference formats](#reference-formats). |
@@ -654,9 +654,33 @@ PWR-488 adds one byte-preserving pathspec engine (`rgit-core::pathspec`) for
   silently ignores `:(top)../x`). `.git` components refuse instead of matching
   nothing. `attr:` items in `grep` and the diff plumbing commands refuse with
   an unsupported-capability error. `log --follow` requires one literal path.
-  Literal `restore`/`checkout` items matching nothing keep rgit's existing
-  refusal; glob and magic items use C Git's `error: pathspec ... did not match`
-  report.
+  Unmatched restore and checkout items report a pathspec error and exit 1.
+
+### File input, selection and removal (PWR-663)
+
+`add`, `checkout`, `restore`, `rm`, `stash push`, `reset` and `commit` share
+`--pathspec-from-file=<file>` (use `-` for stdin). Lines accept C quoting
+and CRLF. With `--pathspec-file-nul`, records keep quotes and newlines.
+Both forms still interpret pathspec magic. Mixing a file with path
+arguments or patch selection fails before changing repository state.
+Global `--literal-pathspecs`, `--glob-pathspecs`, `--noglob-pathspecs` and
+`--icase-pathspecs` apply the same defaults as their environment settings.
+Bare history queries use a root-relative prefix. With `core.quotePath=false`,
+name listings preserve high bytes and still escape quotes, backslashes
+and control bytes. NUL output always preserves the original bytes.
+
+- A path reset replaces matching index rows from the requested tree and
+  leaves HEAD and worktree files alone. Unmatched items are ignored.
+- A path commit uses worktree content for selected tracked files and HEAD
+  for other paths. `--include` includes other staged content. Both use
+  the existing commit-all recovery journal for the real index. The
+  temporary index for hooks and the committed tree use the selected view.
+- `add -n` and `rm -n` preview changes without publishing them. `rm`
+  skips paths outside the sparse checkout unless given `--sparse`.
+  A selection confined to skipped paths exits 1 unless `--ignore-unmatch`
+  is set. Sparse removal supports full indexes and cone sparse indexes.
+- Standalone `replay` explicitly refuses before external command dispatch.
+  Interactive commit and stash selection remain unsupported.
 
 ## Index, status and diffs
 

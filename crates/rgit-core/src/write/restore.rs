@@ -2,10 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{
-    Error,
-    pathspec::{MatchKind, Pathspecs},
-};
+use crate::{Error, pathspec::Pathspecs};
 
 use super::{
     LockFile,
@@ -21,6 +18,23 @@ impl LocalRepository {
         staged: bool,
         worktree: bool,
         revision: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        self.restore_selected(paths, staged, worktree, revision, false)
+    }
+
+    /// A path reset only replaces matching index rows. HEAD, ORIG_HEAD
+    /// and the worktree stay untouched, including on an unmatched item.
+    pub fn reset_paths(&self, paths: &[Vec<u8>], revision: &[u8]) -> Result<(), Error> {
+        self.restore_selected(paths, true, false, Some(revision), true)
+    }
+
+    fn restore_selected(
+        &self,
+        paths: &[Vec<u8>],
+        staged: bool,
+        worktree: bool,
+        revision: Option<&[u8]>,
+        reset: bool,
     ) -> Result<(), Error> {
         self.preflight()?;
         let worktree = worktree || !staged;
@@ -38,7 +52,7 @@ impl LocalRepository {
             None if staged => self.tree(Some(self.resolve_commit(b"HEAD")?))?,
             None => source.clone(),
         };
-        let paths = select_paths(self, paths, &source, &target)?;
+        let paths = select_paths_inner(self, paths, &source, &target, reset)?;
         let mut new_index = source.clone();
         for path in &paths {
             match target.get(path) {
@@ -96,46 +110,40 @@ pub(super) fn select_paths(
     before: &Tree,
     after: &Tree,
 ) -> Result<BTreeSet<Vec<u8>>, Error> {
-    select_paths_by_kind(repo, specs, before, after).map(|(paths, _)| paths)
+    select_paths_inner(repo, specs, before, after, false)
 }
 
-/// Select tracked paths and report whether any was selected only through a
-/// leading directory (which `rm` refuses without `-r`).
-pub(super) fn select_paths_by_kind(
+fn select_paths_inner(
     repo: &LocalRepository,
     specs: &[Vec<u8>],
     before: &Tree,
     after: &Tree,
-) -> Result<(BTreeSet<Vec<u8>>, bool), Error> {
+    ignore_unmatch: bool,
+) -> Result<BTreeSet<Vec<u8>>, Error> {
     if specs.is_empty() {
         return Err(WorkflowError::Malformed("empty pathspec list").into());
     }
     let compiled = Pathspecs::with_attributes(&repo.store, specs)?;
     let mut hits = vec![false; specs.len()];
     let mut paths = BTreeSet::new();
-    let mut leading = false;
     let candidates: BTreeSet<&Vec<u8>> = before.keys().chain(after.keys()).collect();
     for path in candidates {
-        if let Some(found) = compiled.matches_marking(path, &mut hits)? {
-            leading |= found.kind == MatchKind::Leading;
+        if compiled.matches_marking(path, &mut hits)?.is_some() {
             paths.insert(path.clone());
         }
     }
-    if let Some(item) = compiled.first_unmatched(&hits) {
+    if !ignore_unmatch && let Some(item) = compiled.first_unmatched(&hits) {
         let spec = specs
             .iter()
             .zip(compiled.items())
             .find(|(_, candidate)| *candidate == item)
             .map_or_else(|| item.original.clone(), |(spec, _)| spec.clone());
-        if item.is_plain() && !item.has_wildcards() {
-            return Err(WorkflowError::ChangedPath(spec).into());
-        }
         return Err(Error::Other(Box::new(PathspecNoMatch(spec))));
     }
-    Ok((paths, leading))
+    Ok(paths)
 }
 
-/// A magic or glob pathspec selected no tracked path.
+/// A pathspec selected no tracked path.
 #[derive(Debug)]
 pub struct PathspecNoMatch(pub Vec<u8>);
 

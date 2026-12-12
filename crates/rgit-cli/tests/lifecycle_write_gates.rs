@@ -17,7 +17,7 @@ use lifecycle_support::proc::Result;
 // Native APFS shared-mapping gates (macOS only).
 
 #[cfg(target_os = "macos")]
-mod apfs {
+pub(crate) mod apfs {
     use std::fs;
     use std::path::Path;
     use std::process::Command;
@@ -504,7 +504,7 @@ fn native_apfs_live_and_final_unmap_daily_workflows() -> Result {
         for hash in Hash::ALL {
             for reftable in [false, true] {
                 for (args, expected_code) in [
-                    (&["rm", "mapped"][..], 128),
+                    (&["rm", "mapped"][..], 1),
                     (&["restore", "--worktree", "mapped"][..], 0),
                     (&["stash", "push", "-m", "mapped"][..], 0),
                     // PWR-488: the partial (pathspec) stash write path.

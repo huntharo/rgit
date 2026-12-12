@@ -140,12 +140,10 @@ pub(crate) struct AddArgs {
     /// `-u`).
     #[arg(long, conflicts_with = "patch")]
     pub renormalize: bool,
-    /// Read pathspecs from this file (`-` for standard input), one per line
-    /// with C-style quoting, or NUL-separated with `--pathspec-file-nul`.
-    #[arg(long, value_name = "file")]
-    pub pathspec_from_file: Option<OsString>,
-    #[arg(long)]
-    pub pathspec_file_nul: bool,
+    #[command(flatten)]
+    pub file: crate::PathspecFile,
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
     #[arg(required_unless_present_any = [
         "update", "all", "patch", "renormalize", "pathspec_from_file", "pathspec_file_nul",
     ])]
@@ -392,7 +390,7 @@ fn show_ref(repo: &Repository, args: &ShowRefArgs, out: &mut impl Write) -> Resu
     Ok(u8::from(refs.is_empty()))
 }
 
-fn prefix(repo: &Repository, dir: &Path) -> Result<Vec<u8>> {
+pub(crate) fn prefix(repo: &Repository, dir: &Path) -> Result<Vec<u8>> {
     if repo.work_dir().is_some() {
         worktree_prefix(repo, dir)
     } else {
@@ -865,6 +863,8 @@ pub(crate) struct CheckoutArgs {
     #[arg(long)]
     recurse_submodules: bool,
     #[command(flatten)]
+    file: crate::PathspecFile,
+    #[command(flatten)]
     selection: BranchSelection,
     #[arg(long, overrides_with = "no_overlay", conflicts_with = "patch")]
     overlay: bool,
@@ -905,8 +905,36 @@ pub(crate) struct CheckoutArgs {
     pub(crate) paths: Vec<OsString>,
 }
 
+impl CheckoutArgs {
+    pub(crate) fn empty_path_file(&self, paths: &[OsString]) -> bool {
+        self.file.pathspec_from_file.is_some() && paths.is_empty()
+    }
+
+    pub(crate) fn read_paths(&self, directory: &Path) -> Result<std::borrow::Cow<'_, [OsString]>> {
+        let conflict = if self.patch {
+            Some("--patch")
+        } else if self.detach {
+            Some("--detach")
+        } else if self.create.is_some() || self.reset_branch.is_some() || self.orphan.is_some() {
+            Some("branch creation")
+        } else {
+            None
+        };
+        let paths = self.file.read(directory, &self.paths, conflict)?;
+        if self.file.pathspec_from_file.is_some() && paths.is_empty() && !self.operands.is_empty() {
+            return Err("you must specify path(s) to restore".into());
+        }
+        Ok(paths)
+    }
+}
+
 /// Return the post-checkout hook's branch/path indicator.
-pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path, repo: &Repository) -> Result<bool> {
+pub(crate) fn checkout(
+    args: &CheckoutArgs,
+    directory: &Path,
+    repo: &Repository,
+    raw: &[OsString],
+) -> Result<bool> {
     use rgit_core::write::{CheckoutStage, LocalRepository, SwitchTarget};
     let local = LocalRepository::discover_ergonomics(directory)?;
     let mut options = args
@@ -924,11 +952,11 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path, repo: &Repository)
         || args.orphan.is_some()
         || args.detach
         || args.selection.track.is_some();
-    let paths = if args.explicit_separator || !args.paths.is_empty() || branch_mode {
+    let paths = if args.explicit_separator || !raw.is_empty() || branch_mode {
         if args.operands.len() > 1 {
             return Err("only one reference expected".into());
         }
-        &args.paths[..]
+        raw
     } else if let Some(name) = target {
         if local.checkout_is_revision(
             name,
