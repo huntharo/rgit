@@ -12,14 +12,15 @@ use rgit_kernel::oid::{HashKind, ObjectKind, Oid};
 use crate::{
     BStr, Error, GraphLimits, ObjectId, Repository,
     fsx::{Anchor, Kind, Root},
-    rev_list::RevListOptions,
+    rev_list::{MissingAction, ObjectFilter, RevListOptions},
     store::{
         self, loose, midx,
         odb::{Object, ObjectDatabase, ReadSession},
         pack::{
             MAX_PACK_OBJECTS, MAX_STREAM_PACK, StreamIndex, index_stream,
             transfer::{
-                IndexedPack, encode_index, index_ids, index_pack, index_pack_from, verify_pack,
+                IndexedPack, encode_index_with_limit, index_ids, index_pack, index_pack_from,
+                reformat_index, verify_pack,
             },
             write::{HEADER, PackWriter},
         },
@@ -67,6 +68,11 @@ pub struct VerifiedRecord {
 #[derive(Default)]
 pub struct PackOptions {
     pub revisions: bool,
+    pub stdin_packs: bool,
+    pub incremental: bool,
+    pub filter: Option<ObjectFilter>,
+    pub missing: MissingAction,
+    pub offset_limit: Option<u32>,
     pub all: bool,
     pub delta_base_offset: bool,
     pub no_reuse_delta: bool,
@@ -176,6 +182,18 @@ impl Repository {
         strict: bool,
         fix_thin: bool,
     ) -> Result<ObjectId, Error> {
+        self.index_pack_stream_with_limit(input, pack, index, strict, fix_thin, None)
+    }
+
+    pub fn index_pack_stream_with_limit(
+        &self,
+        input: impl Read,
+        pack: Option<&Path>,
+        index: Option<&Path>,
+        strict: bool,
+        fix_thin: bool,
+        offset_limit: Option<u32>,
+    ) -> Result<ObjectId, Error> {
         let storage = Storage::open(self)?;
         preflight(&storage)?;
         if let Some(path) = pack {
@@ -187,7 +205,7 @@ impl Repository {
         let received = Quarantine::new(&storage.objects).map_err(boxed)?;
         ingest(&received, input)?;
         let thickened;
-        let (stage, result) = match fix_thin
+        let (stage, mut result) = match fix_thin
             .then(|| self.thicken(&storage, &received))
             .transpose()?
             .flatten()
@@ -211,6 +229,7 @@ impl Repository {
                 (&received, result)
             }
         };
+        result.index = reformat_index(result.hash, result.index, offset_limit)?;
         if let Some(pack) = pack {
             let default_idx = pack.with_extension("idx");
             publish_pair(
@@ -417,11 +436,16 @@ impl Repository {
                 "pack-objects --thin without --revs",
             ));
         }
-        let excluded: Vec<&[u8]> = lines
+        let mut excluded = lines
             .clone()
             .filter_map(|line| line.strip_prefix(b"^"))
-            .collect();
-        let ids: BTreeSet<_> = if options.revisions || options.all {
+            .peekable();
+        let mut ids: BTreeSet<_> = if options.stdin_packs {
+            self.stdin_pack_ids(
+                args.split(|&byte| byte == b'\n')
+                    .filter(|line| !line.is_empty()),
+            )?
+        } else if options.revisions || options.all {
             let revisions = lines.map(BStr::new).collect::<Vec<_>>();
             self.pack_revision_ids(&revisions, &options)?
         } else {
@@ -435,15 +459,20 @@ impl Repository {
                 })
                 .collect::<Result<_, Error>>()?
         };
+        let db = self.inner.object_database()?;
+        let mut read = ReadSession::new(&db);
+        if options.incremental {
+            for id in read.packed_ids()? {
+                ids.remove(&id);
+            }
+        }
         if ids.len() > MAX_PACK_OBJECTS {
             return Err(store::Error::Limit("pack object count").into());
         }
-        let db = self.inner.object_database()?;
-        let mut read = ReadSession::new(&db);
         let mut data = HEADER.to_vec();
         data.extend_from_slice(&(ids.len() as u32).to_be_bytes());
         let mut writer = PackWriter::new(data, MAX_BUFFERED_PACK);
-        if options.thin && !excluded.is_empty() {
+        if options.thin && excluded.peek().is_some() {
             let mut bases = Vec::new();
             let mut bytes = 0usize;
             let mut seen = BTreeSet::new();
@@ -493,8 +522,48 @@ impl Repository {
         Ok(EncodedPack {
             id: id.into(),
             data,
-            index: encode_index(id, &entries)?,
+            index: encode_index_with_limit(id, &entries, options.offset_limit)?,
         })
+    }
+
+    fn stdin_pack_ids<'a>(
+        &self,
+        lines: impl Iterator<Item = &'a [u8]>,
+    ) -> Result<BTreeSet<Oid>, Error> {
+        let db = self.inner.object_database()?;
+        let packs = ReadSession::new(&db).physical_pack_inventory(false)?;
+        // Resolve names against the anchored local inventory. Never open a path
+        // supplied on stdin. Deduplicate names before enumerating pack rows.
+        let mut selected = BTreeMap::new();
+        for line in lines {
+            let excluded = line.starts_with(b"^");
+            let name = line.strip_prefix(b"^").unwrap_or(line);
+            let stem = name
+                .strip_suffix(b".pack")
+                .ok_or(Error::UnsupportedCapability("expected pack name"))?;
+            let index = [stem, b".idx"].concat();
+            if !packs.contains_key(&index) {
+                return Err(Error::UnsupportedCapability("unknown input pack"));
+            }
+            selected
+                .entry(index)
+                .and_modify(|skip: &mut bool| *skip |= excluded)
+                .or_insert(excluded);
+        }
+        let mut ids = BTreeSet::new();
+        for (index, skip) in &selected {
+            if !skip {
+                ids.extend(packs[index].keys().copied());
+            }
+        }
+        for (index, skip) in selected {
+            if skip {
+                for id in packs[&index].keys() {
+                    ids.remove(id);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     fn pack_revision_ids(
@@ -503,6 +572,8 @@ impl Repository {
         options: &PackOptions,
     ) -> Result<BTreeSet<Oid>, Error> {
         if !options.no_bitmap
+            && options.filter.is_none()
+            && options.missing == MissingAction::Error
             && let Some(objects) = self.pack_bitmap_ids(revisions, options.all)?
         {
             return Ok(objects.into_iter().map(|(_, id)| id).collect());
@@ -511,6 +582,8 @@ impl Repository {
             revisions,
             &RevListOptions {
                 all: options.all,
+                filter: options.filter.clone(),
+                missing: options.missing,
                 objects: true,
                 ..RevListOptions::default()
             },
@@ -723,6 +796,16 @@ pub fn index_pack_file(
     index: &Path,
     strict: bool,
 ) -> Result<ObjectId, Error> {
+    index_pack_file_with_limit(repo, pack, index, strict, None)
+}
+
+pub fn index_pack_file_with_limit(
+    repo: Option<&Repository>,
+    pack: &Path,
+    index: &Path,
+    strict: bool,
+    offset_limit: Option<u32>,
+) -> Result<ObjectId, Error> {
     let (pack_dir, pack_name) = explicit(pack)?;
     let (dir, name) = explicit(index)?;
     if pack_dir.id()? == dir.id()? && pack_name.eq_ignore_ascii_case(name) {
@@ -732,7 +815,8 @@ pub fn index_pack_file(
     }
     let (file, old_pack) = pack_dir.open_read(pack_name)?;
     let old_index = dir.lstat(name)?;
-    let result = decode_pack(file, repo, strict)?;
+    let mut result = decode_pack(file, repo, strict)?;
+    result.index = reformat_index(result.hash, result.index, offset_limit)?;
     let mut lock = LockFile::acquire_at(&dir, name)?;
     lock.write_all(&result.index)?;
     lock.sync_content()?;

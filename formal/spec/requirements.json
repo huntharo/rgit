@@ -3877,6 +3877,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_names_broken_links_like_c_git"
     },
+    "REQ-OBJ-902": {
+      "statement": "Both object formats produce C Git's v2 index bytes at a forced 64-bit offset threshold and reject damaged pack records.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::forced_large_offsets_and_corruption"
+    },
+    "REQ-OBJ-903": {
+      "statement": "Revision packing rejects a missing parent without publishing a pack or its index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::absent_parent_aborts_before_publication"
+    },
+    "REQ-OBJ-904": {
+      "statement": "Filtered revision packs have the same object membership as C Git with an existing bitmap, including depth and blob size boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::filtered_pack_membership_matches_git"
+    },
+    "REQ-OBJ-905": {
+      "statement": "Multi-pack bitmap queries honor a separate reverse index and fsck rejects duplicate positions even with a valid checksum.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::external_reverse_index_controls_bitmap_order"
+    },
+    "REQ-OBJ-906": {
+      "statement": "Bitmap queries and fsck accept C Git pseudo merges alongside a lookup table and reject malformed extension lengths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::pseudo_merge_and_lookup_extensions_coexist"
+    },
+    "REQ-OBJ-907": {
+      "statement": "Post-2038 commit times and overflowing corrected-date offsets match C Git's graph bytes and revision timestamps.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::timestamp_high_bits_and_corrected_date_overflow"
+    },
+    "REQ-OBJ-908": {
+      "statement": "Foreground auto GC respects disabled thresholds and aggressive pruning preserves the largest pack, refs and reachable objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::auto_gc_prune_aggressive_and_keep_largest"
+    },
+    "REQ-OBJ-909": {
+      "statement": "Loose-object, pack-refs, incremental repack, commit-graph and GC maintenance tasks preserve C Git reachability on files and reftable repositories.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p0_matrix.rs::maintenance_tasks_retain_refs_and_reachability"
+    },
     "REQ-WRITE-950": {
       "statement": "Fsck --lost-found writes the same lost-found files as C Git.",
       "tier": "os_oracle",

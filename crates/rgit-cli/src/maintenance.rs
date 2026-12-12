@@ -56,13 +56,20 @@ pub(crate) struct Gc {
     no_prune: bool,
     #[arg(long)]
     keep_largest_pack: bool,
-    #[arg(long = "quiet")]
+    #[arg(short = 'q', long = "quiet")]
     _quiet: bool,
+    /// GC already runs in the foreground.
+    #[arg(long = "no-detach")]
+    _no_detach: bool,
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Maintenance {
     Run {
+        #[arg(long = "quiet")]
+        _quiet: bool,
+        #[arg(long = "no-detach")]
+        _no_detach: bool,
         #[arg(long)]
         auto: bool,
         #[arg(long = "task", value_enum)]
@@ -318,7 +325,7 @@ pub(crate) fn run(
             })?;
             0
         }
-        MaintenanceCommand::Maintenance(Maintenance::Run { auto, tasks }) => {
+        MaintenanceCommand::Maintenance(Maintenance::Run { auto, tasks, .. }) => {
             let tasks = tasks.iter().copied().map(Task::from).collect::<Vec<_>>();
             let mut transport = crate::transport_options(directory, None)?;
             transport.config_overrides = Some(overrides.to_vec());
