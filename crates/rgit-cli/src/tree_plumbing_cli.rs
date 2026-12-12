@@ -72,6 +72,8 @@ pub struct WriteTreeArgs {
 
 #[derive(Args)]
 pub struct ReadTreeArgs {
+    #[command(flatten)]
+    recursion: crate::submodule_cli::Recursion,
     #[arg(short = 'n', long)]
     dry_run: bool,
     #[arg(long, conflicts_with_all = ["reset", "merge", "prefix", "update"])]
@@ -314,11 +316,12 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
             } else {
                 ReadTreeMode::Replace
             };
-            repo()?.read_tree_with_dry_run(
+            repo()?.read_tree_with_submodules(
                 mode,
                 &bytes(&args.revisions)?,
                 args.update,
                 args.dry_run,
+                args.recursion.recurse_submodules,
             )?;
             0
         }

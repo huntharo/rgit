@@ -21,7 +21,9 @@ pub use remote::{
 pub(crate) mod quarantine;
 pub mod server;
 mod shallow;
-pub use push::{Lease, PushOptions, PushOutcome, PushRef, PushStatus, push, push_with};
+pub use push::{
+    Lease, PushOptions, PushOutcome, PushRef, PushStatus, PushSubmodules, push, push_with,
+};
 pub(crate) use quarantine::links as object_links;
 pub use shallow::ShallowCut;
 mod transfer;
@@ -201,6 +203,8 @@ pub struct SshCredential {
 
 #[derive(Default)]
 pub struct Options {
+    /// Recurse into active checkouts during fetch or pull.
+    pub recurse_submodules: bool,
     pub cancellation: Cancellation,
     /// Ordered options sent to the remote service.
     pub server_options: Vec<Vec<u8>>,
@@ -269,6 +273,18 @@ pub struct RemoteRefs {
 
 /// Restricts reftable discovery to operations that understand its ref backend.
 pub struct TransportRepository(Repository);
+
+impl Options {
+    fn for_module(&self, worktree: PathBuf) -> Self {
+        Self {
+            directory: Some(worktree),
+            cancellation: self.cancellation.clone(),
+            config_overrides: self.config_overrides.clone(),
+            https_roots: self.https_roots.clone(),
+            ..Self::default()
+        }
+    }
+}
 
 impl TransportRepository {
     pub fn discover(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {

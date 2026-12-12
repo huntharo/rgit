@@ -43,6 +43,8 @@ pub(crate) struct ShowRefArgs {
 // run on 256 KiB threads.
 #[derive(Args)]
 pub(crate) struct LsFilesArgs {
+    #[arg(long)]
+    recurse_submodules: bool,
     #[arg(short, long)]
     cached: bool,
     #[arg(short, long)]
@@ -232,6 +234,7 @@ fn ls_files(
         .collect::<Result<Vec<_>>>()?;
     let rows = repo.list_files(
         &FileSelection {
+            recurse_submodules: args.recurse_submodules,
             cached: args.cached,
             others: args.others,
             ignored: args.ignored,
@@ -433,6 +436,8 @@ pub(crate) fn relative(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     "delete", "force_delete", "move_branch", "set_upstream_to", "unset_upstream", "show_current",
 ])))]
 pub(crate) struct BranchArgs {
+    #[arg(long,conflicts_with_all=["branch_action","copy","force_copy","force_move","list","edit_description"])]
+    recurse_submodules: bool,
     #[command(flatten)]
     color: crate::terminal::ColorArgs,
     #[arg(short = 'd', long)]
@@ -724,7 +729,11 @@ pub(crate) fn branch(
             [name, start] => (*name, *start),
             _ => return Err("branch creation accepts one name and an optional start point".into()),
         };
-        local()?.create_branch_ergonomic(name, start)?;
+        if args.recurse_submodules {
+            Repository::discover_queries(directory)?.branch_with_submodules(name, start)?;
+        } else {
+            local()?.create_branch_ergonomic(name, start)?;
+        }
         0
     };
     out.flush()?;
@@ -836,6 +845,7 @@ impl BranchSelection {
             merge,
             overwrite_ignored,
             ignore_other_worktrees: false,
+            recurse_submodules: false,
             guess: (self.guess || self.no_guess).then_some(self.guess),
             track: match self.track {
                 Some(TrackMode::Direct) => CheckoutTracking::Direct,
@@ -852,6 +862,8 @@ impl BranchSelection {
     "create", "reset_branch", "detach", "ours", "theirs", "orphan",
 ])))]
 pub(crate) struct CheckoutArgs {
+    #[arg(long)]
+    recurse_submodules: bool,
     #[command(flatten)]
     selection: BranchSelection,
     #[arg(long, overrides_with = "no_overlay", conflicts_with = "patch")]
@@ -897,9 +909,10 @@ pub(crate) struct CheckoutArgs {
 pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path, repo: &Repository) -> Result<bool> {
     use rgit_core::write::{CheckoutStage, LocalRepository, SwitchTarget};
     let local = LocalRepository::discover_ergonomics(directory)?;
-    let options = args
+    let mut options = args
         .selection
         .options(args.force, args.merge, !args.no_overwrite_ignore);
+    options.recurse_submodules = args.recurse_submodules;
     let mut target = args
         .operands
         .first()
@@ -932,6 +945,9 @@ pub(crate) fn checkout(args: &CheckoutArgs, directory: &Path, repo: &Repository)
         &[]
     };
     if !paths.is_empty() {
+        if args.recurse_submodules {
+            return Err("recursive checkout of individual paths is unsupported".into());
+        }
         if branch_mode
             || (target.is_some()
                 && (args.ours || args.theirs || args.merge || args.conflict.is_some()))

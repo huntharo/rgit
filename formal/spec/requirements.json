@@ -4429,6 +4429,24 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::racy_refresh_smudges_dirty_entries"
     },
+    "REQ-IDX-913": {
+      "statement": "read-tree --reset -u records the target gitlink without changing its checkout unless recursion is requested.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch1.rs::read_tree_moves_index_leaving_module_alone"
+    },
+    "REQ-IDX-915": {
+      "statement": "Recursive ls-files expands populated child indexes, preserves stage records and matches pathspecs against prefixed paths.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch1.rs::recursive_index_paths_and_stages"
+    },
+    "REQ-IDX-916": {
+      "statement": "Indexed gitlink patch application verifies the recorded preimage and stages the foreign commit without changing the checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch1.rs::apply_index_changes_gitlink_without_checkout"
+    },
     "REQ-WRITE-590": {
       "statement": "am three-way fallback, keep-cr, scissors, signoff, message-id and empty-patch handling reach C Git's commits, stages and files on both hashes and ref backends.",
       "tier": "os_oracle",

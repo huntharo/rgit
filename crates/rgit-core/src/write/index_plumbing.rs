@@ -133,6 +133,17 @@ impl Repository {
         update_worktree: bool,
         dry_run: bool,
     ) -> Result<(), Error> {
+        self.read_tree_with_submodules(mode, revisions, update_worktree, dry_run, false)
+    }
+
+    pub fn read_tree_with_submodules(
+        &self,
+        mode: ReadTreeMode<'_>,
+        revisions: &[Vec<u8>],
+        update_worktree: bool,
+        dry_run: bool,
+        recursive: bool,
+    ) -> Result<(), Error> {
         let valid_count = match mode {
             ReadTreeMode::Empty => revisions.is_empty(),
             ReadTreeMode::Merge => (1..=3).contains(&revisions.len()),
@@ -223,13 +234,7 @@ impl Repository {
             if reset {
                 affected.extend(after.keys().cloned());
             }
-            if affected.iter().any(|path| {
-                before
-                    .get(path)
-                    .into_iter()
-                    .chain(after.get(path))
-                    .any(|leaf| leaf.mode == 0o160000)
-            }) || state.entries.iter().any(|row| {
+            if state.entries.iter().any(|row| {
                 affected.contains(&row.path)
                     && (row.assume_valid || row.skip_worktree || row.intent_to_add)
             }) {
@@ -243,7 +248,9 @@ impl Repository {
                 plan.refuse_untracked_overwrites(&before)?;
             }
             let donors = super::cow::Donors::discover(&local, wt, true, &after)?;
-            Some((wt, plan, donors))
+            let children =
+                super::submodule::checkout_children(recursive.then_some(self), &after, reset)?;
+            Some((wt, plan, donors, children, reset))
         } else {
             None
         };
@@ -263,7 +270,8 @@ impl Repository {
         let lock = prepare(&anchors.git, &snapshot, &bytes)?;
         failpoint("read-tree.before-worktree")?;
         confirm(&anchors.git, &snapshot, &lock)?;
-        if let Some((wt, checkout, donors)) = checkout {
+        if let Some((wt, checkout, donors, children, reset)) = checkout {
+            super::submodule::project_children(&children, reset)?;
             checkout.apply(wt, donors.as_ref())?;
             let finish = || {
                 failpoint("read-tree.after-worktree")?;

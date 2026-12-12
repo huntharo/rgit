@@ -99,6 +99,50 @@ struct Roots<'a> {
 }
 
 impl Repository {
+    pub fn branch_with_submodules(&self, name: &[u8], start: &[u8]) -> Result<(), Error> {
+        if !self
+            .config_bool("submodule.propagateBranches")?
+            .unwrap_or(false)
+        {
+            return Err(Error::UnsupportedCapability(
+                "branch recursion requires submodule.propagateBranches",
+            ));
+        }
+        let mut plans = Vec::new();
+        self.plan_branches(name, start, 0, &mut plans)?;
+        for (local, id) in plans {
+            local.create_branch_ergonomic(name, id.to_string().as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn plan_branches(
+        &self,
+        name: &[u8],
+        start: &[u8],
+        depth: usize,
+        plans: &mut Vec<(LocalRepository, ObjectId)>,
+    ) -> Result<(), Error> {
+        check_depth(depth)?;
+        let local = anchored_local(self)?;
+        local.preflight()?;
+        let id = ObjectId::from(local.resolve_commit(start)?);
+        local.preflight_new_branch(&super::branch::branch_name(name)?)?;
+        let target = tree(self, id)?;
+        for module in self.submodule_populated()? {
+            if let Some(pin) = target.get(&module.path).filter(|pin| pin.mode == GITLINK) {
+                module.repo.plan_branches(
+                    name,
+                    ObjectId::from(pin.oid).to_string().as_bytes(),
+                    depth + 1,
+                    plans,
+                )?;
+            }
+        }
+        plans.push((local, id));
+        Ok(())
+    }
+
     fn module_roots(&self) -> Result<Roots<'_>, Error> {
         self.inspection_execution_policy()?;
         if self.inner.worktree_config().is_some() {
@@ -1072,6 +1116,16 @@ fn absorbed_child(roots: &Roots<'_>, module: &Module) -> Result<Option<Repositor
     Ok(Some(child))
 }
 
+pub(super) fn ensure_gitlink(wt: &Anchor, path: &[u8]) -> Result<(), Error> {
+    let (parent, name) = ensure_parent(wt, path)?;
+    if parent.mkdir(&name)? {
+        parent.sync()?;
+    } else {
+        parent.sub(&name)?;
+    }
+    Ok(())
+}
+
 fn ensure_parent(root: &Anchor, path: &[u8]) -> Result<(Anchor, Vec<u8>), Error> {
     let (parent, leaf) = path
         .iter()
@@ -1311,6 +1365,55 @@ fn tree(repo: &Repository, id: ObjectId) -> Result<Tree, Error> {
         .collect())
 }
 
+pub(super) fn checkout_children(
+    repo: Option<&Repository>,
+    target: &Tree,
+    force: bool,
+) -> Result<Vec<(Repository, ObjectId)>, Error> {
+    let mut plans = Vec::new();
+    if let Some(repo) = repo {
+        repo.plan_checkouts(target, force, 0, &mut plans)?;
+    }
+    Ok(plans)
+}
+
+impl Repository {
+    fn plan_checkouts(
+        &self,
+        target: &Tree,
+        force: bool,
+        depth: usize,
+        plans: &mut Vec<(Repository, ObjectId)>,
+    ) -> Result<(), Error> {
+        check_depth(depth)?;
+        self.checkout_roots()?;
+        for module in self.submodule_populated()? {
+            let pin = target
+                .get(&module.path)
+                .filter(|pin| pin.mode == GITLINK)
+                .ok_or(Error::UnsupportedCapability(
+                    "recursive removal of a populated module",
+                ))?;
+            let child = module.repo;
+            let id = ObjectId::from(pin.oid);
+            let next = tree(&child, id)?;
+            if !force && child.inner.head_id()? != Some(pin.oid) {
+                require_clean(&child, depth)?;
+            }
+            child.plan_checkouts(&next, force, depth + 1, plans)?;
+            plans.push((child, id));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn project_children(plans: &[(Repository, ObjectId)], force: bool) -> Result<(), Error> {
+    for (child, id) in plans {
+        project(child, *id, true, force, false)?;
+    }
+    Ok(())
+}
+
 fn project(
     repo: &Repository,
     id: ObjectId,
@@ -1404,10 +1507,7 @@ fn project(
         checkout.apply(wt, None)?;
         for (path, leaf) in &target {
             if leaf.mode == GITLINK {
-                let (parent, name) = ensure_parent(wt, path)?;
-                if parent.mkdir(&name)? {
-                    parent.sync()?;
-                }
+                ensure_gitlink(wt, path)?;
             }
         }
         index.publish_synced()
