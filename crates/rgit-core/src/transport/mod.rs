@@ -26,7 +26,7 @@ pub(crate) use quarantine::links as object_links;
 pub use shallow::ShallowCut;
 mod transfer;
 pub(crate) fn approve_submodule_remote(repo: &Repository, url: &[u8]) -> Result<(), Error> {
-    approve(Some(repo), url, false, &Options::default()).map(|_| ())
+    approve(Some(repo), url, SshService::Upload, &Options::default()).map(|_| ())
 }
 pub(crate) use local::path as submodule_remote_path;
 pub use transfer::{
@@ -214,6 +214,9 @@ pub struct Options {
     pub http_credential_origin: Option<String>,
     /// Explicit DER trust anchors. An empty list uses the platform trust store.
     pub https_roots: Vec<Vec<u8>>,
+    /// Operator-selected remote SSH services, never local programs.
+    pub upload_pack: Option<Vec<u8>>,
+    pub receive_pack: Option<Vec<u8>>,
     pub ssh_credential: Option<SshCredential>,
     pub ssh_runner: Option<Box<dyn SshRunner>>,
     pub credential_runner: Option<Box<dyn CredentialRunner>>,
@@ -365,18 +368,33 @@ pub fn ls_remote(
 ) -> Result<RemoteRefs, Error> {
     let outcome = (|| {
         let repo = repository.map(|repo| &repo.0);
-        let (url, _) = approve(repo, remote, false, options)?;
-        local::Peer::open(&url, options, repo)?.list()
+        let Approved {
+            url, executable, ..
+        } = approve(repo, remote, SshService::Upload, options)?;
+        local::Peer::open(&url, executable, options, repo)?.list()
     })();
     options.cancellation.finish(outcome)
 }
 
-pub(crate) fn approve(
+struct Approved {
+    url: Vec<u8>,
+    named: Option<Vec<u8>>,
+    executable: Option<Vec<u8>>,
+}
+
+fn pack_setting(entry: &crate::store::config::Entry) -> bool {
+    entry.section.as_ref() == b"remote"
+        && entry.subsection.is_some()
+        && matches!(entry.name.as_slice(), b"uploadpack" | b"receivepack")
+}
+
+fn approve(
     repo: Option<&Repository>,
     remote: &[u8],
-    push: bool,
+    service: SshService,
     options: &Options,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+) -> Result<Approved, Error> {
+    let push = service == SshService::Receive;
     if options.server_options.len() > 256
         || options.server_options.iter().any(|option| {
             option.len() > 4096
@@ -441,6 +459,40 @@ pub(crate) fn approve(
     let endpoint = rewritten.as_deref().unwrap_or(raw);
     let external_ssh = check_endpoint(endpoint, options)?;
     check_protocol(&entries, endpoint, push)?;
+    let named = url.or(push_url).map(|_| remote.to_vec());
+    let (explicit, key): (_, &[u8]) = match service {
+        SshService::Upload => (options.upload_pack.as_ref(), b"uploadpack"),
+        SshService::Receive => (options.receive_pack.as_ref(), b"receivepack"),
+        SshService::Archive => (None, b""),
+    };
+    let mut executable = explicit.cloned();
+    if executable.is_none()
+        && named.is_some()
+        && !key.is_empty()
+        && let Some(index) = entries.iter().rposition(|entry| {
+            pack_setting(entry) && entry.subsection.as_deref() == Some(remote) && entry.name == key
+        })
+    {
+        let protected = stack
+            .as_ref()
+            .is_some_and(|settings| settings[index].protected());
+        if !protected {
+            let safe =
+                crate::store::config_stack::safe_directories(stack.as_deref().unwrap_or_default())?;
+            if !repo
+                .ok_or(Refusal::UntrustedRepository)?
+                .execution_trusted(&safe)?
+            {
+                return Err(Refusal::UntrustedRepository.into());
+            }
+        }
+        executable = Some(entries[index].value.clone().unwrap_or_default());
+    }
+    if executable.is_some() && !ssh::is_ssh(endpoint) {
+        return Err(Error::Protocol(
+            "remote pack executable overrides require SSH",
+        ));
+    }
     if let Some(stack) = &stack {
         let credential = options.credential_runner.is_some()
             && matches!(
@@ -455,6 +507,9 @@ pub(crate) fn approve(
                 continue;
             };
             match reason {
+                // Pack service settings are consumed only by the selected
+                // named SSH remote above. Other helpers remain forbidden.
+                Refusal::RemoteHelper if pack_setting(entry) => {}
                 Refusal::ConfigInclude => {}
                 Refusal::Hooks => {}
                 // LFS metadata has no transport action. Only the destination's
@@ -492,7 +547,11 @@ pub(crate) fn approve(
     } else if let Some(repo) = repo {
         check_repository_config(repo, external_ssh, false)?;
     }
-    Ok((endpoint.to_vec(), url.or(push_url).map(|_| remote.to_vec())))
+    Ok(Approved {
+        url: endpoint.to_vec(),
+        named,
+        executable,
+    })
 }
 
 /// The name Git's `protocol.<name>.allow` uses for an approved endpoint.
@@ -660,6 +719,7 @@ fn check_configuration(repo: &Repository, external_ssh: bool) -> Result<(), Erro
 fn check_repository_config(repo: &Repository, external_ssh: bool, peer: bool) -> Result<(), Error> {
     for entry in configuration(repo) {
         if let Some(reason) = config_refusal(entry)
+            && (peer || !pack_setting(entry))
             && !(reason == Refusal::Filter && (peer || entry.section.as_ref() == b"lfs"))
             && !(reason == Refusal::ExternalSsh && external_ssh && entry.subsection.is_none())
         {

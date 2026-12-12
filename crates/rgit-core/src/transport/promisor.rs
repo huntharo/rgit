@@ -508,9 +508,11 @@ fn retrieve(
     missing: &BTreeSet<Oid>,
     options: &Options,
 ) -> Result<(), Error> {
-    let (url, _) = approve(Some(repo), name, false, options)?;
+    let super::Approved {
+        url, executable, ..
+    } = approve(Some(repo), name, super::SshService::Upload, options)?;
     let root = preflight(repo)?;
-    let mut peer = Peer::open(&url, options, Some(repo))?;
+    let mut peer = Peer::open(&url, executable, options, Some(repo))?;
     let cancel = peer.cancel();
     let destination = repo.inner.local_object_database()?;
     // Bound the pkt-line request even when the caller batches a large checkout.

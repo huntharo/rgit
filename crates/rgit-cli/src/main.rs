@@ -544,12 +544,21 @@ struct LsRemoteArgs {
 
 #[derive(Args)]
 struct ServerOptions {
+    /// Remote SSH upload service.
+    #[arg(short = 'u', long, value_name = "PATH")]
+    upload_pack: Option<OsString>,
     #[arg(short = 'o', long = "server-option")]
     values: Vec<OsString>,
 }
 
 impl ServerOptions {
     fn apply(&self, mut options: Options) -> Result<Options> {
+        options.upload_pack = self
+            .upload_pack
+            .as_deref()
+            .map(os_bytes)
+            .transpose()?
+            .map(|b| b.to_vec());
         options.server_options = self
             .values
             .iter()
@@ -654,6 +663,9 @@ struct FetchArgs {
 
 #[derive(Args)]
 struct PushArgs {
+    /// Remote SSH receive service.
+    #[arg(long, value_name = "PATH")]
+    receive_pack: Option<OsString>,
     #[arg(short = 'o', long = "push-option", visible_alias = "server-option")]
     push_options: Vec<OsString>,
     #[arg(long)]
@@ -3154,6 +3166,7 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Push(args)) => {
             let PushArgs {
+                receive_pack,
                 remote,
                 refspecs,
                 no_verify,
@@ -3210,6 +3223,11 @@ fn run_transport(
                 }
             }
             let mut options = transport_options(dir, Some(overrides))?;
+            options.receive_pack = receive_pack
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .map(|b| b.to_vec());
             options.server_options = push_options
                 .iter()
                 .map(|option| os_bytes(option).map(|bytes| bytes.to_vec()))

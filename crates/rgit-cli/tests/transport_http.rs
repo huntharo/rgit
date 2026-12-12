@@ -32,6 +32,7 @@ enum Fault {
     Pack(Vec<u8>),
     Cancel(Cancellation),
     BasicAuth(bool),
+    DropProtocol,
 }
 
 struct BundleFixture {
@@ -254,6 +255,9 @@ fn serve(
         }
         return Ok(());
     }
+    if matches!(*fault.lock().unwrap(), Fault::DropProtocol) {
+        protocol.clear();
+    }
     if native {
         return serve_native(socket, root, method, path, query, &protocol, &data);
     }
@@ -329,7 +333,9 @@ fn serve(
     socket.write_all(headers)?;
     write!(socket, "Content-Length: {}\r\n\r\n", body.len())?;
     match action {
-        Fault::None | Fault::Pack(_) | Fault::BasicAuth(_) => socket.write_all(&body)?,
+        Fault::None | Fault::Pack(_) | Fault::BasicAuth(_) | Fault::DropProtocol => {
+            socket.write_all(&body)?
+        }
         Fault::Corrupt => {
             let pack = body
                 .windows(4)
@@ -376,6 +382,27 @@ fn assert_rgit(path: &Path, args: &[&str]) -> Result {
         "{args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    Ok(())
+}
+
+#[test]
+fn smart_http_legacy_upload_without_protocol_header() -> Result {
+    let source = fixture("sha256")?;
+    let root = source.path();
+    git(root, &["clone", "--bare", ".", "server.git"])?;
+    let server = Server::new(root)?;
+    server.fault(Fault::DropProtocol);
+    let target = root.join("client");
+    assert_rgit(root, &["clone", &server.url, "client"])?;
+    git(root, &["commit", "--allow-empty", "-m", "new tip"])?;
+    git(root, &["push", "server.git", "main"])?;
+    assert_rgit(&target, &["fetch", "origin"])?;
+    assert_eq!(
+        git(root, &["rev-parse", "HEAD"])?.stdout,
+        git(&target, &["rev-parse", "origin/main"])?.stdout
+    );
+    git(&target, &["fsck", "--strict"])?;
+    server.finish();
     Ok(())
 }
 

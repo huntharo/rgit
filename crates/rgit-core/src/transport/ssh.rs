@@ -103,6 +103,7 @@ pub struct SshTarget {
     user: Option<String>,
     port: Option<u16>,
     path: Vec<u8>,
+    executable: Option<Vec<u8>>,
 }
 
 impl SshTarget {
@@ -126,20 +127,33 @@ impl SshTarget {
         service: SshService,
         executable: Option<&[u8]>,
     ) -> Result<Vec<u8>, Error> {
-        let executable = executable.unwrap_or(service.name().as_bytes());
+        let executable = executable
+            .or(self.executable.as_deref())
+            .unwrap_or(service.name().as_bytes());
+        // A remote shell interprets this one SSH argument. Recognize only
+        // the fixed subcommand matching this service, never arbitrary argv.
+        let suffix = match service {
+            SshService::Upload => b" upload-pack".as_slice(),
+            SshService::Receive => b" receive-pack",
+            SshService::Archive => b" upload-archive",
+        };
         let program = executable
-            .strip_suffix(b" upload-archive")
-            .filter(|name| name.rsplit(|&b| b == b'/').next() == Some(b"rgit"))
+            .strip_suffix(suffix)
+            .filter(|path| matches!(path.rsplit(|&b| b == b'/').next(), Some(b"rgit" | b"git")))
             .unwrap_or(executable);
         let name = program.rsplit(|&b| b == b'/').next().unwrap_or_default();
         if name.is_empty()
             || program.starts_with(b"-")
+            || name.contains(&b' ')
+            || program.contains(&b' ') && !program.starts_with(b"/")
+            || program.windows(2).any(|pair| pair == b" -")
             || !program
                 .iter()
-                .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(b))
+                .all(|b| b.is_ascii_alphanumeric() || b"_./- ".contains(b))
             || matches!(
                 name,
                 b"." | b".."
+                    | b"source"
                     | b"eval"
                     | b"exec"
                     | b"env"
@@ -155,7 +169,20 @@ impl SshTarget {
         {
             return Err(Error::Protocol("invalid remote Git executable"));
         }
-        Ok([executable, b" ", &ssh_argv::quote_path(&self.path)?].concat())
+        let quoted;
+        let word = if program.contains(&b' ') {
+            quoted = ssh_argv::quote_path(program)?;
+            quoted.as_slice()
+        } else {
+            program
+        };
+        Ok([
+            word,
+            &executable[program.len()..],
+            b" ",
+            &ssh_argv::quote_path(&self.path)?,
+        ]
+        .concat())
     }
 
     pub(super) fn clone_stem(&self) -> Vec<u8> {
@@ -226,6 +253,7 @@ impl SshTarget {
             port,
             user,
             path,
+            executable: None,
         })
     }
 }
@@ -295,6 +323,7 @@ pub(super) struct Ssh<'a> {
 impl<'a> Ssh<'a> {
     pub(super) fn new(
         url: &[u8],
+        executable: Option<Vec<u8>>,
         options: &'a Options,
         repo: Option<&Repository>,
     ) -> Result<Self, Error> {
@@ -303,7 +332,8 @@ impl<'a> Ssh<'a> {
                 "select either an SSH runner or an in-process credential",
             ));
         }
-        let target = SshTarget::parse(url)?;
+        let mut target = SshTarget::parse(url)?;
+        target.executable = executable;
         let settings = match &options.ssh_runner {
             Some(runner) => match super::config_stack(repo, options)? {
                 Some(stack) => stack_settings(repo, &stack)?,
@@ -324,6 +354,10 @@ impl<'a> Ssh<'a> {
         use_stream: impl FnOnce(&mut dyn SshSession) -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.options.cancellation.check()?;
+        if self.target.executable.is_some() {
+            // Refuse invalid overrides before either SSH adapter can dial.
+            self.target.command(service)?;
+        }
         if let Some(runner) = &self.options.ssh_runner {
             let mut stream = runner.open(
                 &self.target,

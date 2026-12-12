@@ -3361,6 +3361,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/perf_worktree_fd_cache_and_clean.rs::worktree_inspection_rejects_symlinked_parents"
     },
+    "REQ-IDX-990": {
+      "statement": "Large worktree diffs and status preserve serial and C Git results for clean, dirty, deleted, binary, symlink and converted rows under SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::mixed_rows_match_serial_and_git"
+    },
+    "REQ-IDX-991": {
+      "statement": "Parallel conversion warnings appear exactly once per changed path in index order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::warnings_follow_index_order"
+    },
+    "REQ-IDX-992": {
+      "statement": "A process filter sees a single ordered session interleaved with ordinary content verification.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::process_filter_runs_in_one_ordered_session"
+    },
+    "REQ-IDX-993": {
+      "statement": "Gitlink observations retain serial ordering and match C Git across adjacent content slices.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::gitlinks_stay_in_order"
+    },
+    "REQ-IDX-994": {
+      "statement": "Index-to-worktree name-only diff on clean LF auto text requires no indexed blobs for either hash format.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::clean_auto_text_needs_no_objects"
+    },
+    "REQ-IDX-995": {
+      "statement": "A clean index-to-worktree diff defers opening the object database until a conversion needs an indexed object.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::lazy_diff_skips_unneeded_alternates"
+    },
+    "REQ-IDX-996": {
+      "statement": "Matching existing CRLF text can be inspected without a pack read, while edits preserve the indexed CRLF policy.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::existing_crlf_is_preserved_without_pack_reads"
+    },
+    "REQ-IDX-997": {
+      "statement": "The anchored worktree walk reports untracked paths below the retained parent handle budget and beyond it.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::deep_walk_bounds_held_parents"
+    },
+    "REQ-IDX-998": {
+      "statement": "Unix status refuses a directory replaced by a symlink between listing and anchored descent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::child_swap_before_descent_is_refused"
+    },
+    "REQ-IDX-999": {
+      "statement": "Large content passes detect live writable APFS mapping edits and edits after final unmap with the generation cache enabled or disabled.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/perf_parallel_diff_and_walk.rs::parallel_live_and_final_unmap"
+    },
     "REQ-FS-940": {
       "statement": "Config pattern, URL-match, typed, default, NUL-terminated, file and blob queries agree with C Git, including key-pattern case folding and URL precedence, across both hashes and ref backends.",
       "tier": "os_oracle",
@@ -3516,6 +3576,36 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_remote_fetch_head.rs::credential_cache_daemon_serves_concurrent_clients"
+    },
+    "REQ-TRANSPORT-995": {
+      "statement": "SSH upload discovery accepts v0/v1 advertisements with symrefs, peeled tags and negotiated object formats. Incremental fetch offers prior tracking tips and validates the resulting history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::legacy_discovery_and_incremental_fetch_match_git"
+    },
+    "REQ-TRANSPORT-996": {
+      "statement": "An empty legacy advertisement preserves its object format. Shallow, filtered and server-option requests fail before clone publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::empty_and_v2_only_requests_are_distinct"
+    },
+    "REQ-TRANSPORT-997": {
+      "statement": "Legacy fetch accepts raw packs and rejects malformed advertisements, unoffered acknowledgments, corrupt packs and invalid sidebands without publishing refs or indexes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::raw_pack_and_malformed_responses_preserve_quarantine"
+    },
+    "REQ-TRANSPORT-998": {
+      "statement": "SSH upload and receive service flags take precedence over named remote configuration and interoperate with Git and rgit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::remote_service_overrides_interoperate_with_git_and_rgit"
+    },
+    "REQ-TRANSPORT-999": {
+      "statement": "Remote pack services require explicit or trusted selection and literal SSH words. Invalid commands and untrusted repository settings fail before SSH starts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/ssh_v0_fallback_and_pack_exec.rs::service_overrides_are_scoped_literal_words"
     },
     "REQ-WRITE-980": {
       "statement": "FETCH_HEAD is published only after the pack and the tracking refs it names are visible.",

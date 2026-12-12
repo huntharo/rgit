@@ -402,17 +402,21 @@ struct Capabilities {
     bundle_uri: bool,
 }
 
-fn capabilities(
+fn upload_advertisement(
     policy: &PromisorPolicy,
     read: &mut Reader<'_>,
     input: &mut (impl Read + ?Sized),
     http: bool,
-) -> Result<Capabilities, Error> {
+) -> Result<Advertisement, Error> {
     let mut lines = read.lines(input)?;
     if http && lines.as_slice() == [b"# service=git-upload-pack".to_vec()] {
         lines = read.lines(input)?;
     }
-    v2_capabilities(&lines, policy)
+    if lines.first().map(Vec::as_slice) == Some(b"version 2") {
+        v2_capabilities(&lines, policy).map(Advertisement::V2)
+    } else {
+        legacy_advertisement(&lines).map(Advertisement::V0)
+    }
 }
 
 fn v2_capabilities(lines: &[Vec<u8>], policy: &PromisorPolicy) -> Result<Capabilities, Error> {
@@ -523,61 +527,115 @@ fn ls_request(cap: &Capabilities, filter: bool, options: &[Vec<u8>]) -> Result<V
     Ok(request)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Protocol {
+    Legacy,
+    V2 { ref_in_want: bool },
+}
+
+enum Upload<T> {
+    Complete(T),
+    Request(Advertisement, Vec<u8>),
+}
+
+/// Each operation opens a fresh service. Negotiate on that connection before
+/// sending any request. Only v2 accepts another flush after the pack.
+fn upload<T>(
+    conn: &mut Connection<'_>,
+    policy: &PromisorPolicy,
+    prepare: impl FnOnce(Advertisement) -> Result<Upload<T>, Error>,
+    receive: impl FnOnce(Advertisement, &mut Reader<'_>, &mut dyn Read) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut reader = Reader::new(conn.cancel());
+    match conn {
+        Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
+            stream_upload(stream, &mut reader, policy, prepare, receive)
+        }),
+        Connection::Daemon(daemon) => daemon.session(Service::Upload, |stream| {
+            stream_upload(stream, &mut reader, policy, prepare, receive)
+        }),
+        Connection::Http(http) => {
+            let mut discovery = http.request(Service::Upload, None)?;
+            let ad = upload_advertisement(policy, &mut reader, &mut discovery, true)?;
+            http_end(&mut discovery)?;
+            match prepare(ad)? {
+                Upload::Complete(result) => Ok(result),
+                Upload::Request(ad, request) => {
+                    let mut response = http.request(Service::Upload, Some(&request))?;
+                    let result = receive(ad, &mut reader, &mut response)?;
+                    http_end(&mut response)?;
+                    Ok(result)
+                }
+            }
+        }
+    }
+}
+
+fn stream_upload<T>(
+    mut stream: &mut (impl Read + Write + ?Sized),
+    reader: &mut Reader<'_>,
+    policy: &PromisorPolicy,
+    prepare: impl FnOnce(Advertisement) -> Result<Upload<T>, Error>,
+    receive: impl FnOnce(Advertisement, &mut Reader<'_>, &mut dyn Read) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let ad = upload_advertisement(policy, reader, stream, false)?;
+    match prepare(ad) {
+        Ok(Upload::Request(ad, request)) => {
+            let v2 = matches!(ad, Advertisement::V2(_));
+            stream.write_all(&request)?;
+            let result = receive(ad, reader, &mut stream)?;
+            if v2 {
+                stream.write_all(b"0000")?;
+            }
+            Ok(result)
+        }
+        Ok(Upload::Complete(result)) => {
+            stream.write_all(b"0000")?;
+            Ok(result)
+        }
+        Err(error) => {
+            let _ = stream.write_all(b"0000");
+            Err(error)
+        }
+    }
+}
+
 pub(super) fn ls_refs(
     conn: &mut Connection<'_>,
     filter: bool,
     policy: &PromisorPolicy,
-) -> Result<RemoteRefs, Error> {
-    let mut reader = Reader::new(conn.cancel());
+) -> Result<(RemoteRefs, Protocol), Error> {
     let options = conn.server_options();
-    let (cap, lines) = match conn {
-        Connection::Http(http) => {
-            let cap = capabilities(
-                policy,
-                &mut reader,
-                &mut http.request(Service::Upload, None)?,
-                true,
-            )?;
-            let request = ls_request(&cap, filter, options)?;
-            let mut response = http.request(Service::Upload, Some(&request))?;
-            let lines = reader.lines(&mut response)?;
-            http_end(&mut response)?;
-            (cap, lines)
-        }
-        Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
-            let cap = capabilities(policy, &mut reader, stream, false)?;
-            stream.write_all(&ls_request(&cap, filter, options)?)?;
-            let lines = reader.lines(stream)?;
-            stream.write_all(b"0000")?;
-            Ok((cap, lines))
-        })?,
-        Connection::Daemon(daemon) => {
-            match daemon.session(Service::Upload, |stream| {
-                match daemon_advertisement(policy, &mut reader, stream)? {
-                    Advertisement::V2(cap) => {
-                        stream.write_all(&ls_request(&cap, filter, options)?)?;
-                        let lines = reader.lines(stream)?;
-                        stream.write_all(b"0000")?;
-                        Ok(Ok((cap, lines)))
-                    }
-                    Advertisement::V0(legacy) => {
-                        stream.write_all(b"0000")?;
-                        if filter {
-                            return Err(Error::FilterUnsupported);
-                        }
-                        if !options.is_empty() {
-                            return Err(Error::Protocol("remote does not support server options"));
-                        }
-                        Ok(Err(legacy.refs))
-                    }
-                }
-            })? {
-                Ok(v2) => v2,
-                Err(refs) => return Ok(refs),
+    upload(
+        conn,
+        policy,
+        |ad| match ad {
+            Advertisement::V2(ref cap) => {
+                let request = ls_request(cap, filter, options)?;
+                Ok(Upload::Request(ad, request))
             }
-        }
-    };
-    parse_ls_refs(&cap, &lines)
+            Advertisement::V0(legacy) => {
+                if filter {
+                    return Err(Error::FilterUnsupported);
+                }
+                if !options.is_empty() {
+                    return Err(Error::Protocol("remote does not support server options"));
+                }
+                Ok(Upload::Complete((legacy.refs, Protocol::Legacy)))
+            }
+        },
+        |ad, reader, stream| {
+            let Advertisement::V2(cap) = ad else {
+                return Err(Error::Protocol("ls-refs requires Git protocol v2"));
+            };
+            Ok((
+                parse_ls_refs(&cap, &reader.lines(stream)?)?,
+                Protocol::V2 {
+                    ref_in_want: cap.ref_in_want,
+                },
+            ))
+        },
+    )
 }
 
 fn parse_ls_refs(cap: &Capabilities, lines: &[Vec<u8>]) -> Result<RemoteRefs, Error> {
@@ -635,58 +693,22 @@ pub(super) fn bundle_uris(
     conn: &mut Connection<'_>,
     policy: &PromisorPolicy,
 ) -> Result<Vec<Vec<u8>>, Error> {
-    let mut reader = Reader::new(conn.cancel());
     let options = conn.server_options();
-    let request = |cap: &Capabilities| -> Result<Option<Vec<u8>>, Error> {
-        if !cap.bundle_uri {
-            return Ok(None);
-        }
-        let mut bytes = command(cap, b"bundle-uri", options)?;
-        bytes.extend_from_slice(b"0000");
-        Ok(Some(bytes))
-    };
-    match conn {
-        Connection::Http(http) => {
-            let cap = capabilities(
-                policy,
-                &mut reader,
-                &mut http.request(Service::Upload, None)?,
-                true,
-            )?;
-            let Some(request) = request(&cap)? else {
-                return Ok(Vec::new());
-            };
-            let mut response = http.request(Service::Upload, Some(&request))?;
-            let lines = reader.lines(&mut response)?;
-            http_end(&mut response)?;
-            Ok(lines)
-        }
-        Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
-            let cap = capabilities(policy, &mut reader, stream, false)?;
-            let Some(request) = request(&cap)? else {
-                stream.write_all(b"0000")?;
-                return Ok(Vec::new());
-            };
-            stream.write_all(&request)?;
-            let lines = reader.lines(stream)?;
-            stream.write_all(b"0000")?;
-            Ok(lines)
-        }),
-        Connection::Daemon(daemon) => daemon.session(Service::Upload, |stream| {
-            let Advertisement::V2(cap) = daemon_advertisement(policy, &mut reader, stream)? else {
-                stream.write_all(b"0000")?;
-                return Ok(Vec::new());
-            };
-            let Some(request) = request(&cap)? else {
-                stream.write_all(b"0000")?;
-                return Ok(Vec::new());
-            };
-            stream.write_all(&request)?;
-            let lines = reader.lines(stream)?;
-            stream.write_all(b"0000")?;
-            Ok(lines)
-        }),
-    }
+    upload(
+        conn,
+        policy,
+        |ad| {
+            if let Advertisement::V2(cap) = &ad
+                && cap.bundle_uri
+            {
+                let mut request = command(cap, b"bundle-uri", options)?;
+                request.extend_from_slice(b"0000");
+                return Ok(Upload::Request(ad, request));
+            }
+            Ok(Upload::Complete(Vec::new()))
+        },
+        |_, reader, stream| reader.lines(stream),
+    )
 }
 
 fn named_wants<'a>(cap: &Capabilities, plan: &FetchRequest<'a>) -> BTreeMap<&'a [u8], Oid> {
@@ -788,56 +810,38 @@ fn fetch_request(
 pub(super) fn fetch(
     conn: &mut Connection<'_>,
     policy: &PromisorPolicy,
+    discovery: Option<Protocol>,
     plan: &FetchRequest<'_>,
     include_tag: bool,
     out: &mut impl Write,
 ) -> Result<Boundaries, Error> {
-    let mut reader = Reader::new(conn.cancel());
     let options = conn.server_options();
-    match conn {
-        Connection::Http(http) => {
-            let cap = capabilities(
-                policy,
-                &mut reader,
-                &mut http.request(Service::Upload, None)?,
-                true,
-            )?;
-            let request = fetch_request(&cap, plan, include_tag, options)?;
-            let mut response = http.request(Service::Upload, Some(&request))?;
-            let next = fetch_response(&mut reader, &mut response, out, &cap, plan)?;
-            http_end(&mut response)?;
-            Ok(next)
-        }
-        Connection::Ssh(ssh) => ssh.session(Service::Upload, |stream| {
-            let cap = capabilities(policy, &mut reader, stream, false)?;
-            stream.write_all(&fetch_request(&cap, plan, include_tag, options)?)?;
-            let next = fetch_response(&mut reader, stream, out, &cap, plan)?;
-            stream.write_all(b"0000")?;
-            Ok(next)
-        }),
-        Connection::Daemon(daemon) => daemon.session(Service::Upload, |stream| {
-            match daemon_advertisement(policy, &mut reader, stream)? {
-                Advertisement::V2(cap) => {
-                    stream.write_all(&fetch_request(&cap, plan, include_tag, options)?)?;
-                    let next = fetch_response(&mut reader, stream, out, &cap, plan)?;
-                    stream.write_all(b"0000")?;
-                    Ok(next)
-                }
-                Advertisement::V0(legacy) => {
-                    let request = match legacy_fetch_request(&legacy, plan, include_tag, options) {
-                        Ok(request) => request,
-                        Err(error) => {
-                            stream.write_all(b"0000")?;
-                            return Err(error);
-                        }
-                    };
-                    stream.write_all(&request)?;
-                    legacy_fetch_response(&mut reader, stream, out)?;
-                    Ok(plan.previous.clone())
-                }
+    upload(
+        conn,
+        policy,
+        |ad| {
+            if matches!(discovery, Some(Protocol::V2 { ref_in_want: true }))
+                && !plan.named.is_empty()
+                && !matches!(&ad, Advertisement::V2(cap) if cap.ref_in_want)
+            {
+                return Err(Error::Protocol("server lost Git protocol v2 ref-in-want"));
             }
-        }),
-    }
+            let request = match &ad {
+                Advertisement::V2(cap) => fetch_request(cap, plan, include_tag, options)?,
+                Advertisement::V0(legacy) => {
+                    legacy_fetch_request(legacy, plan, include_tag, options)?
+                }
+            };
+            Ok(Upload::Request(ad, request))
+        },
+        |ad, reader, stream| match ad {
+            Advertisement::V2(cap) => fetch_response(reader, stream, out, &cap, plan),
+            Advertisement::V0(legacy) => {
+                legacy_fetch_response(reader, stream, out, &legacy, plan)?;
+                Ok(plan.previous.clone())
+            }
+        },
+    )
 }
 
 fn fetch_response(
@@ -1213,8 +1217,6 @@ fn receive_status(
     Ok(report)
 }
 
-/// The first response on a `git://` connection: a v2 capability list when
-/// the daemon honored `version=2`, otherwise a v0/v1 ref advertisement.
 enum Advertisement {
     V2(Capabilities),
     V0(Legacy),
@@ -1223,6 +1225,7 @@ enum Advertisement {
 /// A parsed v0/v1 upload-pack advertisement.
 struct Legacy {
     refs: RemoteRefs,
+    detailed: bool,
     side_band_64k: bool,
     ofs_delta: bool,
     include_tag: bool,
@@ -1231,35 +1234,17 @@ struct Legacy {
     object_format: bool,
 }
 
-fn daemon_advertisement(
-    policy: &PromisorPolicy,
-    reader: &mut Reader<'_>,
-    input: &mut (impl Read + ?Sized),
-) -> Result<Advertisement, Error> {
-    let lines = reader.lines(input)?;
-    if lines.first().map(Vec::as_slice) == Some(b"version 2") {
-        return v2_capabilities(&lines, policy).map(Advertisement::V2);
-    }
-    legacy_advertisement(&lines).map(Advertisement::V0)
-}
-
 fn legacy_advertisement(lines: &[Vec<u8>]) -> Result<Legacy, Error> {
     let lines = match lines.first().map(Vec::as_slice) {
         Some(b"version 1") => &lines[1..],
         _ => lines,
     };
-    let (first, rest) = lines
-        .split_first()
-        .ok_or(Error::Protocol("empty Git ref advertisement"))?;
-    let nul = first
-        .iter()
-        .position(|&byte| byte == 0)
-        .ok_or(Error::Protocol("Git ref advertisement lacks capabilities"))?;
     let mut legacy = Legacy {
         refs: RemoteRefs {
             object_format: HashKind::Sha1,
             refs: Vec::new(),
         },
+        detailed: false,
         side_band_64k: false,
         ofs_delta: false,
         include_tag: false,
@@ -1267,6 +1252,16 @@ fn legacy_advertisement(lines: &[Vec<u8>]) -> Result<Legacy, Error> {
         agent: false,
         object_format: false,
     };
+    // Older upload-pack implementations and rgit advertise an empty
+    // SHA-1 repository with only a flush. Reader::lines still requires
+    // that packet, so a truncated advertisement cannot take this path.
+    let Some((first, rest)) = lines.split_first() else {
+        return Ok(legacy);
+    };
+    let nul = first
+        .iter()
+        .position(|&byte| byte == 0)
+        .ok_or(Error::Protocol("Git ref advertisement lacks capabilities"))?;
     let mut symrefs = BTreeMap::new();
     let mut keys = BTreeSet::new();
     for word in first[nul + 1..].split(|&byte| byte == b' ') {
@@ -1276,13 +1271,17 @@ fn legacy_advertisement(lines: &[Vec<u8>]) -> Result<Legacy, Error> {
         let mut parts = word.splitn(2, |&byte| byte == b'=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next();
-        if !key.iter().copied().all(capability_key_byte) {
+        if key.is_empty()
+            || !key.iter().copied().all(capability_key_byte)
+            || word.iter().any(u8::is_ascii_control)
+        {
             return Err(Error::Protocol("invalid Git capability name"));
         }
         if key != b"symref" && !keys.insert(key) {
             return Err(Error::Protocol("duplicate Git capability"));
         }
         match (key, value) {
+            (b"multi_ack_detailed", None) => legacy.detailed = true,
             (b"side-band-64k", None) => legacy.side_band_64k = true,
             (b"ofs-delta", None) => legacy.ofs_delta = true,
             (b"include-tag", None) => legacy.include_tag = true,
@@ -1303,6 +1302,9 @@ fn legacy_advertisement(lines: &[Vec<u8>]) -> Result<Legacy, Error> {
                 if symrefs.insert(name.to_vec(), target.to_vec()).is_some() {
                     return Err(Error::Protocol("duplicate symref target"));
                 }
+            }
+            (b"object-format" | b"symref", None) => {
+                return Err(Error::Protocol("missing Git capability value"));
             }
             _ => {} // Unrequested optional capabilities do not affect the grammar.
         }
@@ -1327,7 +1329,18 @@ fn legacy_advertisement(lines: &[Vec<u8>]) -> Result<Legacy, Error> {
             if !rest.is_empty() || oid.as_bytes().iter().any(|&byte| byte != 0) {
                 return Err(Error::Protocol("invalid empty Git ref advertisement"));
             }
+            if let Some(target) = symrefs.remove(b"HEAD".as_slice()) {
+                refs.push(RemoteRef {
+                    name: b"HEAD".to_vec(),
+                    id: None,
+                    symref_target: Some(target),
+                    peeled: None,
+                });
+            }
             break;
+        }
+        if oid.as_bytes().iter().all(|&b| b == 0) {
+            return Err(Error::Protocol("null advertised object ID"));
         }
         if let Some(base) = name.strip_suffix(b"^{}") {
             let previous = refs
@@ -1357,8 +1370,10 @@ fn legacy_advertisement(lines: &[Vec<u8>]) -> Result<Legacy, Error> {
     Ok(legacy)
 }
 
-/// A complete v0 fetch: wants, flush and `done` without haves or shallow
-/// state, so the server returns a self-contained pack after `NAK`.
+/// One bounded negotiation round. Do not request thin-pack: quarantine
+/// must be able to resolve every delta from the received pack alone.
+const MAX_LEGACY_HAVES: usize = 32;
+
 fn legacy_fetch_request(
     legacy: &Legacy,
     plan: &FetchRequest<'_>,
@@ -1370,26 +1385,36 @@ fn legacy_fetch_request(
             "server changed fetch capability or object format",
         ));
     }
+    if legacy
+        .refs
+        .refs
+        .iter()
+        .all(|reference| reference.id.is_none())
+    {
+        return Err(Error::Protocol("server no longer advertises any objects"));
+    }
     if plan.filter.is_some() {
-        return Err(Error::FilterUnsupported);
+        // A promisor read may retry FilterUnsupported with an unfiltered
+        // v2 request. Never downgrade such a read to legacy wants.
+        return Err(Error::Protocol("filtered fetch requires Git protocol v2"));
     }
     if plan.depth != Depth::Keep || !plan.previous.is_empty() {
-        return Err(Error::Protocol(
-            "shallow fetch over git:// requires Git protocol v2",
-        ));
+        return Err(Error::Protocol("shallow fetch requires Git protocol v2"));
     }
     if !options.is_empty() {
         return Err(Error::Protocol("remote does not support server options"));
-    }
-    if !legacy.side_band_64k {
-        return Err(Error::Protocol("remote does not support side-band-64k"));
     }
     let mut request = Vec::new();
     for (index, oid) in plan.wants.iter().enumerate() {
         let hex = oid.to_hex().map_err(crate::Error::from)?;
         let mut line = [b"want ", hex.as_slice()].concat();
         if index == 0 {
-            line.extend_from_slice(b" side-band-64k");
+            if legacy.side_band_64k {
+                line.extend_from_slice(b" side-band-64k");
+            }
+            if legacy.detailed && !plan.haves.is_empty() {
+                line.extend_from_slice(b" multi_ack_detailed");
+            }
             if legacy.ofs_delta {
                 line.extend_from_slice(b" ofs-delta");
             }
@@ -1413,6 +1438,10 @@ fn legacy_fetch_request(
         return Err(Error::Protocol("fetch has no wanted objects"));
     }
     request.extend_from_slice(b"0000");
+    for oid in plan.haves.iter().take(MAX_LEGACY_HAVES) {
+        let hex = oid.to_hex().map_err(crate::Error::from)?;
+        pktline::append(&mut request, &[b"have ", hex.as_slice(), b"\n"].concat())?;
+    }
     pktline::append(&mut request, b"done\n")?;
     Ok(request)
 }
@@ -1421,12 +1450,57 @@ fn legacy_fetch_response(
     reader: &mut Reader<'_>,
     input: &mut (impl Read + ?Sized),
     out: &mut impl Write,
+    legacy: &Legacy,
+    plan: &FetchRequest<'_>,
 ) -> Result<(), Error> {
-    match reader.packet(input)? {
-        Packet::Data(b"NAK\n" | b"NAK") => {}
-        _ => return Err(Error::Protocol("expected Git v0 NAK before pack")),
+    let offered: BTreeSet<_> = plan.haves.iter().take(MAX_LEGACY_HAVES).copied().collect();
+    let mut acknowledgments = 0;
+    loop {
+        let Packet::Data(line) = reader.packet(input)? else {
+            return Err(Error::Protocol("expected Git ACK or NAK before pack"));
+        };
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        if line == b"NAK" {
+            break;
+        }
+        let mut fields = line
+            .strip_prefix(b"ACK ")
+            .ok_or(Error::Protocol("invalid Git acknowledgment"))?
+            .splitn(2, |&b| b == b' ');
+        let oid = id(plan.hash, fields.next().unwrap_or_default())?;
+        if !offered.contains(&oid) {
+            return Err(Error::Protocol("server acknowledged an unoffered object"));
+        }
+        match fields.next() {
+            None => break,
+            Some(b"common" | b"ready") if legacy.detailed && acknowledgments <= offered.len() => {
+                acknowledgments += 1
+            }
+            _ => return Err(Error::Protocol("invalid Git acknowledgment status")),
+        }
     }
-    sideband_pack(reader, input, out)
+    if legacy.side_band_64k {
+        return sideband_pack(reader, input, out);
+    }
+    // A raw v0 pack runs to EOF. Keep the same streaming and cancellation
+    // limits as sideband reception and leave trailer verification to quarantine.
+    let mut total = 0;
+    loop {
+        reader.cancel.check()?;
+        let count = input.read(&mut reader.buffer)?;
+        if count == 0 {
+            return if total == 0 {
+                Err(Error::Protocol("missing Git pack"))
+            } else {
+                Ok(())
+            };
+        }
+        total += count as u64;
+        if total > MAX_STREAM_PACK {
+            return Err(Error::Protocol("fetched pack exceeds size limit"));
+        }
+        out.write_all(&reader.buffer[..count])?;
+    }
 }
 
 #[cfg(test)]
@@ -1512,7 +1586,11 @@ mod tests {
             b"object-format=sha256\n",
             b"server-option\n",
         ])?;
-        let cap = capabilities(policy, &mut reader, &mut caps.as_slice(), false)?;
+        let Advertisement::V2(cap) =
+            upload_advertisement(policy, &mut reader, &mut caps.as_slice(), false)?
+        else {
+            return Err(Error::Protocol("expected v2"));
+        };
         let empty = BTreeSet::new();
         let plan = FetchRequest {
             named: &[],
@@ -1565,14 +1643,20 @@ mod tests {
         assert!(fetch_request(&cap, &wrong, false, &options).is_err());
 
         let bare = advertisement(&[b"ls-refs\n", b"fetch\n"])?;
-        let cap = capabilities(policy, &mut reader, &mut bare.as_slice(), false)?;
+        let Advertisement::V2(cap) =
+            upload_advertisement(policy, &mut reader, &mut bare.as_slice(), false)?
+        else {
+            return Err(Error::Protocol("expected v2"));
+        };
         assert!(ls_request(&cap, false, &options).is_err());
         options.clear();
         let request = ls_request(&cap, false, &options)?;
         assert!(!request.windows(6).any(|window| window == b"agent="));
 
         let malformed = advertisement(&[b"bad key\n"])?;
-        assert!(capabilities(policy, &mut reader, &mut malformed.as_slice(), false).is_err());
+        assert!(
+            upload_advertisement(policy, &mut reader, &mut malformed.as_slice(), false).is_err()
+        );
         Ok(())
     }
 }
