@@ -394,6 +394,14 @@ pub(crate) fn encode_index(
     pack_hash: Oid,
     entries: &BTreeMap<Oid, (u64, u32)>,
 ) -> Result<Vec<u8>, Error> {
+    encode_index_with_limit(pack_hash, entries, None)
+}
+
+pub(crate) fn encode_index_with_limit(
+    pack_hash: Oid,
+    entries: &BTreeMap<Oid, (u64, u32)>,
+    limit: Option<u32>,
+) -> Result<Vec<u8>, Error> {
     let hash = pack_hash.kind();
     let mut index = b"\xfftOc\0\0\0\x02".to_vec();
     let oids = entries
@@ -405,9 +413,40 @@ pub(crate) fn encode_index(
     for &(_, crc) in entries.values() {
         index.extend_from_slice(&crc.to_be_bytes());
     }
+    append_offsets(
+        pack_hash,
+        index,
+        entries.values().map(|&(offset, _)| offset),
+        limit,
+    )
+}
+
+// Reformat only when an explicit v2 cutoff was requested. This also covers
+// strict, streamed and thickened input without retaining decoded bodies.
+pub(crate) fn reformat_index(
+    pack_hash: Oid,
+    raw: Vec<u8>,
+    limit: Option<u32>,
+) -> Result<Vec<u8>, Error> {
+    if limit.is_none() {
+        return Ok(raw);
+    }
+    let parsed = super::Index::parse(pack_hash.kind(), raw)?;
+    let mut prefix = parsed.raw;
+    prefix.truncate(parsed.crc + parsed.offsets.len() * 4);
+    append_offsets(pack_hash, prefix, parsed.offsets, limit)
+}
+
+fn append_offsets(
+    pack_hash: Oid,
+    mut index: Vec<u8>,
+    offsets: impl IntoIterator<Item = u64>,
+    limit: Option<u32>,
+) -> Result<Vec<u8>, Error> {
+    let limit = limit.unwrap_or(super::LARGE - 1).min(super::LARGE - 1);
     let mut large = Vec::new();
-    for &(offset, _) in entries.values() {
-        let value = if offset < u64::from(super::LARGE) {
+    for offset in offsets {
+        let value = if offset <= u64::from(limit) {
             offset as u32
         } else {
             let slot = u32::try_from(large.len() / 8)
@@ -421,7 +460,7 @@ pub(crate) fn encode_index(
     }
     index.extend_from_slice(&large);
     index.extend_from_slice(pack_hash.as_bytes());
-    let index_hash = checksum(hash, index.as_slice())?;
+    let index_hash = checksum(pack_hash.kind(), index.as_slice())?;
     index.extend_from_slice(index_hash.as_bytes());
     Ok(index)
 }

@@ -8,8 +8,9 @@ use clap::{Args, Subcommand};
 use rgit_core::{
     Error, Repository,
     maintenance::pack_plumbing::{
-        MidxWriteOptions, PackOptions, index_pack_file, verify_pack_file,
+        MidxWriteOptions, PackOptions, index_pack_file_with_limit, verify_pack_file,
     },
+    rev_list::MissingAction,
     store::{self, HashKind},
 };
 
@@ -47,8 +48,25 @@ pub(crate) struct VerifyPack {
     packs: Vec<PathBuf>,
 }
 
+fn index_version(spec: &str) -> Result<Option<u32>> {
+    if spec == "2" {
+        return Ok(None);
+    }
+    // The first record starts at 12. Forcing every offset into the
+    // large table produces an index C Git itself cannot open.
+    match spec
+        .strip_prefix("2,")
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        Some(limit @ 12..=0x7fff_ffff) => Ok(Some(limit)),
+        _ => Err("expected index version 2 or 2,<maximum inline offset> (12..2147483647)".into()),
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct IndexPack {
+    #[arg(long, default_value = "2")]
+    index_version: String,
     #[arg(long)]
     stdin: bool,
     /// Accepted for compatibility; rgit reports no progress.
@@ -78,6 +96,16 @@ pub(crate) struct UnpackObjects {
 
 #[derive(Args)]
 pub(crate) struct PackObjects {
+    #[arg(long, default_value = "2")]
+    index_version: String,
+    #[arg(long, alias = "stdin", conflicts_with_all = ["revs", "all", "incremental", "filter", "missing"])]
+    stdin_packs: bool,
+    #[arg(long)]
+    incremental: bool,
+    #[arg(long)]
+    filter: Vec<String>,
+    #[arg(long, requires = "revs")]
+    missing: Option<String>,
     #[arg(long, conflicts_with = "base")]
     stdout: bool,
     #[arg(required_unless_present = "stdout")]
@@ -150,6 +178,7 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
             return verify_pack(hash, args, directory, out).map(Some);
         }
         PackPlumbing::IndexPack(args) => {
+            let limit = index_version(&args.index_version)?;
             let pack = args.pack.as_ref().map(|path| directory.join(path));
             let index = args.output.as_ref().map(|path| directory.join(path));
             if args.stdin {
@@ -157,12 +186,13 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                     Some(pack) => Some(output_index(pack, index)?),
                     None => index,
                 };
-                let id = repository()?.index_pack_stream_with(
+                let id = repository()?.index_pack_stream_with_limit(
                     io::stdin().lock(),
                     pack.as_deref(),
                     index.as_deref(),
                     args.strict,
                     args.fix_thin,
+                    limit,
                 )?;
                 writeln!(out, "pack\t{id}")?;
             } else {
@@ -171,7 +201,7 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                 writeln!(
                     out,
                     "{}",
-                    index_pack_file(repo.as_ref(), &pack, &index, args.strict)?
+                    index_pack_file_with_limit(repo.as_ref(), &pack, &index, args.strict, limit)?
                 )?;
             }
         }
@@ -189,6 +219,18 @@ pub(crate) fn run(command: &Command, directory: &Path, out: &mut impl Write) -> 
                 io::stdin().lock(),
                 PackOptions {
                     revisions: args.revs,
+                    offset_limit: index_version(&args.index_version)?,
+                    stdin_packs: args.stdin_packs,
+                    incremental: args.incremental,
+                    filter: crate::query_cli::object_filter(&args.filter)?,
+                    missing: match args.missing.as_deref() {
+                        None | Some("error") => MissingAction::Error,
+                        Some("allow-any") => MissingAction::AllowAny,
+                        Some("allow-promisor") => MissingAction::AllowPromisor,
+                        Some(other) => {
+                            return Err(format!("invalid argument to --missing: '{other}'").into());
+                        }
+                    },
                     all: args.all,
                     delta_base_offset: args.delta_base_offset,
                     no_reuse_delta: args.no_reuse_delta,

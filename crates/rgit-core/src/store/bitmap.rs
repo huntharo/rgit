@@ -18,6 +18,7 @@ use ewah::{Bits, Ewah};
 const FULL_DAG: u16 = 1;
 const HASH_CACHE: u16 = 4;
 const LOOKUP_TABLE: u16 = 16;
+const PSEUDO_MERGES: u16 = 32;
 const MAX_BITMAP: usize = 64 * 1024 * 1024;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_EDGES: usize = 4_000_000;
@@ -193,6 +194,76 @@ pub(crate) fn encode(
 
 pub(crate) type ObjectLinks = BTreeMap<Oid, (ObjectKind, Vec<(Oid, ObjectKind)>)>;
 
+// Pseudo merges are optional accelerators. Validate the two EWAHs per group
+// and their lookup tables, then let ordinary commit bitmaps (or the graph
+// walk for uncovered tips) answer the query. File pointers are absolute,
+// except the footer's commit-table offset, which is section-relative.
+fn check_pseudo_merges(
+    section: &[u8],
+    base: usize,
+    objects: usize,
+    commits: &Bits,
+) -> Result<(), Error> {
+    let bad = || Error::Malformed("bitmap pseudo-merge extension");
+    let (data, footer) = section
+        .split_at_checked(section.len().checked_sub(24).ok_or_else(bad)?)
+        .ok_or_else(bad)?;
+    let groups = word(footer, 0)? as usize;
+    let rows = word(footer, 4)? as usize;
+    let table = usize::try_from(wide(footer, 8)?).map_err(|_| bad())?;
+    if wide(footer, 16)? != section.len() as u64 || groups > data.len() / 48 || rows > objects {
+        return Err(bad());
+    }
+    let (data, offsets) = data.split_at(data.len() - groups * 8);
+    let (mut pairs, index) = data.split_at_checked(table).ok_or_else(bad)?;
+    let mut starts = Vec::with_capacity(groups);
+    for offset in offsets.chunks_exact(8) {
+        let start = (base + table - pairs.len()) as u64;
+        if wide(offset, 0)? != start {
+            return Err(bad());
+        }
+        starts.push(start);
+        Ewah::parse(&mut pairs, objects)?;
+        Ewah::parse(&mut pairs, objects)?;
+    }
+    if !pairs.is_empty() {
+        return Err(bad());
+    }
+    let (records, mut extended) = index.split_at_checked(rows * 12).ok_or_else(bad)?;
+    let mut last = None;
+    for record in records.chunks_exact(12) {
+        let pos = word(record, 0)? as usize;
+        if pos >= objects || !commits.has(pos) || last.is_some_and(|p| pos <= p) {
+            return Err(bad());
+        }
+        last = Some(pos);
+        let pointer = wide(record, 4)?;
+        const INDIRECT: u64 = 1 << 63;
+        if pointer & INDIRECT == 0 {
+            if starts.binary_search(&pointer).is_err() {
+                return Err(bad());
+            }
+        } else {
+            if pointer & !INDIRECT != (base + data.len() - extended.len()) as u64 {
+                return Err(bad());
+            }
+            let count = take_u32(&mut extended)? as usize;
+            if count < 2 || count > extended.len() / 8 {
+                return Err(bad());
+            }
+            for item in take(&mut extended, count * 8)?.chunks_exact(8) {
+                if starts.binary_search(&wide(item, 0)?).is_err() {
+                    return Err(bad());
+                }
+            }
+        }
+    }
+    if !extended.is_empty() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 struct Entry<'a> {
     offset: usize,
     xor: Option<usize>,
@@ -220,7 +291,9 @@ impl<'a> Bitmap<'a> {
                 .try_into()
                 .map_err(|_| Error::Malformed("bitmap options"))?,
         );
-        if flags & FULL_DAG == 0 || flags & !(FULL_DAG | HASH_CACHE | LOOKUP_TABLE) != 0 {
+        if flags & FULL_DAG == 0
+            || flags & !(FULL_DAG | HASH_CACHE | LOOKUP_TABLE | PSEUDO_MERGES) != 0
+        {
             return Err(Error::Unsupported("bitmap options"));
         }
         let length = take_u32(&mut input)? as usize;
@@ -245,6 +318,13 @@ impl<'a> Bitmap<'a> {
                 .ok_or(Error::Malformed("bitmap lookup table"))?;
             (input, lookup) = input.split_at(start);
         }
+        let entries_end = body.len()
+            - lookup.len()
+            - if flags & HASH_CACHE != 0 {
+                objects * 4
+            } else {
+                0
+            };
         let mut types = std::array::from_fn(|_| Bits::new(objects));
         let mut union = Bits::new(objects);
         for mask in &mut types {
@@ -263,14 +343,7 @@ impl<'a> Bitmap<'a> {
         let mut rows = BTreeMap::new();
         let inverse = layout.inverse();
         for i in 0..length {
-            let offset = body.len()
-                - (input.len()
-                    + lookup.len()
-                    + if flags & HASH_CACHE != 0 {
-                        objects * 4
-                    } else {
-                        0
-                    });
+            let offset = entries_end - input.len();
             let row = take_u32(&mut input)? as usize;
             let fields = take(&mut input, 2)?;
             let distance = usize::from(fields[0]);
@@ -290,7 +363,9 @@ impl<'a> Bitmap<'a> {
                 bits: Ewah::parse(&mut input, objects)?,
             });
         }
-        if !input.is_empty() {
+        if flags & PSEUDO_MERGES != 0 {
+            check_pseudo_merges(input, entries_end - input.len(), objects, &types[0])?;
+        } else if !input.is_empty() {
             return Err(Error::Malformed("trailing bitmap data"));
         }
         if flags & LOOKUP_TABLE != 0 {

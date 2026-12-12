@@ -104,6 +104,10 @@ pub struct RevList {
     #[arg(long)]
     count: bool,
     #[arg(long)]
+    timestamp: bool,
+    #[arg(long)]
+    no_object_names: bool,
+    #[arg(long)]
     objects: bool,
     #[arg(long, conflicts_with = "no_use_bitmap_index")]
     use_bitmap_index: bool,
@@ -308,6 +312,18 @@ fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {
     values.iter().map(|arg| os_bytes(arg)).collect()
 }
 
+pub(crate) fn object_filter(specs: &[String]) -> Result<Option<ObjectFilter>> {
+    Ok(match specs {
+        [] => None,
+        [one] => Some(ObjectFilter::parse_spec(one)?),
+        many => Some(ObjectFilter::Combine(
+            many.iter()
+                .map(|spec| ObjectFilter::parse_spec(spec))
+                .collect::<std::result::Result<_, _>>()?,
+        )),
+    })
+}
+
 pub(crate) fn rev_list(
     repo: &Repository,
     directory: &Path,
@@ -326,23 +342,10 @@ pub(crate) fn rev_list(
     if args.count && (args.left_right || cherry_mark) && objects {
         return Err("marked counting and --objects cannot be used together".into());
     }
-    let filter = match walk.filter.as_slice() {
-        [] => None,
-        specs => {
-            if !objects {
-                return Err("object filtering requires --objects".into());
-            }
-            let mut filters = specs
-                .iter()
-                .map(|spec| ObjectFilter::parse_spec(spec))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Some(if filters.len() == 1 {
-                filters.remove(0)
-            } else {
-                ObjectFilter::Combine(filters)
-            })
-        }
-    };
+    if !objects && !walk.filter.is_empty() {
+        return Err("object filtering requires --objects".into());
+    }
+    let filter = object_filter(&walk.filter)?;
     let missing = match walk.missing.as_deref() {
         None | Some("error") => MissingAction::Error,
         Some("allow-any") => MissingAction::AllowAny,
@@ -434,6 +437,7 @@ pub(crate) fn rev_list(
         return Ok(0);
     }
     if !args.count
+        && !args.timestamp
         && args.objects
         && args.use_bitmap_index
         && !args.left_right
@@ -509,6 +513,9 @@ pub(crate) fn rev_list(
         }
     }
     for entry in result.commits {
+        if args.timestamp {
+            write!(out, "{} ", entry.time)?;
+        }
         if entry.equivalent {
             out.write_all(b"=")?;
         } else if args.left_right {
@@ -537,6 +544,10 @@ pub(crate) fn rev_list(
         }
     }
     for entry in result.objects {
+        if args.no_object_names {
+            writeln!(out, "{}", entry.id)?;
+            continue;
+        }
         write!(out, "{} ", entry.id)?;
         let name = entry
             .name
