@@ -45,7 +45,73 @@ struct MergePlan {
     blobs: Pending,
 }
 
+pub(super) enum MergeDriver {
+    Text,
+    Binary,
+    Union,
+}
+
+impl MergeDriver {
+    pub(super) fn apply(
+        self,
+        mut options: merge::BlobOptions,
+        ours: &[u8],
+        theirs: &[u8],
+        text: impl FnOnce(merge::BlobOptions) -> Result<BlobPlan, merge::MergeError>,
+    ) -> Result<BlobPlan, merge::MergeError> {
+        match self {
+            Self::Binary => {
+                return Ok(match options.favor {
+                    merge::Favor::Ours => BlobPlan::Clean(ours.to_vec()),
+                    merge::Favor::Theirs => BlobPlan::Clean(theirs.to_vec()),
+                    merge::Favor::None | merge::Favor::Union => BlobPlan::BinaryConflict,
+                });
+            }
+            Self::Union => options.favor = merge::Favor::Union,
+            Self::Text => {}
+        }
+        text(options)
+    }
+}
+
 impl Repository {
+    pub(super) fn merge_driver(
+        &self,
+        attrs: &BTreeMap<Vec<u8>, Attribute>,
+    ) -> Result<MergeDriver, Error> {
+        if matches!(
+            attrs.get(b"conflict-marker-size".as_slice()),
+            Some(Attribute::Value(_))
+        ) {
+            return Err(Error::UnsupportedCapability(
+                "custom merge conflict markers",
+            ));
+        }
+        let name = match attrs.get(b"merge".as_slice()) {
+            Some(Attribute::Unset) => return Ok(MergeDriver::Binary),
+            Some(Attribute::Set) => return Ok(MergeDriver::Text),
+            Some(Attribute::Value(value)) => value.as_slice(),
+            None | Some(Attribute::Unspecified) => {
+                self.config_value("merge.default").unwrap_or(b"text")
+            }
+        };
+        if self
+            .inner
+            .worktree_config()
+            .into_iter()
+            .chain(std::iter::once(self.inner.config()))
+            .any(|config| config.get(b"merge", Some(name), b"driver").is_some())
+        {
+            return Err(Error::UnsupportedCapability("custom merge driver"));
+        }
+        match name {
+            b"text" | b"lfs" => Ok(MergeDriver::Text),
+            b"binary" => Ok(MergeDriver::Binary),
+            b"union" => Ok(MergeDriver::Union),
+            _ => Err(Error::UnsupportedCapability("custom merge driver")),
+        }
+    }
+
     pub fn merge_tree(
         &self,
         ours: &BStr,
@@ -165,7 +231,7 @@ impl Repository {
                 attribute_files.insert(path.clone(), data);
             }
         }
-        let renames = directory::renames(self, &base, &left, &right, |entry| {
+        let renames = directory::renames(self, &base, &left, &right, None, |entry| {
             pending_blob(objects, &blobs, entry.id)
         })?;
         let labels = [ours.as_ref(), theirs.as_ref()];
@@ -215,44 +281,27 @@ impl Repository {
                     let attrs = attributes::from_snapshot(path, false, info.as_deref(), |name| {
                         attribute_files.get(name).map(Vec::as_slice)
                     })?;
-                    if matches!(
-                        attrs.get(b"conflict-marker-size".as_slice()),
-                        Some(Attribute::Value(_))
-                    ) {
-                        return Err(Error::UnsupportedCapability(
-                            "custom merge conflict markers",
-                        ));
-                    }
-                    let driver = attrs.get(b"merge".as_slice());
-                    let outcome = match driver {
-                        Some(Attribute::Unset) => BlobPlan::BinaryConflict,
-                        Some(Attribute::Value(value)) if value == b"binary" => {
-                            BlobPlan::BinaryConflict
-                        }
-                        Some(Attribute::Value(value)) if value != b"text" => {
-                            return Err(Error::UnsupportedCapability("custom merge driver"));
-                        }
-                        None | Some(Attribute::Unspecified)
-                            if self.config_value("merge.default").is_some() =>
-                        {
-                            return Err(Error::UnsupportedCapability(
-                                "custom default merge driver",
-                            ));
-                        }
-                        _ => merge::merge_blob_styled(
-                            &old,
-                            &left,
-                            &right,
-                            merge::MergeLabels {
-                                ours: ours.as_ref(),
-                                base: base_label,
-                                theirs: theirs.as_ref(),
-                            },
-                            style,
-                            7 + 2 * depth,
-                        )
-                        .map_err(|_| WorkflowError::Limit("three-way line matrix"))?,
+                    let driver = self.merge_driver(&attrs)?;
+                    let options = merge::BlobOptions {
+                        marker_width: 7 + 2 * depth,
+                        ..Default::default()
                     };
+                    let outcome = driver
+                        .apply(options, &left, &right, |options| {
+                            merge::merge_blob_styled_with_options(
+                                &old,
+                                &left,
+                                &right,
+                                merge::MergeLabels {
+                                    ours: ours.as_ref(),
+                                    base: base_label,
+                                    theirs: theirs.as_ref(),
+                                },
+                                style,
+                                options,
+                            )
+                        })
+                        .map_err(|_| WorkflowError::Limit("three-way line matrix"))?;
                     if outcome == BlobPlan::BinaryConflict {
                         plan.messages.push(message(
                             path,

@@ -16,8 +16,8 @@ use rgit_core::transport::{
 };
 use rgit_core::write::{
     AmendRequest, CommitRequest, EmptyMode, HistoryAction, HistoryKind, HistoryOutcome,
-    InitOptions, LocalRepository, MergePolicy, ObjectFormat, RebaseOptions, RefFormat, ResetMode,
-    Signature, SwitchTarget,
+    InitOptions, LocalRepository, ObjectFormat, RebaseOptions, RefFormat, ResetMode, Signature,
+    SwitchTarget,
 };
 use rgit_core::{BStr, GraphLimits, Repository};
 
@@ -35,6 +35,7 @@ mod investigation;
 mod log_graph;
 mod maintenance;
 mod maintenance_cli;
+mod merge_cli;
 mod metadata_cli;
 mod pack_plumbing_cli;
 mod patch_cli;
@@ -284,7 +285,9 @@ enum WorkflowCommand {
     CherryPick(Box<ReplayArgs>),
     /// Reverse commits in the order given.
     Revert(Box<ReplayArgs>),
-    /// Replay a linear range of commits onto another base.
+    /// Edit one commit and replay its linear descendants.
+    History(Box<HistoryEditArgs>),
+    /// Replay commits onto another base.
     Rebase(Box<RebaseArgs>),
     /// Create an empty repository (experimental; never reinitializes).
     Init(Box<InitArgs>),
@@ -337,7 +340,7 @@ struct PullArgs {
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("merge_action").required(true).args(["target", "resume", "abort","quit"])))]
-#[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff"])))]
+#[command(group(ArgGroup::new("merge_policy").args(["ff_only", "no_ff", "ff"])))]
 struct MergeArgs {
     #[arg(long)]
     quit: bool,
@@ -345,7 +348,7 @@ struct MergeArgs {
     no_commit: bool,
     #[arg(long, requires = "target")]
     allow_unrelated_histories: bool,
-    #[arg(short = 'n', long)]
+    #[arg(long)]
     no_verify: bool,
     #[arg(long, requires = "target", overrides_with = "no_verify_signatures")]
     verify_signatures: bool,
@@ -355,6 +358,23 @@ struct MergeArgs {
     ff_only: bool,
     #[arg(long, requires = "target")]
     no_ff: bool,
+    #[arg(long, requires = "target")]
+    ff: bool,
+    #[arg(long, requires = "target", overrides_with = "no_commit")]
+    commit: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "20", overrides_with = "no_log")]
+    log: Option<usize>,
+    #[arg(long, overrides_with = "log")]
+    no_log: bool,
+    #[arg(short = 'n', long)]
+    no_stat: bool,
+    #[arg(
+        short = 'F',
+        long = "file",
+        requires = "target",
+        conflicts_with = "squash"
+    )]
+    file: Option<PathBuf>,
     #[arg(short = 'm', long = "message", conflicts_with = "abort")]
     messages: Vec<OsString>,
     #[arg(long = "continue")]
@@ -422,9 +442,17 @@ struct InitArgs {
 
 #[derive(Args)]
 struct SwitchArgs {
+    #[command(flatten)]
+    selection: ergonomics_cli::BranchSelection,
+    #[arg(long, conflicts_with_all = ["create", "force_create", "detach", "orphan", "merge", "track"])]
+    ignore_other_worktrees: bool,
+    #[arg(long, conflicts_with_all = ["create", "detach", "orphan"])]
+    force_create: Option<OsString>,
+    #[arg(short = 'm', long, conflicts_with = "discard_changes")]
+    merge: bool,
     #[arg(short = 'c', long, conflicts_with = "detach")]
     create: Option<OsString>,
-    #[arg(long)]
+    #[arg(short = 'd', long)]
     detach: bool,
     /// Switch to a new unborn branch, removing the tracked files.
     #[arg(long, value_name = "new-branch", conflicts_with_all = ["create", "detach"])]
@@ -497,7 +525,18 @@ struct CommitArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("rebase_recovery").args(["resume", "skip", "abort", "edit_todo"])))]
+struct HistoryEditArgs {
+    operation: Option<String>,
+    revision: Option<OsString>,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, value_parser = ["head"])]
+    update_refs: Option<String>,
+    path: Option<OsString>,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("rebase_recovery").args(["resume", "skip", "abort", "quit", "edit_todo"])))]
 struct RebaseArgs {
     #[command(flatten)]
     recovery: RecoveryArgs,
@@ -506,13 +545,97 @@ struct RebaseArgs {
     #[arg(short, long, conflicts_with = "rebase_recovery")]
     interactive: bool,
     #[arg(long)]
+    quit: bool,
+    #[command(flatten)]
+    signing: signing_cli::CommitSigning,
+    #[arg(long)]
     edit_todo: bool,
+    #[command(flatten)]
+    backend: RebaseBackend,
+    #[command(flatten)]
+    replay: RebaseReplay,
+    #[command(flatten)]
+    selection: RebaseSelection,
+    #[command(flatten)]
+    empty_and_refs: RebaseEmptyAndRefs,
+    #[arg(required_unless_present_any = ["root", "resume", "skip", "abort", "quit", "edit_todo", "interactive"], conflicts_with = "rebase_recovery", value_name = "UPSTREAM")]
+    upstream_or_branch: Option<OsString>,
+    #[arg(conflicts_with_all = ["root", "rebase_recovery"])]
+    branch: Option<OsString>,
+}
+
+// Keep generated clap frames within the 256 KiB parser stack budget.
+#[derive(Args)]
+#[group(skip)]
+struct RebaseBackend {
+    #[arg(short = 'm', long, conflicts_with = "rebase_recovery")]
+    merge: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    apply: bool,
+    #[arg(
+        short = 'f',
+        long,
+        alias = "no-ff",
+        overrides_with = "ff",
+        conflicts_with = "rebase_recovery"
+    )]
+    force_rebase: bool,
+    #[arg(long, alias = "no-force-rebase", conflicts_with = "rebase_recovery")]
+    ff: bool,
+    #[arg(
+        short = 'r',
+        long,
+        overrides_with = "no_rebase_merges",
+        conflicts_with = "rebase_recovery"
+    )]
+    rebase_merges: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    no_rebase_merges: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RebaseReplay {
+    #[arg(
+        long,
+        overrides_with = "no_signoff",
+        conflicts_with = "rebase_recovery"
+    )]
+    signoff: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    no_signoff: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    trailer: Vec<OsString>,
+    #[arg(
+        long,
+        overrides_with = "no_autostash",
+        conflicts_with = "rebase_recovery"
+    )]
+    autostash: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    no_autostash: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RebaseSelection {
     #[arg(long, conflicts_with = "rebase_recovery")]
     onto: Option<OsString>,
     #[arg(long, conflicts_with = "rebase_recovery")]
     autosquash: bool,
+    #[arg(
+        long,
+        overrides_with = "autosquash",
+        conflicts_with = "rebase_recovery"
+    )]
+    no_autosquash: bool,
     #[arg(long, conflicts_with = "rebase_recovery")]
     root: bool,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct RebaseEmptyAndRefs {
     #[arg(
         long,
         overrides_with = "no_keep_empty",
@@ -545,10 +668,6 @@ struct RebaseArgs {
         conflicts_with = "rebase_recovery"
     )]
     no_update_refs: bool,
-    #[arg(required_unless_present_any = ["root", "resume", "skip", "abort", "edit_todo", "interactive"], conflicts_with = "rebase_recovery", value_name = "UPSTREAM")]
-    upstream_or_branch: Option<OsString>,
-    #[arg(conflicts_with_all = ["root", "rebase_recovery"])]
-    branch: Option<OsString>,
 }
 
 #[derive(Args)]
@@ -849,15 +968,29 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
         } else if arg == "-C"
             && !matches!(
                 command.as_deref(),
-                Some("diff" | "show" | "log" | "grep" | "blame" | "branch")
+                Some("diff" | "show" | "log" | "grep" | "blame" | "branch" | "switch")
             )
             || command.is_none() && arg == "-c"
             || command.as_deref() == Some("grep") && (arg == "-e" || arg == "--regexp")
         {
             global_value = true;
         } else if arg == "--" {
+            if command.as_deref() == Some("checkout") {
+                args.push("--explicit-separator".into());
+            }
             flags = false;
         } else if let Some(text) = arg.to_str() {
+            if command.as_deref() == Some("switch")
+                && let Some(value) = text.strip_prefix("-C")
+            {
+                arg = if value.is_empty() {
+                    "--force-create".into()
+                } else {
+                    format!("--force-create={value}").into()
+                };
+                args.push(arg);
+                continue;
+            }
             // `branch -C` force-copies; clap reserves -C for the directory.
             if command.as_deref() == Some("branch") && text == "-C" {
                 args.push("--force-copy".into());
@@ -1524,6 +1657,7 @@ fn run_command(
         | Command::Workflow(WorkflowCommand::CherryPick(_))
         | Command::Workflow(WorkflowCommand::Revert(_))
         | Command::Workflow(WorkflowCommand::Rebase(_))
+        | Command::Workflow(WorkflowCommand::History(_))
         | Command::Workflow(WorkflowCommand::Add(_))
         | Command::Workflow(WorkflowCommand::Commit(_)) => {
             Repository::discover_integration(&directory)?
@@ -1592,6 +1726,9 @@ fn run_command(
             out.write_all(&repo.rerere(action)?)?;
         }
         Command::Workflow(WorkflowCommand::Merge(args)) => {
+            let mut args = *args;
+            let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+            let (policy, rename_threshold) = merge_cli::configure(&repo, &settings, &mut args)?;
             let MergeArgs {
                 quit,
                 no_commit,
@@ -1599,21 +1736,37 @@ fn run_command(
                 no_verify,
                 verify_signatures,
                 no_verify_signatures,
-                ff_only,
-                no_ff,
                 messages,
                 resume,
                 abort,
-                autoupdate: _,
                 squash,
                 strategy,
                 target,
-            } = *args;
+                file,
+                log,
+                no_log,
+                ..
+            } = args;
             if quit {
                 repo.quit_merge()?;
                 return Ok(0);
             }
-            let request = integration_request(&repo, &messages)?;
+            let mut request = integration_request(&repo, &messages)?;
+            if let Some(path) = file {
+                let input = if path == Path::new("-") {
+                    power_cli::read_bounded(io::stdin().lock(), "merge message")?
+                } else {
+                    power_cli::read_bounded(
+                        std::fs::File::open(directory.join(path))?,
+                        "merge message",
+                    )?
+                };
+                request.message.extend_from_slice(&input);
+                request.message = stripspace(&request.message);
+                if request.message.is_empty() || request.message.contains(&0) {
+                    return Err("invalid merge message".into());
+                }
+            }
             let mut merge_settings = rgit_core::write::MergeSettings {
                 strategy: strategy
                     .name
@@ -1624,6 +1777,7 @@ fn run_command(
                     .transpose()?
                     .unwrap_or_default(),
                 options: strategy.options.parse()?,
+                rename_threshold,
                 squash: None,
                 no_commit,
                 allow_unrelated_histories,
@@ -1648,18 +1802,20 @@ fn run_command(
                 .filter(|runner| runner.any())
                 .map(|runner| rgit_core::write::CommitHooks { runner, no_verify });
             let result = if !target.is_empty() {
-                let policy = if ff_only {
-                    MergePolicy::FastForwardOnly
-                } else if no_ff {
-                    MergePolicy::NoFastForward
-                } else {
-                    MergePolicy::FastForward
-                };
                 let targets = target
                     .iter()
                     .map(|target| os_bytes(target).map(AsRef::<[u8]>::as_ref))
                     .collect::<Result<Vec<_>>>()?;
-                let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+                let limit = power_cli::merge_log_limit(&settings, log, no_log)?;
+                if !squash && limit > 0 {
+                    power_cli::local_merge_log(
+                        &repo,
+                        &settings,
+                        &targets,
+                        limit,
+                        &mut request.message,
+                    )?;
+                }
                 let verify = verify_signatures
                     || (!no_verify_signatures
                         && external_git::setting(&settings, b"merge", None, b"verifysignatures")
@@ -1699,7 +1855,27 @@ fn run_command(
                         eprintln!("{}", rgit_core::Error::OctopusConflict);
                         return Ok(1);
                     }
-                    result => result?,
+                    Err(error) => {
+                        if let Some((path, fast_forward)) = error.untracked_merge_path() {
+                            let mut err = io::stderr().lock();
+                            writeln!(
+                                err,
+                                "error: The following untracked working tree files would be overwritten by merge:"
+                            )?;
+                            err.write_all(b"\t")?;
+                            write_entry_path(&mut err, path, false, false)?;
+                            writeln!(
+                                err,
+                                "Please move or remove them before you merge.\nAborting"
+                            )?;
+                            if !fast_forward {
+                                writeln!(err, "Merge with strategy ort failed.")?;
+                            }
+                            return Ok(if fast_forward { 1 } else { 2 });
+                        }
+                        return Err(error.into());
+                    }
+                    Ok(outcome) => outcome,
                 };
                 if squash {
                     if result == HistoryOutcome::UpToDate {
@@ -1738,8 +1914,91 @@ fn run_command(
         Command::Workflow(WorkflowCommand::Revert(args)) => {
             return run_replay(out, &repo, HistoryKind::Revert, *args);
         }
+        Command::Workflow(WorkflowCommand::History(args)) => {
+            use rgit_core::write::HistoryEdit;
+            let edit = match (args.operation.as_deref(), args.path.as_deref()) {
+                (None, _) => {
+                    writeln!(err, "error: need a subcommand")?;
+                    return Ok(129);
+                }
+                (Some(other), _) if !matches!(other, "reword" | "drop" | "split" | "fixup") => {
+                    writeln!(err, "error: unknown subcommand: `{other}'")?;
+                    return Ok(129);
+                }
+                (Some("drop"), None) => HistoryEdit::Drop,
+                (Some("fixup"), None) => HistoryEdit::Fixup,
+                (Some("reword"), None) => HistoryEdit::Reword,
+                (Some("split"), Some(path)) => {
+                    write!(
+                        err,
+                        "Split out {} as a separate commit [y/N]? ",
+                        path.to_string_lossy()
+                    )?;
+                    err.flush()?;
+                    let mut answer = String::new();
+                    io::stdin().read_line(&mut answer)?;
+                    if !matches!(answer.trim(), "y" | "Y" | "a") {
+                        return Ok(255);
+                    }
+                    HistoryEdit::Split(os_bytes(path)?.as_ref())
+                }
+                _ => {
+                    writeln!(
+                        err,
+                        "usage: rgit history (drop|fixup|reword) <commit> | split <commit> -- <path>"
+                    )?;
+                    return Ok(129);
+                }
+            };
+            let revision = args
+                .revision
+                .as_deref()
+                .ok_or("history requires a commit")?;
+            let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+            let launcher = external_git::RebaseLauncher {
+                repo: &repo,
+                settings: &settings,
+                overrides,
+            };
+            let request = integration_request(&repo, &[])?;
+            let (name, new, old) = repo.edit_history(
+                os_bytes(revision)?.as_ref(),
+                edit,
+                &request,
+                &launcher,
+                args.dry_run,
+            )?;
+            if args.dry_run {
+                out.write_all(b"update ")?;
+                out.write_all(&name)?;
+                writeln!(out, " {new} {old}")?;
+            }
+            return Ok(0);
+        }
         Command::Workflow(WorkflowCommand::Rebase(args)) => {
             let request = integration_request(&repo, &[])?;
+            if args.quit {
+                repo.quit_rebase(&request)?;
+                return Ok(0);
+            }
+            if args.backend.apply {
+                let reason = if args.backend.rebase_merges {
+                    "--rebase-merges requires the merge backend"
+                } else if args.empty_and_refs.update_refs {
+                    "--update-refs requires the merge backend"
+                } else if args.backend.merge
+                    || args.interactive
+                    || args.selection.autosquash
+                    || args.empty_and_refs.empty.is_some()
+                    || !args.strategy.values.is_empty()
+                {
+                    "apply options and merge options cannot be used together"
+                } else {
+                    "the apply rebase backend is unsupported"
+                };
+                eprintln!("fatal: {reason}");
+                return Ok(128);
+            }
             let action = args.recovery.action();
             let settings = if action.is_none()
                 || args.edit_todo
@@ -1774,19 +2033,25 @@ fn run_command(
                     no_verify: false,
                 }
             });
+            let gpg = external_git::GpgLauncher {
+                repo: &repo,
+                settings: &settings,
+            };
+            let signing = signing_cli::configured(args.signing.mode()?, &gpg, b"commit", false)?;
             let result = if let Some(action) = action {
-                repo.recover_history_with_runner(
+                repo.recover_history_signed(
                     HistoryKind::Rebase,
                     action,
                     &request,
                     hooks,
                     Some(&launcher),
+                    signing,
                 )?
             } else {
                 fn arg(arg: &Option<OsString>) -> Result<Option<&[u8]>> {
                     Ok(arg.as_deref().map(os_bytes).transpose()?.map(AsRef::as_ref))
                 }
-                let (upstream, branch) = if args.root {
+                let (upstream, branch) = if args.selection.root {
                     (None, arg(&args.upstream_or_branch)?)
                 } else {
                     (
@@ -1795,7 +2060,12 @@ fn run_command(
                         arg(&args.branch)?,
                     )
                 };
-                let empty = match args.empty.as_ref().map(|value| value.as_encoded_bytes()) {
+                let empty = match args
+                    .empty_and_refs
+                    .empty
+                    .as_ref()
+                    .map(|value| value.as_encoded_bytes())
+                {
                     // C Git: -i implies --empty=stop.
                     None => args.interactive.then_some(EmptyMode::Stop),
                     Some(b"drop") => Some(EmptyMode::Drop),
@@ -1815,24 +2085,70 @@ fn run_command(
                         return Ok(128);
                     }
                 };
-                let update_refs = if args.update_refs || args.no_update_refs {
-                    args.update_refs
-                } else {
-                    external_git::setting(&settings, b"rebase", None, b"updaterefs")
-                        .map(|setting| setting.entry.boolean())
+                let update_refs =
+                    if args.empty_and_refs.update_refs || args.empty_and_refs.no_update_refs {
+                        args.empty_and_refs.update_refs
+                    } else {
+                        external_git::setting(&settings, b"rebase", None, b"updaterefs")
+                            .map(|setting| setting.entry.boolean())
+                            .transpose()?
+                            .unwrap_or(false)
+                    };
+                let configured = |key| -> Result<bool> {
+                    Ok(external_git::setting(&settings, b"rebase", None, key)
+                        .map(|s| s.entry.boolean())
                         .transpose()?
-                        .unwrap_or(false)
+                        .unwrap_or(false))
                 };
+                let mut trailers = Vec::new();
+                if args.replay.signoff {
+                    let who = &request.committer;
+                    trailers.push(
+                        [
+                            b"Signed-off-by: ".as_slice(),
+                            &who.name,
+                            b" <",
+                            &who.email,
+                            b">",
+                        ]
+                        .concat(),
+                    );
+                }
+                for value in &args.replay.trailer {
+                    let bytes: &[u8] = os_bytes(value)?.as_ref();
+                    trailers.push(bytes.to_vec());
+                }
+                let mut subtree = None;
+                let mut strategy = Vec::new();
+                for value in &args.strategy.values {
+                    let bytes: &[u8] = os_bytes(value)?.as_ref();
+                    if let Some(prefix) = bytes.strip_prefix(b"subtree=") {
+                        subtree = Some(prefix.to_vec());
+                    } else {
+                        strategy.push(bytes);
+                    }
+                }
                 repo.rebase_with_runner(
                     RebaseOptions {
                         upstream,
                         branch,
-                        onto: arg(&args.onto)?,
-                        root: args.root,
-                        autosquash: args.autosquash,
-                        keep_empty: !args.no_keep_empty,
+                        onto: arg(&args.selection.onto)?,
+                        root: args.selection.root,
+                        autosquash: args.selection.autosquash
+                            || args.interactive
+                                && !args.selection.no_autosquash
+                                && configured(b"autosquash")?,
+                        force: args.backend.force_rebase,
+                        autostash: args.replay.autostash
+                            || !args.replay.no_autostash && configured(b"autostash")?,
+                        rebase_merges: args.backend.rebase_merges
+                            || !args.backend.no_rebase_merges && configured(b"rebasemerges")?,
+                        trailers,
+                        signing,
+                        keep_empty: !args.empty_and_refs.no_keep_empty,
                         update_refs,
-                        strategy: args.strategy.parse()?,
+                        subtree,
+                        strategy: rgit_core::write::StrategyOptions::parse(strategy)?,
                         empty,
                     },
                     &request,
@@ -2401,7 +2717,10 @@ fn run_local(
                 return Ok(Some(0));
             }
             if args.patch {
-                let tree = bytes(&args.target)?;
+                if args.operands.len() > 1 {
+                    return Err("only one tree expected".into());
+                }
+                let tree = args.operands.first().map(|arg| os_bytes(arg)).transpose()?;
                 let (source, target) = match tree {
                     Some(tree) => (
                         rgit_core::DiffSource::TreeToWorktree(tree),
@@ -2416,11 +2735,15 @@ fn run_local(
                 return Ok(Some(0));
             }
             let hook = CheckoutHook::new(&repo, directory, overrides)?;
-            ergonomics_cli::checkout(args, directory, &paths)?;
-            return hook.finish(&repo, paths.is_empty()).map(Some);
+            let branch = ergonomics_cli::checkout(args, directory, &repo, &paths)?;
+            return hook.finish(&repo, branch).map(Some);
         }
         Command::Switch(args) => {
             let SwitchArgs {
+                selection,
+                force_create,
+                ignore_other_worktrees,
+                merge,
                 create,
                 detach,
                 orphan,
@@ -2429,6 +2752,9 @@ fn run_local(
             } = args.as_ref();
             let repo = LocalRepository::discover_ergonomics(directory)?;
             let target = bytes(target)?.map(AsRef::as_ref);
+            let mut options = selection.options(*discard_changes, *merge, true);
+            options.ignore_other_worktrees = *ignore_other_worktrees;
+            let inferred;
             let request = if let Some(branch) = bytes(orphan)? {
                 if target.is_some() {
                     eprintln!("fatal: '--orphan' cannot take <start-point>");
@@ -2440,6 +2766,22 @@ fn run_local(
                     name: branch,
                     start: target.unwrap_or(b"HEAD"),
                 }
+            } else if let Some(name) = bytes(force_create)? {
+                SwitchTarget::Reset {
+                    name,
+                    start: target.unwrap_or(b"HEAD"),
+                }
+            } else if matches!(
+                options.track,
+                rgit_core::write::CheckoutTracking::Direct
+                    | rgit_core::write::CheckoutTracking::Inherit
+            ) {
+                let start = target.ok_or("--track requires a start point")?;
+                inferred = repo.tracking_branch_name(start)?;
+                SwitchTarget::New {
+                    name: &inferred,
+                    start,
+                }
             } else if *detach {
                 SwitchTarget::Detached(target.unwrap_or(b"HEAD"))
             } else {
@@ -2447,7 +2789,7 @@ fn run_local(
             };
             let discovered = Repository::discover_history(directory)?;
             let hook = CheckoutHook::new(&discovered, directory, overrides)?;
-            repo.switch_with(request, *discard_changes)?;
+            repo.switch_with_options(request, options)?;
             if let Some(branch) = orphan {
                 eprintln!("Switched to a new branch '{}'", branch.to_string_lossy());
             }
@@ -4299,6 +4641,16 @@ mod tests {
                 &["rgit", "request-pull", "-p", "base", "origin", "main"],
                 &["rgit", "--no-pager", "log", "--color=always"],
                 &["rgit", "rebase", "-i", "--autosquash", "base"],
+                &[
+                    "rgit",
+                    "rebase",
+                    "-r",
+                    "--signoff",
+                    "--autostash",
+                    "--no-ff",
+                    "base",
+                ],
+                &["rgit", "history", "split", "HEAD~1", "--", "part"],
                 &["rgit", "grep", "-Ewn", "--context=1", "alpha|beta", "HEAD"],
                 &[
                     "rgit",

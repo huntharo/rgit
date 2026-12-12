@@ -60,14 +60,21 @@ pub(in crate::write) fn renames(
     base: &Tree,
     left: &Tree,
     right: &Tree,
+    rename_threshold: Option<u8>,
     mut read: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<Renames, Error> {
-    if !repo.renames_enabled()? {
-        return Ok(Renames::default());
+    let threshold = match rename_threshold {
+        Some(0) => return Ok(Renames::default()),
+        Some(n) => n,
+        None if !repo.renames_enabled()? => return Ok(Renames::default()),
+        None => 50,
+    };
+    if threshold > 100 {
+        return Err(Error::UnsupportedCapability("rename threshold above 100%"));
     }
     let mut result = Renames {
-        left: detect(base, left, &mut read)?,
-        right: detect(base, right, &mut read)?,
+        left: detect(base, left, threshold, &mut read)?,
+        right: detect(base, right, threshold, &mut read)?,
         moves: Vec::new(),
     };
     let policy = repo.directory_renames()?;
@@ -120,6 +127,7 @@ pub(in crate::write) fn renames(
 fn detect(
     base: &Tree,
     side: &Tree,
+    threshold: u8,
     read: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
 ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
     let convert = |path: &Vec<u8>, leaf: &Leaf| IndexEntry {
@@ -147,7 +155,7 @@ fn detect(
     let pairs = crate::rename::detect(
         &removed.iter().collect::<Vec<_>>(),
         &added.iter().collect::<Vec<_>>(),
-        50,
+        threshold,
         read,
     )?;
     Ok(pairs

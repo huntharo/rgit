@@ -317,10 +317,8 @@ fn unborn_staging_and_previous_branch_consumers_match_git() -> Result {
                 git(root, &["commit", "-qam", "next"])?;
             }
             pair(left, right, &["checkout", "before"])?;
-            assert_eq!(
-                run(right, &["rev-parse", "--verify", "-"])?.stdout,
-                git(left, &["rev-parse", "--verify", "@{-1}"])?.stdout
-            );
+            pair(left, right, &["rev-parse", "--verify", "@{-1}"])?;
+            same(right, &["rev-parse", "--verify", "-"])?;
             git(left, &["merge", "--ff-only", "-"])?;
             run(right, &["merge", "--ff-only", "-"])?;
             equal_state(left, right)?;
