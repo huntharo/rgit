@@ -74,6 +74,7 @@ mod patch_conflict_status;
 mod patch_grep_notes_plumbing;
 mod pathspec_magic;
 mod perf_bitmap_clone_diff;
+mod perf_pack_reuse_and_apfs_diff;
 mod plumbing_and_reuc;
 mod protocol_v2_push_porcelain_history;
 mod queries_sparse;

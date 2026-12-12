@@ -502,9 +502,12 @@ def existing_repo_status(args):
     index = repo / ".git" / "index"
     tracked = len(git([args.git, "-C", repo, "ls-files", "-z"], env).split(b"\0")) - 1
     rows = []
+    implementations = [("rgit", args.rgit), ("git", args.git)]
+    if args.baseline_rgit is not None:
+        implementations.insert(0, ("before", args.baseline_rgit))
     for variant in args.status_variants:
         outputs = {}
-        for label, binary in (("rgit", args.rgit), ("git", args.git)):
+        for label, binary in implementations:
             argv = [binary, "-C", str(repo), *STATUS_VARIANTS[variant]]
             outputs[label] = subprocess.run(argv, env=env, capture_output=True,
                                             check=True).stdout
@@ -516,7 +519,7 @@ def existing_repo_status(args):
             print(f"{variant:17} {label:4} {m['seconds']:.4f} s  {m['cpu_seconds']:.4f} cpu-s "
                   f"(user {m['user_seconds']:.4f}, sys {m['system_seconds']:.4f})  "
                   f"{m['peak_rss_mib']:.1f} MiB", flush=True)
-        if args.require_same_output and outputs["rgit"] != outputs["git"]:
+        if args.require_same_output and any(out != outputs["git"] for out in outputs.values()):
             raise RuntimeError(f"{variant}: rgit and C Git output differ")
         by = {row["implementation"]: row["median"] for row in rows if row["operation"] == variant}
         if by["git"]["cpu_seconds"]:
@@ -525,7 +528,7 @@ def existing_repo_status(args):
                   f"wall speedup: {by['git']['seconds'] / by['rgit']['seconds']:.1f}x", flush=True)
     return {"repository": str(repo), "revision": revision, "platform": platform.platform(),
             "tracked_files": tracked, "index_bytes": index.stat().st_size if index.exists() else None,
-            "config": config, "rgit": args.rgit,
+            "config": config, "rgit": args.rgit, "baseline_rgit": args.baseline_rgit,
             "git": git([args.git, "--version"], env).decode().strip(), "rows": rows}
 
 
@@ -606,7 +609,7 @@ def main():
     parser.add_argument("--revision", help="pin the fixture to this commit in --repo")
     parser.add_argument("--rgit", type=executable, default=str(ROOT / "target/release/rgit"))
     parser.add_argument("--baseline-rgit", type=executable,
-                        help="also time an earlier rgit binary on the same packed fixture")
+                        help="also time an earlier rgit binary on the same fixture")
     parser.add_argument("--git", type=executable, default="git")
     parser.add_argument("--operations", nargs="+", choices=(*OPERATIONS, "local-clone",
                                                             *PACK_OPERATIONS, *WORKTREE_OPERATIONS),

@@ -134,7 +134,7 @@ impl Inspection {
     fn has_baseline(&self, path: &[u8]) -> bool {
         self.cache
             .as_ref()
-            .is_some_and(|cache| cache.rows.contains_key(path))
+            .is_some_and(|cache| cache.get(path).is_some())
     }
 
     pub(crate) fn candidate(&self, entry: EntryRef<'_>) -> bool {
@@ -149,12 +149,7 @@ impl Inspection {
     }
 
     pub(crate) fn unchanged(&mut self, entry: EntryRef<'_>, filemode: bool) -> bool {
-        let Some(row) = self
-            .cache
-            .as_ref()
-            .and_then(|c| c.rows.get(entry.path))
-            .copied()
-        else {
+        let Some(row) = self.cache.as_ref().and_then(|c| c.get(entry.path)).copied() else {
             return false;
         };
         if row.id != entry.id || row.mode != entry.mode {
@@ -241,7 +236,7 @@ impl Inspection {
             return;
         }
         if let Some(cache) = &mut self.cache
-            && (cache.rows.len() < MAX_ENTRIES || cache.rows.contains_key(entry.path))
+            && (cache.len < MAX_ENTRIES || cache.get(entry.path).is_some())
         {
             let row = Baseline {
                 stat: before.stat,
@@ -249,9 +244,10 @@ impl Inspection {
                 id,
                 mode,
             };
-            if cache.rows.get(entry.path) != Some(&row) {
-                cache.rows.insert(entry.path.to_vec(), row);
-                cache.dirty = true;
+            let previous = cache.get(entry.path);
+            if previous != Some(&row) {
+                cache.len += usize::from(previous.is_none());
+                cache.updates.insert(entry.path.to_vec(), row);
             }
         }
     }
@@ -301,12 +297,17 @@ fn batch(dir: &Anchor, remaining: &mut usize) -> Option<Entries> {
     Some(out)
 }
 
+// The canonical image is sorted by native path. Borrow paths from
+// the CAS image instead of allocating a map key per clean index row.
+type Rows = Vec<(std::ops::Range<usize>, Baseline)>;
+
 struct Cache {
     git: Anchor,
     hash: HashKind,
     original: Option<Vec<u8>>,
-    rows: BTreeMap<Vec<u8>, Baseline>,
-    dirty: bool,
+    rows: Rows,
+    updates: BTreeMap<Vec<u8>, Baseline>,
+    len: usize,
     valid: bool,
 }
 
@@ -322,23 +323,46 @@ impl Cache {
         }
         let rows = original
             .as_deref()
-            .map_or_else(|| Some(BTreeMap::new()), |bytes| decode(hash, bytes));
+            .map_or_else(|| Some(Vec::new()), |bytes| decode(hash, bytes));
         let valid = rows.is_some();
         Ok(Self {
             git: git.clone(),
             hash,
             original,
+            len: rows.as_ref().map_or(0, Vec::len),
             rows: rows.unwrap_or_default(),
-            dirty: false,
+            updates: BTreeMap::new(),
             valid,
         })
     }
 
+    fn get(&self, path: &[u8]) -> Option<&Baseline> {
+        self.updates.get(path).or_else(|| {
+            let image = self.original.as_deref()?;
+            let pos = self
+                .rows
+                .binary_search_by(|(range, _)| image[range.clone()].cmp(path))
+                .ok()?;
+            Some(&self.rows[pos].1)
+        })
+    }
+
     fn publish(self) -> Result<(), Error> {
-        if !self.dirty {
+        if self.updates.is_empty() {
             return Ok(());
         }
-        let Some(bytes) = encode(self.hash, &self.rows) else {
+        let image = self.original.as_deref().unwrap_or_default();
+        let mut rows: BTreeMap<_, _> = self
+            .rows
+            .iter()
+            .map(|(range, row)| (&image[range.clone()], row))
+            .collect();
+        rows.extend(
+            self.updates
+                .iter()
+                .map(|(path, row)| (path.as_slice(), row)),
+        );
+        let Some(bytes) = encode(self.hash, rows) else {
             return Ok(());
         };
         failpoint("apfs-gen-cache.before-lock")?;
@@ -373,7 +397,7 @@ fn read_image(git: &Anchor) -> Result<Option<Vec<u8>>, Error> {
     Ok(Some(bytes))
 }
 
-fn encode(hash: HashKind, rows: &BTreeMap<Vec<u8>, Baseline>) -> Option<Vec<u8>> {
+fn encode(hash: HashKind, rows: BTreeMap<&[u8], &Baseline>) -> Option<Vec<u8>> {
     let mut out = MAGIC.to_vec();
     out.push(hash.byte_len() as u8);
     for (path, row) in rows {
@@ -399,7 +423,7 @@ fn encode(hash: HashKind, rows: &BTreeMap<Vec<u8>, Baseline>) -> Option<Vec<u8>>
     Some(out)
 }
 
-fn decode(hash: HashKind, data: &[u8]) -> Option<BTreeMap<Vec<u8>, Baseline>> {
+fn decode(hash: HashKind, data: &[u8]) -> Option<Rows> {
     let (payload, checksum) = data.split_at_checked(data.len().checked_sub(32)?)?;
     let width = hash.byte_len();
     let mut fields = payload.strip_prefix(MAGIC)?.strip_prefix(&[width as u8])?;
@@ -410,12 +434,13 @@ fn decode(hash: HashKind, data: &[u8]) -> Option<BTreeMap<Vec<u8>, Baseline>> {
     {
         return None;
     }
-    let mut rows = BTreeMap::new();
+    let mut rows = Rows::new();
     while !fields.is_empty() {
         if rows.len() >= MAX_ENTRIES {
             return None;
         }
         let len = u32::from_be_bytes(take(&mut fields)?) as usize;
+        let start = payload.len() - fields.len();
         let (path, rest) = fields.split_at_checked(len)?;
         validate_path(path).ok()?;
         let (id, rest) = rest.split_at_checked(width)?;
@@ -439,19 +464,20 @@ fn decode(hash: HashKind, data: &[u8]) -> Option<BTreeMap<Vec<u8>, Baseline>> {
             ctime: time(&mut fields)?,
         };
         if rows
-            .insert(
-                path.to_vec(),
-                Baseline {
-                    stat,
-                    generation,
-                    id,
-                    mode,
-                },
-            )
-            .is_some()
+            .last()
+            .is_some_and(|(range, _)| &payload[range.clone()] >= path)
         {
             return None;
         }
+        rows.push((
+            start..start + len,
+            Baseline {
+                stat,
+                generation,
+                id,
+                mode,
+            },
+        ));
     }
     Some(rows)
 }
