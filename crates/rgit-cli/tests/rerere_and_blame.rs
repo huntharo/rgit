@@ -313,6 +313,7 @@ fn ignored_history(root: &Path) -> Result<String> {
         .to_owned())
 }
 
+// upstream=t8013
 #[test]
 fn blame_ignored_revisions_match_c_git() -> Result {
     for (hash, backend) in FORMATS {
