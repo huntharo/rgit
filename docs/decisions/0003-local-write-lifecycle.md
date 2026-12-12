@@ -177,6 +177,20 @@ journal, reopened from the held module roots. A recursive clone publishes the
 superproject first; each module then follows the update sequence, so an
 interruption is resumed by `submodule update --init --recursive`.
 
+Recursive superproject operations (PWR-666) compose the existing repository
+transactions. A gitlink belongs in the parent index. Its commit and files
+belong to the child. Checkout plans the populated descendants before
+publication, holds the parent index lock, then projects children deepest
+first. The parent checkout journal records the index transition without
+serializing a child directory as a file. After interruption, recover any
+interrupted child checkout and repeat the parent command. A child may
+already be at its requested pin. Recursive branch creation preflights
+the names and commits before creating any branch, then publishes children
+before the parent. If interrupted, inspect and reconcile already created
+branches before retrying. Recursive on-demand push publishes required
+child branches before sending the parent updates. Completed child writes
+are independent and survive failure of a later repository transaction.
+
 Deinit checks indexed and on-disk content before removing a checkout unless
 forced. It moves the checkout aside before clearing its local configuration.
 The stored Git directory remains available across interruption. Retry after

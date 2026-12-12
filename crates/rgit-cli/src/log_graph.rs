@@ -7,6 +7,8 @@ use rgit_core::ObjectId;
 #[derive(Default)]
 pub(crate) struct Graph {
     lanes: Vec<ObjectId>,
+    // Parent lanes that were moving left on the preceding collapse row.
+    descending: HashSet<ObjectId>,
     #[cfg(test)]
     work: usize,
 }
@@ -34,6 +36,7 @@ impl Graph {
                 self.lanes.len() - 1
             });
         let old_width = self.lanes.len();
+        let old_descending = std::mem::take(&mut self.descending);
         // Insert the parent edges at the commit column, then compact duplicate
         // edges in their left-to-right order. Gaps in the expanded picture
         // are drawn before continuing with the compacted lanes.
@@ -66,7 +69,10 @@ impl Graph {
         let mut commit = lane_markers(column + 1, width);
         commit[2 * column] = b'*';
         for slot in column + 1..old_width {
-            commit[2 * (slot + extra)] = b'|';
+            let continues = parents.len() == 1
+                && old_descending.contains(&expanded[slot])
+                && parents.first() == expanded.get(slot);
+            commit[2 * (slot + extra)] = if continues { b'/' } else { b'|' };
         }
         if extra >= 2 {
             let end = 2 * (column + extra - 1);
@@ -98,6 +104,7 @@ impl Graph {
                 collapse[2 * to] = b'|';
             } else {
                 moved = true;
+                self.descending.insert(*edge);
                 collapse[2 * from - 1] = b'/';
                 if from > to + 1 {
                     spans[2 * to + 1] += 1;

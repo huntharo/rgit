@@ -646,6 +646,7 @@ fn invalid() -> Error {
 fn mode(raw: &[u8]) -> Result<u32, Error> {
     match raw {
         b"100644" => Ok(0o100644),
+        b"160000" => Ok(0o160000),
         b"100755" => Ok(0o100755),
         b"120000" => Ok(0o120000),
         _ => Err(Error::UnsupportedCapability("unsupported patch file mode")),

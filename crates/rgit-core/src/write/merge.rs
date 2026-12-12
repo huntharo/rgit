@@ -24,8 +24,7 @@ use super::{
     refs::{create_ref_dirs, format_signature},
     sparse_checkout::{SparsePaths, SparseWorking},
     switch::{
-        Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed_projection,
-        validate_names,
+        Checkout, IndexSnapshot, Leaf, Tree, encode_index, entry, indexed_gitlinks, validate_names,
     },
 };
 
@@ -1523,7 +1522,7 @@ impl<'a> History<'a> {
     }
 
     fn indexed(&self, snapshot: &IndexSnapshot) -> Result<Tree, Error> {
-        indexed_projection(&self.decode(snapshot)?.entries, self.sparse.is_some())
+        indexed_gitlinks(&self.decode(snapshot)?.entries, self.sparse.is_some())
     }
 
     fn worktree_projection(&self, tree: &Tree) -> Result<Option<Tree>, Error> {
@@ -2284,7 +2283,9 @@ impl<'a> History<'a> {
                 .into_iter()
                 .flatten()
             {
-                self.local.sync_object(leaf.oid)?;
+                if leaf.mode != 0o160000 {
+                    self.local.sync_object(leaf.oid)?;
+                }
             }
         }
         let worktree = self.write_tree(&plan.worktree)?;
@@ -2568,8 +2569,10 @@ impl<'a> History<'a> {
         let tree = self.indexed(&snapshot)?;
         self.repo.rerere_automatic()?;
         for leaf in tree.values() {
-            blob(&self.db, leaf.oid)?;
-            self.local.sync_object(leaf.oid)?;
+            if leaf.mode != 0o160000 {
+                blob(&self.db, leaf.oid)?;
+                self.local.sync_object(leaf.oid)?;
+            }
         }
         validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
         let staged = self.write_tree(&tree)?;
@@ -2631,8 +2634,10 @@ impl<'a> History<'a> {
             (state.kind == HistoryKind::Merge).then(|| state.todo[state.position])
         };
         for leaf in tree.values() {
-            blob(&self.db, leaf.oid)?;
-            self.local.sync_object(leaf.oid)?;
+            if leaf.mode != 0o160000 {
+                blob(&self.db, leaf.oid)?;
+                self.local.sync_object(leaf.oid)?;
+            }
         }
         validate_names(&self.local, tree.keys().map(Vec::as_slice))?;
         let plan = self.plan_tree(&tree)?;

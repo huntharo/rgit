@@ -25,6 +25,20 @@ pub enum UntrackedMode {
     All,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IgnoredMode {
+    #[default]
+    No,
+    Traditional,
+    Matching,
+}
+
+impl From<bool> for IgnoredMode {
+    fn from(include: bool) -> Self {
+        if include { Self::Traditional } else { Self::No }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusEntry {
     pub path: Vec<u8>,
@@ -35,7 +49,7 @@ pub struct StatusEntry {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StatusOptions {
     pub untracked: UntrackedMode,
-    pub ignored: bool,
+    pub ignored: IgnoredMode,
     pub branch: bool,
     pub rename_threshold: Option<u8>,
     /// Override `submodule.<name>.ignore` and `diff.ignoreSubmodules`.
@@ -176,7 +190,7 @@ impl Repository {
         let ignorecase = self.config_bool("core.ignorecase")?.unwrap_or(false);
         let untracked_cache = matches!(verification, Verification::StatCache)
             && matches!(options.untracked, UntrackedMode::Normal)
-            && !options.ignored;
+            && options.ignored == IgnoredMode::No;
         let slot = std::sync::OnceLock::new();
         let (index, head_tree, analysis) = self.read_index_view_into(
             &git,
@@ -282,7 +296,7 @@ impl Repository {
             let cached = match &trust {
                 Some(trust)
                     if matches!(options.untracked, UntrackedMode::Normal)
-                        && !options.ignored
+                        && options.ignored == IgnoredMode::No
                         && filter.is_none() =>
                 {
                     trust.untracked_from_cache(
@@ -862,7 +876,7 @@ pub(crate) fn untracked_paths(
     untracked_paths_of(
         entries.iter().map(|entry| entry.path.as_slice()),
         mode,
-        include_ignored,
+        include_ignored.into(),
         walk,
         ignorecase,
         is_ignored,
@@ -885,7 +899,7 @@ pub(crate) fn untracked_paths_filtered(
     untracked_paths_of(
         entries.iter().map(|entry| entry.path.as_slice()),
         mode,
-        include_ignored,
+        include_ignored.into(),
         walk,
         ignorecase,
         is_ignored,
@@ -900,7 +914,7 @@ pub(crate) fn untracked_paths_filtered(
 pub(crate) fn untracked_paths_of<'a>(
     paths: impl IntoIterator<Item = &'a [u8]>,
     mode: UntrackedMode,
-    include_ignored: bool,
+    include_ignored: IgnoredMode,
     walk: &[WalkEntry],
     ignorecase: bool,
     is_ignored: impl FnMut(&[u8], bool) -> Result<bool, Error>,
@@ -950,7 +964,7 @@ pub(crate) fn classify_untracked(
 ) -> Result<OtherPaths, Error> {
     classify_untracked_filtered(
         mode,
-        include_ignored,
+        include_ignored.into(),
         walk,
         ignorecase,
         root_ignored,
@@ -966,7 +980,7 @@ pub(crate) fn classify_untracked(
 #[allow(clippy::too_many_arguments)]
 fn classify_untracked_filtered(
     mode: UntrackedMode,
-    include_ignored: bool,
+    include_ignored: IgnoredMode,
     walk: &[WalkEntry],
     ignorecase: bool,
     root_ignored: bool,
@@ -980,6 +994,16 @@ fn classify_untracked_filtered(
     if matches!(mode, UntrackedMode::None) {
         return Ok((untracked, ignored_paths));
     }
+    // An untracked directory can only be collapsed into an ignored row
+    // after we know there are no visible siblings anywhere below it.
+    #[derive(Clone, Copy, Default)]
+    struct Contents {
+        visible: bool,
+        ignored: bool,
+    }
+    let mut contents = (include_ignored == IgnoredMode::Traditional
+        && matches!(mode, UntrackedMode::Normal))
+    .then(|| vec![Contents::default(); walk.len()]);
     let mut states = Vec::with_capacity(walk.len());
     for (index, item) in walk.iter().enumerate() {
         let (parent_ignored, mut collapsed, mut ignored_dir, mut pruned) = item
@@ -1000,9 +1024,14 @@ fn classify_untracked_filtered(
                 !has_tracked_below(&prefix) && !filter.admits_untracked_directory(&item.path)?;
         }
         if is_dir
-            && matches!(mode, UntrackedMode::Normal)
-            && ((!ignored && collapsed.is_none())
-                || (ignored && include_ignored && ignored_dir.is_none()))
+            && ((!ignored && matches!(mode, UntrackedMode::Normal) && collapsed.is_none())
+                || (ignored
+                    && ignored_dir.is_none()
+                    && match include_ignored {
+                        IgnoredMode::No => false,
+                        IgnoredMode::Traditional => matches!(mode, UntrackedMode::Normal),
+                        IgnoredMode::Matching => true,
+                    }))
         {
             let mut prefix = key.into_owned();
             prefix.push(b'/');
@@ -1011,6 +1040,11 @@ fn classify_untracked_filtered(
             {
                 if ignored {
                     ignored_dir = Some(index);
+                    // Matching mode lists the matched directory itself,
+                    // even when it contains no observable files.
+                    if include_ignored == IgnoredMode::Matching && !pruned {
+                        ignored_paths.insert(prefix_for_directory(&item.path));
+                    }
                 } else {
                     collapsed = Some(index);
                 }
@@ -1036,14 +1070,57 @@ fn classify_untracked_filtered(
                     continue;
                 }
             }
+            if let Some(content) = &mut contents
+                && collapsed.is_some()
+            {
+                content[index] = Contents {
+                    visible: !ignored,
+                    ignored,
+                };
+                if ignored {
+                    continue;
+                }
+            }
             if !ignored {
                 untracked.insert(path);
-            } else if include_ignored {
+            } else if include_ignored != IgnoredMode::No {
                 ignored_paths.insert(path);
             }
         }
     }
+    if let Some(mut contents) = contents {
+        // Children follow their parents in the walk. Aggregate once in
+        // reverse, then emit only the highest wholly ignored subtree in
+        // each mixed directory, independent of sibling enumeration order.
+        for (i, item) in walk.iter().enumerate().rev() {
+            let Some(root) = states[i].1 else { continue };
+            let row = contents[i];
+            if let Some(parent) = item.parent
+                && i != root
+            {
+                contents[parent].visible |= row.visible;
+                contents[parent].ignored |= row.ignored;
+            }
+        }
+        for (i, row) in contents.iter().enumerate() {
+            if !row.ignored || row.visible {
+                continue;
+            }
+            let item = &walk[i];
+            if states[i].1 == Some(i) || item.parent.is_some_and(|p| contents[p].visible) {
+                ignored_paths.insert(if item.kind == Kind::Dir {
+                    prefix_for_directory(&item.path)
+                } else {
+                    item.path.clone()
+                });
+            }
+        }
+    }
     Ok((untracked, ignored_paths))
+}
+
+fn prefix_for_directory(path: &[u8]) -> Vec<u8> {
+    [path, b"/"].concat()
 }
 
 pub(crate) fn untracked_key(path: &[u8], ignorecase: bool) -> Cow<'_, [u8]> {

@@ -28,8 +28,9 @@ pub(crate) struct StatusArgs {
     branch: bool,
     #[arg(long, overrides_with = "branch")]
     no_branch: bool,
-    #[arg(long)]
-    ignored: bool,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "traditional",
+          value_parser = ["traditional", "matching", "no"])]
+    ignored: Option<String>,
     #[arg(short = 'z')]
     nul: bool,
     #[arg(long)]
@@ -111,6 +112,14 @@ pub(crate) fn run(
         b"all" => UntrackedMode::All,
         _ => return Err("untracked-files must be no, normal or all".into()),
     };
+    let ignored = match args.ignored.as_deref() {
+        Some("traditional") => rgit_core::IgnoredMode::Traditional,
+        Some("matching") if matches!(untracked, UntrackedMode::None) => {
+            return Err("Unsupported combination of ignored and untracked-files arguments".into());
+        }
+        Some("matching") => rgit_core::IgnoredMode::Matching,
+        _ => rgit_core::IgnoredMode::No,
+    };
     let branch = if args.no_branch {
         false
     } else {
@@ -142,7 +151,7 @@ pub(crate) fn run(
     let report = repo.status_report_paths(
         rgit_core::StatusOptions {
             untracked,
-            ignored: args.ignored,
+            ignored,
             branch: branch || format == Format::Long,
             rename_threshold,
             ignore_submodules: args

@@ -262,6 +262,7 @@ pub struct Verified {
 }
 
 pub struct SignedObject {
+    pub id: crate::ObjectId,
     pub data: Vec<u8>,
     pub kind: ObjectKind,
 }
@@ -308,6 +309,7 @@ impl<'a> Verifier<'a> {
             });
         }
         Ok(SignedObject {
+            id,
             data: object.data,
             kind,
         })

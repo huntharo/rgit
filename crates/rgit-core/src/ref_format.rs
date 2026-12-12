@@ -901,6 +901,43 @@ struct Row {
 }
 
 impl Repository {
+    /// Format the exact tag bytes that passed verification, even if the
+    /// caller supplied a raw object ID or a ref moved during verification.
+    pub fn format_verified_tag(
+        &self,
+        format: &Format,
+        name: &[u8],
+        object: crate::signing::SignedObject,
+    ) -> Result<Vec<u8>, Error> {
+        let candidate = Candidate {
+            name: name.to_vec(),
+            label: None,
+            id: object.id,
+        };
+        let mut loaded = RowObjects {
+            direct: Some(Loaded {
+                kind: object.kind,
+                data: object.data,
+            }),
+            peeled: None,
+        };
+        let mut context = Context {
+            repo: self,
+            objects: InspectionObjects::new(self, &self.common_anchor()?)?,
+            names: BTreeSet::new(),
+            strict: true,
+            head: None,
+            symrefs: BTreeMap::new(),
+            abbreviations: None,
+            trailer_config: trailers::Config::default(),
+            ahead_behind: HashMap::new(),
+            config: Config::from_entries(self.inner.config().entries().to_vec()),
+        };
+        let mut output = Vec::new();
+        context.render(&format.nodes, &candidate, &mut loaded, &mut output)?;
+        Ok(output)
+    }
+
     fn ref_candidates(
         &self,
         query: &RefQuery<'_>,
