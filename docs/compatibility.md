@@ -1267,6 +1267,10 @@ verified seed pack if a later step fails. Standalone `bundle verify` and
 remote.
 
 Push defaults to the current branch and prefers its configured push remote.
+`--porcelain` prints the destination URL and tab-separated per-ref results on
+stdout, with up-to-date refs first and rejected refs last. `--dry-run` or
+`-n` plans the push against the advertisement without sending updates or
+publishing tracking refs. Use `--no-verify` to skip the pre-push hook.
 Push accepts branch or tag mappings, deletions and `--tags`. A plain push
 requires fast-forward branch updates and permits new tags. `--force` can
 replace either. `--force-with-lease` compares the advertised ref to its
@@ -1345,6 +1349,13 @@ marks each side, `--cherry-mark` marks or counts patches that appear on both
 sides, and `--cherry-pick` omits both copies. `--left-only` and `--right-only`
 keep one side, and `--cherry` is `--right-only --cherry-mark --no-merges`.
 Patch comparison uses the same stable patch signatures as `cherry`.
+
+For path-limited `log` and `rev-list`, `--full-history` walks all merge
+parents. `--simplify-merges` rewrites parents through unchanged commits,
+then removes redundant ancestry. `--simplify-by-decoration` also preserves
+commits named by HEAD, branches, tags, remote-tracking refs or the stash.
+Separate paths from revisions with `--`. Merge simplification with line
+history or rename following is unsupported.
 
 `--topo-order`, `--date-order` and `--author-date-order` never show a parent
 before a child among the listed commits. Topological order follows one line
@@ -1641,7 +1652,7 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 | `check-mailmap [--stdin] [<contact>...]` | Apply repository-root `.mailmap`, `mailmap.blob`, and `mailmap.file`, in order. Bare repositories default to `HEAD:.mailmap` for the blob. |
 | `interpret-trailers [--trailer <key>[=:]<value>] [--where <position>] [--if-exists <action>] [--if-missing <action>] [--only-trailers] [--only-input] [--unfold] [--parse] [--in-place] [<file>...]` | Read or edit the final trailer block and preserve any patch after the divider. In-place edits use a lock and atomic rename. External trailer commands are refused. |
 | `var [-l\|<variable>]` | Read the author and committer identities, editor, sequence editor, pager and default branch. `-l` also prints configuration. Editor and pager values are returned as text. |
-| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--left-only`, `--right-only`, `--cherry-mark`, `--cherry-pick`, `--cherry`, `--boundary`, `--ancestry-path`, `--topo-order`, `--date-order`, `--author-date-order`, `--count`, `--objects`, `--objects-edge`, `--filter=<spec>`, `--missing=<action>`, `--disk-usage[=human]`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
+| `rev-list [<revision>...]` | `--all`, `--branches`, `--tags`, `--remotes`, `--first-parent`, `--merges`, `--no-merges`, `--max-count` / `-n`, `--skip`, `--reverse`, `--left-right`, `--left-only`, `--right-only`, `--cherry-mark`, `--cherry-pick`, `--cherry`, `--boundary`, `--ancestry-path`, `--full-history`, `--simplify-merges`, `--simplify-by-decoration`, `--topo-order`, `--date-order`, `--author-date-order`, `--count`, `--objects`, `--objects-edge`, `--filter=<spec>`, `--missing=<action>`, `--disk-usage[=human]`, `--[no-]use-bitmap-index`, two-dot and three-dot ranges, and exclusions with `^`. |
 | `rev-parse [<query-or-revision>...]` | Full or unique abbreviated IDs, full or abbreviated symbolic ref names, per-worktree and shared Git paths, worktree prefix, parent and superproject paths, location predicates, local environment variable names, and hash/ref formats. `--sq-quote` quotes arbitrary arguments without repository discovery. |
 | `symbolic-ref [-q] [--short] [-d] [-m <reason>] <name> [<ref>]` | Read through symbolic chains. Set or delete using the files or reftable lock and snapshot rules. Explicit reasons record a reflog update when the target resolves to an object. Like Git, switching HEAD without `-m` logs an entry with an empty message when `core.logAllRefUpdates` is `always` or true, unset in a non-bare repository, or when HEAD already has a log. Without a configured identity that entry uses `rgit <rgit@localhost>`, as `switch` does. |
 | `check-ignore [-q] [-v] [-n] [--no-index] [-z] [--stdin] [--] <path>...` | Read index tracking and anchored ignore rules. Verbose output includes source, line and rule, including negated matches. |
@@ -2150,9 +2161,9 @@ first-key bytes follow the Anneal-verified `rgit_kernel::config` predicates.
 Unknown commands can use ordinary and shell aliases, or external
 `rgit-*` and `git-*` programs. The CLI supports commit message hooks,
 post-commit, pre-push, post-checkout, post-merge, post-rewrite,
-applypatch-msg, and pre-applypatch. Commit, merge, and push bypass their
-verifiable hooks with `--no-verify` or `-n`. These flags also bypass mail
-hooks for `am`. An automatic merge commit runs pre-merge-commit and the
+applypatch-msg, and pre-applypatch. Commit, merge, push, and am bypass their
+verifiable hooks with `--no-verify`. For push, `-n` selects a dry run. Commit,
+merge, and am accept `-n` for `--no-verify`. An automatic merge commit runs pre-merge-commit and the
 message hooks against the staged merge. A rejected hook leaves a stopped
 merge with the original HEAD. A successful fast-forward or automatic merge
 runs post-merge. Finishing a stopped merge runs the commit hooks and
@@ -2418,6 +2429,20 @@ warnings and exits 1 after the summary. Tag-specific message sections are
 not added.
 
 ## Protocol options, notes display, replacement reads, and fsmonitor
+
+Protocol v2 upload-pack advertises `ref-in-want` when
+`uploadpack.allowRefInWant` is true. It resolves wanted names together from
+the fetch snapshot. The client refuses changed mappings between discovery
+and fetch so the original update plan cannot publish stale refs.
+
+`uploadpack.advertisePromisorRemote` (or `promisor.advertise`) opts into
+advertising configured promisor names and URLs. Optional
+`partialCloneFilter` and `token` fields require explicit selection in
+`promisor.advertiseFields` (or `promisor.sendFields`). Client
+`promisor.acceptFromServer` defaults to `none`. `knownName` requires a
+configured promisor, `knownUrl` also requires byte-identical URLs, and
+`all` acknowledges all valid advertised names. Acknowledgment never
+installs endpoints or credentials and does not relax pack validation.
 
 Protocol v2 upload-pack requests use the advertised object format, opt into
 `agent` and `wait-for-done` when offered, and send ordered `-o` /

@@ -1455,6 +1455,7 @@ fn receive(
         let mut file = quarantine.create_pack()?;
         let fetched = cancel.finish(peer.fetch(
             &FetchRequest {
+                named: &plan.refs,
                 hash,
                 wants: &wants,
                 previous: &available,

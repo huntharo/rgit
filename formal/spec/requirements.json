@@ -176,6 +176,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/split_index_untr_attrs_stash/attrs.rs::archive_zip_omits_export_ignored_members"
     },
+    "REQ-OBJ-985": {
+      "statement": "A v2 upload-pack advertising ref-in-want resolves all requested names together and emits sorted wanted-refs before the pack for SHA-1 and SHA-256.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::wanted_refs_precede_the_pack_for_both_hashes"
+    },
+    "REQ-OBJ-986": {
+      "statement": "A disabled, duplicate or unknown want-ref fails before any wanted-refs or packfile section.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::invalid_wants_never_emit_partial_results"
+    },
+    "REQ-OBJ-987": {
+      "statement": "A C Git v2 fetch from rgit and an rgit clone from C Git request named refs and install the advertised commits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::named_fetch_interoperates_with_git"
+    },
+    "REQ-OBJ-988": {
+      "statement": "Only explicitly advertised promisor remotes with URLs and selected optional fields are sent or accepted in a v2 server acknowledgment.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::promisor_advertisement_is_opt_in_and_field_limited"
+    },
+    "REQ-OBJ-989": {
+      "statement": "The client honors none, knownName, knownUrl and all for v2 promisor names without persisting server-supplied configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::promisor_acceptance_compares_local_name_and_url"
+    },
+    "REQ-OBJ-990": {
+      "statement": "Push porcelain reports new, up-to-date, fast-forward, forced, deleted and rejected updates with C Git stdout and status for both object formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::porcelain_push_matches_git_for_every_update_kind"
+    },
+    "REQ-OBJ-991": {
+      "statement": "Porcelain dry runs and locally rejected atomic pushes report the planned outcomes without publishing remote or tracking refs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::porcelain_dry_run_and_atomic_rejections_do_not_publish"
+    },
+    "REQ-OBJ-992": {
+      "statement": "Path-limited log and rev-list --full-history include relevant changes on all merge sides as C Git does.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::full_history_visits_every_parent"
+    },
+    "REQ-OBJ-993": {
+      "statement": "Log and rev-list --simplify-merges reduce redundant parent lines while retaining discarded changes in path-limited walks.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::simplify_merges_rewrites_redundant_parents"
+    },
+    "REQ-OBJ-994": {
+      "statement": "Log and rev-list --simplify-by-decoration retain branch and peeled tag tips alongside selected path history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/protocol_v2_push_porcelain_history.rs::simplify_by_decoration_keeps_named_commits"
+    },
     "REQ-IDX-853": {
       "statement": "Interactive hunk navigation visits undecided hunks and bulk selection preserves prior decisions on canonicalized CRLF text without a final newline.",
       "tier": "os_oracle",

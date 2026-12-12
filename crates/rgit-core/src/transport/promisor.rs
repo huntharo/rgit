@@ -522,6 +522,7 @@ fn retrieve(
         let mut file = quarantine.create_pack()?;
         let empty = BTreeSet::new();
         let mut request = FetchRequest {
+            named: &[],
             hash: repo.object_hash(),
             wants: &wants,
             previous: &empty,

@@ -53,6 +53,9 @@ pub struct PushOptions<'a> {
     /// Update every ref or none (`--atomic`). A local rejection sends no
     /// commands, and the receiver must advertise the `atomic` capability.
     pub atomic: bool,
+    pub dry_run: bool,
+    /// Collect source names and abbreviated update ranges for reporting.
+    pub porcelain: bool,
 }
 
 /// The reason reported for refs withheld because another ref of an atomic
@@ -68,7 +71,19 @@ pub enum PushStatus {
 }
 
 #[derive(Debug)]
+pub struct PushReport {
+    pub source: Vec<u8>,
+    pub destination: Vec<u8>,
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub forced: bool,
+    pub remote_rejection: bool,
+}
+
+#[derive(Debug)]
 pub struct PushOutcome {
+    pub url: Vec<u8>,
+    pub reports: Vec<PushReport>,
     pub refs: BTreeMap<Vec<u8>, PushStatus>,
     pub tags: Vec<TagDifference>,
     pub tracking_error: Option<Error>,
@@ -136,6 +151,7 @@ fn push_raw(
     let null = ObjectId::null(repo.object_hash());
     let mut specs = BTreeMap::new();
     let mut forced = BTreeSet::new();
+    let mut order = Vec::new();
     let mut push_sources = BTreeMap::new();
     let mut deletions = BTreeSet::new();
     let db = repo.inner.object_database()?;
@@ -161,7 +177,14 @@ fn push_raw(
             }
             continue;
         }
-        let dest = destination(&local, spec.destination)?;
+        let dest = if spec.source == b"HEAD" && spec.destination == b"HEAD" {
+            branch
+                .clone()
+                .ok_or(Error::Protocol("detached HEAD requires a push destination"))?
+        } else {
+            destination(&local, spec.destination)?
+        };
+        order.push(dest.clone());
         if specs.contains_key(&dest) {
             return Err(Error::Protocol("duplicate push destination"));
         }
@@ -178,7 +201,7 @@ fn push_raw(
             }
             id
         };
-        if options.pre_push.is_some() && !spec.source.is_empty() {
+        if (options.pre_push.is_some() || push.porcelain) && !spec.source.is_empty() {
             // Prefer a resolved source ref, but preserve revision expressions.
             let source = [b"refs/heads/".as_slice(), b"refs/tags/"]
                 .into_iter()
@@ -226,7 +249,7 @@ fn push_raw(
     }
 
     let cancel = &options.cancellation;
-    let prepare = |advertisement: &ReceiveAdvertisement| {
+    let mut prepare = |advertisement: &ReceiveAdvertisement| {
         let remote = advertised_ids(advertisement);
         let mut specs = specs.clone();
         for short in &deletions {
@@ -300,9 +323,59 @@ fn push_raw(
                 &payload,
             )?;
         }
+        let mut reports = Vec::new();
+        if push.porcelain {
+            // Existing refs follow the advertisement. New refs follow the
+            // explicit refspecs, then any remaining --tags entries.
+            let mut seen = BTreeSet::new();
+            let mut abbreviations = repo.abbreviations(None)?;
+            for name in remote.keys().chain(&order).chain(specs.keys()) {
+                let Some(&new) = specs.get(name) else {
+                    continue;
+                };
+                if !seen.insert(name) {
+                    continue;
+                }
+                let old = remote.get(name).copied().unwrap_or(null);
+                let range = !new.is_null() && !old.is_null() && !statuses.contains_key(name);
+                let forced_update = range
+                    && (push.force || forced.contains(name) || leases.contains_key(name))
+                    && non_fast_forward(repo, name, old, new)?.is_some();
+                reports.push(PushReport {
+                    source: if new.is_null() {
+                        Vec::new()
+                    } else {
+                        push_sources.get(name).unwrap_or(name).clone()
+                    },
+                    destination: name.clone(),
+                    old: if range {
+                        Some(if reader.contains_local(old.oid())? {
+                            abbreviations.abbreviate(old)?
+                        } else {
+                            remote_abbreviation(repo, &mut reader, old)?
+                        })
+                    } else {
+                        None
+                    },
+                    new: if range {
+                        Some(abbreviations.abbreviate(new)?)
+                    } else {
+                        None
+                    },
+                    forced: forced_update,
+                    remote_rejection: !statuses.contains_key(name),
+                });
+            }
+        }
+        if push.dry_run {
+            for update in updates.drain(..) {
+                statuses.insert(update.name, PushStatus::Accepted);
+            }
+        }
         Ok((
             updates,
             (
+                reports,
                 specs,
                 statuses,
                 tag_differences(&local, &advertisement.refs),
@@ -310,7 +383,7 @@ fn push_raw(
         ))
     };
     let transfer = match Peer::open(&url, options, Some(repo))? {
-        Peer::Network(mut connection) => {
+        Peer::Network(mut connection, _) => {
             wire::push(&mut connection, &boundaries, push.atomic, |remote| {
                 let (updates, outcomes) = prepare(remote)?;
                 let pack = push_pack(repo, &updates, &boundaries, remote.ofs_delta, options)?;
@@ -343,7 +416,7 @@ fn push_raw(
                 .map(|acks| (acks, outcomes))
         }
     };
-    let (mut acks, (specs, mut statuses, tags)) = match transfer {
+    let (mut acks, (mut reports, specs, mut statuses, tags)) = match transfer {
         Ok(report) => report,
         Err(error) => return cancel.finish(Err(error)),
     };
@@ -356,7 +429,8 @@ fn push_raw(
                 Some(None) if acks.unpacked => PushStatus::Accepted,
                 _ => PushStatus::Unacknowledged,
             });
-        if matches!(status, PushStatus::Accepted | PushStatus::UpToDate)
+        if !push.dry_run
+            && matches!(status, PushStatus::Accepted | PushStatus::UpToDate)
             && let Some(name) = tracking_name(dest)
         {
             let old = local.get(&name).copied();
@@ -374,14 +448,51 @@ fn push_raw(
         }
         statuses.insert(dest.clone(), status);
     }
-    let tracking_error = repo
-        .publish_transport_refs(&edits.into_values().collect::<Vec<_>>(), false, || Ok(()))
-        .err();
+    reports.sort_by_key(|report| match statuses[&report.destination] {
+        PushStatus::UpToDate => 0,
+        PushStatus::Accepted => 1,
+        PushStatus::Rejected(_) | PushStatus::Unacknowledged => 2,
+    });
+    let tracking_error = if edits.is_empty() {
+        None
+    } else {
+        repo.publish_transport_refs(&edits.into_values().collect::<Vec<_>>(), false, || Ok(()))
+            .err()
+    };
     Ok(PushOutcome {
+        url,
+        reports,
         refs: statuses,
         tags,
         tracking_error,
     })
+}
+
+// The advertised old tip can be absent locally on forced updates. Its
+// shortest unique prefix ends at the first length with no local match.
+fn remote_abbreviation(
+    repo: &Repository,
+    reader: &mut ReadSession<&crate::store::odb::ObjectDatabase>,
+    old: ObjectId,
+) -> Result<String, Error> {
+    let full = old.to_string();
+    let min = match repo.config_value("core.abbrev") {
+        Some(b"no") => return Ok(full),
+        Some(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(7),
+        None => 7,
+    };
+    for len in min.max(4)..full.len() {
+        match reader.resolve_prefix(&full.as_bytes()[..len]) {
+            Ok(None) => return Ok(full[..len].to_owned()),
+            Ok(Some(_))
+            | Err(crate::store::Error::Malformed("ambiguous abbreviated object ID")) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(full)
 }
 
 fn destination(local: &BTreeMap<Vec<u8>, ObjectId>, name: &[u8]) -> Result<Vec<u8>, Error> {
