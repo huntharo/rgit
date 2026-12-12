@@ -27,7 +27,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit ls-tree [-r] [-d] [-t] [-l] [--name-only] [--full-name] [--full-tree] [-z] <revision> [<path>...]` | List the immediate entries by default. Optional recursion, directory rows and blob sizes. Tree and gitlink sizes are displayed as a dash. |
 | `rgit -C <directory> status [--long\|-s\|--porcelain[=v1\|v2]] [--branch] [-z] [--ignored] [-u[no\|normal\|all]] [--no-renames] [--[no-]ahead-behind] [--[no-]show-stash] [-- <pathspec>...]` | Git's long human format by default (see [status formats](#status-formats-and-pathspecs)), or short and porcelain v1/v2 output with tracked, untracked and ignored groups separately sorted. |
 | `rgit -C <directory> diff [--cached/--staged] [--name-only\|--name-status] [-z] [--quiet] [--exit-code] [--cc\|-c]` | Index-to-worktree or HEAD-to-index comparison; default output is a patch. Unmerged paths print Git's combined conflict patch. Quiet implies exit-code; changes exit 1, unchanged exits 0, errors exit 128. |
-| `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases are sorted by object ID; plain mode returns one of them. |
+| `rgit -C <directory> merge-base [-a/--all] <left> <right>` | Best common ancestor(s); no base exits 1 with no output. Multiple bases follow descending committer date, with ties in discovery order. Plain mode returns the first. |
 | `rgit -C <directory> merge-base --is-ancestor <left> <right>` | No stdout; exits 0 if left is an ancestor of right, 1 otherwise. Errors exit 128. |
 | `rgit -C <directory> rev-list [--count] <revisions>...` | List or count selected reachable commits. See [history search](#history-search-and-patch-equivalence). |
 | `rgit -C <directory> init [-q] [--bare] [-b/--initial-branch <name>] [--object-format sha1\|sha256] [--ref-format files\|reftable] [<directory>]` | Create a repository; the target directory is created if absent. Never reinitializes: an existing repository exits 128 unchanged. |
@@ -404,8 +404,9 @@ conversion uses the existing inspection policy. Refresh is a standalone mode
 and refuses gitlinks.
 
 Merge-tree uses the kernel entry selection and text merge engine, and uses the
-shared rename detector. Automatic base selection requires a single best common
-ancestor. Supply `--merge-base` to select a base explicitly. Rename/add and
+shared rename detector. Automatic selection folds multiple best common
+ancestors as described under [history integration](#history-integration-experimental).
+Supply `--merge-base` to select a base explicitly. Rename/add and
 overlapping rename destinations are refused. Similarity, conflict marker
 placement, and messaging can differ for ambiguous changes. Custom merge drivers and conflict marker settings are refused when a
 content merge would use them.
@@ -894,13 +895,27 @@ recovery projects the captured bytes without invoking a filter.
 ## History integration (experimental)
 
 Integration supports SHA-1 and SHA-256 worktrees using files refs or a
-standalone reftable stack. It requires an existing HEAD and an index matching
-its tree. It compares all tracked file contents before checkout, including
-unmodified index entries and same-size APFS mapped writes. Unrelated
-untracked files are permitted. An untracked or ignored path that would be
+standalone reftable stack. It requires an existing HEAD. A non-squash
+fast-forward applies only the paths that differ between HEAD and the target.
+It keeps unrelated staged additions, edits and deletions and leaves their
+worktree contents alone, including on abort. Staged overlaps (including
+file/directory collisions) and dirty incoming paths are refused before
+publication, even if a staged change matches the target. Other integrations
+require the index to match HEAD and check all tracked contents. Checkout
+checks include same-size APFS mapped writes. Unrelated untracked files
+are permitted. An untracked or ignored path that would be
 overwritten is refused. Changed files keep their native path bytes within
 the checkout path policy. Rebase detaches HEAD for replay, then publishes the
 new branch tip and reattaches HEAD after the last step.
+
+For a two-head criss-cross merge, `merge` and `merge-tree --write-tree`
+fold the best common ancestors in reverse `merge-base --all` order. Each
+step uses the ancestry of all previously folded tips. A conflicted text
+base uses temporary branch labels and two extra marker characters per
+nesting level. Its blob can appear in stage 1. The fold allows eight
+levels, 64 virtual merges and 64 MiB of virtual blob data. Exceeding a
+limit stops planning before publication. Unrelated top-level histories
+remain unsupported.
 
 A conflict exits 1 and leaves stage 1 (base), 2 (ours), and 3 (theirs) for
 the sides present. Text edits separated by unchanged lines are combined.

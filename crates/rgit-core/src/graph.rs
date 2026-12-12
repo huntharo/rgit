@@ -2,7 +2,8 @@
 //! an `is_ancestor` walk below the ancestor's generation (decision 0002);
 //! every followed edge is still read from the commit object.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::Read;
 
 use bstr::ByteSlice;
@@ -43,7 +44,7 @@ struct Graph {
 }
 
 impl Repository {
-    /// All best common ancestors, sorted by object ID. An empty set is valid.
+    /// All best common ancestors, newest committer date first. An empty set is valid.
     pub fn merge_bases(
         &self,
         left: &BStr,
@@ -52,7 +53,7 @@ impl Repository {
     ) -> Result<Vec<ObjectId>, Error> {
         let roots = [self.commit_id(left)?, self.commit_id(right)?];
         let graph = self.commit_graph(&roots, limits)?;
-        graph.merge_bases()
+        self.order_bases(&graph, graph.merge_bases()?)
     }
 
     pub fn is_ancestor(
@@ -183,12 +184,12 @@ impl Repository {
         left: ObjectId,
         right: ObjectId,
     ) -> Result<Vec<ObjectId>, Error> {
-        self.commit_graph(&[left, right], GraphLimits::default())?
-            .merge_bases()
+        let graph = self.commit_graph(&[left, right], GraphLimits::default())?;
+        self.order_bases(&graph, graph.merge_bases()?)
     }
 
     /// Best common ancestors of `first` and a hypothetical merge of
-    /// `others`, sorted by object ID. With one other commit this equals
+    /// `others`, newest committer date first. With one other commit this equals
     /// [`Repository::merge_bases`].
     pub fn merge_bases_many(
         &self,
@@ -200,10 +201,74 @@ impl Repository {
         for other in others {
             roots.push(self.commit_id(other)?);
         }
-        let graph = self.commit_graph(&roots, limits)?;
-        let mut result = graph.hypothetical_bases(graph.roots[0], &graph.roots[1..]);
-        result.sort_unstable();
-        Ok(result)
+        self.hypothetical_merge_bases(&roots, limits)
+    }
+
+    pub(crate) fn hypothetical_merge_bases(
+        &self,
+        roots: &[ObjectId],
+        limits: GraphLimits,
+    ) -> Result<Vec<ObjectId>, Error> {
+        let graph = self.commit_graph(roots, limits)?;
+        self.order_bases(
+            &graph,
+            graph.hypothetical_bases(graph.roots[0], &graph.roots[1..]),
+        )
+    }
+
+    // Dates affect presentation and the virtual-base fold, never ancestry.
+    // For equal dates follow first discovery in a stable, newest-first walk
+    // from the arguments, enqueuing parents in commit order.
+    fn order_bases(&self, graph: &Graph, bases: Vec<ObjectId>) -> Result<Vec<ObjectId>, Error> {
+        if bases.len() < 2 {
+            return Ok(bases);
+        }
+        let common = self.common_anchor()?;
+        let mut objects = crate::inspection::InspectionObjects::new(self, &common)?;
+        let mut date = |id| -> Result<_, Error> {
+            let (_, data) = objects.read(id)?;
+            Ok(crate::log_show::Commit::parse(&data, self.object_hash())?
+                .committer
+                .seconds)
+        };
+        let mut dated = bases
+            .into_iter()
+            .map(|id| Ok((Reverse(date(id)?), id)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        dated.sort_unstable();
+        if dated.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            let mut seen = vec![false; graph.nodes.len()];
+            let mut pending = BinaryHeap::new();
+            let mut next = 0;
+            let mut enqueue = |node: usize, pending: &mut BinaryHeap<_>| -> Result<(), Error> {
+                if !seen[node] {
+                    seen[node] = true;
+                    pending.push((date(graph.nodes[node])?, Reverse(next), node));
+                    next += 1;
+                }
+                Ok(())
+            };
+            for &root in &graph.roots {
+                enqueue(root, &mut pending)?;
+            }
+            let mut found = HashMap::new();
+            let wanted: HashSet<_> = dated.iter().map(|&(_, id)| id).collect();
+            while let Some((_, Reverse(order), node)) = pending.pop() {
+                let id = graph.nodes[node];
+                if wanted.contains(&id) {
+                    found.insert(id, order);
+                    if found.len() == wanted.len() {
+                        break;
+                    }
+                    continue;
+                }
+                for &parent in &graph.parents[graph.offsets[node]..graph.offsets[node + 1]] {
+                    enqueue(parent, &mut pending)?;
+                }
+            }
+            dated.sort_unstable_by_key(|&(date, id)| (date, found[&id]));
+        }
+        Ok(dated.into_iter().map(|(_, id)| id).collect())
     }
 
     /// Bases for a single n-way merge. Each commit is folded into the
@@ -236,9 +301,10 @@ impl Repository {
                 break;
             }
         }
-        let mut result: Vec<_> = bases.into_iter().map(|index| graph.nodes[index]).collect();
-        result.sort_unstable();
-        Ok(result)
+        self.order_bases(
+            &graph,
+            bases.into_iter().map(|index| graph.nodes[index]).collect(),
+        )
     }
 
     /// The given commits that are not reachable from another given commit,
@@ -567,13 +633,12 @@ impl Graph {
     }
 
     fn merge_bases(&self) -> Result<Vec<ObjectId>, Error> {
-        let mut result: Vec<_> = self
+        let result: Vec<_> = self
             .dag()?
             .merge_base_all(self.roots[0], self.roots[1])?
             .into_iter()
             .map(|index| self.nodes[index])
             .collect();
-        result.sort_unstable();
         Ok(result)
     }
 }
