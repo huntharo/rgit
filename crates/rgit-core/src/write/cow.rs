@@ -401,6 +401,7 @@ impl Donors {
     /// Create the private entry `name` below `parent` as a clone of `donor`
     /// holding exactly `data` with checkout permissions for `mode`. `false`
     /// means nothing was created and the caller writes the bytes instead.
+    /// Only an unpublished fresh clone may omit the sync after verification.
     pub(super) fn materialize(
         &self,
         parent: &Anchor,
@@ -408,6 +409,7 @@ impl Donors {
         data: &[u8],
         mode: u32,
         donor: &DonorFile,
+        sync: bool,
     ) -> Result<bool, Error> {
         // Test hook: an injected error simulates a volume without reflinks.
         if super::failpoint("cow.before-clone").is_err() {
@@ -443,7 +445,7 @@ impl Donors {
                         .set_modified(now),
                 )?;
                 let verified = same_bytes(&file, data)?;
-                if verified {
+                if verified && sync {
                     file.sync_all()?;
                 }
                 Ok::<_, Error>(verified)
@@ -467,7 +469,7 @@ impl Donors {
                 }
                 let (reader, _) = parent.open_read(name)?;
                 let verified = same_bytes(&reader, data)?;
-                if verified {
+                if verified && sync {
                     file.sync_all()?;
                 }
                 Ok::<_, Error>(verified)
@@ -487,7 +489,7 @@ impl Donors {
             )
         )))]
         {
-            let _ = (parent, name, data, mode, donor);
+            let _ = (parent, name, data, mode, donor, sync);
             Ok(false)
         }
     }

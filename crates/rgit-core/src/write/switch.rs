@@ -1692,8 +1692,9 @@ fn write_file(
     clone: Option<(&Donors, &DonorFile)>,
     publication: Publication,
 ) -> Result<bool, Error> {
+    let sync = !matches!(publication, Publication::PrivateClone);
     if let Some((donors, donor)) = clone
-        && donors.materialize(parent, name, &change.data, change.leaf.mode, donor)?
+        && donors.materialize(parent, name, &change.data, change.leaf.mode, donor, sync)?
     {
         return Ok(true);
     }
@@ -1703,7 +1704,7 @@ fn write_file(
         0o666
     };
     let mut file = parent.create_new(name, mode)?;
-    if matches!(publication, Publication::PrivateClone) {
+    if !sync {
         file.write_all(&change.data)?;
         return Ok(false);
     }
