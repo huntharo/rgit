@@ -36,30 +36,34 @@ pub(crate) enum ObjectCommand {
     Replace(Box<Replace>),
     /// Run a three-way file merge, inside or outside a repository.
     MergeFile(Box<MergeFile>),
+    /// External merge tools are disabled.
+    Mergetool {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<OsString>,
+    },
     /// Clean up message text, optionally stripping or adding comments.
     Stripspace(Box<Stripspace>),
 }
 
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("merge_style").args(["diff3", "zdiff3"])))]
-#[command(group(clap::ArgGroup::new("merge_favor").args(["ours", "theirs", "union"])))]
 pub struct MergeFile {
     #[arg(short = 'p', long)]
     stdout: bool,
-    /// Accepted for compatibility; conflicts are reported by the exit code.
+    #[arg(long)]
+    object_id: bool,
     #[arg(short = 'q', long)]
-    _quiet: bool,
+    quiet: bool,
     #[arg(short = 'L', value_name = "LABEL")]
     labels: Vec<OsString>,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["zdiff3"])]
     diff3: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["diff3"])]
     zdiff3: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["theirs", "union"])]
     ours: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["ours", "union"])]
     theirs: bool,
-    #[arg(long)]
+    #[arg(long, overrides_with_all = ["ours", "theirs"])]
     union: bool,
     #[arg(long, value_name = "N", default_value_t = 7)]
     marker_size: usize,
@@ -415,6 +419,7 @@ pub fn run(
             replace(&Repository::discover_scripting(directory)?, args, out)?
         }
         ObjectCommand::Grep(args) => return grep(directory, args, out).map(Some),
+        ObjectCommand::Mergetool { .. } => return Err("external merge tools are disabled".into()),
         ObjectCommand::MergeFile(args) => return merge_file(directory, args, out).map(Some),
         ObjectCommand::Stripspace(args) => {
             let repo = crate::metadata_cli::optional_repo(directory)?;
@@ -531,15 +536,55 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
         return Ok(129);
     }
     let paths = [&args.current, &args.base, &args.other];
+    let repo = crate::metadata_cli::optional_repo(directory)?;
+    let objects = if args.object_id {
+        Some(repo.as_ref().ok_or("--object-id requires a repository")?)
+    } else {
+        None
+    };
+    let mut reader = objects.map(ObjectReader::new).transpose()?;
+    let mut current = None;
     let mut inputs = Vec::with_capacity(3);
     for path in paths {
-        match read_merge_input(&directory.join(path)) {
-            Ok(input) => inputs.push(input),
-            Err(error) => {
-                eprintln!("error: Could not read {}: {error}", path.display());
+        let data = if let Some(reader) = &mut reader {
+            let name = os_bytes(path.as_os_str())?;
+            let Some(object) = reader.get(name)? else {
+                if !args.quiet {
+                    eprintln!("error: object '{}' does not exist", path.display());
+                }
                 return Ok(255);
+            };
+            if object.kind != ObjectKind::Blob {
+                return Err(format!("unable to read blob object {}", object.id).into());
             }
+            let data = object.data;
+            if data.len() as u64 > rgit_core::text_plumbing::MERGE_INPUT_LIMIT {
+                return Err("merge-file input exceeds size limit".into());
+            }
+            data
+        } else {
+            let mut input = match read_merge_input(&directory.join(path)) {
+                Ok(input) => input,
+                Err(error) => {
+                    if !args.quiet {
+                        eprintln!("error: Could not read {}: {error}", path.display());
+                    }
+                    return Ok(255);
+                }
+            };
+            let data = std::mem::take(&mut input.data);
+            if current.is_none() {
+                current = Some(input);
+            }
+            data
+        };
+        if data[..data.len().min(8000)].contains(&0) {
+            if !args.quiet {
+                eprintln!("error: Cannot merge binary files: {}", path.display());
+            }
+            return Ok(255);
         }
+        inputs.push(data);
     }
     let defaults = paths.map(|path| path.as_os_str().to_os_string());
     let mut labels = Vec::with_capacity(3);
@@ -549,7 +594,8 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
     // Inside a repository the default style is `merge.conflictStyle`, as in
     // Git; outside one it is `merge` (PWR-504).
     // An invalid value is fatal even with an explicit style option.
-    let configured = crate::metadata_cli::optional_repo(directory)?
+    let configured = repo
+        .as_ref()
         .and_then(|repo| repo.config_bytes("merge.conflictstyle"));
     let configured = match configured.as_deref() {
         None | Some(b"merge") => ConflictStyle::Merge,
@@ -584,17 +630,21 @@ fn merge_file(directory: &Path, args: &MergeFile, out: &mut impl Write) -> Resul
         labels: [labels[0].as_ref(), labels[1].as_ref(), labels[2].as_ref()],
         marker_width: args.marker_size,
     };
-    let merged = match merge_text(&inputs[1].data, &inputs[0].data, &inputs[2].data, &options) {
+    let merged = match merge_text(&inputs[1], &inputs[0], &inputs[2], &options) {
         Ok(merged) => merged,
         Err(error) => {
-            eprintln!("error: {error}: {}", args.current.display());
+            if !args.quiet {
+                eprintln!("error: {error}: {}", args.current.display());
+            }
             return Ok(255);
         }
     };
     if args.stdout {
         out.write_all(&merged.output)?;
-    } else {
-        replace_merged_file(&directory.join(&args.current), &inputs[0], &merged.output)?;
+    } else if let Some(repo) = objects {
+        writeln!(out, "{}", repo.write_blob(&merged.output)?)?;
+    } else if let Some(input) = current {
+        replace_merged_file(&directory.join(&args.current), &input, &merged.output)?;
     }
     Ok(merged.conflicts.min(127) as u8)
 }

@@ -12,15 +12,15 @@ pub(super) enum Policy {
 }
 
 impl Repository {
-    pub(super) fn directory_renames(&self) -> Result<Policy, Error> {
-        let enabled = match self.config_bool("merge.renames")? {
+    fn renames_enabled(&self) -> Result<bool, Error> {
+        Ok(match self.config_bool("merge.renames")? {
             Some(enabled) => enabled,
             None if self.config_value("diff.renames") == Some(b"copies") => true,
             None => self.config_bool("diff.renames")?.unwrap_or(true),
-        };
-        if !enabled {
-            return Ok(Policy::Disabled);
-        }
+        })
+    }
+
+    fn directory_renames(&self) -> Result<Policy, Error> {
         if self
             .config_value("merge.directoryRenames")
             .is_none_or(|value| value.eq_ignore_ascii_case(b"conflict"))
@@ -44,24 +44,44 @@ pub(in crate::write) struct Movement {
     pub(in crate::write) conflict: bool,
 }
 
+pub(in crate::write) type Pairs = BTreeMap<Vec<u8>, Vec<u8>>;
+
+#[derive(Default)]
+pub(in crate::write) struct Renames {
+    pub(in crate::write) left: Pairs,
+    pub(in crate::write) right: Pairs,
+    pub(in crate::write) moves: Vec<Movement>,
+}
+
 /// Plans directory-rename relocations of paths one side added under a
 /// directory the other side renamed, following `merge.directoryRenames`.
-pub(in crate::write) fn moves(
+pub(in crate::write) fn renames(
     repo: &Repository,
     base: &Tree,
     left: &Tree,
     right: &Tree,
     mut read: impl FnMut(&IndexEntry) -> Result<Vec<u8>, Error>,
-) -> Result<Vec<Movement>, Error> {
+) -> Result<Renames, Error> {
+    if !repo.renames_enabled()? {
+        return Ok(Renames::default());
+    }
+    let mut result = Renames {
+        left: detect(base, left, &mut read)?,
+        right: detect(base, right, &mut read)?,
+        moves: Vec::new(),
+    };
     let policy = repo.directory_renames()?;
     if policy == Policy::Disabled {
-        return Ok(Vec::new());
+        return Ok(result);
     }
     let mut moves = Vec::new();
     let mut destinations = BTreeSet::new();
     let mut ambiguous = BTreeSet::new();
-    for (ours, added, renamed) in [(true, left, right), (false, right, left)] {
-        let directories = detect(base, renamed, &mut read)?;
+    for (ours, added, renamed, pairs) in [
+        (true, left, right, &result.right),
+        (false, right, left, &result.left),
+    ] {
+        let directories = directories(renamed, pairs);
         for path in added
             .keys()
             .filter(|path| !base.contains_key(*path) && !renamed.contains_key(*path))
@@ -93,7 +113,8 @@ pub(in crate::write) fn moves(
         }
     }
     moves.retain(|movement| !ambiguous.contains(&movement.to));
-    Ok(moves)
+    result.moves = moves;
+    Ok(result)
 }
 
 fn detect(
@@ -112,12 +133,12 @@ fn detect(
     };
     let removed: Vec<_> = base
         .iter()
-        .filter(|(path, _)| !side.contains_key(*path))
+        .filter(|(path, leaf)| leaf.mode != crate::submodule::GITLINK && !side.contains_key(*path))
         .map(|(path, leaf)| convert(path, leaf))
         .collect();
     let added: Vec<_> = side
         .iter()
-        .filter(|(path, _)| !base.contains_key(*path))
+        .filter(|(path, leaf)| leaf.mode != crate::submodule::GITLINK && !base.contains_key(*path))
         .map(|(path, leaf)| convert(path, leaf))
         .collect();
     if removed.is_empty() || added.is_empty() {
@@ -129,9 +150,16 @@ fn detect(
         50,
         read,
     )?;
+    Ok(pairs
+        .into_iter()
+        .map(|(to, pair)| (pair.from, to))
+        .collect())
+}
+
+fn directories(side: &Tree, pairs: &Pairs) -> Pairs {
     let mut votes: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, usize>> = BTreeMap::new();
-    for (to, pair) in pairs {
-        let (mut old, mut new) = (pair.from.as_slice(), to.as_slice());
+    for (from, to) in pairs {
+        let (mut old, mut new) = (from.as_slice(), to.as_slice());
         loop {
             let shared = basename(old) == basename(new);
             (old, new) = (parent(old), parent(new));
@@ -148,7 +176,7 @@ fn detect(
             }
         }
     }
-    Ok(votes
+    votes
         .into_iter()
         .filter_map(|(old, votes)| {
             let prefix = [old.as_slice(), b"/"].concat();
@@ -166,7 +194,7 @@ fn detect(
             }
             ranked.into_iter().next().map(|(new, _)| (old, new))
         })
-        .collect())
+        .collect()
 }
 
 fn parent(path: &[u8]) -> &[u8] {

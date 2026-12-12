@@ -4141,6 +4141,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/merge_strategies_and_power_cmds.rs::renormalize_merges_line_ending_normalization_like_c_git"
     },
+    "REQ-MERGE-910": {
+      "statement": "Merge-tree matches C Git's tree IDs, conflict records, explicit bases and unrelated-history policy without changing the index or checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::write_tree_records_and_unrelated_roots"
+    },
+    "REQ-MERGE-911": {
+      "statement": "Merge and merge-tree preserve C Git's destinations and conflict stages for split, converging, deleted, occupied and directory renames.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::rename_conflict_stages_and_destinations"
+    },
+    "REQ-MERGE-912": {
+      "statement": "Merge-file matches C Git's side selection, labels, marker widths, conflict styles, quiet binary refusal and blob ID output for both object hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::merge_file_inputs_styles_and_objects"
+    },
+    "REQ-MERGE-913": {
+      "statement": "File/directory, add/add and modify/delete conflicts preserve the staged modes, blob IDs and worktree bytes observed in C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::directory_and_entry_conflicts"
+    },
+    "REQ-MERGE-914": {
+      "statement": "Recursive merge and merge-tree fold both best bases of a criss-cross history and preserve independent edits.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::recursive_criss_cross_combines_both_bases"
+    },
+    "REQ-MERGE-915": {
+      "statement": "Merge --no-commit stops a clean non-fast-forward merge and retains conflict state for an unresolved merge. Continue, abort and quit match C Git's index, checkout and commit effects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::stopped_merge_controls"
+    },
+    "REQ-MERGE-916": {
+      "statement": "Mergetool explicitly refuses external tool execution and preserves conflicted files and stages.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::mergetool_refuses_configured_commands"
+    },
+    "REQ-MERGE-917": {
+      "statement": "Signature verification rejects unsigned fast-forward targets before publication and the command-line opt-out overrides repository configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/merge_p0_matrix.rs::unsigned_heads_refused_before_fast_forward"
+    },
     "REQ-WRITE-485": {
       "statement": "No merge --squash publication cut moves HEAD or writes MERGE_HEAD, and SQUASH_MSG appears only after the squashed index.",
       "tier": "lean_spec",

@@ -41,6 +41,8 @@ pub struct MergeTreeArgs {
     #[arg(long, required = true)]
     write_tree: bool,
     #[arg(long)]
+    allow_unrelated_histories: bool,
+    #[arg(long)]
     merge_base: Option<OsString>,
     #[arg(long)]
     name_only: bool,
@@ -235,10 +237,11 @@ pub fn run(command: &Command, directory: &Path, out: &mut impl Write) -> Result<
     let repo = || Repository::discover_scripting(directory);
     let status = match command {
         TreePlumbingCommand::MergeTree(args) => {
-            let result = repo()?.merge_tree(
+            let result = repo()?.merge_tree_with_policy(
                 os_bytes(&args.left)?,
                 os_bytes(&args.right)?,
                 args.merge_base.as_deref().map(os_bytes).transpose()?,
+                args.allow_unrelated_histories,
             )?;
             merge_tree_output(args, &result, out)?
         }
