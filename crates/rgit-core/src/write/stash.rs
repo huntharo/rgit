@@ -34,6 +34,23 @@ use super::{
     },
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StashFiles {
+    Tracked,
+    Untracked,
+    All,
+}
+
+impl From<bool> for StashFiles {
+    fn from(include_untracked: bool) -> Self {
+        if include_untracked {
+            Self::Untracked
+        } else {
+            Self::Tracked
+        }
+    }
+}
+
 const REF: &[u8] = b"refs/stash";
 const LOG: &[u8] = b"logs/refs/stash";
 const LOG_LIMIT: usize = 32 * 1024 * 1024;
@@ -337,7 +354,7 @@ impl LocalRepository {
     pub fn push_stash_paths(
         &self,
         message: Option<&[u8]>,
-        include_untracked: bool,
+        files: impl Into<StashFiles>,
         keep_index: bool,
         author: &Signature,
         committer: &Signature,
@@ -392,17 +409,19 @@ impl LocalRepository {
             }
         }
         let mut extra = Capture::new();
+        let files = files.into();
+        let include_untracked = files != StashFiles::Tracked;
         if include_untracked {
             for item in walk_worktree(wt)? {
                 if item.nested
-                    && !self.store.is_ignored(&item.path, true)?
+                    && (files == StashFiles::All || !self.store.is_ignored(&item.path, true)?)
                     && (!partial || specs.may_select_within(&item.path))
                 {
                     return Err(Error::UnsupportedCapability("nested repository in stash"));
                 }
                 if !matches!(item.kind, Kind::Dir)
                     && !index.contains_key(&item.path)
-                    && !self.store.is_ignored(&item.path, false)?
+                    && (files == StashFiles::All || !self.store.is_ignored(&item.path, false)?)
                     && (!partial || specs.matches_marking(&item.path, &mut hits)?.is_some())
                 {
                     selected.insert(item.path.clone());

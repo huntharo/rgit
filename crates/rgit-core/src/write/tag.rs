@@ -134,7 +134,9 @@ impl LocalRepository {
                 message,
             ]
             .concat();
-            if !message.is_empty() && !message.ends_with(b"\n") {
+            // Unsigned messages are already cleaned by the caller. In
+            // verbatim mode even a missing final newline is significant.
+            if signer.is_some() && !message.is_empty() && !message.ends_with(b"\n") {
                 data.push(b'\n');
             }
             if let Some(signer) = signer {

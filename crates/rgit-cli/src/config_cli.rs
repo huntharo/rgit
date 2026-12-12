@@ -265,8 +265,28 @@ pub(crate) fn run<W: Write>(
             now: now()?,
         },
     };
+    let value_pattern = match args
+        .value
+        .as_ref()
+        .filter(|_| args.get || args.get_all || args.get_regexp || args.unset || args.unset_all)
+    {
+        Some(raw) => match Pattern::value(os_bytes(raw)?.as_ref()) {
+            Ok(pattern) => Some(pattern),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return Ok(6);
+            }
+        },
+        None => None,
+    };
     if !args.reads() && !get {
-        return write(args, &printer, directory, repo.as_ref());
+        return write(
+            args,
+            &printer,
+            directory,
+            repo.as_ref(),
+            value_pattern.as_ref(),
+        );
     }
     let explicit = scope.is_some() || args.file.is_some() || args.blob.is_some();
     let includes = args.includes || (!explicit && !args.no_includes);
@@ -325,16 +345,6 @@ pub(crate) fn run<W: Write>(
         }
         return Ok(0);
     }
-    let value_pattern = match args.value.as_ref() {
-        Some(raw) => match Pattern::value(os_bytes(raw)?.as_ref()) {
-            Ok(pattern) => Some(pattern),
-            Err(error) => {
-                eprintln!("error: {error}");
-                return Ok(6);
-            }
-        },
-        None => None,
-    };
     if args.get_regexp {
         let pattern = match Pattern::key(key) {
             Ok(pattern) => pattern,
@@ -402,15 +412,13 @@ fn write(
     printer: &Printer<'_>,
     directory: &Path,
     repo: Option<&Repository>,
+    pattern: Option<&Pattern>,
 ) -> Result<u8> {
     if args.blob.is_some() {
         return Err("writing config blobs is not supported".into());
     }
     let key: &[u8] = os_bytes(args.key.as_ref().ok_or("config requires a key")?)?.as_ref();
     let value = if args.unset || args.unset_all {
-        if args.value.is_some() {
-            return Err("config unset accepts one key".into());
-        }
         None
     } else {
         let raw = os_bytes(
@@ -427,24 +435,33 @@ fn write(
     };
     let value = value.as_deref();
     let changed = if let Some(file) = &args.file {
-        rgit_core::write::config_file_change(&directory.join(file), key, value, args.unset_all)?
+        rgit_core::write::config_file_change_matching(
+            &directory.join(file),
+            key,
+            value,
+            args.unset_all,
+            pattern,
+        )?
     } else {
         match printer.scope {
-            Some(scope @ (Scope::Global | Scope::System)) => rgit_core::write::config_file_change(
-                &config_stack::write_path(directory, scope)?,
-                key,
-                value,
-                args.unset_all,
-            )?,
+            Some(scope @ (Scope::Global | Scope::System)) => {
+                rgit_core::write::config_file_change_matching(
+                    &config_stack::write_path(directory, scope)?,
+                    key,
+                    value,
+                    args.unset_all,
+                    pattern,
+                )?
+            }
             Some(Scope::Worktree) => repo
                 .ok_or("worktree config requires a repository")?
-                .worktree_config_change(key, value, args.unset_all)?,
+                .worktree_config_change_matching(key, value, args.unset_all, pattern)?,
             _ => {
                 let local = LocalRepository::discover_tags(directory)?;
                 if let Some(value) = value {
                     local.config_set(key, value)?
                 } else {
-                    local.config_unset(key, args.unset_all)?
+                    local.config_unset_matching(key, args.unset_all, pattern)?
                 }
             }
         }

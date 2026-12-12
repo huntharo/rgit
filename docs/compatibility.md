@@ -48,7 +48,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit remote [-v]\|add\|remove\|rm\|rename\|get-url\|set-url\|prune <name>\|update [--prune] [<name>...]` | Manage repository-local remote definitions and conventional tracking refs on both backends. |
 | `rgit remote show [-n] [<name>...]`, `rgit remote set-head <name> (-a\|--auto\|-d\|--delete\|<branch>)`, `rgit remote set-branches [--add] <name> <branch>...` | Report URLs, remote HEAD, tracked, new and stale branches and pull/push configuration in Git's layout; maintain `refs/remotes/<name>/HEAD` on files or reftable refs with a `remote set-head` reflog entry; replace or extend `remote.<name>.fetch` under `config.lock`. |
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
-| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. `stash push [-u] [-m <msg>] -- <pathspec>...` stashes only the selected paths (see [pathspecs](#pathspecs)). |
+| `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. `stash push [-u\|-a] [-k] [-m <msg>] -- <pathspec>...` stashes only the selected paths (see [pathspecs](#pathspecs)). |
 | `rgit ls-remote [-o <option>] [-b\|--branches\|--heads] [-t\|--tags] [--refs] [--symref] [--get-url] [--exit-code] [-q] [--sort=<key>] [<remote-or-url> [<pattern>...]]` | Advertised object IDs and ref names, followed by peeled tag IDs. Unborn HEAD has no output row unless `--symref` shows its target. Patterns match trailing path components with glob bytes. Sort keys are `refname`, `version:refname`/`v:refname` and `objectname`, optionally negated; the last key is primary. `--exit-code` exits 2 when nothing matches. `--get-url` prints the configured URL after one `insteadOf` rewrite without connecting. |
 | `rgit clone [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--single-branch] [-b/--branch <name>] [--bare] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [-q] [--prune] [--tags] [--no-write-fetch-head] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url>]` | Refresh tracking refs, import objects, write `FETCH_HEAD` and record fetch reflogs. Depth can change even when the remote tip is unchanged. |
@@ -1046,7 +1046,8 @@ conflict patch exclusion.
   `--include-untracked`, and `-k`/`--keep-index` (the last of it and
   `--no-keep-index` wins). Keep-index records the same entry and then
   cleans the worktree back to the index, leaving staged changes in both.
-  Ignored files are excluded. A push whose commit equals the current stash
+  `-u` excludes ignored files. `-a` or `--all` saves them with the other
+  untracked files in the third parent. A push whose commit equals the current stash
   tip (same content and timestamps) adds another entry, where C Git adds
   none. `list` enumerates the
   reflog newest first. `show` reports a diffstat against the first parent,
@@ -1068,7 +1069,9 @@ conflict patch exclusion.
   The post-checkout hook runs after the whole command. Pop, drop and branch
   name the dropped entry as Git does (`stash@{n}` as given, otherwise
   `refs/stash@{n}`). Apply, pop and branch print no status summary.
-  In-file merges and path-limited stashes are unsupported. A conflicting or interrupted application keeps the
+  In-file merges are unsupported. With `-k -u` and an explicit untracked
+  path, rgit preserves staged changes even when C Git fails to restore them
+  after saving the entry. A conflicting or interrupted application keeps the
   stash. Pop and branch drop the selected entry only after successful application
   and after comparing the observed ref and log again under their locks.
 
@@ -1825,6 +1828,8 @@ rules and preserve paths outside the worktree projection. Merge and rebase
 can materialize conflicted paths outside the rules so they can be resolved.
 A normal worktree writer can publish an expanded index while leaving `index.sparse`
 enabled. `sparse-checkout reapply` collapses eligible directories again.
+A regular file recreated at a skipped path keeps its bytes on reapply or
+disable. After the index is refreshed, reapply can prune a clean file.
 Stash records complete trees while leaving absent skipped paths outside the
 worktree. Cleanup preserves the sparse-directory index. Applying a stash may
 materialize changed paths outside the current cone, expanding the affected
@@ -2001,7 +2006,11 @@ a literal command. Color accepts `--color[=auto|always|never]`,
 `--no-color`, `color.ui`, and the `color.diff`, `color.status`, and
 `color.branch` settings. Status porcelain and NUL-delimited output stay
 plain. `commit` and `tag -a` use the configured editor when a message is
-needed. A stopped merge retains its prepared message.
+needed. Tag message cleanup defaults to `strip`, which removes comment
+lines and normalizes whitespace. `--cleanup=whitespace` keeps comments.
+`--cleanup=verbatim` preserves the message bytes, including a missing
+final newline on an unsigned annotation. A stopped merge retains its
+prepared message.
 
 ## Object signatures and linked worktree lifecycle (PWR-375, PWR-447)
 
@@ -2069,8 +2078,10 @@ an unreachable signed object.
 
 `config` reads support `--get`, `--get-all`, `--get-regexp <key-regex>
 [<value-regex>]`, `--get-urlmatch <section>[.<key>] <url>` and `--list`.
-The `config <key>` form without a value reads the key. A value pattern
-prefixed with `!` selects non-matching values. Key patterns are POSIX
+The `config <key>` form without a value reads the key. `--unset` and
+`--unset-all` accept an optional value pattern and exit 5 if nothing
+matches. Patterns match the complete value, including embedded newlines.
+A leading `!` selects non-matching values. Key patterns are POSIX
 extended expressions. The section and name parts of a key pattern are
 case-folded. Subsections stay case-sensitive. An invalid pattern exits with
 status 6. `--name-only`, `-z`/`--null`, `--show-origin` and `--show-scope`

@@ -543,6 +543,11 @@ impl Repository {
                         && let Some(meta) = dir.lstat(&pre)?
                     {
                         remove(&dir, &pre, meta)?;
+                        if dir.read_dir(b"")?.is_empty() {
+                            drop(dir);
+                            cache.rmdir(record.id.to_string().as_bytes())?;
+                            cache.sync()?;
+                        }
                     }
                 }
                 records.clear();
