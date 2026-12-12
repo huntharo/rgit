@@ -4141,6 +4141,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::rev_list_and_log_graph_filters_match_c_git"
     },
+    "REQ-DAG-900": {
+      "statement": "Across both hashes and ref stores, rebase --onto selects the suffix after the upstream and parents it at the destination.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::onto_selects_only_the_requested_suffix"
+    },
+    "REQ-DAG-901": {
+      "statement": "Skipping a stopped pick preserves the remaining replay, quitting preserves conflict stages and abort restores the branch.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::skip_preserves_tail_and_quit_preserves_index"
+    },
+    "REQ-DAG-902": {
+      "statement": "A signoff requested before a conflict applies once to the resolved commit and to each subsequent pick.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::signoff_survives_conflict_and_continue"
+    },
+    "REQ-DAG-903": {
+      "statement": "A tracked autostash is restored on successful replay or abort without removing an earlier stash.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::autostash_restores_tracked_changes_without_consuming_an_older_stash"
+    },
+    "REQ-DAG-904": {
+      "statement": "Flattening and reconstructing a two-parent topic produce the corresponding C Git parent lists, commits and checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::flatten_and_recreate_a_fork_and_join"
+    },
+    "REQ-DAG-905": {
+      "statement": "Force and no-ff replay unchanged commits with the new committer date while ff preserves the original tip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::force_rebase_and_no_ff_recreate_unchanged_picks"
+    },
+    "REQ-DAG-906": {
+      "statement": "A damaged original head prevents rebase abort until repaired without losing the stopped index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::damaged_original_head_blocks_abort_until_repaired"
+    },
+    "REQ-DAG-907": {
+      "statement": "Linear history edits of a non-tip commit reproduce C Git descendant commits and index contents for available history operations.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/rebase_p1_matrix.rs::experimental_history_rewrites_the_selected_commit_and_descendants"
+    },
     "REQ-MERGE-503": {
       "statement": "cherry-pick and revert -m replay a merge against the chosen parent, reject a missing -m or parent before any write with C Git's diagnostics, and produce C Git's commits.",
       "tier": "os_oracle",

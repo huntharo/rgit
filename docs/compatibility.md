@@ -36,7 +36,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit -C <directory> merge [--ff\|--no-ff\|--ff-only] [-s ours] [-X <option>]... [--squash] [--no-commit] [--allow-unrelated-histories] [--log[=<n>]] [-m <message>\|-F <file>] <revision>...` | Integrate commits. The default fast-forwards when possible and otherwise creates a merge. See [merge strategies](#merge-strategies-diff-presentation-and-maintainer-commands-pwr-483). |
 | `rgit -C <directory> merge --continue [-m <message>]` / `merge --abort` / `merge --quit` | Commit the resolved index, restore the original checkout, or forget a stopped rgit merge while preserving the index and worktree. `commit` also finalizes a stopped rgit merge, using `MERGE_MSG` when `-m` is omitted. |
 | `rgit -C <directory> cherry-pick <commit>...` / `revert <commit>...` | Replay explicit commits in argument order. Accepts `--continue`, `--skip`, and `--abort`. |
-| `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--empty=(drop\|keep\|stop)] [--update-refs] <upstream> [<branch>]` | Replay the selected branch's linear commits. `--root [<branch>]` includes the root commit. Accepts `--continue`, `--skip`, and `--abort`. See [empty replays](#empty-replays-pwr-599). |
+| `rgit -C <directory> rebase [--autosquash] [--onto <newbase>] [--keep-empty] [--empty=(drop\|keep\|stop)] [--update-refs] <upstream> [<branch>]` | Replay the selected branch. `--root [<branch>]` includes the root. Accepts `--continue`, `--skip`, `--quit` and `--abort`. See [rebase options](#rebase-options-and-history-edits-pwr-659) and [empty replays](#empty-replays-pwr-599). |
 | `rgit -C <directory> pull --ff-only\|--no-rebase\|--rebase [--[no-]verify-signatures] [<remote-or-url> [<branch>]]` | Fetch the advertised remote branch using the connected transport and integrate its exact fetched commit under the requested policy. |
 | `rgit log [-n <count>] [--oneline\|--format=<format>] [--stat\|--name-only\|--name-status\|-p] [--graph] [<revisions>...] [-- <paths>...]` | Walk reachable commits. Default revision is HEAD. See [history search](#history-search-and-patch-equivalence). |
 | `rgit show [--stat\|--no-patch] [--oneline\|--format=<format>] [<object>]` | Display one commit, annotated tag and its target, tree, or blob. Accepts `rev:path`. |
@@ -1044,9 +1044,8 @@ uses bounded file similarity and unambiguous directory destinations.
 Ambiguous mappings and occupied destinations are left at their original
 paths.
 
-Other history limits include linear replay of at most 10,000 commits and a
-text edit matrix of at most 16 million cells. Automatic replay of merge
-commits, revision ranges for pick/revert, autostash, custom merge drivers and
+Other history limits include replay of at most 10,000 steps and a
+text edit matrix of at most 16 million cells. Octopus merge replay, revision ranges for pick/revert, custom merge drivers and
 custom conflict styles remain outside this slice. Clean and smudge filters
 and built-in conversions apply during integration. Clone,
 fetch and pull retain the transport capability exclusions. Replayed
@@ -2069,6 +2068,46 @@ before publishing the pack. An interruption during the final files-ref
 renames can leave a subset of refs advanced, each connected to durable
 objects. Reftable publishes the ref batch in one manifest replacement.
 
+## Rebase options and history edits (PWR-659)
+
+By default, rebase flattens a fork and join in parent-first order.
+`-r` or `--rebase-merges` reconstructs two-parent merges with labels, resets
+and merge instructions. `--no-rebase-merges` disables the Boolean
+`rebase.rebaseMerges` setting. Octopus merges in a preserved graph, parents
+outside the selected range other than the common base, and combining merge
+reconstruction with autosquash or ref updates are refused. The merge
+backend accepts `-m` and `--merge`. The apply backend remains unsupported.
+For imports into a known directory, `-Xsubtree=<prefix>` prefixes the old
+base and incoming tree of each pick. Automatic prefix detection and removal
+are unsupported.
+
+Ordinary picks can reuse the original commit when its parent is unchanged.
+`-f`, `--force-rebase` and `--no-ff` recreate picks. `--ff` cancels that
+choice. `--signoff` and repeatable `--trailer` force replay and add trailers
+to the messages of picks, including picks resumed after conflict. Rebase
+uses the existing commit signing policy for `-S`, `--gpg-sign` and
+`--no-gpg-sign`. For an explicitly signed rebase, repeat the signing option
+to resume if signing is disabled by default.
+
+`--autostash` or `rebase.autoStash=true` saves tracked edits before checkout.
+`--no-autostash` overrides the setting. The saved entry is visible on the
+stash stack during replay. Completion or abort reapplies it without restoring
+staging. If the stash tip changed or the edits cannot be applied, the command
+reports an error and leaves the stash for manual recovery. `--quit` forgets
+the stopped sequence, keeping the detached checkout, conflict stages, current
+patch markers and any saved stash. A damaged original head marker must be
+repaired before abort.
+
+Experimental `history reword <commit>`, `history drop <commit>`,
+`history fixup <commit>` and `history split <commit> -- <path>` rewrite
+a linear suffix on the current branch or detached HEAD. Split selects
+one whole repository-relative path for the first commit. Fixup incorporates
+the staged delta. Drop and fixup refuse overlaps with later changes to
+the same paths. Only the current tip is updated. `--dry-run` prints the
+proposed update and may leave unreachable objects. Multi-branch updates,
+hunk-level split and `history squash` are unsupported. Interactive rebase
+offers a squash instruction.
+
 ## Interactive rebase and patch selection (PWR-447)
 
 `rebase -i [<upstream>]` opens a todo for the selected linear commits.
@@ -2089,10 +2128,10 @@ the branch. A todo with an unknown command is likewise refused with exit 128
 before any write; C Git stops with exit 1 so `--edit-todo` can repair it.
 
 Interactive mode accepts explicit commit IDs in the todo. A root rebase
-without `--onto` must start with the original root commit. Automatic
-reconstruction of merge topology, splitting a
-commit into multiple commits at an `edit` stop, and shell grammar in
-`exec` are outside this slice.
+without `--onto` must start with the original root commit. A split made
+at an `edit` stop can continue when the detached
+replacement chain leads back to the edited commit's original parent.
+Shell grammar in `exec` is outside this slice.
 
 `add -p`, `reset -p`, `checkout -p`, and `restore -p` select text hunks
 from regular tracked files with `y`, `n`, `q`, `a`, `d`, `s`, `j`,
@@ -2572,7 +2611,8 @@ that become equal keep our bytes. `renormalize` passes all three versions of
 a content merge through the built-in checkout and check-in conversion before
 merging. Filter drivers are refused. The options are recorded in the
 integration journal so `--continue` applies them to later steps. Other
-options such as `subtree` are refused before any write. `-X patience` uses
+options are refused before any write except the explicit rebase
+subtree prefix described above. `-X patience` uses
 the patience diff alignments to separate independent edits. Overlapping
 regions still use the kernel text merger, so conflict boundaries may differ.
 

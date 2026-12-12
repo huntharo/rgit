@@ -94,6 +94,7 @@ mod prune_show_pulls_shortlog_describe;
 mod queries_sparse;
 mod real_world_lfs_and_global_excludes;
 mod real_world_parity;
+mod rebase_p1_matrix;
 mod recursive_merge_base;
 mod ref_format_rev_list_cat_file;
 mod refs_p0_matrix;

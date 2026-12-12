@@ -95,7 +95,44 @@ pub(super) struct RefUpdates {
     pub(super) new: Option<Oid>,
 }
 
+#[derive(Default)]
+pub(super) struct RebaseSettings {
+    pub trailers: Vec<Vec<u8>>,
+    pub autostash: Option<Oid>,
+    pub signed: bool,
+    pub subtree: Vec<u8>,
+}
+
+impl RebaseSettings {
+    fn enabled(&self) -> bool {
+        !self.subtree.is_empty()
+            || self.signed
+            || self.autostash.is_some()
+            || !self.trailers.is_empty()
+    }
+
+    pub fn decorate(
+        &self,
+        message: &[u8],
+        config: &crate::trailers::Config,
+    ) -> Result<Vec<u8>, Error> {
+        use crate::trailers::{Addition, Options, interpret};
+        let mut options = Options::default();
+        for input in &self.trailers {
+            if input.is_empty() || input.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+                return Err(WorkflowError::Malformed("rebase trailer").into());
+            }
+            options.additions.push(Addition {
+                input: input.clone(),
+                rule: Default::default(),
+            });
+        }
+        interpret(message, &options, config)
+    }
+}
+
 pub(super) struct State {
+    pub rebase: RebaseSettings,
     pub kind: HistoryKind,
     pub original_head: Head,
     pub original: Oid,
@@ -198,6 +235,12 @@ impl State {
             }
             tokens.push(mode.token());
         }
+        if self.rebase.enabled() {
+            if self.kind != HistoryKind::Rebase || self.rewrites.is_none() {
+                return Err(WorkflowError::Malformed("rebase settings").into());
+            }
+            tokens.push(b"rebase-settings");
+        }
         if !tokens.is_empty() {
             raw.pop();
             raw.extend_from_slice(b" options=");
@@ -291,6 +334,19 @@ impl State {
         if let Some(interactive) = &self.interactive {
             interactive.encode(&mut raw, self.todo.len())?;
         }
+        if self.rebase.enabled() {
+            raw.extend_from_slice(&hex(self.rebase.autostash)?);
+            raw.push(b'\n');
+            raw.push(if self.rebase.signed { b'1' } else { b'0' });
+            raw.push(b'\n');
+            raw.extend_from_slice(&self.rebase.subtree);
+            raw.push(b'\n');
+            raw.extend_from_slice(format!("{}\n", self.rebase.trailers.len()).as_bytes());
+            for input in &self.rebase.trailers {
+                raw.extend_from_slice(input);
+                raw.push(b'\n');
+            }
+        }
         raw.extend_from_slice(&self.label);
         raw.push(b'\n');
         raw.extend_from_slice(&self.message);
@@ -339,11 +395,13 @@ impl State {
         };
         let (mut strategy, mut ours_strategy, mut squash, mut empty) =
             (StrategyOptions::default(), false, false, None);
+        let mut has_settings = false;
         for token in suffix
             .into_iter()
             .flat_map(|list| list.split(|&byte| byte == b','))
         {
             match token {
+                b"rebase-settings" if !has_settings => has_settings = true,
                 b"strategy-ours" if !ours_strategy => ours_strategy = true,
                 b"squash" if !squash => squash = true,
                 token if empty.is_none() && EmptyMode::decode_token(token).is_some() => {
@@ -574,6 +632,30 @@ impl State {
         } else {
             None
         };
+        let mut rebase = RebaseSettings::default();
+        if has_settings {
+            if kind != HistoryKind::Rebase || version < 4 {
+                return Err(invalid().into());
+            }
+            rebase.autostash = optional_oid(hash, chunks.next().ok_or_else(invalid)?)?;
+            rebase.signed = match chunks.next() {
+                Some(b"1") => true,
+                Some(b"0") => false,
+                _ => return Err(invalid().into()),
+            };
+            rebase.subtree = chunks.next().ok_or_else(invalid)?.to_vec();
+            let count = number(chunks.next().ok_or_else(invalid)?)?;
+            for _ in 0..count {
+                let line = chunks.next().ok_or_else(invalid)?;
+                if line.is_empty() || line.contains(&0) || line.contains(&b'\r') {
+                    return Err(invalid().into());
+                }
+                rebase.trailers.push(line.to_vec());
+            }
+            if !rebase.enabled() {
+                return Err(invalid().into());
+            }
+        }
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
         if ((ours_strategy || squash) && kind != HistoryKind::Merge)
@@ -593,6 +675,7 @@ impl State {
             return Err(invalid().into());
         }
         Ok(Self {
+            rebase,
             kind,
             original_head,
             original,
@@ -641,25 +724,113 @@ fn number(value: &[u8]) -> Result<usize, Error> {
         .map_err(super::branch::boxed)
 }
 
-pub(super) fn linear_commits(
+/// Parent-first traversal. Defer walking excluded ancestry until a fork
+/// actually requires it. The ordinary linear case stops at the base.
+pub(super) fn replay_graph(
+    repo: &crate::Repository,
     db: &ObjectDatabase,
-    mut commit: Oid,
+    tip: Oid,
     base: Option<Oid>,
-) -> Result<Vec<Oid>, Error> {
-    let mut commits = Vec::new();
-    while Some(commit) != base {
-        if commits.len() == MAX_COMMITS {
+) -> Result<Vec<(Oid, Vec<Oid>)>, Error> {
+    let mut excluded = std::collections::HashSet::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(tip, None)];
+    let mut result = Vec::new();
+    while let Some((id, parents)) = pending.pop() {
+        if let Some(parents) = parents {
+            result.push((id, parents));
+            continue;
+        }
+        if Some(id) == base || excluded.contains(&crate::ObjectId::from(id)) || !seen.insert(id) {
+            continue;
+        }
+        if seen.len() > MAX_COMMITS {
             return Err(WorkflowError::Limit("replay commits").into());
         }
-        commits.push(commit);
-        match single_parent(db, commit)? {
-            Some(parent) => commit = parent,
-            None if base.is_none() => break,
-            None => return Err(WorkflowError::Malformed("linear replay base").into()),
+        let object = read_commit(db, id)?;
+        let parents = headers(&object.data, b"parent ")
+            .map(|p| parse_oid(id.kind(), p))
+            .collect::<Result<Vec<_>, _>>()?;
+        if parents.len() > 1
+            && excluded.is_empty()
+            && let Some(base) = base
+        {
+            excluded = crate::rev_list::QueryWalk::new(repo, crate::GraphLimits::default())?
+                .reachable([base.into()])?;
+        }
+        pending.push((id, Some(parents.clone())));
+        pending.extend(parents.into_iter().rev().map(|parent| (parent, None)));
+    }
+    Ok(result)
+}
+
+/// Express a two-parent DAG using the existing resumable todo vocabulary.
+/// Only branch points and second parents need labels.
+pub(super) fn merge_plan(
+    graph: &[(Oid, Vec<Oid>)],
+    base: Option<Oid>,
+    onto: Oid,
+    root: bool,
+) -> Result<(Vec<Oid>, Interactive), Error> {
+    use interactive::Control;
+    let mut needed = BTreeSet::new();
+    let mut previous = base;
+    for (id, parents) in graph {
+        if parents.len() > 2 {
+            return Err(Error::UnsupportedHistory("rebase of octopus merge"));
+        }
+        if parents.first().copied() != previous {
+            needed.extend(parents.first().copied());
+        }
+        needed.extend(parents.get(1).copied());
+        previous = Some(*id);
+    }
+    let mut todo = Vec::new();
+    let mut plan = Interactive::default();
+    let mut labels = BTreeMap::new();
+    let mut control = |todo: &mut Vec<Oid>, step| {
+        plan.controls.insert(todo.len(), step);
+        todo.push(onto);
+    };
+    if !root {
+        todo.push(onto);
+        if let Some(base) = base
+            && needed.contains(&base)
+        {
+            control(&mut todo, Control::Label(b"onto".to_vec()));
+            labels.insert(base, b"onto".to_vec());
         }
     }
-    commits.reverse();
-    Ok(commits)
+    let unknown = || Error::UnsupportedHistory("rebase merge parent outside selected history");
+    previous = base;
+    for (id, parents) in graph {
+        if parents.first().copied() != previous {
+            let parent = parents.first().ok_or_else(unknown)?;
+            control(
+                &mut todo,
+                Control::Reset(labels.get(parent).ok_or_else(unknown)?.clone()),
+            );
+        }
+        if let Some(second) = parents.get(1) {
+            control(
+                &mut todo,
+                Control::Merge {
+                    label: labels.get(second).ok_or_else(unknown)?.clone(),
+                    original: Some(*id),
+                    edit: false,
+                },
+            );
+        } else {
+            todo.push(*id);
+        }
+        if needed.contains(id) {
+            let label = id.to_hex()?.to_vec();
+            control(&mut todo, Control::Label(label.clone()));
+            labels.insert(*id, label);
+        }
+        previous = Some(*id);
+    }
+    Ok((todo, plan))
 }
 
 pub(super) fn single_parent(db: &ObjectDatabase, commit: Oid) -> Result<Option<Oid>, Error> {
@@ -689,6 +860,7 @@ mod tests {
             b"renormalize",
         ])?;
         let mut state = State {
+            rebase: Default::default(),
             kind: HistoryKind::Merge,
             original_head: Head::Detached(id),
             original: id,
@@ -776,6 +948,7 @@ mod tests {
                 HashKind::Sha256 => Oid::Sha256([2; 32]),
             };
             let mut state = State {
+                rebase: Default::default(),
                 kind: HistoryKind::Rebase,
                 original_head: Head::Detached(old),
                 original: old,
@@ -854,6 +1027,7 @@ mod tests {
                     (Some(31), true, None),
                 ] {
                     let state = State {
+                        rebase: Default::default(),
                         kind,
                         original_head: Head::Branch(b"refs/heads/main".to_vec()),
                         original: id(1),
@@ -910,6 +1084,7 @@ mod tests {
             }
             // Only cherry-pick and revert carry replay options.
             let mut rebase = State {
+                rebase: Default::default(),
                 kind: HistoryKind::Rebase,
                 original_head: Head::Detached(id(1)),
                 original: id(1),

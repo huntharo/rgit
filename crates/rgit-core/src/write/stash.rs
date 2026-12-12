@@ -360,6 +360,20 @@ impl LocalRepository {
         committer: &Signature,
         paths: &[Vec<u8>],
     ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .save_stash(message, files.into(), keep_index, author, committer, paths)?
+            .map(|(_, summary)| summary))
+    }
+
+    pub(super) fn save_stash(
+        &self,
+        message: Option<&[u8]>,
+        files: StashFiles,
+        keep_index: bool,
+        author: &Signature,
+        committer: &Signature,
+        paths: &[Vec<u8>],
+    ) -> Result<Option<(Oid, Vec<u8>)>, Error> {
         self.preflight()?;
         let specs = Pathspecs::with_attributes(&self.store, paths)?;
         let partial = !specs.is_empty();
@@ -409,7 +423,7 @@ impl LocalRepository {
             }
         }
         let mut extra = Capture::new();
-        let files = files.into();
+
         let include_untracked = files != StashFiles::Tracked;
         if include_untracked {
             for item in walk_worktree(wt)? {
@@ -700,7 +714,7 @@ impl LocalRepository {
             source,
         })?;
         drop(files_guards);
-        Ok(Some(summary))
+        Ok(Some((id, summary)))
     }
 
     /// Apply a stash entry. With `restore_index`, the staged changes it
@@ -712,9 +726,22 @@ impl LocalRepository {
         pop: bool,
         restore_index: bool,
     ) -> Result<Option<SavedStash>, Error> {
+        self.apply_checked_stash(position, pop, restore_index, None)
+    }
+
+    pub(super) fn apply_checked_stash(
+        &self,
+        position: usize,
+        pop: bool,
+        restore_index: bool,
+        expected: Option<Oid>,
+    ) -> Result<Option<SavedStash>, Error> {
         self.preflight()?;
         let stack = Stack::read(self)?;
         let (selected, entry) = stack.at(position)?;
+        if expected.is_some_and(|id| entry.id != id) {
+            return Err(WorkflowError::Conflict(REF.to_vec()).into());
+        }
         self.apply_entry(&stack, entry, restore_index)?;
         // A concurrent push/drop changes the reflog snapshot. Refuse to drop
         // in that case, even if the chosen stash ID happens to be duplicated.
