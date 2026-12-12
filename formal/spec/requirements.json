@@ -188,6 +188,66 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/prune_show_pulls_shortlog_describe.rs::describe_dirty_and_broken_marks_match_git"
     },
+    "REQ-PATH-970": {
+      "statement": "Global core.excludesFile rules apply to status, check-ignore and ls-files --exclude-standard across both hashes and ref formats. Plain ls-files --others remains unfiltered.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::global_excludes_match_git_across_formats"
+    },
+    "REQ-PATH-971": {
+      "statement": "Verbose check-ignore resolves protected worktree-relative excludes paths in command, global and system precedence order.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::config_precedence_and_relative_paths_match_git"
+    },
+    "REQ-PATH-972": {
+      "statement": "An unset core.excludesFile uses the XDG ignore file or the HOME fallback. An explicit ~/ path expands against HOME and preserves verbose provenance.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::home_xdg_and_tilde_match_git"
+    },
+    "REQ-PATH-973": {
+      "statement": "An empty core.excludesFile or an absent configured file leaves the default XDG excludes disabled.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::missing_and_empty_paths_override_xdg"
+    },
+    "REQ-PATH-974": {
+      "statement": "Per-directory ignore rules override info/exclude and global rules, including negations and excluded parents, as in C Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::nested_negations_match_git"
+    },
+    "REQ-PATH-975": {
+      "statement": "Add skips globally ignored paths in a directory, refuses explicitly named ignored files and admits them with --force.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::add_respects_global_rules_and_force"
+    },
+    "REQ-PATH-976": {
+      "statement": "Oversized external excludes fail bounded standard ignore reads and prevent index publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::oversized_excludes_fail_before_staging"
+    },
+    "REQ-PATH-977": {
+      "statement": "Local and shallow file URL clones and local fetch transfer objects without inheriting or invoking source filters and tolerate source LFS metadata.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::transfer_ignores_source_filters_and_lfs_metadata"
+    },
+    "REQ-PATH-978": {
+      "statement": "Cloning an LFS repository with a global git-lfs filter-process preserves indexed pointers and materializes cached content on checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::clone_smudges_real_lfs_pointers_with_global_driver"
+    },
+    "REQ-PATH-979": {
+      "statement": "A repository-local safe.directory entry cannot authorize smudge execution in a worktree with an untrusted Git directory pointer.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/real_world_lfs_and_global_excludes.rs::untrusted_local_smudge_cannot_run"
+    },
     "REQ-IDX-953": {
       "statement": "ls-files, status, diff, log and grep select the same paths as C Git for glob, top, exclude, icase, literal and attr pathspecs across both hashes and ref backends.",
       "tier": "os_oracle",

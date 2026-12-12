@@ -1,8 +1,8 @@
 //! Anchored worktree ignore checks, with parent exclusion (gitignore).
-use std::{borrow::Borrow, sync::Arc};
+use std::{borrow::Borrow, cell::RefCell, ffi::OsString, path::PathBuf, sync::Arc};
 
 use super::{
-    Error, METADATA_LIMIT, Repository,
+    Error, METADATA_LIMIT, Repository, config_stack,
     glob::{self, Pattern, RuleCache, RuleIndex},
     read_optional,
 };
@@ -84,14 +84,129 @@ impl IgnoreRules {
     }
 }
 
+struct Excludes {
+    name: Vec<u8>,
+    rules: IgnoreRules,
+}
+
+struct Command {
+    directory: PathBuf,
+    overrides: Vec<OsString>,
+    snapshot: Option<Excludes>,
+}
+
+thread_local! {
+    static COMMAND: RefCell<Option<Command>> = const { RefCell::new(None) };
+}
+
+/// Opt in to protected Git excludes for this synchronous CLI operation.
+/// Library reads otherwise consult no ambient configuration.
+pub fn with_config<T>(
+    directory: PathBuf,
+    overrides: Vec<OsString>,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Command>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMMAND.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(COMMAND.with(|slot| {
+        slot.replace(Some(Command {
+            directory,
+            overrides,
+            snapshot: None,
+        }))
+    }));
+    operation()
+}
+
+impl crate::Repository {
+    /// Freeze the external source before status or add starts its pre-read
+    /// worktree walk. Snapshot lookups perform no filesystem access.
+    pub fn prepare_excludes(&self) -> Result<(), Error> {
+        // The inspection policy refuses these paths. Do not open one
+        // while preparing the snapshot, before that check can run.
+        if self.config_value("core.excludesfile").is_some() {
+            return Ok(());
+        }
+        COMMAND.with_borrow_mut(|slot| {
+            if let Some(command) = slot {
+                command.snapshot = load_excludes(&self.inner, Some(command))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn load_excludes(repo: &Repository, command: Option<&Command>) -> Result<Option<Excludes>, Error> {
+    let Some(root) = repo.work_dir() else {
+        return Ok(None);
+    };
+    let Some(command) = command else {
+        if repo
+            .worktree_config()
+            .into_iter()
+            .chain([repo.config()])
+            .any(|config| config.get(b"core", None, b"excludesfile").is_some())
+        {
+            return Err(Error::Unsupported("core.excludesFile"));
+        }
+        return Ok(None);
+    };
+    let settings = config_stack::load(
+        &command.directory,
+        Some(repo),
+        None,
+        true,
+        &command.overrides,
+    )?;
+    let setting = settings.iter().rev().find(|setting| {
+        let entry = &setting.entry;
+        entry.section.as_ref() == b"core"
+            && entry.subsection.is_none()
+            && entry.name == b"excludesfile"
+    });
+    let path = match setting {
+        // A repository-controlled include must not select an external
+        // file either, even when it originated in a global config.
+        Some(setting) if !setting.protected() => {
+            return Err(Error::Unsupported("core.excludesFile"));
+        }
+        Some(setting) => match setting.entry.value.as_deref() {
+            Some(b"") => return Ok(None),
+            Some(value) => config_stack::interpolate_path(value, config_stack::home().as_deref())?,
+            None => return Err(Error::Malformed("missing core.excludesFile value")),
+        },
+        None => {
+            let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| config_stack::home().map(|home| home.join(".config")))
+            else {
+                return Ok(None);
+            };
+            dir.join("git/ignore")
+        }
+    };
+    Ok(
+        config_stack::read_file(&root.join(&path), METADATA_LIMIT)?.map(|bytes| Excludes {
+            name: path.as_os_str().as_encoded_bytes().to_vec(),
+            rules: IgnoreRules::new(&bytes, repo.settings().ignore_case),
+        }),
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct IgnoreCache {
     files: RuleCache<IgnoreRules>,
+    excludes: Option<Option<Excludes>>,
 }
 
 impl Repository {
     /// Test a worktree-relative path using its ancestor ignore files and
-    /// the common directory's info/exclude. This operation is index-independent
+    /// info/exclude and core.excludesFile. This operation is index-independent
     /// and corresponds to git check-ignore --no-index.
     pub fn is_ignored(&self, path: &[u8], is_directory: bool) -> Result<bool, Error> {
         Ok(self
@@ -115,47 +230,7 @@ impl IgnoreCache {
         path: &[u8],
         is_directory: bool,
     ) -> Result<Option<IgnoreMatch>, Error> {
-        let path = if is_directory {
-            path.strip_suffix(b"/").unwrap_or(path)
-        } else {
-            path
-        };
-        glob::validate_path(path)?;
-        let worktree = repo
-            .worktree
-            .as_ref()
-            .ok_or(Error::Unsupported("ignore rules without a worktree"))?;
-        if repo.config().get(b"core", None, b"excludesfile").is_some()
-            || repo
-                .worktree_config()
-                .is_some_and(|cfg| cfg.get(b"core", None, b"excludesfile").is_some())
-        {
-            return Err(Error::Unsupported("core.excludesFile"));
-        }
-        let fold = repo.settings().ignore_case;
-        let mut byte_budget = METADATA_LIMIT;
-        let compile = |bytes: &[u8]| IgnoreRules::new(bytes, fold);
-        let exclude = self.files.read(
-            b"info/exclude",
-            &mut byte_budget,
-            |budget| read_optional(repo.shared(), b"info/exclude", budget),
-            compile,
-        )?;
-        let low = exclude
-            .map(|rules| (b"info/exclude".to_vec(), Source::Shared(rules)))
-            .into_iter()
-            .collect();
-        evaluate(path, is_directory, fold, low, None, |name| {
-            Ok(self
-                .files
-                .read(
-                    name,
-                    &mut byte_budget,
-                    |budget| super::read_directory_file(worktree, name, budget),
-                    compile,
-                )?
-                .map(Source::Shared))
-        })
+        self.matching_with(repo, path, is_directory, true, None, &[])
     }
 
     /// Evaluate `ls-files` exclusions. Command-line patterns take
@@ -191,12 +266,11 @@ impl IgnoreCache {
             .worktree
             .as_ref()
             .ok_or(Error::Unsupported("ignore rules without a worktree"))?;
-        if repo.config().get(b"core", None, b"excludesfile").is_some()
-            || repo
-                .worktree_config()
-                .is_some_and(|cfg| cfg.get(b"core", None, b"excludesfile").is_some())
-        {
-            return Err(Error::Unsupported("core.excludesFile"));
+        if self.excludes.is_none() {
+            self.excludes = Some(COMMAND.with_borrow(|slot| load_excludes(repo, slot.as_ref()))?);
+        }
+        if let Some(Some(excludes)) = &self.excludes {
+            low.push((excludes.name.clone(), Source::Borrowed(&excludes.rules)));
         }
         let mut byte_budget = METADATA_LIMIT;
         let compile = |bytes: &[u8]| IgnoreRules::new(bytes, fold);
@@ -248,14 +322,19 @@ pub(crate) fn from_snapshot<'a>(
     exclude: Option<&'a IgnoreRules>,
     mut get: impl FnMut(&[u8]) -> Option<&'a IgnoreRules>,
 ) -> Result<bool, Error> {
-    let low = exclude
-        .map(|rules| (b"info/exclude".to_vec(), rules))
-        .into_iter()
-        .collect();
-    Ok(
-        evaluate(path, is_directory, fold, low, None, |name| Ok(get(name)))?
-            .is_some_and(|rule| rule.ignored),
-    )
+    COMMAND.with_borrow(|slot| {
+        let mut low = Vec::new();
+        if let Some(excludes) = slot.as_ref().and_then(|command| command.snapshot.as_ref()) {
+            low.push((excludes.name.clone(), &excludes.rules));
+        }
+        if let Some(rules) = exclude {
+            low.push((b"info/exclude".to_vec(), rules));
+        }
+        Ok(
+            evaluate(path, is_directory, fold, low, None, |name| Ok(get(name)))?
+                .is_some_and(|rule| rule.ignored),
+        )
+    })
 }
 
 /// `low` lists top-level sources in increasing precedence below every
