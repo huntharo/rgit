@@ -8,8 +8,15 @@ use crate::log_show::Commit;
 use crate::{BStr, Error, GraphLimits, ObjectId, ObjectKind, Repository};
 use rgit_kernel::tree::TreeMode;
 
+#[path = "history_simplify.rs"]
+pub(crate) mod history_simplify;
+
 #[derive(Clone, Default)]
 pub struct RevListOptions {
+    pub full_history: bool,
+    pub simplify_merges: bool,
+    pub simplify_by_decoration: bool,
+    pub paths: Vec<Vec<u8>>,
     pub all: bool,
     pub branches: bool,
     pub tags: bool,
@@ -1116,7 +1123,9 @@ impl Repository {
         options: &RevListOptions,
         query: crate::store::bitmap::Query,
     ) -> Result<Option<crate::store::bitmap::Answer>, Error> {
-        if options.first_parent
+        if !options.paths.is_empty()
+            || options.rewrite_merges()
+            || options.first_parent
             || options.merges
             || options.no_merges
             || options.skip != 0
@@ -1439,7 +1448,8 @@ impl Repository {
             first_parent: options.first_parent,
             ..RevListOptions::default()
         };
-        let reordered = options.order != Order::Default || options.ancestry_path;
+        let simplify = options.rewrite_merges() || !options.paths.is_empty();
+        let reordered = simplify || options.order != Order::Default || options.ancestry_path;
         let candidates = if reordered || options.objects {
             let mut candidates =
                 walk.select(&tips, &excluded, &walk_only, None, &HashSet::new())?;
@@ -1481,11 +1491,25 @@ impl Repository {
             options
         };
         let mut commits = if reordered {
-            let ordered = if options.order == Order::Default {
+            let mut ordered = if options.order == Order::Default && !options.rewrite_merges() {
                 candidates
             } else {
                 walk.sort_order(candidates, options.order, options.first_parent)?
             };
+            if simplify {
+                let roots = tips.iter().map(|tip| tip.id);
+                let decisions = history_simplify::simplify(
+                    self,
+                    options,
+                    &options.paths,
+                    roots.clone(),
+                    &excluded,
+                    |id| (walk.nodes[&id].tree, &walk.nodes[&id].parents),
+                    false,
+                )?;
+                let shown = history_simplify::selected(roots, &decisions);
+                ordered.retain(|entry| shown.contains(&entry.id));
+            }
             walk.finish(ordered, selection, filter, &equivalent)?
         } else {
             walk.select(&tips, &excluded, selection, filter, &equivalent)?

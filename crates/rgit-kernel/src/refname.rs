@@ -41,8 +41,13 @@ pub fn validate_refname(name: &[u8]) -> Result<(), KernelError> {
     validate_component(&name[start..])
 }
 
+/// A nonempty ref component must not start with a dot.
+fn leading_dot(byte: u8) -> bool {
+    byte == b'.'
+}
+
 fn validate_component(component: &[u8]) -> Result<(), KernelError> {
-    if matches!(component.first(), None | Some(b'.')) || component.ends_with(b".lock") {
+    if component.first().copied().is_none_or(leading_dot) || component.ends_with(b".lock") {
         return Err(KernelError::InvalidRefName);
     }
     Ok(())
@@ -86,6 +91,13 @@ pub fn validate_refname_pattern(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ref_components_reject_leading_dots() {
+        for byte in 0..=255 {
+            assert_eq!(validate_component(&[byte, b'x']).is_ok(), byte != 46);
+        }
+    }
 
     #[test]
     fn refname_byte_and_option_matrix() {

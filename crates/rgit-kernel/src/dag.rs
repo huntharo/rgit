@@ -129,7 +129,6 @@ impl<'a> Dag<'a> {
         marks[right] |= 2;
         self.propagate(&mut marks);
 
-        const COVERED: u8 = 4;
         const BASE: u8 = 8;
         let mut count = 0;
         let mut offset = 0;
@@ -137,11 +136,11 @@ impl<'a> Dag<'a> {
             let node = self.children_first[offset];
             let mark = marks[node];
             let common = reached_from_both(mark);
-            if common && mark & COVERED == 0 {
+            if common && !covered(mark) {
                 marks[node] |= BASE;
                 count += 1;
             }
-            if common || mark & COVERED != 0 {
+            if common || covered(mark) {
                 let mut edge = self.offsets[node];
                 while edge < self.offsets[node + 1] {
                     marks[self.parents[edge]] |= COVERED;
@@ -163,7 +162,24 @@ impl<'a> Dag<'a> {
     }
 }
 
+const COVERED: u8 = 4;
+
+/// A descendant is already a common ancestor, so this node cannot be a best base.
+fn covered(mark: u8) -> bool {
+    mark & COVERED != 0
+}
+
 /// Bits 0 and 1 record reachability from the two tips; other bits are metadata.
 pub const fn reached_from_both(mark: u8) -> bool {
     mark & 3 == 3
+}
+
+#[test]
+fn covered_ancestors_are_not_best_bases() -> Result<(), KernelError> {
+    for mark in 0..=255 {
+        assert_eq!(covered(mark), mark % 8 >= 4);
+    }
+    let dag = Dag::new(&[0, 0, 1, 2, 3], &[0, 1, 1])?;
+    assert_eq!(dag.merge_base_all(2, 3)?, [1]);
+    Ok(())
 }

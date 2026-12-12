@@ -106,6 +106,8 @@ pub struct RevList {
     #[arg(long)]
     no_use_bitmap_index: bool,
     revisions: Vec<OsString>,
+    #[arg(last = true)]
+    paths: Vec<OsString>,
 }
 
 // Separate flattened groups keep each generated clap builder frame small;
@@ -255,7 +257,7 @@ pub fn run(
             }
             0
         }
-        Command::RevList(args) => rev_list(&discover()?, out, args, None)?,
+        Command::RevList(args) => rev_list(&discover()?, directory, out, args, None)?,
         Command::Metadata(MetadataCommand::RevParse(args)) => match args.args.split_first() {
             Some((flag, operands)) if flag == "--sq-quote" => {
                 quote_revision_args(out, operands)?;
@@ -293,6 +295,7 @@ fn operands(values: &[OsString]) -> Result<Vec<&BStr>> {
 
 pub(crate) fn rev_list(
     repo: &Repository,
+    directory: &Path,
     out: &mut impl Write,
     args: &crate::history_cli::RevList,
     filters: Option<&FilterOptions>,
@@ -394,6 +397,14 @@ pub(crate) fn rev_list(
         ..RevListOptions::default()
     };
     args.parents.apply(&mut options);
+    if !args.paths.is_empty() {
+        let prefix = if repo.is_bare() {
+            Vec::new()
+        } else {
+            crate::worktree_prefix(repo, directory)?
+        };
+        options.paths = crate::pathspec_arguments(repo, &prefix, &args.paths)?;
+    }
     let revisions = operands(&args.revisions)?;
     let limits = GraphLimits::default();
     if args.count

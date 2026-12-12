@@ -136,6 +136,34 @@ def treeNameTerminator (n : Nat) : Val := .bool (n == 0)
 /-- A named ref requires HEAD locked when either of the two options is enabled. -/
 def writeNeedsHeadLock (n : Nat) : Val := .bool (n % 4 != 0)
 
+def timeHigh (n : Nat) : Val := byte (n % 4)
+
+def dagCovered (n : Nat) : Val := .bool (decide (4 ≤ n % 8))
+
+def optionalExtension (n : Nat) : Val := .bool (decide (65 ≤ n ∧ n ≤ 90))
+
+def mergeSpace (n : Nat) : Val := .bool ([9, 10, 11, 12, 13, 32].contains n)
+
+def oidDigit (n : Nat) : Val :=
+  byte (if 48 ≤ n ∧ n ≤ 57 then n - 48 else
+    if 97 ≤ n ∧ n ≤ 102 then n - 87 else 255)
+
+def validSizeShift (n : Nat) : Val := .bool (decide (n < 64))
+
+def forbiddenComponent (n : Nat) : Val := .bool ([0, 47, 58, 92].contains n)
+
+def leadingDot (n : Nat) : Val := .bool (n == 46)
+
+def valueTag (n : Nat) : Val := byte (n % 8)
+
+def doublePadding (n : Nat) : Val := .bool (n % 16 == 0)
+
+def pushScheme (n : Nat) : Val := .bool ([0, 1, 2].contains n)
+
+def sortSuffix (n : Nat) : Val := byte (if n = 0 then 47 else 0)
+
+def requiresHeadMatch (n : Nat) : Val := .bool (decide (2 ≤ n % 4))
+
 /-- The call reaches the specified return, and every terminal outcome equals it. -/
 noncomputable def returns (p : Program) (q : Query) (value : Val) : Prop :=
   let outcome := TerminalOut.returned ⟨value, q.callerMem⟩
@@ -156,26 +184,35 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::bundle::capability_key_byte" bundleKeyByte ∧
     returnsByteFunction p "rust-path-v1::bundle::capability_value_byte" bundleValueByte ∧
     returnsByteFunction p "rust-path-v1::commit_graph::last_edge" terminalEdge ∧
+    returnsByteFunction p "rust-path-v1::commit_graph::time_high" timeHigh ∧
     returnsByteFunction p "rust-path-v1::config::key_first_byte" configKeyFirstByte ∧
     returnsByteFunction p "rust-path-v1::config::key_name_byte" configKeyNameByte ∧
     returnsByteFunction p "rust-path-v1::config::section_name_byte" configSectionNameByte ∧
+    returnsByteFunction p "rust-path-v1::dag::covered" dagCovered ∧
     returnsByteFunction p "rust-path-v1::dag::reached_from_both" bothTips ∧
     returnsByteFunction p "rust-path-v1::index::assume_valid_flag" indexAssumeValid ∧
     returnsByteFunction p "rust-path-v1::index::extended_flag" indexExtended ∧
+    returnsByteFunction p "rust-path-v1::index::optional_extension" optionalExtension ∧
     returnsByteFunction p "rust-path-v1::index::stage_from_flags" indexStage ∧
     returnsByteFunction p "rust-path-v1::merge::binary_byte" mergeBinary ∧
     returnsByteFunction p "rust-path-v1::merge::select_entry" mergeChoice ∧
+    returnsByteFunction p "rust-path-v1::merge::space_byte" mergeSpace ∧
     returnsByteFunction p "rust-path-v1::object::header_size_digit" objectSizeDigit ∧
     returnsByteFunction p "rust-path-v1::object::identity_forbidden_byte" identityForbidden ∧
     returnsByteFunction p "rust-path-v1::object::reflog_message_byte" reflogMessageByte ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
+    returnsByteFunction p "rust-path-v1::oid::hex_digit" oidDigit ∧
     returnsByteFunction p "rust-path-v1::pack::entry_type" packType ∧
     returnsByteFunction p "rust-path-v1::pack::size_nibble" packSizeNibble ∧
+    returnsByteFunction p "rust-path-v1::pack::valid_size_shift" validSizeShift ∧
     returnsByteFunction p "rust-path-v1::pack::varint_continues" packContinues ∧
     returnsByteFunction p "rust-path-v1::pack::varint_digit" packDigit ∧
     returnsByteFunction p "rust-path-v1::path::fold_ascii" lower ∧
+    returnsByteFunction p "rust-path-v1::path::forbidden_component_byte" forbiddenComponent ∧
     returnsByteFunction p "rust-path-v1::pktline::hex_digit" packetDigit ∧
     returnsByteFunction p "rust-path-v1::refname::forbidden_byte" forbidden ∧
+    returnsByteFunction p "rust-path-v1::refname::leading_dot" leadingDot ∧
+    returnsByteFunction p "rust-path-v1::reftable::value_tag" valueTag ∧
     returnsByteFunction p "rust-path-v1::reftable::varint_continues" continuation ∧
     returnsByteFunction p "rust-path-v1::reftable::varint_digit" base128Digit ∧
     returnsByteFunction p "rust-path-v1::resolve_undo::field_terminator" resolveUndoTerminator ∧
@@ -184,15 +221,19 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::ssh_argv::name_byte" sshNameByte ∧
     returnsByteFunction p "rust-path-v1::ssh_argv::path_byte" sshPathByte ∧
     returnsByteFunction p "rust-path-v1::ssh_argv::quote_byte" sshQuoteByte ∧
+    returnsByteFunction p "rust-path-v1::sshsig::double_padding_bits" doublePadding ∧
     returnsByteFunction p "rust-path-v1::sshsig::padding_bits" sshsigPadding ∧
     returnsByteFunction p "rust-path-v1::sshsig::version_byte" sshsigVersion ∧
     returnsByteFunction p "rust-path-v1::transport::capability_key_byte" capabilityKeyByte ∧
+    returnsByteFunction p "rust-path-v1::transport::push_scheme" pushScheme ∧
     returnsByteFunction p "rust-path-v1::transport::server_option_byte" serverOptionByte ∧
     returnsByteFunction p "rust-path-v1::transport::shallow_revision_byte" shallowRevisionByte ∧
     returnsByteFunction p "rust-path-v1::transport::url_byte_allowed" urlByte ∧
     returnsByteFunction p "rust-path-v1::tree::mode_separator" treeModeSeparator ∧
     returnsByteFunction p "rust-path-v1::tree::name_terminator" treeNameTerminator ∧
-    returnsByteFunction p "rust-path-v1::write_plan::needs_head_lock" writeNeedsHeadLock⟩
+    returnsByteFunction p "rust-path-v1::tree::sort_suffix" sortSuffix ∧
+    returnsByteFunction p "rust-path-v1::write_plan::needs_head_lock" writeNeedsHeadLock ∧
+    returnsByteFunction p "rust-path-v1::write_plan::requires_head_match" requiresHeadMatch⟩
 
 end Specs
 
