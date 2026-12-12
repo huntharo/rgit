@@ -185,14 +185,24 @@ The sum is mathematical, so this condition cannot wrap. -/
 def deltaBase (offset distance : Nat) : Val :=
   word (if 0 < distance ∧ 12 + distance ≤ offset then offset - distance else 0)
 
-noncomputable def returnsDeltaBase (p : Program) (identity : String) : Prop :=
+/-- The biased continuation in mathematical base 128. Zero means overflow. -/
+def offsetDigit (distance raw : Nat) : Val :=
+  let next := 128 * distance + 128 + raw % 128
+  word (if next < 2^64 then next else 0)
+
+/-- A seven-bit payload contributes its exact positional value or the
+all-ones sentinel. Even a zero payload requires an in-range position. -/
+def sizeDigit (shift raw : Nat) : Val :=
+  word (if shift < 64 ∧ raw % 128 * 2^shift < 2^64 then raw % 128 * 2^shift else 2^64 - 1)
+
+noncomputable def returnsWords (p : Program) (identity : String) (result : Nat → Nat → Val) : Prop :=
   ∃ (id : Nat) (body : Body),
     Trusted.MirSemantics.getElem? p.bodies id = some body ∧
     body.identity = identity ∧
     ∀ q : Query, ValidEntryArgsV2 body q →
-      ∃ offset distance : Nat, offset < 2^64 ∧ distance < 2^64 ∧
-        q.args = [word offset, word distance] ∧
-        returns (entryProgForBody p id) q (deltaBase offset distance)
+      ∃ a b : Nat, a < 2^64 ∧ b < 2^64 ∧
+        q.args = [word a, word b] ∧
+        returns (entryProgForBody p id) q (result a b)
 
 noncomputable def specs : SpecsV2 :=
   ⟨fun _ _ => True, fun p =>
@@ -218,7 +228,9 @@ noncomputable def specs : SpecsV2 :=
     returnsByteFunction p "rust-path-v1::object::reflog_message_byte" reflogMessageByte ∧
     returnsByteFunction p "rust-path-v1::oid::hex_byte" hex ∧
     returnsByteFunction p "rust-path-v1::oid::hex_digit" oidDigit ∧
-    returnsDeltaBase p "rust-path-v1::pack::checked_delta_base" ∧
+    returnsWords p "rust-path-v1::pack::checked_delta_base" deltaBase ∧
+    returnsWords p "rust-path-v1::pack::checked_offset_digit" offsetDigit ∧
+    returnsWords p "rust-path-v1::pack::checked_size_digit" sizeDigit ∧
     returnsByteFunction p "rust-path-v1::pack::entry_type" packType ∧
     returnsByteFunction p "rust-path-v1::pack::size_nibble" packSizeNibble ∧
     returnsByteFunction p "rust-path-v1::pack::valid_size_shift" validSizeShift ∧
