@@ -224,11 +224,18 @@ fn symbolic_parent_is_never_followed() -> Result {
     for root in pair.roots() {
         std::os::unix::fs::symlink(outside.path(), root.join("link"))?;
     }
-    pair.apply(
-        b"--- /dev/null\n+++ b/link/item\n@@ -0,0 +1 @@\n+blocked\n",
-        &[],
-        1,
-    )?;
+    let [a, b] = pair.roots();
+    for root in [a, b] {
+        fs::write(
+            root.join(".git/input"),
+            b"--- /dev/null\n+++ b/link/item\n@@ -0,0 +1 @@\n+blocked\n",
+        )?;
+    }
+    // A symbolic ancestor is a hard path-policy refusal in rgit (ADR-0004).
+    let args = ["apply", ".git/input"];
+    assert_eq!(git_command(a).args(args).output()?.status.code(), Some(1));
+    assert_eq!(crate::support::rgit(b, &args)?.status.code(), Some(128));
+    assert!(!b.join(".git/rgit-apply").exists());
     assert_eq!(fs::read_dir(outside.path())?.count(), 0);
     pair.files(&["f"])
 }

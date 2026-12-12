@@ -328,21 +328,6 @@ impl PatchPlan {
             .cloned()
             .collect();
         validate_names(local, paths.iter().map(Vec::as_slice))?;
-        if matches!(target, ApplyTarget::Worktree | ApplyTarget::Intent)
-            && let Some(wt) = worktree
-        {
-            for path in &paths {
-                for parent in parents(path) {
-                    match wt.lstat(parent)? {
-                        None => break,
-                        Some(meta) if meta.kind == Kind::Symlink => {
-                            return Err(crate::patch_exchange::mismatch(path));
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-        }
         let db = local.store.object_database()?;
         let rules = worktree
             .map(|wt| Projection::read(local, wt, &staged, &staged, &paths, (&db, None), false))
