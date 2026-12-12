@@ -50,6 +50,8 @@ pub struct FetchHeadEntry {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FetchOptions<'a> {
+    pub refspecs: &'a [&'a [u8]],
+    pub force: bool,
     pub filter: Option<&'a [u8]>,
     pub prune: bool,
     pub tags: bool,
@@ -239,6 +241,31 @@ fn fetch_with_heads(
         (None, Some(name)) => promisor::remote_filter(repo, name)?,
         (None, None) => None,
     };
+    let mut fetch = fetch;
+    if !fetch.tags
+        && !fetch.no_tags
+        && !prefetch
+        && let Some(name) = remote_name.as_deref()
+    {
+        let stack = super::config_stack(Some(repo), options)?;
+        let entries: Box<dyn Iterator<Item = &crate::store::config::Entry> + '_> = match &stack {
+            Some(stack) => Box::new(stack.iter().map(|s| &s.entry)),
+            None => Box::new(super::configuration(repo)),
+        };
+        match entries
+            .filter(|e| {
+                e.section.as_ref() == b"remote"
+                    && e.subsection.as_deref() == Some(name)
+                    && e.name == b"tagopt"
+            })
+            .last()
+            .and_then(|e| e.value.as_deref())
+        {
+            Some(b"--no-tags") => fetch.no_tags = true,
+            Some(b"--tags") => fetch.tags = true,
+            _ => {}
+        }
+    }
     let root = preflight(repo)?;
     let local = local_refs(repo)?;
     let specs = remote_name
@@ -247,6 +274,11 @@ fn fetch_with_heads(
         .transpose()?
         .unwrap_or_default();
     let depth = depth_request(fetch.depth, fetch.deepen, fetch.cut, fetch.unshallow)?;
+    let requested = fetch
+        .refspecs
+        .iter()
+        .map(|raw| FetchSpec::parse(raw))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut peer = Peer::open(&url, executable, options, Some(repo))?;
     let announced = peer.list_for_fetch(filter.is_some())?;
     if peer.legacy()
@@ -265,11 +297,46 @@ fn fetch_with_heads(
     }
     let mut integration_target = None;
     let mut listed = Vec::new();
-    let bare_url = !prefetch && branch.is_none() && remote_name.is_none();
+    let mut found = vec![false; requested.len()];
+    let mut selected = BTreeSet::new();
+    let mut destinations = BTreeSet::new();
+    let mut rejected_tag = false;
+    let mut require_ff = BTreeSet::new();
+    let bare_url = !prefetch && branch.is_none() && remote_name.is_none() && requested.is_empty();
     for reference in &announced.refs {
         let Some(new) = reference.id else { continue };
-        let mut fetch_ref =
-            !prefetch && specs.is_empty() && reference.name.starts_with(b"refs/heads/");
+        let mut fetch_ref = requested.is_empty()
+            && !prefetch
+            && specs.is_empty()
+            && reference.name.starts_with(b"refs/heads/");
+        let mut targets = BTreeMap::new();
+        let mut chosen = false;
+        for (i, spec) in requested.iter().enumerate() {
+            if spec.negative {
+                continue;
+            }
+            if let Some(capture) = spec.capture(&reference.name) {
+                found[i] = true;
+                chosen = true;
+                if let Some(target) = spec.target {
+                    targets.insert(substitute(target, capture), spec.force || fetch.force);
+                }
+            }
+        }
+        if requested
+            .iter()
+            .any(|spec| spec.negative && spec.capture(&reference.name).is_some())
+        {
+            continue;
+        }
+        if chosen {
+            fetch_ref = true;
+            selected.insert(reference.name.clone());
+            listed.push(reference);
+        }
+        if !requested.is_empty() && !chosen && !reference.name.starts_with(b"refs/tags/") {
+            continue;
+        }
         if bare_url && reference.name == b"HEAD" {
             listed.push(reference);
             refs.push(reference);
@@ -281,59 +348,112 @@ fn fetch_with_heads(
                 integration_target = Some(new);
                 fetch_ref = true;
             }
-            let matched = specs
-                .iter()
-                .any(|spec| spec.destination(&reference.name).is_some());
-            // An explicit pull branch records only itself; otherwise every
-            // branch the refspecs fetch is recorded, plus the pulled branch.
-            if (explicit && integrated) || (!explicit && !prefetch && (matched || integrated)) {
-                listed.push(reference);
-            }
             for spec in &specs {
                 if let Some(name) = spec.destination(&reference.name) {
                     let name = if prefetch { prefetch_ref(&name) } else { name };
-                    let old = local.get(&name).copied();
-                    // Offer only this peer's tracking tips. Quarantine will
-                    // verify the resulting closure against the local database.
-                    if peer.legacy()
-                        && let Some(id) = old
-                    {
-                        prior_tips.insert(id.oid());
-                    }
-                    if old != Some(new) {
-                        fetch_ref = true;
-                        let edit = RefEdit {
-                            name: name.clone(),
-                            action: RefAction::Set(new),
-                            expected: expectation(old),
-                        };
-                        if updates.insert(name, edit).is_some() {
-                            return Err(Error::Protocol("ambiguous remote tracking refspecs"));
-                        }
-                    }
-                    fetch_ref |= depth != Depth::Keep;
+                    targets.insert(name, true);
                 }
+            }
+            if !chosen && (integrated || (!explicit && !prefetch && !targets.is_empty())) {
+                listed.push(reference);
             }
         } else if !prefetch && reference.name.starts_with(b"refs/tags/") {
             if fetch.tags {
                 fetch_ref = true;
-                listed.push(reference);
-                if !local.contains_key(&reference.name) {
-                    updates.insert(reference.name.clone(), tag_edit(reference, new));
+                if !chosen {
+                    listed.push(reference);
                 }
-            } else if !fetch.no_tags && !local.contains_key(&reference.name) {
+                targets.entry(reference.name.clone()).or_insert(fetch.force);
+            } else if !chosen && !fetch.no_tags && !local.contains_key(&reference.name) {
                 optional_tags.push(reference);
             }
+        }
+        for (name, force) in targets {
+            if validate_refname(&name).is_err() {
+                return Err(Error::Protocol("invalid fetch destination"));
+            }
+            if name.starts_with(b"refs/heads/") {
+                if !reference.name.starts_with(b"refs/heads/") {
+                    return Err(Error::Protocol(
+                        "local branches require a remote branch source",
+                    ));
+                }
+                if repo.inner.git_dir() != repo.inner.common_dir()
+                    || repo.inner.shared().lstat(b"worktrees")?.is_some()
+                {
+                    return Err(Error::Protocol(
+                        "fetch into branches with linked worktrees is unsupported",
+                    ));
+                }
+                if !repo.is_bare() && repo.inner.head_reference()?.0.as_ref() == Some(&name) {
+                    return Err(Error::Protocol("fetch would change the checked-out branch"));
+                }
+                if !force {
+                    require_ff.insert(name.clone());
+                }
+            }
+            if !destinations.insert(name.clone()) {
+                return Err(Error::Protocol("ambiguous remote tracking refspecs"));
+            }
+            let old = local.get(&name).copied();
+            if peer.legacy()
+                && let Some(id) = old
+            {
+                prior_tips.insert(id.oid());
+            }
+            if old != Some(new) {
+                if name.starts_with(b"refs/tags/") && old.is_some() && !force {
+                    rejected_tag = true;
+                    continue;
+                }
+                fetch_ref = true;
+                updates.insert(
+                    name.clone(),
+                    RefEdit {
+                        name,
+                        action: RefAction::Set(new),
+                        expected: expectation(old),
+                    },
+                );
+            }
+            fetch_ref |= depth != Depth::Keep;
         }
         if fetch_ref {
             refs.push(reference);
         }
     }
+    if requested
+        .iter()
+        .zip(found)
+        .any(|(spec, found)| !spec.negative && !spec.source.contains(&b'*') && !found)
+    {
+        return Err(Error::Protocol("remote ref not advertised"));
+    }
     if branch.is_some() && integration_target.is_none() {
         return Err(Error::Protocol("remote branch not advertised"));
     }
-    if fetch.prune && remote_name.is_some() {
+    if fetch.prune && remote_name.is_some() && requested.is_empty() {
         plan_prune(&local, &announced, &specs, &mut updates, prefetch);
+    }
+    // Detect D/F collisions before a reflog path or ref lock is created.
+    for name in updates.keys() {
+        if name.iter().enumerate().any(|(i, b)| {
+            *b == b'/' && (local.contains_key(&name[..i]) || updates.contains_key(&name[..i]))
+        }) {
+            return Err(Error::Rejected(
+                "fetch destination conflicts with an existing ref",
+            ));
+        }
+        let prefix = [name.as_slice(), b"/"].concat();
+        if local
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(n, _)| n.starts_with(&prefix))
+        {
+            return Err(Error::Rejected(
+                "fetch destination conflicts with an existing ref",
+            ));
+        }
     }
     let bundle_enabled = match options.bundle_uri {
         Some(enabled) => enabled,
@@ -356,6 +476,7 @@ fn fetch_with_heads(
     let log = (!prefetch)
         .then(|| -> Result<_, Error> {
             Ok(LogPlan {
+                require_ff,
                 committer: log_identity(repo)?,
                 action: options.reflog_action.as_deref().unwrap_or(b"fetch"),
             })
@@ -381,7 +502,7 @@ fn fetch_with_heads(
     if !prefetch {
         // Tags followed with the fetched history are recorded after the
         // refs the request named, as Git records them.
-        if !fetch.tags && !explicit {
+        if !fetch.tags && !explicit && requested.is_empty() {
             for reference in &announced.refs {
                 if reference.name.starts_with(b"refs/tags/") && updates.contains(&reference.name) {
                     listed.push(reference);
@@ -395,7 +516,11 @@ fn fetch_with_heads(
             let entry = FetchHeadEntry {
                 id,
                 name: reference.name.clone(),
-                for_merge: merge.contains(&reference.name),
+                for_merge: if requested.is_empty() {
+                    merge.contains(&reference.name)
+                } else {
+                    selected.contains(&reference.name)
+                },
             };
             if entry.for_merge {
                 fetch_head.push(entry);
@@ -407,6 +532,9 @@ fn fetch_with_heads(
         if !fetch.no_write_fetch_head {
             write_fetch_head(repo, &fetch_head, &url)?;
         }
+    }
+    if rejected_tag {
+        return Err(Error::Rejected("would clobber existing tag"));
     }
     Ok((
         FetchOutcome {
@@ -531,6 +659,7 @@ fn write_fetch_head(
 }
 
 struct LogPlan<'a> {
+    require_ff: BTreeSet<Vec<u8>>,
     committer: write::Signature,
     action: &'a [u8],
 }
@@ -568,8 +697,9 @@ fn reflog_messages(
     repo: &Repository,
     updates: &BTreeMap<Vec<u8>, RefEdit>,
     ancestry: &super::quarantine::Ancestry,
-    action: &[u8],
+    log: &LogPlan<'_>,
 ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
+    let action = log.action;
     let mut messages = BTreeMap::new();
     let mut reader = None;
     for edit in updates.values() {
@@ -588,6 +718,8 @@ fn reflog_messages(
                 };
                 if descends(db, ancestry, old.oid(), new.oid())? {
                     b"fast-forward"
+                } else if log.require_ff.contains(&edit.name) {
+                    return Err(Error::Rejected("non-fast-forward branch fetch"));
                 } else {
                     b"forced-update"
                 }
@@ -619,8 +751,8 @@ pub(super) fn descends(
             continue;
         }
         if seen.len() > BUDGET {
-            // Only the reflog wording depends on this walk; an unbounded
-            // history is recorded as a forced update rather than failing.
+            // Treat an unproven fast-forward conservatively. A local branch
+            // destination will require an explicit force in this case.
             return Ok(false);
         }
         if let Some(parents) = ancestry.get(&id) {
@@ -688,44 +820,103 @@ fn tag_edit(reference: &RemoteRef, id: ObjectId) -> RefEdit {
     }
 }
 
+/// A command-line fetch source may select a ref solely for FETCH_HEAD.
+/// A local branch destination requires a branch source and HEAD protection.
+struct FetchSpec<'a> {
+    source: &'a [u8],
+    target: Option<&'a [u8]>,
+    negative: bool,
+    force: bool,
+}
+pub(super) fn substitute(pattern: &[u8], capture: &[u8]) -> Vec<u8> {
+    match pattern.iter().position(|&b| b == b'*') {
+        Some(i) => [&pattern[..i], capture, &pattern[i + 1..]].concat(),
+        None => pattern.to_vec(),
+    }
+}
+impl<'a> FetchSpec<'a> {
+    fn parse(raw: &'a [u8]) -> Result<Self, Error> {
+        let negative = raw.starts_with(b"^");
+        let force = raw.starts_with(b"+");
+        let raw = if force || negative { &raw[1..] } else { raw };
+        let mut fields = raw.splitn(2, |&b| b == b':');
+        let source = fields.next().unwrap_or_default();
+        let target = fields.next();
+        let sample = substitute(source, b"sample");
+        let valid_source = if sample.starts_with(b"refs/") {
+            sample
+        } else {
+            [b"refs/heads/".as_slice(), &sample].concat()
+        };
+        if source.is_empty()
+            || validate_refname(&valid_source).is_err()
+            || (negative && target.is_some())
+            || (!negative && source.contains(&b'*') != target.is_some_and(|t| t.contains(&b'*')))
+            || target.is_some_and(|t| {
+                !t.is_empty()
+                    && (!(t.starts_with(b"refs/remotes/")
+                        || t.starts_with(b"refs/tags/")
+                        || t.starts_with(b"refs/heads/"))
+                        || validate_refname(&substitute(t, b"sample")).is_err())
+            })
+        {
+            return Err(Error::Protocol("invalid or unsupported fetch refspec"));
+        }
+        Ok(Self {
+            source,
+            target: target.filter(|s| !s.is_empty()),
+            negative,
+            force,
+        })
+    }
+    fn capture<'b>(&self, name: &'b [u8]) -> Option<&'b [u8]> {
+        let name = if self.source.starts_with(b"refs/") || self.source == b"HEAD" {
+            name
+        } else {
+            name.strip_prefix(b"refs/heads/")
+                .or_else(|| name.strip_prefix(b"refs/tags/"))?
+        };
+        capture(self.source, name)
+    }
+}
+
+pub(super) fn capture<'a>(pattern: &[u8], name: &'a [u8]) -> Option<&'a [u8]> {
+    if let Some(i) = pattern.iter().position(|&b| b == b'*') {
+        name.strip_prefix(&pattern[..i])?
+            .strip_suffix(&pattern[i + 1..])
+    } else {
+        (name == pattern).then_some(b"")
+    }
+}
+
 pub(super) struct TrackingSpec<'a> {
     source: &'a [u8],
     target: &'a [u8],
-    wildcard: bool,
+    excluded: std::sync::Arc<[&'a [u8]]>,
 }
 
 impl TrackingSpec<'_> {
+    fn excludes(&self, name: &[u8]) -> bool {
+        self.excluded
+            .iter()
+            .any(|spec| capture(spec, name).is_some())
+    }
     pub(super) fn destination(&self, source: &[u8]) -> Option<Vec<u8>> {
-        if self.wildcard {
-            source
-                .strip_prefix(self.source)
-                .map(|suffix| [self.target, suffix].concat())
-        } else {
-            (self.source == source).then(|| self.target.to_vec())
-        }
+        let matched = capture(self.source, source)?;
+        (!self.excludes(source)).then(|| substitute(self.target, matched))
     }
 
-    /// The remote name a local tracking ref stores, for a wildcard spec.
     pub(super) fn source_of(&self, tracking: &[u8]) -> Option<Vec<u8>> {
-        if self.wildcard {
-            tracking
-                .strip_prefix(self.target)
-                .map(|suffix| [self.source, suffix].concat())
-        } else {
-            None
-        }
+        let name = substitute(self.source, capture(self.target, tracking)?);
+        (!self.excludes(&name)).then_some(name)
     }
 
     pub(super) fn literal_source(&self) -> Option<&[u8]> {
-        (!self.wildcard).then_some(self.source)
+        (!self.source.contains(&b'*') && !self.excludes(self.source)).then_some(self.source)
     }
 
     pub(super) fn tracks(&self, target: &[u8]) -> bool {
-        if self.wildcard {
-            target.starts_with(self.target)
-        } else {
-            target == self.target
-        }
+        self.source_of(target).is_some()
     }
 }
 
@@ -733,47 +924,36 @@ pub(super) fn tracking_specs<'a>(
     repo: &'a Repository,
     remote: &[u8],
 ) -> Result<Vec<TrackingSpec<'a>>, Error> {
-    super::configuration(repo)
-        .filter(|entry| {
-            entry.section.as_ref() == b"remote"
-                && entry.subsection.as_deref() == Some(remote)
-                && entry.name == b"fetch"
-        })
-        .map(|entry| {
-            let spec = entry.value.as_deref().unwrap_or_default();
-            let spec = spec.strip_prefix(b"+").unwrap_or(spec);
-            let colon = spec
-                .iter()
-                .position(|&b| b == b':')
+    let mut positive = Vec::new();
+    let mut excluded = Vec::new();
+    for entry in super::configuration(repo).filter(|entry| {
+        entry.section.as_ref() == b"remote"
+            && entry.subsection.as_deref() == Some(remote)
+            && entry.name == b"fetch"
+    }) {
+        let spec = FetchSpec::parse(entry.value.as_deref().unwrap_or_default())?;
+        if !spec.source.starts_with(b"refs/heads/") {
+            return Err(Error::Protocol("unsupported remote tracking refspec"));
+        }
+        if spec.negative {
+            excluded.push(spec.source);
+        } else {
+            let target = spec
+                .target
+                .filter(|t| t.starts_with(b"refs/remotes/"))
                 .ok_or(Error::Protocol("unsupported remote tracking refspec"))?;
-            let (source, target) = (&spec[..colon], &spec[colon + 1..]);
-            let wildcard = source.ends_with(b"/*") && target.ends_with(b"/*");
-            let sample = |name: &[u8]| {
-                if wildcard {
-                    [&name[..name.len() - 1], b"branch"].concat()
-                } else {
-                    name.to_vec()
-                }
-            };
-            if !source.starts_with(b"refs/heads/")
-                || !target.starts_with(b"refs/remotes/")
-                || validate_refname(&sample(source)).is_err()
-                || validate_refname(&sample(target)).is_err()
-            {
-                return Err(Error::Protocol("unsupported remote tracking refspec"));
-            }
-            let (source, target) = if wildcard {
-                (&source[..source.len() - 1], &target[..target.len() - 1])
-            } else {
-                (source, target)
-            };
-            Ok(TrackingSpec {
-                source,
-                target,
-                wildcard,
-            })
+            positive.push((spec.source, target));
+        }
+    }
+    let excluded: std::sync::Arc<[_]> = excluded.into();
+    Ok(positive
+        .into_iter()
+        .map(|(source, target)| TrackingSpec {
+            source,
+            target,
+            excluded: excluded.clone(),
         })
-        .collect()
+        .collect())
 }
 
 fn plan_prune(
@@ -916,6 +1096,57 @@ pub fn pull_checked(
     let target = target
         .ok_or(Error::Protocol("remote branch not advertised"))?
         .to_string();
+    let mut request = request.clone();
+    if policy == PullPolicy::Merge && request.message.is_empty() {
+        let url = super::remote_url(Some(repo), remote, options)?;
+        let source = [b"'".as_slice(), short, b"' of ", fetch_head_url(&url)].concat();
+        let msg = &mut request.message;
+        msg.extend_from_slice(b"Merge branch ");
+        msg.extend_from_slice(&source);
+        if let Some(local) = local
+            .as_deref()
+            .filter(|n| *n != b"main" && *n != b"master")
+        {
+            msg.extend_from_slice(b" into ");
+            msg.extend_from_slice(local);
+        }
+        msg.push(b'\n');
+        if let Some(limit) = options.pull_log.filter(|&n| n > 0) {
+            let walk = repo.0.rev_list(
+                &[
+                    crate::BStr::new(target.as_bytes()),
+                    crate::BStr::new(b"^HEAD"),
+                ],
+                &crate::rev_list::RevListOptions {
+                    no_merges: true,
+                    ..Default::default()
+                },
+                crate::GraphLimits::default(),
+            )?;
+            if !walk.commits.is_empty() {
+                msg.extend_from_slice(b"\n* ");
+                msg.extend_from_slice(&source);
+                msg.push(b':');
+                if walk.commits.len() > limit {
+                    write!(msg, " ({} commits)", walk.commits.len())?;
+                }
+                msg.push(b'\n');
+                let db = repo.0.inner.local_object_database()?;
+                let mut reader = crate::store::odb::ReadSession::new(&db);
+                for entry in walk.commits.iter().take(limit) {
+                    let obj = reader.read(entry.id.oid())?;
+                    let commit = crate::log_show::Commit::parse(&obj.data, repo.0.object_hash())?;
+                    msg.extend_from_slice(b"  ");
+                    msg.extend_from_slice(&crate::log_show::commit_subject(commit.message));
+                    msg.push(b'\n');
+                }
+                if walk.commits.len() > limit {
+                    msg.extend_from_slice(b"  ...\n");
+                }
+            }
+        }
+    }
+    let request = &request;
     let result = match policy {
         PullPolicy::FastForwardOnly | PullPolicy::Merge => repo.0.merge_heads_with_settings(
             &[target.as_bytes()],
@@ -1502,6 +1733,11 @@ fn receive(
     mut plan: Receive<'_>,
 ) -> Result<Vec<Vec<u8>>, Error> {
     let cancel = peer.cancel();
+    let protect_head = plan.log.is_some()
+        && plan
+            .updates
+            .keys()
+            .any(|name| name.starts_with(b"refs/heads/"));
     let common = repo.inner.shared();
     let previous = shallow::read(repo, common)?;
     let destination = (!previous.is_empty() || !plan.haves.is_empty())
@@ -1558,6 +1794,45 @@ fn receive(
     } else {
         false
     };
+    // A ref may be new even when the entire closure is already present.
+    // Validate the closure against the destination before skipping transfer.
+    if !copied
+        && plan.log.is_some()
+        && plan.depth == Depth::Keep
+        && previous.is_empty()
+        && plan.filter.is_none()
+        && plan.optional_tags.is_empty()
+        && !wants.is_empty()
+    {
+        let db = repo.inner.local_object_database()?;
+        let mut reader = crate::store::odb::ReadSession::new(&db);
+        if let Some(first) = wants.first()
+            && reader.contains_local(*first)?
+        {
+            let validation = Validation {
+                required: &plan.refs,
+                optional: &[],
+                boundaries: &complete,
+                previous: &complete,
+                destination: Some(&db),
+                filter: None,
+                follow_seed_tags: false,
+                wants: &wants,
+                ancestry: None,
+            };
+            match super::quarantine::validate_objects(
+                repo.object_hash(),
+                &validation,
+                &BTreeMap::new(),
+                &mut Vec::new(),
+                cancel,
+            ) {
+                Ok(()) => wants.clear(),
+                Err(Error::Store(e)) if matches!(*e, crate::store::Error::MissingObject(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
     if copied || wants.is_empty() {
         if let Some((filter, _)) = plan.filter {
             peer.validate_filter(filter)?;
@@ -1568,17 +1843,12 @@ fn receive(
             .map(|log| -> Result<_, Error> {
                 Ok(write::TransportLog {
                     committer: log.committer.clone(),
-                    messages: reflog_messages(
-                        repo,
-                        &plan.updates,
-                        &Default::default(),
-                        log.action,
-                    )?,
+                    messages: reflog_messages(repo, &plan.updates, &Default::default(), log)?,
                 })
             })
             .transpose()?;
         let updates: Vec<_> = plan.updates.into_values().collect();
-        repo.publish_transport_refs_logged(&updates, false, log.as_ref(), || {
+        repo.publish_transport_refs_logged(&updates, protect_head, log.as_ref(), || {
             cancel.check()?;
             if let Some((filter, remote)) = plan.filter {
                 promisor::install_config(repo, remote, filter)?;
@@ -1680,12 +1950,12 @@ fn receive(
         .map(|log| -> Result<_, Error> {
             Ok(write::TransportLog {
                 committer: log.committer.clone(),
-                messages: reflog_messages(repo, &plan.updates, &ancestry.borrow(), log.action)?,
+                messages: reflog_messages(repo, &plan.updates, &ancestry.borrow(), log)?,
             })
         })
         .transpose()?;
     let updates: Vec<_> = plan.updates.into_values().collect();
-    repo.publish_transport_refs_logged(&updates, false, log.as_ref(), || {
+    repo.publish_transport_refs_logged(&updates, protect_head, log.as_ref(), || {
         cancel.check()?;
         if let Some((filter, remote)) = plan.filter {
             promisor::install_config(repo, remote, filter)?;

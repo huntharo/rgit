@@ -14,10 +14,12 @@ pub(crate) mod local_clone;
 pub(crate) mod promisor;
 mod push;
 mod remote;
+mod server_info;
 pub use remote::{
     BranchState, PullLine, PushLine, PushState, RemoteHead, RemoteShow, SetHead, SetHeadError,
     SetHeadOutcome, remote_show, set_remote_head,
 };
+pub use server_info::update_server_info;
 pub(crate) mod quarantine;
 pub mod server;
 mod shallow;
@@ -62,6 +64,7 @@ use crate::{ObjectId, Repository, fsx::Kind};
 pub enum Error {
     Refused(Refusal),
     Protocol(&'static str),
+    Rejected(&'static str),
     InvalidFilter,
     InvalidSparseFilter(Box<crate::Error>),
     FilterUnsupported,
@@ -82,7 +85,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(reason) => write!(f, "transport capability refused ({reason:?})"),
-            Self::Protocol(reason) => write!(f, "Git transport: {reason}"),
+            Self::Protocol(reason) | Self::Rejected(reason) => write!(f, "Git transport: {reason}"),
             Self::InvalidFilter => f.write_str("unsupported or malformed partial clone filter"),
             Self::InvalidSparseFilter(error) => error.fmt(f),
             Self::FilterUnsupported => f.write_str("remote does not advertise Git v2 fetch filter"),
@@ -225,6 +228,7 @@ pub struct Options {
     pub config_overrides: Option<Vec<std::ffi::OsString>>,
     pub pre_push: Option<Box<dyn PrePush>>,
     pub skip_pre_push: bool,
+    pub pull_log: Option<usize>,
     /// Reflog message prefix for fetched refs, such as `fetch origin`.
     pub reflog_action: Option<Vec<u8>>,
 }
@@ -737,6 +741,9 @@ fn config_refusal(entry: &crate::store::config::Entry) -> Option<Refusal> {
                 .iter()
                 .any(|v| value.eq_ignore_ascii_case(v))
     });
+    if entry.section.as_ref() == b"core" && entry.name == b"gitproxy" && !disabled {
+        return Some(Refusal::NetworkOverride);
+    }
     policy::config_refusal(&entry.section, &entry.name, disabled)
 }
 

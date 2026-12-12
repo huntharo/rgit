@@ -47,6 +47,10 @@ pub enum Lease<'a> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PushOptions<'a> {
+    pub all: bool,
+    pub send_pack: bool,
+    pub force_if_includes: Option<bool>,
+    pub signed: Option<&'a str>,
     pub force: bool,
     pub tags: bool,
     pub leases: &'a [Lease<'a>],
@@ -126,12 +130,39 @@ fn push_raw(
     let short = branch
         .as_deref()
         .and_then(|name| name.strip_prefix(b"refs/heads/"));
-    let config = |section, subsection, key| {
-        [repo.inner.worktree_config(), Some(repo.inner.config())]
-            .into_iter()
-            .flatten()
-            .find_map(|config| config.get(section, subsection, key)?.value.as_deref())
+    let stack = super::config_stack(Some(repo), options)?;
+    let entries: Vec<_> = match &stack {
+        Some(stack) => stack.iter().map(|s| &s.entry).collect(),
+        None => super::configuration(repo).collect(),
     };
+    let setting = |section: &[u8], subsection: Option<&[u8]>, key: &[u8]| {
+        entries.iter().copied().rfind(|e| {
+            e.section.as_ref() == section && e.subsection.as_deref() == subsection && e.name == key
+        })
+    };
+    let config = |section: &[u8], subsection: Option<&[u8]>, key: &[u8]| {
+        setting(section, subsection, key)?.value.as_deref()
+    };
+    let includes = match push.force_if_includes {
+        Some(value) => value,
+        None => setting(b"push", None, b"useforceifincludes")
+            .map(crate::store::config::boolean)
+            .transpose()?
+            .unwrap_or(false),
+    };
+    let signing = push
+        .signed
+        .map(str::as_bytes)
+        .or_else(|| config(b"push", None, b"gpgsign"))
+        .unwrap_or(b"false");
+    let if_asked = signing.eq_ignore_ascii_case(b"if-asked");
+    if !if_asked
+        && ![b"false".as_slice(), b"no", b"off", b"0"]
+            .iter()
+            .any(|v| signing.eq_ignore_ascii_case(v))
+    {
+        return Err(rgit_kernel::transport::Refusal::Signing.into());
+    }
     let remote = remote
         .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"pushremote")))
         .or_else(|| config(b"remote", None, b"pushdefault"))
@@ -160,19 +191,130 @@ fn push_raw(
     let mut deletions = BTreeSet::new();
     let db = repo.inner.object_database()?;
     let mut reader = ReadSession::new(&db);
-    let implicit;
-    let mut mappings = refspecs;
-    if mappings.is_empty() && !push.tags {
-        let branch = branch
-            .as_deref()
-            .ok_or(Error::Protocol("push on detached HEAD requires a refspec"))?;
-        implicit = [PushRef {
-            source: branch,
-            destination: branch,
-            force: false,
-        }];
-        mappings = &implicit;
+    let mut mappings = refspecs.to_vec();
+    if mappings.is_empty()
+        && !push.all
+        && !push.tags
+        && !push.send_pack
+        && let Some(name) = named.as_deref()
+    {
+        for entry in entries.iter().filter(|e| {
+            e.section.as_ref() == b"remote"
+                && e.subsection.as_deref() == Some(name)
+                && e.name == b"push"
+        }) {
+            let raw = entry.value.as_deref().unwrap_or_default();
+            let force = raw.starts_with(b"+");
+            let mut fields = raw
+                .strip_prefix(b"+")
+                .unwrap_or(raw)
+                .splitn(2, |&b| b == b':');
+            let source = fields.next().unwrap_or_default();
+            let destination = fields.next().unwrap_or(source);
+            if source.is_empty() && destination.is_empty() {
+                return Err(Error::Protocol("invalid configured push mapping"));
+            }
+            mappings.push(PushRef {
+                source,
+                destination,
+                force,
+            });
+        }
     }
+    let mut matching = false;
+    if push.all && (!mappings.is_empty() || push.tags) {
+        return Err(Error::Protocol(
+            "--all cannot be combined with refspecs or tags",
+        ));
+    }
+    if mappings.is_empty() && !push.tags {
+        let mode = if push.send_pack {
+            b"matching".as_slice()
+        } else {
+            config(b"push", None, b"default").unwrap_or(b"current")
+        };
+        matching = !push.all && mode == b"matching";
+        if matching || push.all {
+            for name in local.keys().filter(|n| n.starts_with(b"refs/heads/")) {
+                mappings.push(PushRef {
+                    source: name,
+                    destination: name,
+                    force: false,
+                });
+            }
+        } else {
+            let branch = branch
+                .as_deref()
+                .ok_or(Error::Protocol("push on detached HEAD requires a refspec"))?;
+            let upstream_remote = config(b"branch", short, b"remote").unwrap_or(b"origin");
+            let dest = match mode {
+                b"nothing" => return Err(Error::Protocol("push.default is nothing")),
+                b"current" => branch,
+                b"simple" if upstream_remote != remote => branch,
+                b"upstream" | b"tracking" | b"simple" => {
+                    if upstream_remote != remote {
+                        return Err(Error::Protocol("not the upstream remote"));
+                    }
+                    let mut merges = entries
+                        .iter()
+                        .filter(|e| {
+                            e.section.as_ref() == b"branch"
+                                && e.subsection.as_deref() == short
+                                && e.name == b"merge"
+                        })
+                        .filter_map(|e| e.value.as_deref());
+                    let upstream = merges
+                        .next()
+                        .ok_or(Error::Protocol("current branch has no upstream"))?;
+                    if merges.next().is_some() || (mode == b"simple" && upstream != branch) {
+                        return Err(Error::Protocol(
+                            "upstream is ambiguous or differs from current branch",
+                        ));
+                    }
+                    upstream
+                }
+                _ => return Err(Error::Protocol("invalid push.default")),
+            };
+            mappings.push(PushRef {
+                source: branch,
+                destination: dest,
+                force: false,
+            });
+        }
+    }
+    // Expand a single wildcard on each side against the same local snapshot
+    // used for lease checks. Never turn an unmatched pattern into a default push.
+    let mut expanded = Vec::new();
+    for spec in &mappings {
+        if !spec.source.contains(&b'*') && !spec.destination.contains(&b'*') {
+            continue;
+        }
+        for pattern in [spec.source, spec.destination] {
+            if !pattern.contains(&b'*')
+                || validate_refname(&super::transfer::substitute(pattern, b"sample")).is_err()
+            {
+                return Err(Error::Protocol("invalid wildcard push refspec"));
+            }
+        }
+        for name in local.keys() {
+            if let Some(value) = super::transfer::capture(spec.source, name) {
+                if expanded.len() >= wire::MAX_REFS {
+                    return Err(Error::Protocol("push exceeds the ref limit"));
+                }
+                expanded.push((
+                    name,
+                    super::transfer::substitute(spec.destination, value),
+                    spec.force,
+                ));
+            }
+        }
+    }
+    mappings.retain(|spec| !spec.source.contains(&b'*'));
+    mappings.extend(expanded.iter().map(|(source, destination, force)| PushRef {
+        source,
+        destination,
+        force: *force,
+    }));
     for spec in mappings {
         if spec.source.is_empty() && !spec.destination.starts_with(b"refs/") {
             destination(&BTreeMap::new(), spec.destination)?;
@@ -198,14 +340,19 @@ fn push_raw(
         let id = if spec.source.is_empty() {
             null
         } else {
-            let id = repo.resolve(BStr::new(spec.source))?;
+            let id = match repo.resolve(BStr::new(spec.source)) {
+                Err(crate::Error::Store(e)) if matches!(*e, crate::store::Error::MissingRef(_)) => {
+                    return Err(Error::Rejected("source refspec does not match any ref"));
+                }
+                result => result?,
+            };
             if dest.starts_with(b"refs/heads/") && reader.read(id.oid())?.kind != ObjectKind::Commit
             {
                 return Err(Error::Protocol("push branch source must be a commit"));
             }
             id
         };
-        if (options.pre_push.is_some() || push.porcelain) && !spec.source.is_empty() {
+        if (options.pre_push.is_some() || push.porcelain || includes) && !spec.source.is_empty() {
             // Prefer a resolved source ref, but preserve revision expressions.
             let source = [b"refs/heads/".as_slice(), b"refs/tags/"]
                 .into_iter()
@@ -255,20 +402,39 @@ fn push_raw(
     let cancel = &options.cancellation;
     let mut prepare = |advertisement: &ReceiveAdvertisement| {
         let remote = advertised_ids(advertisement);
+        if if_asked && advertisement.push_cert {
+            return Err(rgit_kernel::transport::Refusal::Signing.into());
+        }
         let mut specs = specs.clone();
+        if matching {
+            specs.retain(|name, _| remote.contains_key(name));
+            if specs.is_empty() {
+                return Err(Error::Protocol("no matching branches to push"));
+            }
+        }
         for short in &deletions {
             let name = destination(&remote, short)?;
             if specs.insert(name, null).is_some() {
                 return Err(Error::Protocol("duplicate push destination"));
             }
         }
+        if specs
+            .iter()
+            .any(|(name, id)| id.is_null() && !remote.contains_key(name))
+        {
+            return Err(Error::Rejected("remote ref does not exist"));
+        }
         let mut leases = BTreeMap::new();
+        let mut exact = BTreeSet::new();
         for (&name, &value) in &explicit {
             let name = if deletions.contains(name) {
                 destination(&remote, name)?
             } else {
                 destination(&local, name)?
             };
+            if value.is_some() {
+                exact.insert(name.clone());
+            }
             let value = value.unwrap_or_else(|| tracking_value(&name));
             if leases.insert(name, value).is_some() {
                 return Err(Error::Protocol("duplicate push lease"));
@@ -290,6 +456,31 @@ fn push_raw(
             &forced,
             cancel,
         )?;
+        if includes {
+            let mut rejected = BTreeSet::new();
+            for update in &updates {
+                let name = &update.name;
+                let source = match push_sources.get(name).map(Vec::as_slice) {
+                    Some(b"HEAD") => branch.as_deref(),
+                    other => other,
+                };
+                if leases.contains_key(name)
+                    && !exact.contains(name)
+                    && update.old != null.oid()
+                    && update.new != null.oid()
+                    && let Some(source) = source
+                    && source.starts_with(b"refs/heads/")
+                    && !reflog_includes(repo, source, update.old.into(), cancel)?
+                {
+                    rejected.insert(name.clone());
+                    statuses.insert(
+                        name.clone(),
+                        PushStatus::Rejected(b"remote ref updated since checkout".to_vec()),
+                    );
+                }
+            }
+            updates.retain(|u| !rejected.contains(&u.name));
+        }
         if push.atomic
             && statuses
                 .values()
@@ -412,6 +603,7 @@ fn push_raw(
                 ofs_delta: true,
                 agent: false,
                 push_options: false,
+                push_cert: false,
                 atomic: true,
             };
             let (updates, outcomes) = prepare(&remote)?;
@@ -470,6 +662,47 @@ fn push_raw(
         tags,
         tracking_error,
     })
+}
+
+// A background fetch can satisfy a tracking lease without the user ever
+// having integrated the fetched tip. Walk the source branch's reflog tips
+// together so shared history is visited only once.
+fn reflog_includes(
+    repo: &Repository,
+    source: &[u8],
+    old: ObjectId,
+    cancel: &Cancellation,
+) -> Result<bool, Error> {
+    let limits = GraphLimits::default();
+    let rows = repo
+        .inner
+        .read_reflog(source, limits.max_commits)?
+        .unwrap_or_default();
+    let mut pending: Vec<_> = rows.into_iter().map(|row| row.new).collect();
+    let mut seen = BTreeSet::new();
+    let db = repo.inner.local_object_database()?;
+    let mut reader = ReadSession::new(&db);
+    let mut links = 0;
+    while let Some(id) = pending.pop() {
+        cancel.check()?;
+        if id == old {
+            return Ok(true);
+        }
+        if !seen.insert(id) || id.is_null() {
+            continue;
+        }
+        let object = match reader.read(id.oid()) {
+            Err(crate::store::Error::MissingObject(_)) => continue,
+            result => result?,
+        };
+        let parents = crate::graph::commit_parents(&object.data, repo.object_hash())?;
+        links += parents.len();
+        if seen.len() > limits.max_commits || links > limits.max_parent_links {
+            return Err(Error::Protocol("inclusion check exceeds graph limits"));
+        }
+        pending.extend(parents);
+    }
+    Ok(false)
 }
 
 // The advertised old tip can be absent locally on forced updates. Its

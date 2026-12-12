@@ -968,6 +968,7 @@ pub(super) struct ReceiveAdvertisement {
     pub(super) ofs_delta: bool,
     pub(super) agent: bool,
     pub(super) push_options: bool,
+    pub(super) push_cert: bool,
     pub(super) atomic: bool,
 }
 
@@ -1005,6 +1006,7 @@ fn receive_advertisement(
     let mut ofs_delta = false;
     let mut agent = false;
     let mut push_options = false;
+    let mut push_cert = false;
     let mut atomic = false;
     for cap in capabilities.split(|&byte| byte == b' ') {
         if let Some(value) = cap.strip_prefix(b"object-format=") {
@@ -1019,6 +1021,7 @@ fn receive_advertisement(
         ofs_delta |= cap == b"ofs-delta";
         agent |= cap.starts_with(b"agent=");
         push_options |= cap == b"push-options";
+        push_cert |= cap == b"push-cert" || cap.starts_with(b"push-cert=");
         atomic |= cap == b"atomic";
     }
     if !report {
@@ -1066,6 +1069,7 @@ fn receive_advertisement(
         ofs_delta,
         agent,
         push_options,
+        push_cert,
         atomic,
     })
 }

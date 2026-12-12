@@ -306,12 +306,21 @@ enum TransportCommand {
     Pull(Box<PullArgs>),
     /// Push branch or tag updates.
     Push(Box<PushArgs>),
+    /// Send selected refs directly to a repository.
+    SendPack(Box<PushArgs>),
+    /// Refresh the static ref and pack advertisements.
+    UpdateServerInfo {
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
 }
 
 // Keep argument construction out of the top-level parser frame.
 #[derive(Args)]
 #[command(group(ArgGroup::new("pull_policy").required(true).args(["ff_only", "no_rebase", "rebase"])))]
 struct PullArgs {
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="20")]
+    log: Option<usize>,
     #[arg(long)]
     ff_only: bool,
     #[arg(long)]
@@ -656,6 +665,11 @@ struct CloneArgs {
 
 #[derive(Args)]
 struct FetchArgs {
+    /// Keep the downloaded pack (rgit always stores incoming packs).
+    #[arg(short = 'k', long)]
+    keep: bool,
+    #[arg(short = 'f', long)]
+    force: bool,
     #[command(flatten)]
     server: ServerOptions,
     #[command(flatten)]
@@ -686,10 +700,23 @@ struct FetchArgs {
     quiet: bool,
     #[arg(default_value = "origin")]
     remote: OsString,
+    refspecs: Vec<OsString>,
 }
 
 #[derive(Args)]
 struct PushArgs {
+    #[arg(long, requires = "remote")]
+    stdin: bool,
+    #[arg(long, conflicts_with_all=["tags","delete","refspecs"])]
+    all: bool,
+    #[arg(long, overrides_with = "no_force_if_includes")]
+    force_if_includes: bool,
+    #[arg(long, overrides_with = "force_if_includes")]
+    no_force_if_includes: bool,
+    #[arg(long, num_args=0..=1, require_equals=true,default_missing_value="true",overrides_with="no_signed",value_parser=["true","false","if-asked"])]
+    signed: Option<String>,
+    #[arg(long, overrides_with = "signed")]
+    no_signed: bool,
     /// Remote SSH receive service.
     #[arg(long, value_name = "PATH")]
     receive_pack: Option<OsString>,
@@ -1035,6 +1062,12 @@ fn main() -> ExitCode {
             if let Some(report) = error.downcast_ref::<PathspecReport>() {
                 eprintln!("{}", report.message);
                 return ExitCode::from(report.code);
+            }
+            if let Some(transport::Error::Rejected(reason)) =
+                error.downcast_ref::<transport::Error>()
+            {
+                eprintln!("error: {reason}");
+                return ExitCode::from(1);
             }
             eprintln!("fatal: {error}");
             ExitCode::from(128)
@@ -3039,6 +3072,9 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Fetch(args)) => {
             let FetchArgs {
+                keep: _,
+                refspecs,
+                force,
                 remote,
                 prune,
                 no_prune: _,
@@ -3059,10 +3095,16 @@ fn run_transport(
             let exclude = cut.exclude()?;
             let mut options = server.apply(transport_options(dir, Some(overrides))?)?;
             options.reflog_action = reflog_action("fetch");
+            let refspecs = refspecs
+                .iter()
+                .map(|arg| os_bytes(arg).map(AsRef::as_ref))
+                .collect::<Result<Vec<&[u8]>>>()?;
             let result = transport::fetch_with(
                 &repo,
                 os_bytes(remote)?,
                 FetchOptions {
+                    refspecs: &refspecs,
+                    force: *force,
                     prune: *prune,
                     tags: *tags,
                     no_tags: *no_tags,
@@ -3281,6 +3323,7 @@ fn run_transport(
                 &request,
                 &{
                     let mut options = transport_options(dir, Some(overrides))?;
+                    options.pull_log = args.log;
                     options.reflog_action = reflog_action("pull");
                     options
                 },
@@ -3291,8 +3334,21 @@ fn run_transport(
             )?;
             return print_history(out, result, "pull").map(Some);
         }
-        Command::Transport(TransportCommand::Push(args)) => {
+        Command::Transport(TransportCommand::UpdateServerInfo { force }) => {
+            transport::update_server_info(&transport::TransportRepository::discover(dir)?, *force)?;
+            0
+        }
+        Command::Transport(
+            kind @ (TransportCommand::Push(args) | TransportCommand::SendPack(args)),
+        ) => {
+            let send_pack = matches!(kind, TransportCommand::SendPack(_));
             let PushArgs {
+                stdin,
+                all,
+                force_if_includes,
+                no_force_if_includes,
+                signed,
+                no_signed,
                 receive_pack,
                 remote,
                 refspecs,
@@ -3310,9 +3366,32 @@ fn run_transport(
             if *delete && (remote.is_none() || refspecs.is_empty()) {
                 return Err("push --delete requires a remote and at least one ref".into());
             }
+            if send_pack && remote.is_none() {
+                return Err("send-pack requires a repository".into());
+            }
+            if *stdin && !send_pack {
+                return Err("--stdin requires send-pack".into());
+            }
+            let mut input = Vec::new();
+            if *stdin {
+                use std::io::Read;
+                const LIMIT: u64 = 16 * 1024 * 1024;
+                io::stdin().lock().take(LIMIT + 1).read_to_end(&mut input)?;
+                if input.len() as u64 > LIMIT || input.contains(&0) {
+                    return Err("invalid or excessive refspec input".into());
+                }
+            }
+            let lines = input
+                .split(|&b| b == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+                .filter(|l| !l.is_empty());
+            let arguments = refspecs.iter().map(|arg| os_bytes(arg).map(AsRef::as_ref));
             let mut mappings = Vec::with_capacity(refspecs.len());
-            for argument in refspecs {
-                let raw: &[u8] = os_bytes(argument)?;
+            for raw in arguments.chain(lines.map(Ok)) {
+                let raw: &[u8] = raw?;
+                if mappings.len() >= 65536 {
+                    return Err("too many refspecs".into());
+                }
                 // `+<src>:<dst>` forces this destination alone.
                 let (force, raw) = match raw.strip_prefix(b"+") {
                     Some(rest) if !*delete => (true, rest),
@@ -3359,8 +3438,8 @@ fn run_transport(
                 .iter()
                 .map(|option| os_bytes(option).map(|bytes| bytes.to_vec()))
                 .collect::<Result<_>>()?;
-            options.skip_pre_push = *no_verify;
-            options.pre_push = (!*no_verify).then(|| {
+            options.skip_pre_push = *no_verify || send_pack;
+            options.pre_push = (!options.skip_pre_push).then(|| {
                 Box::new(external_git::PrePush {
                     directory: dir.to_owned(),
                     overrides: overrides.to_vec(),
@@ -3375,6 +3454,15 @@ fn run_transport(
                     .map(AsRef::as_ref),
                 &mappings,
                 PushOptions {
+                    all: *all,
+                    send_pack,
+                    force_if_includes: (*force_if_includes || *no_force_if_includes)
+                        .then_some(*force_if_includes),
+                    signed: if *no_signed {
+                        Some("false")
+                    } else {
+                        signed.as_deref()
+                    },
                     force: *force,
                     tags: *tags,
                     leases: &leases,
