@@ -4069,6 +4069,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/patch_conflict_status.rs::long_status_unmerged_kinds_and_hints_match_git"
     },
+    "REQ-IDX-900": {
+      "statement": "Dry-run and actual read-tree merges detect dirty paths and untracked obstructions, project file-directory replacements and leave C Git-compatible conflict stages.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::read_tree_worktree_transitions_and_conflicts"
+    },
+    "REQ-IDX-901": {
+      "statement": "Blobs below, at and above core.bigFileThreshold match C Git's IDs and binary diff classification and survive repack and checkout on both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::large_blob_threshold_and_pack_round_trip"
+    },
+    "REQ-IDX-902": {
+      "statement": "Damaged loose and packed blobs fail reads and read-tree checkout without publishing an index or worktree file in rgit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::damaged_blob_cannot_be_read_or_checked_out"
+    },
+    "REQ-IDX-903": {
+      "statement": "Cone sparse indexes and non-cone checkouts preserve hidden content and match C Git through inspection, stash, staging, commit, branch integration and reset.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::sparse_command_sequence_preserves_the_excluded_tree"
+    },
+    "REQ-IDX-904": {
+      "statement": "Index version reporting, extended-flag promotion and optional zero checksum trailers agree with C Git on SHA-1 and SHA-256 indexes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::on_disk_version_and_optional_checksum"
+    },
+    "REQ-IDX-905": {
+      "statement": "Split-index deltas and their shared base remain readable across repack, gc and conversion back to a complete index on both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::split_delta_survives_gc_and_repack"
+    },
+    "REQ-IDX-906": {
+      "statement": "Updating a nested checkout with an absolute or relative modules gitfile stages its current HEAD as a gitlink.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::gitfile_stages_nested_head_as_gitlink"
+    },
+    "REQ-IDX-907": {
+      "statement": "Index refresh preserves staged identity and smudges racily dirty rows when refreshing clean siblings. Really-refresh detects changes hidden by assume-unchanged.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_p0_matrix.rs::racy_refresh_smudges_dirty_entries"
+    },
     "REQ-WRITE-590": {
       "statement": "am three-way fallback, keep-cr, scissors, signoff, message-id and empty-patch handling reach C Git's commits, stages and files on both hashes and ref backends.",
       "tier": "os_oracle",

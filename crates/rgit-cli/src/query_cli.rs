@@ -725,6 +725,12 @@ fn rev_parse(
                 }
                 false
             }
+            (true, b"--shared-index-path") => {
+                if let Some(name) = repo.shared_index_name()? {
+                    write_git_path(repo, directory, worktree, path_format, &name, None, out)?;
+                }
+                false
+            }
             (true, b"--git-common-dir") => {
                 let relative = match path_format {
                     Some(PathFormat::Relative) => true,

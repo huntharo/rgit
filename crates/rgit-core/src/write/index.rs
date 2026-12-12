@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+mod large;
 use std::io::Read;
 
 use crate::conversion::{Config as ConversionConfig, Conversion, has_crlf};
@@ -181,6 +182,7 @@ enum Change {
         conversion: Conversion,
         keep_crlf: bool,
         filtered: Option<FilteredBlob>,
+        stream: bool,
     },
     Remove,
 }
@@ -202,6 +204,7 @@ pub(super) struct StagedBlob {
     conversion: Conversion,
     keep_crlf: bool,
     filtered: Option<FilteredBlob>,
+    stream: bool,
 }
 
 struct FilteredBlob {
@@ -230,6 +233,16 @@ impl StagedBlob {
 }
 
 impl Repository {
+    pub(crate) fn big_file_threshold(&self) -> Result<usize, Error> {
+        match self.config_value("core.bigfilethreshold") {
+            None => Ok(crate::diff_options::ContentDiff::default().big_file_threshold),
+            Some(value) => crate::store::config_query::parse_integer(value)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(Error::UnsupportedCapability("core.bigFileThreshold")),
+        }
+    }
+
     /// Stage worktree-relative literal paths (files or directories; `.` is the
     /// whole worktree). Blobs are stored durably first, then the complete new
     /// index is written through `index.lock` and renamed into place.
@@ -362,9 +375,14 @@ impl Repository {
         prepared: &Prepared,
     ) -> Result<(), Error> {
         let mut seen = HashSet::new();
+        let mut large_blobs = Vec::new();
         for blob in &prepared.blobs {
             let StagedBlob { path, id, .. } = blob;
             if seen.insert(*id) && !self.object_is_durable(&anchors.common, id)? {
+                if blob.stream {
+                    large_blobs.push(blob);
+                    continue;
+                }
                 let data = blob.read(worktree, prepared.state.hash)?;
                 if super::hash_object(prepared.state.hash, ObjectKind::Blob, &data)? != *id {
                     return Err(refuse(AddRefusal::ChangedWhileReading(path.clone())));
@@ -376,7 +394,7 @@ impl Repository {
                 }
             }
         }
-        Ok(())
+        large::install(&anchors.common, worktree, &large_blobs)
     }
 
     fn add_preflight_config(&self) -> Result<AddConfig, Error> {
@@ -426,6 +444,7 @@ impl Repository {
             }
         }
         let effects = write_plan::plan(true, hash, &actions, Publication::Index { expected })?;
+        let mut packed = false;
         let mut contents = None;
         let mut lock = None;
         let invalid_plan = || Error::from(rgit_kernel::KernelError::InvalidWritePlan);
@@ -445,10 +464,26 @@ impl Repository {
                 }
                 Effect::InstallObject(oid) => {
                     let id = ObjectId::from(oid);
+                    let blob = paths.get(&oid).ok_or_else(invalid_plan)?;
+                    if blob.stream {
+                        // Coalesce all missing large blobs in one self-contained pack.
+                        if !packed {
+                            let mut large_blobs = Vec::new();
+                            for &candidate in paths.values() {
+                                if candidate.stream
+                                    && !self.object_is_durable(anchors.common, &candidate.id)?
+                                {
+                                    large_blobs.push(candidate);
+                                }
+                            }
+                            large::install(anchors.common, anchors.worktree, &large_blobs)?;
+                            packed = true;
+                        }
+                        continue;
+                    }
                     if self.object_is_durable(anchors.common, &id)? {
                         continue;
                     }
-                    let blob = paths.get(&oid).ok_or_else(invalid_plan)?;
                     let data = blob.read(anchors.worktree, hash)?;
                     if super::hash_object(hash, ObjectKind::Blob, &data)? != id {
                         return Err(refuse(AddRefusal::ChangedWhileReading(blob.path.clone())));
@@ -592,6 +627,7 @@ impl Repository {
         // Read, check and hash everything that will be staged.
         let mut outcome = AddOutcome::default();
         let mut changes: BTreeMap<Vec<u8>, Change> = BTreeMap::new();
+        let big_file_threshold = self.big_file_threshold()?;
         let mut filter_bytes = 0usize;
         for path in selected.iter().chain(fresh.iter()) {
             let is_tracked = selected.contains(path);
@@ -612,12 +648,6 @@ impl Repository {
                     "core.symlinks=false for a path that is or was a symbolic link",
                 ));
             }
-            let (data, stat, executable) = read_worktree(wt, path, symlink)?;
-            let mode = if symlink {
-                0o120000
-            } else {
-                file_mode(config, existing, executable)
-            };
             let mut attributes = BTreeMap::new();
             let conversion = if symlink {
                 Conversion::IDENTITY
@@ -633,6 +663,34 @@ impl Repository {
                     }));
                 }
                 Conversion::new(config.conversion, &attributes)?
+            };
+            if !symlink
+                && !conversion.active()
+                && !attributes.contains_key(b"filter".as_slice())
+                && let Some(before) = wt.lstat(path)?
+                && before.len > big_file_threshold as u64
+            {
+                let (id, stat, executable) = large::preflight(wt, path, before, state.hash)?;
+                changes.insert(
+                    path.clone(),
+                    Change::Stage {
+                        mode: file_mode(config, existing, executable),
+                        id,
+                        stat,
+                        symlink,
+                        conversion,
+                        keep_crlf: false,
+                        filtered: None,
+                        stream: true,
+                    },
+                );
+                continue;
+            }
+            let (data, stat, executable) = read_worktree(wt, path, symlink)?;
+            let mode = if symlink {
+                0o120000
+            } else {
+                file_mode(config, existing, executable)
             };
             let output = crate::filter::clean(
                 &self.inner,
@@ -693,6 +751,7 @@ impl Repository {
                     conversion,
                     keep_crlf,
                     filtered,
+                    stream: false,
                 },
             );
         }
@@ -779,6 +838,7 @@ impl Repository {
                     conversion,
                     keep_crlf,
                     filtered,
+                    stream,
                     ..
                 } => Some(StagedBlob {
                     path,
@@ -787,6 +847,7 @@ impl Repository {
                     conversion,
                     keep_crlf,
                     filtered,
+                    stream,
                 }),
                 Change::Remove => None,
             })
@@ -858,8 +919,8 @@ pub(super) fn index_write_version(
     current: Option<&[u8]>,
 ) -> Result<u8, Error> {
     Ok(match configured.map(<[u8]>::trim_ascii) {
-        Some(b"2") => 2,
-        Some(b"3") => 3,
+        // V3 only adds extended flags. The encoder promotes V2 when needed.
+        Some(b"2" | b"3") => 2,
         Some(b"4") => 4,
         Some(_) => return Err(Error::UnsupportedCapability("index.version")),
         None if current.is_some_and(|bytes| bytes.starts_with(b"DIRC\0\0\0\x04")) => 4,
@@ -869,6 +930,35 @@ pub(super) fn index_write_version(
 }
 
 impl Repository {
+    /// Return the actual on-disk version, or zero for an absent index.
+    pub fn on_disk_index_version(&self) -> Result<u8, Error> {
+        let git = self.git_dir_anchor()?;
+        let Some((bytes, _)) = read_index_bytes(&git)? else {
+            return Ok(0);
+        };
+        Ok(crate::inspection::decode_raw_index(&bytes, self.object_hash())?.version)
+    }
+
+    /// The per-worktree shared index file named by the split-index link.
+    pub fn shared_index_name(&self) -> Result<Option<Vec<u8>>, Error> {
+        let git = self.git_dir_anchor()?;
+        let Some((bytes, _)) = read_index_bytes(&git)? else {
+            return Ok(None);
+        };
+        let raw = crate::inspection::decode_raw_index(&bytes, self.object_hash())?;
+        for (signature, data) in crate::index_ext::extensions(raw.extensions)? {
+            if &signature == b"link" {
+                let link = crate::index_ext::Link::decode(data, self.object_hash())?;
+                if link.has_base() {
+                    let base = crate::index_ext::policy::read_shared(&git, link.base)?;
+                    crate::index_ext::policy::shared_entries(&base, self.object_hash())?;
+                    return Ok(Some(crate::index_ext::policy::shared_name(link.base)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn index_write_version(&self, current: Option<&[u8]>) -> Result<u8, Error> {
         index_write_version(
             self.config_value("index.version"),
@@ -1390,6 +1480,19 @@ fn read_worktree(wt: &Anchor, path: &[u8], symlink: bool) -> Result<(Vec<u8>, St
         }
         return Ok((target, stat_of_link(&before), false));
     }
+    let mut file = open_regular(wt, path, before)?;
+    let opened = before;
+    let mut data = Vec::with_capacity(usize::try_from(opened.len).unwrap_or(0));
+    file.read_to_end(&mut data)?;
+    let after = file.metadata()?;
+    if !unchanged_since(&opened, &after) || data.len() as u64 != after.len() {
+        return Err(changed());
+    }
+    Ok((data, stat_of(&after)?, executable(&after)))
+}
+
+fn open_regular(wt: &Anchor, path: &[u8], before: Meta) -> Result<fs::File, Error> {
+    let changed = || refuse(AddRefusal::ChangedWhileReading(path.to_vec()));
     if !matches!(before.kind, Kind::File { .. }) {
         return Err(changed());
     }
@@ -1397,7 +1500,7 @@ fn read_worktree(wt: &Anchor, path: &[u8], symlink: bool) -> Result<(Vec<u8>, St
     // Never follow a symlink or wait on a FIFO swapped in after the lstat:
     // the open fails (symlink) or returns at once and is refused, and the
     // descriptor must then be the same regular file the lstat saw.
-    let (mut file, opened) = match wt.open_read(path) {
+    let (file, opened) = match wt.open_read(path) {
         Ok(opened) => opened,
         Err(error) => {
             return Err(match lstat_absent(wt, path) {
@@ -1410,13 +1513,7 @@ fn read_worktree(wt: &Anchor, path: &[u8], symlink: bool) -> Result<(Vec<u8>, St
     if opened != before {
         return Err(changed());
     }
-    let mut data = Vec::with_capacity(usize::try_from(opened.len).unwrap_or(0));
-    file.read_to_end(&mut data)?;
-    let after = file.metadata()?;
-    if !unchanged_since(&opened, &after) || data.len() as u64 != after.len() {
-        return Err(changed());
-    }
-    Ok((data, stat_of(&after)?, executable(&after)))
+    Ok(file)
 }
 
 /// Like Git without a trusted executable bit, keep a regular entry's mode

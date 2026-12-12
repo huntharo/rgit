@@ -3,7 +3,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::io::{Read, Write};
 
-use crate::diff_options::{CheckPath, ContentDiff, DiffFilter, TextChanges, is_binary};
+use crate::diff_options::{CheckPath, ContentDiff, DiffFilter, TextChanges};
 use crate::diff_plumbing::{DiffEndpoint, RawDiff};
 use crate::fsx::{Anchor, Kind, Meta};
 use crate::inspection::{InspectionObjects, Stat, Time};
@@ -447,6 +447,7 @@ impl Repository {
             HeadToIndex, IndexToWorktree, TreeToIndex, TreeToWorktree, Trees, TreesById,
         };
         let mut options = *request;
+        options.content.big_file_threshold = self.big_file_threshold()?;
         if options.content.algorithm.is_none() {
             options.content.algorithm = self
                 .config_value("diff.algorithm")
@@ -863,7 +864,7 @@ impl Repository {
                         .transpose()?
                 };
                 if interactive
-                    && is_binary(
+                    && request.content.is_binary(
                         old.as_ref().map_or(b"".as_slice(), |version| &version.data),
                         new.as_ref().map_or(b"".as_slice(), |version| &version.data),
                     )
@@ -1086,7 +1087,7 @@ pub(crate) fn report_pair(
 ) -> Result<Option<crate::log_show::FileStat>, Error> {
     let old = pair.old.map_or(&[][..], |version| version.data.as_slice());
     let new = pair.new.map_or(&[][..], |version| version.data.as_slice());
-    let binary = is_binary(old, new);
+    let binary = request.content.is_binary(old, new);
     let text = (old != new && !binary).then(|| match pair.dissimilarity {
         Some(_) => TextChanges::rewrite(old, new),
         None => TextChanges::new(old, new, &request.content),
@@ -2621,7 +2622,7 @@ fn render_pair(
     } else {
         b"/dev/null"
     };
-    if is_binary(old_data, new_data) {
+    if options.is_binary(old_data, new_data) {
         if options.binary {
             return crate::patch_exchange::binary::write_patch(output, old_data, new_data);
         }
@@ -2682,7 +2683,7 @@ fn render_unmerged(
     // Git reports a binary conflict without hunks, after its index line.
     let binary = parents
         .iter()
-        .any(|parent| is_binary(&parent.data, result_data));
+        .any(|parent| request.content.is_binary(&parent.data, result_data));
     let hunks = if binary {
         Vec::new()
     } else {

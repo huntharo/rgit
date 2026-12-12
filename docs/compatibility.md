@@ -383,12 +383,14 @@ plumbing commands use raw object bytes and bypass checkout conversion.
 | `merge-tree --write-tree [--merge-base=<commit>] [--name-only] [--no-messages] [-z] <branch1> <branch2>` | Merge two commit trees in memory. Print the resulting tree ID and exit 0 for a clean merge or emit conflict stages or names and exit 1 for conflicts. Conflicted text is stored with markers. Paths added under a directory the other side renamed follow `merge.directoryRenames` as `merge` does. Loose blobs and trees are the only writes, including in bare repositories. |
 | `range-diff (<base> <rev1> <rev2>\|<range1> <range2>\|<rev1>...<rev2>)` | Compare non-merge commits as two patch series. Print corresponding, changed, removed and added commits and byte-preserving inner diffs. |
 | `write-tree [--missing-ok] [--prefix=<subpath>/]` | Store the staged tree or subtree and print its ID. Refuse unmerged entries. Validate referenced blobs unless missing objects were explicitly allowed. |
-| `read-tree [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. |
-| `update-index [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. |
+| `read-tree [-n\|--dry-run] [--empty\|--reset\|-m\|--prefix=<subpath>/] [-u] [<tree-ish>...]` | Empty, replace or combine the index, including two-tree carry-forward and three-tree conflict stages. `-u` projects a merge, prefix or reset into the worktree. Dry runs validate obstructions without publishing an index or worktree changes. |
+| `update-index [--add] [--remove] [--force-remove] [--cacheinfo <mode>,<oid>,<path>] [--chmod=+x\|-x] [--[no-]skip-worktree] [--[no-]assume-unchanged] [--] [<path>...]` | Batch literal path edits, cache entries and per-path flags in one index publication. Cache entries require present blob objects except for gitlinks. A nested repository with a directory or a gitfile pointing into the common modules directory stages its HEAD as mode 160000. |
 | `update-index [-z] --index-info` | Apply a stream of cache records, removals and numbered conflict stages in one index publication. New staged blobs must exist. Newline-delimited input accepts C-quoted paths. NUL-delimited input uses literal path bytes. |
 | `update-index [--[no-]split-index] [--untracked-cache\|--no-untracked-cache\|--force-untracked-cache]` | Write the index as a split index with a fresh shared base, as a complete index, or with an empty or no untracked cache. The last cache option wins. A request against `core.splitIndex` or `core.untrackedCache` prints Git's warning. |
 | `update-index --test-untracked-cache` | Probe that directory modification times change on create, delete and rmdir inside the worktree, print Git's `Testing mtime in '<worktree>' ...... OK` report, and exit 1 when a check fails. The index is not written. |
-| `update-index --refresh` | Recheck tracked bytes before refreshing clean entries' cached stat data. Reports dirty or unmerged paths and exits 1 when those paths remain. The staged object IDs and modes are preserved. |
+| `update-index --show-index-version` | Print the stored format version, or zero for an absent index. |
+| `rev-parse --shared-index-path` | Print the verified split-index base path, or nothing for a complete index. |
+| `update-index --refresh\|--really-refresh` | Recheck tracked bytes before refreshing clean entries' cached stat data. Reports dirty or unmerged paths and exits 1 when those paths remain. The staged object IDs and modes are preserved. A dirty entry with a racy timestamp gets a zero cached size when rewriting the index. `--really-refresh` checks assume-unchanged paths and clears the flag for dirty paths. |
 | `diff-tree [-r] [--root] [--no-commit-id] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] [-M[<n>]] [--stdin] [<tree-ish> [<tree-ish>]] [-- <paths>...]` | Compare trees or a commit and its single parent. With `--stdin`, accept commit IDs, a commit ID with a replacement parent, or pairs of tree IDs. |
 | `diff-index [--cached] [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] <tree-ish> [-- <paths>...]` | Compare a tree with the index or tracked worktree files. |
 | `diff-files [--raw\|--name-only\|--name-status] [--numstat] [--stat] [-z] [--quiet\|--exit-code] [-- <paths>...]` | Compare the index with tracked worktree files. |
@@ -426,6 +428,10 @@ Index writes support complete v2, v3 and v4 indexes. Set
 `update-index --index-version 2|3|4` to rewrite the index in one
 transaction. Writers honor `index.version`, keep an existing v4 index when
 the setting is absent, and use v4 for new indexes under `feature.manyFiles`.
+For a configured version of 2 or 3, writers use v3 when extended flags
+are needed and v2 otherwise. Writers that preserve split-index policy honor
+`index.skipHash` (default true with `feature.manyFiles`) by leaving a zero
+trailer on the main index. The shared base retains its identifying checksum.
 Version-only rewrites smudge retained racily-clean entries so a newer index
 timestamp cannot hide content changed without a metadata transition.
 Version 4 uses Git's path-prefix compression, including repeated paths at
@@ -699,12 +705,15 @@ Differences from C Git:
   config mirrors C Git's probes (filemode, symlinks, ignorecase,
   precomposeunicode) but writes no hooks, description or `info/exclude`.
   The default branch is `master` because global `init.defaultBranch` is not read.
-- `add` hashes every file under the pathspec instead of trusting stat data and
-  buffers whole files. Racily clean entries are smudged as C Git does.
+- `add` hashes every selected file. Regular files larger than
+  `core.bigFileThreshold` (default 512 MiB) with no active conversion or
+  filter stream into a pack. Files at the threshold, smaller files and
+  converted content use the buffered path. Repository diffs classify
+  content above the threshold as binary. Existing object reader size
+  limits still apply. Racily clean entries are smudged as C Git does.
   Resolve-undo and fsmonitor extensions are dropped when the
   index is rewritten (after an rgit `add`, `git update-index --unresolve` and
-  `git checkout -m` can no longer restore a resolved conflict); `index.skipHash` is ignored and a checksum is always
-  written. No `safecrlf` warnings are printed.
+  `git checkout -m` can no longer restore a resolved conflict). No `safecrlf` warnings are printed.
 - `commit -m` applies C Git's default `whitespace` message cleanup and trims
   identities like C Git (leading/trailing whitespace and `,:;<>"'`; inner
   `<`, `>` and newlines removed), so identical inputs produce identical commit

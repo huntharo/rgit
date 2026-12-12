@@ -295,6 +295,7 @@ impl DiffArgs {
                 whitespace,
                 ignore_blank_lines: self.content.ignore_blank_lines,
                 binary: self.content.binary,
+                big_file_threshold: ContentDiff::default().big_file_threshold,
                 algorithm: if self.content.patience {
                     Some(DiffAlgorithm::Patience)
                 } else if self.content.histogram {

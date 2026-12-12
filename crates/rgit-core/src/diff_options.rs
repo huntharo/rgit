@@ -57,6 +57,8 @@ pub struct ContentDiff {
     pub whitespace: Whitespace,
     pub ignore_blank_lines: bool,
     pub binary: bool,
+    /// Treat larger blobs as binary even without a NUL in the prefix.
+    pub big_file_threshold: usize,
     /// An explicit algorithm overrides the repository's configured default.
     pub algorithm: Option<DiffAlgorithm>,
     /// Printed ID length in patch headers. None retains full IDs.
@@ -70,9 +72,16 @@ impl Default for ContentDiff {
             whitespace: Whitespace::Exact,
             ignore_blank_lines: false,
             binary: false,
+            big_file_threshold: 512 * 1024 * 1024,
             algorithm: None,
             abbreviation: None,
         }
+    }
+}
+
+impl ContentDiff {
+    pub(crate) fn is_binary(&self, old: &[u8], new: &[u8]) -> bool {
+        old.len().max(new.len()) > self.big_file_threshold || is_binary(old, new)
     }
 }
 

@@ -121,6 +121,18 @@ impl Repository {
         revisions: &[Vec<u8>],
         update_worktree: bool,
     ) -> Result<(), Error> {
+        self.read_tree_with_dry_run(mode, revisions, update_worktree, false)
+    }
+
+    /// In dry-run mode validate the merge and checkout before any publication,
+    /// including the creation of a new split-index base.
+    pub fn read_tree_with_dry_run(
+        &self,
+        mode: ReadTreeMode<'_>,
+        revisions: &[Vec<u8>],
+        update_worktree: bool,
+        dry_run: bool,
+    ) -> Result<(), Error> {
         let valid_count = match mode {
             ReadTreeMode::Empty => revisions.is_empty(),
             ReadTreeMode::Merge => (1..=3).contains(&revisions.len()),
@@ -192,14 +204,6 @@ impl Repository {
         }
         // Like Git, rebuilding the index from trees discards resolve-undo data.
         let bytes = index_bytes(self, state.version, &next, &[])?;
-        let bytes = crate::index_ext::policy::finish_with(
-            &self.inner,
-            &anchors.git,
-            snapshot.bytes(),
-            bytes,
-            crate::SplitRequest::Config,
-            crate::UntrackedRequest::Config,
-        )?;
         let checkout = if update_worktree {
             self.inspection_execution_policy()?;
             let wt = local.workdir()?;
@@ -244,6 +248,17 @@ impl Repository {
             None
         };
 
+        if dry_run {
+            return Ok(());
+        }
+        let bytes = crate::index_ext::policy::finish_with(
+            &self.inner,
+            &anchors.git,
+            snapshot.bytes(),
+            bytes,
+            crate::SplitRequest::Config,
+            crate::UntrackedRequest::Config,
+        )?;
         failpoint("read-tree.before-lock")?;
         let lock = prepare(&anchors.git, &snapshot, &bytes)?;
         failpoint("read-tree.before-worktree")?;
@@ -264,9 +279,14 @@ impl Repository {
         }
     }
 
-    /// Apply one batch of literal index edits, installing blobs before the
     /// Refresh cached stat data for clean worktree paths without staging content.
     pub fn refresh_index(&self) -> Result<Vec<RefreshIssue>, Error> {
+        self.refresh_index_with_assumed(false)
+    }
+
+    /// With --really-refresh also check assume-unchanged paths and revoke
+    /// that promise if the worktree no longer matches the index.
+    pub fn refresh_index_with_assumed(&self, really: bool) -> Result<Vec<RefreshIssue>, Error> {
         let anchors = RefAnchors::open(self)?;
         let local = local(self, &anchors)?;
         let (snapshot, mut state) = snapshot(self, &anchors.git)?;
@@ -286,7 +306,7 @@ impl Repository {
                 }
                 continue;
             }
-            if row.skip_worktree || row.assume_valid {
+            if row.skip_worktree || (row.assume_valid && !really) {
                 continue;
             }
             if row.mode == 0o160000 {
@@ -299,7 +319,20 @@ impl Repository {
                     changed |= row.stat != stat;
                     row.stat = stat;
                 }
-                _ => issues.push(RefreshIssue::NeedsUpdate(row.path.clone())),
+                _ => {
+                    changed |= row.assume_valid;
+                    row.assume_valid = false;
+                    // Refreshing a clean sibling can advance the index timestamp.
+                    // Never let that make a dirty, same-size rewrite look clean.
+                    if state
+                        .modified
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .is_ok_and(|t| u64::from(row.stat.mtime.secs) >= t.as_secs())
+                    {
+                        row.stat.size = 0;
+                    }
+                    issues.push(RefreshIssue::NeedsUpdate(row.path.clone()));
+                }
             }
         }
         if changed {
@@ -485,10 +518,30 @@ impl Repository {
                     if previous.is_some_and(|row| row.skip_worktree) {
                         continue;
                     }
-                    if previous.is_some_and(|row| row.mode == 0o160000) {
-                        return Err(Error::UnsupportedCapability(
-                            "update-index worktree gitlink",
-                        ));
+                    let wt = local.workdir()?;
+                    if wt
+                        .lstat(path)?
+                        .is_some_and(|meta| meta.kind == crate::fsx::Kind::Dir)
+                    {
+                        let child = crate::submodule::open_child(wt, &anchors.common, path)?
+                            .ok_or_else(|| WorkflowError::ChangedPath(path.to_vec()))?;
+                        if executable.is_some() || child.object_hash() != self.object_hash() {
+                            return Err(Error::UnsupportedCapability("incompatible gitlink"));
+                        }
+                        let oid = child
+                            .inner
+                            .head_id()?
+                            .ok_or_else(|| WorkflowError::ChangedPath(path.to_vec()))?;
+                        insert(
+                            &mut rows,
+                            path,
+                            Leaf {
+                                mode: 0o160000,
+                                oid,
+                            },
+                            options.add,
+                        )?;
+                        continue;
                     }
                     let reader = reader
                         .as_mut()
@@ -531,7 +584,11 @@ impl Repository {
             resolve_undo.after(rows.keys().map(|(path, stage)| (path.as_slice(), *stage)));
         let bytes = index_bytes(
             self,
-            options.version.unwrap_or(state.version),
+            // V2 and V3 share the same encoding unless extended flags are present.
+            match options.version {
+                Some(3) => 2,
+                other => other.unwrap_or(state.version),
+            },
             &rows,
             &records,
         )?;
@@ -729,6 +786,15 @@ fn read_rows(
                 .chain(ours.keys())
                 .chain(theirs.keys())
                 .collect();
+            // A file can look trivially deleted when the opposite tree
+            // actually replaced it with a directory. Detect these prefixes
+            // before reducing the three stages to individual leaf changes.
+            let clashes = file_directory_conflicts(
+                base.keys()
+                    .chain(ours.keys())
+                    .chain(theirs.keys())
+                    .map(Vec::as_slice),
+            );
             for path in paths {
                 let stages = Stages {
                     base: base.get(path).copied(),
@@ -741,10 +807,15 @@ fn read_rows(
                 {
                     return Err(WorkflowError::ChangedPath(path.clone()).into());
                 }
-                // read-tree performs only trivial whole-entry resolutions.
-                let trivial = stages.ours == stages.theirs
-                    || stages.base == stages.ours
-                    || stages.base == stages.theirs;
+                let blocked = clashes.contains(path.as_slice())
+                    || super::branch::parents(path).any(|parent| clashes.contains(parent));
+                let trivial = if blocked {
+                    stages.ours.is_some() && stages.ours == stages.theirs
+                } else {
+                    stages.ours == stages.theirs
+                        || stages.base == stages.ours
+                        || stages.base == stages.theirs
+                };
                 if trivial && let EntryPlan::Resolved(leaf) = resolve_entry(stages) {
                     if let Some(leaf) = leaf {
                         add_stage(&mut rows, path, leaf, 0);
@@ -753,29 +824,6 @@ fn read_rows(
                     for (stage, leaf) in [(1, stages.base), (2, stages.ours), (3, stages.theirs)] {
                         if let Some(leaf) = leaf {
                             add_stage(&mut rows, path, leaf, stage);
-                        }
-                    }
-                }
-            }
-            let clashes = file_directory_conflicts(rows.values().map(|row| row.path.as_slice()))
-                .into_iter()
-                .map(<[u8]>::to_vec)
-                .collect::<BTreeSet<_>>();
-            if !clashes.is_empty() {
-                let paths = base
-                    .keys()
-                    .chain(ours.keys())
-                    .chain(theirs.keys())
-                    .collect::<BTreeSet<_>>();
-                for path in paths {
-                    let blocked = clashes.contains(path)
-                        || super::branch::parents(path).any(|parent| clashes.contains(parent));
-                    if blocked {
-                        remove_path(&mut rows, path);
-                        for (stage, tree) in [(1, base), (2, ours), (3, theirs)] {
-                            if let Some(&leaf) = tree.get(path) {
-                                add_stage(&mut rows, path, leaf, stage);
-                            }
                         }
                     }
                 }

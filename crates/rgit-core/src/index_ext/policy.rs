@@ -53,6 +53,7 @@ enum Untracked {
 pub(crate) struct IndexPolicy {
     split: Option<bool>,
     fresh_base: bool,
+    skip_hash: bool,
     max_percent: u32,
     untracked: Untracked,
     worktree: Option<Vec<u8>>,
@@ -119,10 +120,19 @@ impl IndexPolicy {
             },
             None => Untracked::Keep,
         };
+        let skip_hash = match setting(store, b"index", b"skipHash") {
+            Some((config, _)) => config.boolean(b"index", b"skipHash")?,
+            None => match setting(store, b"feature", b"manyFiles") {
+                Some((config, _)) => config.boolean(b"feature", b"manyFiles")?,
+                None => None,
+            },
+        }
+        .unwrap_or(false);
         let worktree = store.work_dir().map(git_worktree_path);
         Ok(Self {
             split,
             fresh_base: false,
+            skip_hash,
             max_percent,
             untracked,
             worktree,
@@ -296,6 +306,23 @@ fn current_state(git: &Anchor, hash: HashKind, bytes: Option<&[u8]>) -> Result<C
 /// Re-encode a complete index image for publication according to `policy`.
 /// `current` is the image the writer read and will compare under its lock.
 pub(crate) fn finish(
+    git: &Anchor,
+    hash: HashKind,
+    policy: &IndexPolicy,
+    current: Option<&[u8]>,
+    full: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
+    let mut image = finish_image(git, hash, policy, current, full)?;
+    // Only the main index may omit its checksum. A shared base always
+    // needs a real digest for its name and for later link validation.
+    if policy.skip_hash {
+        let start = image.len() - hash.byte_len();
+        image[start..].fill(0);
+    }
+    Ok(image)
+}
+
+fn finish_image(
     git: &Anchor,
     hash: HashKind,
     policy: &IndexPolicy,
