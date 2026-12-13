@@ -79,6 +79,10 @@ pub fn upload_pack(
                 .config_bool("uploadpack.allowrefinwant")?
                 .unwrap_or(false),
             promisors: wire::advertise_promisors(repo)?,
+            bundles: super::super::bundle_uri::advertised(repo)?,
+            object_info: repo
+                .config_bool("transfer.advertiseobjectinfo")?
+                .unwrap_or(false),
         };
         if mode != ServiceMode::Stateless {
             line(output, b"version 2\n")?;
@@ -103,6 +107,15 @@ pub fn upload_pack(
                 ]
                 .concat(),
             )?;
+            if let Some(sid) = super::session_id(repo)? {
+                line(output, format!("{sid}\n").as_bytes())?;
+            }
+            if features.object_info {
+                line(output, b"object-info=size type\n")?;
+            }
+            if features.bundles.is_some() {
+                line(output, b"bundle-uri\n")?;
+            }
             if !features.promisors.names.is_empty() {
                 line(
                     output,
@@ -126,7 +139,7 @@ pub fn upload_pack(
             if version == Protocol::V1 {
                 line(output, b"version 1\n")?;
             }
-            advertise_legacy(&refs, filter, output)?;
+            advertise_legacy(&refs, filter, super::session_id(repo)?, output)?;
         }
         if mode == ServiceMode::Advertise {
             return Ok(());
@@ -143,9 +156,18 @@ pub fn upload_pack(
     result
 }
 
-fn advertise_legacy(refs: &RemoteRefs, filter: bool, output: &mut impl Write) -> Result<(), Error> {
+fn advertise_legacy(
+    refs: &RemoteRefs,
+    filter: bool,
+    sid: Option<String>,
+    output: &mut impl Write,
+) -> Result<(), Error> {
     let hash = refs.object_format;
     let mut capabilities = b"multi_ack_detailed side-band side-band-64k thin-pack ofs-delta shallow deepen-since deepen-not deepen-relative include-tag no-progress".to_vec();
+    if let Some(id) = sid {
+        capabilities.push(b' ');
+        capabilities.extend_from_slice(id.as_bytes());
+    }
     if filter {
         capabilities.extend_from_slice(b" filter");
     }
@@ -203,6 +225,8 @@ fn advertise_legacy(refs: &RemoteRefs, filter: bool, output: &mut impl Write) ->
 }
 
 struct Features {
+    bundles: Option<Vec<Vec<u8>>>,
+    object_info: bool,
     filter: bool,
     ref_in_want: bool,
     promisors: wire::AdvertisedPromisors,
@@ -223,6 +247,16 @@ fn serve_v2(
             None | Some(wire::Packet::Flush) => return Ok(()),
             Some(wire::Packet::Data(b"command=fetch\n" | b"command=fetch")) => b"fetch".as_slice(),
             Some(wire::Packet::Data(b"command=ls-refs\n" | b"command=ls-refs")) => b"ls-refs",
+            Some(wire::Packet::Data(b"command=bundle-uri\n" | b"command=bundle-uri"))
+                if features.bundles.is_some() =>
+            {
+                b"bundle-uri"
+            }
+            Some(wire::Packet::Data(b"command=object-info\n" | b"command=object-info"))
+                if features.object_info =>
+            {
+                b"object-info"
+            }
             _ => return Err(Error::Protocol("invalid or unsupported Git v2 command")),
         };
         let mut count = 0;
@@ -251,6 +285,23 @@ fn serve_v2(
                 _ => return Err(Error::Protocol("invalid Git v2 capability packet")),
             }
         };
+        if command == b"bundle-uri" || command == b"object-info" {
+            if command == b"object-info" {
+                object_info(repo, &args, output, cancel)?;
+            } else {
+                if !args.is_empty() {
+                    return Err(Error::Protocol("unexpected bundle-uri arguments"));
+                }
+                for record in features.bundles.iter().flatten() {
+                    line(output, record)?;
+                }
+            }
+            finish(output)?;
+            if mode == ServiceMode::Stateless {
+                return Ok(());
+            }
+            continue;
+        }
         // A fetch can follow ls-refs on a long-lived connection. Resolve all
         // names and authorize the pack from one fresh fetch snapshot.
         let refs = &list_refs(repo, cancel)?;
@@ -328,6 +379,64 @@ fn serve_v2(
     }
 }
 
+fn object_info(
+    repo: &Repository,
+    args: &[Vec<u8>],
+    output: &mut impl Write,
+    cancel: &Cancellation,
+) -> Result<(), Error> {
+    let mut size = false;
+    let mut kind = false;
+    let mut ids = Vec::new();
+    for arg in args {
+        match arg.as_slice() {
+            b"size" if !size => size = true,
+            b"type" if !kind => kind = true,
+            arg => ids.push(wire::id(
+                repo.object_hash(),
+                arg.strip_prefix(b"oid ")
+                    .ok_or(Error::Protocol("invalid object-info argument"))?,
+            )?),
+        }
+    }
+    if size {
+        line(output, b"size")?;
+    }
+    if kind {
+        line(output, b"type")?;
+    }
+    let db = repo.inner.local_object_database()?;
+    let mut reader = ReadSession::new(&db);
+    for oid in ids {
+        cancel.check()?;
+        let mut record = ObjectId::from(oid).to_string();
+        let object = match reader.read(oid) {
+            Ok(obj) => Some(obj),
+            Err(store::Error::MissingObject(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        if size {
+            record.push(' ');
+            if let Some(obj) = &object {
+                record.push_str(&obj.data.len().to_string());
+            }
+        }
+        if kind {
+            record.push(' ');
+            if let Some(obj) = object {
+                record.push_str(match obj.kind {
+                    ObjectKind::Blob => "blob",
+                    ObjectKind::Tree => "tree",
+                    ObjectKind::Commit => "commit",
+                    ObjectKind::Tag => "tag",
+                });
+            }
+        }
+        line(output, record.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn list_refs(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRefs, Error> {
     let mut refs = local::list(repo, cancel)?;
     let symbolic = repo.inner.query_branch_refs(|_| true)?;
@@ -391,7 +500,8 @@ fn ls_refs(refs: &RemoteRefs, args: &[Vec<u8>], output: &mut impl Write) -> Resu
 }
 
 fn validate_capability(cap: &[u8], hash: HashKind, v2: bool) -> Result<(), Error> {
-    if cap.strip_prefix(b"object-format=") == Some(wire::format_name(hash))
+    if super::valid_sid(cap)
+        || cap.strip_prefix(b"object-format=") == Some(wire::format_name(hash))
         || cap.strip_prefix(b"agent=").is_some_and(|v| {
             !v.is_empty() && v.len() <= 4096 && v.iter().all(|b| b.is_ascii_graphic())
         })

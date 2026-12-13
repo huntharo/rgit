@@ -307,6 +307,12 @@ enum WorkflowCommand {
 #[derive(Subcommand)]
 #[command(defer = true)]
 enum TransportCommand {
+    /// Materialize missing objects reachable from a revision in a partial clone.
+    Backfill {
+        #[arg(long)]
+        no_sparse: bool,
+        revision: Option<OsString>,
+    },
     /// List references advertised by a repository.
     LsRemote(Box<LsRemoteArgs>),
     /// Clone into a new directory.
@@ -717,15 +723,17 @@ struct ServerOptions {
 }
 
 impl ServerOptions {
-    fn apply(&self, mut options: Options) -> Result<Options> {
-        options.upload_pack = self
-            .upload_pack
-            .as_deref()
-            .map(os_bytes)
-            .transpose()?
-            .map(|b| b.to_vec());
-        options.server_options = self
-            .values
+    fn apply(&self, options: Options) -> Result<Options> {
+        Self::apply_values(options, self.upload_pack.as_deref(), &self.values)
+    }
+
+    fn apply_values(
+        mut options: Options,
+        upload_pack: Option<&std::ffi::OsStr>,
+        values: &[OsString],
+    ) -> Result<Options> {
+        options.upload_pack = upload_pack.map(os_bytes).transpose()?.map(|b| b.to_vec());
+        options.server_options = values
             .iter()
             .map(|value| os_bytes(value).map(|bytes| bytes.to_vec()))
             .collect::<Result<_>>()?;
@@ -759,8 +767,22 @@ impl ShallowCutArgs {
 
 #[derive(Args)]
 struct CloneArgs {
-    #[command(flatten)]
-    server: ServerOptions,
+    #[arg(short = 's', long)]
+    shared: bool,
+    #[arg(short = 'o', long)]
+    origin: Option<OsString>,
+    #[arg(short = 'c', long = "config", value_name = "KEY=VALUE")]
+    config: Vec<OsString>,
+    #[arg(long, conflicts_with_all = ["branch", "mirror"])]
+    revision: Option<OsString>,
+    #[arg(long, overrides_with = "no_reject_shallow")]
+    reject_shallow: bool,
+    #[arg(long, overrides_with = "reject_shallow")]
+    no_reject_shallow: bool,
+    #[arg(short = 'u', long, value_name = "PATH")]
+    upload_pack: Option<OsString>,
+    #[arg(long = "server-option")]
+    server_options: Vec<OsString>,
     #[command(flatten)]
     cut: ShallowCutArgs,
     #[arg(long)]
@@ -858,8 +880,7 @@ struct FetchArgs {
     write_fetch_head: bool,
     #[arg(short = 'q', long)]
     quiet: bool,
-    #[arg(default_value = "origin")]
-    remote: OsString,
+    remote: Option<OsString>,
     refspecs: Vec<OsString>,
 }
 
@@ -1369,6 +1390,15 @@ fn dispatch() -> Result<u8> {
         .any(|name| key.eq_ignore_ascii_case(name))
         {
             return Err("external HTTP transport commands are unsupported".into());
+        }
+        if key.eq_ignore_ascii_case(b"shell") {
+            return Err("git shell is unsupported; use a native Git service directly".into());
+        }
+        if key
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"remote-"))
+        {
+            return Err("external remote helpers are unsupported".into());
         }
         if key.eq_ignore_ascii_case(b"filter-branch") {
             return Err("filter-branch is unsupported: shell filters are disabled".into());
@@ -3605,6 +3635,23 @@ fn run_transport(
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
     let code = match command {
+        Command::Transport(TransportCommand::Backfill {
+            no_sparse,
+            revision,
+        }) => {
+            let repo = Repository::discover_history(dir)?;
+            let revision = revision
+                .as_deref()
+                .map(os_bytes)
+                .transpose()?
+                .unwrap_or_else(|| BStr::new(b"HEAD"));
+            repo.backfill(
+                revision,
+                *no_sparse,
+                &transport_options(dir, Some(overrides))?,
+            )?;
+            0
+        }
         Command::Transport(TransportCommand::LsRemote(args)) => {
             let repo = match transport::TransportRepository::discover(dir) {
                 Ok(repo) => Some(repo),
@@ -3619,6 +3666,12 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Clone(args)) => {
             let CloneArgs {
+                shared,
+                origin,
+                config,
+                revision,
+                reject_shallow,
+                no_reject_shallow,
                 remote,
                 target,
                 bare,
@@ -3626,7 +3679,8 @@ fn run_transport(
                 no_checkout,
                 no_hardlinks,
                 depth,
-                server,
+                upload_pack,
+                server_options,
                 cut,
                 single_branch,
                 no_single_branch,
@@ -3692,11 +3746,29 @@ fn run_transport(
                         .map(AsRef::as_ref),
                 },
                 transport::CloneMode {
+                    shared: *shared,
+                    origin: origin
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                    revision: revision
+                        .as_deref()
+                        .map(os_bytes)
+                        .transpose()?
+                        .map(AsRef::as_ref),
+                    config,
+                    reject_shallow: (*reject_shallow || *no_reject_shallow)
+                        .then_some(*reject_shallow),
                     mirror: *mirror,
                     local: (*local || *no_local).then_some(*local),
                     single_branch: no_single_branch.then_some(false),
                 },
-                &server.apply(transport_options(dir, Some(overrides))?)?,
+                &ServerOptions::apply_values(
+                    transport_options(dir, Some(overrides))?,
+                    upload_pack.as_deref(),
+                    server_options,
+                )?,
             )?;
             if *recurse_submodules {
                 let repo = Repository::discover_queries(&target)?;
@@ -3759,9 +3831,17 @@ fn run_transport(
                 .iter()
                 .map(|arg| os_bytes(arg).map(AsRef::as_ref))
                 .collect::<Result<Vec<&[u8]>>>()?;
+            let selected;
+            let remote = match remote {
+                Some(name) => os_bytes(name)?.as_ref(),
+                None => {
+                    selected = repo.default_remote(&options)?;
+                    selected.as_slice()
+                }
+            };
             let result = transport::fetch_with(
                 &repo,
-                os_bytes(remote)?,
+                remote,
                 FetchOptions {
                     refspecs: &refspecs,
                     force: *force,
@@ -4279,14 +4359,18 @@ fn ls_remote(
     overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<u8> {
-    let remote = args
-        .remote
-        .as_deref()
-        .unwrap_or(std::ffi::OsStr::new("origin"));
-    let remote = os_bytes(remote)?;
     let options = args
         .server
         .apply(transport_options(dir, Some(overrides))?)?;
+    let selected;
+    let remote: &[u8] = match (&args.remote, repo) {
+        (Some(name), _) => os_bytes(name)?.as_ref(),
+        (None, Some(repo)) => {
+            selected = repo.default_remote(&options)?;
+            &selected
+        }
+        (None, None) => b"origin",
+    };
     if args.get_url {
         out.write_all(&transport::remote_url(repo, remote, &options)?)?;
         out.write_all(b"\n")?;

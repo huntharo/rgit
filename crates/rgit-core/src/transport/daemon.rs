@@ -131,7 +131,11 @@ fn parse_port(digits: &[u8]) -> Result<u16, Error> {
 }
 
 /// The daemon request packet: `<service> <path>\0host=<host>\0[\0version=2\0]`.
-pub(super) fn request(target: &Target, service: Service, version2: bool) -> Result<Vec<u8>, Error> {
+pub(super) fn request(
+    target: &Target,
+    service: Service,
+    version: Option<&str>,
+) -> Result<Vec<u8>, Error> {
     let mut payload = Vec::new();
     payload.extend_from_slice(service.name().as_bytes());
     payload.push(b' ');
@@ -140,8 +144,10 @@ pub(super) fn request(target: &Target, service: Service, version2: bool) -> Resu
     payload.extend_from_slice(b"host=");
     payload.extend_from_slice(target.host_parameter().as_bytes());
     payload.push(0);
-    if version2 {
-        payload.extend_from_slice(b"\0version=2\0");
+    if let Some(version) = version {
+        payload.push(0);
+        payload.extend_from_slice(version.as_bytes());
+        payload.push(0);
     }
     let mut packet = Vec::new();
     pktline::append(&mut packet, &payload)?;
@@ -150,6 +156,7 @@ pub(super) fn request(target: &Target, service: Service, version2: bool) -> Resu
 
 pub(super) struct Daemon<'a> {
     target: Target,
+    pub(super) protocol: Option<&'static str>,
     pub(super) options: &'a Options,
 }
 
@@ -163,6 +170,7 @@ impl<'a> Daemon<'a> {
         }
         Ok(Self {
             target: Target::parse(url)?,
+            protocol: Some("version=2"),
             options,
         })
     }
@@ -179,8 +187,12 @@ impl<'a> Daemon<'a> {
         }
         self.options.cancellation.check()?;
         let mut stream = self.connect()?;
-        let version2 = matches!(service, Service::Upload);
-        stream.write_all(&request(&self.target, service, version2)?)?;
+        let version = if matches!(service, Service::Upload) {
+            self.protocol
+        } else {
+            None
+        };
+        stream.write_all(&request(&self.target, service, version)?)?;
         let value = use_stream(&mut stream)?;
         stream.flush()?;
         let _ = stream.shutdown(Shutdown::Both);
@@ -263,12 +275,12 @@ mod tests {
     fn daemon_request_names_service_host_and_version() -> Result<(), Error> {
         let target = Target::parse(b"git://example.com:9419/r.git")?;
         assert_eq!(
-            request(&target, Service::Upload, true)?,
+            request(&target, Service::Upload, Some("version=2"))?,
             b"003cgit-upload-pack /r.git\0host=example.com:9419\0\0version=2\0".to_vec()
         );
         let target = Target::parse(b"git://example.com/r.git")?;
         assert_eq!(
-            request(&target, Service::Archive, false)?,
+            request(&target, Service::Archive, None)?,
             b"002fgit-upload-archive /r.git\0host=example.com\0".to_vec()
         );
         Ok(())

@@ -313,6 +313,34 @@ pub fn with_promisor_options<T>(
     operation()
 }
 
+impl Repository {
+    /// Use the ordinary missing-object walk and bounded promisor batches.
+    /// This leaves the index, worktree and advertised names unchanged.
+    pub fn backfill(
+        &self,
+        revision: &crate::BStr,
+        no_sparse: bool,
+        options: &Options,
+    ) -> Result<(), Error> {
+        if !no_sparse && self.config_bool("core.sparsecheckout")?.unwrap_or(false) {
+            return Err(Error::Protocol("sparse backfill requires --no-sparse"));
+        }
+        let walk = crate::rev_list::RevListOptions {
+            objects: true,
+            missing: crate::rev_list::MissingAction::Print,
+            ..Default::default()
+        };
+        let result = self.rev_list(&[revision], &walk, crate::GraphLimits::default())?;
+        let missing = result
+            .missing
+            .into_iter()
+            .map(crate::ObjectId::oid)
+            .collect();
+        fetch_missing_with(&self.inner, missing, Some(options))?;
+        Ok(())
+    }
+}
+
 pub(crate) fn fetch_missing(
     repo: &store::Repository,
     missing: BTreeSet<Oid>,

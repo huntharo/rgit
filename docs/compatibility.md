@@ -50,7 +50,7 @@ follow [decision 0007](decisions/0007-hardened-external-execution.md).
 | `rgit config` | Read the config hierarchy, or edit the selected system, global, local or worktree file. |
 | `rgit stash [push\|save\|list\|show\|apply\|pop\|drop\|branch\|clear]` | Save and restore worktree and index snapshots using interoperable files or reftable stash entries. `stash push [-u\|-a] [-k] [-m <msg>] -- <pathspec>...` stashes only the selected paths (see [pathspecs](#pathspecs)). |
 | `rgit ls-remote [-o <option>] [-b\|-h\|--branches\|--heads] [-t\|--tags] [--refs] [--symref] [--get-url] [--exit-code] [-q] [--sort=<key>] [<remote-or-url> [<pattern>...]]` | Advertised object IDs and ref names, followed by peeled tag IDs. An unborn HEAD has no object ID and produces no row even with `--symref`. Patterns match trailing path components with glob bytes. Sort keys are `refname`, `version:refname`/`v:refname` and `objectname`, optionally negated; the last key is primary. `--exit-code` exits 2 when nothing matches. `--get-url` prints the configured URL after one `insteadOf` rewrite without connecting. |
-| `rgit clone [-q] [--[no-]local] [-o <option>] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--[no-]single-branch] [-b/--branch <name>] [--bare\|--mirror] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. A mirror is bare and maps all advertised shared refs to their original names with the mirror fetch refspec. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
+| `rgit clone [-q] [--[no-]local] [-o <name>] [--server-option <option>] [--revision <rev>] [--[no-]reject-shallow] [-c <key=value>] [--shared] [--depth <n>\|--shallow-since <date>\|--shallow-exclude <ref>] [--[no-]single-branch] [-b/--branch <name>] [--bare\|--mirror] [--no-checkout] [--no-hardlinks] [--reference <repo>]... [--reference-if-able <repo>]... [--dissociate] [--recurse-submodules\|--recursive] <url-or-path> [<directory>]` | Fetch the selected history and publish a new directory. A mirror is bare and maps all advertised shared refs to their original names with the mirror fetch refspec. The parent directory must already exist. See [object alternates](#object-alternates-reference-clones-and-atomic-push). `--recurse-submodules` sets `submodule.active=.` and then runs `submodule update --init --recursive`; a pathspec value is not accepted. A tree with gitlinks is checked out with empty module directories. |
 | `rgit fetch [-q] [-k] [-f] [--[no-]prune] [-t\|--[no-]tags] [--[no-]write-fetch-head] [-o <option>] [--depth <n>\|--deepen <n>\|--shallow-since <date>\|--shallow-exclude <ref>\|--unshallow] [--update-shallow] [<remote-or-url> [<refspec>...]]` | Refresh tracking refs, import objects, write `FETCH_HEAD` and record fetch reflogs. Depth can change even when the remote tip is unchanged. |
 | `rgit repack [-a\|--geometric=<factor>] [-d] [-l\|--local] [-b\|--write-bitmap-index] [--write-midx]` | Store loose objects in a native pack. Include packed objects with `-a` and retire redundant storage with `-d`. With alternates, `-a` also copies reachable borrowed objects unless `-l` is given. Geometric mode folds the smallest overlapping packs and unpacked loose objects into one pack. It retains kept packs and cruft packs. Factors start at 2. Bitmap output in geometric mode requires `--write-midx`. |
 | `rgit gc [--auto] [--aggressive] [--prune=<date>\|--no-prune] [--keep-largest-pack] [-q\|--quiet] [--no-detach]` | Consolidate packs, refresh MIDX and reachability bitmaps, expire reflogs, pack refs, and update the commit-graph. |
@@ -1368,6 +1368,31 @@ and deletion of the branch named by remote HEAD. The exception for
 `receive.advertisePushOptions` allows a local receiver to accept options
 without running receiver hooks.
 
+### Clone selection and transport policy (PWR-693)
+
+`clone -o <name>` or `--origin=<name>` overrides `clone.defaultRemoteName`
+for remote configuration, tracking refs, upstream settings and filtered
+transfers. With no remote argument, fetch and ls-remote use the current
+branch’s configured remote, then a sole remote, then `origin`.
+Repeated `clone -c key=value` assignments persist in order.
+Positive fetch mappings for the selected remote can add advertised refs.
+Clone refuses configuration that would replace the repository layout,
+enable unsupported execution, or redirect the remote.
+`--reject-shallow` and `--no-reject-shallow` override `clone.rejectShallow`
+for shallow local sources. For a network source, the client can detect
+a new shallow boundary on an otherwise complete fetch. A requested depth
+can itself create boundaries.
+
+`--revision=<ref-or-full-id>` checks out the selected commit with a
+detached HEAD, no default fetch mapping and no automatic branch or tag refs.
+It conflicts with branch and mirror selection. `--shared` or `-s` borrows
+a plain local source through the same mechanism as `--reference`. Repeated
+references to the same store are recorded once. Use `--dissociate` before
+removing the source. A plain bundle file supports discovery, clone and
+fetch. Bundle prerequisites must already be available and incoming packs
+pass quarantine before ref publication. Filtered bundles and shallow
+bundle transfers are unsupported on this path.
+
 Clone uses the advertised default branch unless `--branch` names a branch or
 tag. Tag selection detaches HEAD. Depth implies single-branch selection
 unless `--no-single-branch` requests every branch. `--no-local` selects the
@@ -1495,6 +1520,11 @@ each response. Setting
 condition occurs when the configured transport cannot be reached, with its
 transport cause reported in the error. Pack and object limits still apply.
 See [Git's partial clone design](https://git-scm.com/docs/partial-clone).
+
+`backfill [--no-sparse] [<revision-range>]` batches missing objects from
+the selected history (default HEAD) through the existing promisor client.
+Sparse checkout requires `--no-sparse`. Sparse selection, batch tuning and
+edge-selection switches are unsupported.
 
 Bundle seeding is opt-in. Use `rgit -c transfer.bundleURI=true clone …`,
 set `transfer.bundleURI=true` in the receiving repository for fetch, or
@@ -3027,6 +3057,22 @@ not added.
 
 ## Protocol options, notes display, replacement reads, and fsmonitor
 
+The HTTP, SSH and daemon clients honor `protocol.version` for discovery.
+Version 2 remains the default for upload. Version 1 also works for
+receive-pack where push is permitted. With `transfer.advertiseSID`,
+the native services advertise a session identifier. Trace2 recording
+and client session correlation are outside this coverage. V2 upload-pack
+supports `object-info` size and type queries with
+`transfer.advertiseObjectInfo`. The server and local reader expose
+configured bundle records with `uploadpack.advertiseBundleURIs`.
+Client opt-in and HTTPS download restrictions still apply.
+
+The `git-remote-*` helper interface, `remote.<name>.vcs`, `ext::` commands
+and `git shell` are refused. A protocol allowlist cannot enable them.
+Use the native upload-pack and receive-pack services for Git streams.
+The clean-room tests cover selected behaviors in each of the 24 batch
+three suites. They do not run the upstream scripts.
+
 Protocol v2 upload-pack advertises `ref-in-want` when
 `uploadpack.allowRefInWant` is true. It resolves wanted names together from
 the fetch snapshot. The client refuses changed mappings between discovery
@@ -3043,7 +3089,7 @@ installs endpoints or credentials and does not relax pack validation.
 
 Protocol v2 upload-pack requests use the advertised object format, opt into
 `agent` and `wait-for-done` when offered, and send ordered `-o` /
-`--server-option` arguments when supported. Push uses receive-pack's
+`--server-option` arguments when supported. Clone reserves `-o` for the remote name and accepts only the long `--server-option` spelling. Push uses receive-pack's
 `push-options` capability for `-o`, `--push-option`, or `--server-option`.
 The direct file transport handles upload options as opaque no-ops and honors
 `receive.advertisePushOptions` for push. Shallow-since accepts Unix timestamps
@@ -3093,8 +3139,14 @@ symlinked or special alternates file and more than 256 reachable stores
 (C Git reports an error for nesting and has no store bound). Alternate stores
 are opened as separate read-only roots. Objects are read locally first, then
 from alternates in breadth-first order, then from a promisor remote.
-Abbreviated IDs are ambiguous across stores. `GIT_ALTERNATE_OBJECT_DIRECTORIES`
-is not read.
+Abbreviated IDs are ambiguous across stores. `cat-file` and
+`rev-list --alternate-refs` accept `GIT_ALTERNATE_OBJECT_DIRECTORIES` for
+object queries, including quoted paths and paths relative to the command
+directory. These extra stores never supply the transport quarantine or
+publication checks. `rev-list --alternate-refs` reads the tips of alternate
+repositories and honors local `core.alternateRefsPrefixes`. Use
+`rev-list HEAD --not --alternate-refs` to exclude that history.
+External `core.alternateRefsCommand` programs are refused.
 
 `clone --reference <repo>` writes the absolute object directory of each
 reference repository into the private clone's alternates file and offers the
