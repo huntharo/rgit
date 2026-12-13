@@ -743,6 +743,9 @@ fn rev_list(
     } else {
         repo.rev_list(&revisions, &options, limits)?
     };
+    if let Some(error) = &result.graph_warning {
+        eprintln!("warning: {error}; using object history");
+    }
     if walk.bisect_vars && result.bisect.is_none() {
         return Ok(1);
     }

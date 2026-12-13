@@ -264,12 +264,8 @@ impl Repository {
             && crate::replace::for_reads(&self.inner)?.is_empty()
             && self.config_bool("core.commitgraph")? != Some(false)
         {
-            common.sub(b"objects").ok().and_then(|objects| {
-                crate::store::commit_graph::load(&objects, self.object_hash())
-                    .ok()
-                    .flatten()
-                    .map(|(graph, _)| graph)
-            })
+            crate::store::commit_graph::load(&common.sub(b"objects")?, self.object_hash())?
+                .map(|(graph, _)| graph)
         } else {
             None
         };

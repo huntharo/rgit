@@ -182,25 +182,30 @@ pub(super) fn validate_oids(fanout: &[u8], oids: &[u8], width: usize) -> Result<
     Ok(())
 }
 
-pub(super) fn find_oid(fanout: &[u8], oids: &[u8], oid: Oid) -> Option<usize> {
+pub(super) fn find_oid(fanout: &[u8], oids: &[u8], oid: Oid) -> Result<Option<usize>, Error> {
     let target = oid.as_bytes();
     let first = usize::from(target[0]);
     let mut lo = if first == 0 {
         0
     } else {
-        word(fanout, (first - 1) * 4).ok()? as usize
+        word(fanout, (first - 1) * 4)? as usize
     };
-    let mut hi = word(fanout, first * 4).ok()? as usize;
+    let mut hi = word(fanout, first * 4)? as usize;
     let width = target.len();
+    if lo > hi || hi > oids.len() / width {
+        return Err(Error::Malformed("object index fanout"));
+    }
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
+        #[cfg(test)]
+        OID_PROBES.set(OID_PROBES.get() + 1);
         match oids[mid * width..][..width].cmp(target) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => return Some(mid),
+            std::cmp::Ordering::Equal => return Ok(Some(mid)),
         }
     }
-    None
+    Ok(None)
 }
 
 pub(super) fn oids_with_prefix<'a>(
@@ -426,7 +431,7 @@ impl Index {
             &self.raw[8..8 + FANOUT_SIZE],
             &self.raw[self.oids.clone()],
             oid,
-        )
+        )?
         .map(|row| self.at(self.offsets[row]))
         .transpose()
     }
@@ -647,6 +652,8 @@ impl Pack {
     /// Upgrade the same handle if a point read preceded inventory or reuse.
     pub(super) fn verify(&mut self) -> Result<(), Error> {
         if !self.verified {
+            #[cfg(test)]
+            FULL_SCANS.set(FULL_SCANS.get() + 1);
             self.position = None;
             self.file.rewind()?;
             let actual = checksum(self.hash, (&mut self.file).take(self.end))?;
@@ -670,6 +677,8 @@ impl Pack {
         decode: &mut DecodeBuffers,
         limit: usize,
     ) -> Result<(Kind, Vec<u8>), Error> {
+        #[cfg(test)]
+        RECORD_READS.set(RECORD_READS.get() + 1);
         if entry.crc.is_some() {
             if limit < OBJECT_LIMIT {
                 // Check a bounded reader's base-object limit before loading
@@ -910,9 +919,16 @@ pub(crate) fn index_stream(
         hash,
     };
     let mut decode = DecodeBuffers::default();
-    // Resolve forward REF_DELTA dependencies in bounded passes. Walk
-    // metadata to the base first, then replay in reverse, retaining just
-    // one reconstructed object and the current instruction stream.
+    // Adjacent deltas often extend the previous chain. Keep one small
+    // verified result and carry its cumulative limits across cache hits.
+    struct Base {
+        row: usize,
+        kind: ObjectKind,
+        depth: usize,
+        instructions_left: usize,
+        data: Vec<u8>,
+    }
+    let mut previous: Option<Base> = None;
     let mut chain = Vec::new();
     for _ in 0..transfer::MAX_DEPTH {
         if pending.is_empty() {
@@ -924,13 +940,16 @@ pub(crate) fn index_stream(
             check()?;
             chain.clear();
             let mut at = row;
-            let base_kind = loop {
+            let (base_kind, depth, mut instructions, mut object) = loop {
+                if let Some(base) = previous.take_if(|base| base.row == at) {
+                    break (base.kind, base.depth, base.instructions_left, base.data);
+                }
                 chain.push(at);
                 if chain.len() > usize::from(transfer::MAX_DEPTH) + 1 {
                     return Err(Error::Limit("pack delta depth"));
                 }
                 let base = match rows[at].kind {
-                    Kind::Object(kind) => break kind,
+                    Kind::Object(kind) => break (kind, 0, OBJECT_LIMIT, Vec::new()),
                     Kind::Offset(offset) => offset,
                     Kind::Reference(id) => match entries.get(&id) {
                         Some(&(offset, _)) => offset,
@@ -948,8 +967,11 @@ pub(crate) fn index_stream(
                     continue 'record;
                 }
             };
-            let mut object = Vec::new();
-            let mut instructions = OBJECT_LIMIT;
+            // Count only delta instructions, excluding a full base record.
+            let depth = depth + chain.len() - usize::from(matches!(rows[at].kind, Kind::Object(_)));
+            if depth > usize::from(transfer::MAX_DEPTH) {
+                return Err(Error::Limit("pack delta depth"));
+            }
             for &pos in chain.iter().rev() {
                 let frame = &rows[pos];
                 let entry = Entry {
@@ -977,6 +999,15 @@ pub(crate) fn index_stream(
                 return Err(Error::Malformed("duplicate object in pack"));
             }
             frame.resolved = true;
+            if object.len() <= 1024 * 1024 {
+                previous = Some(Base {
+                    row,
+                    kind: base_kind,
+                    depth,
+                    instructions_left: instructions,
+                    data: object,
+                });
+            }
         }
         if retry.len() == before {
             return Err(Error::Malformed("cyclic or missing pack delta base"));
@@ -1204,4 +1235,122 @@ mod tests {
         assert_eq!(decode.inflate(0, content.len())?, content);
         Ok(())
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static RECORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OID_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn chain_pack(count: u8) -> Result<Vec<u8>, Error> {
+    use std::io::Write;
+    let mut bytes = Vec::new();
+    let hash = HashKind::Sha1;
+    let mut out = PackStream::start(&mut bytes, hash, count.into())?;
+    // Two independent REF_DELTA chains of unique one-byte blobs.
+    for i in 0..count {
+        let mut record = Vec::new();
+        if i % (count / 2) == 0 {
+            transfer::full_object_header(&mut record, ObjectKind::Blob, 1);
+            crate::write::object::compress_at(&mut record, &[], &[i], 1)?;
+        } else {
+            transfer::object_header(&mut record, 7, 4);
+            record.extend_from_slice(
+                super::loose::object_id(hash, ObjectKind::Blob, &[i - 1])?.as_bytes(),
+            );
+            crate::write::object::compress_at(&mut record, &[], &[1, 1, 1, i], 1)?;
+        }
+        out.write_all(&record)?;
+    }
+    out.finish()?;
+    Ok(bytes)
+}
+
+#[test]
+fn scaling_delta_replays() -> Result<(), Error> {
+    use std::io::Write;
+    let work = |n| -> Result<usize, Error> {
+        let raw = chain_pack(n)?;
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&raw)?;
+        file.rewind()?;
+        RECORD_READS.set(0);
+        let indexed = index_stream(file, HashKind::Sha1, || Ok(()))?;
+        let reads = RECORD_READS.get();
+        let live = transfer::index_live_pack(
+            raw.as_slice(),
+            raw.len() as u64,
+            true,
+            HashKind::Sha1,
+            || Ok(()),
+            |_| Ok(None),
+        )?;
+        assert_eq!(indexed.index, live.index);
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(tmp.path().join("test.pack"), raw)?;
+        let dir = Anchor::open(tmp.path(), crate::fsx::Root::CommonDir)?;
+        let idx = Index::parse(HashKind::Sha1, live.index)?;
+        let mut pack = Pack::open(&dir, b"test.pack", HashKind::Sha1, Some(&idx))?;
+        FULL_SCANS.set(0);
+        for _ in 0..n {
+            pack.verify()?;
+        }
+        assert_eq!(FULL_SCANS.get(), 1);
+        Ok(reads)
+    };
+    crate::tenfold_budget("delta record reads", work(10)?, work(100)?, 12);
+    // Chaining cache hits must not reset the depth limit.
+    let mut file = tempfile::tempfile()?;
+    file.write_all(&chain_pack(2 * (transfer::MAX_DEPTH + 2))?)?;
+    file.rewind()?;
+    assert!(matches!(
+        index_stream(file, HashKind::Sha1, || Ok(())),
+        Err(Error::Limit("pack delta depth"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn scaling_crowded_pack_fanout() -> Result<(), Error> {
+    use std::collections::BTreeMap;
+    let work = |n: u64| -> Result<[usize; 2], Error> {
+        let hash = HashKind::Sha1;
+        let mut entries = write::Entries::new();
+        for row in 0..n {
+            let mut bytes = [0; 20];
+            bytes[12..].copy_from_slice(&row.to_be_bytes());
+            entries.insert(Oid::from_bytes(hash, &bytes)?, (12 + row * 10, 0));
+        }
+        let digest = Oid::from_bytes(hash, &[7; 20])?;
+        assert!(matches!(
+            find_oid(&[], &[], digest),
+            Err(Error::Malformed(_))
+        ));
+        let idx = Index::parse(hash, transfer::encode_index(digest, &entries)?)?;
+        let name = format!("pack-{}.idx", crate::ObjectId::from(digest)).into_bytes();
+        let rows = entries
+            .iter()
+            .map(|(&id, &(offset, _))| (id, offset))
+            .collect();
+        let raw = super::midx::encode_v2(hash, &BTreeMap::from([(name, rows)]))?;
+        let midx = super::midx::Midx::parse(hash, raw, 1)?;
+        OID_PROBES.set(0);
+        for (&id, &(offset, _)) in &entries {
+            assert_eq!(midx.find(id)?, Some((0, offset)));
+        }
+        let midx_work = OID_PROBES.replace(0);
+        for (&id, &(offset, _)) in &entries {
+            assert_eq!(idx.find(id)?.map(|e| e.offset), Some(offset));
+        }
+        Ok([midx_work, OID_PROBES.get()])
+    };
+    let small = work(100)?;
+    let large = work(1000)?;
+    for i in 0..2 {
+        crate::tenfold_budget(["MIDX", "idx"][i], small[i], large[i], 18);
+    }
+    Ok(())
 }

@@ -275,8 +275,9 @@ A single literal path may use a changed-path Bloom miss to skip the
 first-parent tree comparison. The graph must pass the normal structural
 and checksum checks, and the tree and first parent must match the commit.
 This trusts the filter contents. Wildcards, replacements, shallow history,
-`--follow`, missing or invalid graphs and `core.commitGraph=false` use
-ordinary tree comparisons. Version 1 filters are used only for ASCII paths.
+`--follow`, absent graphs and `core.commitGraph=false` use ordinary tree
+comparisons. If a selected graph cannot be opened or decoded, the path
+query reports the error. Version 1 filters are used only for ASCII paths.
 
 `log` and `show` expand message tabs every eight columns in medium, full
 and fuller output. Use `--expand-tabs[=<width>]` or `--no-expand-tabs` to
@@ -2149,10 +2150,13 @@ another worktree's private refs; rgit retains them.
   checks (`merge-base --is-ancestor` and library callers) prune commits
   whose graph generation is below the ancestor's, preferring corrected dates
   and falling back to generation v1. Parents are still read from the
-  objects. A missing, unreadable or invalid graph, a graph row whose parents
-  disagree with the object, shallow history or replacement refs fall back to
-  the full parent walk. Merge-base selection and rev-list ordering do not
-  yet use generation numbers.
+  objects. An absent or disabled graph, a graph row whose parents disagree
+  with the object, shallow history or replacement refs select the full parent
+  walk. Ancestor checks and ambiguous three-dot diff ordering report errors
+  opening or decoding a selected graph. For a malformed or checksum-invalid
+  graph, `rev-list` warns on stderr and uses the object walk (REQ-DAG-933).
+  The library retains the cause in `RevList::graph_warning`. Filesystem
+  errors and errors checking physical index coverage propagate (PWR-723).
 - Fsck checks physical loose objects and each indexed pack, including
   duplicate copies. It checks refs, reflogs, the index and its cache-tree,
   MIDX mappings, the commit-graph (single file and every chain layer,

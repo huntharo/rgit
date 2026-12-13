@@ -835,17 +835,21 @@ impl Block {
 
     /// Binary-search the restart keys, then scan the corresponding run.
     pub fn lower_bound(&self, key: &[u8]) -> Option<&Entry> {
-        let run = self
-            .restarts
-            .partition_point(|&start| self.entries[start].key.as_slice() <= key);
+        let run = self.restarts.partition_point(|&start| {
+            #[cfg(test)]
+            crate::scaling::REF_PROBES.with(|work| work.set(work.get() + 1));
+            self.entries[start].key.as_slice() <= key
+        });
         let start = self.restarts[run.saturating_sub(1)];
         let end = self
             .restarts
             .get(run)
             .map_or(self.entries.len(), |&i| i + 1);
-        self.entries[start..end]
-            .iter()
-            .find(|entry| entry.key.as_slice() >= key)
+        self.entries[start..end].iter().find(|entry| {
+            #[cfg(test)]
+            crate::scaling::REF_PROBES.with(|work| work.set(work.get() + 1));
+            entry.key.as_slice() >= key
+        })
     }
 
     pub fn find(&self, key: &[u8]) -> Option<&Entry> {
@@ -1092,4 +1096,46 @@ fn overflowing_continuation_precedes_truncation() {
             }
         );
     }
+}
+
+#[test]
+fn scaling_restart_searches() -> Result<(), Error> {
+    use crate::scaling::REF_PROBES;
+    let work = |n| -> Result<[usize; 2], Error> {
+        let header = Header::unaligned(Hash::Sha1, 1, 1);
+        let mut writer = BlockBuilder::new(BlockKind::Ref, header, false, 65535);
+        let mut keys = Vec::new();
+        for i in 0..n {
+            let key = alloc::format!("refs/heads/r{i:04}/tip").into_bytes();
+            assert!(writer.push(&Entry {
+                key: key.clone(),
+                record: Record::Ref {
+                    update: 1,
+                    value: RefValue::Deletion
+                }
+            })?);
+            keys.push(key);
+        }
+        let block = Block::decode(&writer.finish()?, header, false)?;
+        REF_PROBES.set(0);
+        for key in &keys {
+            assert!(block.find(key).is_some());
+        }
+        let points = REF_PROBES.replace(0);
+        for key in &keys {
+            let prefix = &key[..key.len() - 3];
+            assert_eq!(block.lower_bound(prefix).map(|entry| &entry.key), Some(key));
+        }
+        Ok([points, REF_PROBES.get()])
+    };
+    let small = work(100)?;
+    let large = work(1000)?;
+    crate::scaling::std::eprintln!("reftable point and prefix probes {small:?} -> {large:?}");
+    for i in 0..2 {
+        assert!(
+            small[i] > 0 && large[i] > 0 && large[i] <= small[i] * 16,
+            "{small:?} -> {large:?}"
+        );
+    }
+    Ok(())
 }

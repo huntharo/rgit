@@ -1876,8 +1876,11 @@ fn normalize_pathspec(raw: &BStr) -> Result<Vec<u8>, Error> {
     while parts.len() > 1 && parts.last().is_some_and(|part| part.is_empty()) {
         parts.pop();
     }
+    let mut parts = parts.as_slice();
     while parts.len() > 1 && parts.first() == Some(&&b"."[..]) {
-        parts.remove(0);
+        #[cfg(test)]
+        PREFIX_WORK.set(PREFIX_WORK.get() + 1);
+        parts = &parts[1..];
     }
     if parts == [&b"."[..]] {
         return Ok(Vec::new());
@@ -2350,4 +2353,26 @@ impl Repository {
             }),
         }
     }
+}
+
+#[cfg(test)]
+std::thread_local! {static PREFIX_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
+#[test]
+fn scaling_dot_prefixes() -> Result<(), Error> {
+    let work = |n| -> Result<usize, Error> {
+        let input = format!("{}dir/file///", "./".repeat(n));
+        PREFIX_WORK.set(0);
+        assert_eq!(normalize_pathspec(BStr::new(&input))?, b"dir/file");
+        Ok(PREFIX_WORK.get())
+    };
+    crate::tenfold_budget(
+        "path component visits and shifts",
+        work(100)?,
+        work(1000)?,
+        11,
+    );
+    assert!(normalize_pathspec(BStr::new(b"././dir/./file")).is_err());
+    assert!(normalize_pathspec(BStr::new(b"././."))?.is_empty());
+    Ok(())
 }

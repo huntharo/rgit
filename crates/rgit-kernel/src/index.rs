@@ -109,6 +109,8 @@ fn validate_entry(entry: &Entry<'_>, version: Version, kind: HashKind) -> Result
 }
 
 fn validate_pair(previous: &Entry<'_>, next: &Entry<'_>) -> Result<(), KernelError> {
+    #[cfg(test)]
+    crate::scaling::PAIRS.with(|work| work.set(work.get() + 1));
     if previous.path > next.path
         || (previous.path == next.path && (previous.stage == 0 || previous.stage >= next.stage))
     {

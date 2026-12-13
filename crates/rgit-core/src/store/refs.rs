@@ -370,22 +370,6 @@ impl Repository {
         }
     }
 
-    /// Immediate symbolic targets of the named refs, read from one ref view.
-    /// Direct and absent refs are omitted.
-    pub(crate) fn symbolic_targets<'a>(
-        &self,
-        names: impl IntoIterator<Item = &'a [u8]>,
-    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
-        let refs = RefView::open(self)?;
-        let mut targets = BTreeMap::new();
-        for name in names {
-            if let Some(Value::Symbolic(target)) = refs.value(name)? {
-                targets.insert(name.to_vec(), target);
-            }
-        }
-        Ok(targets)
-    }
-
     pub(crate) fn raw_ref_exists(&self, name: &[u8]) -> Result<bool, Error> {
         if validate_name(name).is_err() {
             return Ok(false);
@@ -673,7 +657,7 @@ fn table_value(kind: HashKind, value: crate::reftable::RefValue) -> Result<Optio
     }))
 }
 
-struct RefView<'a> {
+pub(crate) struct RefView<'a> {
     repo: &'a Repository,
     packed: BTreeMap<Vec<u8>, PackedRef>,
     packed_meta: Option<Meta>,
@@ -683,7 +667,7 @@ struct RefView<'a> {
 }
 
 impl<'a> RefView<'a> {
-    fn open(repo: &'a Repository) -> Result<Self, Error> {
+    pub(crate) fn open(repo: &'a Repository) -> Result<Self, Error> {
         let kind = repo.format().hash;
         if let Some(stack) = repo.transport_reftable()? {
             use crate::reftable::Record;
@@ -834,6 +818,26 @@ impl<'a> RefView<'a> {
             let oid = oid_from_hex(self.kind, bytes)?;
             Ok(Some(Value::Direct(PackedRef { oid, peeled: None })))
         }
+    }
+
+    /// Immediate symbolic targets of the named refs, read from one ref view.
+    /// Direct and absent refs are omitted.
+    pub(crate) fn symbolic_targets<'n>(
+        &self,
+        names: impl IntoIterator<Item = &'n [u8]>,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, Error> {
+        let mut targets = BTreeMap::new();
+        for name in names {
+            if let Some(Value::Symbolic(target)) = self.value(name)? {
+                targets.insert(name.to_vec(), target);
+            }
+        }
+        Ok(targets)
+    }
+
+    pub(crate) fn exact_ref_id(&self, name: &[u8]) -> Result<Option<Oid>, Error> {
+        validate_stored_name(name)?;
+        Ok(self.follow(name)?.map(|reference| reference.oid))
     }
 
     fn follow(&self, name: &[u8]) -> Result<Option<PackedRef>, Error> {

@@ -317,7 +317,7 @@ fn evaluate<T: Borrow<AttributeRules>>(
             .flatten()
             .copied()
             .collect();
-        for &number in &source.index.wildcards {
+        for number in source.index.wildcards(path, fold) {
             if Pattern::new(&source.rules[number].0).matches(path, directory, fold, &mut budget)? {
                 matches.push(number);
             }

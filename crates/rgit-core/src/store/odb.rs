@@ -107,10 +107,10 @@ impl ObjectDatabase {
         let mut pending: Vec<_> = (0..graph.len() as u32)
             .filter(|&pos| visited[pos as usize])
             .collect();
-        if let Some(catalog) = Catalog::open_with_midx(&self.objects, self.kind, false)? {
+        if let Some(catalog) = Catalog::open(&self.objects, self.kind)? {
             pending.sort_by_key(|&pos| graph.id(pos));
             let mut budget = INDEX_BUDGET;
-            for slot in catalog.slots {
+            for slot in catalog.slots.into_iter().filter(|slot| slot.has_index) {
                 if pending.is_empty() {
                     break;
                 }

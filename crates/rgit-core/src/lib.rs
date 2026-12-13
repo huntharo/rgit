@@ -564,3 +564,12 @@ impl Repository {
             .collect())
     }
 }
+
+#[cfg(test)]
+fn tenfold_budget(label: &str, small: usize, large: usize, ratio: usize) {
+    eprintln!("{label}: {small} -> {large}");
+    assert!(
+        small > 0 && large > 0 && large <= small * ratio,
+        "{label}: tenfold input cost {small} -> {large} (limit {ratio}x)"
+    );
+}

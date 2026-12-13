@@ -75,7 +75,7 @@ impl Repository {
     /// Generations strictly increase from parent to child, so a commit whose
     /// generation is below the ancestor's cannot reach it. The walk reads
     /// parents from commit objects and stops using the graph (returns `None`)
-    /// when a visited row disagrees with its object. An unreadable or invalid
+    /// when a visited row disagrees with its object. An absent or disabled
     /// graph, shallow history or replacement refs also return `None`.
     fn generation_is_ancestor(
         &self,
@@ -89,11 +89,12 @@ impl Repository {
         {
             return Ok(None);
         }
-        let Ok(objects_dir) = common.sub(b"objects") else {
+        if self.config_bool("core.commitgraph")? == Some(false) {
             return Ok(None);
-        };
-        let Ok(Some((generations, _))) =
-            crate::store::commit_graph::load(&objects_dir, self.object_hash())
+        }
+        let objects_dir = common.sub(b"objects")?;
+        let Some((generations, _)) =
+            crate::store::commit_graph::load(&objects_dir, self.object_hash())?
         else {
             return Ok(None);
         };
@@ -289,9 +290,10 @@ impl Repository {
         let mut bases = vec![graph.roots[0]];
         for &next in &graph.roots[1..] {
             let mut combined = Vec::new();
+            let mut seen = HashSet::new();
             for &base in &bases {
                 for candidate in graph.hypothetical_bases_index(base, &[next]) {
-                    if !combined.contains(&candidate) {
+                    if seen.insert(candidate) {
                         combined.push(candidate);
                     }
                 }
@@ -572,10 +574,11 @@ impl Graph {
         Ok(index)
     }
 
-    fn reach(&self, roots: &[usize]) -> Vec<bool> {
+    fn reach(&self, mut pending: Vec<usize>) -> Vec<bool> {
         let mut reached = vec![false; self.nodes.len()];
-        let mut pending = roots.to_vec();
         while let Some(node) = pending.pop() {
+            #[cfg(test)]
+            REACH_POPS.set(REACH_POPS.get() + 1);
             if !reached[node] {
                 reached[node] = true;
                 pending
@@ -589,8 +592,8 @@ impl Graph {
     /// intersection is closed under ancestry, so its maximal elements are
     /// exactly its members with no child inside it.
     fn hypothetical_bases_index(&self, first: usize, others: &[usize]) -> Vec<usize> {
-        let left = self.reach(&[first]);
-        let right = self.reach(others);
+        let left = self.reach(vec![first]);
+        let right = self.reach(others.to_vec());
         let common: Vec<bool> = left.iter().zip(&right).map(|(l, r)| *l && *r).collect();
         let mut covered = vec![false; self.nodes.len()];
         for (node, _) in common.iter().enumerate().filter(|(_, inside)| **inside) {
@@ -613,19 +616,21 @@ impl Graph {
     /// Remove duplicates and every member reachable from another member,
     /// keeping first-seen order.
     fn independent(&self, members: &[usize]) -> Vec<usize> {
+        // The union of the strict ancestor sets is the closure of all
+        // immediate parents. Share a single visited bitmap across the tips.
+        let mut seen = vec![false; self.nodes.len()];
         let mut unique = Vec::new();
+        let mut parents = Vec::new();
         for &member in members {
-            if !unique.contains(&member) {
+            if !seen[member] {
+                seen[member] = true;
                 unique.push(member);
+                parents.extend_from_slice(
+                    &self.parents[self.offsets[member]..self.offsets[member + 1]],
+                );
             }
         }
-        let mut below = vec![false; self.nodes.len()];
-        for &member in &unique {
-            let parents = &self.parents[self.offsets[member]..self.offsets[member + 1]];
-            for (index, reached) in self.reach(parents).into_iter().enumerate() {
-                below[index] |= reached;
-            }
-        }
+        let below = self.reach(parents);
         unique
             .into_iter()
             .filter(|&member| !below[member])
@@ -827,4 +832,34 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+std::thread_local! {static REACH_POPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
+#[test]
+fn scaling_independent_shared_history() -> Result<(), Error> {
+    // Every tip shares the same long chain. Include a redundant ancestor and
+    // duplicated tips to check that the surviving input order is stable.
+    let work = |n: usize| -> Result<usize, Error> {
+        let nodes = (0..2 * n)
+            .map(|i| {
+                ObjectId::from_hex(format!("{i:040x}").as_bytes())
+                    .map_err(|_| Error::InvalidShallow)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let graph = Graph {
+            nodes,
+            roots: Vec::new(),
+            offsets: (0..=2 * n).map(|i| i.saturating_sub(1)).collect(),
+            parents: (1..2 * n).map(|i| i.min(n) - 1).collect(),
+        };
+        let tips: Vec<_> = (n..2 * n).rev().collect();
+        let members = [tips.as_slice(), &[n - 1], tips.as_slice()].concat();
+        REACH_POPS.set(0);
+        assert_eq!(graph.independent(&members), tips);
+        Ok(REACH_POPS.get())
+    };
+    crate::tenfold_budget("shared ancestry pops", work(100)?, work(1000)?, 12);
+    Ok(())
 }

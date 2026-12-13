@@ -133,6 +133,7 @@ mod revision_p1_batch1;
 mod revision_p1_batch2;
 
 mod revision_log_refs_p2_matrix;
+mod scaling_and_fanout_budgets;
 mod server_services;
 mod signing_worktree;
 mod split_index_untr_attrs_stash;

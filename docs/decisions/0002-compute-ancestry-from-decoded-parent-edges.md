@@ -11,9 +11,16 @@ Validate checksums, chain links, ordering, bounds, edges and generations once.
 Compare each covered tip (including exclusions) and each entry from uncovered
 history with its object, including ordered parents, tree and time. Traverse
 covered parents by global position under the same node and edge limits.
-Check visited IDs against physical pack indexes and loose storage. Missing,
-unreadable or invalid graphs, unconfirmed presence and row disagreements
-discard the acceleration and use the object walk before returning output.
+Check visited IDs against physical pack indexes and loose storage. An absent
+graph, unconfirmed presence or row disagreement selects the object walk.
+
+PWR-723 retains the object walk for malformed and checksum-invalid graph
+files, including missing layers of a listed chain (REQ-DAG-933). Return the
+typed error with the result and print a warning for the listing command.
+Propagate filesystem errors and failures checking physical pack coverage.
+Ancestor pruning, path Bloom lookups and three-dot diff ordering report
+graph read or decode errors directly. Explicit `core.commitGraph=false`
+bypasses these reads.
 Uncovered commits use the ODB and may lead back into the graph.
 
 This trusts internally valid interior metadata after entry checks. It does
