@@ -506,6 +506,39 @@ impl Repository {
             .transpose()?
             .unwrap_or_default();
         let new = self.tree_entries_at(common, new)?;
+        self.compare_entries(common, old, new, paths, style)
+    }
+
+    /// Stash untracked files are a separate root tree. Combine entries
+    /// before formatting so ordering and diffstat totals span both trees.
+    pub(crate) fn stash_diff(
+        &self,
+        tracked: Option<(ObjectId, ObjectId)>,
+        extra: Option<ObjectId>,
+        style: HistoryDiff,
+    ) -> Result<CommitDiff, Error> {
+        let common = self.common_anchor()?;
+        let (old, mut new) = match tracked {
+            Some((base, entry)) => (
+                self.tree_entries_at(&common, base)?,
+                self.tree_entries_at(&common, entry)?,
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        if let Some(extra) = extra {
+            new.extend(self.tree_entries_at(&common, extra)?);
+        }
+        self.compare_entries(&common, old, new, &[], style)
+    }
+
+    fn compare_entries(
+        &self,
+        common: &Anchor,
+        old: Vec<IndexEntry>,
+        new: Vec<IndexEntry>,
+        paths: &[Vec<u8>],
+        style: HistoryDiff,
+    ) -> Result<CommitDiff, Error> {
         let map = |entries: Vec<IndexEntry>| {
             entries
                 .into_iter()

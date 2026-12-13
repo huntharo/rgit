@@ -624,6 +624,10 @@ struct RebaseBackend {
 #[derive(Args)]
 #[group(skip)]
 struct RebaseReplay {
+    #[arg(short = 'x', long, conflicts_with = "rebase_recovery")]
+    exec: Vec<OsString>,
+    #[arg(long, value_parser=["fix","strip"],conflicts_with_all=["rebase_recovery","interactive","merge","rebase_merges","exec","root","update_refs","autosquash"])]
+    whitespace: Option<String>,
     #[arg(
         long,
         overrides_with = "no_signoff",
@@ -647,6 +651,10 @@ struct RebaseReplay {
 #[derive(Args)]
 #[group(skip)]
 struct RebaseSelection {
+    #[arg(long,overrides_with="no_fork_point",conflicts_with_all=["root","rebase_recovery"])]
+    fork_point: bool,
+    #[arg(long, conflicts_with = "rebase_recovery")]
+    no_fork_point: bool,
     #[arg(long, conflicts_with = "rebase_recovery")]
     onto: Option<OsString>,
     #[arg(long, conflicts_with = "rebase_recovery")]
@@ -965,6 +973,8 @@ struct PushArgs {
 #[command(group(ArgGroup::new("replay_action").required(true).args(["revisions", "resume", "skip", "abort","quit"])))]
 #[command(args_override_self = true)]
 struct ReplayArgs {
+    #[arg(long, requires = "revisions")]
+    ff: bool,
     #[arg(long)]
     quit: bool,
     #[arg(short = 'x', requires = "revisions")]
@@ -2133,7 +2143,20 @@ fn run_command(
                     return Err("invalid merge message".into());
                 }
             }
+            let mut subtree = None;
+            let mut other = Vec::new();
+            for value in strategy.options.values {
+                let bytes = os_bytes(&value)?;
+                if bytes == b"subtree" {
+                    subtree = Some(Vec::new());
+                } else if let Some(prefix) = bytes.strip_prefix(b"subtree=") {
+                    subtree = Some(prefix.to_vec());
+                } else {
+                    other.push(value);
+                }
+            }
             let mut merge_settings = rgit_core::write::MergeSettings {
+                subtree,
                 strategy: strategy
                     .name
                     .as_deref()
@@ -2142,7 +2165,7 @@ fn run_command(
                     })
                     .transpose()?
                     .unwrap_or_default(),
-                options: strategy.options.parse()?,
+                options: StrategyOptionArgs { values: other }.parse()?,
                 rename_threshold,
                 squash: None,
                 no_commit,
@@ -2508,10 +2531,21 @@ fn run_command(
                         strategy.push(bytes);
                     }
                 }
+                let exec = args
+                    .replay
+                    .exec
+                    .iter()
+                    .map(|value| Ok(os_bytes(value)?.to_vec()))
+                    .collect::<Result<Vec<_>>>()?;
+                let needs_runner = args.interactive || !exec.is_empty();
                 repo.rebase_with_runner(
                     RebaseOptions {
                         upstream,
                         branch,
+                        exec,
+                        interactive: args.interactive,
+                        fix_whitespace: args.replay.whitespace.is_some(),
+                        fork_point: args.selection.fork_point,
                         onto: arg(&args.selection.onto)?,
                         root: args.selection.root,
                         autosquash: args.selection.autosquash
@@ -2533,8 +2567,7 @@ fn run_command(
                     },
                     &request,
                     hooks,
-                    args.interactive
-                        .then_some(&launcher as &dyn rgit_core::write::RebaseRunner),
+                    needs_runner.then_some(&launcher as &dyn rgit_core::write::RebaseRunner),
                 )?
             };
             return print_history(out, result, "rebase");
@@ -2957,6 +2990,10 @@ fn run_replay(
         repo.quit_replay(kind)?;
         return Ok(0);
     }
+    if args.ff && kind == HistoryKind::Revert {
+        eprintln!("error: unknown option `ff'");
+        return Ok(129);
+    }
     if kind == HistoryKind::Revert && (args.record_origin || args.allow_empty) {
         return Err("revert does not support -x or --allow-empty".into());
     }
@@ -3012,6 +3049,7 @@ fn run_replay(
             .map(|name| os_bytes(name).map(AsRef::as_ref))
             .collect::<Result<Vec<&[u8]>>>()?;
         let options = rgit_core::write::ReplayOptions {
+            fast_forward: args.ff,
             record_origin: args.record_origin,
             signoff: args.signoff,
             allow_empty: args.allow_empty,

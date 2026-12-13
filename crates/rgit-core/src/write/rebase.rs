@@ -97,6 +97,7 @@ pub(super) struct RefUpdates {
 
 #[derive(Default)]
 pub(super) struct RebaseSettings {
+    pub fix_whitespace: bool,
     pub trailers: Vec<Vec<u8>>,
     pub autostash: Option<Oid>,
     pub signed: bool,
@@ -133,6 +134,7 @@ impl RebaseSettings {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ReplayFlags {
+    pub fast_forward: bool,
     pub origin: bool,
     pub signoff: bool,
     pub allow_empty: bool,
@@ -232,6 +234,12 @@ impl State {
             b"rgit integration 2\n".to_vec()
         };
         let mut tokens = self.strategy.tokens();
+        if self.replay.fast_forward {
+            tokens.push(b"pick-ff");
+        }
+        if self.rebase.fix_whitespace {
+            tokens.push(b"fix-whitespace");
+        }
         if self.replay.origin {
             tokens.push(b"record-origin");
         }
@@ -417,12 +425,15 @@ impl State {
         let (mut strategy, mut ours_strategy, mut squash, mut empty) =
             (StrategyOptions::default(), false, false, None);
         let mut has_settings = false;
+        let mut fix_whitespace = false;
         let mut replay = ReplayFlags::default();
         for token in suffix
             .into_iter()
             .flat_map(|list| list.split(|&byte| byte == b','))
         {
             match token {
+                b"pick-ff" if !replay.fast_forward => replay.fast_forward = true,
+                b"fix-whitespace" if !fix_whitespace => fix_whitespace = true,
                 b"record-origin" if !replay.origin => replay.origin = true,
                 b"signoff" if !replay.signoff => replay.signoff = true,
                 b"allow-empty" if !replay.allow_empty => replay.allow_empty = true,
@@ -682,6 +693,13 @@ impl State {
                 return Err(invalid().into());
             }
         }
+        if fix_whitespace && kind != HistoryKind::Rebase
+            || replay.fast_forward
+                && (kind != HistoryKind::CherryPick || no_commit || replay.origin || replay.signoff)
+        {
+            return Err(invalid().into());
+        }
+        rebase.fix_whitespace = fix_whitespace;
         let label = chunks.next().ok_or_else(invalid)?.to_vec();
         let message = chunks.collect::<Vec<_>>().join(&b'\n');
         if (replay != ReplayFlags::default()
@@ -943,6 +961,8 @@ mod tests {
             b" options=favor-ours,favor-theirs",
             b" options=space-all,space-eol",
             b" options=patience",
+            b" options=pick-ff",
+            b" options=fix-whitespace",
         ] {
             assert!(
                 State::decode(&header(bad), HashKind::Sha1).is_err(),
@@ -956,6 +976,15 @@ mod tests {
         state.ours_strategy = true;
         assert!(State::decode(&state.encode()?, HashKind::Sha1).is_err());
         state.ours_strategy = false;
+        state.replay.fast_forward = true;
+        assert!(
+            State::decode(&state.encode()?, HashKind::Sha1)?
+                .replay
+                .fast_forward
+        );
+        state.replay.origin = true;
+        assert!(State::decode(&state.encode()?, HashKind::Sha1).is_err());
+        state.replay = Default::default();
         state.strategy = strategy;
         assert_eq!(
             State::decode(&state.encode()?, HashKind::Sha1)?.strategy,
