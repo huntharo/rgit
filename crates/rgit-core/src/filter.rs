@@ -121,6 +121,24 @@ pub fn with_launcher<T>(
     operation()
 }
 
+/// Checkout and its conversion drivers use the same command overrides.
+pub(crate) fn checkout_config(repo: &store::Repository) -> Result<store::config::Config, Error> {
+    FILTERS.with_borrow(|scope| {
+        let entries = if let Some(scope) = scope {
+            config_stack::load(&scope.directory, Some(repo), None, true, &scope.overrides)?
+                .into_iter()
+                .map(|setting| setting.entry)
+                .collect()
+        } else {
+            std::iter::once(repo.config())
+                .chain(repo.worktree_config())
+                .flat_map(|config| config.entries().iter().cloned())
+                .collect()
+        };
+        Ok(store::config::Config::from_entries(entries))
+    })
+}
+
 pub(crate) fn enabled() -> bool {
     FILTERS.with(|slot| slot.borrow().is_some())
 }

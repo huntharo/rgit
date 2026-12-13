@@ -25,7 +25,7 @@ const MATRIX: [(&str, &str); 4] = [
     ("sha256", "reftable"),
 ];
 
-fn rgit_command(root: &Path) -> Command {
+pub(super) fn rgit_command(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rgit"));
     command
         .arg("-C")
@@ -104,16 +104,18 @@ fn cow_volume(dir: &Path) -> bool {
     cloned
 }
 
-/// Physical device offset of a file's first byte, observed outside rgit.
-fn physical(path: &Path) -> Option<u64> {
+/// Physical blocks of a dense test file, observed outside rgit.
+fn physical(path: &Path) -> Option<Vec<u64>> {
     if cfg!(target_os = "macos") {
         // F_LOG2PHYS_EXT = 65; struct log2phys is packed(4). fsync first so
         // delayed allocation has assigned real extents.
-        const SCRIPT: &str = "import fcntl,os,struct,sys\n\
-fd=os.open(sys.argv[1],os.O_RDONLY)\n\
-os.fsync(fd)\n\
-out=fcntl.fcntl(fd,65,struct.pack('=Iqq',0,4096,0))\n\
-print(struct.unpack('=Iqq',out)[2])\n";
+        const SCRIPT: &str = r#"import fcntl,os,struct,sys
+fd=os.open(sys.argv[1],os.O_RDONLY)
+os.fsync(fd)
+for offset in range(0, os.fstat(fd).st_size, 4096):
+    out=fcntl.fcntl(fd,65,struct.pack('=Iqq',0,4096,offset))
+    print(struct.unpack('=Iqq',out)[2])
+"#;
         let output = Command::new("python3")
             .args(["-I", "-c", SCRIPT])
             .arg(path)
@@ -124,9 +126,9 @@ print(struct.unpack('=Iqq',out)[2])\n";
         }
         std::str::from_utf8(&output.stdout)
             .ok()?
-            .trim()
-            .parse()
-            .ok()
+            .lines()
+            .map(|line| line.parse().ok())
+            .collect()
     } else {
         let output = Command::new("filefrag")
             .args(["-s", "-v"])
@@ -138,16 +140,22 @@ print(struct.unpack('=Iqq',out)[2])\n";
         }
         // "   0:        0..      15:     123456..    123471:     16: ..."
         let text = String::from_utf8(output.stdout).ok()?;
-        let line = text
-            .lines()
-            .find(|line| line.trim_start().starts_with("0:"))?;
-        let physical = line.split(':').nth(2)?;
-        physical.split("..").next()?.trim().parse().ok()
+        let mut blocks = Vec::new();
+        for line in text.lines() {
+            let mut fields = line.split(':');
+            if fields.next()?.trim().parse::<usize>().is_err() {
+                continue;
+            }
+            let physical = fields.nth(1)?;
+            let start: u64 = physical.split("..").next()?.trim().parse().ok()?;
+            let count: u64 = fields.next()?.trim().parse().ok()?;
+            blocks.extend(start..start.checked_add(count)?);
+        }
+        (!blocks.is_empty()).then_some(blocks)
     }
 }
 
-/// `Some(true)` when both files start on the same physical extent; `None`
-/// when that cannot be observed here.
+/// Compare all corresponding blocks, including the tail of the file.
 fn shares(a: &Path, b: &Path) -> Option<bool> {
     Some(physical(a)? == physical(b)?)
 }
@@ -192,7 +200,7 @@ impl Probe {
     }
 }
 
-fn init(root: &Path, hash: &str, refs: &str) -> Result {
+pub(super) fn init(root: &Path, hash: &str, refs: &str) -> Result {
     fs::create_dir_all(root)?;
     git(
         root,
@@ -227,7 +235,7 @@ fn blob(root: &Path, spec: &str) -> Result<Vec<u8>> {
     Ok(git(root, &["cat-file", "blob", spec])?.stdout)
 }
 
-fn clean(root: &Path) -> Result {
+pub(super) fn clean(root: &Path) -> Result {
     let status = git(root, &["status", "--porcelain", "--untracked-files=no"])?;
     assert!(
         status.stdout.is_empty(),
@@ -623,7 +631,7 @@ fn reshare_lines(output: &Output) -> String {
 
 /// Rewrite a file with the same bytes and permissions into fresh extents.
 /// (A Git build may itself reflink identical blobs on checkout.)
-fn unshare(path: &Path) -> Result {
+pub(super) fn unshare(path: &Path) -> Result {
     let bytes = fs::read(path)?;
     let permissions = fs::metadata(path)?.permissions();
     fs::remove_file(path)?;

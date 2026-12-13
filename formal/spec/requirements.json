@@ -5487,6 +5487,42 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/perf_mega_clone_checkout.rs::directory_checks_do_not_scale_with_siblings"
     },
+    "REQ-APFS-700": {
+      "statement": "A verified primary checkout hit reads only the primary index and does not enumerate linked donors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::primary_hit_never_enumerates_linked_donors"
+    },
+    "REQ-APFS-701": {
+      "statement": "Automatic checkout can share a same-volume linked donor after five earlier off-volume registrations. Explicit off-volume pins use ordinary writes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::off_volume_roots_do_not_consume_the_four_slots"
+    },
+    "REQ-APFS-702": {
+      "statement": "Automatic checkout considers at most four same-volume donors in administrative order, skips a corrupt index and refuses a symlinked parent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::bounded_order_skips_corrupt_indexes_and_refuses_symlink_parents"
+    },
+    "REQ-APFS-703": {
+      "statement": "The checkout donor budget includes retained index file bytes, row storage and expanded version 4 path bytes across donors.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::decoded_budget_includes_rows_and_expanded_paths_across_donors"
+    },
+    "REQ-APFS-704": {
+      "statement": "If a donor changes after opening and the next has different bytes of the same size, checkout retries a verified donor before ordinary materialization.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::raced_primary_and_same_size_mismatch_retry_the_next_donor"
+    },
+    "REQ-APFS-705": {
+      "statement": "An explicit worktree add source overrides checkout.reflinkSource, which overrides a stored worktree marker. Pins are exclusive and checkout.reflink=false disables sharing.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::cli_config_and_marker_pins_are_exclusive_in_precedence_order"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",

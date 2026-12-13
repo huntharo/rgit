@@ -75,6 +75,9 @@ struct WorktreeAddArgs {
     /// Try copy-on-write when supported (also the default).
     #[arg(long)]
     cow: bool,
+    /// Pin a source worktree by path or administrative name.
+    #[arg(long)]
+    reflink_source: Option<PathBuf>,
     path: PathBuf,
     start: Option<OsString>,
 }
@@ -176,10 +179,15 @@ pub(crate) fn run(command: &WorktreeRoot, directory: &Path, out: &mut impl Write
                 WorktreeTarget::Auto(start)
             };
             let reason = bytes(&args.reason)?.map_or(&[][..], AsRef::as_ref);
-            repo.add_worktree_with(
+            let source = args
+                .reflink_source
+                .as_deref()
+                .map(|path| worktree_selector(directory, path));
+            repo.add_worktree_from(
                 &directory.join(&args.path),
                 request,
                 args.lock.then_some(reason),
+                source.as_deref(),
             )?;
         }
         WorktreeCommand::List(args) => {

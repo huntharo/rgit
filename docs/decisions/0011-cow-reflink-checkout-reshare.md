@@ -53,8 +53,9 @@ fills a fresh `O_EXCL` file. rgit then reads the clone back and compares it
 byte for byte with the exact bytes ordinary materialization would write.
 Those are the bytes after EOL, `ident`, `working-tree-encoding` and smudge or
 LFS conversion. A dirty donor, a donor with other attributes, or a donor
-edited between open and clone fails the comparison, and the entry is removed
-and written normally. After the comparison passes, the clone is an
+edited between open and clone fails the comparison. The private entry is
+removed before trying the next donor. If none verifies, rgit writes the
+ordinary bytes. After the comparison passes, the clone is an
 independent copy, so later donor edits cannot reach it.
 
 On macOS the clone inherits its donor's metadata. rgit removes inherited
@@ -66,6 +67,29 @@ found with one private probe file, and sets both timestamps to now. Linux
 Publication does not change: the temporary entry goes through the existing
 lock-then-rename checkout lifecycle (decision 0003).
 
+### Bounded selection (PWR-667)
+
+Try the main worktree and the local origin's main worktree before listing
+linked registrations. On a miss, visit linked registrations by administrative
+ID within each repository. Skip the live destination, duplicate roots and
+other volumes before admitting at most four roots total. An attempted index
+counts even when corrupt. Open each registration and index on demand, and
+reuse its view across files and checkout batches. A failed clone never
+contributes a ledger entry.
+
+The shared 256 MiB donor index budget covers file buffers, row tables and
+expanded version 4 path capacity in the [slab reader](0009-slab-index-reader.md).
+Check each allocation before growing it. Split and sparse indexes requiring
+owned expansion, unreadable indexes and over-budget donors are skipped.
+This bounds retained index storage, not all memory used by checkout.
+
+`worktree add --reflink-source=<path-or-id>` pins the source and writes
+`reflink-source` in the staged administrative directory. The marker contains
+`.` for main or `worktrees/<id>` for a linked checkout, so it follows moves.
+The CLI wins over `checkout.reflinkSource`, which wins over the recipient's
+marker. A pin selects just one donor. If that donor is off-volume or cannot
+supply verified bytes, checkout writes the file normally.
+
 ### `rgit.cowCheckout`
 
 - `auto` (default; also `true`): clone verified donors when possible and
@@ -75,7 +99,8 @@ lock-then-rename checkout lifecycle (decision 0003).
   cloned. Unsupported platforms are refused the same way.
 - `never` (also `false`): no donor lookup and no probe.
 
-Any other value is refused before any write.
+Any other value is refused before any write. When this key is unset,
+`checkout.reflink=true|auto` selects automatic mode and `false` disables it.
 
 ### `worktree reshare [--dry-run] [--verbose]`
 
@@ -179,6 +204,12 @@ conversions and cleanliness. The tests cover:
 The fixtures rewrite their starting files, because a Git build may already
 reflink identical blobs. Volumes that cannot clone skip only the sharing
 assertions, and say so.
+
+`cow_multivolume_donors.rs` (REQ-APFS-700..705) checks scan and index counts,
+the byte budget, retry after an in-place race, pin precedence, and isolation
+from corrupt indexes and symlink parents. Set `RGIT_TEST_SECOND_VOLUME` to
+a writable directory on another filesystem to run the two-volume case.
+Otherwise debug builds simulate the first volume's device ID.
 
 ### Native APFS mapping gates (PWR-174)
 
