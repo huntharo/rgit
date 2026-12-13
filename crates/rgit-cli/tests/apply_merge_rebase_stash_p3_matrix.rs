@@ -241,6 +241,7 @@ fn flowed_mail_decodes_message_and_patch() -> Result {
             "From: Writer <writer@example.invalid>\nSubject: [PATCH] update\nDate: Sat, 18 Nov 2023 13:15:00 +0000\nContent-Type: text/plain; format=flowed{params}\n\njoin \nwords\n---\ndiff --git a/page b/page\n--- a/page\n+++ b/page\n@@ -1,2 +1,2 @@\n  top\n-before\n+after\n"
         );
         let [want, got] = p.both(&["am"], mail.as_bytes(), 0)?;
+        assert_eq!(got.stdout, want.stdout);
         assert_eq!(got.stderr, want.stderr);
         assert_eq!(
             p.seed(&["log", "-1", "--format=%b"])?,

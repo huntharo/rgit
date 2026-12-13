@@ -407,17 +407,44 @@ fn fetch_with_heads(
     let mut integration_target = None;
     let mut listed = Vec::new();
     let mut found = vec![false; requested.len()];
-    let mut selected = BTreeSet::new();
+    let mut selected = BTreeMap::new();
     let mut destinations = BTreeSet::new();
     let mut rejected_tag = false;
     let mut require_ff = BTreeSet::new();
-    let bare_url = !prefetch && branch.is_none() && remote_name.is_none() && requested.is_empty();
+    let mut merge = if !prefetch && requested.is_empty() {
+        merge_candidates(repo, remote_name.as_deref(), branch)?
+    } else {
+        BTreeSet::new()
+    };
+    if !prefetch && requested.is_empty() && merge.is_empty() {
+        // Without a configured upstream, the first literal mapping is
+        // mergeable. A wildcard does not pick an arbitrary branch.
+        if specs.is_empty() {
+            merge.insert(b"HEAD".to_vec());
+        } else if let Some(source) = specs[0].literal_source() {
+            merge.insert(source.to_vec());
+        }
+    }
+    // Configured exclusions also constrain branch.merge outside the
+    // positive mappings. Every mapping shares the same exclusion list.
+    if branch.is_none()
+        && let Some(spec) = specs.first()
+    {
+        merge.retain(|name| !spec.excludes(name));
+    }
+    let follow_tags = !fetch.no_tags
+        && (if requested.is_empty() {
+            !specs.is_empty()
+        } else {
+            requested.iter().any(|spec| spec.target.is_some())
+        });
+    let tag_db = follow_tags
+        .then(|| repo.inner.local_object_database())
+        .transpose()?;
+    let mut tag_reader = tag_db.as_ref().map(crate::store::odb::ReadSession::new);
     for reference in &announced.refs {
         let Some(new) = reference.id else { continue };
-        let mut fetch_ref = requested.is_empty()
-            && !prefetch
-            && specs.is_empty()
-            && reference.name.starts_with(b"refs/heads/");
+        let mut fetch_ref = false;
         let mut targets = BTreeMap::new();
         let mut chosen = false;
         for (i, spec) in requested.iter().enumerate() {
@@ -427,6 +454,7 @@ fn fetch_with_heads(
             if let Some(capture) = spec.capture(&reference.name) {
                 found[i] = true;
                 chosen = true;
+                selected.entry(reference.name.clone()).or_insert(i);
                 if let Some(target) = spec.target {
                     targets.insert(substitute(target, capture), spec.force || fetch.force);
                 }
@@ -443,13 +471,12 @@ fn fetch_with_heads(
                 sources.push(reference);
             }
             fetch_ref = true;
-            selected.insert(reference.name.clone());
             listed.push(reference);
         }
         if !requested.is_empty() && !chosen && !reference.name.starts_with(b"refs/tags/") {
             continue;
         }
-        if bare_url && reference.name == b"HEAD" {
+        if merge.contains(&reference.name) && reference.name == b"HEAD" {
             listed.push(reference);
             sources.push(reference);
             refs.push(reference);
@@ -467,7 +494,15 @@ fn fetch_with_heads(
                     targets.insert(name, true);
                 }
             }
-            if !chosen && (integrated || (!explicit && !prefetch && !targets.is_empty())) {
+            // A configured merge source can lie outside a narrow fetch
+            // mapping. Fetch it for FETCH_HEAD without inventing a ref.
+            if merge.contains(&reference.name) && targets.is_empty() {
+                fetch_ref = true;
+            }
+            if !chosen
+                && (merge.contains(&reference.name)
+                    || (!explicit && !prefetch && !targets.is_empty()))
+            {
                 listed.push(reference);
             }
         } else if !prefetch && reference.name.starts_with(b"refs/tags/") {
@@ -484,8 +519,17 @@ fn fetch_with_heads(
                     listed.push(reference);
                 }
                 targets.entry(reference.name.clone()).or_insert(fetch.force);
-            } else if !chosen && !fetch.no_tags && !local.contains_key(&reference.name) {
-                optional_tags.push(reference);
+            } else if !chosen
+                && !local.contains_key(&reference.name)
+                && let Some(reader) = &mut tag_reader
+            {
+                // A tag created after the last fetch may point to an
+                // object we already have, even on a no-op branch fetch.
+                if reader.contains_local(reference.peeled.unwrap_or(new).oid())? {
+                    targets.insert(reference.name.clone(), false);
+                } else {
+                    optional_tags.push(reference);
+                }
             }
         }
         for (name, force) in targets {
@@ -672,14 +716,22 @@ fn fetch_with_heads(
     if !prefetch {
         // Tags followed with the fetched history are recorded after the
         // refs the request named, as Git records them.
-        if !fetch.tags && !explicit && requested.is_empty() {
+        if !requested.is_empty() {
+            listed.sort_by_key(|r| selected.get(&r.name).copied().unwrap_or(usize::MAX));
+        }
+        if follow_tags && !fetch.tags && !explicit {
+            let mut followed: BTreeSet<_> = updates.iter().map(Vec::as_slice).collect();
+            for reference in &listed {
+                followed.remove(reference.name.as_slice());
+            }
             for reference in &announced.refs {
-                if reference.name.starts_with(b"refs/tags/") && updates.contains(&reference.name) {
+                if reference.name.starts_with(b"refs/tags/")
+                    && followed.contains(reference.name.as_slice())
+                {
                     listed.push(reference);
                 }
             }
         }
-        let merge = merge_candidates(repo, remote_name.as_deref(), branch, bare_url)?;
         let mut later = Vec::new();
         for reference in listed {
             let Some(id) = reference.id else { continue };
@@ -689,7 +741,7 @@ fn fetch_with_heads(
                 for_merge: if requested.is_empty() {
                     merge.contains(&reference.name)
                 } else {
-                    selected.contains(&reference.name)
+                    selected.contains_key(&reference.name)
                 },
             };
             if entry.for_merge {
@@ -708,7 +760,7 @@ fn fetch_with_heads(
     }
     if let Some(head) = upstream_head {
         let source = match sources.as_slice() {
-            [source] if !bare_url => Some(source.name.as_slice()),
+            [source] if !requested.is_empty() => Some(source.name.as_slice()),
             [] if explicit => fetch_head
                 .iter()
                 .find(|entry| entry.for_merge)
@@ -753,13 +805,8 @@ fn merge_candidates(
     repo: &Repository,
     remote: Option<&[u8]>,
     integrate: Option<&[u8]>,
-    bare_url: bool,
 ) -> Result<BTreeSet<Vec<u8>>, Error> {
     let mut names = BTreeSet::new();
-    if bare_url {
-        names.insert(b"HEAD".to_vec());
-        return Ok(names);
-    }
     if let Some(short) = integrate {
         names.insert([b"refs/heads/".as_slice(), short].concat());
         return Ok(names);

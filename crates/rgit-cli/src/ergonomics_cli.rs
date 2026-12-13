@@ -1040,10 +1040,15 @@ pub(crate) fn branch(
     {
         let locals = args.all || !args.remotes;
         let remotes = args.all || args.remotes;
-        if args.format.is_none() && args.verbose > 0 {
-            // The engine selects and orders the rows; the verbose renderer
-            // decorates them exactly as an unfiltered listing does.
-            let repo = read()?;
+        let repo = read()?;
+        let color = args.format.is_none()
+            && args
+                .color
+                .mode(b"branch", directory, Some(&repo), overrides)?
+                .enabled();
+        if args.format.is_none() && (args.verbose > 0 || color) {
+            // Keep the selection engine's order while using the ordinary
+            // renderer for both colored and verbose listings.
             let mut order = Vec::new();
             crate::ref_format::run(
                 &repo,
@@ -1066,7 +1071,7 @@ pub(crate) fn branch(
                 patterns: &[],
                 merged: None,
                 contains: None,
-                verbose: true,
+                verbose: args.verbose > 0,
             })?;
             let mut keyed: std::collections::HashMap<Vec<u8>, _> = rows
                 .into_iter()
@@ -1083,11 +1088,7 @@ pub(crate) fn branch(
                 .split(|&byte| byte == b'\n')
                 .filter_map(|line| keyed.remove(line))
                 .collect::<Vec<_>>();
-            let color = args
-                .color
-                .mode(b"branch", directory, Some(&repo), overrides)?
-                .enabled();
-            print_branches(&repo, args, color, selected, out)?;
+            print_branches(&repo, args, color, selected, directory, overrides, out)?;
             out.flush()?;
             return Ok(0);
         }
@@ -1097,7 +1098,7 @@ pub(crate) fn branch(
             "%(if)%(HEAD)%(then)* %(else)  %(end)%(refname:lstrip=2)%(if)%(symref)%(then) -> %(symref:short)%(end)"
         };
         crate::ref_format::run(
-            &read()?,
+            &repo,
             &crate::ref_format::Listing {
                 options: None,
                 source: rgit_core::ref_format::RefSource::Branches { locals, remotes },
@@ -1140,7 +1141,7 @@ pub(crate) fn branch(
             verbose: args.verbose > 0,
         };
         let items = repo.list_branches(&options)?;
-        print_branches(&repo, args, color, items, out)?;
+        print_branches(&repo, args, color, items, directory, overrides, out)?;
         0
     } else {
         let (name, start) = match names.as_slice() {
@@ -1177,8 +1178,25 @@ fn print_branches(
     args: &BranchArgs,
     color: bool,
     items: Vec<rgit_core::BranchListing>,
+    directory: &Path,
+    overrides: &[OsString],
     out: &mut impl Write,
 ) -> Result<()> {
+    let settings = if color {
+        crate::external_git::settings(directory, Some(repo), overrides)?
+    } else {
+        Vec::new()
+    };
+    let slot = |name: &[u8], default: &[u8]| {
+        crate::external_git::setting(&settings, b"color", Some(b"branch"), name)
+            .and_then(|s| s.entry.value.as_deref())
+            .and_then(rgit_core::store::config_query::color)
+            .unwrap_or_else(|| default.to_vec())
+    };
+    let current = slot(b"current", b"\x1b[32m");
+    let local = slot(b"local", b"");
+    let remote = slot(b"remote", b"\x1b[31m");
+    let upstream = slot(b"upstream", b"\x1b[34m");
     let width = items
         .iter()
         .map(|row| display_width(&row.name))
@@ -1186,18 +1204,14 @@ fn print_branches(
         .unwrap_or(0);
     for row in items {
         out.write_all(if row.current { b"* " } else { b"  " })?;
-        let style: Option<&[u8]> = if !color {
-            None
-        } else if row.current {
-            Some(b"\x1b[32m")
-        } else if args.remotes || row.name.starts_with(b"remotes/") {
-            Some(b"\x1b[31m")
-        } else {
-            None
-        };
-        // Git pads the name inside the color span and always resets it.
-        if let Some(style) = style {
-            out.write_all(style)?;
+        if color {
+            out.write_all(if row.current {
+                &current
+            } else if row.refname.starts_with(b"refs/remotes/") {
+                &remote
+            } else {
+                &local
+            })?;
         }
         out.write_all(&row.name)?;
         if args.verbose > 0 {
@@ -1226,7 +1240,7 @@ fn print_branches(
                     if args.verbose > 1 {
                         crate::terminal::paint(
                             out,
-                            color.then_some(b"\x1b[34m".as_slice()),
+                            color.then_some(upstream.as_slice()),
                             &tracking.name,
                         )?;
                         if !detail.is_empty() {

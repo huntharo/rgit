@@ -178,7 +178,19 @@ impl Repository {
         hooks: Option<&dyn HookRunner>,
         options: AmOptions,
     ) -> Result<(), Error> {
-        self.am_with_flowed_warning(action, committer, hooks, options, || {})
+        self.am_with_progress(action, committer, hooks, options, |_| {})
+    }
+
+    /// Report the subject of each message as it enters the existing replay path.
+    pub fn am_with_progress(
+        &self,
+        action: AmAction<'_>,
+        committer: &Signature,
+        hooks: Option<&dyn HookRunner>,
+        options: AmOptions,
+        applying: impl FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        self.am_with_notifications(action, committer, hooks, options, applying, || {})
     }
 
     /// Notify the frontend when a flowed message reaches replay.
@@ -188,6 +200,19 @@ impl Repository {
         committer: &Signature,
         hooks: Option<&dyn HookRunner>,
         options: AmOptions,
+        warn: impl FnMut(),
+    ) -> Result<(), Error> {
+        self.am_with_notifications(action, committer, hooks, options, |_| {}, warn)
+    }
+
+    /// Report replay progress and flowed-mail warnings independently.
+    pub fn am_with_notifications(
+        &self,
+        action: AmAction<'_>,
+        committer: &Signature,
+        hooks: Option<&dyn HookRunner>,
+        options: AmOptions,
+        mut applying: impl FnMut(&[u8]),
         mut warn: impl FnMut(),
     ) -> Result<(), Error> {
         let local = self.patch_repository()?;
@@ -273,6 +298,9 @@ impl Repository {
         while let Some(message) = mail.get_mut(session.state.position) {
             if message.flowed && session.state.phase == Phase::Ready {
                 warn();
+            }
+            if let Some(subject) = message.message.split(|&b| b == b'\n').next() {
+                applying(subject);
             }
             session.apply(total, message)?;
         }

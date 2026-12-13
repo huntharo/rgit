@@ -1147,6 +1147,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 Some(
                     "diff"
                         | "diff-tree"
+                        | "diff-index"
                         | "show"
                         | "log"
                         | "grep"
@@ -1198,7 +1199,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             if matches!(
                 command.as_deref(),
-                Some("diff" | "diff-tree" | "show" | "log")
+                Some("diff" | "diff-tree" | "diff-index" | "show" | "log")
             ) && let Some((long, suffix)) = [("-B", "--break-rewrites"), ("-C", "--find-copies")]
                 .into_iter()
                 .find_map(|(short, long)| text.strip_prefix(short).map(|suffix| (long, suffix)))
@@ -1250,7 +1251,12 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         }
                     }
                 }
-                Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree" | "status") => {
+                Some(ref name)
+                    if matches!(
+                        name.as_str(),
+                        "diff" | "diff-tree" | "diff-index" | "status"
+                    ) =>
+                {
                     if name == "diff"
                         && let Some(value) = text
                             .strip_prefix("-U")
@@ -4700,44 +4706,50 @@ fn run_transport(
                 .map(|name| Some(name.as_slice()))
                 .chain(group.is_empty().then_some(remote));
             for target in targets {
-                let result = match transport::push_with(&repo, target, &mappings, push, &options) {
-                    Ok(result) => result,
-                    Err(error) if !group.is_empty() => {
-                        eprintln!(
-                            "error: could not push to {}: {error}",
-                            String::from_utf8_lossy(target.unwrap_or_default())
-                        );
-                        failed = true;
-                        continue;
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                if *porcelain {
-                    failed |= write_push_porcelain(out, &result)?;
-                } else {
-                    for (name, status) in result.refs {
-                        match status {
-                            PushStatus::UpToDate => {
-                                write_transport_line(out, b"up to date ", &name, b"")?
-                            }
-                            PushStatus::Accepted => write_transport_line(out, b"ok ", &name, b"")?,
-                            PushStatus::Rejected(reason) => {
-                                failed = true;
-                                write_transport_line(out, b"rejected ", &name, &reason)?;
-                            }
-                            PushStatus::Unacknowledged => {
-                                failed = true;
-                                write_transport_line(out, b"unacknowledged ", &name, b"")?;
+                let mut result =
+                    match transport::push_with(&repo, target, &mappings, push, &options) {
+                        Ok(result) => result,
+                        Err(error) if !group.is_empty() => {
+                            eprintln!(
+                                "error: could not push to {}: {error}",
+                                String::from_utf8_lossy(target.unwrap_or_default())
+                            );
+                            failed = true;
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                let additional = std::mem::take(&mut result.additional);
+                for result in std::iter::once(result).chain(additional) {
+                    if *porcelain {
+                        failed |= write_push_porcelain(out, &result)?;
+                    } else {
+                        for (name, status) in result.refs {
+                            match status {
+                                PushStatus::UpToDate => {
+                                    write_transport_line(out, b"up to date ", &name, b"")?
+                                }
+                                PushStatus::Accepted => {
+                                    write_transport_line(out, b"ok ", &name, b"")?
+                                }
+                                PushStatus::Rejected(reason) => {
+                                    failed = true;
+                                    write_transport_line(out, b"rejected ", &name, &reason)?;
+                                }
+                                PushStatus::Unacknowledged => {
+                                    failed = true;
+                                    write_transport_line(out, b"unacknowledged ", &name, b"")?;
+                                }
                             }
                         }
+                        write_tag_differences(out, &result.tags)?;
                     }
-                    write_tag_differences(out, &result.tags)?;
-                }
-                if let Some(error) = result.tracking_error {
-                    failed = true;
-                    eprintln!(
-                        "error: remote status received, but local tracking update failed: {error}"
-                    );
+                    if let Some(error) = result.tracking_error {
+                        failed = true;
+                        eprintln!(
+                            "error: remote status received, but local tracking update failed: {error}"
+                        );
+                    }
                 }
             }
             u8::from(failed)
@@ -5797,6 +5809,33 @@ mod tests {
                 &["rgit", "diff-tree", "-r", "--stdin"],
                 &["rgit", "diff-tree", "--numstat", "--exit-code", "HEAD"],
                 &["rgit", "diff-index", "--cached", "HEAD"],
+                &[
+                    "rgit",
+                    "diff-index",
+                    "--find-copies-harder",
+                    "--find-copies",
+                    "-p",
+                    "HEAD",
+                ],
+                &[
+                    "rgit",
+                    "diff-tree",
+                    "-r",
+                    "-t",
+                    "--break-rewrites",
+                    "--name-status",
+                    "HEAD",
+                ],
+                &[
+                    "rgit",
+                    "log",
+                    "--cc",
+                    "--color-moved",
+                    "--stat",
+                    "-p",
+                    "--since-as-filter=2026-01-01",
+                ],
+                &["rgit", "show", "--raw", "--binary", "--numstat"],
                 &["rgit", "diff-files", "--quiet"],
                 &[
                     "rgit",

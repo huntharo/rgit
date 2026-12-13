@@ -56,6 +56,7 @@ mod daily_workflows;
 mod diff;
 mod diff_cli;
 
+mod diff_blame_grep_encoding_p3_matrix;
 mod diff_blame_grep_p2_matrix;
 mod diff_p1_batch1;
 mod diff_p1_batch2;
@@ -155,6 +156,7 @@ mod transport_p1_batch3;
 mod transport_remote_fetch_head;
 mod transport_ssh;
 mod transport_submodule_p2_matrix;
+mod transport_submodule_refs_p3_matrix;
 mod tree_plumbing;
 
 mod tree_attrs_policy_p1_matrix;

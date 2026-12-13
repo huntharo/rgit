@@ -49,10 +49,13 @@ impl Repository {
         options: &BranchSelection<'_>,
     ) -> Result<Vec<BranchListing>, Error> {
         let (head, head_id) = self.inner.head_reference()?;
-        let refs = self.inner.query_branch_refs(|name| {
-            options.locals && name.starts_with(b"refs/heads/")
-                || options.remotes && name.starts_with(b"refs/remotes/")
-        })?;
+        let refs = self.inner.query_refs_with_targets(
+            |name| {
+                options.locals && name.starts_with(b"refs/heads/")
+                    || options.remotes && name.starts_with(b"refs/remotes/")
+            },
+            true,
+        )?;
         let mut candidates = Vec::new();
         let matches = |name: &[u8]| {
             options.patterns.is_empty()
@@ -95,7 +98,9 @@ impl Repository {
                     full.clone(),
                     reference.oid.into(),
                     head.as_deref() == Some(full.as_slice()),
-                    symbolic.map(|target| short_ref(&target).to_vec()),
+                    symbolic
+                        .filter(|_| !options.verbose || full.starts_with(b"refs/remotes/"))
+                        .map(|target| short_ref(&target).to_vec()),
                 ));
             }
         }

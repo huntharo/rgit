@@ -61,6 +61,7 @@ pub struct ContentDiff<'a> {
     pub textconv_drivers: &'a [&'a [u8]],
     pub indent_heuristic: Option<bool>,
     pub reverse_prefixes: bool,
+    pub suppress_blank_empty: bool,
     pub context: usize,
     pub inter_hunk_context: usize,
     pub function_context: bool,
@@ -82,6 +83,7 @@ impl Default for ContentDiff<'_> {
             textconv_drivers: &[],
             indent_heuristic: None,
             reverse_prefixes: false,
+            suppress_blank_empty: false,
             context: 3,
             inter_hunk_context: 0,
             function_context: false,
@@ -550,7 +552,11 @@ impl<'a> TextChanges<'a> {
                 let (tag, old, new) = op.as_tag_tuple();
                 if tag == DiffTag::Equal {
                     for line in &self.new[new] {
-                        write_line(out, b' ', line);
+                        if options.suppress_blank_empty && *line == b"\n" {
+                            out.push(b'\n');
+                        } else {
+                            write_line(out, b' ', line);
+                        }
                     }
                 } else {
                     for line in &self.old[old] {

@@ -4191,6 +4191,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/transport_submodule_p2_matrix.rs::quiet_cached_status_and_absorption_survive_deinit_and_reactivation"
     },
+    "REQ-TRANSPORT-750": {
+      "statement": "Fetch preserves explicit merge order, follows tags for mapped destinations and fetches a configured upstream outside a narrow mapping.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::tracking_merges_and_tag_following"
+    },
+    "REQ-TRANSPORT-751": {
+      "statement": "Fetch resolves symbolic sources and push checks configured destinations before publishing to each push URL.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::symbolic_sources_and_multiple_push_urls"
+    },
+    "REQ-TRANSPORT-752": {
+      "statement": "Smart HTTP fetch interoperates with reftable repositories while CGI and remote helper execution remain unavailable.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::reftable_http_and_execution_boundaries"
+    },
+    "REQ-TRANSPORT-753": {
+      "statement": "Ignored new modules require force, tracked pins remain stageable and the initial summary shows the child tip.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::ignored_modules_and_new_summary"
+    },
+    "REQ-TRANSPORT-754": {
+      "statement": "Fetch, diff, rev-list and indexed patch application preserve gitlink IDs without requiring child objects in the parent.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::uninitialized_gitlinks_are_not_parent_objects"
+    },
+    "REQ-TRANSPORT-755": {
+      "statement": "JGit v1 table records survive a ref update, reflog walks preserve repeated tips and cyclic symbolic refs fail resolution.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::jgit_table_and_reflog_cycles"
+    },
+    "REQ-TRANSPORT-756": {
+      "statement": "Branch listings apply configured current, local, remote and upstream color slots and respect command overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::branch_color_slots"
+    },
+    "REQ-TRANSPORT-757": {
+      "statement": "Notes append and copy preserve shared content and lost-found recovers dangling binary data and commits reachable only through reflogs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/transport_submodule_refs_p3_matrix.rs::notes_blob_reuse_and_lost_found"
+    },
     "REQ-TRANSPORT-900": {
       "statement": "Fetch follows ordinary object links and skips gitlinks. Incomplete history cannot replace tracking refs or FETCH_HEAD.",
       "tier": "os_oracle",
@@ -6944,6 +6992,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::binary_grep_patterns_and_threads"
+    },
+    "REQ-PARITY-750": {
+      "statement": "Index diffs classify unchanged sources and repeated destinations in patch, raw and NUL-delimited output under both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::index_copy_sources_and_destinations"
+    },
+    "REQ-PARITY-751": {
+      "statement": "Tree listings preserve type changes and include recursive directory rows on request. Rename statistics quote non-ASCII names.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::quoted_paths_type_changes_and_directory_rows"
+    },
+    "REQ-PARITY-752": {
+      "statement": "Zero-context hunks trim common edges and diff.suppressBlankEmpty removes only the prefix of empty context lines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::common_edges_and_empty_context"
+    },
+    "REQ-PARITY-753": {
+      "statement": "Binary rewrites and renames retain their metadata and configured text conversion requires an explicit raw comparison.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::binary_rewrite_rename_and_driver_refusal"
+    },
+    "REQ-PARITY-754": {
+      "statement": "Pickaxe matches literal zero, changed lines and regular expressions. Object searches select blob and subtree endpoints with both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::pickaxe_and_object_endpoints"
+    },
+    "REQ-PARITY-755": {
+      "statement": "Date filtering traverses older commits, children appear in headers and combined log patches follow the statistics.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::date_filter_and_delayed_merge_output"
+    },
+    "REQ-PARITY-756": {
+      "statement": "First-parent blame follows the mainline in both directions and case-insensitive literal grep preserves non-UTF-8 line bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::topic_parent_blame_and_byte_grep"
+    },
+    "REQ-PARITY-757": {
+      "statement": "CRLF checkout preserves rename detection, applied mail leaves a clean worktree and tar exports honor core.autocrlf.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::crlf_rename_mail_and_archive"
     },
     "REQ-PARITY-900": {
       "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
