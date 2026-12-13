@@ -32,6 +32,31 @@ pub(super) enum Connection<'a> {
     Daemon(super::daemon::Daemon<'a>),
 }
 
+pub(super) fn http_uri(url: &[u8]) -> Result<Uri, Error> {
+    let text = std::str::from_utf8(url).map_err(|_| Refusal::InvalidUrl)?;
+    let uri: Uri = text.parse().map_err(|_| Refusal::InvalidUrl)?;
+    let authority = uri.authority().ok_or(Refusal::InvalidUrl)?;
+    let path = uri.path();
+    if uri.query().is_some()
+        || text.contains(['#', '\\'])
+        || authority.host().is_empty()
+        || !path.starts_with('/')
+        || path == "/"
+        || authority.port().is_some_and(|port| port.as_u16() == 0)
+    {
+        return Err(Refusal::InvalidUrl.into());
+    }
+    let explicit_http_port = authority.as_str().ends_with(':')
+        || authority
+            .as_str()
+            .rsplit_once(':')
+            .is_some_and(|(_, port)| !port.ends_with(']') && port.parse::<u16>().is_err());
+    if authority.as_str().contains('@') || explicit_http_port {
+        return Err(Refusal::InvalidUrl.into());
+    }
+    Ok(uri)
+}
+
 impl<'a> Connection<'a> {
     pub(super) fn new(
         url: &[u8],
@@ -49,29 +74,9 @@ impl<'a> Connection<'a> {
             daemon.protocol = super::protocol_parameter(repo, options)?;
             return Ok(Self::Daemon(daemon));
         }
-        let text = std::str::from_utf8(url).map_err(|_| Refusal::InvalidUrl)?;
-        let uri: Uri = text.parse().map_err(|_| Refusal::InvalidUrl)?;
-        let authority = uri.authority().ok_or(Refusal::InvalidUrl)?;
-        let path = uri.path();
-        if uri.query().is_some()
-            || text.contains(['#', '\\'])
-            || authority.host().is_empty()
-            || !path.starts_with('/')
-            || path == "/"
-            || authority.port().is_some_and(|port| port.as_u16() == 0)
-        {
-            return Err(Refusal::InvalidUrl.into());
-        }
-        let explicit_http_port = authority.as_str().ends_with(':')
-            || authority
-                .as_str()
-                .rsplit_once(':')
-                .is_some_and(|(_, port)| !port.ends_with(']') && port.parse::<u16>().is_err());
         match mode {
             Scheme::Http | Scheme::Https => {
-                if authority.as_str().contains('@') || explicit_http_port {
-                    return Err(Refusal::InvalidUrl.into());
-                }
+                let uri = http_uri(url)?;
                 let mut http = Http::new(uri.clone(), options, mode)?;
                 http.protocol = super::protocol_parameter(repo, options)?;
                 if options.credential_runner.is_some()

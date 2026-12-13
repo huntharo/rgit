@@ -336,7 +336,7 @@ pub(crate) fn links(hash: HashKind, object: &Object) -> Result<Vec<(Oid, ObjectK
                 let kind = match entry.mode {
                     TreeMode::Tree => ObjectKind::Tree,
                     TreeMode::Gitlink => return None,
-                    _ => ObjectKind::Blob,
+                    TreeMode::File | TreeMode::Executable | TreeMode::Symlink => ObjectKind::Blob,
                 };
                 Some((entry.oid, kind))
             })
@@ -487,29 +487,35 @@ impl Connectivity {
     }
 
     fn check_cycles(&self, cancel: &Cancellation) -> Result<(), Error> {
-        let mut state = vec![0u8; self.rows.len()];
+        #[derive(Clone, Copy, PartialEq)]
+        enum Visit {
+            New,
+            Active,
+            Done,
+        }
+        let mut state = vec![Visit::New; self.rows.len()];
         let mut stack = Vec::new();
         for root in 0..self.rows.len() {
             cancel.check()?;
-            if state[root] != 0 {
+            if state[root] != Visit::New {
                 continue;
             }
-            state[root] = 1;
+            state[root] = Visit::Active;
             stack.push((root, self.rows[root].children.clone()));
             while let Some((row, children)) = stack.last_mut() {
                 let Some(edge) = children.next() else {
-                    state[*row] = 2;
+                    state[*row] = Visit::Done;
                     stack.pop();
                     continue;
                 };
                 let child = self.targets[edge as usize] as usize;
                 match state[child] {
-                    1 => return Err(Error::Protocol("cyclic pack connectivity")),
-                    0 => {
-                        state[child] = 1;
+                    Visit::Active => return Err(Error::Protocol("cyclic pack connectivity")),
+                    Visit::New => {
+                        state[child] = Visit::Active;
                         stack.push((child, self.rows[child].children.clone()));
                     }
-                    _ => {}
+                    Visit::Done => {}
                 }
             }
         }
@@ -701,4 +707,117 @@ pub(super) fn preflight(repo: &Repository) -> Result<Anchor, Error> {
     let objects = common.sub(b"objects")?;
     objects.sub(b"pack")?;
     Ok(objects)
+}
+
+#[cfg(test)]
+mod boundary_policy_matrix_audit {
+    use super::*;
+
+    #[test]
+    fn connectivity_requires_typed_complete_acyclic_edges() -> Result<(), Error> {
+        use ObjectKind::*;
+        let kinds = [Blob, Tree, Commit, Tag];
+        for hash in [HashKind::Sha1, HashKind::Sha256] {
+            let id = |byte| match hash {
+                HashKind::Sha1 => Oid::Sha1([byte; 20]),
+                HashKind::Sha256 => Oid::Sha256([byte; 32]),
+            };
+            let (a, b) = (id(1), id(2));
+            for expected in kinds {
+                for actual in kinds {
+                    for forward in [false, true] {
+                        let mut graph = Connectivity::default();
+                        let parent = (a, Tree, vec![(b, expected)]);
+                        let child = (b, actual, vec![]);
+                        let [first, last] = if forward {
+                            [parent, child]
+                        } else {
+                            [child, parent]
+                        };
+                        graph.insert(first.0, first.1, first.2)?;
+                        let result = graph.insert(last.0, last.1, last.2);
+                        if actual == expected {
+                            result?;
+                        } else {
+                            assert!(matches!(
+                                result,
+                                Err(Error::Protocol(
+                                    "pack object points to a missing or mistyped object"
+                                ))
+                            ));
+                        }
+                    }
+                }
+            }
+            for required in [false, true] {
+                for filtered in [false, true] {
+                    for cycle in [false, true] {
+                        let wants = if required {
+                            BTreeSet::from([b])
+                        } else {
+                            BTreeSet::new()
+                        };
+                        let validation = Validation {
+                            required: &[],
+                            optional: &[],
+                            boundaries: &BTreeSet::new(),
+                            previous: &BTreeSet::new(),
+                            destination: None,
+                            filter: filtered.then_some(&Filter::BlobNone),
+                            follow_seed_tags: false,
+                            wants: &wants,
+                            ancestry: None,
+                        };
+                        let result = validate_with_links(
+                            hash,
+                            &validation,
+                            &mut vec![],
+                            &Cancellation::default(),
+                            |visit| {
+                                let kind = if cycle { Tree } else { Blob };
+                                visit(a, Tree, vec![(b, kind), (b, kind)])?;
+                                if cycle {
+                                    visit(b, Tree, vec![(a, Tree)])?;
+                                }
+                                Ok(())
+                            },
+                        );
+                        if cycle {
+                            assert!(matches!(
+                                result,
+                                Err(Error::Protocol("cyclic pack connectivity"))
+                            ));
+                        } else if required || !filtered {
+                            assert!(matches!(
+                                result,
+                                Err(Error::Protocol(
+                                    "pack object points to a missing or mistyped object"
+                                ))
+                            ));
+                        } else {
+                            assert!(result.is_ok());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_staging_directory_is_never_published_or_cleaned() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let root = Anchor::open(temp.path(), crate::fsx::Root::GitDir)?;
+        let stage = PrivateDir::new(&root, "incoming-")?;
+        let path = stage.path()?;
+        std::fs::rename(&path, temp.path().join("held"))?;
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("other"), b"foreign")?;
+        assert!(
+            matches!(stage.publish(b"pack"), Err(Error::Repository(error)) if matches!(*error, crate::Error::UnsupportedCapability("transport staging directory was replaced")))
+        );
+        assert!(!temp.path().join("pack").exists());
+        assert_eq!(std::fs::read(path.join("other"))?, b"foreign");
+        Ok(())
+    }
 }
