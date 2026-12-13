@@ -304,7 +304,7 @@ fn serve_v2(
         }
         // A fetch can follow ls-refs on a long-lived connection. Resolve all
         // names and authorize the pack from one fresh fetch snapshot.
-        let refs = &list_refs(repo, cancel)?;
+        let refs = &local::list(repo, cancel)?;
         if command == b"ls-refs" {
             ls_refs(refs, &args, output)?;
         } else {
@@ -435,20 +435,6 @@ fn object_info(
         line(output, record.as_bytes())?;
     }
     Ok(())
-}
-
-fn list_refs(repo: &Repository, cancel: &Cancellation) -> Result<RemoteRefs, Error> {
-    let mut refs = local::list(repo, cancel)?;
-    let symbolic = repo.inner.query_branch_refs(|_| true)?;
-    for (reference, target) in symbolic {
-        if let Some(target) = target
-            && let Ok(index) =
-                refs.refs[1..].binary_search_by(|entry| entry.name.cmp(&reference.name))
-        {
-            refs.refs[index + 1].symref_target = Some(target);
-        }
-    }
-    Ok(refs)
 }
 
 fn ls_refs(refs: &RemoteRefs, args: &[Vec<u8>], output: &mut impl Write) -> Result<(), Error> {

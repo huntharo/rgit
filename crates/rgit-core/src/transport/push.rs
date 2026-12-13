@@ -102,6 +102,8 @@ pub struct PushOutcome {
     pub refs: BTreeMap<Vec<u8>, PushStatus>,
     pub tags: Vec<TagDifference>,
     pub tracking_error: Option<Error>,
+    /// Subsequent push URLs in configuration order. Each has its own status.
+    pub additional: Vec<PushOutcome>,
 }
 
 pub fn push(
@@ -153,6 +155,41 @@ pub fn push_with(
     crate::without_replace_objects(|| push_raw(repo, remote, refspecs, push, options, 0))
 }
 
+struct PushConfig<'a> {
+    entries: &'a [&'a crate::store::config::Entry],
+    branch: Option<Vec<u8>>,
+}
+
+impl<'a> PushConfig<'a> {
+    fn short_branch(&self) -> Option<&[u8]> {
+        self.branch.as_deref()?.strip_prefix(b"refs/heads/")
+    }
+
+    fn setting(
+        &self,
+        section: &[u8],
+        subsection: Option<&[u8]>,
+        key: &[u8],
+    ) -> Option<&'a crate::store::config::Entry> {
+        self.entries.iter().copied().rfind(|e| {
+            e.section.as_ref() == section && e.subsection.as_deref() == subsection && e.name == key
+        })
+    }
+
+    fn value(&self, section: &[u8], subsection: Option<&[u8]>, key: &[u8]) -> Option<&'a [u8]> {
+        self.setting(section, subsection, key)?.value.as_deref()
+    }
+
+    fn default_remote(&self) -> &[u8] {
+        let short = self.short_branch();
+        short
+            .and_then(|name| self.value(b"branch", Some(name), b"pushremote"))
+            .or_else(|| self.value(b"remote", None, b"pushdefault"))
+            .or_else(|| short.and_then(|name| self.value(b"branch", Some(name), b"remote")))
+            .unwrap_or(b"origin")
+    }
+}
+
 fn push_raw(
     repo: &super::TransportRepository,
     remote: Option<&[u8]>,
@@ -166,22 +203,63 @@ fn push_raw(
         return Err(Error::Protocol("submodule recursion limit"));
     }
     let (branch, _) = repo.inner.head_reference()?;
-    let short = branch
-        .as_deref()
-        .and_then(|name| name.strip_prefix(b"refs/heads/"));
     let stack = super::config_stack(Some(repo), options)?;
     let entries: Vec<_> = match &stack {
         Some(stack) => stack.iter().map(|s| &s.entry).collect(),
         None => super::configuration(repo).collect(),
     };
-    let setting = |section: &[u8], subsection: Option<&[u8]>, key: &[u8]| {
-        entries.iter().copied().rfind(|e| {
-            e.section.as_ref() == section && e.subsection.as_deref() == subsection && e.name == key
-        })
+    let config = PushConfig {
+        entries: &entries,
+        branch,
     };
-    let config = |section: &[u8], subsection: Option<&[u8]>, key: &[u8]| {
-        setting(section, subsection, key)?.value.as_deref()
-    };
+    let remote = remote.unwrap_or_else(|| config.default_remote());
+    let destinations = super::approve_all(Some(repo), remote, super::SshService::Receive, options)?;
+    if destinations.len() > 1 && (push.atomic || push.send_pack) {
+        return Err(Error::Protocol(
+            "atomic push and send-pack require a single destination",
+        ));
+    }
+    if depth != 0 {
+        for destination in &destinations {
+            if destination.named.is_none() {
+                return Err(Error::Protocol("submodule remote is missing"));
+            }
+            super::submodule_protocol(repo, &destination.url, options)?;
+        }
+    }
+    let mut results = destinations.into_iter().map(|destination| {
+        push_one(
+            repo,
+            remote,
+            refspecs,
+            push,
+            options,
+            depth,
+            destination,
+            &config,
+        )
+    });
+    let mut first = results
+        .next()
+        .ok_or(Error::Protocol("missing push URL"))??;
+    first.additional = results.collect::<Result<_, _>>()?;
+    Ok(first)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_one(
+    repo: &Repository,
+    remote: &[u8],
+    refspecs: &[PushRef<'_>],
+    push: PushOptions<'_>,
+    options: &Options,
+    depth: usize,
+    destination_info: super::Approved,
+    settings: &PushConfig<'_>,
+) -> Result<PushOutcome, Error> {
+    let branch = &settings.branch;
+    let short = settings.short_branch();
+    let entries = settings.entries;
     // Explicit push options replace the configured list. An empty config
     // value clears earlier entries, including those from lower scopes.
     let mut configured_options = Vec::new();
@@ -208,7 +286,8 @@ fn push_raw(
     };
     let includes = match push.force_if_includes {
         Some(value) => value,
-        None => setting(b"push", None, b"useforceifincludes")
+        None => settings
+            .setting(b"push", None, b"useforceifincludes")
             .map(crate::store::config::boolean)
             .transpose()?
             .unwrap_or(false),
@@ -216,7 +295,7 @@ fn push_raw(
     let signing = push
         .signed
         .map(str::as_bytes)
-        .or_else(|| config(b"push", None, b"gpgsign"))
+        .or_else(|| settings.value(b"push", None, b"gpgsign"))
         .unwrap_or(b"false");
     let if_asked = signing.eq_ignore_ascii_case(b"if-asked");
     if !if_asked
@@ -226,15 +305,11 @@ fn push_raw(
     {
         return Err(rgit_kernel::transport::Refusal::Signing.into());
     }
-    let remote = remote
-        .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"pushremote")))
-        .or_else(|| config(b"remote", None, b"pushdefault"))
-        .or_else(|| short.and_then(|name| config(b"branch", Some(name), b"remote")))
-        .unwrap_or(b"origin");
     let mirror = push.mirror
         || (!push.send_pack
             && depth == 0
-            && setting(b"remote", Some(remote), b"mirror")
+            && settings
+                .setting(b"remote", Some(remote), b"mirror")
                 .map(crate::store::config::boolean)
                 .transpose()?
                 .unwrap_or(false));
@@ -248,20 +323,14 @@ fn push_raw(
         url,
         executable,
         named,
-    } = approve(Some(repo), remote, super::SshService::Receive, options)?;
-    if depth != 0 {
-        if named.is_none() {
-            return Err(Error::Protocol("submodule remote is missing"));
-        }
-        super::submodule_protocol(repo, &url, options)?;
-    }
+    } = destination_info;
     super::quarantine::check_store(repo)?;
     let tracking = named
         .as_deref()
         // A mirror clone maps every ref to itself. A regular repository
         // using --mirror still updates its usual remote-tracking branches.
         .filter(|name| {
-            !(mirror && config(b"remote", Some(name), b"fetch") == Some(b"+refs/*:refs/*"))
+            !(mirror && settings.value(b"remote", Some(name), b"fetch") == Some(b"+refs/*:refs/*"))
         })
         .map(|name| tracking_specs(repo, name))
         .transpose()?
@@ -324,7 +393,9 @@ fn push_raw(
         let mode = if push.send_pack {
             b"matching".as_slice()
         } else {
-            config(b"push", None, b"default").unwrap_or(b"current")
+            settings
+                .value(b"push", None, b"default")
+                .unwrap_or(b"current")
         };
         matching = !push.all && mode == b"matching";
         if matching || push.all {
@@ -339,7 +410,9 @@ fn push_raw(
             let branch = branch
                 .as_deref()
                 .ok_or(Error::Protocol("push on detached HEAD requires a refspec"))?;
-            let upstream_remote = config(b"branch", short, b"remote").unwrap_or(b"origin");
+            let upstream_remote = settings
+                .value(b"branch", short, b"remote")
+                .unwrap_or(b"origin");
             let dest = match mode {
                 b"nothing" => return Err(Error::Protocol("push.default is nothing")),
                 b"current" => branch,
@@ -804,6 +877,7 @@ fn push_raw(
         refs: statuses,
         tags,
         tracking_error,
+        additional: Vec::new(),
     })
 }
 
@@ -1072,11 +1146,15 @@ fn push_modules(
                 &next,
                 depth + 1,
             )?;
-            if result.tracking_error.is_some()
-                || result
-                    .refs
-                    .values()
-                    .any(|s| !matches!(s, PushStatus::Accepted | PushStatus::UpToDate))
+            if std::iter::once(&result)
+                .chain(&result.additional)
+                .any(|result| {
+                    result.tracking_error.is_some()
+                        || result
+                            .refs
+                            .values()
+                            .any(|s| !matches!(s, PushStatus::Accepted | PushStatus::UpToDate))
+                })
             {
                 return Err(Error::Protocol("submodule push failed"));
             }

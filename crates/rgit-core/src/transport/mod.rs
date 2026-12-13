@@ -580,6 +580,18 @@ fn approve(
     service: SshService,
     options: &Options,
 ) -> Result<Approved, Error> {
+    approve_all(repo, remote, service, options)?
+        .into_iter()
+        .next()
+        .ok_or(Error::Protocol("missing transport endpoint"))
+}
+
+fn approve_all(
+    repo: Option<&Repository>,
+    remote: &[u8],
+    service: SshService,
+    options: &Options,
+) -> Result<Vec<Approved>, Error> {
     let push = service == SshService::Receive;
     validate_server_options(&options.server_options)?;
     let stack = config_stack(repo, options)?;
@@ -589,15 +601,15 @@ fn approve(
     };
     let mut general = Vec::new();
     let mut pushing = Vec::new();
-    let mut url = None;
-    let mut push_url = None;
+    let mut urls = Vec::new();
+    let mut push_urls = Vec::new();
     for &entry in &entries {
         let value = entry.value.as_deref().unwrap_or_default();
         let name = (entry.section.as_ref(), entry.name.as_slice());
         if name.0 == b"remote" && entry.subsection.as_deref() == Some(remote) {
             match name.1 {
-                b"url" if url.is_none() => url = Some(value),
-                b"pushurl" => push_url = Some(value),
+                b"url" if push || urls.is_empty() => urls.push(value),
+                b"pushurl" => push_urls.push(value),
                 _ => {}
             }
         }
@@ -620,114 +632,131 @@ fn approve(
     {
         check_hooks(repo, &[b"pre-push"])?;
     }
-    let explicit_push = push && push_url.is_some();
-    let raw = if explicit_push { push_url } else { url }.unwrap_or(remote);
-    if local::is_helper(raw) {
-        return Err(Refusal::RemoteHelper.into());
+    let named = !urls.is_empty() || !push_urls.is_empty();
+    let explicit_push = push && !push_urls.is_empty();
+    if explicit_push {
+        urls = push_urls;
+    } else if urls.is_empty() {
+        urls.push(remote);
     }
-    let mut rewritten = None;
-    if push && !explicit_push {
-        rewritten = policy::rewrite(raw, &pushing)?;
+    if urls.len() > 256 {
+        return Err(Error::Protocol("too many push URLs"));
     }
-    if rewritten.is_none() {
-        rewritten = policy::rewrite(raw, &general)?;
-    }
-    let endpoint = rewritten.as_deref().unwrap_or(raw);
-    let external_ssh = check_endpoint(endpoint, options)?;
-    check_protocol(&entries, endpoint, push)?;
-    let named = url.or(push_url).map(|_| remote.to_vec());
-    let (explicit, key): (_, &[u8]) = match service {
-        SshService::Upload => (options.upload_pack.as_ref(), b"uploadpack"),
-        SshService::Receive => (options.receive_pack.as_ref(), b"receivepack"),
-        SshService::Archive => (None, b""),
-    };
-    let mut executable = explicit.cloned();
-    if executable.is_none()
-        && named.is_some()
-        && !key.is_empty()
-        && let Some(index) = entries.iter().rposition(|entry| {
-            pack_setting(entry) && entry.subsection.as_deref() == Some(remote) && entry.name == key
-        })
-    {
-        let protected = stack
-            .as_ref()
-            .is_some_and(|settings| settings[index].protected());
-        if !protected {
-            let safe =
-                crate::store::config_stack::safe_directories(stack.as_deref().unwrap_or_default())?;
-            if !repo
-                .ok_or(Refusal::UntrustedRepository)?
-                .execution_trusted(&safe)?
-            {
-                return Err(Refusal::UntrustedRepository.into());
+    // Validate every destination before the first connection or write.
+    urls.into_iter()
+        .map(|raw| {
+            if local::is_helper(raw) {
+                return Err(Refusal::RemoteHelper.into());
             }
-        }
-        executable = Some(entries[index].value.clone().unwrap_or_default());
-    }
-    if executable.is_some() && !ssh::is_ssh(endpoint) {
-        return Err(Error::Protocol(
-            "remote pack executable overrides require SSH",
-        ));
-    }
-    if let Some(stack) = &stack {
-        let credential = options.credential_runner.is_some()
-            && matches!(
-                policy::scheme(endpoint),
-                Ok(policy::Scheme::Http | policy::Scheme::Https)
-            );
-        let safe = crate::store::config_stack::safe_directories(stack)?;
-        let mut trust = None;
-        for setting in stack {
-            let entry = &setting.entry;
-            let Some(reason) = config_refusal(entry) else {
-                continue;
+            let mut rewritten = None;
+            if push && !explicit_push {
+                rewritten = policy::rewrite(raw, &pushing)?;
+            }
+            if rewritten.is_none() {
+                rewritten = policy::rewrite(raw, &general)?;
+            }
+            let endpoint = rewritten.as_deref().unwrap_or(raw);
+            let external_ssh = check_endpoint(endpoint, options)?;
+            check_protocol(&entries, endpoint, push)?;
+            let named = named.then(|| remote.to_vec());
+            let (explicit, key): (_, &[u8]) = match service {
+                SshService::Upload => (options.upload_pack.as_ref(), b"uploadpack"),
+                SshService::Receive => (options.receive_pack.as_ref(), b"receivepack"),
+                SshService::Archive => (None, b""),
             };
-            match reason {
-                // Pack service settings are consumed only by the selected
-                // named SSH remote above. Other helpers remain forbidden.
-                Refusal::RemoteHelper if pack_setting(entry) => {}
-                Refusal::ConfigInclude => {}
-                Refusal::Hooks => {}
-                // LFS metadata has no transport action. Only the destination's
-                // conversion layer can select and authorize a driver.
-                Refusal::Filter if entry.section.as_ref() == b"lfs" || setting.protected() => {}
-                Refusal::CredentialHelper if credential => {
-                    if !setting.protected()
-                        && let Some(repo) = repo
+            let mut executable = explicit.cloned();
+            if executable.is_none()
+                && named.is_some()
+                && !key.is_empty()
+                && let Some(index) = entries.iter().rposition(|entry| {
+                    pack_setting(entry)
+                        && entry.subsection.as_deref() == Some(remote)
+                        && entry.name == key
+                })
+            {
+                let protected = stack
+                    .as_ref()
+                    .is_some_and(|settings| settings[index].protected());
+                if !protected {
+                    let safe = crate::store::config_stack::safe_directories(
+                        stack.as_deref().unwrap_or_default(),
+                    )?;
+                    if !repo
+                        .ok_or(Refusal::UntrustedRepository)?
+                        .execution_trusted(&safe)?
                     {
-                        let trusted = if let Some(trusted) = trust {
-                            trusted
-                        } else {
-                            let trusted = repo.execution_trusted(&safe)?;
-                            trust = Some(trusted);
-                            trusted
-                        };
-                        if !trusted {
-                            return Err(Refusal::UntrustedRepository.into());
-                        }
+                        return Err(Refusal::UntrustedRepository.into());
                     }
                 }
-                Refusal::CredentialHelper => {}
-                // Protected protocol allow rules feed the submodule policy.
-                Refusal::NetworkOverride
-                    if entry.section.as_ref() == b"protocol" && setting.protected() => {}
-                Refusal::ExternalSsh if entry.subsection.is_none() => {}
-                _ if matches!(
-                    setting.scope,
-                    crate::store::config_stack::Scope::System
-                        | crate::store::config_stack::Scope::Global
-                ) => {}
-                _ => return Err(reason.into()),
+                executable = Some(entries[index].value.clone().unwrap_or_default());
             }
-        }
-    } else if let Some(repo) = repo {
-        check_repository_config(repo, external_ssh, false)?;
-    }
-    Ok(Approved {
-        url: endpoint.to_vec(),
-        named,
-        executable,
-    })
+            if executable.is_some() && !ssh::is_ssh(endpoint) {
+                return Err(Error::Protocol(
+                    "remote pack executable overrides require SSH",
+                ));
+            }
+            if let Some(stack) = &stack {
+                let credential = options.credential_runner.is_some()
+                    && matches!(
+                        policy::scheme(endpoint),
+                        Ok(policy::Scheme::Http | policy::Scheme::Https)
+                    );
+                let safe = crate::store::config_stack::safe_directories(stack)?;
+                let mut trust = None;
+                for setting in stack {
+                    let entry = &setting.entry;
+                    let Some(reason) = config_refusal(entry) else {
+                        continue;
+                    };
+                    match reason {
+                        // Pack service settings are consumed only by the selected
+                        // named SSH remote above. Other helpers remain forbidden.
+                        Refusal::RemoteHelper if pack_setting(entry) => {}
+                        Refusal::ConfigInclude => {}
+                        Refusal::Hooks => {}
+                        // LFS metadata has no transport action. Only the destination's
+                        // conversion layer can select and authorize a driver.
+                        Refusal::Filter
+                            if entry.section.as_ref() == b"lfs" || setting.protected() => {}
+                        Refusal::CredentialHelper if credential => {
+                            if !setting.protected()
+                                && let Some(repo) = repo
+                            {
+                                let trusted = if let Some(trusted) = trust {
+                                    trusted
+                                } else {
+                                    let trusted = repo.execution_trusted(&safe)?;
+                                    trust = Some(trusted);
+                                    trusted
+                                };
+                                if !trusted {
+                                    return Err(Refusal::UntrustedRepository.into());
+                                }
+                            }
+                        }
+                        Refusal::CredentialHelper => {}
+                        // Protected protocol allow rules feed the submodule policy.
+                        Refusal::NetworkOverride
+                            if entry.section.as_ref() == b"protocol" && setting.protected() => {}
+                        Refusal::ExternalSsh if entry.subsection.is_none() => {}
+                        _ if matches!(
+                            setting.scope,
+                            crate::store::config_stack::Scope::System
+                                | crate::store::config_stack::Scope::Global
+                        ) => {}
+                        _ => return Err(reason.into()),
+                    }
+                }
+            } else if let Some(repo) = repo {
+                check_repository_config(repo, external_ssh, false)?;
+            }
+            Ok(Approved {
+                url: endpoint.to_vec(),
+                named,
+                executable,
+            })
+        })
+        .collect()
 }
 
 /// The name Git's `protocol.<name>.allow` uses for an approved endpoint.

@@ -79,7 +79,7 @@ impl Repository {
         skip_dangling: bool,
     ) -> Result<Vec<Reference>, Error> {
         Ok(self
-            .query_refs_impl(select, skip_dangling, false)?
+            .query_refs_with_targets(select, skip_dangling)?
             .into_iter()
             .map(|(reference, _)| reference)
             .collect())
@@ -169,18 +169,10 @@ impl Repository {
         Ok((result, defects))
     }
 
-    pub(crate) fn query_branch_refs(
-        &self,
-        select: impl Fn(&[u8]) -> bool,
-    ) -> Result<Vec<RefAndSymref>, Error> {
-        self.query_refs_impl(select, true, true)
-    }
-
-    fn query_refs_impl(
+    pub(crate) fn query_refs_with_targets(
         &self,
         select: impl Fn(&[u8]) -> bool,
         skip_dangling: bool,
-        read_symbolic: bool,
     ) -> Result<Vec<RefAndSymref>, Error> {
         let refs = RefView::open(self)?;
         let mut names: BTreeSet<_> = refs.packed.keys().cloned().collect();
@@ -208,19 +200,12 @@ impl Repository {
         }
         let mut result = Vec::new();
         for name in names.into_iter().filter(|name| select(name)) {
-            let target = match refs.follow(&name) {
+            let mut symbolic = None;
+            let target = match refs.follow_recording(&name, &mut symbolic) {
                 Ok(Some(target)) => target,
                 Ok(None) | Err(Error::MissingRef(_)) if skip_dangling => continue,
                 Ok(None) => return Err(Error::MissingRef(name)),
                 Err(error) => return Err(error),
-            };
-            let symbolic = if read_symbolic
-                && name.starts_with(b"refs/remotes/")
-                && let Some(Value::Symbolic(target)) = refs.value(&name)?
-            {
-                Some(target)
-            } else {
-                None
             };
             result.push((
                 Reference {
@@ -852,6 +837,16 @@ impl<'a> RefView<'a> {
     }
 
     fn follow(&self, name: &[u8]) -> Result<Option<PackedRef>, Error> {
+        self.follow_recording(name, &mut None)
+    }
+
+    // Capture the advertised target during resolution. Rereading the first
+    // ref separately could pair a changed target with the previous OID.
+    fn follow_recording(
+        &self,
+        name: &[u8],
+        symbolic: &mut Option<Vec<u8>>,
+    ) -> Result<Option<PackedRef>, Error> {
         let mut name = name.to_vec();
         let mut seen = BTreeSet::new();
         for _ in 0..=SYMREF_LIMIT {
@@ -862,7 +857,12 @@ impl<'a> RefView<'a> {
                 Some(Value::Direct(data)) => return Ok(Some(data)),
                 None if seen.len() == 1 => return Ok(None),
                 None => return Err(Error::MissingRef(name)),
-                Some(Value::Symbolic(target)) => name = target,
+                Some(Value::Symbolic(target)) => {
+                    if seen.len() == 1 {
+                        *symbolic = Some(target.clone());
+                    }
+                    name = target;
+                }
             }
         }
         Err(Error::Limit("symbolic reference depth"))
