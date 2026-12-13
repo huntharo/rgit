@@ -208,6 +208,21 @@ pub struct FileStat {
     pub binary_sizes: Option<(usize, usize)>,
 }
 
+/// Retain the namespace even when short labels omit refs/remotes/.
+pub struct Decoration {
+    pub label: Vec<u8>,
+    pub kind: DecorationKind,
+}
+
+#[derive(Clone, Copy)]
+pub enum DecorationKind {
+    Head,
+    Branch,
+    Remote,
+    Tag,
+    Stash,
+}
+
 pub struct HistoryEntry {
     pub id: ObjectId,
     pub abbreviation: String,
@@ -215,7 +230,7 @@ pub struct HistoryEntry {
     pub data: Vec<u8>,
     pub display_parents: Vec<ObjectId>,
     pub shallow: bool,
-    pub decorations: Vec<Vec<u8>>,
+    pub decorations: Vec<Decoration>,
     pub files: Vec<FileChange>,
     pub name_status: bool,
     pub diff: CommitDiff,
@@ -350,7 +365,7 @@ impl Repository {
                     entry.shallow = shallow;
                     entry.source = revision.to_vec();
                     entry.decorations = self
-                        .log_decorations(decorate)?
+                        .history_decorations(decorate)?
                         .remove(&id)
                         .unwrap_or_default();
                     shown.push(ShowObject::Commit(entry));
@@ -392,6 +407,7 @@ impl Repository {
         abbreviation: Option<usize>,
         similarity: crate::SimilarityOptions,
     ) -> Result<HistoryEntry, Error> {
+        let mut abbreviations = self.abbreviations(abbreviation)?;
         let (diff, files) = if style != HistoryDiff::None && parents.len() <= 1 {
             let mut changes = crate::history_filter::TreeChanges::new(self)?;
             let tree = Commit::parse(&data, self.object_hash())?.tree;
@@ -428,6 +444,7 @@ impl Repository {
                     rows,
                     &renames,
                     style,
+                    Some(&mut abbreviations),
                 )?
             }
         } else {
@@ -435,7 +452,7 @@ impl Repository {
         };
         Ok(HistoryEntry {
             id,
-            abbreviation: self.abbreviate_to(id, abbreviation)?,
+            abbreviation: abbreviations.abbreviate(id)?,
             source: Vec::new(),
             data,
             display_parents: parents,

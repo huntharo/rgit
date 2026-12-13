@@ -371,6 +371,10 @@ enum NotesCommand {
 
 #[derive(Args)]
 struct NoteInput {
+    #[arg(long, overrides_with = "no_stripspace")]
+    stripspace: bool,
+    #[arg(long)]
+    no_stripspace: bool,
     #[arg(short = 'm', conflicts_with = "files")]
     messages: Vec<OsString>,
     #[arg(short = 'F')]
@@ -1561,7 +1565,11 @@ fn notes(
             }
             parts.push(std::mem::take(&mut content));
         }
-        Ok(Some(stripspace(&parts.join(b"\n\n".as_slice()))))
+        Ok(Some(if input.no_stripspace {
+            parts.join(b"\n".as_slice())
+        } else {
+            stripspace(&parts.join(b"\n\n".as_slice()))
+        }))
     };
     match &args.command {
         Some(NotesCommand::GetRef) => {
@@ -1683,7 +1691,8 @@ fn notes(
                 .transpose()?;
             let pruned = repo.prune_notes(&name, request.as_ref())?;
             if *dry_run || *verbose {
-                for id in pruned {
+                // Git reports pruned targets in reverse object ID order.
+                for id in pruned.into_iter().rev() {
                     writeln!(out, "{id}")?;
                 }
             }

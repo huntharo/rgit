@@ -187,15 +187,27 @@ impl Repository {
                 crate::branch_query::fetch_destination(config, remote, dest)
             }
         };
-        if let Some(push) = config
-            .get(b"remote", Some(remote), b"push")
-            .and_then(|e| e.value.as_deref())
-        {
-            let push = push.strip_prefix(b"+").unwrap_or(push);
-            let mut parts = push.splitn(2, |&c| c == b':');
-            let src = parts.next().unwrap_or_default();
-            let dst = parts.next().unwrap_or(src);
-            return crate::branch_query::map_refspec(src, dst, &full)
+        // remote.<name>.push is multi-valued. A nonmatching later
+        // refspec must not mask an earlier mapping for this branch.
+        let mut pushes = config
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.section.as_ref() == b"remote"
+                    && entry.subsection.as_deref() == Some(remote)
+                    && entry.name == b"push"
+            })
+            .filter_map(|entry| entry.value.as_deref())
+            .peekable();
+        if pushes.peek().is_some() {
+            return pushes
+                .find_map(|push| {
+                    let push = push.strip_prefix(b"+").unwrap_or(push);
+                    let mut parts = push.splitn(2, |&c| c == b':');
+                    let src = parts.next().unwrap_or_default();
+                    let dst = parts.next().unwrap_or(src);
+                    crate::branch_query::map_refspec(src, dst, &full)
+                })
                 .and_then(|dst| mapped(&dst))
                 .ok_or_else(|| missing(branch));
         }

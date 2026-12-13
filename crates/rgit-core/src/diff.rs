@@ -2474,7 +2474,7 @@ pub(crate) fn render_patch(
     old: Option<&Version>,
     new: Option<&Version>,
 ) -> Result<(), Error> {
-    render_change(output, path, old, new, None)
+    render_change(output, path, old, new, None, false, None)
 }
 
 pub(crate) fn render_change(
@@ -2483,6 +2483,8 @@ pub(crate) fn render_change(
     old: Option<&Version>,
     new: Option<&Version>,
     rename: Option<&Rename>,
+    copy: bool,
+    abbreviations: Option<&mut crate::log_show::Abbreviations>,
 ) -> Result<(), Error> {
     let pair = DiffPair {
         from: rename.map_or(path, |r| &r.from),
@@ -2490,7 +2492,7 @@ pub(crate) fn render_change(
         old,
         new,
         rename,
-        copy: false,
+        copy,
         dissimilarity: None,
     };
     render_pair(
@@ -2498,7 +2500,7 @@ pub(crate) fn render_change(
         &pair,
         &ContentDiff::default(),
         PatchText::Default,
-        None,
+        abbreviations,
     )
 }
 

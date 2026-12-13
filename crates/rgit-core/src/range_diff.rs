@@ -92,6 +92,7 @@ impl Repository {
                         changes,
                         &BTreeMap::new(),
                         HistoryDiff::Patch,
+                        None,
                     )?;
                     let (text, paths) = normalize(&commit, &diff.patch);
                     bytes_left = bytes_left
