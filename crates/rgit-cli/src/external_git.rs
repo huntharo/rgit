@@ -308,7 +308,13 @@ impl RebaseLauncher<'_> {
             .ok_or("rebase exec requires a worktree")?;
         let (program, args) = crate::external_ssh::words(script)?;
         let mut child = literal_command(&program, root)?;
-        repository_env(&mut child, root, Some(self.repo), self.overrides, false)?;
+        repository_env(
+            &mut child,
+            root,
+            Some(self.repo),
+            self.overrides,
+            ChildKind::Command,
+        )?;
         child.args(args);
         Ok(child)
     }
@@ -366,7 +372,7 @@ impl<'a, W: io::Write> BisectLauncher<'a, W> {
             .split_first()
             .ok_or("bisect run requires a test command")?;
         let mut child = literal_command(program, root)?;
-        repository_env(&mut child, root, Some(repo), overrides, false)?;
+        repository_env(&mut child, root, Some(repo), overrides, ChildKind::Command)?;
         child.args(tail);
         Ok(Self { child, args, out })
     }
@@ -489,7 +495,7 @@ pub fn plugin(
         candidate.push(name);
         if let Some(program) = find(directory, &candidate) {
             let mut child = command(&program, directory)?;
-            repository_env(&mut child, directory, repo, overrides, false)?;
+            repository_env(&mut child, directory, repo, overrides, ChildKind::Plugin)?;
             return Ok(Some(exit_code(child.args(args).status()?)));
         }
     }
@@ -504,7 +510,13 @@ pub fn shell_alias(
     overrides: &[OsString],
 ) -> Result<u8> {
     let mut child = shell(directory, script, args)?;
-    repository_env(&mut child, directory, repo, overrides, true)?;
+    repository_env(
+        &mut child,
+        directory,
+        repo,
+        overrides,
+        ChildKind::ShellAlias,
+    )?;
     Ok(exit_code(child.status()?))
 }
 
@@ -677,17 +689,23 @@ fn hook_prefix(repo: &Repository, directory: &Path) -> Result<Vec<u8>> {
     Ok(prefix)
 }
 
+enum ChildKind {
+    Plugin,
+    Command,
+    ShellAlias,
+}
+
 fn repository_env(
     child: &mut Command,
     directory: &Path,
     repo: Option<&Repository>,
     overrides: &[OsString],
-    at_root: bool,
+    kind: ChildKind,
 ) -> Result<()> {
-    // Git for Windows strips selected inherited variables from children.
-    // Set explicit repository variables below, without mutating this process.
+    // Git for Windows passes the inherited environment through to external
+    // subcommands. Only apply core.unsetenvvars for repository-run children.
     #[cfg(windows)]
-    {
+    if !matches!(kind, ChildKind::Plugin) {
         let settings = settings(directory, repo, overrides)?;
         let names = setting(&settings, b"core", None, b"unsetenvvars")
             .and_then(|s| s.entry.value.as_deref())
@@ -708,7 +726,7 @@ fn repository_env(
         child.env("GIT_EXEC_PATH", dir);
     }
     if let Some(repo) = repo {
-        if at_root {
+        if matches!(kind, ChildKind::ShellAlias) {
             child.current_dir(repo.work_dir().unwrap_or_else(|| repo.git_dir()));
         }
         child.env("GIT_DIR", repo.git_dir());

@@ -3047,8 +3047,9 @@ keys. There is no manual viewer. `--no-advice` suppresses long status
 hints and the empty pathspec advice from `add`. Explicitly enabling
 `advice.addEmptyPathspec` omits the extra hint about disabling it.
 On Windows, `core.unsetenvvars` lists comma-separated inherited environment
-variables to remove when preparing repository-aware child commands. The
-default is `PERL5LIB`. Other platforms retain inherited variables.
+variables to remove for shell aliases, `bisect run` and `rebase --exec`.
+The default is `PERL5LIB`. External subcommands inherit these variables
+on all platforms, including Windows.
 Autocorrection can execute a unique
 built-in one edit away. `for-each-repo --config=<key> [--keep-going]`
 dispatches non-recursive built-ins in configuration order.

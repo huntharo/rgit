@@ -495,12 +495,8 @@ fn advice_unsetenvvars_and_trace_ancestry() -> Result {
             ])
             .output()?;
         let actual = String::from_utf8(ok(output, &["pager-probe"])?)?;
-        let expected = if cfg!(windows) {
-            "fallback-pager"
-        } else {
-            "probe-pager"
-        };
-        assert_eq!(actual.trim(), expected, "{bin}");
+        // External subcommands inherit GIT_PAGER even on Git for Windows.
+        assert_eq!(actual.trim(), "probe-pager", "{bin}");
 
         let output = command(p, bin)
             .env("GIT_TRACE2_EVENT", "1")
