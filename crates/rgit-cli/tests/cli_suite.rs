@@ -141,6 +141,8 @@ mod transport_p1_batch3;
 mod transport_remote_fetch_head;
 mod transport_ssh;
 mod tree_plumbing;
+
+mod tree_attrs_policy_p1_matrix;
 mod wave20b_audit;
 mod wave21_audit;
 mod wave22_24_audit;

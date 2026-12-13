@@ -1073,6 +1073,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     let mut flags = true;
     let mut ls_remote_short_help = None;
     let mut refreshed = false;
+    let mut attr_source = None;
     for (position, mut arg) in input.into_iter().enumerate() {
         if position == 0 || !flags {
             args.push(arg);
@@ -1105,6 +1106,9 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             flags = false;
         } else if let Some(text) = arg.to_str() {
+            if command.is_none() && text.starts_with("--attr-source=") {
+                attr_source = Some(args.len());
+            }
             // A -C after commit reuses a commit, before it changes directory.
             if command.as_deref() == Some("commit")
                 && let Some(value) = text.strip_prefix("-C")
@@ -1261,6 +1265,17 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     {
         args[index] = "-h".into();
     }
+    // Pass the global spelling through the same parser as check-attr --source.
+    if let Some(pos) = attr_source
+        && let Some(index) = subcommand_index(&args).filter(|&i| args[i] == "check-attr")
+        && let Some(value) = args[pos]
+            .to_str()
+            .and_then(|s| s.strip_prefix("--attr-source="))
+    {
+        let option = format!("--source={value}");
+        args.remove(pos);
+        args.insert(index, option.into());
+    }
     args
 }
 
@@ -1416,6 +1431,7 @@ fn dispatch() -> Result<u8> {
                             argv[i].to_str(),
                             Some(
                                 "ls-files"
+                                    | "ls-tree"
                                     | "update-index"
                                     | "cat-file"
                                     | "mktag"
@@ -1829,7 +1845,7 @@ fn run_command(
         out.flush()?;
         return Ok(code);
     }
-    if let Some(code) = ergonomics_cli::run(&cli.command, &directory, out)? {
+    if let Some(code) = ergonomics_cli::run(&cli.command, &directory, overrides, out)? {
         out.flush()?;
         return Ok(code);
     }
@@ -5394,6 +5410,7 @@ mod tests {
                 &["rgit", "branch", "-avv", "--contains", "HEAD", "topic*"],
                 &["rgit", "branch", "-u", "origin/main"],
                 &["rgit", "ls-tree", "-r", "-t", "-l", "HEAD"],
+                &["rgit", "ls-tree", "--format=%(path)", "--abbrev=8", "HEAD"],
                 &["rgit", "add", "-u"],
                 &["rgit", "checkout", "-B", "topic", "@{u}"],
                 &["rgit", "checkout", "--ours", "--", "path"],

@@ -2700,6 +2700,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/apply_p1_matrix.rs::stopped_series_abort_skip_and_continue"
     },
+    "REQ-PATH-720": {
+      "statement": "Tree listings treat wildcard characters literally, reject exclusion magic and distinguish a directory from its contents.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_attrs_policy_p1_matrix.rs::literal_selectors_and_directory_contents"
+    },
+    "REQ-PATH-721": {
+      "statement": "Formatted and NUL-delimited tree listings agree with Git in packed SHA-1 and SHA-256 repositories. Index and mktree reconstruction preserve the tree ID.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_attrs_policy_p1_matrix.rs::tree_formats_and_round_trips"
+    },
+    "REQ-PATH-722": {
+      "statement": "Tree listing depth limits apply to recursive descent and preserve output emitted before the limit.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_attrs_policy_p1_matrix.rs::tree_depth_applies_only_on_descent"
+    },
+    "REQ-PATH-723": {
+      "statement": "Attribute diagnostics honor configured, tree, worktree, index and common attribute precedence with macros and NUL-delimited input.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_attrs_policy_p1_matrix.rs::attribute_sources_precedence_macros_and_stdin"
+    },
+    "REQ-PATH-724": {
+      "statement": "A missing required clean driver refuses staging without publishing a new index. Optional drivers preserve built-in text conversion.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_attrs_policy_p1_matrix.rs::optional_and_required_filter_attributes"
+    },
+    "REQ-PATH-725": {
+      "statement": "Staging bytes, checkout bytes and EOL diagnostics match Git for forced, automatic, legacy and binary attributes with autocrlf and EOL overrides.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_attrs_policy_p1_matrix.rs::eol_projection_and_attributes_match_git"
+    },
+    "REQ-PATH-726": {
+      "statement": "Safe CRLF rejection leaves the index unchanged and UTF-16LE checkout restores CRLF after normalization.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_attrs_policy_p1_matrix.rs::safecrlf_and_utf16_conversion"
+    },
+    "REQ-PATH-727": {
+      "statement": "History subjects join CRLF paragraphs and honor UTF-8 and ISO-8859-1 output settings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/tree_attrs_policy_p1_matrix.rs::crlf_message_subjects_and_log_encoding"
+    },
     "REQ-PATH-910": {
       "statement": "Checkout-index refuses an obstructing empty directory without force and replaces it with the indexed file when forced.",
       "tier": "os_oracle",

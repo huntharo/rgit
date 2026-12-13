@@ -2,7 +2,7 @@
 use std::{borrow::Borrow, collections::BTreeMap, sync::LazyLock};
 
 use super::{
-    Error, METADATA_LIMIT, Repository,
+    Error, METADATA_LIMIT, Repository, config_stack,
     glob::{self, Pattern, RuleCache, RuleIndex},
     read_optional,
 };
@@ -78,6 +78,9 @@ impl AttributeRules {
 #[derive(Default)]
 pub(crate) struct AttributeCache {
     files: RuleCache<AttributeRules>,
+    configured: Option<(usize, std::sync::Arc<AttributeRules>)>,
+    configured_checked: bool,
+    pub(crate) ignore_case: Option<bool>,
     /// Read `.gitattributes` only from the index (`check-attr --cached`).
     pub(crate) index_only: bool,
 }
@@ -94,6 +97,65 @@ impl Repository {
 }
 
 impl AttributeCache {
+    /// Snapshot the lowest-precedence explicit source once per diagnostic.
+    /// Only protected configuration may select a file outside the worktree.
+    pub(crate) fn configure(
+        &mut self,
+        repo: &Repository,
+        setting: Option<&config_stack::Setting>,
+    ) -> Result<(), Error> {
+        let Some(setting) = setting else {
+            return Ok(());
+        };
+        let value = setting
+            .entry
+            .value
+            .as_deref()
+            .ok_or(Error::Malformed("missing core.attributesFile value"))?;
+        let bytes = if value.is_empty() {
+            None
+        } else {
+            let path = config_stack::interpolate_path(value, config_stack::home().as_deref())?;
+            let root = repo.work_dir().unwrap_or_else(|| repo.git_dir());
+            if setting.protected() && path.is_absolute() {
+                config_stack::read_file(&path, METADATA_LIMIT)?
+            } else {
+                let relative = if path.is_absolute() {
+                    path.strip_prefix(root)
+                        .map_err(|_| Error::Unsupported("core.attributesFile outside worktree"))?
+                } else {
+                    &path
+                };
+                let name = relative.as_os_str().as_encoded_bytes();
+                #[cfg(windows)]
+                let normalized: Vec<u8> = name
+                    .iter()
+                    .map(|&b| if b == b'\\' { b'/' } else { b })
+                    .collect();
+                #[cfg(windows)]
+                let name = normalized.as_slice();
+                crate::inspection::validate_path(name)?;
+                super::read_directory_file(
+                    repo.worktree_anchor().unwrap_or_else(|| repo.git_anchor()),
+                    name,
+                    METADATA_LIMIT,
+                )?
+            }
+        };
+        self.configured = bytes.map(|data| {
+            (
+                data.len(),
+                std::sync::Arc::new(AttributeRules::new(
+                    &data,
+                    self.ignore_case.unwrap_or(repo.settings().ignore_case),
+                    true,
+                )),
+            )
+        });
+        self.configured_checked = true;
+        Ok(())
+    }
+
     pub(crate) fn query(
         &mut self,
         repo: &Repository,
@@ -109,19 +171,26 @@ impl AttributeCache {
             glob::validate_path(path)?;
             path
         };
-        if repo
-            .config()
-            .get(b"core", None, b"attributesfile")
-            .is_some()
-            || repo
-                .worktree_config()
-                .is_some_and(|cfg| cfg.get(b"core", None, b"attributesfile").is_some())
+        if !self.configured_checked
+            && (repo
+                .config()
+                .get(b"core", None, b"attributesfile")
+                .is_some()
+                || repo
+                    .worktree_config()
+                    .is_some_and(|cfg| cfg.get(b"core", None, b"attributesfile").is_some()))
         {
             return Err(Error::Unsupported("core.attributesFile"));
         }
-        let fold = repo.settings().ignore_case;
+        let fold = self.ignore_case.unwrap_or(repo.settings().ignore_case);
         let mut sources = Vec::new();
         let mut byte_budget = METADATA_LIMIT;
+        if let Some((size, rules)) = &self.configured {
+            byte_budget = byte_budget
+                .checked_sub(*size)
+                .ok_or(Error::Limit("attribute metadata"))?;
+            sources.push((0, rules.clone()));
+        }
         let index_only = self.index_only;
         if repo.worktree.is_some() || index_only {
             for (parent, start) in parents(path) {
@@ -321,7 +390,7 @@ fn assignments(tail: &[u8]) -> Option<Vec<Assignment>> {
         } else {
             (field, Attribute::Set)
         };
-        if !valid_name(name) {
+        if !valid_name(name) || name.starts_with(b"builtin_") {
             return None;
         }
         result.push((name.to_vec(), attr));
