@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     num::NonZeroU32,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use rgit_kernel::{oid::HashKind, refname::validate_refname};
@@ -1438,7 +1438,7 @@ pub struct CloneReference<'a> {
 /// An opened reference repository: its absolute object directory and the
 /// commits its refs name, offered to the peer as haves.
 struct Borrowed {
-    objects: Vec<u8>,
+    objects: PathBuf,
     tips: BTreeSet<rgit_kernel::oid::Oid>,
 }
 
@@ -1453,13 +1453,16 @@ fn install_references(
         // against other writers; it is synced before any object depends on it.
         let mut contents = Vec::new();
         let mut seen = BTreeSet::new();
-        for opened in borrowed {
-            if !seen.insert(opened.objects.clone()) {
+        for opened in &borrowed {
+            // Compare canonical native paths before encoding them for the file.
+            if !seen.insert(opened.objects.as_path()) {
                 continue;
             }
-            contents.extend(crate::store::alternates::quote(&opened.objects));
+            contents.extend(crate::store::alternates::quote(
+                opened.objects.as_os_str().as_encoded_bytes(),
+            ));
             contents.push(b'\n');
-            reference_haves.extend(opened.tips);
+            reference_haves.extend(&opened.tips);
         }
         let objects = repo.inner.shared().sub(b"objects")?;
         if objects.mkdir(b"info")? {
@@ -1475,7 +1478,7 @@ fn install_references(
 /// Why a `--reference` repository could not be used, with its cause.
 #[derive(Debug)]
 struct ReferenceError {
-    path: std::path::PathBuf,
+    path: PathBuf,
     source: Error,
 }
 
@@ -1553,10 +1556,7 @@ fn borrow_store(repo: &Repository, options: &Options) -> Result<Borrowed, Error>
             tips.insert(peeled);
         }
     }
-    Ok(Borrowed {
-        objects: objects.as_os_str().as_encoded_bytes().to_vec(),
-        tips,
-    })
+    Ok(Borrowed { objects, tips })
 }
 
 pub fn clone(

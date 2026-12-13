@@ -308,11 +308,7 @@ enum WorkflowCommand {
 #[command(defer = true)]
 enum TransportCommand {
     /// Materialize missing objects reachable from a revision in a partial clone.
-    Backfill {
-        #[arg(long)]
-        no_sparse: bool,
-        revision: Option<OsString>,
-    },
+    Backfill(Box<BackfillArgs>),
     /// List references advertised by a repository.
     LsRemote(Box<LsRemoteArgs>),
     /// Clone into a new directory.
@@ -690,6 +686,13 @@ struct RebaseEmptyAndRefs {
 }
 
 #[derive(Args)]
+struct BackfillArgs {
+    #[arg(long)]
+    no_sparse: bool,
+    revision: Option<OsString>,
+}
+
+#[derive(Args)]
 struct LsRemoteArgs {
     #[command(flatten)]
     server: ServerOptions,
@@ -765,8 +768,10 @@ impl ShallowCutArgs {
     }
 }
 
+// Keep clap's generated debug frames within the 256 KiB parser stack on x86_64.
 #[derive(Args)]
-struct CloneArgs {
+#[group(skip)]
+struct CloneSourceArgs {
     #[arg(short = 's', long)]
     shared: bool,
     #[arg(short = 'o', long)]
@@ -775,6 +780,11 @@ struct CloneArgs {
     config: Vec<OsString>,
     #[arg(long, conflicts_with_all = ["branch", "mirror"])]
     revision: Option<OsString>,
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct CloneServerArgs {
     #[arg(long, overrides_with = "no_reject_shallow")]
     reject_shallow: bool,
     #[arg(long, overrides_with = "reject_shallow")]
@@ -783,6 +793,14 @@ struct CloneArgs {
     upload_pack: Option<OsString>,
     #[arg(long = "server-option")]
     server_options: Vec<OsString>,
+}
+
+#[derive(Args)]
+struct CloneArgs {
+    #[command(flatten)]
+    source: CloneSourceArgs,
+    #[command(flatten)]
+    server: CloneServerArgs,
     #[command(flatten)]
     cut: ShallowCutArgs,
     #[arg(long)]
@@ -3685,19 +3703,17 @@ fn run_transport(
     out: &mut impl Write,
 ) -> Result<Option<u8>> {
     let code = match command {
-        Command::Transport(TransportCommand::Backfill {
-            no_sparse,
-            revision,
-        }) => {
+        Command::Transport(TransportCommand::Backfill(args)) => {
             let repo = Repository::discover_history(dir)?;
-            let revision = revision
+            let revision = args
+                .revision
                 .as_deref()
                 .map(os_bytes)
                 .transpose()?
                 .unwrap_or_else(|| BStr::new(b"HEAD"));
             repo.backfill(
                 revision,
-                *no_sparse,
+                args.no_sparse,
                 &transport_options(dir, Some(overrides))?,
             )?;
             0
@@ -3716,12 +3732,8 @@ fn run_transport(
         }
         Command::Transport(TransportCommand::Clone(args)) => {
             let CloneArgs {
-                shared,
-                origin,
-                config,
-                revision,
-                reject_shallow,
-                no_reject_shallow,
+                source,
+                server,
                 remote,
                 target,
                 bare,
@@ -3729,8 +3741,6 @@ fn run_transport(
                 no_checkout,
                 no_hardlinks,
                 depth,
-                upload_pack,
-                server_options,
                 cut,
                 single_branch,
                 no_single_branch,
@@ -3796,28 +3806,30 @@ fn run_transport(
                         .map(AsRef::as_ref),
                 },
                 transport::CloneMode {
-                    shared: *shared,
-                    origin: origin
+                    shared: source.shared,
+                    origin: source
+                        .origin
                         .as_deref()
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
-                    revision: revision
+                    revision: source
+                        .revision
                         .as_deref()
                         .map(os_bytes)
                         .transpose()?
                         .map(AsRef::as_ref),
-                    config,
-                    reject_shallow: (*reject_shallow || *no_reject_shallow)
-                        .then_some(*reject_shallow),
+                    config: &source.config,
+                    reject_shallow: (server.reject_shallow || server.no_reject_shallow)
+                        .then_some(server.reject_shallow),
                     mirror: *mirror,
                     local: (*local || *no_local).then_some(*local),
                     single_branch: no_single_branch.then_some(false),
                 },
                 &ServerOptions::apply_values(
                     transport_options(dir, Some(overrides))?,
-                    upload_pack.as_deref(),
-                    server_options,
+                    server.upload_pack.as_deref(),
+                    &server.server_options,
                 )?,
             )?;
             if *recurse_submodules {
@@ -4978,6 +4990,7 @@ mod tests {
             ));
             for args in [
                 &["rgit", "status", "--porcelain=v2", "-z"][..],
+                &["rgit", "backfill", "--no-sparse", "HEAD"],
                 &[
                     "rgit",
                     "upload-pack",

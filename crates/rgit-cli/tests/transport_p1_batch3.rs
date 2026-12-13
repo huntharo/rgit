@@ -42,6 +42,10 @@ fn compare(root: &Path, args: &[&str]) -> Result {
 fn clones(root: &Path, args: &[&str]) -> Result {
     git(root, &[args, &["control"]].concat())?;
     ok(root, &[args, &["native"]].concat())?;
+    compare_clones(root)
+}
+
+fn compare_clones(root: &Path) -> Result {
     compare(
         root,
         &[
@@ -66,21 +70,28 @@ fn shared_and_reference_deduplicate_then_dissociate() -> Result {
     let tmp = fixture("sha1")?;
     let root = tmp.path();
     git(root, &["repack", "-ad"])?;
-    // C Git retains distinct spellings of a store reached via a symlink.
+    // Git for Windows uses forward slashes for --reference but can preserve
+    // the source spelling for --shared. Give the control one spelling.
     let source = dunce::canonicalize(root)?;
     let source = source.to_str().ok_or("non-UTF8 test root")?;
-    clones(
-        root,
-        &[
-            "clone",
-            "-ls",
-            "--reference",
-            source,
-            "--reference",
-            source,
-            source,
-        ],
-    )?;
+    #[cfg(windows)]
+    let normalized = source.replace('\\', "/");
+    #[cfg(windows)]
+    let reference = normalized.as_str();
+    #[cfg(not(windows))]
+    let reference = source;
+    let args = [
+        "clone",
+        "-ls",
+        "--reference",
+        reference,
+        "--reference",
+        reference,
+    ];
+    git(root, &[&args[..], &[reference, "control"]].concat())?;
+    // rgit must emit one line even with mixed separators.
+    ok(root, &[&args[..], &[source, "native"]].concat())?;
+    compare_clones(root)?;
     for name in ["control", "native"] {
         let data = fs::read_to_string(root.join(name).join(".git/objects/info/alternates"))?;
         assert_eq!(data.lines().count(), 1, "{name}: {data:?}");
