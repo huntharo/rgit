@@ -109,6 +109,8 @@ pub(crate) struct PackObjects {
     cruft: bool,
     #[arg(long, allow_negative_numbers = true)]
     depth: Option<i32>,
+    #[arg(long, allow_negative_numbers = true)]
+    compression: Option<i32>,
     #[arg(long)]
     window: Option<usize>,
     #[arg(long)]
@@ -284,9 +286,27 @@ pub(crate) fn run(
         }
         PackPlumbing::PackObjects(args) => {
             let repo = repository()?;
+            let settings = crate::external_git::settings(directory, Some(repo), overrides)?;
+            let configured =
+                |section| crate::external_git::setting(&settings, section, None, b"compression");
+            let compression = match args.compression {
+                Some(level) => Some(level),
+                None => configured(b"pack")
+                    .or_else(|| configured(b"core"))
+                    .map(|s| -> Result<i32> {
+                        let raw = s
+                            .entry
+                            .value
+                            .as_deref()
+                            .ok_or("missing compression level")?;
+                        Ok(std::str::from_utf8(raw)?.parse()?)
+                    })
+                    .transpose()?,
+            };
             let pack = repo.pack_objects(
                 io::stdin().lock(),
                 PackOptions {
+                    compression,
                     cruft: args.cruft,
                     depth: args.depth.map(|depth| depth.max(0) as u32),
                     window: args.window,

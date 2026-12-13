@@ -421,6 +421,37 @@ impl Repository {
         self.diff_report_inner(source, paths, request, false, prefix)
     }
 
+    /// Compare the published commit with its parent, independent of any
+    /// partially staged changes still in the index.
+    pub fn commit_summary(
+        &self,
+        outcome: &crate::write::CommitOutcome,
+    ) -> Result<DiffReport, Error> {
+        let base = outcome
+            .parent
+            .unwrap_or_else(|| ObjectId::empty_tree(self.object_hash()));
+        self.diff_report(
+            DiffSource::TreesById(base, outcome.tree),
+            &[],
+            &DiffRequest {
+                relative: b"",
+                pickaxe: Default::default(),
+                style: HistoryDiff::Stat,
+                renames: Some(50),
+                similarity: SimilarityOptions::default(),
+                content: ContentDiff::default(),
+                filter: &DiffFilter::default(),
+                order: Default::default(),
+                raw: true,
+                check: false,
+                submodule: crate::submodule::SubmoduleFormat::Short,
+                ignore_submodules: None,
+                combined: Combined::Dense,
+                whitespace: None,
+            },
+        )
+    }
+
     pub(crate) fn interactive_patch_report(
         &self,
         source: DiffSource<'_>,
@@ -611,7 +642,11 @@ impl Repository {
             };
             new = tree(right)?;
         } else if let TreesById(left, right) = source {
-            old = self.tree_entries_at(&common, left)?;
+            old = if left.is_empty_tree() {
+                Vec::new()
+            } else {
+                self.tree_entries_at(&common, left)?
+            };
             new = self.tree_entries_at(&common, right)?;
         } else {
             self.inspection_execution_policy()?;
@@ -1938,10 +1973,20 @@ impl<'a> WorktreeRead<'a> {
         common: &'a Anchor,
         candidates: impl IntoIterator<Item = IndexEntry>,
     ) -> Result<Self, Error> {
+        let ignorecase = repo.config_bool("core.ignorecase")?.unwrap_or(false);
+        Self::new_lazy_with_case(repo, anchor, common, ignorecase, candidates)
+    }
+
+    pub(crate) fn new_lazy_with_case(
+        repo: &'a Repository,
+        anchor: &'a Anchor,
+        common: &'a Anchor,
+        ignorecase: bool,
+        candidates: impl IntoIterator<Item = IndexEntry>,
+    ) -> Result<Self, Error> {
         let mut objects = None;
         crate::write::failpoint("inspect.before-info-read")?;
         let (exclude, attributes) = read_info_metadata(common)?;
-        let ignorecase = repo.config_bool("core.ignorecase")?.unwrap_or(false);
         let mut snapshot = MetadataSnapshot::new(ignorecase, exclude, attributes);
         snapshot.read_directory(anchor, b"")?;
         // Only `.gitattributes` rows matter; callers may pass any rows.

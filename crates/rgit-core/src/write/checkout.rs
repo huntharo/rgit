@@ -588,6 +588,27 @@ impl LocalRepository {
                 next.sort_unstable_by_key(|entry| (entry.path, entry.stage));
             }
         }
+        // Both sequences are path-sorted. Record the projected (smudged)
+        // length, leaving inode and timestamps invalid until a real refresh.
+        // A local merge can differ from its index blob.
+        if !options.merge {
+            let mut projected = checkout.projected_files().peekable();
+            for row in &mut next {
+                while projected
+                    .peek()
+                    .is_some_and(|(path, _, _)| *path < row.path)
+                {
+                    projected.next();
+                }
+                if let Some((path, leaf, data)) = projected.peek()
+                    && *path == row.path
+                    && row.oid == leaf.oid
+                    && !row.skip_worktree
+                {
+                    row.stat[9] = data.len() as u32;
+                }
+            }
+        }
         let bytes = crate::index_ext::policy::finish_with(
             &self.store,
             &self.git,

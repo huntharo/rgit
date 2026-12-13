@@ -5085,6 +5085,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/index_odb_tree_p2_matrix.rs::ambiguous_revision_and_filename_require_separator"
     },
+    "REQ-IDX-750": {
+      "statement": "Prefix overlays reject duplicate names without changing staged entries and two-tree merges project directory and file replacements in both directions.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_checkout_commit_cli_p3_matrix.rs::read_tree_overlay_and_directory_transitions"
+    },
+    "REQ-IDX-751": {
+      "statement": "Literal dash operands and ordered exclusion lists select the same paths as Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_checkout_commit_cli_p3_matrix.rs::literal_dash_and_exclusion_sources"
+    },
+    "REQ-IDX-752": {
+      "statement": "Relative Git and worktree paths select the correct checkout, record the projected size and preserve local edits on a conflicting switch.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_checkout_commit_cli_p3_matrix.rs::checkout_switch_refreshes_stat_with_relative_git_dir"
+    },
+    "REQ-IDX-753": {
+      "statement": "Update stages a tracked type change, all stages additions and removals, and case-folded status matches Git.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_checkout_commit_cli_p3_matrix.rs::update_type_all_and_case_folding"
+    },
+    "REQ-IDX-754": {
+      "statement": "Patch commits retain previously staged content and leave declined changes unstaged. Commit summaries report published changes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_checkout_commit_cli_p3_matrix.rs::patch_selection_and_published_summary"
+    },
+    "REQ-IDX-755": {
+      "statement": "An unsupported post-merge or post-index-change hook stops publication without running or retaining the index lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_checkout_commit_cli_p3_matrix.rs::refuse_hooks_before_index_or_merge_publication"
+    },
+    "REQ-IDX-756": {
+      "statement": "Pack encoding honors compression levels and rejects invalid ones, repacked objects remain readable and cyclic delta lookup fails.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_checkout_commit_cli_p3_matrix.rs::pack_levels_repack_lookup_and_cycles"
+    },
+    "REQ-IDX-757": {
+      "statement": "Advice controls, core.unsetenvvars values and Trace2 event ordering follow Git's command-line contract.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/index_checkout_commit_cli_p3_matrix.rs::advice_unsetenvvars_and_trace_ancestry"
+    },
     "REQ-IDX-900": {
       "statement": "Dry-run and actual read-tree merges detect dirty paths and untracked obstructions, project file-directory replacements and leave C Git-compatible conflict stages.",
       "tier": "os_oracle",

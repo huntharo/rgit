@@ -71,6 +71,7 @@ mod graph;
 mod history;
 mod history_diff_ergonomics;
 mod history_search_autosquash;
+mod index_checkout_commit_cli_p3_matrix;
 mod index_p0_matrix;
 mod index_p1_matrix;
 

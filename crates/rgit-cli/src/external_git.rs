@@ -684,6 +684,20 @@ fn repository_env(
     overrides: &[OsString],
     at_root: bool,
 ) -> Result<()> {
+    // Git for Windows strips selected inherited variables from children.
+    // Set explicit repository variables below, without mutating this process.
+    #[cfg(windows)]
+    {
+        let settings = settings(directory, repo, overrides)?;
+        let names = setting(&settings, b"core", None, b"unsetenvvars")
+            .and_then(|s| s.entry.value.as_deref())
+            .unwrap_or(b"PERL5LIB");
+        for name in std::str::from_utf8(names)?.split(',').map(str::trim) {
+            if !name.is_empty() && !name.contains(['=', '\0']) {
+                child.env_remove(name);
+            }
+        }
+    }
     let search = search_path(directory);
     if !search.is_empty() {
         child.env("PATH", env::join_paths(&search)?);
@@ -929,7 +943,18 @@ impl Hooks {
         };
         let mut paths = std::collections::BTreeMap::new();
         for hook in names {
+            use rgit_core::write::Hook;
             let path = base.join(hook.name());
+            if matches!(hook, Hook::PostMerge | Hook::PostIndexChange) {
+                // Git for Windows also recognizes extensionless hook scripts.
+                if executable(&path)
+                    || (cfg!(windows)
+                        && (path.is_file() || executable(&path.with_extension("exe"))))
+                {
+                    return Err(format!("unsupported {} hook", hook.name()).into());
+                }
+                continue;
+            }
             if executable(&path) {
                 paths.insert(hook.name(), path);
             }

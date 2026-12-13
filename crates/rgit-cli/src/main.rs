@@ -1802,6 +1802,36 @@ fn run_configured(cli: Cli, out: &mut impl Write, err: &mut impl Write) -> Resul
             let _ = QUOTE_HIGH.set(value.entry.boolean()?);
         }
     }
+    if matches!(
+        cli.command,
+        Command::Workflow(
+            WorkflowCommand::Add(_)
+                | WorkflowCommand::Checkout(_)
+                | WorkflowCommand::Commit(_)
+                | WorkflowCommand::Merge(_)
+                | WorkflowCommand::Rebase(_)
+                | WorkflowCommand::CherryPick(_)
+                | WorkflowCommand::Revert(_)
+        ) | Command::Reset(_)
+            | Command::Switch(_)
+            | Command::Daily(
+                daily::DailyCommand::Rm(_)
+                    | daily::DailyCommand::Mv(_)
+                    | daily::DailyCommand::Restore(_)
+            )
+            | Command::TreePlumbing(
+                tree_plumbing_cli::TreePlumbingCommand::ReadTree(_)
+                    | tree_plumbing_cli::TreePlumbingCommand::UpdateIndex(_)
+            )
+    ) && let Some(repo) = external_git::discover(&directory)?
+    {
+        external_git::Hooks::new(
+            &repo,
+            &directory,
+            &cli.options.config_overrides,
+            &[rgit_core::write::Hook::PostIndexChange],
+        )?;
+    }
     let start = directory.clone();
     let overrides = cli.options.config_overrides.clone();
     transport::with_promisor_options(
@@ -2651,17 +2681,20 @@ fn run_command(
             if !resolved && !patch && paths.is_empty() && !update && !all {
                 writeln!(err, "Nothing specified, nothing added.")?;
                 let settings = external_git::settings(&directory, Some(&repo), overrides)?;
+                let advice = external_git::setting(&settings, b"advice", None, b"addemptypathspec");
                 if !cli.options.no_advice
-                    && external_git::setting(&settings, b"advice", None, b"addemptypathspec")
+                    && advice
                         .map(|s| s.entry.boolean())
                         .transpose()?
                         .unwrap_or(true)
                 {
                     writeln!(err, "hint: Maybe you wanted to say 'git add .'?")?;
-                    writeln!(
-                        err,
-                        r#"hint: Disable this message with "git config set advice.addEmptyPathspec false""#
-                    )?;
+                    if advice.is_none() {
+                        writeln!(
+                            err,
+                            r#"hint: Disable this message with "git config set advice.addEmptyPathspec false""#
+                        )?;
+                    }
                 }
                 return Ok(0);
             }
@@ -2810,8 +2843,11 @@ fn run_command(
                 None
             };
             let paths = file.read(&directory, &paths, conflict)?;
-            if interactive || patch {
+            if interactive && !patch {
                 return Err("interactive commit is unsupported".into());
+            }
+            if patch && (include || only || all || fixup.is_some() || squash.is_some()) {
+                return Err("cannot combine --patch with another commit selection".into());
             }
             if all && (include || only || !paths.is_empty()) {
                 return Err("cannot combine -a with paths, --include or --only".into());
@@ -2827,7 +2863,10 @@ fn run_command(
             if paths.is_empty() && (include || (only && !amend && !allow_empty)) {
                 return Err("No paths with --include/--only does not make sense.".into());
             }
-            let specs = if paths.is_empty() && only {
+            // Patch pathspecs limit hunk selection, not the subsequent commit.
+            let specs = if patch {
+                Vec::new()
+            } else if paths.is_empty() && only {
                 // --only --amend without operands reuses HEAD's tree. A
                 // negative match-all selects no worktree paths.
                 vec![b":(exclude).".to_vec()]
@@ -2873,6 +2912,17 @@ fn run_command(
                 runner: &runner,
                 no_verify,
             });
+            if patch {
+                patch_cli::interactive(
+                    &repo,
+                    &directory,
+                    &paths,
+                    rgit_core::DiffSource::IndexToWorktree,
+                    rgit_core::write::ApplyTarget::Index,
+                    false,
+                    out,
+                )?;
+            }
             let selection = rgit_core::write::CommitSelection {
                 all,
                 paths: &specs,
@@ -2912,7 +2962,7 @@ fn run_command(
                 )));
                 return Err(pathspec_no_match(error, &specs, &paths, false));
             }
-            if (amend || !specs.is_empty())
+            if (patch || amend || !specs.is_empty())
                 && matches!(result, Err(rgit_core::Error::NothingToCommit))
             {
                 return Ok(1);
@@ -2933,6 +2983,15 @@ fn run_command(
                 let subject = message.split(|&byte| byte == b'\n').next().unwrap_or(b"");
                 out.write_all(subject)?;
                 out.write_all(b"\n")?;
+                // Publication has succeeded. A display failure must not
+                // report a failed commit to the caller.
+                match repo.commit_summary(&outcome) {
+                    Ok(report) => {
+                        pretty::shortstat(out, &report.diff.stats)?;
+                        diff_cli::write_summary(out, &report.raw)?;
+                    }
+                    Err(error) => writeln!(err, "warning: cannot summarize commit: {error}")?,
+                }
             }
         }
         Command::Metadata(_) | Command::RevList(_) | Command::SparseCheckout { .. } => {
