@@ -26,8 +26,8 @@ use rgit_core::diff_options::{WordSegment, word_segments};
 #[derive(Args)]
 #[group(skip)]
 pub(crate) struct SimilarityArgs {
-    #[arg(long, num_args = 0..=1, default_missing_value = "50%", require_equals = true, overrides_with = "find_copies")]
-    find_copies: Option<String>,
+    #[arg(long, num_args = 0..=1, default_missing_value = "50%", require_equals = true)]
+    find_copies: Vec<String>,
     #[arg(long)]
     find_copies_harder: bool,
     #[arg(long, num_args = 0..=1, default_missing_value = "/", require_equals = true, overrides_with = "break_rewrites")]
@@ -54,10 +54,11 @@ impl SimilarityArgs {
         Ok(SimilarityOptions {
             copies: self
                 .find_copies
-                .as_deref()
+                .last()
+                .map(String::as_str)
                 .map(rename_threshold)
                 .transpose()?,
-            copies_harder: self.find_copies_harder,
+            copies_harder: self.find_copies_harder || self.find_copies.len() > 1,
             rewrites,
         })
     }
@@ -97,6 +98,8 @@ struct DiffSearch {
     pickaxe: Option<OsString>,
     #[arg(short = 'G')]
     pickaxe_lines: Option<OsString>,
+    #[arg(long, conflicts_with_all=["pickaxe","pickaxe_lines","pickaxe_all"])]
+    find_object: Option<OsString>,
     #[arg(long, requires = "pickaxe")]
     pickaxe_regex: bool,
     #[arg(long)]
@@ -369,6 +372,7 @@ impl DiffArgs {
                     .map(os_bytes)
                     .transpose()?
                     .map(AsRef::as_ref),
+                object: None,
                 regex: self.search.pickaxe_regex,
                 all: self.search.pickaxe_all,
             },
@@ -407,6 +411,7 @@ impl DiffArgs {
                 indent_heuristic: (self.extra.indent_heuristic || self.extra.no_indent_heuristic)
                     .then_some(self.extra.indent_heuristic),
                 reverse_prefixes: self.extra.reverse,
+                suppress_blank_empty: false,
                 context: self.content.unified.unwrap_or(3),
                 inter_hunk_context: self.search.inter_hunk_context.unwrap_or(0),
                 function_context: self.search.function_context,
@@ -450,6 +455,13 @@ impl DiffArgs {
         } else {
             Some(Repository::discover_history(directory)?)
         };
+        if let Some(value) = self.search.find_object.as_deref() {
+            request.pickaxe.object = Some(
+                repo.as_ref()
+                    .ok_or("--find-object requires a repository")?
+                    .resolve(os_bytes(value)?)?,
+            );
+        }
         let settings = crate::external_git::settings(directory, repo.as_ref(), overrides)?;
         let textconv_drivers: Vec<_> = settings
             .iter()
@@ -471,6 +483,9 @@ impl DiffArgs {
                 rgit_core::store::config_query::parse_integer(value)?,
             )?)
         };
+        if let Some(entry) = setting(b"suppressblankempty") {
+            request.content.suppress_blank_empty = entry.boolean()?;
+        }
         if self.content.unified.is_none() {
             request.content.context = context(b"context", 3)?;
         }
@@ -689,9 +704,6 @@ impl DiffArgs {
                 }
             };
             let paths = investigation::pathspecs(repo, directory, &self.selection.paths)?;
-            if let Some(depth) = self.extra.max_depth.filter(|&d| d >= 0) {
-                return self.depth_diff(repo, source, &paths, depth, out);
-            }
             let source = if self.extra.reverse {
                 match source {
                     DiffSource::Trees(a, b) => DiffSource::Trees(b, a),
@@ -705,6 +717,14 @@ impl DiffArgs {
             } else {
                 source
             };
+            let depth = self.extra.max_depth.filter(|&d| d >= 0);
+            if depth.is_some()
+                || (request.pickaxe.object.is_some()
+                    && matches!(source, DiffSource::Trees(..) | DiffSource::TreesById(..))
+                    && (self.output.name_only || self.output.name_status))
+            {
+                return self.tree_listing(repo, source, &paths, depth.unwrap_or(-1), &request, out);
+            }
             let report = repo.diff_report(source, &paths, &request)?;
             let patch_report = also_patch
                 .then(|| {
@@ -820,12 +840,13 @@ impl DiffArgs {
         })
     }
 
-    fn depth_diff(
+    fn tree_listing(
         &self,
         repo: &Repository,
         source: DiffSource<'_>,
         paths: &[Vec<u8>],
         depth: i32,
+        request: &DiffRequest<'_>,
         out: &mut impl Write,
     ) -> Result<u8> {
         use rgit_core::diff_plumbing::{TreeDiffInput, TreeDiffOptions};
@@ -853,6 +874,10 @@ impl DiffArgs {
                 &TreeDiffOptions {
                     recursive: true,
                     max_depth: crate::tree_plumbing_cli::depth_limit(depth, paths)?,
+                    find_object: request.pickaxe.object,
+                    show_trees: request.pickaxe.object.is_some(),
+                    renames: request.renames.filter(|_| request.pickaxe.object.is_some()),
+                    similarity: request.similarity,
                     paths,
                     ..Default::default()
                 },
@@ -862,6 +887,9 @@ impl DiffArgs {
             for row in &rows {
                 if self.output.name_status {
                     status(out, row.status, row.similarity, self.output.nul)?;
+                    if let Some(from) = &row.from {
+                        path_field(out, from, self.output.nul)?;
+                    }
                 }
                 write_entry_path(out, &row.path, self.output.nul, false)?;
             }
@@ -1103,8 +1131,11 @@ impl DiffArgs {
             };
             write_entry_path(out, old, true, false)?;
             write_entry_path(out, new, true, false)?;
+        } else if self.output.nul {
+            write_entry_path(out, &stat.path, true, false)?;
         } else {
-            write_entry_path(out, &stat.path, self.output.nul, false)?;
+            pretty::stat_path(out, stat.from.as_deref(), &stat.path)?;
+            out.write_all(b"\n")?;
         }
         Ok(())
     }
@@ -1117,6 +1148,10 @@ impl DiffArgs {
 struct PatchColor {
     mode: ColorMoved,
     mask: u8,
+}
+
+pub(crate) fn history_patch(out: &mut impl Write, patch: &[u8], mode: ColorMoved) -> Result<()> {
+    colored_patch(out, patch, PatchColor { mode, mask: 1 })
 }
 
 fn colored_patch(out: &mut impl Write, patch: &[u8], moved: PatchColor) -> Result<()> {
@@ -1261,7 +1296,7 @@ pub(crate) fn write_summary(out: &mut impl Write, rows: &[RawDiff]) -> Result<()
                 } else {
                     b" copy "
                 })?;
-                out.write_all(&rgit_core::rename_stat_path(from, &row.path))?;
+                pretty::stat_path(out, Some(from), &row.path)?;
                 writeln!(out, " ({}%)", row.similarity.unwrap_or(100))?;
                 if let (Some(old), Some(new)) = (old_mode, new_mode)
                     && old != new

@@ -68,12 +68,24 @@ struct LogSearch {
     pickaxe: Option<OsString>,
     #[arg(short = 'G')]
     pickaxe_lines: Option<OsString>,
+    #[arg(long, conflicts_with_all=["pickaxe","pickaxe_lines","pickaxe_all"])]
+    find_object: Option<OsString>,
     #[arg(long, requires = "pickaxe")]
     pickaxe_regex: bool,
     #[arg(short = 'L', value_name = "START,END:FILE")]
     line_trace: Option<OsString>,
     #[arg(long)]
     pickaxe_all: bool,
+    #[arg(short = 't')]
+    show_trees: bool,
+    #[arg(long)]
+    children: bool,
+    #[arg(long, conflicts_with = "remerge_diff")]
+    cc: bool,
+    #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="default",overrides_with="no_color_moved")]
+    color_moved: Option<String>,
+    #[arg(long, overrides_with = "color_moved")]
+    no_color_moved: bool,
     #[arg(long)]
     follow: bool,
 }
@@ -100,7 +112,7 @@ pub struct Log {
     notes: pretty::NotesArgs,
     #[command(flatten)]
     order: LogOrder,
-    #[arg(long, group = "log_diff")]
+    #[arg(long, conflicts_with_all=["no_patch","name_only","name_status"])]
     stat: bool,
     #[arg(short = 'p', long, group = "log_diff")]
     patch: bool,
@@ -129,16 +141,20 @@ pub struct Log {
 pub struct Show {
     #[arg(long)]
     remerge_diff: bool,
+    #[arg(long,conflicts_with_all=["no_patch","shortstat","name_only","name_status","remerge_diff"])]
+    pub(crate) binary: bool,
+    #[arg(long,conflicts_with_all=["no_patch","shortstat","name_only","name_status","remerge_diff"])]
+    pub(crate) raw: bool,
     #[arg(long)]
     show_signature: bool,
     #[command(flatten)]
-    pretty: pretty::PrettyArgs,
+    pub(crate) pretty: pretty::PrettyArgs,
     #[command(flatten)]
     notes: pretty::NotesArgs,
     #[arg(long, group = "show_diff")]
-    stat: bool,
+    pub(crate) stat: bool,
     #[arg(long, group = "show_diff")]
-    numstat: bool,
+    pub(crate) numstat: bool,
     #[arg(long, group = "show_diff")]
     shortstat: bool,
     #[arg(long, group = "show_diff")]
@@ -146,7 +162,7 @@ pub struct Show {
     #[arg(long, group = "show_diff")]
     name_status: bool,
     #[command(flatten)]
-    similarity: crate::diff_cli::SimilarityArgs,
+    pub(crate) similarity: crate::diff_cli::SimilarityArgs,
     #[arg(short = 's', long, group = "show_diff")]
     no_patch: bool,
     #[arg(default_value = "HEAD")]
@@ -435,6 +451,7 @@ pub fn run(
                     || args.name_only
                     || args.name_status
                     || search.line_trace.is_some()
+                    || search.find_object.is_some()
                     || search.pickaxe.is_some()
                     || search.pickaxe_lines.is_some()
                     || args.filters.active()
@@ -497,13 +514,17 @@ pub fn run(
                     Ok(LineTrace::new(path, &input[..colon])?)
                 })
                 .transpose()?;
-            let diff = if args.stat {
+            let diff = if args.stat && args.patch {
+                HistoryDiff::StatPatch
+            } else if args.stat {
                 HistoryDiff::Stat
             } else if args.name_only {
                 HistoryDiff::NameOnly
             } else if args.name_status {
                 HistoryDiff::NameStatus
-            } else if args.patch || (args.remerge_diff || line_trace.is_some()) && !args.no_patch {
+            } else if args.patch
+                || (search.cc || args.remerge_diff || line_trace.is_some()) && !args.no_patch
+            {
                 HistoryDiff::Patch
             } else {
                 HistoryDiff::None
@@ -545,6 +566,12 @@ pub fn run(
                     similarity: args.similarity.options()?,
                     graph: args.graph,
                     show_pulls: args.selection.show_pulls,
+                    find_object: search
+                        .find_object
+                        .as_deref()
+                        .map(|arg| -> Result<_> { Ok(repo.resolve(os_bytes(arg)?)?) })
+                        .transpose()?,
+                    show_trees: search.show_trees,
                     pickaxe: search
                         .pickaxe
                         .as_deref()
@@ -566,6 +593,22 @@ pub fn run(
                 },
                 Some(format.mailmap()),
             )?;
+            if search.children {
+                format.index_children(&history);
+            }
+            if search.no_color_moved {
+                format.moved = Default::default();
+            } else if let Some(mode) = &search.color_moved {
+                format.moved = rgit_core::diff_options::moved::ColorMoved::parse(mode.as_bytes())?;
+            }
+            if search.cc {
+                for entry in &mut history {
+                    if entry.display_parents.len() >= 2 {
+                        entry.diff =
+                            repo.combined_history_diff(entry, &paths, diff, args.pretty.abbrev)?;
+                    }
+                }
+            }
             if args.remerge_diff && diff == HistoryDiff::Patch {
                 for entry in &mut history {
                     if entry.display_parents.len() >= 2
@@ -603,7 +646,9 @@ pub fn run(
             let repo = Repository::discover_history(directory)?;
             let mut format = args.pretty.format(&repo, directory, overrides, false)?;
             format.load_notes(&args.notes, &args.pretty, directory, overrides)?;
-            let diff = if args.stat || args.shortstat || args.numstat {
+            let diff = if args.binary || args.raw {
+                HistoryDiff::None
+            } else if args.stat || args.shortstat || args.numstat {
                 HistoryDiff::Stat
             } else if args.name_only {
                 HistoryDiff::NameOnly
@@ -661,6 +706,18 @@ pub fn run(
                 },
                 &mut verifier,
             )?;
+            if args.binary || args.raw {
+                for object in &shown {
+                    if let rgit_core::log_show::ShowObject::Commit(entry) = object {
+                        crate::tree_plumbing_cli::show_pairs(
+                            &repo,
+                            rgit_core::BStr::new(entry.id.to_string().as_bytes()),
+                            args,
+                            &mut output,
+                        )?;
+                    }
+                }
+            }
             out.write_all(&output)?;
         }
         Command::Daily(DailyCommand::Tag(args)) => {

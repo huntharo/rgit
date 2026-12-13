@@ -1140,6 +1140,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                 Some(
                     "diff"
                         | "diff-tree"
+                        | "diff-index"
                         | "show"
                         | "log"
                         | "grep"
@@ -1191,7 +1192,7 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
             }
             if matches!(
                 command.as_deref(),
-                Some("diff" | "diff-tree" | "show" | "log")
+                Some("diff" | "diff-tree" | "diff-index" | "show" | "log")
             ) && let Some((long, suffix)) = [("-B", "--break-rewrites"), ("-C", "--find-copies")]
                 .into_iter()
                 .find_map(|(short, long)| text.strip_prefix(short).map(|suffix| (long, suffix)))
@@ -1243,7 +1244,12 @@ fn normalize_args(input: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
                         }
                     }
                 }
-                Some(ref name) if matches!(name.as_str(), "diff" | "diff-tree" | "status") => {
+                Some(ref name)
+                    if matches!(
+                        name.as_str(),
+                        "diff" | "diff-tree" | "diff-index" | "status"
+                    ) =>
+                {
                     if name == "diff"
                         && let Some(value) = text
                             .strip_prefix("-U")
@@ -5833,6 +5839,33 @@ mod tests {
                 &["rgit", "diff-tree", "-r", "--stdin"],
                 &["rgit", "diff-tree", "--numstat", "--exit-code", "HEAD"],
                 &["rgit", "diff-index", "--cached", "HEAD"],
+                &[
+                    "rgit",
+                    "diff-index",
+                    "--find-copies-harder",
+                    "--find-copies",
+                    "-p",
+                    "HEAD",
+                ],
+                &[
+                    "rgit",
+                    "diff-tree",
+                    "-r",
+                    "-t",
+                    "--break-rewrites",
+                    "--name-status",
+                    "HEAD",
+                ],
+                &[
+                    "rgit",
+                    "log",
+                    "--cc",
+                    "--color-moved",
+                    "--stat",
+                    "-p",
+                    "--since-as-filter=2026-01-01",
+                ],
+                &["rgit", "show", "--raw", "--binary", "--numstat"],
                 &["rgit", "diff-files", "--quiet"],
                 &[
                     "rgit",

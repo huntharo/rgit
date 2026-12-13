@@ -38,6 +38,8 @@ pub struct FilterOptions {
     pub invert_grep: bool,
     pub all_match: bool,
     pub since: Option<i64>,
+    /// Lower bound applied at emission only, even across clock skew.
+    pub since_as_filter: Option<i64>,
     pub until: Option<i64>,
 }
 
@@ -49,6 +51,7 @@ pub(crate) struct Filter {
     invert: bool,
     all_match: bool,
     since: Option<i64>,
+    since_as_filter: Option<i64>,
     until: Option<i64>,
     work: usize,
     states: Vec<bool>,
@@ -70,6 +73,7 @@ impl FilterOptions {
             invert: self.invert_grep,
             all_match: self.all_match,
             since: self.since,
+            since_as_filter: self.since_as_filter,
             until: self.until,
             work: 512 * 1024 * 1024,
             states: Vec::new(),
@@ -87,8 +91,9 @@ impl Filter {
         self.since.is_some_and(|since| time < since)
     }
 
-    pub(crate) fn within_upper_bound(&self, time: i64) -> bool {
-        self.until.is_none_or(|until| time <= until)
+    pub(crate) fn within_date_filter(&self, time: i64) -> bool {
+        self.since_as_filter.is_none_or(|since| time >= since)
+            && self.until.is_none_or(|until| time <= until)
     }
 
     pub(crate) fn matches(&mut self, commit: &Commit<'_>) -> Result<bool, Error> {
@@ -225,6 +230,15 @@ impl TreeChanges {
         after: ObjectId,
         specs: &crate::pathspec::Pathspecs<'_>,
     ) -> Result<Changes, Error> {
+        self.between_listing(before, after, specs, false)
+    }
+    fn between_listing(
+        &mut self,
+        before: Option<ObjectId>,
+        after: ObjectId,
+        specs: &crate::pathspec::Pathspecs<'_>,
+        trees: bool,
+    ) -> Result<Changes, Error> {
         let hash = after.kind();
         let mut changes = Changes::new();
         let mut pending = vec![(Vec::new(), before, Some(after))];
@@ -266,8 +280,9 @@ impl TreeChanges {
                 if !allowed {
                     continue;
                 }
-                let [old, new] = pair
-                    .map(|row| row.filter(|(_, mode)| *mode != rgit_kernel::tree::TreeMode::Tree));
+                let [old, new] = pair.map(|row| {
+                    row.filter(|(_, mode)| trees || *mode != rgit_kernel::tree::TreeMode::Tree)
+                });
                 if leaf && old != new {
                     let entry = |(id, mode)| IndexEntry {
                         path: path.clone(),
@@ -368,6 +383,7 @@ enum Occurrences {
 
 #[derive(Clone, Copy, Default)]
 pub struct PickaxeOptions<'a> {
+    pub object: Option<ObjectId>,
     pub needle: Option<&'a [u8]>,
     pub regex: bool,
     pub lines: Option<&'a [u8]>,
@@ -375,6 +391,7 @@ pub struct PickaxeOptions<'a> {
 }
 
 pub(crate) enum ChangeFilter {
+    Object(ObjectId),
     Count(Pickaxe),
     Lines {
         pattern: Pattern,
@@ -498,8 +515,12 @@ impl Pickaxe {
 
 impl ChangeFilter {
     fn compile(options: &HistoryOptions<'_>) -> Result<Option<Self>, Error> {
+        if let Some(id) = options.find_object {
+            return Ok(Some(Self::Object(id)));
+        }
         Self::new(
             PickaxeOptions {
+                object: options.find_object,
                 needle: options.pickaxe,
                 regex: options.pickaxe_regex,
                 lines: options.pickaxe_lines,
@@ -571,6 +592,7 @@ impl ChangeFilter {
         let old = row.before.as_ref();
         let new = row.after.as_ref();
         match self {
+            Self::Object(id) => Ok(old.into_iter().chain(new).any(|e| e.id == *id)),
             Self::Count(pickaxe) => pickaxe.matches(objects, old, new),
             Self::Lines { .. } => {
                 if old.map(|entry| entry.id) == new.map(|entry| entry.id) {
@@ -596,6 +618,9 @@ impl ChangeFilter {
         content: &ContentDiff,
     ) -> Result<bool, Error> {
         match self {
+            Self::Object(_) => Err(Error::UnsupportedCapability(
+                "object search requires object IDs",
+            )),
             Self::Count(pickaxe) => Ok(pickaxe.count_bytes(old)? != pickaxe.count_bytes(new)?),
             Self::Lines {
                 pattern,
@@ -699,7 +724,7 @@ impl Repository {
                 || !paths.is_empty()
                 || options.follow
                 || pickaxe.is_some()
-                || options.diff == HistoryDiff::Stat)
+                || matches!(options.diff, HistoryDiff::Stat | HistoryDiff::StatPatch))
         {
             return Err(Error::UnsupportedCapability(
                 "-L requires one starting revision and no path, follow, pickaxe or stat options",
@@ -1019,7 +1044,7 @@ impl Repository {
                 && selection
                     .as_ref()
                     .is_none_or(|selected| selected.contains_key(&id))
-                && filter.within_upper_bound(node.time)
+                && filter.within_date_filter(node.time)
                 && filter.matches_with_mailmap(
                     &Commit::parse(&node.data, self.object_hash())?,
                     mailmap,
@@ -1035,7 +1060,12 @@ impl Repository {
                     if followed_path.is_some() {
                         changes.between(parent, node.tree, paths)?
                     } else {
-                        changes.between_with(parent, node.tree, &specs)?
+                        changes.between_listing(
+                            parent,
+                            node.tree,
+                            &specs,
+                            options.show_trees || options.find_object.is_some(),
+                        )?
                     }
                 } else {
                     Changes::new()
@@ -1048,7 +1078,10 @@ impl Repository {
                     && (pickaxe.is_some()
                         || matches!(
                             options.diff,
-                            HistoryDiff::NameOnly | HistoryDiff::NameStatus | HistoryDiff::Patch
+                            HistoryDiff::NameOnly
+                                | HistoryDiff::NameStatus
+                                | HistoryDiff::Patch
+                                | HistoryDiff::StatPatch
                         )) {
                     changes.renames(&pair)?
                 } else {
@@ -1451,7 +1484,7 @@ pub(crate) fn render_classified_history(
                         .unwrap_or_default(),
                 });
             }
-            HistoryDiff::Patch | HistoryDiff::Stat => {
+            HistoryDiff::Patch | HistoryDiff::Stat | HistoryDiff::StatPatch => {
                 let mut version = |entry: &&IndexEntry| diff_blob(objects, entry);
                 let before = old
                     .get(from)
@@ -1486,6 +1519,18 @@ pub(crate) fn render_history_diff(
     let mut diff = CommitDiff::default();
     let mut files = Vec::new();
     for (path, row) in changes {
+        if row
+            .before
+            .iter()
+            .chain(&row.after)
+            .any(|e| e.mode == 0o040000)
+            && matches!(
+                style,
+                HistoryDiff::Patch | HistoryDiff::Stat | HistoryDiff::StatPatch
+            )
+        {
+            continue;
+        }
         let rename = renames.get(&path);
         match style {
             HistoryDiff::None => break,
@@ -1505,18 +1550,19 @@ pub(crate) fn render_history_diff(
                     score: rename.map_or(0, |r| r.score),
                 });
             }
-            HistoryDiff::Patch | HistoryDiff::Stat => {
+            HistoryDiff::Patch | HistoryDiff::Stat | HistoryDiff::StatPatch => {
                 let mut version = |entry: &IndexEntry| diff_blob(objects, entry);
                 let old = row.before.as_ref().map(&mut version).transpose()?;
                 let new = row.after.as_ref().map(&mut version).transpose()?;
-                if style == HistoryDiff::Stat {
-                    let display = rename.map_or_else(
-                        || path.clone(),
-                        |r| crate::diff::rename_stat_path(&r.from, &path),
-                    );
-                    diff.stats
-                        .push(file_stat(display, old.as_ref(), new.as_ref()));
-                } else if rename.is_none()
+                if matches!(style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
+                    let mut stat = file_stat(path.clone(), old.as_ref(), new.as_ref());
+                    stat.from = rename.map(|r| r.from.clone());
+                    diff.stats.push(stat);
+                    if style == HistoryDiff::Stat {
+                        continue;
+                    }
+                }
+                if rename.is_none()
                     && old
                         .as_ref()
                         .zip(new.as_ref())

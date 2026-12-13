@@ -827,7 +827,7 @@ impl QueryWalk {
             };
             let mut selected = options.selects_parent_count(count);
             if selected && let Some((f, needs_commit)) = &mut filter {
-                selected = f.within_upper_bound(time);
+                selected = f.within_date_filter(time);
                 if selected && *needs_commit {
                     let (_, data) = self.objects.read(id)?;
                     selected = f.matches(&Commit::parse(&data, self.hash)?)?;
@@ -892,7 +892,7 @@ impl QueryWalk {
                 && (!options.left_only || entry.side == Side::Left)
                 && (!options.right_only || entry.side == Side::Right);
             if selected && let Some((f, needs_commit)) = &mut filter {
-                selected = !f.too_old(time) && f.within_upper_bound(time);
+                selected = !f.too_old(time) && f.within_date_filter(time);
                 if selected && *needs_commit {
                     let (_, data) = self.objects.read(entry.id)?;
                     selected = f.matches(&Commit::parse(&data, self.hash)?)?;

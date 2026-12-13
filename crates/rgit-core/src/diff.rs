@@ -129,6 +129,12 @@ pub struct SimilarityOptions {
     pub rewrites: Option<(u8, u8)>,
 }
 
+impl SimilarityOptions {
+    pub(crate) fn active(self) -> bool {
+        self.copies.is_some() || self.copies_harder || self.rewrites.is_some()
+    }
+}
+
 #[derive(Default)]
 pub struct DiffReport {
     pub entries: Vec<DiffChange>,
@@ -512,7 +518,13 @@ impl Repository {
         let old = read(left)?;
         let new = read(right)?;
         let mut report = DiffReport::default();
-        if old.id == new.id || !request.filter.matches(b'M') {
+        if request
+            .pickaxe
+            .object
+            .is_some_and(|id| id != old.id && id != new.id)
+            || old.id == new.id
+            || !request.filter.matches(b'M')
+        {
             return Ok(report);
         }
         if let Some(mut search) = crate::history_filter::ChangeFilter::new(request.pickaxe, false)?
@@ -603,6 +615,7 @@ impl Repository {
         let DiffRequest { style, renames, .. } = *request;
         let payload = style != HistoryDiff::None || request.check;
         let inspect_lines = request.check
+            || request.pickaxe.object.is_some()
             || request.pickaxe.lines.is_some()
             || request.pickaxe.needle.is_some()
             || request.content.ignore_blank_lines
@@ -967,6 +980,18 @@ impl Repository {
                 None => Ok(diff_blob(&mut objects, entry)?.data),
             },
         )?;
+        if let Some(id) = request.pickaxe.object {
+            changes.retain(|change| {
+                let path = change.path.as_slice();
+                let from = change.rename.as_ref().map_or(path, |r| &r.from);
+                before.get(from).is_some_and(|e| e.id == id)
+                    || versions
+                        .get(path)
+                        .map(|v| v.id)
+                        .or_else(|| after.get(path).map(|e| e.id))
+                        == Some(id)
+            });
+        }
         if let Some(mut search) = crate::history_filter::ChangeFilter::new(request.pickaxe, false)?
         {
             let mut keep = Vec::new();
@@ -1348,12 +1373,18 @@ pub(crate) fn report_pair(
     report.different |= visible;
     let mut stat = None;
     if visible {
-        if request.style == HistoryDiff::Stat {
+        if matches!(request.style, HistoryDiff::Stat | HistoryDiff::StatPatch) {
             let mut row = crate::log_show::FileStat {
-                path: display,
+                path: if pair.rename.is_some() {
+                    pair.to.to_vec()
+                } else {
+                    display
+                },
+                from: pair.rename.map(|_| pair.from.to_vec()),
                 insertions: 0,
                 deletions: 0,
-                binary_sizes: (binary && old != new).then_some((old.len(), new.len())),
+                binary_sizes: binary.then_some((old.len(), new.len())),
+                unchanged_binary: binary && old == new,
             };
             if let Some(text) = &text {
                 text.count(&mut row);
@@ -1364,7 +1395,7 @@ pub(crate) fn report_pair(
             report.diff.stats.push(row.clone());
             stat = Some(row);
         }
-        if request.style == HistoryDiff::Patch {
+        if matches!(request.style, HistoryDiff::Patch | HistoryDiff::StatPatch) {
             if status == b'T' {
                 render_pair(
                     &mut report.diff.patch,
@@ -2942,6 +2973,7 @@ fn render_pair(
         PatchText::Traced(hunks) => output.extend_from_slice(hunks),
         PatchText::Default
             if options.abbreviation.is_none()
+                && !options.suppress_blank_empty
                 && options.context == 3
                 && options.whitespace == crate::diff_options::Whitespace::Exact
                 && !options.ignore_blank_lines

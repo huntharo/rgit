@@ -240,6 +240,8 @@ pub struct CatFile {
 #[derive(Args)]
 #[group(skip)]
 struct GrepScan {
+    #[arg(short='P',long, overrides_with_all=["fixed_strings","extended_regexp","basic_regexp"])]
+    perl_regexp: bool,
     #[arg(short = 'a', long, overrides_with = "ignore_binary")]
     text: bool,
     #[arg(short = 'I', overrides_with = "text")]
@@ -1431,7 +1433,21 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
                 .map(|e| e.boolean())
                 .transpose()?
                 .unwrap_or(false));
-    let (fixed, extended) = if args.fixed_strings || args.extended_regexp || args.basic_regexp {
+    // Literal PCRE patterns have the same byte semantics as -F in the C locale.
+    // Never reinterpret PCRE operators as basic or extended regular expressions.
+    let perl_literal = || -> Result<_> {
+        if patterns
+            .iter()
+            .flatten()
+            .any(|b| br"\.^$|()[]{}*+?".contains(b))
+        {
+            return Err("unsupported capability: non-literal Perl regular expression".into());
+        }
+        Ok((true, false))
+    };
+    let (fixed, extended) = if args.scan.perl_regexp {
+        perl_literal()?
+    } else if args.fixed_strings || args.extended_regexp || args.basic_regexp {
         (args.fixed_strings, args.extended_regexp)
     } else {
         match setting(b"grep", b"patterntype")
@@ -1439,6 +1455,7 @@ fn grep(directory: &Path, args: &Grep, overrides: &[OsString], out: &mut impl Wr
             .map(|v| v.to_ascii_lowercase())
             .as_deref()
         {
+            Some(b"perl") => perl_literal()?,
             Some(b"fixed") => (true, false),
             Some(b"extended") => (false, true),
             Some(b"basic") => (false, false),

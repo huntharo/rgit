@@ -6943,6 +6943,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_p2_matrix.rs::binary_grep_patterns_and_threads"
     },
+    "REQ-PARITY-750": {
+      "statement": "Index diffs classify unchanged sources and repeated destinations in patch, raw and NUL-delimited output under both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::index_copy_sources_and_destinations"
+    },
+    "REQ-PARITY-751": {
+      "statement": "Tree listings preserve type changes and include recursive directory rows on request. Rename statistics quote non-ASCII names.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::quoted_paths_type_changes_and_directory_rows"
+    },
+    "REQ-PARITY-752": {
+      "statement": "Zero-context hunks trim common edges and diff.suppressBlankEmpty removes only the prefix of empty context lines.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::common_edges_and_empty_context"
+    },
+    "REQ-PARITY-753": {
+      "statement": "Binary rewrites and renames retain their metadata and configured text conversion requires an explicit raw comparison.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::binary_rewrite_rename_and_driver_refusal"
+    },
+    "REQ-PARITY-754": {
+      "statement": "Pickaxe matches literal zero, changed lines and regular expressions. Object searches select blob and subtree endpoints with both hashes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::pickaxe_and_object_endpoints"
+    },
+    "REQ-PARITY-755": {
+      "statement": "Date filtering traverses older commits, children appear in headers and combined log patches follow the statistics.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::date_filter_and_delayed_merge_output"
+    },
+    "REQ-PARITY-756": {
+      "statement": "First-parent blame follows the mainline in both directions and case-insensitive literal grep preserves non-UTF-8 line bytes.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::topic_parent_blame_and_byte_grep"
+    },
+    "REQ-PARITY-757": {
+      "statement": "CRLF checkout preserves rename detection, applied mail leaves a clean worktree and tar exports honor core.autocrlf.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/diff_blame_grep_encoding_p3_matrix.rs::crlf_rename_mail_and_archive"
+    },
     "REQ-PARITY-900": {
       "statement": "Range-diff pairs a reworded change and identifies a new commit in both range and common-base forms.",
       "tier": "os_oracle",
