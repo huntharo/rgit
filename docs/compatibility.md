@@ -425,13 +425,14 @@ from C Git. Each marking invocation accepts one revision.
 | `grep [--[no-]recurse-submodules] [-n] [-i] [-l\|-L\|-c] [-v] [-w] [-F\|-G\|-E] [-A <n>] [-B <n>] [-C <n>] [--heading] [--break] [--cached\|--untracked\|--no-index] [-e <pattern>...] [<pattern>] [<revision>...] [-- <paths>...]` | Search tracked worktree files, index blobs, or committed trees. `--untracked` includes non-ignored untracked files. `--no-index` walks regular files under the requested directory. Output supports counts, filenames, line numbers, context and binary-match notices. Exit 0 when results are selected, 1 when none are selected, and 128 on a search error. |
 | `notes [--ref <ref>] [list\|show\|add\|append\|copy\|edit\|remove\|prune\|merge]` | Read flat and hexadecimal fanout notes trees and write standard notes commits on both ref backends. Notes accept `-m` and `-F`, default to HEAD, and select the ref from `--ref`, `GIT_NOTES_REF`, `core.notesRef`, then `refs/notes/commits`. |
 | `replace [-f] <object> <replacement>`, `replace -d <object>...`, `replace -l [<pattern>]`, `replace --graft <commit> [<parent>...]` | Read and write native replacement refs on both backends. Listing accepts `--format=short\|medium\|long`. Logical object reads follow replacement chains with a depth limit and cycle detection. |
-| `hash-object [-w] [-t <type>] (--stdin\|<file>...)` | Hash raw object bytes and optionally store a loose object. Uses the repository hash, or SHA-1 outside a repository. |
-| `mktree [--missing] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
+| `hash-object [-w] [-t <type>] [--no-filters\|--path=<path>] ([--stdin] [<file>...]\|--stdin-paths)` | Hash stdin first, then files, or read newline-delimited paths with Git quoting. File and `--path` inputs use built-in check-in conversions for blobs unless disabled. Uses the repository hash, or SHA-1 outside a repository. |
+| `mktag [--no-strict]` | Validate the annotated tag header, tagger, target ID and target kind before storing the original bytes as a loose object. `--no-strict` permits missing taggers, invalid tag names and extra headers with warnings. Per-diagnostic fsck severity settings are unsupported. |
+| `mktree [--missing] [--batch] [-z]` and `commit-tree <tree> [-p <parent>...] [-m <message>...]` | Read C Git `ls-tree` records and sort and validate direct tree entries. In batch mode an empty record terminates each tree. Write an unsigned commit object using explicit parents and a message from arguments or stdin. |
 | `checkout-index [-a] [-f] [-u] [-q] [-n] [--prefix=<prefix>] [--stdin [-z]] [--stage=1\|2\|3\|all] [--temp\|--no-temp] [-- <path>...]` | Materialize selected index entries with working-tree conversions. Leading symlinks and special files are refused. Force can replace an empty directory at the destination. Nonempty directories are preserved. Temporary output lists native filenames and leaves the index unchanged. `--stage=all` requires temporary output. Configured filters use the same trusted launcher as checkout. Index refresh applies only to worktree output without a prefix. |
 | `refs verify [--strict] [--verbose]` | Check the reference database across files and reftable. Reports corrupt reference metadata with exit 255. Object reachability is checked by `fsck`. Loose-ref newline and whitespace diagnostics remain warnings. |
 | `update-ref [--no-deref] [-m <reason>] (-d <ref> [<old>]\|<ref> <new> [<old>]\|--stdin [-z])`, `refs update [--no-deref] (<ref> <new> [<old>]\|--stdin [-z])` | Compare-and-swap updates and deletions with files and reftable refs. Batch commands include direct and symbolic create, update, delete and verify. `start`, `prepare`, `commit`, and `abort` delimit transactions. Use `option no-deref` before an individual edit to act on the literal ref. The `refs update --stdin` spelling accepts the same stream as `update-ref --stdin`. Every name in a batch is refused when an existing ref is its leading directory or lies below it, or when two names in the batch nest. A refused single `-d` exits 1. The reference-transaction hook is unsupported. |
 | `for-each-ref [--count=<n>] [--sort=<key>...] [--format=<format>] [--merged[=<commit>]] [--no-merged[=<commit>]] [--contains[=<commit>]] [--no-contains[=<commit>]] [--points-at=<object>] [--ignore-case] [<patterns>...]` | List refs with prefix or glob filtering. See [reference formats](#reference-formats). |
-| `cat-file -p <object>` and `cat-file (--batch\|--batch-check\|--batch-command)[=<format>] [--buffer] [-Z]` | Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited (or, with `-Z`, NUL-delimited) request, including a `missing` response for an unresolved name. `--batch-command` reads `contents <object>`, `info <object>` and, with `--buffer`, `flush`. Formats accept `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectsize:disk)` and `%(rest)`. Without `--buffer`, each response is flushed. |
+| `cat-file (-e\|-p) <object>` and `cat-file (--batch\|--batch-check\|--batch-command)[=<format>] [--buffer] [-Z]` | Check existence silently with -e. Pretty-print a tree in `ls-tree` form and stream raw blob, commit and tag bytes. Batch mode streams one response for each newline-delimited (or, with `-Z`, NUL-delimited) request, including a `missing` response for an unresolved name. `--batch-command` reads `contents <object>`, `info <object>` and, with `--buffer`, `flush`. Formats accept `%(objectname)`, `%(objecttype)`, `%(objectsize)`, `%(objectsize:disk)` and `%(rest)`. Without `--buffer`, each response is flushed. |
 
 Apply checks all patches before publishing the first worktree or index change.
 Read-only checks and reports leave repository files untouched. Mutating apply
@@ -1633,6 +1634,33 @@ redirects, crash visibility, and pack and ref limits.
 | `multi-pack-index write [--[no-]bitmap] [--preferred-pack=<pack>]\|verify` | Write a standalone MIDX from physical pack indexes or check its mappings against the packs and indexes. Without a bitmap or preferred pack the MIDX is v2, which Git 2.54 or later can verify. `--bitmap` writes a v1 MIDX with an embedded reverse index (RIDX) and a `multi-pack-index-<checksum>.bitmap` that C Git reads. |
 | `cat-file (--batch \| --batch-check)[=<format>] --batch-all-objects [--unordered] [--buffer] [-Z]` | Enumerate all distinct loose and packed objects, including unreachable objects. OID order is guaranteed without `--unordered`. |
 
+The PWR-692 fixtures exercise both hash formats. The following limits apply.
+
+- `cat-file` accepts `-z` for NUL input with newline output and `-Z` for NUL
+  input and output. Batch filters support `blob:none`, `blob:limit=<n>` and
+  `object:type=<kind>`. A filtered request reports `excluded`. Enumeration
+  omits filtered entries. `remote-object-info <remote> <id>...` queries
+  full IDs at local peers with `transfer.advertiseObjectInfo=true`. Network
+  object-info is unsupported. Remote queries leave disk size blank.
+- `pack-objects` accepts `--non-empty`, `--depth` and `--window`. Depth
+  applies to reused records too. A zero window disables new delta searches.
+  The encoder caps depth at 50 and the search window at 16. `--sparse` and
+  `--no-sparse` use the ordinary revision walk. `--cruft --stdout` selects
+  loose objects and objects from packs marked with `-`, excluding surviving
+  packs. Writing new cruft packs with timestamps and expiring them are
+  unsupported. Ordinary repack and GC preserve existing cruft packs.
+- `index-pack --verify` and `--verify-stat-only` check existing pack/index
+  pairs. They also check an existing reverse index by default. The
+  `--[no-]rev-index` flag overrides `pack.writeReverseIndex`.
+  `fsck` checks reverse indexes unless restricted to connectivity. Writing
+  new reverse indexes is unsupported.
+- Object reads and `multi-pack-index verify` support a fully compacted
+  single-layer chain and check its checksum against the chain file.
+  Multi-layer chains, incremental writes and native compaction are unsupported.
+- `repack -m` requests a MIDX. `repack -a --drop-filtered --dry-run
+  --filter=blob:limit=<n>` lists matching promisor blobs and refuses if
+  any are in the current index. Removing filtered objects is unsupported.
+
 Pack plumbing uses the native SHA-1 and SHA-256 codecs, with bounded pack
 and decompressed payload sizes, object counts, and delta depth.
 `--strict` checks the structure of commits, trees and tags and requires their
@@ -1679,7 +1707,8 @@ parent of a selected commit before the commits.
 
 `--filter=blob:none`, `--filter=blob:limit=<n>[kmg]` and
 `--filter=tree:<depth>` require `--objects` and omit reachable objects;
-objects named on the command line are always shown. A tree first seen at or
+explicit objects are shown unless `--filter-provided-objects` is used.
+A tree first seen at or
 beyond the depth limit is expanded again if it is later reached nearer the
 root. `--missing=allow-any` skips absent objects and `--missing=print` lists
 them after the objects as `?<id>`; both check presence without asking a
@@ -1697,9 +1726,9 @@ for `%`); the characters ``~`!@#$^&*()[]{}\;'",<>?`` must be encoded, as in
 Git. Empty sub-filters are ignored. C Git shows no trees when two
 `sparse:oid` sub-filters combine; rgit refuses that combination. Bundles accept
 `blob:none`, `blob:limit=<n>`, and `tree:0`.
-Repeated `--filter` options combine, as in Git. `object:type=<type>`,
-`--filter-print-omitted`, `--filter-provided-objects` and
-`--objects-edge-aggressive` are refused.
+Repeated size and depth filters combine. `rev-list --objects` also accepts
+a top-level `--filter=object:type=<type>` for commits, trees, blobs or tags.
+`--filter-print-omitted` and `--objects-edge-aggressive` are refused.
 
 With `rebase --update-refs` or `rebase.updateRefs=true`, eligible local branches
 follow rewritten commits. Branches checked out in another worktree are
@@ -2026,6 +2055,28 @@ estimate and can differ from C Git. `--no-renames` disables pairing.
 The commands support SHA-1 and SHA-256. Queries understand files and reftable
 references wherever repository discovery supports those formats. Date-ordered
 history walks cache commit parents and stop at declared shallow boundaries.
+`rev-list` and `rev-parse` expand `^@`, `^!` and `^-<n>` parent sets.
+`--glob`, `--branches`, `--tags` and `--remotes` accept patterns. Each
+`--exclude` applies to the next ref selection. Branch, tag and remote
+exclusions match names relative to that namespace. `--exclude-hidden` reads
+`transfer.hideRefs` and the selected fetch, receive or uploadpack rules for
+the next `--all` or `--glob`. Only the listing adds HEAD to `--all`.
+`show-branch --merge-base` and `--independent` use the n-way base and
+independent-tip queries. `describe --contains` uses the revision name walk.
+
+`rev-list --stdin` accepts newline-delimited revision operands up to 16 MiB.
+`--maximal-only` selects tips unreachable from another selected tip.
+`--exclude-first-parent-only` limits the walk from excluded commits.
+`--parents` follows rewritten paths through omitted commits. `--in-commit-order`
+prints newly encountered objects after the commit that introduces them.
+`--no-kept-objects` stops at commits in packs with a keep marker.
+`--unpacked` also omits packed objects reached from loose trees.
+`--missing=print-info` includes known paths and types. `--missing-only`
+requires a reporting mode and rejects counts and disk usage.
+Bitmap listings can filter by object type, blob size or tree depth zero.
+Deeper tree filters use the path-aware object walk. Explicit roots survive
+filters unless `--filter-provided-objects` is set.
+
 For explicit `rev-list` queries, each valid `info/grafts` record replaces the
 listed commit's parents. Shallow boundaries take priority. Malformed records
 fail before output. Other ancestry operations retain their graft restrictions.
@@ -2282,7 +2333,7 @@ boundaries are `update-index.before-publish`,
 | `merge-base [-a] --octopus <commit>...`, `--independent <commit>...` | Folded n-way bases; the given commits not reachable from another, in first-seen order. |
 | `merge-base --fork-point <ref> [<commit>]` | Uses the reference's current value and its reflog values on files and reftable backends. Prints a best common ancestor only when it is one of those values, otherwise exits 1. A missing reference prints `No such ref: '<ref>'` and exits 128. |
 | `log`/`rev-list` `--min-parents=<n>`, `--max-parents=<n>`, `--no-min-parents`, `--no-max-parents` | Parent-count bounds; `--merges` and `--no-merges` are the 2-minimum and 1-maximum forms, and the last of each family wins. |
-| `log`/`rev-list` `--ancestry-path[=<commit>]...`, `--left-only`, `--right-only`, `--cherry`, `--cherry-pick`, `--cherry-mark`, `--boundary` | Ancestry paths keep commits that are, descend from, or are ancestors of a named commit (default: the range bottoms). `--boundary` lists every unshown parent of a shown commit: excluded parents newest first, then unshown reachable parents. `log` marks oneline and medium headers with `-`, `<`, `>`, `+` or `=`; templates show no mark. |
+| `log`/`rev-list` `--ancestry-path[=<commit>]...`, `--left-only`, `--right-only`, `--cherry`, `--cherry-pick`, `--cherry-mark`, `--boundary` | Ancestry paths keep commits that are, descend from, or are ancestors of a named commit (default: the range bottoms). `--boundary` lists every unshown parent of a shown commit: in reverse discovery order with children before parents. `log` marks oneline and medium headers with `-`, `<`, `>`, `+` or `=`; templates show no mark. |
 
 Exclusion precedence follows gitignore(5): `--exclude` patterns, then
 per-directory `.gitignore` files, then `--exclude-from` files and
@@ -2629,11 +2680,13 @@ rgit-only behavior; C Git has no equivalent. See
   `clonefile` or Linux `FICLONE` clone of the same path. The source is
   another worktree of the repository, or of the local repository named by
   `remote.origin.url`, on the same volume. A clone is used only if the donor
-  index records the same blob and mode, its attribute files and conversion
-  settings match, and the clone reads back as exactly the bytes ordinary
-  checkout would write, after EOL, `ident`, encoding and smudge or LFS
-  conversion. Otherwise rgit writes the bytes normally. File content, modes
-  and timestamps are the same as an ordinary checkout.
+  index records the same blob and mode and the private clone reads back
+  as exactly the recipient's output after EOL, `ident`, encoding and smudge
+  or LFS conversion. PWR-668 allows differing donor attributes and
+  `config.worktree` settings. Recipient filters still run, including delayed
+  retrieval, and required failures remain fatal. Both hydrated LFS files
+  and `GIT_LFS_SKIP_SMUDGE=1` pointers can share matching bytes. A mismatch
+  tries the next eligible donor before falling back to an ordinary write.
 - `rgit.cowCheckout`: `auto` (default) or `true`; `always`, which refuses
   before the first write when the destination cannot clone; `never` or
   `false`. Any other value is an error. When unset, `checkout.reflink`
@@ -2660,8 +2713,11 @@ rgit-only behavior; C Git has no equivalent. See
   Recovery requires an untracked private name and a tracked peer with
   the recorded identities and content. It retains and reports older or
   unproven entries.
-  Cleanliness and duplicate grouping hash file content, so a same-size
-  `MAP_SHARED` edit is skipped even when `lstat` is unchanged. Native APFS
+  Reshare never launches an external filter. It verifies raw blobs,
+  built-in conversions and hydrated `filter=lfs` payloads whose SHA-256
+  and length reproduce the indexed canonical v1 pointer. It skips other
+  filtered images it cannot verify. Content hashing detects a same-size
+  `MAP_SHARED` edit even when `lstat` is unchanged. Native APFS
   live and final-unmap gates cover this.
 - Differences and limits: macOS ACLs are inherited from a donor. Windows
   has no reflink path, so `always` and `reshare` are refused there. On macOS

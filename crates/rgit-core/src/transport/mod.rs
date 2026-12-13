@@ -385,6 +385,67 @@ pub fn remote_url(
     Ok(policy::rewrite(raw, &rules)?.unwrap_or_else(|| raw.to_vec()))
 }
 
+/// Resolve full object IDs at an approved local peer without importing
+/// its objects or running an upload-pack process.
+pub fn remote_object_info(
+    source: &Repository,
+    remote: &[u8],
+    ids: &[crate::ObjectId],
+    options: &Options,
+) -> Result<Vec<Option<crate::ObjectInfo>>, Error> {
+    let Approved {
+        url, executable, ..
+    } = approve(Some(source), remote, SshService::Upload, options)?;
+    let stack = config_stack(Some(source), options)?;
+    let version = match &stack {
+        Some(settings) => settings
+            .iter()
+            .rev()
+            .map(|s| &s.entry)
+            .find(|e| {
+                e.section.as_ref() == b"protocol" && e.subsection.is_none() && e.name == b"version"
+            })
+            .and_then(|e| e.value.as_deref()),
+        None => source.config_value("protocol.version"),
+    };
+    if version.is_some_and(|value| value != b"2") {
+        return Err(Error::Protocol("object-info requires protocol v2"));
+    }
+    if local::path(&url)?.is_none() {
+        return Err(Error::Protocol("network object-info is unsupported"));
+    }
+    let local::Peer::Local(repo, cancel) =
+        local::Peer::open(&url, executable, options, Some(source))?
+    else {
+        return Err(Error::Protocol("expected a local object-info peer"));
+    };
+    if repo.config_bool("transfer.advertiseobjectinfo")? != Some(true) {
+        return Err(Error::Protocol(
+            "object-info capability is not enabled on the server",
+        ));
+    }
+    // The peer answers from its own store. Looking up a missing ID must
+    // never trigger another transport request at a partial clone.
+    let db = repo.inner.local_object_database()?;
+    let mut reader = crate::store::odb::ReadSession::new(&db);
+    ids.iter()
+        .map(|&id| {
+            cancel.check()?;
+            if id.kind() != repo.object_hash() {
+                return Err(Error::Protocol("object-info hash mismatch"));
+            }
+            match reader.read(id.oid()) {
+                Ok(object) => Ok(Some(crate::ObjectInfo {
+                    kind: object.kind.into(),
+                    size: object.data.len() as u64,
+                })),
+                Err(crate::store::Error::MissingObject(_)) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })
+        .collect()
+}
+
 pub fn ls_remote(
     repository: Option<&TransportRepository>,
     remote: &[u8],

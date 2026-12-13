@@ -4317,6 +4317,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/gdat_midx_bitmap_fsck.rs::fsck_names_broken_links_like_c_git"
     },
+    "REQ-OBJ-710": {
+      "statement": "Batch framing, missing names and blob or type filters agree with Git for loose and packed objects.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::cat_file_batch_framing_selection_and_misses"
+    },
+    "REQ-OBJ-711": {
+      "statement": "A local object-info query reports peer metadata and leaves the queried blob absent locally.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::remote_info_at_local_peer_never_imports_objects"
+    },
+    "REQ-OBJ-712": {
+      "statement": "Blob hashing applies path-based text conversions and preserves path stream order for both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::hash_object_conversions_and_path_streams"
+    },
+    "REQ-OBJ-713": {
+      "statement": "Batched tree construction accepts indexed packed entries and preserves empty trees.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::mktree_batch_with_packed_inputs_and_empty_trees"
+    },
+    "REQ-OBJ-714": {
+      "statement": "Tag creation rejects malformed identities and missing or mismatched targets before publication.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::mktag_validates_identity_and_target_before_publication"
+    },
+    "REQ-OBJ-715": {
+      "statement": "Reverse index verification rejects a reordered mapping even with a recomputed checksum.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::reverse_index_order_is_checked_even_with_a_valid_digest"
+    },
+    "REQ-OBJ-716": {
+      "statement": "A compacted single MIDX layer must match the checksum named by its chain.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::compacted_midx_layer_is_bound_to_its_chain_name"
+    },
+    "REQ-OBJ-717": {
+      "statement": "Pruning fails on a missing reachable tree without deleting an unrelated loose blob.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/odb_pack_gc_p1_matrix.rs::broken_tree_aborts_prune_before_deleting_unrelated_objects"
+    },
     "REQ-OBJ-902": {
       "statement": "Both object formats produce C Git's v2 index bytes at a forced 64-bit offset threshold and reject damaged pack records.",
       "tier": "os_oracle",
@@ -4412,6 +4460,54 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/ls_files_mainline_graph.rs::rev_list_and_log_graph_filters_match_c_git"
+    },
+    "REQ-DAG-700": {
+      "statement": "Revision ref patterns consume exclusions at the next selector and respect ordered transfer and service hideRefs settings.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::ordered_ref_patterns_and_hidden_namespaces"
+    },
+    "REQ-DAG-701": {
+      "statement": "Parent-set expressions expand numbered parents in order and retain the requested symbolic spelling and verification status.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::parent_sets_preserve_spelling_and_verify_cardinality"
+    },
+    "REQ-DAG-702": {
+      "statement": "Path-limited parent lists and boundary lines use the simplified edges in forward and reverse output.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::rewritten_parents_and_boundary_order"
+    },
+    "REQ-DAG-703": {
+      "statement": "Merge bases and independent tips across unequal histories agree with C Git with and without a reachable commit graph.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::bases_after_one_side_runs_out"
+    },
+    "REQ-DAG-704": {
+      "statement": "Revision walks return maximal tips and preserve ancestry and ordering across commit graph generation formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::reachability_and_maximal_tips_across_graph_layers"
+    },
+    "REQ-DAG-705": {
+      "statement": "Commit-ordered object output associates paths with the first tree traversal that discovers each object.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::object_paths_and_first_discovery_in_commit_order"
+    },
+    "REQ-DAG-706": {
+      "statement": "Object filters preserve explicit tips by default and honor filter-provided-objects on packed history.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::bitmap_filters_preserve_provided_objects"
+    },
+    "REQ-DAG-707": {
+      "statement": "Kept packs stop commit traversal while unpacked selection also removes packed tree and blob objects, including with a multi-pack index.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/revision_p1_batch2.rs::kept_packs_cut_commits_but_unpacked_also_skips_blobs"
     },
     "REQ-DAG-900": {
       "statement": "Across both hashes and ref stores, rebase --onto selects the suffix after the upstream and parents it at the destination.",
@@ -5637,6 +5733,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/cow_multivolume_donors.rs::cli_config_and_marker_pins_are_exclusive_in_precedence_order"
     },
+    "REQ-APFS-710": {
+      "statement": "Checkout runs single-shot and delayed recipient filters and can share exact bytes despite different donor attributes and worktree configuration.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::recipient_filters_run_despite_different_donor_attributes_and_config"
+    },
+    "REQ-APFS-711": {
+      "statement": "A local LFS driver shares matching hydrated files and matching skip-smudge pointers.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::local_lfs_shares_hydrated_and_skip_smudge_bytes"
+    },
+    "REQ-APFS-712": {
+      "statement": "With Git LFS installed, checkout shares hydrated payloads and skip-smudge pointers and maintenance reshares hydrated files without launching the driver.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::real_lfs_shares_payloads_and_pointers_and_reshare_never_launches_it"
+    },
+    "REQ-APFS-713": {
+      "statement": "A same-length LFS payload cannot donate pointer bytes. Checkout writes the pointer normally or retries a matching linked donor.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::equal_length_pointer_rejects_payload_then_becomes_the_next_donor"
+    },
+    "REQ-APFS-714": {
+      "statement": "A required smudge failure prevents worktree publication even with an intact hydrated donor.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::required_smudge_failure_prevents_publication_despite_clean_donor"
+    },
+    "REQ-APFS-715": {
+      "statement": "Dry and live reshare verify hydrated LFS duplicates without invoking an external filter.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::reshare_verifies_hydrated_bytes_without_filter_launches"
+    },
+    "REQ-APFS-716": {
+      "statement": "APFS live and final-unmap edits to hydrated payloads are rejected by reshare and by pinned checkout.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::apfs_mapped_payload_is_neither_reshared_nor_donated"
+    },
+    "REQ-APFS-717": {
+      "statement": "Reshare rejects identical modified LFS payloads, verifies built-in CRLF conversion and never invokes a custom clean command.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/cow_lfs_filter_sharing.rs::reshare_rejects_identical_dirty_payloads_and_skips_external_clean"
+    },
     "REQ-FS-980": {
       "statement": "Checkout, switch, reset --hard and worktree add materialize a regular file as a copy-on-write clone of the same path in another worktree only when the donor index records the same blob and mode, the published bytes and executable bit equal ordinary materialization in both hash formats and both reference formats, and writing the clone never changes the donor.",
       "tier": "os_oracle",
@@ -5662,6 +5806,7 @@
       "rust_symbol": "crates/rgit-cli/tests/cow_reflink_worktree.rs::never_mode_and_unsupported_volumes_fall_back_to_ordinary_writes"
     },
     "REQ-FS-984": {
+      "notes": "PWR-668 (REQ-APFS-710) supersedes the original policy equality condition. The retained test verifies converted bytes, including a positive case with changed donor attributes and a negative case with equal-length dirty data.",
       "statement": "Files converted by eol, ident and clean/smudge filters share extents only with a donor whose attribute sources and conversion configuration match the target and whose clone reads back as the exact converted bytes; a differing attribute file or a dirty donor of equal length never reaches the checkout.",
       "tier": "os_oracle",
       "status": "tested",
@@ -5710,6 +5855,7 @@
       "rust_symbol": "crates/rgit-core/tests/wave26_28_mbt.rs::seeded_ref_transactions_follow_only_committed_cas_edits"
     },
     "REQ-FS-992": {
+      "notes": "PWR-668 (REQ-APFS-710) resolves conversion sources on the recipient. The seeded test now expects sharing when donor rules differ and the converted bytes still match.",
       "statement": "Checkout verifies donor bytes and conversion sources, rejects dirty, untracked and symlink donors and preserves read-only donor permissions.",
       "tier": "os_oracle",
       "status": "tested",
@@ -6382,6 +6528,62 @@
       "tier": "os_oracle",
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/src/pack.rs::pack_digits_round_trip_at_every_bit_boundary"
+    },
+    "REQ-ANNEAL-710": {
+      "statement": "For four unrestricted u64 digits, return all ones if any digit exceeds 15. Otherwise return the big-endian hexadecimal length for controls 0 through 2 and frames 4 through 65520, or code 3 for an invalid length.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "pktline::checked_length"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::checked_length",
+      "notes": "The existing hex_digit root handles ASCII. REQ-ANNEAL-712 through 714 cover the typed composition. Linux CI checks the v3 receipt and three mutations."
+    },
+    "REQ-ANNEAL-711": {
+      "statement": "For every available byte count and restart count in u64, return two plus three times the count if the count fits a nonzero u16 and at least one byte remains. Otherwise return zero.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "reftable::checked_restart_bytes"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::checked_restart_bytes",
+      "notes": "The caller removes the file and block headers before sizing the trailer. REQ-ANNEAL-715 through 717 cover arithmetic and block decoding. Linux CI checks the v3 receipt and four mutations."
+    },
+    "REQ-ANNEAL-712": {
+      "statement": "Both uppercase and lowercase hexadecimal encodings of every 16-bit length decode to the required frame class and payload size or InvalidLength.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::all_hex_lengths_match_frame_classes"
+    },
+    "REQ-ANNEAL-713": {
+      "statement": "Invalid hex in any position takes precedence over frame size errors, and out-of-range scalar digits are rejected before assembly.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::invalid_digits_take_priority_in_every_position"
+    },
+    "REQ-ANNEAL-714": {
+      "statement": "Encoded pkt-line payloads round trip across each hexadecimal carry and at the maximum length.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/pktline.rs::packet_payloads_round_trip_across_hex_carries"
+    },
+    "REQ-ANNEAL-715": {
+      "statement": "Restart trailer sizes agree with u128 arithmetic at exact and adjacent capacities for all u16 counts and oversized inputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::restart_sizes_match_wide_arithmetic"
+    },
+    "REQ-ANNEAL-716": {
+      "statement": "Block decoding rejects empty, overlapping and mispositioned restart tables with or without a file header.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::restart_trailer_cannot_consume_records"
+    },
+    "REQ-ANNEAL-717": {
+      "statement": "Reftable blocks preserve entries and restart positions through encoding and decoding at restart interval boundaries.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/reftable.rs::restart_tables_round_trip_across_intervals"
     },
     "REQ-ANNEAL-976": {
       "statement": "For every pair of u64 inputs, return the earlier pack record position at or beyond byte 12 whose sum with the distance equals the current offset, or zero if no such position exists.",

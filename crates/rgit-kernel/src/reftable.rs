@@ -743,6 +743,18 @@ pub struct Block {
     restarts: Vec<usize>,
 }
 
+/// A nonempty restart table ends in a two-byte count. Each offset
+/// occupies three bytes. Leave at least one record byte after the block
+/// header, returning zero if the table cannot fit.
+fn checked_restart_bytes(available: u64, count: u64) -> u64 {
+    if count > 0 && count <= 65_535 {
+        let trailer = count * 3 + 2;
+        if trailer < available { trailer } else { 0 }
+    } else {
+        0
+    }
+}
+
 impl Block {
     pub fn decode(bytes: &[u8], header: Header, first: bool) -> Result<Self, Error> {
         let prelude = if first {
@@ -755,11 +767,12 @@ impl Block {
             return Err(Error::BlockLength);
         }
         let count = usize::from(u16::from_be_bytes([bytes[len - 2], bytes[len - 1]]));
-        let end = (len - 2).checked_sub(count * 3).ok_or(Error::Restart)?;
         let start = prelude + 4;
-        if count == 0 || end <= start {
+        let trailer = checked_restart_bytes((len - start) as u64, count as u64);
+        if trailer == 0 {
             return Err(Error::Restart);
         }
+        let end = len - trailer as usize;
         let mut offsets = bytes[end..len - 2]
             .chunks_exact(3)
             .map(|b| read_u24([b[0], b[1], b[2]]))
@@ -909,5 +922,87 @@ fn suffix_tags_and_continuations_partition_the_byte() {
     for byte in 0..=255 {
         assert_eq!(value_tag(byte), byte % 8);
         assert_eq!(varint_continues(byte), byte / 128 == 1);
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn restart_sizes_match_wide_arithmetic() {
+        for count in (0..=65_536u64).chain([u64::MAX / 3, u64::MAX]) {
+            let bytes = 3 * u128::from(count) + 2;
+            let edge = u64::try_from(bytes).unwrap_or(u64::MAX);
+            for available in [0, edge - 1, edge, edge.saturating_add(1), u64::MAX] {
+                let expected = if count != 0
+                    && u16::try_from(count).is_ok()
+                    && bytes < u128::from(available)
+                {
+                    bytes
+                } else {
+                    0
+                };
+                assert_eq!(
+                    u128::from(checked_restart_bytes(available, count)),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restart_trailer_cannot_consume_records() {
+        for hash in [Hash::Sha1, Hash::Sha256] {
+            let header = Header::unaligned(hash, 1, 1);
+            for first in [false, true] {
+                let prelude = if first {
+                    header.version.header_size()
+                } else {
+                    0
+                };
+                for count in [0u16, 1, 2, u16::MAX] {
+                    let len = prelude + 4 + 8;
+                    let mut bytes = alloc::vec![0; len];
+                    bytes[prelude..prelude + 4].copy_from_slice(&[b'r', 0, 0, len as u8]);
+                    bytes[len - 2..].copy_from_slice(&count.to_be_bytes());
+                    if count == 1 {
+                        // Three record bytes remain, but the first restart misses the start.
+                        bytes[len - 3] = (prelude + 5) as u8;
+                    }
+                    assert!(matches!(
+                        Block::decode(&bytes, header, first),
+                        Err(Error::Restart)
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restart_tables_round_trip_across_intervals() -> Result<(), Error> {
+        for first in [false, true] {
+            let header = Header::unaligned(Hash::Sha256, 1, 1);
+            for count in [1, 15, 16, 17, 32, 33] {
+                let mut writer = BlockBuilder::new(BlockKind::Ref, header, first, 4096);
+                let entries: Vec<_> = (0..count)
+                    .map(|i| Entry {
+                        key: alloc::format!("refs/heads/r{i:02}").into_bytes(),
+                        record: Record::Ref {
+                            update: 1,
+                            value: RefValue::Deletion,
+                        },
+                    })
+                    .collect();
+                for entry in &entries {
+                    assert!(writer.push(entry)?);
+                }
+                let bytes = writer.finish()?;
+                let block = Block::decode(&bytes, header, first)?;
+                assert_eq!(block.restarts, (0..count).step_by(16).collect::<Vec<_>>());
+                assert_eq!(block.into_entries(), entries);
+            }
+        }
+        Ok(())
     }
 }

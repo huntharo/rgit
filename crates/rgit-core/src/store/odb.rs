@@ -763,6 +763,56 @@ impl<D: std::borrow::Borrow<ObjectDatabase>> ReadSession<D> {
         Ok(inventory)
     }
 
+    /// Collect IDs in packs with an on-disk keep marker. Check each marker
+    /// once, and include MIDX-only slots with no physical index.
+    pub(crate) fn kept_ids(&mut self) -> Result<Vec<Oid>, Error> {
+        self.with_catalog(|db, catalog| {
+            let Some(catalog) = catalog else {
+                return Ok(Vec::new());
+            };
+            let mut ids = Vec::new();
+            let mut unindexed = BTreeSet::new();
+            for slot in 0..catalog.slots.len() {
+                let idx = &catalog.slots[slot].idx_name;
+                let keep = [
+                    idx.strip_suffix(b".idx")
+                        .ok_or(Error::Malformed("pack index name"))?,
+                    b".keep",
+                ]
+                .concat();
+                if catalog
+                    .pack_dir
+                    .lstat(&keep)
+                    .map_err(Error::from)?
+                    .is_none()
+                {
+                    continue;
+                }
+                if let Some(index) = catalog.index(slot)? {
+                    for row in index.rows() {
+                        ids.push(row?.0);
+                    }
+                } else {
+                    unindexed.insert(slot);
+                }
+            }
+            if !unindexed.is_empty()
+                && let Some(midx) = &catalog.midx
+            {
+                for oid in midx.with_prefix(db.kind, b"", 0) {
+                    let oid = oid?;
+                    if midx
+                        .find(oid)?
+                        .is_some_and(|(slot, _)| unindexed.contains(&slot))
+                    {
+                        ids.push(oid);
+                    }
+                }
+            }
+            Ok(ids)
+        })
+    }
+
     pub(crate) fn packed_ids(&mut self) -> Result<Vec<Oid>, Error> {
         self.with_catalog(|db, catalog| {
             let mut ids = BTreeSet::new();
@@ -1390,13 +1440,32 @@ impl Catalog {
             return Ok(None);
         }
         let pack_dir = objects.sub(b"pack")?;
-        if pack_dir
-            .lstat(b"multi-pack-index.d/multi-pack-index-chain")?
-            .is_some()
-        {
-            return Err(Error::Unsupported("incremental multi-pack-index"));
-        }
-        let midx = if use_midx {
+        let chain = read_optional(
+            &pack_dir,
+            b"multi-pack-index.d/multi-pack-index-chain",
+            PACK_LIMIT * (hash.byte_len() * 2 + 1),
+        )?;
+        let midx = if let Some(chain) = chain {
+            // A fully compacted chain contains one self-contained layer.
+            // Validate its spelling before constructing a relative path.
+            let hex = chain.strip_suffix(b"\n").unwrap_or(&chain);
+            if !use_midx || hex.contains(&b'\n') {
+                return Err(Error::Unsupported("incremental multi-pack-index"));
+            }
+            let expected = oid_from_hex(hash, hex)?;
+            let name = [
+                b"multi-pack-index.d/multi-pack-index-".as_slice(),
+                hex,
+                b".midx",
+            ]
+            .concat();
+            let data = read_optional(&pack_dir, &name, PACK_INDEX_LIMIT)?
+                .ok_or(Error::Malformed("missing multi-pack-index layer"))?;
+            if !data.ends_with(expected.as_bytes()) {
+                return Err(Error::Checksum("multi-pack-index chain"));
+            }
+            Some(Midx::parse(hash, data, PACK_LIMIT)?)
+        } else if use_midx {
             read_optional(&pack_dir, b"multi-pack-index", PACK_INDEX_LIMIT)?
                 .map(|bytes| Midx::parse(hash, bytes, PACK_LIMIT))
                 .transpose()?

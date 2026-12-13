@@ -14,11 +14,21 @@ pub(crate) mod history_simplify;
 
 #[path = "rev_parse.rs"]
 mod rev_parse;
+pub use rev_parse::{RefSelection, RevisionTerm};
 
 #[derive(Clone, Default)]
 pub struct RevListOptions {
     /// Return effective parents alongside each selected commit.
     pub include_parents: bool,
+    pub maximal_only: bool,
+    pub no_walk: bool,
+    pub exclude_first_parent_only: bool,
+    pub ignore_missing: bool,
+    pub filter_provided_objects: bool,
+    pub object_type: Option<ObjectKind>,
+    pub in_commit_order: bool,
+    pub no_kept_objects: bool,
+    pub unpacked: bool,
     /// Opt in only for explicit read-only listings. Other callers retain
     /// the ancestry contract that rejects rewritten history.
     pub read_grafts: bool,
@@ -371,6 +381,7 @@ pub struct ListedCommit {
 }
 
 pub struct ListedObject {
+    pub kind: ObjectKind,
     pub id: ObjectId,
     pub name: Vec<u8>,
 }
@@ -395,6 +406,9 @@ pub struct RevList {
     pub bisect: Option<BisectResult>,
     pub commits: Vec<ListedCommit>,
     pub objects: Vec<ListedObject>,
+    /// End of each commit's run of newly discovered objects.
+    pub object_ends: Vec<usize>,
+    pub missing_info: HashMap<ObjectId, (ObjectKind, Vec<u8>)>,
     /// Unlisted parents of listed commits (`--boundary`), in the order C Git
     /// prints them after a forward listing.
     pub boundary: Vec<ObjectId>,
@@ -447,6 +461,9 @@ pub(crate) struct QueryWalk {
     grafts: HashMap<ObjectId, Vec<ObjectId>>,
     missing: MissingAction,
     missing_commits: Vec<ObjectId>,
+    missing_info: HashMap<ObjectId, (ObjectKind, Vec<u8>)>,
+    omitted: HashSet<ObjectId>,
+    object_ends: Vec<usize>,
     pub(crate) nodes: HashMap<ObjectId, CommitNode>,
     graph: WalkGraph,
     checked: HashSet<u32>,
@@ -520,6 +537,9 @@ impl QueryWalk {
             grafts,
             missing: MissingAction::Error,
             missing_commits: Vec::new(),
+            missing_info: HashMap::new(),
+            omitted: HashSet::new(),
+            object_ends: Vec::new(),
             nodes: HashMap::new(),
             graph: WalkGraph::default(),
             checked: HashSet::new(),
@@ -660,6 +680,15 @@ impl QueryWalk {
         &mut self,
         roots: impl IntoIterator<Item = ObjectId>,
     ) -> Result<HashSet<ObjectId>, Error> {
+        self.reachable_parents(roots, false)
+    }
+
+    fn reachable_parents(
+        &mut self,
+        roots: impl IntoIterator<Item = ObjectId>,
+        first: bool,
+    ) -> Result<HashSet<ObjectId>, Error> {
+        let limit = if first { 1 } else { usize::MAX };
         let mut reached = HashSet::new();
         let mut pending = roots.into_iter().map(Visit::Object).collect::<Vec<_>>();
         while let Some(next) = pending.pop() {
@@ -676,10 +705,24 @@ impl QueryWalk {
             } {
                 Visit::Row(pos) => {
                     self.visit_row(pos)?;
-                    pending.extend(self.graph.parents(pos).iter().copied().map(Visit::Row));
+                    pending.extend(
+                        self.graph
+                            .parents(pos)
+                            .iter()
+                            .take(limit)
+                            .copied()
+                            .map(Visit::Row),
+                    );
                 }
                 Visit::Object(id) => {
-                    pending.extend(self.node(id)?.parents.iter().copied().map(Visit::Object));
+                    pending.extend(
+                        self.node(id)?
+                            .parents
+                            .iter()
+                            .take(limit)
+                            .copied()
+                            .map(Visit::Object),
+                    );
                 }
             }
         }
@@ -725,7 +768,7 @@ impl QueryWalk {
         let mut serial = 0usize;
         let mut insert = |walk: &mut Self, pending: &mut Pending, next, side| {
             let id = walk.id(next);
-            if !excluded.is_empty() && excluded.contains(&id) {
+            if (!excluded.is_empty() && excluded.contains(&id)) || walk.omitted.contains(&id) {
                 return Ok(());
             }
             let next = match next {
@@ -746,6 +789,8 @@ impl QueryWalk {
                     }
                     if walk.missing != MissingAction::Error && !walk.present(id)? {
                         walk.missing_commits.push(id);
+                        walk.missing_info
+                            .insert(id, (ObjectKind::Commit, Vec::new()));
                         return Ok(());
                     }
                     walk.node(id)?.time
@@ -806,7 +851,9 @@ impl QueryWalk {
                     }
                 }
             }
-            let follow = if options.first_parent {
+            let follow = if options.no_walk {
+                0
+            } else if options.first_parent {
                 count.min(1)
             } else {
                 count
@@ -939,38 +986,57 @@ impl QueryWalk {
             .collect())
     }
 
-    /// Parents of `shown` (in output order) that are not shown. Excluded
-    /// parents come first, newest first; then reachable parents that were
-    /// not shown, in the reverse of the order they were found. Every parent
-    /// counts, even under `--first-parent`, as in C Git.
+    /// Boundaries start in reverse discovery order. A child on the
+    /// boundary must precede its parent even when dates are skewed.
     fn boundary_of(
-        &mut self,
+        &self,
         shown: &[ObjectId],
-        excluded: &HashSet<ObjectId>,
+        parents: &HashMap<ObjectId, Vec<ObjectId>>,
     ) -> Result<Vec<ObjectId>, Error> {
-        let listed: HashSet<_> = shown.iter().copied().collect();
-        let mut seen = HashSet::new();
-        let mut uninteresting = Vec::new();
-        let mut interesting = Vec::new();
-        for &id in shown {
-            for parent in self.parents_of(id, false)? {
-                if listed.contains(&parent) || !seen.insert(parent) {
-                    continue;
-                }
-                if excluded.contains(&parent) {
-                    uninteresting.push((self.summary(parent)?.0, parent));
-                } else {
-                    interesting.push(parent);
+        let mut seen: HashSet<_> = shown.iter().copied().collect();
+        let mut pending = Vec::new();
+        for id in shown {
+            for &parent in &parents[id] {
+                if seen.insert(parent) {
+                    pending.push(parent);
                 }
             }
         }
-        uninteresting.sort_by_key(|&(time, _)| Reverse(time));
-        interesting.reverse();
-        Ok(uninteresting
-            .into_iter()
-            .map(|(_, id)| id)
-            .chain(interesting)
-            .collect())
+        let mut children = HashMap::<ObjectId, usize>::new();
+        let mut edges = HashMap::new();
+        let members: HashSet<_> = pending.iter().copied().collect();
+        for &id in &pending {
+            // A skipped second parent under --first-parent may not have
+            // been opened. It contributes no edges in that case.
+            if !self.nodes.contains_key(&id) && self.graph.position(id.oid()).is_none() {
+                continue;
+            }
+            let mut links = Vec::new();
+            for parent in self.parents_of(id, false)? {
+                if members.contains(&parent) {
+                    *children.entry(parent).or_default() += 1;
+                    links.push(parent);
+                }
+            }
+            edges.insert(id, links);
+        }
+        pending.retain(|id| !children.contains_key(id));
+        let mut result = Vec::new();
+        while let Some(id) = pending.pop() {
+            result.push(id);
+            for parent in edges.remove(&id).unwrap_or_default() {
+                if let Some(n) = children.get_mut(&parent) {
+                    *n -= 1;
+                    if *n == 0 {
+                        pending.push(parent);
+                    }
+                }
+            }
+        }
+        if result.len() != members.len() {
+            return Err(Error::GraphCycle);
+        }
+        Ok(result)
     }
 
     fn author_time(&mut self, id: ObjectId) -> Result<i64, Error> {
@@ -1159,16 +1225,12 @@ impl QueryWalk {
         pending: Vec<(ListedObject, bool)>,
         seen: &mut HashSet<ObjectId>,
         filter: Option<&CompiledFilter>,
-        missing: MissingAction,
+        options: &RevListOptions,
         absent: &mut Vec<ObjectId>,
     ) -> Result<Vec<ListedObject>, Error> {
         let mut result = Vec::new();
         let mut depths = HashMap::<ObjectId, u64>::new();
-        let mut stack: Vec<(ListedObject, u64, bool)> = pending
-            .into_iter()
-            .rev()
-            .map(|(item, explicit)| (item, 0, explicit))
-            .collect();
+        let mut stack = Vec::new();
         let max_depth = filter.and_then(|filter| filter.max_depth);
         let blob_limit = filter.and_then(|filter| filter.blob_limit);
         let sparse = filter
@@ -1181,107 +1243,150 @@ impl QueryWalk {
             })
             .transpose()?
             .unwrap_or_default();
-        while let Some((mut item, depth, explicit)) = stack.pop() {
-            let revisit = seen.contains(&item.id);
-            if revisit {
-                // Only a tree reached nearer the root is expanded again.
-                match (max_depth, depths.get(&item.id)) {
-                    (Some(_), Some(&old)) if depth < old => {}
-                    _ => continue,
+        let missing = options.missing;
+        for (root, provided) in pending {
+            stack.push((root, 0u64, provided && !options.filter_provided_objects));
+            while let Some((mut item, depth, explicit)) = stack.pop() {
+                if options.unpacked && self.omitted.contains(&item.id) {
+                    continue;
                 }
-            }
-            if seen.len() > self.limits.max_parent_links {
-                return Err(Error::GraphLimit {
-                    resource: "reachable objects",
-                    limit: self.limits.max_parent_links,
-                });
-            }
-            if missing != MissingAction::Error && !self.present(item.id)? {
-                if seen.insert(item.id) && missing != MissingAction::AllowAny {
-                    absent.push(item.id);
-                }
-                continue;
-            }
-            let (kind, data) = self.objects.read(item.id)?;
-            let mut omit = false;
-            match kind {
-                ObjectKind::Commit => {
-                    return Err(store_corrupt("unexpected commit in object traversal"));
-                }
-                ObjectKind::Tag => {
-                    let id = object_link(&data, b"object ", self.hash)?;
-                    item.name = data
-                        .split(|&byte| byte == b'\n')
-                        .take_while(|line| !line.is_empty())
-                        .find_map(|line| line.strip_prefix(b"tag "))
-                        .ok_or_else(|| store_corrupt("Missing tag name"))?
-                        .to_vec();
-                    let target = if missing != MissingAction::Error && !self.present(id)? {
-                        None
-                    } else {
-                        Some(self.objects.read(id)?.0)
-                    };
-                    if target != Some(ObjectKind::Commit) {
-                        stack.push((
-                            ListedObject {
-                                id,
-                                name: Vec::new(),
-                            },
-                            depth,
-                            explicit,
-                        ));
+                let revisit = seen.contains(&item.id);
+                if revisit {
+                    // Only a tree reached nearer the root is expanded again.
+                    match (max_depth, depths.get(&item.id)) {
+                        (Some(_), Some(&old)) if depth < old => {}
+                        _ => continue,
                     }
                 }
-                ObjectKind::Tree => {
-                    if let Some(limit) = max_depth {
-                        if depth >= limit && !explicit {
-                            continue;
-                        }
-                        depths.insert(item.id, depth);
+                if seen.len() > self.limits.max_parent_links {
+                    return Err(Error::GraphLimit {
+                        resource: "reachable objects",
+                        limit: self.limits.max_parent_links,
+                    });
+                }
+                if missing != MissingAction::Error && !self.present(item.id)? {
+                    if seen.insert(item.id) && missing != MissingAction::AllowAny {
+                        absent.push(item.id);
+                        self.missing_info.insert(item.id, (item.kind, item.name));
                     }
-                    for entry in decode_tree(&data, self.hash)?.into_iter().rev() {
-                        if entry.mode == TreeMode::Gitlink {
-                            continue;
-                        }
-                        let child_depth = depth + 1;
-                        if max_depth.is_some_and(|limit| child_depth >= limit)
-                            || blob_limit == Some(0) && entry.mode != TreeMode::Tree
+                    continue;
+                }
+                let (kind, data) = self.objects.read(item.id)?;
+                // A file entry is a leaf even if its ID happens to identify
+                // a tree. Only traversed edges require decoding as that kind.
+                if kind != item.kind && item.kind != ObjectKind::Blob {
+                    return Err(Error::UnexpectedKind {
+                        expected: item.kind,
+                        actual: kind,
+                    });
+                }
+                let kind = item.kind;
+                let mut omit = !explicit && options.object_type.is_some_and(|k| k != kind);
+                match kind {
+                    ObjectKind::Commit => {
+                        return Err(store_corrupt("unexpected commit in object traversal"));
+                    }
+                    ObjectKind::Tag => {
+                        let id = object_link(&data, b"object ", self.hash)?;
+                        item.name = data
+                            .split(|&byte| byte == b'\n')
+                            .take_while(|line| !line.is_empty())
+                            .find_map(|line| line.strip_prefix(b"tag "))
+                            .ok_or_else(|| store_corrupt("Missing tag name"))?
+                            .to_vec();
+                        let target = if missing != MissingAction::Error && !self.present(id)? {
+                            None
+                        } else {
+                            Some(self.objects.read(id)?.0)
+                        };
+                        let expected = match data.split(|&b| b == b'\n').nth(1) {
+                            Some(b"type blob") => ObjectKind::Blob,
+                            Some(b"type tree") => ObjectKind::Tree,
+                            Some(b"type commit") => ObjectKind::Commit,
+                            Some(b"type tag") => ObjectKind::Tag,
+                            _ => return Err(store_corrupt("invalid tag target type")),
+                        };
+                        if let Some(actual) = target
+                            && actual != expected
                         {
-                            continue;
+                            return Err(Error::UnexpectedKind { expected, actual });
                         }
-                        let mut name = item.name.clone();
-                        if !name.is_empty() {
-                            name.push(b'/');
+                        if target != Some(ObjectKind::Commit) {
+                            stack.push((
+                                ListedObject {
+                                    kind: expected,
+                                    id,
+                                    name: Vec::new(),
+                                },
+                                depth,
+                                explicit,
+                            ));
                         }
-                        name.extend_from_slice(entry.name);
-                        stack.push((
-                            ListedObject {
-                                id: entry.oid.into(),
-                                name,
-                            },
-                            child_depth,
-                            false,
-                        ));
+                    }
+                    ObjectKind::Tree => {
+                        if let Some(limit) = max_depth {
+                            if depth >= limit && !explicit {
+                                continue;
+                            }
+                            depths.insert(item.id, depth);
+                        }
+                        for entry in decode_tree(&data, self.hash)?.into_iter().rev() {
+                            if entry.mode == TreeMode::Gitlink {
+                                continue;
+                            }
+                            let child_depth = depth + 1;
+                            if max_depth.is_some_and(|limit| child_depth >= limit)
+                                || blob_limit == Some(0) && entry.mode != TreeMode::Tree
+                            {
+                                continue;
+                            }
+                            let mut name = item.name.clone();
+                            if !name.is_empty() {
+                                name.push(b'/');
+                            }
+                            name.extend_from_slice(entry.name);
+                            stack.push((
+                                ListedObject {
+                                    kind: if entry.mode == TreeMode::Tree {
+                                        ObjectKind::Tree
+                                    } else {
+                                        ObjectKind::Blob
+                                    },
+                                    id: entry.oid.into(),
+                                    name,
+                                },
+                                child_depth,
+                                false,
+                            ));
+                        }
+                    }
+                    ObjectKind::Blob => {
+                        omit |= !explicit
+                            && (blob_limit.is_some_and(|limit| data.len() as u64 >= limit)
+                                || max_depth.is_some_and(|limit| depth >= limit)
+                                || !sparse.is_empty() && {
+                                    let mut selected = true;
+                                    for rules in &sparse {
+                                        if !rules.includes(&item.name)? {
+                                            selected = false;
+                                            break;
+                                        }
+                                    }
+                                    !selected
+                                });
                     }
                 }
-                ObjectKind::Blob => {
-                    omit = !explicit
-                        && (blob_limit.is_some_and(|limit| data.len() as u64 >= limit)
-                            || max_depth.is_some_and(|limit| depth >= limit)
-                            || !sparse.is_empty() && {
-                                let mut selected = true;
-                                for rules in &sparse {
-                                    if !rules.includes(&item.name)? {
-                                        selected = false;
-                                        break;
-                                    }
-                                }
-                                !selected
-                            });
+                // A sparse filter can accept the same blob at another path.
+                // Still mark traversed trees even when suppressing their IDs.
+                if omit && kind == ObjectKind::Blob {
+                    continue;
+                }
+                if seen.insert(item.id) && !omit {
+                    result.push(item);
                 }
             }
-            if !omit && seen.insert(item.id) {
-                result.push(item);
+            if options.in_commit_order && !provided {
+                self.object_ends.push(result.len());
             }
         }
         Ok(result)
@@ -1365,7 +1470,14 @@ impl Repository {
         options: &RevListOptions,
         query: crate::store::bitmap::Query,
     ) -> Result<Option<crate::store::bitmap::Answer>, Error> {
-        if !options.paths.is_empty()
+        if options.maximal_only
+            || options.no_walk
+            || options.exclude_first_parent_only
+            || options.ignore_missing
+            || options.unpacked
+            || options.no_kept_objects
+            || options.in_commit_order
+            || !options.paths.is_empty()
             || options.rewrite_merges()
             || options.first_parent
             || options.merges
@@ -1380,10 +1492,26 @@ impl Repository {
             || options.min_parents.is_some()
             || options.max_parents.is_some()
             || options.objects_edge
-            || options.filter.is_some()
             || options.bisect_refs
             || options.bisect.is_some()
             || options.missing != MissingAction::Error
+        {
+            return Ok(None);
+        }
+        // Only depth zero is path-independent. Sparse and deeper tree
+        // filters need the ordinary walk to distinguish occurrences.
+        let filtered = options.filter.is_some() || options.object_type.is_some();
+        if filtered && !matches!(query, crate::store::bitmap::Query::List) {
+            return Ok(None);
+        }
+        let filter = options
+            .filter
+            .as_ref()
+            .map(|f| CompiledFilter::compile(self, f))
+            .transpose()?;
+        if filter
+            .as_ref()
+            .is_some_and(|f| !f.sparse.is_empty() || f.max_depth.is_some_and(|n| n != 0))
         {
             return Ok(None);
         }
@@ -1404,6 +1532,16 @@ impl Repository {
         }
         let mut positive = Vec::new();
         let mut negative = Vec::new();
+        // Ref selectors have already supplied full IDs. Avoid rebuilding
+        // the ref view for every tip of a packed --all walk.
+        let resolve = |name: &[u8]| match ObjectId::from_hex(name) {
+            Ok(id) if id.kind() == self.object_hash() => Ok(id),
+            _ => self.resolve(BStr::new(if name.is_empty() {
+                b"HEAD".as_slice()
+            } else {
+                name
+            })),
+        };
         for revision in revisions {
             let raw: &[u8] = revision.as_ref();
             if raw.contains(&b':') {
@@ -1413,19 +1551,12 @@ impl Repository {
                 if raw.get(split + 2) == Some(&b'.') {
                     return Ok(None);
                 }
-                let resolve = |name: &[u8]| {
-                    self.resolve(BStr::new(if name.is_empty() {
-                        b"HEAD".as_slice()
-                    } else {
-                        name
-                    }))
-                };
                 negative.push(resolve(&raw[..split])?.oid());
                 positive.push(resolve(&raw[split + 2..])?.oid());
             } else if let Some(excluded) = raw.strip_prefix(b"^") {
-                negative.push(self.resolve(BStr::new(excluded))?.oid());
+                negative.push(resolve(excluded)?.oid());
             } else {
-                positive.push(self.resolve(revision)?.oid());
+                positive.push(resolve(raw)?.oid());
             }
         }
         positive.extend(
@@ -1434,7 +1565,45 @@ impl Repository {
                 .map(|(id, _)| id.oid()),
         );
         let database = self.inner.object_database()?;
-        Ok(bitmaps.query(&database, self.object_hash(), &positive, &negative, query)?)
+        let answer = bitmaps.query(&database, self.object_hash(), &positive, &negative, query)?;
+        if !filtered {
+            return Ok(answer);
+        }
+        let Some(crate::store::bitmap::Answer::Objects(objects)) = answer else {
+            return Ok(None);
+        };
+        let mut reader = crate::store::odb::ReadSession::new(&database);
+        let mut provided = std::collections::BTreeSet::new();
+        if !options.filter_provided_objects {
+            for id in positive {
+                provided.insert(id);
+                provided.insert(reader.peel(id, None)?.0);
+            }
+        }
+        let no_trees = filter.as_ref().is_some_and(|f| f.max_depth == Some(0));
+        let blob_limit = filter.as_ref().and_then(|f| f.blob_limit);
+        let mut kept = Vec::new();
+        for (kind, id) in objects {
+            if !provided.contains(&id) {
+                if options.object_type.is_some_and(|k| k.kernel() != kind)
+                    || no_trees
+                        && matches!(
+                            kind,
+                            crate::store::ObjectKind::Tree | crate::store::ObjectKind::Blob
+                        )
+                {
+                    continue;
+                }
+                if kind == crate::store::ObjectKind::Blob
+                    && let Some(limit) = blob_limit
+                    && (limit == 0 || reader.read(id)?.data.len() as u64 >= limit)
+                {
+                    continue;
+                }
+            }
+            kept.push((kind, id));
+        }
+        Ok(Some(crate::store::bitmap::Answer::Objects(kept)))
     }
 
     /// Sum the storage bytes of the given objects (`--disk-usage`).
@@ -1580,6 +1749,14 @@ impl Repository {
             } else {
                 ReadSession::new(&db)
             };
+        if options.unpacked || options.no_kept_objects {
+            let omitted = if options.unpacked {
+                reader.packed_ids()?
+            } else {
+                reader.kept_ids()?
+            };
+            walk.omitted.extend(omitted.into_iter().map(ObjectId::from));
+        }
         let mut missing = Vec::new();
         let mut add = |id: ObjectId,
                        name: &[u8],
@@ -1610,6 +1787,11 @@ impl Repository {
             }
             if options.objects && (oid != id.oid() || object.kind != ObjectKind::Commit.kernel()) {
                 let entry = ListedObject {
+                    kind: if oid != id.oid() {
+                        ObjectKind::Tag
+                    } else {
+                        object.kind.into()
+                    },
                     id,
                     name: name.to_vec(),
                 };
@@ -1648,13 +1830,11 @@ impl Repository {
                 add(left, b"", Side::Left, !symmetric, &mut reader)?;
                 add(right, b"", Side::Right, false, &mut reader)?;
             } else if let Some(exclude) = raw.strip_prefix(b"^") {
-                add(
-                    self.resolve(BStr::new(&self.expand_revision(exclude)?))?,
-                    exclude,
-                    Side::Right,
-                    true,
-                    &mut reader,
-                )?;
+                let id = match ObjectId::from_hex(exclude) {
+                    Ok(id) if id.kind() == self.object_hash() => id,
+                    _ => self.resolve(BStr::new(&self.expand_revision(exclude)?))?,
+                };
+                add(id, exclude, Side::Right, true, &mut reader)?;
             } else {
                 let name = raw
                     .iter()
@@ -1662,8 +1842,7 @@ impl Repository {
                     .map_or(&[][..], |offset| &raw[offset + 1..]);
                 // Resolving a full object name normally opens it, potentially
                 // triggering a lazy fetch before the missing policy runs.
-                let id = if options.missing != MissingAction::Error
-                    && let Ok(id) = ObjectId::from_hex(raw)
+                let id = if let Ok(id) = ObjectId::from_hex(raw)
                     && id.kind() == self.object_hash()
                 {
                     id
@@ -1672,7 +1851,19 @@ impl Repository {
                     if expr.contains(&b':') {
                         self.resolve(BStr::new(&expr))?
                     } else {
-                        self.inner.resolve_with(&expr, &mut reader)?.into()
+                        match self.inner.resolve_with(&expr, &mut reader) {
+                            Ok(id) => id.into(),
+                            Err(crate::store::Error::MissingObject(id))
+                                if options.missing != MissingAction::Error
+                                    && !raw.iter().any(|c| b"~^".contains(c)) =>
+                            {
+                                id.into()
+                            }
+                            Err(crate::store::Error::MissingRef(_)) if options.ignore_missing => {
+                                continue;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                 };
                 add(id, name, Side::Right, false, &mut reader)?;
@@ -1742,7 +1933,7 @@ impl Repository {
                 ))));
             }
         }
-        let excluded = walk.reachable(exclusions)?;
+        let excluded = walk.reachable_parents(exclusions, options.exclude_first_parent_only)?;
         let equivalent = if options.cherry != PatchEquivalence::Ignore
             && tips.iter().any(|tip| tip.side == Side::Left)
         {
@@ -1758,14 +1949,25 @@ impl Repository {
             HashSet::new()
         };
         let walk_only = RevListOptions {
+            no_walk: options.no_walk,
             first_parent: options.first_parent,
             ..RevListOptions::default()
         };
         let simplify = options.rewrite_merges() || !options.paths.is_empty();
-        let reordered = simplify || options.order != Order::Default || options.ancestry_path;
+        let reordered = options.maximal_only
+            || simplify
+            || options.order != Order::Default
+            || options.ancestry_path;
         let candidates = if reordered || options.objects {
             let mut candidates =
                 walk.select(&tips, &excluded, &walk_only, None, &HashSet::new())?;
+            if options.maximal_only {
+                let mut nonmaximal = HashSet::new();
+                for entry in &candidates {
+                    nonmaximal.extend(walk.parents_of(entry.id, options.first_parent)?);
+                }
+                candidates.retain(|entry| !nonmaximal.contains(&entry.id));
+            }
             if options.ancestry_path {
                 candidates = walk.ancestry_path(
                     candidates,
@@ -1803,6 +2005,7 @@ impl Repository {
         } else {
             options
         };
+        let mut parents = HashMap::new();
         let mut commits = if reordered {
             let mut ordered = if options.order == Order::Default && !options.rewrite_merges() {
                 candidates
@@ -1818,10 +2021,18 @@ impl Repository {
                     roots.clone(),
                     &excluded,
                     |id| (walk.nodes[&id].tree, &walk.nodes[&id].parents),
-                    false,
+                    options.include_parents,
                 )?;
                 let shown = history_simplify::selected(roots, &decisions);
                 ordered.retain(|entry| shown.contains(&entry.id));
+                if options.include_parents || options.boundary {
+                    parents.extend(
+                        decisions
+                            .into_iter()
+                            .filter(|(_, step)| step.show)
+                            .map(|(id, step)| (id, step.parents)),
+                    );
+                }
             }
             walk.finish(ordered, selection, filter, &equivalent)?
         } else {
@@ -1855,6 +2066,13 @@ impl Repository {
                 commits.reverse();
             }
         }
+        if options.include_parents || options.boundary {
+            for entry in &commits {
+                if let std::collections::hash_map::Entry::Vacant(slot) = parents.entry(entry.id) {
+                    slot.insert(walk.parents_of(entry.id, false)?.collect());
+                }
+            }
+        }
         // Boundary commits follow the listing in its forward order; a
         // reversed listing prints them first, reversed.
         let boundary = if options.boundary {
@@ -1863,7 +2081,21 @@ impl Repository {
             } else {
                 commits.iter().map(|entry| entry.id).collect()
             };
-            walk.boundary_of(&forward, &excluded)?
+            let boundary = walk.boundary_of(&forward, &parents)?;
+            if options.include_parents {
+                for &id in &boundary {
+                    if !options.first_parent
+                        || excluded.contains(&id)
+                        || walk.nodes.contains_key(&id)
+                    {
+                        if walk.graph.position(id.oid()).is_none() {
+                            walk.node(id)?;
+                        }
+                        parents.insert(id, walk.parents_of(id, false)?.collect());
+                    }
+                }
+            }
+            boundary
         } else {
             Vec::new()
         };
@@ -1877,6 +2109,7 @@ impl Repository {
             for &id in &edges {
                 negative.push((
                     ListedObject {
+                        kind: ObjectKind::Tree,
                         id: walk.tree(id)?,
                         name: Vec::new(),
                     },
@@ -1884,11 +2117,16 @@ impl Repository {
                 ));
             }
             let mut ignored = Vec::new();
-            walk.list_objects(negative, &mut seen, None, options.missing, &mut ignored)?;
+            let unfiltered = RevListOptions {
+                missing: options.missing,
+                ..Default::default()
+            };
+            walk.list_objects(negative, &mut seen, None, &unfiltered, &mut ignored)?;
             let mut positive: Vec<_> = objects.into_iter().map(|object| (object, true)).collect();
             for entry in &commits {
                 positive.push((
                     ListedObject {
+                        kind: ObjectKind::Tree,
                         id: walk.tree(entry.id)?,
                         name: Vec::new(),
                     },
@@ -1904,7 +2142,7 @@ impl Repository {
                 positive,
                 &mut seen,
                 compiled.as_ref(),
-                options.missing,
+                options,
                 &mut missing,
             )?
         } else {
@@ -1928,13 +2166,16 @@ impl Repository {
         if walk.rows != 0 && !matches!(db.covers_graph(&walk.graph, &walk.visited), Ok(true)) {
             return Err(Error::Other(Box::new(StaleGraph)));
         }
-        let mut parents = HashMap::new();
-        if options.include_parents {
-            for entry in &commits {
-                parents.insert(entry.id, walk.parents_of(entry.id, false)?.collect());
-            }
+        if !options.include_parents {
+            parents.clear();
+        }
+        if options.object_type.is_some_and(|k| k != ObjectKind::Commit) {
+            let explicit: HashSet<_> = tips.iter().map(|t| t.id).collect();
+            commits.retain(|c| !options.filter_provided_objects && explicit.contains(&c.id));
         }
         Ok(RevList {
+            object_ends: walk.object_ends,
+            missing_info: walk.missing_info,
             parents,
             bisect,
             commits,

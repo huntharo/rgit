@@ -65,7 +65,10 @@ pub(crate) fn snapshot(repo: &store::Repository, base: &[u8]) -> Result<BTreeMap
 }
 
 pub(crate) fn for_reads(repo: &store::Repository) -> Result<BTreeMap<Oid, Oid>, Error> {
-    if DISABLED.get() || std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_some() {
+    if DISABLED.get()
+        || std::env::var_os("GIT_NO_REPLACE_OBJECTS").is_some()
+        || repo.config().boolean(b"core", b"usereplacerefs")? == Some(false)
+    {
         return Ok(BTreeMap::new());
     }
     snapshot(repo, &base()?)

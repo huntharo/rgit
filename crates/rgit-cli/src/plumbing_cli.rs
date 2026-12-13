@@ -27,6 +27,13 @@ pub(crate) enum ObjectCommand {
     HashObject(Box<HashObject>),
     #[command(name = "mktree")]
     MkTree(Box<MkTree>),
+    #[command(name = "mktag")]
+    MkTag {
+        #[arg(long)]
+        no_strict: bool,
+        #[arg(long, hide = true)]
+        end_of_options: bool,
+    },
     CommitTree(Box<CommitTree>),
     UpdateRef(Box<UpdateRef>),
     CheckoutIndex(Box<CheckoutIndex>),
@@ -86,14 +93,21 @@ pub struct HashObject {
     write: bool,
     #[arg(short = 't', default_value = "blob")]
     kind: String,
-    #[arg(long, conflicts_with = "files")]
+    #[arg(long)]
     stdin: bool,
-    #[arg(required_unless_present = "stdin")]
+    #[arg(long, conflicts_with_all = ["stdin", "files", "path"])]
+    stdin_paths: bool,
+    #[arg(long, conflicts_with = "path")]
+    no_filters: bool,
+    #[arg(long)]
+    path: Option<PathBuf>,
     files: Vec<PathBuf>,
 }
 
 #[derive(Args)]
 pub struct MkTree {
+    #[arg(long)]
+    batch: bool,
     #[arg(long)]
     missing: bool,
     #[arg(short = 'z')]
@@ -170,6 +184,16 @@ pub struct ForEachRef {
 
 #[derive(Args)]
 pub struct CatFile {
+    #[arg(short = 'e', group = "object_mode", conflicts_with = "filters")]
+    exists: bool,
+    #[arg(short = 'z', conflicts_with = "nul")]
+    nul_input: bool,
+    #[arg(long, overrides_with = "buffer")]
+    no_buffer: bool,
+    #[arg(long, overrides_with = "no_filter")]
+    filter: Option<String>,
+    #[arg(long, overrides_with = "filter")]
+    no_filter: bool,
     /// Apply checkout conversions to blob contents.
     #[arg(long, conflicts_with_all = ["object_type", "size", "pretty", "batch_command", "batch_all_objects"])]
     filters: bool,
@@ -367,11 +391,33 @@ pub fn run(
         ObjectCommand::HashObject(args) => hash_object(directory, args, out)?,
         ObjectCommand::MkTree(args) => {
             let repo = Repository::discover_scripting(directory)?;
-            writeln!(
-                out,
-                "{}",
-                repo.mktree(&stdin_bytes()?, args.nul, args.missing)?
-            )?;
+            let mut tree = Vec::new();
+            let separator = if args.nul { 0 } else { b'\n' };
+            let mut input = io::stdin().lock();
+            loop {
+                let before = tree.len();
+                let count = input.read_until(separator, &mut tree)?;
+                if count == 0 {
+                    if !args.batch || !tree.is_empty() {
+                        writeln!(out, "{}", repo.mktree(&tree, args.nul, args.missing)?)?;
+                    }
+                    break;
+                }
+                if args.batch && count == 1 && tree[before] == separator {
+                    tree.truncate(before);
+                    writeln!(out, "{}", repo.mktree(&tree, args.nul, args.missing)?)?;
+                    out.flush()?;
+                    tree.clear();
+                }
+            }
+        }
+        ObjectCommand::MkTag { no_strict, .. } => {
+            let repo = Repository::discover_scripting(directory)?;
+            let (id, warnings) = repo.mktag(&stdin_bytes()?, !no_strict)?;
+            for warning in warnings {
+                writeln!(err, "warning: tag input does not pass fsck: {warning}")?;
+            }
+            writeln!(out, "{id}")?;
         }
         ObjectCommand::CommitTree(args) => {
             let repo = Repository::discover_scripting(directory)?;
@@ -388,6 +434,32 @@ pub fn run(
         }
         ObjectCommand::CatFile(args) => {
             let repo = Repository::discover_scripting(directory)?;
+            let batch =
+                args.batch.is_some() || args.batch_check.is_some() || args.batch_command.is_some();
+            if (!batch
+                && (args.buffer
+                    || args.no_buffer
+                    || args.nul
+                    || args.nul_input
+                    || args.filter.is_some()))
+                || (args.batch_all_objects && !(args.batch.is_some() || args.batch_check.is_some()))
+                || (batch && args.mode_or_object.is_some())
+            {
+                writeln!(err, "error: invalid combination of cat-file batch options")?;
+                return Ok(Some(129));
+            }
+            if args.exists {
+                if args.object.is_some() || args.mode_or_object.is_none() {
+                    writeln!(err, "error: cat-file -e requires a single object")?;
+                    return Ok(Some(129));
+                }
+                let name = os_bytes(args.mode_or_object.as_deref().ok_or("missing object")?)?;
+                return match repo.object_info(name) {
+                    Ok(_) => Ok(Some(0)),
+                    Err(Error::MissingObject(_)) => Ok(Some(1)),
+                    Err(error) => Err(error.into()),
+                };
+            }
             if args.filters {
                 rgit_core::filter::with_launcher(
                     directory.to_owned(),
@@ -395,10 +467,10 @@ pub fn run(
                     crate::external_git::FilterLauncher {
                         overrides: overrides.to_vec(),
                     },
-                    || cat_file(&repo, args, out),
+                    || cat_file(&repo, args, directory, overrides, out),
                 )?;
             } else {
-                cat_file(&repo, args, out)?;
+                cat_file(&repo, args, directory, overrides, out)?;
             }
         }
         ObjectCommand::ForEachRef(args) => {
@@ -709,24 +781,58 @@ fn hash_object(directory: &Path, args: &HashObject, out: &mut impl Write) -> Res
         Err(error) => return Err(error.into()),
     };
     let kind = parse_kind(args.kind.as_bytes())?;
-    if args.stdin {
+    let prefix = match &repo {
+        Some(repo) if repo.work_dir().is_some() => worktree_prefix(repo, directory)?,
+        _ => Vec::new(),
+    };
+    let hash = |mut data: Vec<u8>, file: Option<&Path>, out: &mut dyn Write| -> Result<()> {
+        if !args.no_filters
+            && kind == ObjectKind::Blob
+            && let Some(repo) = &repo
+            && let Some(path) = args.path.as_deref().or(file)
+        {
+            let relative = if path.is_absolute() {
+                repo.work_dir()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .map(|p| (p, &[][..]))
+            } else {
+                Some((path, prefix.as_slice()))
+            };
+            if let Some((path, base)) = relative {
+                let path = crate::git_path_bytes(path)?;
+                let name = crate::repo_relative(base, BStr::new(&path))?;
+                data = repo.hash_object_input(&name, data)?;
+            }
+        }
         writeln!(
             out,
             "{}",
-            hash_input(repo.as_ref(), kind, &stdin_bytes()?, args.write)?
+            hash_input(repo.as_ref(), kind, &data, args.write)?
         )?;
+        Ok(())
+    };
+    if args.stdin {
+        hash(stdin_bytes()?, None, out)?;
     }
     for name in &args.files {
-        writeln!(
-            out,
-            "{}",
-            hash_input(
-                repo.as_ref(),
-                kind,
-                &fs::read(directory.join(name))?,
-                args.write
-            )?
-        )?;
+        hash(fs::read(directory.join(name))?, Some(name), out)?;
+    }
+    if args.stdin_paths {
+        for line in io::stdin().lock().split(b'\n') {
+            let line = line?;
+            let name = if line.starts_with(b"\"") {
+                let (name, tail) = rgit_core::plumbing::quoted_path(&line)?;
+                if !tail.is_empty() {
+                    return Err("invalid quoted path".into());
+                }
+                name
+            } else {
+                line
+            };
+            let path = crate::native_path(&name)?;
+            hash(fs::read(directory.join(&path))?, Some(&path), out)?;
+            out.flush()?;
+        }
     }
     Ok(())
 }
@@ -749,9 +855,15 @@ fn batch_format(text: &str) -> Result<Vec<BatchPiece>> {
     };
     let mut pieces = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find("%(") {
+    while let Some(start) = rest.find('%') {
         pieces.push(BatchPiece::Text(rest.as_bytes()[..start].to_vec()));
-        let (atom, after) = rest[start + 2..]
+        rest = &rest[start + 1..];
+        let Some(field) = rest.strip_prefix('(') else {
+            pieces.push(BatchPiece::Text(vec![b'%']));
+            rest = rest.strip_prefix('%').unwrap_or(rest);
+            continue;
+        };
+        let (atom, after) = field
             .split_once(')')
             .ok_or("malformed cat-file batch format")?;
         pieces.push(match atom {
@@ -770,7 +882,46 @@ fn batch_format(text: &str) -> Result<Vec<BatchPiece>> {
 
 type BlobFilter<'a> = dyn FnMut(&[u8], Vec<u8>) -> std::result::Result<Vec<u8>, Error> + 'a;
 
+enum BatchSelection {
+    All,
+    Kind(ObjectKind),
+    BlobLimit(u64),
+}
+
+impl BatchSelection {
+    fn parse(spec: Option<&str>) -> Result<Self> {
+        use rgit_core::rev_list::ObjectFilter;
+        let Some(spec) = spec else {
+            return Ok(Self::All);
+        };
+        if let Some(kind) = spec.strip_prefix("object:type=") {
+            return Ok(Self::Kind(parse_kind(kind.as_bytes())?));
+        }
+        match ObjectFilter::parse_spec(spec)? {
+            ObjectFilter::BlobNone => Ok(Self::BlobLimit(0)),
+            ObjectFilter::BlobLimit(n) => Ok(Self::BlobLimit(n)),
+            ObjectFilter::TreeDepth(_) | ObjectFilter::SparseOid(_) | ObjectFilter::Combine(_) => {
+                Err("unsupported cat-file filter".into())
+            }
+        }
+    }
+
+    fn includes(&self, object: &rgit_core::plumbing::Object) -> bool {
+        match self {
+            Self::All => true,
+            Self::Kind(kind) => object.kind == *kind,
+            Self::BlobLimit(limit) => {
+                object.kind != ObjectKind::Blob || (object.data.len() as u64) < *limit
+            }
+        }
+    }
+}
+
 struct Batch<'a> {
+    repo: &'a Repository,
+    directory: &'a Path,
+    overrides: &'a [OsString],
+    selection: BatchSelection,
     filter: Option<&'a mut BlobFilter<'a>>,
     reader: ObjectReader<'a>,
     pieces: Vec<BatchPiece>,
@@ -780,6 +931,63 @@ struct Batch<'a> {
 }
 
 impl Batch<'_> {
+    fn header(
+        &mut self,
+        id: ObjectId,
+        info: rgit_core::ObjectInfo,
+        rest: &[u8],
+        remote: bool,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        for piece in &self.pieces {
+            match piece {
+                BatchPiece::Text(text) => out.write_all(text)?,
+                BatchPiece::Name => write!(out, "{}", id)?,
+                BatchPiece::Kind => write!(out, "{}", info.kind)?,
+                BatchPiece::Size => write!(out, "{}", info.size)?,
+                BatchPiece::DiskSize if remote => {}
+                BatchPiece::DiskSize => {
+                    write!(out, "{}", self.reader.disk_size(id)?.unwrap_or_default())?
+                }
+                BatchPiece::Rest => out.write_all(rest)?,
+            }
+        }
+        out.write_all(&[self.delimiter])?;
+        Ok(())
+    }
+
+    fn remote_info(&mut self, arguments: &[u8], out: &mut impl Write) -> Result<()> {
+        let mut fields = arguments.split(|&b| b == b' ');
+        let remote = fields
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or("remote-object-info requires a remote")?;
+        let ids = fields
+            .map(ObjectId::from_hex)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Err("remote-object-info requires objects".into());
+        }
+        let options = rgit_core::transport::Options {
+            directory: Some(self.directory.to_owned()),
+            config_overrides: Some(self.overrides.to_owned()),
+            ..Default::default()
+        };
+        let replies = rgit_core::transport::remote_object_info(self.repo, remote, &ids, &options)?;
+        for (id, reply) in ids.into_iter().zip(replies) {
+            if let Some(info) = reply {
+                self.header(id, info, b"", true, out)?;
+            } else {
+                write!(out, "{id} missing")?;
+                out.write_all(&[self.delimiter])?;
+            }
+        }
+        if !self.buffer {
+            out.flush()?;
+        }
+        Ok(())
+    }
+
     fn write(
         &mut self,
         object: rgit_core::plumbing::Object,
@@ -787,21 +995,16 @@ impl Batch<'_> {
         contents: bool,
         out: &mut impl Write,
     ) -> Result<()> {
-        for piece in &self.pieces {
-            match piece {
-                BatchPiece::Text(text) => out.write_all(text)?,
-                BatchPiece::Name => write!(out, "{}", object.id)?,
-                BatchPiece::Kind => write!(out, "{}", object.kind)?,
-                BatchPiece::Size => write!(out, "{}", object.data.len())?,
-                BatchPiece::DiskSize => write!(
-                    out,
-                    "{}",
-                    self.reader.disk_size(object.id)?.unwrap_or_default()
-                )?,
-                BatchPiece::Rest => out.write_all(rest)?,
-            }
-        }
-        out.write_all(&[self.delimiter])?;
+        self.header(
+            object.id,
+            rgit_core::ObjectInfo {
+                kind: object.kind,
+                size: object.data.len() as u64,
+            },
+            rest,
+            false,
+            out,
+        )?;
         if contents {
             // The header always describes the stored blob, even when
             // conversion changes the length of its emitted contents.
@@ -831,9 +1034,15 @@ impl Batch<'_> {
             (request, &[][..])
         };
         if let Some(object) = self.reader.get(BStr::new(name))? {
-            self.write(object, rest, contents, out)?;
+            if self.selection.includes(&object) {
+                self.write(object, rest, contents, out)?;
+            } else {
+                out.write_all(name)?;
+                out.write_all(b" excluded")?;
+                out.write_all(&[self.delimiter])?;
+            }
         } else {
-            out.write_all(if self.filter.is_some() { name } else { request })?;
+            out.write_all(name)?;
             out.write_all(b" missing")?;
             out.write_all(&[self.delimiter])?;
         }
@@ -850,6 +1059,7 @@ impl Batch<'_> {
             None => (line, None),
         };
         match command {
+            b"remote-object-info" => self.remote_info(argument.unwrap_or_default(), out),
             b"contents" | b"info" => {
                 let argument = argument.filter(|value| !value.is_empty()).ok_or_else(|| {
                     format!("{} requires arguments", String::from_utf8_lossy(command))
@@ -871,7 +1081,13 @@ impl Batch<'_> {
     }
 }
 
-fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<()> {
+fn cat_file(
+    repo: &Repository,
+    args: &CatFile,
+    directory: &Path,
+    overrides: &[OsString],
+    out: &mut impl Write,
+) -> Result<()> {
     let mode = args
         .batch
         .as_deref()
@@ -884,22 +1100,17 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
             .batch_command
             .as_deref()
             .map(|format| (format, false, true)));
-    if args.batch_all_objects && !(args.batch.is_some() || args.batch_check.is_some()) {
-        return Err("--batch-all-objects requires --batch or --batch-check".into());
-    }
-    if mode.is_none() && (args.buffer || args.nul) {
-        return Err("'--buffer' and '-Z' require a batch mode".into());
-    }
     if let Some((format, contents, commands)) = mode {
-        if args.mode_or_object.is_some() || args.object.is_some() {
-            return Err("cat-file batch mode takes object names from stdin".into());
-        }
         let pieces = batch_format(format)?;
         // Commands take the whole argument as the object name.
         let splits_rest = args.filters
             || (!commands && pieces.iter().any(|piece| matches!(piece, BatchPiece::Rest)));
         let mut filter = repo.checkout_filter();
         let mut batch = Batch {
+            repo,
+            directory,
+            overrides,
+            selection: BatchSelection::parse(args.filter.as_deref())?,
             filter: args.filters.then_some(&mut filter),
             reader: ObjectReader::new(repo)?,
             pieces,
@@ -910,12 +1121,14 @@ fn cat_file(repo: &Repository, args: &CatFile, out: &mut impl Write) -> Result<(
         if args.batch_all_objects {
             for id in repo.all_object_ids(args.unordered)? {
                 let object = batch.reader.by_id(id)?;
-                batch.write(object, b"", contents, out)?;
+                if batch.selection.includes(&object) {
+                    batch.write(object, b"", contents, out)?;
+                }
             }
             out.flush()?;
             return Ok(());
         }
-        let delimiter = batch.delimiter;
+        let delimiter = if args.nul_input { 0 } else { batch.delimiter };
         let mut stdin = io::stdin().lock();
         let mut pending = Vec::new();
         let mut chunk = vec![0; 8192];

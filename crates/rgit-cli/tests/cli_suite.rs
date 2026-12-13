@@ -39,6 +39,8 @@ mod config_branch_worktree_diff;
 mod config_execution;
 mod conformance;
 #[cfg(unix)]
+mod cow_lfs_filter_sharing;
+#[cfg(unix)]
 mod cow_multivolume_donors;
 #[cfg(unix)]
 mod cow_reflink_worktree;
@@ -79,6 +81,7 @@ mod merge_strategies_and_power_cmds;
 mod metadata_porcelain;
 mod notes_replace;
 mod odb_pack_gc_p0_matrix;
+mod odb_pack_gc_p1_matrix;
 mod operational_parity;
 mod orphan_apply3way_empty;
 mod p0_transport_matrix;
@@ -110,6 +113,7 @@ mod reftable_parity_porcelain_v2;
 mod rerere_and_blame;
 mod reset_keep_blame_filters;
 mod revision_p1_batch1;
+mod revision_p1_batch2;
 mod server_services;
 mod signing_worktree;
 mod split_index_untr_attrs_stash;

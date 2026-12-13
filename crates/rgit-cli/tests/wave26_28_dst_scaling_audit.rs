@@ -313,7 +313,10 @@ mod cow {
                     if i == 0 || i == 2 { &dirty } else { &oracle[i] }.as_slice()
                 );
                 if i != 2 {
-                    probe.assert_sharing(&donor, &target, i == 3);
+                    // Changing the donor's conversion rules left the CRLF
+                    // and filtered files byte-identical to the oracle.
+                    let eligible = matches!(*name, "readonly" | "crlf" | "filtered");
+                    probe.assert_sharing(&donor, &target, eligible);
                 }
             }
             assert!(linked.join("link/data").is_symlink());

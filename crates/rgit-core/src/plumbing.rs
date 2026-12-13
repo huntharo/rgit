@@ -66,6 +66,32 @@ pub fn hash_input(
     }
 }
 
+/// Validate the identity and date fields used by an annotated tag.
+fn check_tagger(value: &[u8]) -> Result<(), Error> {
+    let invalid = || store_corrupt("Malformed tagger");
+    let (name, rest) = split_once(value, b'<').ok_or_else(invalid)?;
+    let (email, date) = split_once(rest, b'>').ok_or_else(invalid)?;
+    let (seconds, zone) =
+        split_once(date.strip_prefix(b" ").ok_or_else(invalid)?, b' ').ok_or_else(invalid)?;
+    if !name.ends_with(b" ")
+        || name.contains(&b'>')
+        || email.contains(&b'<')
+        || seconds.is_empty()
+        || !seconds.iter().all(u8::is_ascii_digit)
+        || (seconds.len() > 1 && seconds[0] == b'0')
+        || std::str::from_utf8(seconds)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_none()
+        || zone.len() != 5
+        || !matches!(zone[0], b'+' | b'-')
+        || !zone[1..].iter().all(u8::is_ascii_digit)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub struct ObjectReader<'a> {
     repo: &'a Repository,
     objects: InspectionObjects,
@@ -224,6 +250,68 @@ impl Repository {
         Ok(Self {
             inner: store::Repository::discover_transport(directory)?,
         })
+    }
+
+    /// Apply built-in check-in conversions when hash-object has a path.
+    pub fn hash_object_input(&self, path: &[u8], data: Vec<u8>) -> Result<Vec<u8>, Error> {
+        crate::inspection::validate_path(path)?;
+        let mut cache = crate::store::attributes::AttributeCache::default();
+        let (attrs, _) = cache.query(&self.inner, path, false, |_| Ok(None))?;
+        let config = crate::conversion::Config::read(&self.inner)?;
+        let conversion = crate::conversion::Conversion::new(config, &attrs)?;
+        let filtered =
+            crate::filter::clean(&self.inner, attrs.get(b"filter".as_slice()), path, &data)?;
+        let decoded = conversion.encoding.decode(filtered.unwrap_or(data))?;
+        Ok(conversion.clean(decoded, false, true)?.0)
+    }
+
+    /// Validate a complete annotated tag before publishing its original bytes.
+    pub fn mktag(&self, data: &[u8], strict: bool) -> Result<(ObjectId, Vec<&'static str>), Error> {
+        let invalid = || store_corrupt("Malformed tag header");
+        let header = data.find(b"\n\n").map_or(data, |end| &data[..end]);
+        if header.contains(&0) || (header.len() == data.len() && !data.ends_with(b"\n")) {
+            return Err(invalid());
+        }
+        let mut lines = header.split(|&b| b == b'\n');
+        let target = object_link(
+            lines.next().ok_or_else(invalid)?,
+            b"object ",
+            self.object_hash(),
+        )?;
+        let expected = parse_kind(
+            lines
+                .next()
+                .and_then(|l| l.strip_prefix(b"type "))
+                .ok_or_else(invalid)?,
+        )?;
+        let name = lines
+            .next()
+            .and_then(|l| l.strip_prefix(b"tag "))
+            .ok_or_else(invalid)?;
+        let mut warnings = Vec::new();
+        if rgit_kernel::refname::validate_refname(&[b"refs/tags/".as_slice(), name].concat())
+            .is_err()
+        {
+            warnings.push("badTagName");
+        }
+        let mut rest = lines.peekable();
+        if let Some(tagger) = rest.peek().and_then(|l| l.strip_prefix(b"tagger ")) {
+            check_tagger(tagger)?;
+            rest.next();
+        } else {
+            warnings.push("missingTaggerEntry");
+        }
+        if rest.any(|line| !line.is_empty()) {
+            warnings.push("extraHeaderEntry");
+        }
+        if strict && let Some(reason) = warnings.first() {
+            return Err(store_corrupt(reason));
+        }
+        let actual = ObjectReader::new(self)?.by_id(target)?.kind;
+        if actual != expected {
+            return Err(Error::UnexpectedKind { expected, actual });
+        }
+        Ok((self.write_loose_object(ObjectKind::Tag, data)?, warnings))
     }
 
     pub fn mktree(&self, input: &[u8], nul: bool, allow_missing: bool) -> Result<ObjectId, Error> {

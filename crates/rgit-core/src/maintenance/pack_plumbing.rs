@@ -67,6 +67,9 @@ pub struct VerifiedRecord {
 
 #[derive(Default)]
 pub struct PackOptions {
+    pub cruft: bool,
+    pub depth: Option<u32>,
+    pub window: Option<usize>,
     pub revisions: bool,
     pub stdin_packs: bool,
     pub incremental: bool,
@@ -95,6 +98,10 @@ pub struct EncodedPack {
 }
 
 impl EncodedPack {
+    pub fn is_empty(&self) -> bool {
+        self.data[8..12] == [0; 4]
+    }
+
     pub fn publish(&self, base: &Path) -> Result<(), Error> {
         let mut stem = base.as_os_str().to_os_string();
         stem.push(format!("-{}", self.id));
@@ -440,10 +447,11 @@ impl Repository {
             .clone()
             .filter_map(|line| line.strip_prefix(b"^"))
             .peekable();
-        let mut ids: BTreeSet<_> = if options.stdin_packs {
+        let mut ids: BTreeSet<_> = if options.stdin_packs || options.cruft {
             self.stdin_pack_ids(
                 args.split(|&byte| byte == b'\n')
                     .filter(|line| !line.is_empty()),
+                options.cruft,
             )?
         } else if options.revisions || options.all {
             let revisions = lines.map(BStr::new).collect::<Vec<_>>();
@@ -506,6 +514,7 @@ impl Repository {
         } else if !options.delta_base_offset {
             writer = writer.without_deltas();
         }
+        writer = writer.with_limits(options.depth, options.window);
         let reused = if options.no_reuse_object {
             BTreeSet::new()
         } else {
@@ -529,6 +538,7 @@ impl Repository {
     fn stdin_pack_ids<'a>(
         &self,
         lines: impl Iterator<Item = &'a [u8]>,
+        cruft: bool,
     ) -> Result<BTreeSet<Oid>, Error> {
         let db = self.inner.object_database()?;
         let packs = ReadSession::new(&db).physical_pack_inventory(false)?;
@@ -536,8 +546,17 @@ impl Repository {
         // supplied on stdin. Deduplicate names before enumerating pack rows.
         let mut selected = BTreeMap::new();
         for line in lines {
-            let excluded = line.starts_with(b"^");
-            let name = line.strip_prefix(b"^").unwrap_or(line);
+            let (excluded, name) = if cruft {
+                (
+                    !line.starts_with(b"-"),
+                    line.strip_prefix(b"-").unwrap_or(line),
+                )
+            } else {
+                (
+                    line.starts_with(b"^"),
+                    line.strip_prefix(b"^").unwrap_or(line),
+                )
+            };
             let stem = name
                 .strip_suffix(b".pack")
                 .ok_or(Error::UnsupportedCapability("expected pack name"))?;
@@ -550,7 +569,16 @@ impl Repository {
                 .and_modify(|skip: &mut bool| *skip |= excluded)
                 .or_insert(excluded);
         }
+        // Cruft input lists retiring packs with '-' and surviving packs
+        // without a prefix. Unlisted packs survive. Loose objects are
+        // candidates unless already present in a surviving pack.
         let mut ids = BTreeSet::new();
+        if cruft {
+            ids.extend(Storage::open(self)?.loose()?.into_keys());
+            for name in packs.keys() {
+                selected.entry(name.clone()).or_insert(true);
+            }
+        }
         for (index, skip) in &selected {
             if !skip {
                 ids.extend(packs[index].keys().copied());
@@ -764,7 +792,12 @@ impl Repository {
 
     pub fn verify_multi_pack_index(&self) -> Result<(), Error> {
         let storage = Storage::open(self)?;
-        if storage.objects.lstat(b"pack/multi-pack-index")?.is_some() {
+        if storage.objects.lstat(b"pack/multi-pack-index")?.is_some()
+            || storage
+                .objects
+                .lstat(b"pack/multi-pack-index.d/multi-pack-index-chain")?
+                .is_some()
+        {
             ReadSession::new(&storage.db).pack_inventory(true)?;
         }
         Ok(())
@@ -788,6 +821,21 @@ pub fn verify_pack_file(path: &Path, hash: HashKind) -> Result<Vec<VerifiedRecor
             delta: row.delta.map(|(id, depth)| (id.into(), depth)),
         })
         .collect())
+}
+
+/// Verify the existing index pair without rewriting either file.
+pub fn verify_index_pack(
+    path: &Path,
+    hash: HashKind,
+    reverse: bool,
+) -> Result<Vec<VerifiedRecord>, Error> {
+    let records = verify_pack_file(path, hash)?;
+    if reverse {
+        let index = path.with_extension("idx");
+        let (dir, name) = explicit(&index)?;
+        store::pack::verify_reverse(&dir, name, hash)?;
+    }
+    Ok(records)
 }
 
 pub fn index_pack_file(

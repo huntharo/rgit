@@ -539,8 +539,7 @@ fn converted_files_share_only_with_matching_attributes_and_bytes() -> Result {
     }
     clean(&main)?;
 
-    // A donor whose attribute file differs from the target's is never used,
-    // even when its bytes happen to match.
+    // A changed donor policy cannot invalidate matching physical bytes.
     rgit(&main, &["reset", "--hard", "base"])?;
     fs::write(
         linked.join(".gitattributes"),
@@ -548,7 +547,7 @@ fn converted_files_share_only_with_matching_attributes_and_bytes() -> Result {
     )?;
     rgit(&main, &["reset", "--hard", "conv"])?;
     assert_eq!(fs::read(main.join("doc.crlf"))?, oracle[0]);
-    probe.assert_sharing(&linked.join("doc.crlf"), &main.join("doc.crlf"), false);
+    probe.assert_sharing(&linked.join("doc.crlf"), &main.join("doc.crlf"), true);
     git(&linked, &["checkout", "--", ".gitattributes"])?;
 
     // A dirty donor of the same length fails the byte proof and is not used.

@@ -1,4 +1,7 @@
 mod parseopt;
+mod selectors;
+pub(crate) use selectors::ordered_inputs;
+use selectors::{Expansion, Selectors};
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -54,6 +57,8 @@ pub(crate) enum MetadataCommand {
 #[derive(Args)]
 pub struct Describe {
     #[arg(long)]
+    contains: bool,
+    #[arg(long)]
     tags: bool,
     #[arg(long)]
     all: bool,
@@ -80,16 +85,33 @@ pub struct Describe {
     revisions: Vec<OsString>,
 }
 
+// Keep the repeated ref selectors in their own clap builder frame. Their
+// occurrence order is captured by selectors::ordered_inputs before decoding.
+#[derive(Args)]
+#[group(skip)]
+pub(crate) struct RefSelectors {
+    #[arg(long, num_args = 0, default_missing_value = "")]
+    all: Vec<OsString>,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
+    branches: Vec<OsString>,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
+    tags: Vec<OsString>,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="")]
+    remotes: Vec<OsString>,
+    #[arg(long, require_equals = true)]
+    glob: Vec<OsString>,
+    #[arg(long, require_equals = true)]
+    exclude: Vec<OsString>,
+    #[arg(long, require_equals = true)]
+    exclude_hidden: Vec<OsString>,
+    #[arg(long, num_args = 0, default_missing_value = "")]
+    not: Vec<OsString>,
+    #[arg(long, num_args = 0, default_missing_value = "")]
+    stdin: Vec<OsString>,
+}
+
 #[derive(Args)]
 pub struct RevList {
-    #[arg(long)]
-    all: bool,
-    #[arg(long)]
-    branches: bool,
-    #[arg(long)]
-    tags: bool,
-    #[arg(long)]
-    remotes: bool,
     #[arg(long)]
     first_parent: bool,
     #[arg(long, overrides_with_all = ["min_parents", "no_min_parents"])]
@@ -176,6 +198,16 @@ impl ListOutput {
 #[derive(Args)]
 #[group(skip)]
 pub struct RevListOrder {
+    #[arg(long)]
+    ignore_missing: bool,
+    #[arg(long)]
+    maximal_only: bool,
+    #[arg(long)]
+    graph: bool,
+    #[arg(long)]
+    no_walk: bool,
+    #[arg(long)]
+    exclude_first_parent_only: bool,
     #[arg(long, conflicts_with = "right_only")]
     left_only: bool,
     #[arg(long)]
@@ -206,6 +238,18 @@ pub struct RevListOrder {
 #[derive(Args)]
 #[group(skip)]
 pub struct RevListObjects {
+    #[arg(long)]
+    no_kept_objects: bool,
+    #[arg(long)]
+    unpacked: bool,
+    #[arg(long)]
+    filter_provided_objects: bool,
+    #[arg(long)]
+    in_commit_order: bool,
+    #[arg(long)]
+    missing_only: bool,
+    #[arg(short = 'z')]
+    nul: bool,
     /// List objects and mark excluded parents of selected commits with `-`.
     #[arg(long)]
     objects_edge: bool,
@@ -318,7 +362,31 @@ pub fn run(
                 patterns: &operands(&args.patterns)?,
             };
             let revisions = operands(&args.revisions)?;
-            if revisions.is_empty() {
+            if args.contains {
+                let names = repo.revision_names(&rgit_core::name_rev::NameRevOptions {
+                    tags: !args.all,
+                    name_only: true,
+                    patterns: opts.patterns,
+                    exclude: opts.exclude,
+                })?;
+                let default = [BStr::new(b"HEAD")];
+                for rev in if revisions.is_empty() {
+                    &default[..]
+                } else {
+                    &revisions
+                } {
+                    let id =
+                        repo.resolve(BStr::new(&[rev.as_ref(), b"^{commit}".as_slice()].concat()))?;
+                    if let Some(name) = names.name(id) {
+                        out.write_all(&name)?;
+                        writeln!(out)?;
+                    } else if args.always {
+                        writeln!(out, "{}", repo.abbreviate_to(id, args.abbrev)?)?;
+                    } else {
+                        return Err(format!("cannot describe '{rev}'").into());
+                    }
+                }
+            } else if revisions.is_empty() {
                 out.write_all(&repo.describe(None, &opts)?)?;
                 writeln!(out)?;
             } else {
@@ -329,7 +397,14 @@ pub fn run(
             }
             0
         }
-        Command::RevList(args) => rev_list(&discover()?, directory, out, args, None)?,
+        Command::RevList(args) => rev_list(
+            &discover()?,
+            directory,
+            overrides,
+            out,
+            args,
+            args.filters()?.as_ref(),
+        )?,
         Command::Metadata(MetadataCommand::RevParse(args)) => match args.args.split_first() {
             Some((flag, operands)) if flag == "--parseopt" => parseopt::run(out, operands)?,
             Some((flag, [path])) if flag == "--resolve-git-dir" => {
@@ -392,19 +467,27 @@ pub(crate) fn object_filter(specs: &[String]) -> Result<Option<ObjectFilter>> {
     })
 }
 
-pub(crate) fn rev_list(
+fn rev_list(
     repo: &Repository,
     directory: &Path,
+    overrides: &[OsString],
     out: &mut impl Write,
     args: &crate::history_cli::RevList,
     filters: Option<&FilterOptions>,
 ) -> Result<u8> {
-    if args.revisions.is_empty()
-        && !(args.all || args.branches || args.tags || args.remotes || args.object_walk.bisect)
-    {
+    let (order, walk) = (&args.order, &args.object_walk);
+    if order.graph {
+        if order.no_walk {
+            return Err("options '--no-walk' and '--graph' cannot be used together".into());
+        }
+        return Err("rev-list --graph is unsupported".into());
+    }
+    if args.inputs.is_empty() && !args.object_walk.bisect {
         return Err("rev-list needs at least one revision or ref selector".into());
     }
-    let (order, walk) = (&args.order, &args.object_walk);
+    let Some(roots) = selectors::roots(repo, directory, overrides, args)? else {
+        return Ok(129);
+    };
     let objects = args.objects || walk.objects_edge;
     let cherry_mark = args.cherry_mark || order.cherry;
     if args.count && (args.left_right || cherry_mark) && objects {
@@ -413,14 +496,45 @@ pub(crate) fn rev_list(
     if !objects && !walk.filter.is_empty() {
         return Err("object filtering requires --objects".into());
     }
-    let filter = object_filter(&walk.filter)?;
+    let mut object_type = None;
+    let mut filters_by_size = Vec::new();
+    for spec in &walk.filter {
+        if let Some(kind) = spec.strip_prefix("object:type=") {
+            use rgit_core::ObjectKind;
+            object_type = Some(match kind {
+                "tree" => ObjectKind::Tree,
+                "blob" => ObjectKind::Blob,
+                "commit" => ObjectKind::Commit,
+                "tag" => ObjectKind::Tag,
+                _ => return Err(format!("invalid filter-spec '{spec}'").into()),
+            });
+        } else {
+            filters_by_size.push(spec.clone());
+        }
+    }
+    let filter = object_filter(&filters_by_size)?;
     let missing = match walk.missing.as_deref() {
         None | Some("error") => MissingAction::Error,
         Some("allow-any") => MissingAction::AllowAny,
         Some("allow-promisor") => MissingAction::AllowPromisor,
-        Some("print") => MissingAction::Print,
+        Some("print" | "print-info") => MissingAction::Print,
         Some(other) => return Err(format!("invalid argument to --missing: '{other}'").into()),
     };
+    if walk.missing_only {
+        if missing != MissingAction::Print {
+            return Err("--missing-only requires --missing=print or --missing=print-info".into());
+        }
+        if args.count || walk.disk_usage.is_some() {
+            let other = if args.count {
+                "--count"
+            } else {
+                "--disk-usage"
+            };
+            return Err(
+                format!("options '--missing-only' and '{other}' cannot be used together").into(),
+            );
+        }
+    }
     let human = match walk.disk_usage.as_deref() {
         None | Some("") => false,
         Some("human") => true,
@@ -436,10 +550,15 @@ pub(crate) fn rev_list(
     let mut options = RevListOptions {
         include_parents: presentation.show_parents || pretty.is_some(),
         read_grafts: true,
-        all: args.all,
-        branches: args.branches,
-        tags: args.tags,
-        remotes: args.remotes,
+        maximal_only: order.maximal_only,
+        no_walk: order.no_walk,
+        ignore_missing: order.ignore_missing,
+        object_type,
+        filter_provided_objects: walk.filter_provided_objects,
+        no_kept_objects: walk.no_kept_objects,
+        unpacked: walk.unpacked,
+        in_commit_order: walk.in_commit_order,
+        exclude_first_parent_only: order.exclude_first_parent_only,
         first_parent: args.first_parent,
         merges: args.merges,
         no_merges: args.no_merges || order.cherry,
@@ -495,7 +614,7 @@ pub(crate) fn rev_list(
         };
         options.paths = crate::pathspec_arguments(repo, &prefix, &args.paths)?;
     }
-    let revisions = operands(&args.revisions)?;
+    let revisions: Vec<_> = roots.iter().map(BStr::new).collect();
     let limits = GraphLimits::default();
     if args.count
         && walk.disk_usage.is_none()
@@ -508,6 +627,7 @@ pub(crate) fn rev_list(
         writeln!(out, "{count}")?;
         return Ok(0);
     }
+    let end = if walk.nul { b"\0" } else { b"\n" };
     if !args.count
         && !args.timestamp
         && args.objects
@@ -520,11 +640,12 @@ pub(crate) fn rev_list(
     {
         // A bitmap traversal prints object names without paths.
         for (_, id) in objects {
-            writeln!(out, "{id}")?;
+            write!(out, "{id}")?;
+            out.write_all(end)?;
         }
         return Ok(0);
     }
-    let mut result = if let Some(filters) = filters {
+    let result = if let Some(filters) = filters {
         repo.rev_list_filtered(&revisions, &options, limits, filters)?
     } else {
         repo.rev_list(&revisions, &options, limits)?
@@ -577,12 +698,27 @@ pub(crate) fn rev_list(
         writeln!(out)?;
         return Ok(0);
     }
+    if walk.missing_only {
+        return write_missing(out, &result, walk);
+    }
     for edge in &result.edges {
         writeln!(out, "-{edge}")?;
     }
+    let boundary = |out: &mut dyn Write, id: &rgit_core::ObjectId| -> Result<()> {
+        write!(out, "-{id}")?;
+        if presentation.show_parents
+            && let Some(parents) = result.parents.get(id)
+        {
+            for parent in parents {
+                write!(out, " {parent}")?;
+            }
+        }
+        out.write_all(end)?;
+        Ok(())
+    };
     if args.reverse {
         for id in result.boundary.iter().rev() {
-            writeln!(out, "-{id}")?;
+            boundary(out, id)?;
         }
     }
     let format = pretty
@@ -597,7 +733,38 @@ pub(crate) fn rev_list(
         .then(|| repo.abbreviations(presentation.abbrev))
         .transpose()?;
     let mut header = Vec::new();
-    for entry in result.commits {
+    let mut written = 0;
+    let mut write_objects = |out: &mut dyn Write, until: usize| -> Result<()> {
+        for entry in &result.objects[written..until] {
+            write!(out, "{}", entry.id)?;
+            if !args.no_object_names {
+                if walk.nul {
+                    if !entry.name.is_empty() {
+                        out.write_all(b"\0path=")?;
+                        out.write_all(&entry.name)?;
+                    }
+                } else {
+                    out.write_all(b" ")?;
+                    out.write_all(
+                        entry
+                            .name
+                            .split(|&byte| byte == b'\n')
+                            .next()
+                            .unwrap_or_default(),
+                    )?;
+                }
+            }
+            out.write_all(end)?;
+        }
+        written = until;
+        Ok(())
+    };
+    for (index, entry) in result.commits.iter().enumerate() {
+        if index > 0
+            && let Some(&until) = result.object_ends.get(index - 1)
+        {
+            write_objects(out, until)?;
+        }
         if args.timestamp {
             write!(out, "{} ", entry.time)?;
         }
@@ -624,9 +791,13 @@ pub(crate) fn rev_list(
         } else {
             write!(header, "{}", entry.id)?;
         }
-        let parents = result.parents.remove(&entry.id).unwrap_or_default();
+        let parents = result
+            .parents
+            .get(&entry.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if presentation.show_parents {
-            for parent in &parents {
+            for parent in parents {
                 write!(header, " {parent}")?
             }
         }
@@ -638,7 +809,7 @@ pub(crate) fn rev_list(
                 source: Vec::new(),
                 data: object.data,
                 shallow: parents.is_empty(),
-                display_parents: parents,
+                display_parents: parents.to_vec(),
                 decorations: Vec::new(),
                 files: Vec::new(),
                 name_status: false,
@@ -698,34 +869,48 @@ pub(crate) fn rev_list(
             writeln!(out, "dist={})", bisect.distances[&entry.id])?;
         } else {
             out.write_all(&header)?;
-            writeln!(out)?;
+            out.write_all(end)?;
         }
     }
     if !args.reverse {
         for id in &result.boundary {
-            writeln!(out, "-{id}")?;
+            boundary(out, id)?;
         }
     }
-    for entry in result.objects {
-        if args.no_object_names {
-            writeln!(out, "{}", entry.id)?;
-            continue;
-        }
-        write!(out, "{} ", entry.id)?;
-        let name = entry
-            .name
-            .split(|&byte| byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        out.write_all(name)?;
-        writeln!(out)?;
-    }
+    write_objects(out, result.objects.len())?;
     if walk.bisect_vars {
         writeln!(out, "------")?;
         return bisect_vars(out, result.bisect.as_ref());
     }
+    write_missing(out, &result, walk)
+}
+
+fn write_missing(
+    out: &mut impl Write,
+    result: &rgit_core::rev_list::RevList,
+    walk: &RevListObjects,
+) -> Result<u8> {
     for id in &result.missing {
-        writeln!(out, "?{id}")?;
+        if !walk.nul && !walk.missing_only {
+            out.write_all(b"?")?;
+        }
+        write!(out, "{id}")?;
+        let sep = if walk.nul { b"\0" } else { b" " };
+        if walk.nul {
+            out.write_all(b"\0missing=yes")?;
+        }
+        if walk.missing.as_deref() == Some("print-info")
+            && let Some((kind, path)) = result.missing_info.get(id)
+        {
+            if !path.is_empty() {
+                out.write_all(sep)?;
+                out.write_all(b"path=")?;
+                crate::write_quoted_path(out, path, walk.nul, true)?;
+            }
+            out.write_all(sep)?;
+            write!(out, "type={}", kind.as_str())?;
+        }
+        out.write_all(if walk.nul { b"\0" } else { b"\n" })?;
     }
     Ok(0)
 }
@@ -774,6 +959,7 @@ enum PathFormat {
 
 #[derive(Clone, Copy)]
 enum SymbolicName {
+    AsGiven,
     Full,
     Abbreviated { strict: bool },
 }
@@ -829,10 +1015,47 @@ fn rev_parse(
     let mut fallback: Option<&[u8]> = None;
     let mut saw_revision = false;
     let mut flags = true;
+    let mut selectors = Selectors::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let raw: &[u8] = os_bytes(arg)?.as_ref();
+        if flags {
+            match selectors.expand(repo, directory, overrides, raw, false)? {
+                Expansion::Incompatible => return Ok(255),
+                Expansion::Refs(refs) => {
+                    for reference in refs {
+                        saw_revision = true;
+                        if selectors.negative {
+                            out.write_all(b"^")?;
+                        }
+                        match symbolic {
+                            Some(SymbolicName::AsGiven) => {
+                                let name = if raw.starts_with(b"--branches") {
+                                    reference.name.strip_prefix(b"refs/heads/")
+                                } else if raw.starts_with(b"--tags") {
+                                    reference.name.strip_prefix(b"refs/tags/")
+                                } else if raw.starts_with(b"--remotes") {
+                                    reference.name.strip_prefix(b"refs/remotes/")
+                                } else {
+                                    None
+                                };
+                                out.write_all(name.unwrap_or(&reference.name))?;
+                                writeln!(out)?;
+                            }
+                            Some(_) => revision(repo, out, &reference.name, symbolic, quiet, None)?,
+                            None => writeln!(out, "{}", reference.id)?,
+                        }
+                    }
+                    continue;
+                }
+                Expansion::Operand => {}
+            }
+        }
         let operand = match (flags, raw) {
+            (true, b"--symbolic") => {
+                symbolic = Some(SymbolicName::AsGiven);
+                false
+            }
             (true, b"--default") => {
                 fallback =
                     Some(os_bytes(args.next().ok_or("--default needs an argument")?)?.as_ref());
@@ -1057,6 +1280,53 @@ fn rev_parse(
         };
         if operand {
             saw_revision = true;
+            match repo.range_set(raw).and_then(|range| match range {
+                Some(set) => Ok(Some(set)),
+                None => repo.parent_set(raw),
+            }) {
+                Ok(Some(set)) => {
+                    for term in set {
+                        let negative = term.exclude ^ selectors.negative;
+                        if let Some(mode) = symbolic {
+                            let name = if negative {
+                                selectors::invert(&term.name)
+                            } else {
+                                term.name
+                            };
+                            revision(repo, out, &name, Some(mode), quiet, None)?;
+                        } else {
+                            if negative {
+                                out.write_all(b"^")?;
+                            }
+                            writeln!(out, "{}", term.id)?;
+                        }
+                    }
+                    continue;
+                }
+                Err(rgit_core::Error::Store(cause))
+                    if matches!(
+                        cause.as_ref(),
+                        rgit_core::store::Error::MissingRef(_)
+                            | rgit_core::store::Error::InvalidRef(_)
+                    ) =>
+                {
+                    if !verify {
+                        out.write_all(raw)?;
+                        writeln!(out)?;
+                    }
+                    if quiet {
+                        return Ok(1);
+                    }
+                    return Err(format!("bad revision '{}'", BStr::new(raw)).into());
+                }
+                Err(e) => return Err(e.into()),
+                Ok(None) => {}
+            }
+            if selectors.negative && !verify {
+                let inverted = selectors::invert(raw);
+                revision(repo, out, &inverted, symbolic, quiet, None)?;
+                continue;
+            }
             if verify {
                 candidates.push(raw);
             } else if let Err(error) = revision(repo, out, raw, symbolic, quiet, None) {
@@ -1068,6 +1338,8 @@ fn rev_parse(
                     cause.as_ref(),
                     rgit_core::store::Error::MissingRef(_)
                         | rgit_core::store::Error::InvalidRef(_)
+                        | rgit_core::store::Error::Unsupported("revision syntax")
+                        | rgit_core::store::Error::Limit("revision ancestry")
                         | rgit_core::store::Error::Malformed(
                             "Path is absent from the tree" | "missing commit parent"
                         )
@@ -1386,6 +1658,10 @@ fn revision(
     }
     if let Some(symbolic) = symbolic {
         let name = match symbolic {
+            SymbolicName::AsGiven => {
+                repo.resolve(BStr::new(raw))?;
+                Some(raw.to_vec())
+            }
             SymbolicName::Full => repo.revision_full_ref(raw)?,
             SymbolicName::Abbreviated { strict } => {
                 repo.revision_short_ref_with_mode(raw, strict)?

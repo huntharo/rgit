@@ -71,6 +71,10 @@ pub struct WhatchangedArgs {
 
 #[derive(Args)]
 pub struct ShowBranchArgs {
+    #[arg(long, conflicts_with = "independent")]
+    merge_base: bool,
+    #[arg(long)]
+    independent: bool,
     #[arg(short = 'a', long)]
     all: bool,
     #[arg(short = 'r', long)]
@@ -870,6 +874,18 @@ fn show_branch(directory: &Path, args: &ShowBranchArgs, out: &mut impl Write) ->
     }
     if tips.len() > SHOW_BRANCH_HEADS {
         return Err(format!("show-branch accepts at most {SHOW_BRANCH_HEADS} refs").into());
+    }
+    if args.merge_base || args.independent {
+        let names: Vec<_> = tips.iter().map(|(name, _, _)| BStr::new(name)).collect();
+        let ids = if args.merge_base {
+            repo.octopus_merge_bases(&names, GraphLimits::default())?
+        } else {
+            repo.independent_commits(&names, GraphLimits::default())?
+        };
+        for id in &ids {
+            writeln!(out, "{id}")?;
+        }
+        return Ok(u8::from(ids.is_empty()));
     }
     let mut cache = HashMap::new();
     for (_, id, _) in &tips {

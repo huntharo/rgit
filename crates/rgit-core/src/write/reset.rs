@@ -197,7 +197,7 @@ impl LocalRepository {
                 }
             }
         }
-        let donors = super::cow::Donors::discover(self, wt, true, target)?;
+        let donors = super::cow::Donors::discover(self, wt, true)?;
         Ok(ResetCheckout {
             files: checkout,
             donors,

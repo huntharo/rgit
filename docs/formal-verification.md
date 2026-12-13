@@ -68,13 +68,14 @@ of path validation, DAG best bases, stage insertion and reftable behavior.
 ## Tier 2. Verify the Rust kernel with Anneal
 
 The [selected unit](../formal/anneal/README.md) contains 54 byte functions
-checked on all 256 inputs and three pack calculations over pairs of
-unrestricted unsigned 64-bit words. These cover the delta base, biased
-offset digit and size digit placement. The obligations include exact
-return and unchanged caller memory. The typed pack adapters, combination
-with the prior size, decoder loops, publication planner and I/O remain
-outside this unit. The four mutation shards cover 63 changes, including
-three algorithmic mutations for each pack calculation. A dry run
+checked on all 256 inputs and five arithmetic routines over unrestricted
+u64 words. The two-word routines cover the pack delta base, biased offset
+digit, size digit placement and reftable restart trailer size. The four-word
+routine assembles and checks decoded pkt-line digits. The obligations
+include exact return and unchanged caller memory. Typed adapters, decoder
+loops, publication planning and I/O remain outside this unit. The four
+mutation shards cover 70 changes, including at least three algorithmic
+mutations for each arithmetic routine. A dry run
 checks coverage and sites. Only Linux verification establishes acceptance or
 rejection for captured MIR.
 
