@@ -94,6 +94,7 @@ impl LocalRepository {
 
     /// Every non-bare, present worktree with its per-worktree Git
     /// directory (the common directory for the main worktree).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn worktree_gitdirs(&self) -> Result<Vec<(PathBuf, Anchor)>, Error> {
         let mut out = Vec::new();
         let main = self.main_worktree()?;

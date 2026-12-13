@@ -33,6 +33,9 @@ use super::{
     worktree::donors as roots,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod sample;
+
 /// Non-authoritative record of files known to share extents (see
 /// [`ledger`]). It lives in the common Git directory.
 pub(super) const LEDGER: &[u8] = b"rgit-cow-ledger";
@@ -193,7 +196,7 @@ fn automatic(repo: &LocalRepository) -> impl Iterator<Item = roots::RootPair> + 
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub(super) struct DonorFile {
     file: File,
-    meta: Meta,
+    pub(super) meta: Meta,
 }
 
 /// The verified-donor session of one checkout operation.
@@ -312,6 +315,22 @@ impl Donors {
         if !matches!(leaf.mode, 0o100644 | 0o100755) || data.is_empty() {
             return Ok(None);
         }
+        self.find(path, leaf, data.len() as u64, |_, candidate| {
+            Ok(self
+                .try_clone(parent, name, data, leaf.mode, &candidate, sync)?
+                .then_some(candidate))
+        })
+    }
+
+    /// Share checkout's lazy, pinned and budgeted search with maintenance.
+    /// A miss (including a failed proof) continues to the next donor.
+    pub(super) fn find<T>(
+        &self,
+        path: &[u8],
+        leaf: Leaf,
+        len: u64,
+        mut visit: impl FnMut(&Anchor, DonorFile) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
         let mut search = self.search.borrow_mut();
         let volume = search.volume;
         let mut position = 0;
@@ -335,7 +354,7 @@ impl Donors {
                 != (Kind::File {
                     executable: leaf.mode == 0o100755,
                 })
-                || meta.len != data.len() as u64
+                || meta.len != len
                 || meta.id.volume != volume
             {
                 continue;
@@ -350,8 +369,8 @@ impl Donors {
                 }
             }
             let candidate = DonorFile { file, meta };
-            if self.try_clone(parent, name, data, leaf.mode, &candidate, sync)? {
-                return Ok(Some(candidate));
+            if let Some(result) = visit(&donor.wt, candidate)? {
+                return Ok(Some(result));
             }
         }
         Ok(None)
@@ -388,7 +407,6 @@ impl Donors {
                 return Ok(false);
             }
             let result = (|| {
-                use std::os::unix::fs::PermissionsExt;
                 let (file, _) = parent.open_read(name)?;
                 crate::fsx::purge_extended_attributes(&file)?;
                 let bits = if mode == 0o100755 {
@@ -396,13 +414,7 @@ impl Donors {
                 } else {
                     permissions & 0o666
                 };
-                file.set_permissions(std::fs::Permissions::from_mode(bits))?;
-                let now = std::time::SystemTime::now();
-                file.set_times(
-                    std::fs::FileTimes::new()
-                        .set_accessed(now)
-                        .set_modified(now),
-                )?;
+                crate::fsx::set_checkout_metadata(&file, bits)?;
                 let verified = same_bytes(&file, data)?;
                 if verified && sync {
                     file.sync_all()?;
@@ -605,7 +617,7 @@ pub(super) mod ledger {
 
     const HEADER: &[u8] = b"# rgit copy-on-write ledger v1\n";
     const LIMIT: usize = 64 * 1024 * 1024;
-    const RECORDS: usize = 1 << 20;
+    pub(in super::super) const RECORDS: usize = 1 << 20;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in super::super) struct Record {
