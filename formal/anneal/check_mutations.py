@@ -18,12 +18,14 @@ WORD_CERTIFICATES = {
     "commit_graph::checked_chunk_span": ("returnsFourWords", "chunkSpan", "checkChunkBoundary"),
     "commit_graph::checked_corrected_date": ("returnsWords", "correctedDate", "checkDateBoundary"),
     "index::checked_entry_span": ("returnsWords", "entrySpan", "checkEntryBoundary"),
+    "oid::checked_decimal_step": ("returnsWords", "decimalStep", "checkDecimalBoundary"),
     "pack::checked_delta_base": ("returnsWords", "deltaBase", "checkDeltaBoundary"),
     "pack::checked_offset_digit": ("returnsWords", "offsetDigit", "checkOffsetBoundary"),
     "pack::checked_size_digit": ("returnsWords", "sizeDigit", "checkSizeBoundary"),
     "pktline::checked_length": ("returnsFourWords", "packetLength", "checkPacketBoundary"),
     "reftable::checked_continuation": ("returnsWords", "continuationValue", "checkContinuationBoundary"),
     "reftable::checked_restart_bytes": ("returnsWords", "restartBytes", "checkRestartBoundary"),
+    "tree::checked_entry_len": ("returnsWords", "treeEntryLen", "checkTreeEntryBoundary"),
 }
 
 # (kernel source, original, replacement, receipt file name). The DAG mutant
@@ -83,6 +85,14 @@ MUTATIONS = (
      "identity-forbidden-mutant.json"),
     ("src/object.rs", "(byte != b'\\t')", "(byte != 11)",
      "reflog-message-mutant.json"),
+    ("src/oid.rs", "digit <= 9", "digit <= 10",
+     "decimal-nondigit-mutant.json"),
+    ("src/oid.rs", "prefix < LAST_PREFIX", "prefix <= LAST_PREFIX",
+     "decimal-overflow-mutant.json"),
+    ("src/oid.rs", "digit <= 5", "digit < 5",
+     "decimal-last-fit-mutant.json"),
+    ("src/oid.rs", "prefix * 10", "prefix * 9",
+     "decimal-radix-mutant.json"),
     ("src/oid.rs", "byte - b'a' + 10", "byte - b'a' + 9",
      "oid-hex-digit-mutant.json"),
     ("src/oid.rs", "39 * (low >= 10)", "40 * (low >= 10)",
@@ -191,6 +201,14 @@ MUTATIONS = (
      "merge-choice-mutant.json"),
     ("src/merge.rs", "byte == 0", "byte == 1",
      "merge-binary-mutant.json"),
+    ("src/tree.rs", "fixed <= MAX_FIELDS && ", "",
+     "tree-fixed-overflow-mutant.json"),
+    ("src/tree.rs", "name_len <= MAX_FIELDS", "name_len < MAX_FIELDS",
+     "tree-last-fit-mutant.json"),
+    ("src/tree.rs", "MAX_FIELDS - fixed", "MAX_FIELDS - 0",
+     "tree-name-overflow-mutant.json"),
+    ("src/tree.rs", "fixed + name_len + 2", "fixed + name_len + 1",
+     "tree-delimiter-mutant.json"),
     ("src/tree.rs", "mode == DIRECTORY", "mode != DIRECTORY",
      "tree-sort-suffix-mutant.json"),
     ("src/tree.rs", "byte == b' '", "byte == b'\\t'",
@@ -217,15 +235,15 @@ def select_shard(selected, index, total):
     return selected[index - 1::total]
 
 
-def check_shard_partition():
-    shards = [select_shard(MUTATIONS, index, 4) for index in range(1, 5)]
+def check_shard_partition(total):
+    shards = [select_shard(MUTATIONS, index, total) for index in range(1, total + 1)]
     assigned = [mutation for shard in shards for mutation in shard]
     if len(assigned) != len(set(assigned)) or set(assigned) != set(MUTATIONS):
-        raise SystemExit("Anneal shards 1/4 through 4/4 must cover every mutant exactly once")
+        raise SystemExit(f"Anneal shards 1/{total} through {total}/{total} must cover every mutant exactly once")
     sizes = [len(shard) for shard in shards]
     if max(sizes) - min(sizes) > 1:
         raise SystemExit("Anneal shard sizes must differ by at most one mutant")
-    print(f"Shards 1/4 through 4/4 partition all {len(assigned)} kernel mutants exactly once.")
+    print(f"Shards 1/{total} through {total}/{total} partition all {len(assigned)} kernel mutants exactly once.")
 
 
 def main():
@@ -254,7 +272,7 @@ def main():
         parser.error(str(error))
     index, total = args.shard
     shard = select_shard(selected, index, total)
-    check_shard_partition()
+    check_shard_partition(total)
     if not shard:
         print(f"No kernel mutants assigned to shard {index}/{total}.")
         return

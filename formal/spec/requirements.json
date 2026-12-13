@@ -7153,6 +7153,44 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-kernel/src/commit_graph.rs::corrected_dates_match_wide_successors"
     },
+    "REQ-ANNEAL-740": {
+      "statement": "For all u64 prefixes and digits, return ten times the prefix plus the digit if the digit is decimal and the result fits in u64, or zero otherwise.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "oid::checked_decimal_step"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/oid.rs::checked_decimal_step",
+      "notes": "REQ-ANNEAL-742 and 743 cover the arithmetic and parser, including valid zero. Linux CI checks the v3 receipt and four mutations."
+    },
+    "REQ-ANNEAL-741": {
+      "statement": "For all u64 fixed-field and name lengths, return their sum plus one space and one NUL if representable in u64, or zero otherwise.",
+      "tier": "anneal_mir",
+      "status": "specified",
+      "anneal_roots": [
+        "tree::checked_entry_len"
+      ],
+      "rust_symbol": "crates/rgit-kernel/src/tree.rs::checked_entry_len",
+      "notes": "REQ-ANNEAL-744 checks the arithmetic and both hash widths. Linux CI checks the v3 receipt and four mutations."
+    },
+    "REQ-ANNEAL-742": {
+      "statement": "Decimal size accumulation matches wide arithmetic at the last prefix for every digit and rejects nondecimal inputs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/oid.rs::decimal_steps_match_wide_arithmetic"
+    },
+    "REQ-ANNEAL-743": {
+      "statement": "Loose headers preserve zero and the maximum native size, reject leading zeros and report overflow before a later invalid byte.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/oid.rs::header_size_preserves_zero_and_native_limits"
+    },
+    "REQ-ANNEAL-744": {
+      "statement": "Tree entry lengths match wide arithmetic at both bounds and encoded entries use the mode, name and object ID widths for both hash formats.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/src/tree.rs::entry_lengths_include_both_delimiters"
+    },
     "REQ-ANNEAL-976": {
       "statement": "For every pair of u64 inputs, return the earlier pack record position at or beyond byte 12 whose sum with the distance equals the current offset, or zero if no such position exists.",
       "tier": "anneal_mir",
