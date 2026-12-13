@@ -7671,6 +7671,54 @@
       "status": "tested",
       "rust_symbol": "crates/rgit-cli/tests/submodule_p1_batch2.rs::merge_replaces_a_clean_gitlink_but_preserves_dirty_child_files"
     },
+    "REQ-AUDIT-760": {
+      "statement": "Repository-only approval applies at most one rewrite and refuses forbidden configuration or invalid endpoints across fetch, push and explicit push URLs.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/boundary_policy_matrix_audit.rs::url_rewrite_and_repository_policy_product"
+    },
+    "REQ-AUDIT-761": {
+      "statement": "Push validates every configured destination before connecting to the first peer or creating a lock.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-cli/tests/boundary_policy_matrix_audit.rs::push_checks_later_urls_before_contacting_first_peer"
+    },
+    "REQ-AUDIT-762": {
+      "statement": "Every triple of absent, two regular blobs, executable, symlink, directory, binary and gitlink entries selects the modeled plan, including binary conflicts.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/audit_policy_matrix.rs::every_three_way_entry_combination_matches_the_state_model"
+    },
+    "REQ-AUDIT-763": {
+      "statement": "Metadata directory and short-name aliases are rejected at every path position after case folding and HFS ignorable insertion, including trailing dots and spaces.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/audit_policy_matrix.rs::metadata_aliases_fold_at_every_component_position"
+    },
+    "REQ-AUDIT-764": {
+      "statement": "Ref and path validation distinguish all interior bytes and reject reserved reference sequences in intermediate and final components.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-kernel/tests/audit_policy_matrix.rs::every_byte_and_reserved_sequence_in_ref_and_path_components"
+    },
+    "REQ-AUDIT-765": {
+      "statement": "Quarantine checks edge types in either arrival order, rejects cycles and requires explicitly wanted objects even with a blob filter.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/transport/quarantine.rs::connectivity_requires_typed_complete_acyclic_edges"
+    },
+    "REQ-AUDIT-766": {
+      "statement": "Hook message preparation refuses non-regular leaves before lock acquisition, including symlinks and FIFOs on Unix.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/hooks.rs::special_message_leaves_are_refused_before_locking"
+    },
+    "REQ-AUDIT-767": {
+      "statement": "An anchored Unix writer refuses ownership and publication after lock replacement and leaves the replacement intact.",
+      "tier": "os_oracle",
+      "status": "tested",
+      "rust_symbol": "crates/rgit-core/src/write/lock.rs::anchored_lock_publishes_and_never_touches_a_replacement"
+    },
     "REQ-PERF-766": {
       "statement": "Wildcard ignore and attribute rules with distinct literal extensions avoid scanning unrelated rules as both paths and rules grow.",
       "tier": "os_oracle",

@@ -20,6 +20,7 @@ pub enum Refusal {
     Filter,
     FsMonitor,
     CredentialHelper,
+    AskPass,
     Signing,
     ExternalSsh,
     UntrustedRepository,
@@ -102,7 +103,7 @@ pub fn protocol_policy(value: &[u8]) -> Option<ProtocolPolicy> {
 /// local repositories (`file`, represented by `None`) follow the user policy.
 pub fn default_protocol_policy(scheme: Option<Scheme>) -> ProtocolPolicy {
     match scheme {
-        Some(_) => ProtocolPolicy::Always,
+        Some(Scheme::Http | Scheme::Https | Scheme::Ssh | Scheme::Git) => ProtocolPolicy::Always,
         None => ProtocolPolicy::User,
     }
 }
@@ -166,6 +167,7 @@ pub fn config_refusal(section: &[u8], name: &[u8], explicitly_disabled: bool) ->
         (b"include" | b"includeif", _) => Some(Refusal::ConfigInclude),
         (b"core", b"hookspath") => Some(Refusal::Hooks),
         (b"core", b"fsmonitor") if !explicitly_disabled => Some(Refusal::FsMonitor),
+        (b"core", b"askpass") => Some(Refusal::AskPass),
         (b"core", b"sshcommand") => Some(Refusal::ExternalSsh),
         (b"filter", b"clean" | b"smudge" | b"process" | b"required") => Some(Refusal::Filter),
         (b"lfs", _) => Some(Refusal::Filter),

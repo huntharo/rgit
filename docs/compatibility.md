@@ -1682,7 +1682,12 @@ Every endpoint is subject to `GIT_ALLOW_PROTOCOL` (a colon-separated
 allowlist), then `protocol.<name>.allow`, then `protocol.allow`, with Git's
 defaults: `http`, `https`, `ssh` and `git` are `always`, and local paths
 (`file`) are `user`, which `GIT_PROTOCOL_FROM_USER=0` disables. Values are
-`always`, `never` and `user`; other values are refused.
+`always`, `never` and `user`. Other values are refused. Unconditional
+`always` grants require protected configuration (system, global or command
+scope). Repository and worktree settings may restrict access. Transport
+also refuses repository-local `core.askPass`. Clone rejects both settings
+in the configuration it would write to the new repository. Push parses
+all configured destination URLs before contacting the first peer (PWR-726).
 
 Shallow boundaries are stored in the common Git directory as sorted full
 object IDs. Log, ancestry queries, fsck and GC treat those commits as roots.
